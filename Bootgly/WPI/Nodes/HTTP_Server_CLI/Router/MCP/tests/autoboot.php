@@ -119,5 +119,7 @@ return new Suite(
       '1.19-sessionless_status',
       '1.20-sessionless_sessions',
       '1.21-sessionless_cancellation',
+      // Protocol extensions (Skills, Tasks) on the sessionless path
+      '1.22-sessionless_extensions',
    ]
 );

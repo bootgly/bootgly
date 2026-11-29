@@ -42,5 +42,13 @@ return new Suite(
       '1.16-mcp-stateless-batch',
       '1.17-mcp-stateless-metadata',
       '1.18-mcp-stateless-headers',
+      '1.19-mcp-extensions',
+      '1.20-mcp-extension-resources',
+      '1.21-mcp-skills',
+      '1.22-mcp-skills-frontmatter',
+      '1.23-mcp-skills-files',
+      '1.24-mcp-tasks',
+      '1.25-mcp-skills-scoping',
+      '1.26-mcp-skills-bounds',
    ]
 );

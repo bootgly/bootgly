@@ -24,7 +24,15 @@ use function is_object;
 use function is_string;
 use function json_decode;
 use function json_encode;
+use function max;
+use function min;
 use function str_contains;
+use function str_starts_with;
+use function strcspn;
+use function strlen;
+use function strncasecmp;
+use function strpos;
+use function substr;
 use Closure;
 use InvalidArgumentException;
 use JsonException;
@@ -37,6 +45,7 @@ use Throwable;
 use UnexpectedValueException;
 
 use Bootgly\API\RPC\JSON\Fault;
+use Bootgly\API\RPC\MCP\Extension;
 
 
 /**
@@ -100,6 +109,14 @@ use Bootgly\API\RPC\JSON\Fault;
  * - `ping`, `notifications/initialized`, `resources/subscribe`,
  *   `logging/setLevel`… answer Method not found;
  * - a batch carrying one is refused whole.
+ *
+ * Protocol extensions (`Extensions:`, a list of `MCP\Extension`) add their
+ * methods to the server's and are advertised under `capabilities.extensions`
+ * — by `server/discover`, and by `initialize` only for an extension that
+ * serves the session revisions too. A core method is never replaced. An
+ * extension that owns URI prefixes answers `resources/read` for them — never
+ * the application's `Reader` — and makes the resources methods exist (empty
+ * lists when the application gives none).
  */
 final class MCP
 {
@@ -164,6 +181,31 @@ final class MCP
       'resources/read' => true,
       'prompts/list' => true
    ];
+   /**
+    * The method names the core registers in either era or answers Method not
+    * found on purpose: no extension may take one.
+    *
+    * @var array<string,true>
+    */
+   private const array RESERVED = [
+      'initialize' => true,
+      'notifications/initialized' => true,
+      'notifications/cancelled' => true,
+      'ping' => true,
+      'server/discover' => true,
+      'tools/list' => true,
+      'tools/call' => true,
+      'resources/list' => true,
+      'resources/templates/list' => true,
+      'resources/read' => true,
+      'prompts/list' => true,
+      'prompts/get' => true,
+      'resources/subscribe' => true,
+      'resources/unsubscribe' => true,
+      'logging/setLevel' => true,
+      'subscriptions/listen' => true,
+      'completion/complete' => true
+   ];
 
    // * Config
    /** The server name sent at `initialize` (`serverInfo.name`). */
@@ -192,14 +234,45 @@ final class MCP
 
    // * Data
    private Closure $Caller;
-   private null|Closure $Resources;
-   private null|Closure $Reader;
    private null|Closure $Prompts;
    private null|Closure $Prompter;
    private null|Closure $Initializer;
    private null|Closure $Reporter;
+   /**
+    * The protocol extensions, by capability key.
+    *
+    * @var array<string,Extension>
+    */
+   private array $Extensions;
 
    // * Metadata
+   /**
+    * Which extension serves each extension method, by method name.
+    *
+    * @var array<string,Extension>
+    */
+   private array $Owners;
+   /**
+    * The result types a stateless result may carry.
+    *
+    * @var array<int,string>
+    */
+   private array $types;
+   /**
+    * Whether the resources methods answer, by era (`session`, `stateless`):
+    * the application gave its `Resources` and `Reader`, or an extension
+    * serving that era owns URI prefixes.
+    *
+    * @var array{session:bool,stateless:bool}
+    */
+   private array $readable;
+   /**
+    * Whether each extension's `Reader` takes a stateless request's `_meta`,
+    * by capability key.
+    *
+    * @var array<string,bool>
+    */
+   private array $signatures;
    /**
     * The JSON-RPC dispatcher the protocol methods are registered on — for
     * introspection (its `batch` limit). Answer payloads through
@@ -226,9 +299,11 @@ final class MCP
     * @param bool $stateless Serve the stateless revisions (`MCP::STATELESS`) too.
     * @param int $TTL `ttlMs` of the stateless cacheable results, in milliseconds.
     * @param string $scope `cacheScope` of the stateless cacheable results: `private` or `public`.
+    * @param array<mixed> $Extensions The protocol extensions offered: a list of `MCP\Extension`.
     *
     * @throws InvalidArgumentException A negative `$TTL`, a `$scope` other than `private` or `public`,
-    *         or a negative `$batch`.
+    *         a negative `$batch`, or an extension that is not an `MCP\Extension`, repeats a key,
+    *         takes a core method, an `rpc.` name, another extension's method or prefix.
     */
    public function __construct (
       string $name,
@@ -246,7 +321,8 @@ final class MCP
       int $batch = 100,
       bool $stateless = false,
       int $TTL = 0,
-      string $scope = 'private'
+      string $scope = 'private',
+      array $Extensions = []
    )
    {
       // ?
@@ -255,6 +331,48 @@ final class MCP
       }
       if ($scope !== 'private' && $scope !== 'public') {
          throw new InvalidArgumentException("MCP: the cache scope must be 'private' or 'public' ('{$scope}').");
+      }
+      // ? The extensions: their keys, methods and owned prefixes, each taken once
+      $Registered = [];
+      $Owners = [];
+      $Prefixes = [];
+      foreach ($Extensions as $Extension) {
+         if ($Extension instanceof Extension === false) {
+            throw new InvalidArgumentException('MCP: each extension must be an MCP\\Extension.');
+         }
+         $key = $Extension->key;
+         if (isset($Registered[$key])) {
+            throw new InvalidArgumentException("MCP: the extension '{$key}' is given twice.");
+         }
+         foreach ($Extension->Methods as $method => $Method) {
+            if (isset(self::RESERVED[$method]) || str_starts_with($method, 'rpc.')) {
+               throw new InvalidArgumentException("MCP: the extension '{$key}' cannot take the method '{$method}', reserved by the core.");
+            }
+            if (isset($Owners[$method])) {
+               throw new InvalidArgumentException(
+                  "MCP: the extension '{$key}' cannot take the method '{$method}', taken by '{$Owners[$method]->key}'."
+               );
+            }
+            $Owners[$method] = $Extension;
+         }
+         foreach ($Extension->prefixes as $prefix) {
+            foreach ($Prefixes as $taken => $Owner) {
+               // ? Some URI falls under both: the shorter one's length agrees, without
+               //   regard to case up to the later of their authorities, exactly after
+               $shorter = min(strlen($prefix), strlen($taken));
+               $folded = min($shorter, max(self::fold($prefix), self::fold($taken)));
+               if (
+                  strncasecmp($prefix, $taken, $folded) === 0
+                  && substr($prefix, $folded, $shorter - $folded) === substr($taken, $folded, $shorter - $folded)
+               ) {
+                  throw new InvalidArgumentException(
+                     "MCP: the extension '{$key}' cannot own the prefix '{$prefix}', overlapping '{$taken}' of '{$Owner->key}'."
+                  );
+               }
+            }
+            $Prefixes[$prefix] = $Extension;
+         }
+         $Registered[$key] = $Extension;
       }
 
       // * Config
@@ -267,14 +385,32 @@ final class MCP
 
       // * Data
       $this->Caller = $Caller;
-      $this->Resources = $Resources;
-      $this->Reader = $Reader;
       $this->Prompts = $Prompts;
       $this->Prompter = $Prompter;
       $this->Initializer = $Initializer;
       $this->Reporter = $Reporter;
+      $this->Extensions = $Registered;
 
       // * Metadata
+      $this->Owners = $Owners;
+      $types = ['complete', 'input_required'];
+      foreach ($Registered as $Extension) {
+         foreach ($Extension->types as $type) {
+            $types[] = $type;
+         }
+      }
+      $this->types = $types;
+      $application = $Resources !== null && $Reader !== null;
+      $owned = false;
+      $signatures = [];
+      foreach ($Registered as $key => $Extension) {
+         if ($Extension->Reader !== null) {
+            $owned = $owned || $Extension->legacy;
+            $signatures[$key] = self::inspect($Extension->Reader, 2);
+         }
+      }
+      $this->readable = ['session' => $application || $owned, 'stateless' => $application || $Prefixes !== []];
+      $this->signatures = $signatures;
       // ! Which closures take a stateless request's `_meta` as one more argument
       $takes = [
          'Lister' => self::inspect($Lister, 1),
@@ -299,15 +435,20 @@ final class MCP
             $params, $context, $meta, $Lister, $takes['Lister'], $takes['Caller']
          )
       ];
-      if ($Resources !== null && $Reader !== null) {
+      // (an extension owning URI prefixes makes them exist with empty lists)
+      if ($application || $Prefixes !== []) {
          $Methods['resources/list'] = static fn (array $params, mixed $context, null|array $meta): array => [
-            'resources' => self::invoke($Resources, $takes['Resources'], $meta, $context)
+            'resources' => $Resources !== null && $Reader !== null
+               ? self::invoke($Resources, $takes['Resources'], $meta, $context)
+               : []
          ];
          $Methods['resources/templates/list'] = static fn (array $params, mixed $context, null|array $meta): array => [
-            'resourceTemplates' => $Templates !== null ? self::invoke($Templates, $takes['Templates'], $meta, $context) : []
+            'resourceTemplates' => $Resources !== null && $Reader !== null && $Templates !== null
+               ? self::invoke($Templates, $takes['Templates'], $meta, $context)
+               : []
          ];
          $Methods['resources/read'] = fn (array $params, mixed $context, null|array $meta): array => $this->read(
-            $params, $context, $meta, $Reader, $takes['Reader']
+            $params, $context, $meta, $application ? $Reader : null, $takes['Reader']
          );
       }
       if ($Prompts !== null && $Prompter !== null) {
@@ -320,6 +461,14 @@ final class MCP
       }
       if ($stateless) {
          $Methods['server/discover'] = fn (array $params, mixed $context, null|array $meta): array => $this->discover($meta);
+      }
+      // ! The extension methods, each taking a stateless request's `_meta` when declared
+      foreach ($Owners as $method => $Owner) {
+         $Method = $Owner->Methods[$method];
+         $declared = self::inspect($Method, 2);
+         $Methods[$method] = static fn (array $params, mixed $context, null|array $meta): mixed => self::invoke(
+            $Method, $declared, $meta, $params, $context
+         );
       }
       // ! Each request answered in its era; an empty result is an object on the wire
       foreach ($Methods as $method => $Method) {
@@ -477,6 +626,48 @@ final class MCP
    }
 
    /**
+    * Where a prefix stops being compared without regard to letter case: after
+    * its authority (`scheme://authority`), or after its scheme when it has no
+    * `://`; 0 when it has neither.
+    */
+   private static function fold (string $prefix): int
+   {
+      // !
+      $separator = strpos($prefix, '://');
+
+      // ?: No authority: the scheme only
+      if ($separator === false) {
+         $colon = strpos($prefix, ':');
+
+         return $colon === false ? 0 : $colon;
+      }
+
+      // :
+      return $separator + 3 + strcspn($prefix, '/?#', $separator + 3);
+   }
+
+   /**
+    * Whether a URI falls under an owned prefix: its scheme and authority
+    * compared without regard to letter case (`SKILL://` is `skill://`), the
+    * rest of the prefix exactly.
+    */
+   private static function cover (string $prefix, string $URI): bool
+   {
+      // ?
+      $length = strlen($prefix);
+      if (strlen($URI) < $length) {
+         return false;
+      }
+
+      // !
+      $folded = self::fold($prefix);
+
+      // :
+      return strncasecmp($URI, $prefix, $folded) === 0
+         && substr($URI, $folded, $length - $folded) === substr($prefix, $folded);
+   }
+
+   /**
     * Call an application closure with its arguments — plus the request's
     * `_meta` when the request is stateless and the closure declares it.
     *
@@ -571,13 +762,23 @@ final class MCP
       // !
       $meta = $this->stateless && $method !== 'initialize' ? self::detect($params) : null;
 
+      $Owner = $this->Owners[$method] ?? null;
+
       // ?: A session request
       if ($meta === null) {
+         // ? An extension method or a resources method no one serves in this era
+         if (
+            ($Owner !== null && $Owner->legacy === false)
+            || ($Owner === null && $this->readable['session'] === false && str_starts_with($method, 'resources/'))
+         ) {
+            throw new Fault(JSON::METHOD_NOT_FOUND, 'Method not found');
+         }
+
          return self::shape($Method($params, $context, null));
       }
 
       // ? A method the stateless revision does not have
-      if (isset(self::METHODS[$method]) === false) {
+      if (isset(self::METHODS[$method]) === false && $Owner === null) {
          throw new Fault(JSON::METHOD_NOT_FOUND, 'Method not found');
       }
       // ? The request metadata
@@ -638,11 +839,15 @@ final class MCP
       if (array_key_exists('resultType', $result) === false) {
          $result = ['resultType' => 'complete'] + $result;
       }
-      else if (in_array($result['resultType'], ['complete', 'input_required'], true) === false) {
+      else if (in_array($result['resultType'], $this->types, true) === false) {
          throw new UnexpectedValueException("MCP: the {$method} result has an unknown resultType.");
       }
-      // ! The cache hints of a complete cacheable result
-      if (isset(self::CACHEABLE[$method]) && $result['resultType'] === 'complete') {
+      // ! The cache hints of a complete cacheable result (unless an extension set its own)
+      if (
+         isset(self::CACHEABLE[$method])
+         && $result['resultType'] === 'complete'
+         && array_key_exists('ttlMs', $result) === false
+      ) {
          $result['ttlMs'] = $this->TTL;
          $result['cacheScope'] = $this->scope;
       }
@@ -683,20 +888,31 @@ final class MCP
    }
 
    /**
-    * The capabilities this server declares, at `initialize` and at
-    * `server/discover`.
+    * The capabilities this server declares in an era: at `initialize` (the
+    * session revisions) and at `server/discover` (the stateless one) — the
+    * extensions among them only for those serving that era.
     *
     * @return array<string,mixed>
     */
-   private function advertise (): array
+   private function advertise (bool $stateless): array
    {
       // !
       $capabilities = ['tools' => ['listChanged' => false]];
-      if ($this->Resources !== null && $this->Reader !== null) {
+      if ($this->readable[$stateless ? 'stateless' : 'session']) {
          $capabilities['resources'] = ['listChanged' => false, 'subscribe' => false];
       }
       if ($this->Prompts !== null && $this->Prompter !== null) {
          $capabilities['prompts'] = ['listChanged' => false];
+      }
+      // ! The extensions: `{key: settings}`, empty settings as `{}`
+      $extensions = [];
+      foreach ($this->Extensions as $key => $Extension) {
+         if ($stateless || $Extension->legacy) {
+            $extensions[$key] = $Extension->settings === [] ? new stdClass : $Extension->settings;
+         }
+      }
+      if ($extensions !== []) {
+         $capabilities['extensions'] = $extensions;
       }
 
       // :
@@ -723,7 +939,7 @@ final class MCP
       // !
       $result = [
          'supportedVersions' => self::STATELESS,
-         'capabilities' => $this->advertise()
+         'capabilities' => $this->advertise(true)
       ];
       if ($this->instructions !== null) {
          $result['instructions'] = $this->instructions;
@@ -795,7 +1011,7 @@ final class MCP
 
       $result = [
          'protocolVersion' => $revision,
-         'capabilities' => $this->advertise(),
+         'capabilities' => $this->advertise(false),
          'serverInfo' => ['name' => $this->name, 'version' => $this->version]
       ];
       if ($this->instructions !== null) {
@@ -851,13 +1067,13 @@ final class MCP
     * @param array<int|string,mixed> $params
     * @param mixed $context This call's context.
     * @param null|array<int|string,mixed> $meta A stateless request's `_meta`.
-    * @param Closure $Reader `fn (string $URI, mixed $context): array`.
+    * @param null|Closure $Reader `fn (string $URI, mixed $context): array` — the application's, if any.
     *
     * @return array<string,mixed>
     *
     * @throws Fault
     */
-   private function read (array $params, mixed $context, null|array $meta, Closure $Reader, bool $declared): array
+   private function read (array $params, mixed $context, null|array $meta, null|Closure $Reader, bool $declared): array
    {
       // !
       $URI = $params['uri'] ?? null;
@@ -865,6 +1081,34 @@ final class MCP
       // ?
       if (is_string($URI) === false || $URI === '') {
          throw new Fault(JSON::INVALID_PARAMS, 'Invalid params: uri (string) is required');
+      }
+
+      // @@ A URI under a prefix an extension owns, in an era it serves: only that extension answers
+      foreach ($this->Extensions as $key => $Extension) {
+         if ($Extension->Reader === null || ($meta === null && $Extension->legacy === false)) {
+            continue;
+         }
+
+         foreach ($Extension->prefixes as $prefix) {
+            if (self::cover($prefix, $URI) === false) {
+               continue;
+            }
+
+            $contents = self::invoke($Extension->Reader, $this->signatures[$key], $meta, $URI, $context);
+            // ? Its own, not found
+            if ($contents === false) {
+               throw new Fault(self::RESOURCE_NOT_FOUND, 'Resource not found', ['uri' => $URI]);
+            }
+
+            // :
+            return $meta === null
+               ? ['contents' => $contents]
+               : ['contents' => $contents, 'ttlMs' => $Extension->TTL, 'cacheScope' => $Extension->scope];
+         }
+      }
+      // ? No application Reader: nothing else is served
+      if ($Reader === null) {
+         throw new Fault(self::RESOURCE_NOT_FOUND, 'Resource not found', ['uri' => $URI]);
       }
 
       // :
