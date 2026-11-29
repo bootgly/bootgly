@@ -369,7 +369,10 @@ final class MCP
          if ($sessionless && array_key_exists('mcp-session-id', $Request->headers)) {
             $fields = $Request->headers;
             unset($fields['mcp-session-id']);
+            // ! Carry the snapshot's cookie ledger to the parser `adopt()` rebuilds
+            $Bodies = $Request->Header->Cookies->Bodies;
             $Request->Header->adopt($fields);
+            $Request->Header->Cookies->Bodies = $Bodies;
          }
 
          $answer = $this->Server->handle($payload, $Request);

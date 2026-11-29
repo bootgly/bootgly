@@ -25,7 +25,8 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
 /**
  * No session on the sessionless path: an `Mcp-Session-Id` — a live session of
  * the caller's, another principal's or an unknown one — is ignored, never
- * echoed, never renewed, and never reaches the application's closures; no
+ * echoed, never renewed, and never reaches the application's closures — whose
+ * request keeps its cookie parser charged to the snapshot's ledger; no
  * session is minted. A session client that sends a
  * stateless header with a modern body is served sessionless (its session id
  * ignored): the one change a session client can observe. Its session stays
@@ -38,7 +39,7 @@ $Server = new RPC\MCP(
    Lister: static fn (mixed $context): array => [['name' => 'echo', 'inputSchema' => ['type' => 'object']]],
    Caller: static fn (string $name, array $arguments, mixed $context): array => [
       'content' => [['type' => 'text', 'text' => $context instanceof Request
-         ? (string) json_encode([$context->identity, $context->Header->get('Mcp-Session-Id')])
+         ? (string) json_encode([$context->identity, $context->Header->get('Mcp-Session-Id'), $context->Header->Cookies->Bodies !== null])
          : ''
       ]],
       'isError' => false
@@ -87,7 +88,7 @@ return new Test(
          $A['ignored'] = [
             [$Theirs['code'], $Theirs['json']['result']['content'][0]['text'] ?? null, isset($Theirs['headers']['mcp-session-id'])],
             [$Unknown['code'], $Unknown['json']['result']['content'][0]['text'] ?? null, isset($Unknown['headers']['mcp-session-id'])],
-            [$None['code'], isset($None['headers']['mcp-session-id'])],
+            [$None['code'], $None['json']['result']['content'][0]['text'] ?? null, isset($None['headers']['mcp-session-id'])],
             $Store->remain($key) <= 60,
             $Store->check("session:{$unknown}")
          ];
@@ -129,11 +130,11 @@ return new Test(
          ->assert();
 
       yield new Assertion(
-         description: 'its stateless header with a modern body is served sessionless: no session echoed, renewed or seen by the tool',
+         description: 'its stateless header with a modern body is served sessionless: no session echoed, renewed or seen by the tool (its cookies still charged)',
          fallback: "Failed — {$evidence}"
       )
          ->expect($A['mine'] ?? null)
-         ->to->be([200, '["alice",null]', 'complete', false, true])
+         ->to->be([200, '["alice",null,true]', 'complete', false, true])
          ->assert();
 
       yield new Assertion(
@@ -141,7 +142,7 @@ return new Test(
          fallback: "Failed — {$evidence}"
       )
          ->expect($A['ignored'] ?? null)
-         ->to->be([[200, '["bob",null]', false], [200, '["bob",null]', false], [200, false], true, false])
+         ->to->be([[200, '["bob",null,true]', false], [200, '["bob",null,true]', false], [200, '["bob",null,true]', false], true, false])
          ->assert();
 
       yield new Assertion(
