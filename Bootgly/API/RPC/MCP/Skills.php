@@ -777,12 +777,12 @@ final class Skills extends Extension
    /**
     * A code point as UTF-8.
     *
-    * @throws UnexpectedValueException A surrogate or a value past Unicode.
+    * @throws UnexpectedValueException A negative value, a surrogate or a value past Unicode.
     */
    private static function encode (int $code, string $key): string
    {
       // ?
-      if (($code >= 0xD800 && $code <= 0xDFFF) || $code > 0x10FFFF) {
+      if ($code < 0 || ($code >= 0xD800 && $code <= 0xDFFF) || $code > 0x10FFFF) {
          throw new UnexpectedValueException("the value of '{$key}' escapes a code point that is not a character");
       }
 
