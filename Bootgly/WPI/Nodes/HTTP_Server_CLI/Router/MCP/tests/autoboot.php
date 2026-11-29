@@ -113,5 +113,11 @@ return new Suite(
       //   which runs inline inside it; the identity shapes a session binds to
       '1.15-authentication_mode_in_front',
       '1.16-identity_shapes',
+      // The sessionless path of the stateless revision (core switch on)
+      '1.17-sessionless_flow',
+      '1.18-sessionless_headers',
+      '1.19-sessionless_status',
+      '1.20-sessionless_sessions',
+      '1.21-sessionless_cancellation',
    ]
 );

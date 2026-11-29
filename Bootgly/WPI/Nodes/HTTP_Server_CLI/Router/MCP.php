@@ -11,8 +11,12 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 
 
+use const JSON_ERROR_NONE;
+use const JSON_INVALID_UTF8_SUBSTITUTE;
 use const JSON_UNESCAPED_SLASHES;
 use function array_is_list;
+use function array_key_exists;
+use function base64_decode;
 use function bin2hex;
 use function constant;
 use function count;
@@ -24,18 +28,23 @@ use function hash;
 use function hash_equals;
 use function in_array;
 use function is_array;
+use function is_float;
 use function is_int;
 use function is_string;
 use function json_decode;
 use function json_encode;
+use function json_last_error;
 use function max;
 use function min;
 use function preg_match;
 use function random_bytes;
 use function rtrim;
 use function str_contains;
+use function str_ends_with;
+use function str_starts_with;
 use function strlen;
 use function strtolower;
+use function substr;
 use function time;
 use function trim;
 use Closure;
@@ -76,6 +85,35 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\SSE;
  *   otherwise) — the DNS-rebinding defence. A missing `Origin` is accepted:
  *   browsers always send it on `POST`/`DELETE`, and `GET` needs a session.
  *
+ * With the server core's stateless revision on (`new RPC\MCP(..., stateless: true)`),
+ * a `POST` that is not a lone `initialize` takes the **sessionless path** when
+ * its body names the revision (`params._meta` carries
+ * `io.modelcontextprotocol/protocolVersion`) or, sent without an
+ * `Mcp-Session-Id`, its `MCP-Protocol-Version` is not a session revision
+ * (`RPC\MCP::VERSIONS`). There no session is resumed, minted or renewed and an
+ * `Mcp-Session-Id` is ignored (and removed from the request the application's
+ * closures receive); before the call is dispatched, the headers must
+ * agree with the body — `MCP-Protocol-Version` (required, one of
+ * `RPC\MCP::STATELESS`, equal to the body's revision), `Mcp-Method` (= `method`)
+ * and, for `tools/call`, `prompts/get` and `resources/read`, `Mcp-Name`
+ * (= `params.name` / `params.uri`, plain or `=?base64?…?=`), each sent once —
+ * and the body's `_meta` must carry the client capabilities. A notification
+ * (`notifications/*`, no id) needs no header, but one it sends must agree the
+ * same way, and its `_meta` must name a stateless revision. A refusal is
+ * `400` with the request's id: `-32020` (header missing, repeated, malformed or
+ * mismatched), `-32022` (unsupported revision, with `data.supported` and
+ * `data.requested`), `-32602` (no revision or capabilities in `_meta`),
+ * `-32600` (not one request object, or an id-less message that is not a
+ * notification) or `-32700` (not JSON). The answer's status follows its error:
+ * `-32020`/`-32021`/`-32022` → `400`, `-32601` → `404`, any other answer `200`
+ * (an answer that is not `200` is always sent as `application/json`); a
+ * notification is `202`. `Mcp-Param-*` headers are never read: tools whose
+ * `inputSchema` uses `x-mcp-header` never reach a stateless client. A client
+ * that leaves before its call starts never runs it; a running call that awaits
+ * I/O is abandoned at that await (only its `finally` blocks run), and one that
+ * never awaits runs to its end; nothing is written after the client left.
+ * `GET` and `DELETE` serve session clients only.
+ *
  * Sessions live in an ABI `Cache` — a 1 MiB shared-memory segment of their
  * own by default (about 3,500 sessions) — so a session opened on one worker is resumed on any other. A
  * session no request has resumed yet expires within a minute, so unused
@@ -105,6 +143,18 @@ final class MCP
    private const int LEASE = 15;
    /** Seconds between two sweeps of a full session store, across workers. */
    private const int SWEEP = 5;
+   /** The request `_meta` key naming a stateless request's revision. */
+   private const string REVISION = 'io.modelcontextprotocol/protocolVersion';
+   /** The request `_meta` key carrying the client's capabilities. */
+   private const string CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
+   /**
+    * The methods whose `Mcp-Name` header mirrors a body field, by field.
+    *
+    * @var array<string,string>
+    */
+   private const array NAMES = ['tools/call' => 'name', 'prompts/get' => 'name', 'resources/read' => 'uri'];
+   /** A header value made of visible ASCII, spaces and tabs only. */
+   private const string VISIBLE = '/^[\x20-\x7E\t]*$/D';
 
    // * Config
    /** The MCP server core this endpoint drives. */
@@ -277,16 +327,51 @@ final class MCP
       if (strlen($payload) > $this->body) {
          return $this->refuse($Response, 413, 'Payload Too Large');
       }
-      $initializing = self::detect($payload);
+      // ! The body, decoded once — and only when its text can name
+      //   `initialize` or, the stateless revision on, that revision (literally
+      //   or through a `\u` escape)
+      $screened = str_contains($payload, 'initialize')
+         || str_contains($payload, '\\u')
+         || ($this->Server->stateless && str_contains($payload, 'protocolVersion'));
+      $request = $screened ? json_decode($payload, associative: true) : null;
+      $parsed = $screened && json_last_error() === JSON_ERROR_NONE;
+      $initializing = self::detect($request);
       $principal = $this->identify($Request);
 
+      // ! The era: with the core's stateless revision on, a request that
+      //   names it — in its body first, else by its version header when it
+      //   carries no session — takes the sessionless path
+      $sessionless = $initializing === false
+         && $this->Server->stateless
+         && (self::find($request) !== null || $this->select($Request));
+
+      // ? A sessionless request: its headers agree with its body
+      if ($sessionless) {
+         // ! A body the screen left undecoded (its version header chose the path)
+         if ($screened === false) {
+            $request = json_decode($payload, associative: true);
+            $parsed = json_last_error() === JSON_ERROR_NONE;
+         }
+
+         if ($this->inspect($Request, $Response, $request, $parsed) === false) {
+            return $Response;
+         }
+      }
       // ? Every request after `initialize` resumes its session
-      if ($initializing === false && $this->resume($Request, $Response, $principal) === null) {
+      else if ($initializing === false && $this->resume($Request, $Response, $principal) === null) {
          return $Response;
       }
 
       // !
-      $work = function (Response $Response, Request $Request) use ($payload, $initializing, $principal, $mode): void {
+      $work = function (Response $Response, Request $Request) use ($payload, $initializing, $sessionless, $principal, $mode): void {
+         // ! No session on the sessionless path: the closures never see a
+         //   client's `Mcp-Session-Id`, which nothing here validated
+         if ($sessionless && array_key_exists('mcp-session-id', $Request->headers)) {
+            $fields = $Request->headers;
+            unset($fields['mcp-session-id']);
+            $Request->Header->adopt($fields);
+         }
+
          $answer = $this->Server->handle($payload, $Request);
 
          // @ A successful `initialize` opens a session
@@ -313,8 +398,11 @@ final class MCP
             return;
          }
 
+         // ! The status of a sessionless answer follows its error
+         $status = $sessionless ? self::derive($answer) : 200;
+
          // ?: One event on a stream that ends with it
-         if ($mode === 'text/event-stream') {
+         if ($mode === 'text/event-stream' && $status === 200) {
             $SSE = $Response->SSE;
             $SSE->heartbeat = 0;
             $SSE->open();
@@ -325,6 +413,9 @@ final class MCP
          }
 
          // :
+         if ($status !== 200) {
+            $Response->code($status);
+         }
          $Response->Header->set('Content-Type', 'application/json');
          $Response->send($answer);
       };
@@ -516,6 +607,130 @@ final class MCP
 
       // :
       return $id;
+   }
+
+   /**
+    * Whether a `POST` whose body does not name the stateless revision takes
+    * the sessionless path all the same (the core's stateless revision on):
+    * sent without a session, its `MCP-Protocol-Version` is not a session
+    * revision.
+    */
+   private function select (Request $Request): bool
+   {
+      // !
+      $version = $Request->Header->get('MCP-Protocol-Version');
+
+      // :
+      return $version !== null
+         && $Request->Header->get('Mcp-Session-Id') === null
+         && in_array($version, RPC\MCP::VERSIONS, true) === false;
+   }
+
+   /**
+    * Check a sessionless request before its dispatch: one request object
+    * whose headers agree with its body and whose `_meta` names a stateless
+    * revision and the client capabilities — true when it may be dispatched,
+    * false once the refusal (`400`, with the request's id) was written. A
+    * notification (`notifications/*`, no id) needs no header, but a header it
+    * sends must agree with its body; any other message without an id is
+    * refused.
+    *
+    * @param mixed $request The decoded body.
+    * @param bool $parsed Whether the body decoded as JSON.
+    */
+   private function inspect (Request $Request, Response $Response, mixed $request, bool $parsed): bool
+   {
+      // ? Not JSON
+      if ($parsed === false) {
+         $this->refuse($Response, 400, 'Parse error', error: RPC\JSON::PARSE_ERROR);
+
+         return false;
+      }
+      // ? Not one request object (a batch included)
+      if (is_array($request) === false || ($request !== [] && array_is_list($request))) {
+         $this->refuse($Response, 400, 'Invalid Request: the body must be one JSON-RPC request', error: RPC\JSON::INVALID_REQUEST);
+
+         return false;
+      }
+
+      // !
+      $id = $request['id'] ?? null;
+      $id = is_int($id) || is_float($id) || is_string($id) ? $id : null;
+      $method = $request['method'] ?? null;
+      $notification = array_key_exists('id', $request) === false;
+      $Refuse = function (int $error, string $message, mixed $data = null) use ($Response, $id): bool {
+         $this->refuse($Response, 400, $message, error: $error, id: $id, data: $data);
+
+         return false;
+      };
+
+      // ? Without an id, only a notification
+      if ($notification && (is_string($method) === false || str_starts_with($method, 'notifications/') === false)) {
+         return $Refuse(RPC\JSON::INVALID_REQUEST, 'Invalid Request: a request without an id must be a notification');
+      }
+      // ? Each standard header once
+      $fields = $Request->headers;
+      foreach (['MCP-Protocol-Version', 'Mcp-Method', 'Mcp-Name'] as $name) {
+         if (is_array($fields[strtolower($name)] ?? null)) {
+            return $Refuse(RPC\MCP::HEADER_MISMATCH, "Header mismatch: {$name} is repeated");
+         }
+      }
+      // ? The revision: in the header (a request's is required), the same as
+      //   in the body, a stateless one
+      $version = $Request->Header->get('MCP-Protocol-Version');
+      if ($version === null && $notification === false) {
+         return $Refuse(RPC\MCP::HEADER_MISMATCH, 'Header mismatch: MCP-Protocol-Version is required');
+      }
+      if ($version !== null && preg_match(self::VISIBLE, $version) !== 1) {
+         return $Refuse(RPC\MCP::HEADER_MISMATCH, 'Header mismatch: MCP-Protocol-Version is malformed');
+      }
+      $meta = self::find($request);
+      if ($meta !== null && $version !== null && $meta[self::REVISION] !== $version) {
+         return $Refuse(RPC\MCP::HEADER_MISMATCH, 'Header mismatch: MCP-Protocol-Version does not match the request body');
+      }
+      $revision = $version ?? $meta[self::REVISION] ?? null;
+      if ($revision !== null && in_array($revision, RPC\MCP::STATELESS, true) === false) {
+         return $Refuse(RPC\MCP::UNSUPPORTED_VERSION, 'Unsupported protocol version', [
+            'supported' => RPC\MCP::STATELESS,
+            'requested' => $revision
+         ]);
+      }
+      // ? The request metadata
+      if ($meta === null) {
+         return $Refuse(RPC\JSON::INVALID_PARAMS, 'Invalid params: _meta io.modelcontextprotocol/protocolVersion is required');
+      }
+      $capabilities = $meta[self::CAPABILITIES] ?? null;
+      // (an empty JSON array decodes like `{}` and passes as no capabilities)
+      if (is_array($capabilities) === false || ($capabilities !== [] && array_is_list($capabilities))) {
+         return $Refuse(RPC\JSON::INVALID_PARAMS, 'Invalid params: _meta io.modelcontextprotocol/clientCapabilities (object) is required');
+      }
+      // ? The method (a request's header is required)
+      $header = $Request->Header->get('Mcp-Method');
+      if ($header === null && $notification === false) {
+         return $Refuse(RPC\MCP::HEADER_MISMATCH, 'Header mismatch: Mcp-Method is required');
+      }
+      if ($header !== null && (preg_match(self::VISIBLE, $header) !== 1 || $header !== $method)) {
+         return $Refuse(RPC\MCP::HEADER_MISMATCH, 'Header mismatch: Mcp-Method does not match the request body');
+      }
+      // ? The name, for the methods that mirror one (any other `Mcp-Name` is not compared)
+      $field = self::NAMES[$method] ?? null;
+      if ($field !== null) {
+         $header = $Request->Header->get('Mcp-Name');
+         if ($header === null) {
+            return $Refuse(RPC\MCP::HEADER_MISMATCH, 'Header mismatch: Mcp-Name is required');
+         }
+         $name = self::decode($header);
+         if ($name === false) {
+            return $Refuse(RPC\MCP::HEADER_MISMATCH, 'Header mismatch: Mcp-Name is malformed');
+         }
+         $params = $request['params'] ?? null;
+         if ($name !== (is_array($params) ? ($params[$field] ?? null) : null)) {
+            return $Refuse(RPC\MCP::HEADER_MISMATCH, 'Header mismatch: Mcp-Name does not match the request body');
+         }
+      }
+
+      // :
+      return true;
    }
 
    /**
@@ -729,40 +944,106 @@ final class MCP
    }
 
    /**
-    * Write a transport refusal: the status and a JSON-RPC error without id.
+    * Write a transport refusal: the status and a JSON-RPC error — the
+    * transport's own code without id, unless a sessionless refusal names its
+    * code, the request's id and the error data.
     *
     * @param array<string,string> $headers
     */
-   private function refuse (Response $Response, int $code, string $message, array $headers = []): Response
+   private function refuse (
+      Response $Response,
+      int $code,
+      string $message,
+      array $headers = [],
+      int $error = self::TRANSPORT_ERROR,
+      null|int|float|string $id = null,
+      mixed $data = null
+   ): Response
    {
       // @
       foreach ($headers as $name => $value) {
          $Response->Header->set($name, $value);
       }
       $Response->Header->set('Content-Type', 'application/json');
+      $Error = ['code' => $error, 'message' => $message];
+      if ($data !== null) {
+         $Error['data'] = $data;
+      }
 
       // :
       return $Response->code($code)->send((string) json_encode([
          'jsonrpc' => '2.0',
-         'id' => null,
-         'error' => ['code' => self::TRANSPORT_ERROR, 'message' => $message]
-      ], JSON_UNESCAPED_SLASHES));
+         'id' => $id,
+         'error' => $Error
+      ], JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE));
    }
 
    /**
-    * Whether a payload is one `initialize` request (a batch never is: the
-    * server core refuses `initialize` inside one).
+    * The status of a sessionless answer, from its error: `400` for a header
+    * mismatch, a missing client capability or an unsupported revision, `404`
+    * for an unknown method, `200` otherwise.
     */
-   private static function detect (string $payload): bool
+   private static function derive (string $answer): int
    {
-      // ? Cheap screen before decoding
-      if (str_contains($payload, 'initialize') === false && str_contains($payload, '\\u') === false) {
-         return false;
+      // ?: Cheap screen: no error object
+      if (str_contains($answer, '"error"') === false) {
+         return 200;
       }
 
       // !
-      $request = json_decode($payload, associative: true);
+      $decoded = json_decode($answer, associative: true);
+      $error = is_array($decoded) ? ($decoded['error'] ?? null) : null;
 
+      // :
+      return match (is_array($error) ? ($error['code'] ?? null) : null) {
+         RPC\MCP::HEADER_MISMATCH, RPC\MCP::MISSING_CAPABILITY, RPC\MCP::UNSUPPORTED_VERSION => 400,
+         RPC\JSON::METHOD_NOT_FOUND => 404,
+         default => 200
+      };
+   }
+
+   /**
+    * An `Mcp-Name` header value as the client meant it — plain, or decoded
+    * from the exact-case `=?base64?…?=` form — or false when it carries
+    * characters a header value may not, or invalid Base64.
+    */
+   private static function decode (string $value): false|string
+   {
+      // ? Visible ASCII, spaces and tabs only
+      if (preg_match(self::VISIBLE, $value) !== 1) {
+         return false;
+      }
+      // ?: Plain
+      if (strlen($value) < 11 || str_starts_with($value, '=?base64?') === false || str_ends_with($value, '?=') === false) {
+         return $value;
+      }
+
+      // :
+      return base64_decode(substr($value, 9, -2), true);
+   }
+
+   /**
+    * The `_meta` of a stateless request — a request object whose `params._meta`
+    * carries the revision key — or null.
+    *
+    * @return null|array<int|string,mixed>
+    */
+   private static function find (mixed $request): null|array
+   {
+      // !
+      $params = is_array($request) ? ($request['params'] ?? null) : null;
+      $meta = is_array($params) ? ($params['_meta'] ?? null) : null;
+
+      // :
+      return is_array($meta) && array_key_exists(self::REVISION, $meta) ? $meta : null;
+   }
+
+   /**
+    * Whether a decoded body is one `initialize` request (a batch never is:
+    * the server core refuses `initialize` inside one).
+    */
+   private static function detect (mixed $request): bool
+   {
       // :
       return is_array($request)
          && array_is_list($request) === false
