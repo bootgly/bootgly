@@ -104,13 +104,13 @@ return new Test(
       // @ No property holds a negotiated revision
       yield assert(
          assertion: array_map(static fn (ReflectionProperty $Property): string => $Property->name, $Class->getProperties())
-            === ['name', 'version', 'instructions', 'Caller', 'Resources', 'Reader', 'Prompts', 'Prompter', 'Initializer', 'JSON'],
+            === ['name', 'version', 'instructions', 'stateless', 'TTL', 'scope', 'Caller', 'Resources', 'Reader', 'Prompts', 'Prompter', 'Initializer', 'Reporter', 'JSON'],
          description: 'MCP declares exactly its config, its closures and the dispatcher — no revision property'
       );
       yield assert(
          assertion: array_map(static fn (ReflectionProperty $Property): string => $Property->name, $Class->getProperties(ReflectionProperty::IS_PUBLIC))
-            === ['name', 'version', 'instructions', 'JSON'],
-         description: 'the public surface is name, version, instructions and JSON'
+            === ['name', 'version', 'instructions', 'stateless', 'TTL', 'scope', 'JSON'],
+         description: 'the public surface is name, version, instructions, the stateless switch, the cache hints and JSON'
       );
       yield assert(
          assertion: $Class->getProperties(ReflectionProperty::IS_STATIC) === [],

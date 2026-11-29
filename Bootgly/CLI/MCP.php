@@ -87,6 +87,13 @@ use Bootgly\API\RPC;
  * The process serves one client, so the loop blocks on stdin; `context`
  * (who the client is — read from the environment, for instance) reaches
  * every application closure of the server core as its `$context`.
+ *
+ * Both MCP eras ride the same lines: a session client opens with
+ * `initialize`; with the core's `stateless` switch on, a stateless client
+ * probes with `server/discover` and sends every request with its `_meta`
+ * — the core picks the era per request, the transport adds nothing. With
+ * the switch off, the probe answers Method not found and a dual-era client
+ * falls back to `initialize`.
  */
 final class MCP
 {

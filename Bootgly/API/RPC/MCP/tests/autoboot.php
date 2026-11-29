@@ -36,5 +36,11 @@ return new Suite(
       '1.10-mcp-context',
       '1.11-mcp-fibers',
       '1.12-mcp-batch-screen',
+      '1.13-mcp-stateless-switch',
+      '1.14-mcp-stateless-meta',
+      '1.15-mcp-stateless-results',
+      '1.16-mcp-stateless-batch',
+      '1.17-mcp-stateless-metadata',
+      '1.18-mcp-stateless-headers',
    ]
 );

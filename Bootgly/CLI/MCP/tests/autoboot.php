@@ -31,5 +31,6 @@ return new Suite(
       '1.4-mcp-stdio-construction',
       '1.5-mcp-stdio-leaks',
       '1.6-mcp-stdio-loggers',
+      '1.7-mcp-stdio-stateless',
    ]
 );
