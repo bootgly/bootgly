@@ -12,6 +12,7 @@ namespace Bootgly\WPI\Nodes\MCP_Client_CLI\tests;
 
 
 use function array_map;
+use function array_slice;
 use function json_encode;
 use Generator;
 use Throwable;
@@ -87,7 +88,8 @@ return new Test(
                Fake::trace($Requests),
                $raised,
                array_map(static fn (array $Request): null|string => $Request['headers']['authorization'] ?? null, $Requests),
-               array_map(static fn (array $Request): string => $Request['target'], $Requests)
+               array_map(static fn (array $Request): string => $Request['target'], $Requests),
+               array_map(static fn (array $Request): array => [$Request['headers']['mcp-session-id'] ?? null, $Request['headers']['mcp-protocol-version'] ?? null], $Requests)
             ];
          };
 
@@ -104,6 +106,9 @@ return new Test(
          $A['503 on a call'] = $Run([Fake::refuse(404, -32601, 'Method not found'), $initialize('s'), $accepted, ['status' => 503, 'headers' => [], 'body' => '']]);
          $A['307 on a call'] = $Run([Fake::refuse(404, -32601, 'Method not found'), $initialize('s'), $accepted, ['status' => 307, 'headers' => ['Location' => '/elsewhere'], 'body' => '']]);
          $A['a refused session id'] = $Run([Fake::refuse(404, -32601, 'Method not found'), $initialize('bad session'), $ok], close: true);
+         $deleted = ['status' => 200, 'headers' => [], 'body' => ''];
+         $A['a refused revision'] = $Run([Fake::refuse(404, -32601, 'Method not found'), Fake::answer('{"protocolVersion":"1999-01-01","capabilities":{"tools":{}}}', headers: ['Mcp-Session-Id' => 's-old']), $deleted]);
+         $A['no tools'] = $Run([Fake::refuse(404, -32601, 'Method not found'), Fake::answer('{"protocolVersion":"2025-06-18","capabilities":{}}', headers: ['Mcp-Session-Id' => 's-bare']), $deleted]);
          $A['307 on the DELETE'] = $Run([Fake::refuse(404, -32601, 'Method not found'), $initialize('s'), $accepted, $ok, ['status' => 307, 'headers' => ['Location' => '/elsewhere'], 'body' => '']], close: true);
       }
       catch (Throwable $Throwable) {
@@ -129,7 +134,7 @@ return new Test(
          '200 + -32601: legacy' => [$A['200 + -32601'] ?? null, $legacy],
          '400 + -32602: legacy' => [$A['400 + -32602'] ?? null, $legacy],
          '401: an Authentication failure with the challenge, no fallback' => [
-            $A['401'] ?? null,
+            array_slice($A['401'] ?? [], 0, 4),
             [['server/discover'], [['Authentication', 401, 'Bearer resource_metadata="https://rs.example/m"']], ['Bearer tok-1'], ['/mcp']]
          ],
          '503 on the probe: a Transport failure; the next client probes again' => [
@@ -153,12 +158,20 @@ return new Test(
             [$legacy, [['Transport', 503, null]]]
          ],
          '307 on a call: not followed, the token sent once per request' => [
-            $A['307 on a call'] ?? null,
+            array_slice($A['307 on a call'] ?? [], 0, 4),
             [$legacy, [['Protocol', 307, null]], ['Bearer tok-1', 'Bearer tok-2', 'Bearer tok-3', 'Bearer tok-4'], ['/mcp', '/mcp', '/mcp', '/mcp']]
          ],
          'a refused session id: never sent back (no DELETE)' => [
             [$A['a refused session id'][0] ?? null, $A['a refused session id'][1][0][0] ?? null],
             [['server/discover', 'initialize'], 'Protocol']
+         ],
+         'a revision refused: the session it opened ended (DELETE under the revision asked for)' => [
+            [$A['a refused revision'][0] ?? null, $A['a refused revision'][1][0][0] ?? null, $A['a refused revision'][4][2] ?? null],
+            [['server/discover', 'initialize', 'DELETE'], 'Version', ['s-old', '2025-11-25']]
+         ],
+         'no tools offered: the session it opened ended (DELETE under the revision agreed)' => [
+            [$A['no tools'][0] ?? null, $A['no tools'][1][0][0] ?? null, $A['no tools'][4][2] ?? null],
+            [['server/discover', 'initialize', 'DELETE'], 'Protocol', ['s-bare', '2025-06-18']]
          ],
          '307 on the DELETE: not followed' => [
             [$A['307 on the DELETE'][0] ?? null, $A['307 on the DELETE'][1] ?? null, $A['307 on the DELETE'][3] ?? null],

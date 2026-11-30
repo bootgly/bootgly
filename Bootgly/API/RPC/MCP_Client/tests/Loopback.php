@@ -17,6 +17,7 @@ use function is_string;
 use function json_decode;
 use function json_encode;
 use Closure;
+use SensitiveParameter;
 
 use Bootgly\API\RPC\MCP;
 use Bootgly\API\RPC\MCP_Client\Exchange;
@@ -44,6 +45,8 @@ final class Loopback extends Transport
    /** @var array<int,Exchange> */
    public array $Exchanges = [];
    public int $closes = 0;
+   /** @var array<int,array{string,string}> The sessions ended, with the revision named. */
+   public array $ends = [];
 
 
    public function __construct (null|MCP $Server = null, string $peer = '', bool $HTTP = false, null|Closure $Script = null)
@@ -85,6 +88,11 @@ final class Loopback extends Transport
    public function close (): void
    {
       $this->closes++;
+   }
+
+   public function end (#[SensitiveParameter] string $session, string $revision): void
+   {
+      $this->ends[] = [$session, $revision];
    }
 
    /**

@@ -281,6 +281,31 @@ final class MCP_Client_CLI extends Transport
    }
 
    /**
+    * End a legacy session with its `DELETE` (best effort: a `405` or a
+    * failure is ignored) — one the client refused before using it, or the
+    * one `close()` ends.
+    *
+    * @param string $session The `Mcp-Session-Id` to end.
+    * @param string $revision The protocol revision the `DELETE` names; empty for none.
+    */
+   public function end (#[SensitiveParameter] string $session, string $revision): void
+   {
+      // !
+      $headers = ['Mcp-Session-Id' => $session];
+      if ($revision !== '') {
+         $headers['MCP-Protocol-Version'] = $revision;
+      }
+
+      // @
+      try {
+         $this->request('DELETE', $headers, null, null);
+      }
+      catch (Throwable) {
+         // ! Best effort
+      }
+   }
+
+   /**
     * End the legacy session with a `DELETE` (best effort: a `405` or a
     * failure is ignored) and close the connections.
     */
@@ -289,15 +314,8 @@ final class MCP_Client_CLI extends Transport
       // @
       try {
          if ($this->session !== null) {
-            $headers = ['Mcp-Session-Id' => $this->session];
-            if ($this->revision !== '') {
-               $headers['MCP-Protocol-Version'] = $this->revision;
-            }
-            $this->request('DELETE', $headers, null, null);
+            $this->end($this->session, $this->revision);
          }
-      }
-      catch (Throwable) {
-         // ! Best effort
       }
       finally {
          $this->session = null;

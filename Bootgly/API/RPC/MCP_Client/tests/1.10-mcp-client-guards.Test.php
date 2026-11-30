@@ -156,6 +156,35 @@ return new Test(
             . json_encode([$VersionTrace, $BareTrace, $LimitedTrace]) . ')'
       );
 
+      // @ A session opened by an initialize the client refuses is ended
+      $Ends = [];
+      foreach ([
+         'revision' => ['protocolVersion' => '1999-01-01', 'capabilities' => ['tools' => new stdClass]],
+         'tools' => ['protocolVersion' => '2025-06-18', 'capabilities' => new stdClass]
+      ] as $case => $result) {
+         foreach (['s-open', 'bad session', null] as $session) {
+            $Refusing = new Loopback(null, '', true, static fn (Exchange $Exchange, array $message): null|Reply => match ($message['method'] ?? '') {
+               'server/discover' => Loopback::refuse($message, -32601, 'Method not found', status: 404),
+               'initialize' => Loopback::answer($message, $result, 200, $session),
+               default => Loopback::answer($message, [], 200)
+            });
+            $Catch(static fn () => (new MCP_Client($Refusing, 'App', '1'))->call('x'));
+            $Ends["{$case}:" . ($session ?? 'none')] = $Refusing->ends;
+         }
+      }
+      yield assert(
+         assertion: $Ends === [
+            'revision:s-open' => [['s-open', '2025-11-25']],
+            'revision:bad session' => [],
+            'revision:none' => [],
+            'tools:s-open' => [['s-open', '2025-06-18']],
+            'tools:bad session' => [],
+            'tools:none' => []
+         ],
+         description: 'a valid session opened by a refused initialize is ended (an unknown revision: under the one asked; no tools: under the one agreed); an invalid one is never sent ('
+            . json_encode($Ends) . ')'
+      );
+
       // @ A client is never copied
       $Cloned = $Catch(static fn () => clone new MCP_Client(new Loopback, 'App', '1'));
       yield assert(

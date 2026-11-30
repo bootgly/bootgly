@@ -42,6 +42,7 @@ use Closure;
 use InvalidArgumentException;
 use JsonException;
 use LogicException;
+use SensitiveParameter;
 use stdClass;
 use Throwable;
 use WeakMap;
@@ -108,6 +109,8 @@ final class MCP_Client
    private const string CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
    /** The request `_meta` key carrying the client's identity. */
    private const string INFO = 'io.modelcontextprotocol/clientInfo';
+   /** A valid `Mcp-Session-Id`: visible ASCII, at most 256 bytes. */
+   private const string SESSION = '/^[\x21-\x7E]{1,256}$/D';
    /** The flags every message is encoded with. */
    private const int ENCODING = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR;
 
@@ -1009,8 +1012,10 @@ final class MCP_Client
       $agreed = $result['protocolVersion'] ?? null;
       $capabilities = $result['capabilities'] ?? null;
 
-      // ? A revision this client does not speak
+      // ? A revision this client does not speak: the session it opened ends
+      //   under the revision asked for
       if (is_string($agreed) === false || in_array($agreed, MCP::VERSIONS, true) === false) {
+         $this->abandon($Reply->session, $revision);
          $this->drop();
 
          $named = is_string($agreed) ? $agreed : '?';
@@ -1019,13 +1024,14 @@ final class MCP_Client
       }
       // ? No tools offered: no tools request is ever sent
       if (is_array($capabilities) === false || isset($capabilities['tools']) === false) {
+         $this->abandon($Reply->session, $agreed);
          $this->drop();
 
          throw new Failure(Kinds::Protocol, 'MCP client: the server offers no tools.');
       }
       // ? The session id: visible ASCII, bounded
       $session = $Reply->session;
-      if ($session !== null && preg_match('/^[\x21-\x7E]{1,256}$/D', $session) !== 1) {
+      if ($session !== null && preg_match(self::SESSION, $session) !== 1) {
          $this->drop();
 
          throw new Failure(Kinds::Protocol, 'MCP client: the server sent an invalid Mcp-Session-Id.');
@@ -1383,6 +1389,27 @@ final class MCP_Client
       $this->revision = null;
       $this->session = null;
       $this->opened = false;
+   }
+
+   /**
+    * End a session the server opened in an `initialize` answer the client
+    * refuses (best effort): the transport sends its `DELETE`. An id that is
+    * not a valid `Mcp-Session-Id` is never sent.
+    */
+   private function abandon (#[SensitiveParameter] null|string $session, string $revision): void
+   {
+      // ?
+      if ($session === null || preg_match(self::SESSION, $session) !== 1) {
+         return;
+      }
+
+      // @
+      try {
+         $this->Transport->end($session, $revision);
+      }
+      catch (Throwable) {
+         // ! Best effort: the refusal is what the caller sees
+      }
    }
 
    /**

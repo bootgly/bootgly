@@ -19,6 +19,7 @@ use function strpos;
 use function substr_count;
 use JsonException;
 use LogicException;
+use SensitiveParameter;
 
 use Bootgly\API\RPC\MCP_Client\Failure\Kinds;
 
@@ -32,8 +33,8 @@ use Bootgly\API\RPC\MCP_Client\Failure\Kinds;
  * The shipped transports are the supported ones: Streamable HTTP
  * (`WPI\Nodes\MCP_Client_CLI`) and stdio (`CLI\MCP\Client`). An application
  * transport extends this class at its own risk. Later members (a streamed
- * read, a listening stream) arrive with default bodies that throw, never as
- * new abstract methods within 1.x.
+ * read, a listening stream) arrive with default bodies (that throw, or do
+ * nothing, as `end()` does), never as new abstract methods within 1.x.
  */
 abstract class Transport
 {
@@ -155,6 +156,21 @@ abstract class Transport
    public function prepare (): void
    {
       // (nothing to get ready)
+   }
+
+   /**
+    * End a legacy session the client was handed but refused before using it
+    * — an `initialize` answer naming a revision it does not speak, or
+    * offering no tools: the HTTP transport sends that session's `DELETE`,
+    * best effort, so the server does not keep it until it expires. Nothing
+    * by default (stdio has no sessions).
+    *
+    * @param string $session The `Mcp-Session-Id` the server sent (visible ASCII, at most 256 bytes: checked by the client).
+    * @param string $revision The protocol revision the `DELETE` names (one this client speaks).
+    */
+   public function end (#[SensitiveParameter] string $session, string $revision): void
+   {
+      // (no session to end)
    }
 
    /**
