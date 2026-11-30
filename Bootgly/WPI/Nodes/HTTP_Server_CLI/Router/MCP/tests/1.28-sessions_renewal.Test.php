@@ -62,6 +62,18 @@ return new Test(
       try {
          $A = [];
 
+         // ! The two legs use two stores (two indexes), so they overlap: the
+         //   stream leg's 22 s run while the request leg keeps its session up
+         // @ Kept alive only by its open stream for 22 s — past the index's first 20 s
+         $streamed = $Open('streams');
+         $Socket = stream_socket_client("tcp://{$hostPort}", $code, $message, 5);
+         if ($Socket === false) {
+            throw new RuntimeException("connect failed: {$code} {$message}");
+         }
+         fwrite($Socket, "GET /mcp HTTP/1.1\r\nHost: localhost\r\nX-Bootgly-Test: {$testIndex}\r\nX-Route: streams\r\nX-User: alice\r\nAccept: text/event-stream\r\nMcp-Session-Id: {$streamed}\r\n\r\n");
+         stream_set_blocking($Socket, false);
+         $opened = microtime(true);
+
          // @ Kept alive by requests for 9 s — past the index's first 7 s
          $kept = $Open('requests');
          $alive = [];
@@ -74,15 +86,11 @@ return new Test(
          //   only the index decides the next 404
          $A['requests'] = [array_values(array_unique($alive)), $Use('requests', $kept), $Use('requests', $newer)];
 
-         // @ Kept alive only by its open stream for 22 s — past the index's first 20 s
-         $streamed = $Open('streams');
-         $Socket = stream_socket_client("tcp://{$hostPort}", $code, $message, 5);
-         if ($Socket === false) {
-            throw new RuntimeException("connect failed: {$code} {$message}");
+         // @ The rest of the stream leg's 22 s
+         $left = 22.0 - (microtime(true) - $opened);
+         if ($left > 0) {
+            usleep((int) ($left * 1_000_000));
          }
-         fwrite($Socket, "GET /mcp HTTP/1.1\r\nHost: localhost\r\nX-Bootgly-Test: {$testIndex}\r\nX-Route: streams\r\nX-User: alice\r\nAccept: text/event-stream\r\nMcp-Session-Id: {$streamed}\r\n\r\n");
-         stream_set_blocking($Socket, false);
-         usleep(22_000_000);
          $newest = $Open('streams');
          $A['streams'] = [$Use('streams', $streamed), $Use('streams', $newest)];
 
