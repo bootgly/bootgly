@@ -107,6 +107,10 @@ class RateLimit implements Middleware
     * @param null|Clock|Closure $clock The clock windows are counted on (the
     *    system Clock when null). A closure returning a Unix timestamp is
     *    deprecated since 1.1.0 (removed in 2.0.0): pass a Clock.
+    * @param int $window The counting window in seconds, at least 1 (also the
+    *    counters' TTL: a window below 1 would keep them forever).
+    *
+    * @throws InvalidArgumentException When `$window` is below 1.
     */
    public function __construct (
       int $limit = 60,
@@ -122,6 +126,11 @@ class RateLimit implements Middleware
       null|string $globalScope = null
    )
    {
+      // ?
+      if ($window < 1) {
+         throw new InvalidArgumentException("RateLimit: window must be at least 1 second ({$window} given).");
+      }
+
       // * Config
       $this->limit = $limit;
       $this->window = $window;

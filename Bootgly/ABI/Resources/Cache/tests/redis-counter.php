@@ -187,9 +187,10 @@ pcntl_waitpid($PID, $status);
 $remain = $Cache->remain('a');
 $legs['A'] = $remain > 0 && $remain <= 60;
 
-// @ O) An expiry the server refuses leaves no count behind
+// @ O) An expiry the server refuses leaves no count behind (the facade saturates a TTL at
+//   Cache::HORIZON, which Redis accepts: only the driver can still send one it refuses)
 try {
-   $Cache->increment('o', 1, 9_300_000_000_000_000);
+   $Cache->Driver->increment("{$prefix}o", 1, 9_300_000_000_000_000);
    $thrown = false;
 }
 catch (Throwable) {
@@ -219,15 +220,21 @@ catch (Throwable) {
    $legs['P'] = false;
 }
 
-// @ Z) A TTL of 0 or less keeps a plain counter without expiry
+// @ Z) A TTL of 0 keeps a plain counter without expiry; a negative one is refused and
+//   counts nothing
 try {
    $legs['Z'] = $Cache->increment('z0', 1, 0) === 1
-      && $Cache->increment('zn', 1, -5) === 1
-      && $Cache->remain('z0') === -1
-      && $Cache->remain('zn') === -1;
+      && $Cache->remain('z0') === -1;
 }
 catch (Throwable) {
    $legs['Z'] = false;
+}
+try {
+   $Cache->increment('zn', 1, -5);
+   $legs['Z'] = false;
+}
+catch (InvalidArgumentException) {
+   $legs['Z'] = $legs['Z'] && $Cache->remain('zn') === -2;
 }
 
 // @ N) A value that is not a counter raises, with and without a TTL

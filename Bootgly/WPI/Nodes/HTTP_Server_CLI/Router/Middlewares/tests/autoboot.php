@@ -51,5 +51,7 @@ return new Suite(
       '9.3-csrf_trace_redaction',
       // # 1.4.0: the deferring mode of Authentication (synchronous half)
       '11.6-authentication_deferred_mode',
+      // # 1.4.0: a window below 1 second is refused at construction
+      '2.6-rate_limit_window_floor',
    ]
 );

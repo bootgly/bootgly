@@ -13,6 +13,8 @@ namespace Bootgly\ABI\Resources;
 
 use function spl_object_id;
 use Closure;
+use InvalidArgumentException;
+use RuntimeException;
 use SensitiveParameter;
 
 use Bootgly\ABI\Events\Emitter;
@@ -31,6 +33,17 @@ use Bootgly\ABI\Resources\Cache\Events;
  */
 class Cache
 {
+   /**
+    * The longest TTL a write applies, in seconds: `2^31 - 1`, about 68 years.
+    *
+    * A larger TTL saturates here, the largest every driver keeps as a deadline: APCu
+    * truncates a TTL to 32 signed bits (`2^31` expires at once, `2^32 + 5` lives 5 s), the
+    * Shared driver's `now + TTL` overflows past `PHP_INT_MAX - now` to a float it stores as
+    * "no expiry", the File driver throws a `TypeError` there, and Redis refuses an `EX`
+    * whose milliseconds overflow its clock.
+    */
+   public const int HORIZON = 2_147_483_647;
+
    // * Config
    public Config $Config;
 
@@ -85,30 +98,47 @@ class Cache
    }
 
    /**
+    * Store a value under a key, replacing any entry it held.
+    *
+    * @param int $TTL Seconds the entry lives; `0` applies `Config->TTL`, where `0` means it never
+    *    expires. A TTL past `HORIZON` saturates there.
+    *
+    * @throws InvalidArgumentException When `$TTL` is negative.
+    * @throws RuntimeException When the driver's backend fails.
     * @param array<int,string> $tags
     */
    public function store (string $key, mixed $value, int $TTL = 0, array $tags = []): bool
    {
-      if ($TTL === 0) {
-         $TTL = $this->Config->TTL;
-      }
+      $TTL = $this->derive($TTL);
 
       return $this->Driver->store("{$this->prefix}{$key}", $value, $TTL, $tags);
    }
 
    /**
+    * Store a value under a key only if no live entry holds it.
+    *
+    * @param int $TTL Seconds the entry lives; `0` applies `Config->TTL`, where `0` means it never
+    *    expires. A TTL past `HORIZON` saturates there.
+    *
+    * @throws InvalidArgumentException When `$TTL` is negative.
+    * @throws RuntimeException When the driver's backend fails.
     * @param array<int,string> $tags
     */
    public function create (string $key, mixed $value, int $TTL = 0, array $tags = []): bool
    {
-      if ($TTL === 0) {
-         $TTL = $this->Config->TTL;
-      }
+      $TTL = $this->derive($TTL);
 
       return $this->Driver->create("{$this->prefix}{$key}", $value, $TTL, $tags);
    }
 
    /**
+    * Replace a key's value only if it still holds `$expected` (compare-and-swap).
+    *
+    * @param int $TTL Seconds the entry lives; `0` applies `Config->TTL`, where `0` means it never
+    *    expires. A TTL past `HORIZON` saturates there.
+    *
+    * @throws InvalidArgumentException When `$TTL` is negative.
+    * @throws RuntimeException When the driver's backend fails.
     * @param array<int,string> $tags
     */
    public function swap (
@@ -119,9 +149,7 @@ class Cache
       array $tags = [],
    ): bool
    {
-      if ($TTL === 0) {
-         $TTL = $this->Config->TTL;
-      }
+      $TTL = $this->derive($TTL);
 
       return $this->Driver->swap(
          "{$this->prefix}{$key}",
@@ -137,10 +165,23 @@ class Cache
       return $this->Driver->evict("{$this->prefix}{$key}", $expected);
    }
 
+   /**
+    * Give a live entry a new lifetime from now, keeping its value.
+    *
+    * @param int $TTL Seconds the entry lives from now; `0` applies `Config->TTL`. Renewing slides a
+    *    deadline, so the TTL it ends with must be above `0`: an entry meant to never expire is
+    *    written with `store()`. A TTL past `HORIZON` saturates there.
+    *
+    * @throws InvalidArgumentException When `$TTL` is negative, or `0` while `Config->TTL` is `0`.
+    * @throws RuntimeException When the driver's backend fails.
+    */
    public function renew (string $key, int $TTL = 0): bool
    {
+      $TTL = $this->derive($TTL);
       if ($TTL === 0) {
-         $TTL = $this->Config->TTL;
+         throw new InvalidArgumentException(
+            'Cache: renew() needs a TTL above 0 (Config->TTL is 0); store() writes an entry that never expires.'
+         );
       }
 
       return $this->Driver->renew("{$this->prefix}{$key}", $TTL);
@@ -168,20 +209,34 @@ class Cache
       return $this->Driver->check("{$this->prefix}{$key}");
    }
 
+   /**
+    * Add to a counter, creating it at `$by` when absent.
+    *
+    * @param int $TTL Seconds the entry lives; `0` applies `Config->TTL`, where `0` means it never
+    *    expires. A TTL past `HORIZON` saturates there.
+    *
+    * @throws InvalidArgumentException When `$TTL` is negative.
+    * @throws RuntimeException When the driver's backend fails.
+    */
    public function increment (string $key, int $by = 1, int $TTL = 0): int
    {
-      if ($TTL === 0) {
-         $TTL = $this->Config->TTL;
-      }
+      $TTL = $this->derive($TTL);
 
       return $this->Driver->increment("{$this->prefix}{$key}", $by, $TTL);
    }
 
+   /**
+    * Subtract from a counter, creating it at `-$by` when absent.
+    *
+    * @param int $TTL Seconds the entry lives; `0` applies `Config->TTL`, where `0` means it never
+    *    expires. A TTL past `HORIZON` saturates there.
+    *
+    * @throws InvalidArgumentException When `$TTL` is negative.
+    * @throws RuntimeException When the driver's backend fails.
+    */
    public function decrement (string $key, int $by = 1, int $TTL = 0): int
    {
-      if ($TTL === 0) {
-         $TTL = $this->Config->TTL;
-      }
+      $TTL = $this->derive($TTL);
 
       return $this->Driver->decrement("{$this->prefix}{$key}", $by, $TTL);
    }
@@ -213,10 +268,17 @@ class Cache
     * value read before it. Values a concurrent invalidation must win bind
     * themselves to a generation key read before the compute instead.
     *
+    * @param int $TTL Seconds the computed entry lives; `0` applies `Config->TTL` (see `store()`).
     * @param array<int,string> $tags
+    *
+    * @throws InvalidArgumentException When `$TTL` is negative (before the compute runs).
+    * @throws RuntimeException When the driver's backend fails.
     */
    public function resolve (string $key, int $TTL, Closure $compute, array $tags = []): mixed
    {
+      // ?
+      $TTL = $this->derive($TTL);
+
       // ?: Cache hit (null means miss — see docblock)
       $value = $this->fetch($key);
       if ($value !== null) {
@@ -229,5 +291,25 @@ class Cache
 
       // :
       return $value;
+   }
+
+   /**
+    * The TTL a write applies: `0` takes `Config->TTL`; one past `HORIZON` saturates there; a
+    * negative one is refused, never read as "no expiry" (a TTL computed from a deadline already
+    * past).
+    */
+   private function derive (int $TTL): int
+   {
+      // ?
+      if ($TTL < 0) {
+         throw new InvalidArgumentException("Cache: a TTL must not be negative ({$TTL} given).");
+      }
+
+      if ($TTL === 0) {
+         $TTL = $this->Config->TTL;
+      }
+
+      // :
+      return $TTL > self::HORIZON ? self::HORIZON : $TTL;
    }
 }

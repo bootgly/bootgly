@@ -107,7 +107,7 @@ return new Test(
          );
          yield assert(
             assertion: ($legs['Z'] ?? false) === true,
-            description: "[{$lane}] a TTL of 0 or less keeps a plain counter without expiry"
+            description: "[{$lane}] a TTL of 0 keeps a plain counter without expiry; a negative one is refused and counts nothing"
          );
          yield assert(
             assertion: ($legs['N'] ?? false) === true,

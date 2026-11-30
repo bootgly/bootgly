@@ -60,5 +60,7 @@ return new Suite(
       '7.5-security-dump-redaction',
       '7.6-security-config-trace',
       '7.7-security-redis-auth-trace',
+      // # 1.4.0: a negative TTL and a renew() to no expiry are refused; a huge TTL saturates
+      '1.14-ttl-contract',
    ]
 );

@@ -35,5 +35,7 @@ return new Suite(
       // # 1.4.0: secrets stay out of debug dumps and exception traces
       '6.1-session_dump_redaction',
       '6.2-session_trace_redaction',
+      // # 1.4.0: the Cache handler refuses a lifetime below 1 second
+      '7.1-cache-handler-lifetime_floor',
    ]
 );

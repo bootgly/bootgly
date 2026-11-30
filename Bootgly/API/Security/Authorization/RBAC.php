@@ -27,6 +27,7 @@ use function is_numeric;
 use function is_string;
 use function random_bytes;
 use function realpath;
+use InvalidArgumentException;
 use RuntimeException;
 use stdClass;
 use WeakMap;
@@ -135,6 +136,10 @@ class RBAC
     *    resolver of one permission set: it replaces the connection part of
     *    the realm, and the table names still apply (default: derived from
     *    the connection).
+    * @param int $lifetime Cached permission-list TTL in seconds; `0` keeps
+    *    the Cache's own `TTL` (no expiry by default).
+    *
+    * @throws InvalidArgumentException When `$lifetime` is negative.
     */
    public function __construct (
       SQLDatabase|Transaction $Database,
@@ -147,6 +152,11 @@ class RBAC
       null|string $realm = null
    )
    {
+      // ?
+      if ($lifetime < 0) {
+         throw new InvalidArgumentException("RBAC: lifetime must not be negative ({$lifetime} given).");
+      }
+
       // * Config
       $this->Database = $Database;
       $this->roles = $roles;

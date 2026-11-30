@@ -203,7 +203,7 @@ class Cache implements Committing
       $record = $this->seal($sessionData, $sessionId, $revision);
 
       // @ TTL = session lifetime — the backend expires the entry natively
-      return $this->Cache->store($sessionId, $record, Session::$lifetime);
+      return $this->Cache->store($sessionId, $record, self::lease());
    }
 
    public function commit (
@@ -222,7 +222,7 @@ class Cache implements Committing
          $committed = $this->Cache->create(
             $sessionId,
             $next,
-            Session::$lifetime,
+            self::lease(),
          );
          if ($committed) {
             $revision = $nextRevision;
@@ -251,7 +251,7 @@ class Cache implements Committing
          $sessionId,
          $current,
          $next,
-         Session::$lifetime,
+         self::lease(),
       );
       if ($committed) {
          $revision = $nextRevision;
@@ -320,7 +320,7 @@ class Cache implements Committing
 
       // @ Backend-native TTL renewal never writes the fetched snapshot, so a
       // concurrent logout/downgrade cannot be rolled back by a stale reader.
-      return $this->Cache->renew($sessionId, Session::$lifetime);
+      return $this->Cache->renew($sessionId, self::lease());
    }
 
    public function destroy (#[SensitiveParameter] string $sessionId): bool
@@ -343,6 +343,29 @@ class Cache implements Committing
    }
 
    // ---
+
+   /**
+    * Resolve the entry TTL of every write: `Session::$lifetime`, which must be
+    * at least 1 second — a Cache TTL of 0 never expires, so a lifetime below 1
+    * would store sessions that live forever (or be refused by the Cache).
+    *
+    * @throws InvalidArgumentException When `Session::$lifetime` is below 1.
+    */
+   private static function lease (): int
+   {
+      // !
+      $lifetime = Session::$lifetime;
+
+      // ?
+      if ($lifetime < 1) {
+         throw new InvalidArgumentException(
+            "Session: the Cache handler needs Session::\$lifetime of at least 1 second ({$lifetime} given)."
+         );
+      }
+
+      // :
+      return $lifetime;
+   }
 
    /** @return array{version:int,revision:string,sealed:string} */
    private function seal (

@@ -92,5 +92,7 @@ return new Suite(
       '1.63-encrypter_key_sealed',
       // # 1.4.0: name resolution through the shared ABI ladder keeps every answer
       '1.64-jwt_remote_name_resolution',
+      // # 1.4.0: a negative RBAC cache lifetime is refused at construction
+      '1.65-authorization_rbac_lifetime_floor',
    ]
 );
