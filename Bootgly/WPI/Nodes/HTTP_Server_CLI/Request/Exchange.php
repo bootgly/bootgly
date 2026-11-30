@@ -138,9 +138,11 @@ final class Exchange implements Disconnecting
    /**
     * Bind the current pre-reset transport context for one Response.
     *
-    * The encoder consumes this context immediately through Response::guard()
-    * for every admitted exchange, before invoking any public Received
-    * listener. Keeping it here avoids adding
+    * The encoder binds and consumes this context immediately through
+    * Response::guard() for an exchange admitted beside a demanding public
+    * Received listener, before invoking it. A core-only exchange is never
+    * bound: it stays on its Request alias until a clone/defer/SSE escape
+    * promotes the Response. Keeping it here avoids adding
     * lifecycle arguments to Response's public, overridable method signature.
     */
    public static function bind (
@@ -278,13 +280,13 @@ final class Exchange implements Disconnecting
    }
 
    /**
-    * Finish the exchange exactly once.
+    * Finish the exchange exactly once, with the final response's status code.
     *
-    * A null Response denotes transport/scheduler cancellation before a final
+    * A null code denotes transport/scheduler cancellation before a final
     * response became observable. Core request/duration metrics still close;
     * no response-status class is invented for that cancellation.
     */
-   public function finish (null|Response $Response): bool
+   public function finish (null|int $code): bool
    {
       if ($this->finished) {
          return false;
@@ -292,10 +294,10 @@ final class Exchange implements Disconnecting
 
       // ! Set before callbacks so a re-entrant disconnect/finish is a no-op.
       $this->finished = true;
-      // ! Retain only the immutable status needed by late telemetry observers.
-      //   Holding the terminal Response would also pin its captured Request,
-      //   body and resources for as long as any listener retained this token.
-      $this->code = $Response?->code;
+      // ! The exchange keeps the status alone, never the terminal Response:
+      //   holding it would pin its captured Request, body and resources for
+      //   as long as any listener retained this token.
+      $this->code = $code;
 
       // ! Remove every discovery alias before callbacks. A retained Request
       //   clone must never propagate a completed exchange into later work,

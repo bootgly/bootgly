@@ -180,8 +180,8 @@ return new Test(
             ->to->be(0)
             ->assert();
 
-         $Exchange->finish($Sealed);
-         $Exchange->finish($Sealed);
+         $Exchange->finish($Sealed->code);
+         $Exchange->finish($Sealed->code);
          $Record = $Capture->Records[0] ?? null;
          yield new Assertion(
             description: 'The lifecycle settling writes the line once, with the sealed outcome',
@@ -239,7 +239,7 @@ return new Test(
          $thrown = null;
          try {
             $AccessLog->process($Request, $Response, static function (object $Request, object $Response) use ($Exchange): object {
-               $Exchange->finish(new Response(code: 201, body: ''));
+               $Exchange->finish(201);
                throw new LogicException('after the wire');
             });
          }
@@ -281,7 +281,7 @@ return new Test(
             ->to->be(true)
             ->assert();
 
-         $Exchange->finish(new Response(code: 200, body: 'wire'));
+         $Exchange->finish(200);
          $Record = $Capture->Records[0] ?? null;
          yield new Assertion(
             description: 'It then writes the status the wire carried, flagged deferred, with the Throwable that was raised around it',
@@ -310,7 +310,7 @@ return new Test(
          $Snapshot = new Request;
          Exchange::admit($Snapshot, $Exchange);
          $AccessLog->seal($Snapshot, new Response(code: 200, body: 'x'));
-         $Exchange->finish(new Response(code: 200, body: 'x'));
+         $Exchange->finish(200);
          $Exchange->finish(null);
          // ! No settlement path can run twice on its own — the exchange is
          //   terminal once — so the guard is proven where it lives: the entry

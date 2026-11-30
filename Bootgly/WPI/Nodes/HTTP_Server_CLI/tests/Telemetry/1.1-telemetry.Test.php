@@ -82,7 +82,7 @@ return new Test(
          $openBound = $Opened instanceof Exchange
             && $Opened === $ObservedOpen
             && Exchange::fetch($OpenRequest) === $Opened;
-         $openFinished = $Opened?->finish(new Response(201));
+         $openFinished = $Opened?->finish(201);
          yield assert(
             assertion: $openCalls === 1
                && $openBound
@@ -164,7 +164,7 @@ return new Test(
          Exchange::track($ProductionResponse, $ProductionExchange);
          // ! Simulate an earlier maximum-priority Handled listener selecting
          //   out-of-band output before Telemetry's public compatibility listener.
-         $ProductionExchange->finish($ProductionResponse);
+         $ProductionExchange->finish($ProductionResponse->code);
          $MixedEmitter->emit(
             RequestEvents::Handled,
             $ProductionRequest,
@@ -212,7 +212,7 @@ return new Test(
          $Guarded = new Exchange;
          Admissions::admit($GuardedEmitter, $Guarded);
          $GuardedEmitter->emit(RequestEvents::Received, null, $Guarded);
-         $Guarded->finish(new Response(206));
+         $Guarded->finish(206);
          $guardedMetrics = $GuardedObservability->gather()->metrics;
          $guarded2xx = null;
          foreach ($guardedMetrics['http_responses_total']['series'] as $Series) {
@@ -263,7 +263,7 @@ return new Test(
          //   listener has already completed it. Late replay must close the
          //   observation synchronously without driving the gauge negative.
          $Completed = new Exchange;
-         $preFinished = $Completed->finish(new Response(201));
+         $preFinished = $Completed->finish(201);
          Emitter::$Instance->emit(RequestEvents::Received, null, $Completed);
          $completedMetrics = $Observability->gather()->metrics;
 
@@ -283,9 +283,9 @@ return new Test(
          Emitter::$Instance->emit(RequestEvents::Received, null, $ExchangeA);
          Emitter::$Instance->emit(RequestEvents::Received, null, $ExchangeB);
 
-         $ExchangeB->finish(new Response(204));
+         $ExchangeB->finish(204);
          $ExchangeA->finish(null);
-         $duplicate = $ExchangeA->finish(new Response(500));
+         $duplicate = $ExchangeA->finish(500);
 
          $metrics = $Observability->gather()->metrics;
 

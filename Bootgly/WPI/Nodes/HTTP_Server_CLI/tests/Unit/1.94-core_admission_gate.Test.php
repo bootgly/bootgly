@@ -54,14 +54,20 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Telemetry\Admissions;
  *   keeps its route out of the cache;
  * - core: a booted `Telemetry` (core observer + its passive compatibility
  *   listeners) and two passive probes — the request is admitted (the handler
- *   sees its Exchange, bound to the Response) and recorded once, but neither
- *   `Received` nor `Handled` is emitted, and the admitted request keeps its
- *   route out of the cache;
+ *   sees its Exchange on the Request, not bound to the Response) and recorded
+ *   once, neither `Received` nor `Handled` is emitted, and the admitted
+ *   request is not mediated: its route stores its wire;
+ * - core-hit: the next request replays that wire (no handler) and is
+ *   recorded too, under its own status;
  * - public: the same plus demanding `Received`/`Handled` listeners — both
  *   events are emitted once, to the passive probes too, and the request is
- *   still recorded once;
+ *   still recorded once; the request is mediated, so the core leg's stored
+ *   wire is flushed, not replayed, and the `cache:` route stores nothing;
  * - foreign: an emitter with no observer while another one has one — the
  *   process-wide admission flag opens nothing for it;
+ * - public-core: Telemetry beside a demanding `Received` listener alone — the
+ *   listener mediates though a core observer watches its Exchange: the
+ *   foreign leg's stored wire is flushed, not replayed, and nothing is stored;
  * - public-only-lit: the public-only leg with the flag lit by other emitters;
  * - persistent beside one-shot: delivering a demanding one-shot `Received`
  *   listener leaves a persistent one emitted to on the next request;
@@ -70,16 +76,17 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Telemetry\Admissions;
  * - refused: a demanding `Received` listener refuses an observed request —
  *   it is recorded with the status the wire gets (`503`, class `5xx`; a core
  *   observer reads `503`), and wire stored before the lifecycle does not
- *   survive it (the admission flushes the route cache even though the request
- *   never reaches routing); no leg up to here reported anything;
+ *   survive it (the public listener's admission flushes the route cache even
+ *   though the request never reaches routing); no leg up to here reported
+ *   anything;
  * - thrown: a demanding `Received` listener throws anything else — the
  *   request is answered `500`, recorded under `5xx` (a core observer reads
- *   `500`) and the Throwable reported; the encoder keeps one status-only
- *   `Response` per code for every refusal (the `503` one survives the `500`);
+ *   `500`) and the Throwable reported;
  * - late: a refusal with no observer still closes its Exchange with the
  *   wire's status — an observer registered afterwards reads `503`;
- * - health: the same flush for a core-only request that never reaches routing
- *   (the health endpoint, no public listener at all).
+ * - health: a core-only request that never reaches routing (the health
+ *   endpoint, no public listener at all) is recorded and flushes nothing —
+ *   the stored wire still replays.
  */
 return new Test(
    description: 'ENC-14/ENC-15: core admission has its own gate; passive listeners never light the public gates',
@@ -191,8 +198,12 @@ return new Test(
       $exchanged = null;
       $attached = null;
       // @ One request through the encoder under test
-      $Send = static function (string $path) use ($Open, $Drain, &$handled, &$exchanged, &$attached): array {
-         HTTP_Server_CLI::$Response = new Response;
+      // ! `$fresh: false` keeps the worker's Response, as a server does between
+      //   requests (the test encoder drops its `Date` preset on the first one)
+      $Send = static function (string $path, bool $fresh = true) use ($Open, $Drain, &$handled, &$exchanged, &$attached): array {
+         if ($fresh) {
+            HTTP_Server_CLI::$Response = new Response;
+         }
          HTTP_Server_CLI::$Router = new Router;
          SAPI::$Middlewares = new Middlewares;
          SAPI::$testIndexHeader = null;
@@ -289,7 +300,8 @@ return new Test(
                $handled++;
                $Exchange = Exchange::fetch($Request);
                $exchanged = $Exchange instanceof Exchange;
-               // ! The admitted Exchange is bound to the Response before routing
+               // ! Only a public Received listener binds the admitted Exchange
+               //   to the Response before routing
                $attached = $Exchange !== null && Exchange::fetch($Response) === $Exchange;
 
                return $Response(body: 'answered');
@@ -350,6 +362,10 @@ return new Test(
             $row['stored'] = count(Cache::$entries);
             $row['mediated'] = $production ? $Mediated->getValue() : null;
             $rows['core'] = [...$row, 'gates' => $gates, 'counts' => $counts, 'metrics' => $Gather($Observability)];
+            // # core-hit — the stored wire replays as is, and the hit is recorded
+            $row = $Send('/cached', fresh: false);
+            $row['mediated'] = $production ? $Mediated->getValue() : null;
+            $rows['core-hit'] = [...$row, 'counts' => $counts, 'metrics' => $Gather($Observability)];
 
             // # public — Telemetry booted beside demanding listeners
             $counts = ['received' => 0, 'handled' => 0];
@@ -363,8 +379,17 @@ return new Test(
             });
             $Observability = new Observability(collectors: false);
             new Telemetry($Observability)->boot();
-            $row = $Send('/plain');
-            $rows['public'] = [...$row, 'counts' => $counts, 'demanded' => $demanded, 'metrics' => $Gather($Observability)];
+            // ! The core leg's wire is still stored: the public listener's
+            //   admission flushes it, and the listener mediates beside the
+            //   core observer — the route runs and stores nothing
+            $primed = count(Cache::$entries);
+            $row = $Send('/cached');
+            $row['stored'] = count(Cache::$entries);
+            $row['mediated'] = $production ? $Mediated->getValue() : null;
+            $rows['public'] = [
+               ...$row, 'primed' => $primed, 'counts' => $counts, 'demanded' => $demanded,
+               'metrics' => $Gather($Observability),
+            ];
 
             // # foreign — the flag is lit by other emitters; this one has no observer
             Cache::flush();
@@ -373,6 +398,27 @@ return new Test(
             $row['stored'] = count(Cache::$entries);
             $row['mediated'] = $production ? $Mediated->getValue() : null;
             $rows['foreign'] = [...$row, 'admitting' => Admissions::$admitting];
+
+            // # public-core — Telemetry beside a demanding Received listener only
+            // ! No demanding Handled listener: the Received listener alone
+            //   must mediate, though a core observer watches its Exchange.
+            //   The foreign leg's stored wire is flushed, never replayed.
+            $counts = ['received' => 0, 'handled' => 0];
+            $seen = 0;
+            Emitter::$Instance = $Probe($counts);
+            Emitter::$Instance->listen(RequestEvents::Received, static function () use (&$seen): void {
+               $seen++;
+            });
+            $Observability = new Observability(collectors: false);
+            new Telemetry($Observability)->boot();
+            $primed = count(Cache::$entries);
+            $row = $Send('/cached');
+            $row['stored'] = count(Cache::$entries);
+            $row['mediated'] = $production ? $Mediated->getValue() : null;
+            $rows['public-core'] = [
+               ...$row, 'primed' => $primed, 'seen' => $seen, 'counts' => $counts,
+               'metrics' => $Gather($Observability),
+            ];
 
             // # public-only-lit — the same listener, the flag lit by other emitters
             Cache::flush();
@@ -436,8 +482,6 @@ return new Test(
             $Codes($codes);
             $refusal = $Send('/plain');
             $flushed = count(Cache::$entries);
-            // ! The status-only Response the encoder keeps for a 503
-            $Refused = new ReflectionMethod($class, 'encode')->getStaticVariables()['Refusals'][503] ?? null;
             // ! Unobserved again: a surviving entry would be replayed here
             Emitter::$Instance = new Emitter;
             $replay = $Send('/cached');
@@ -473,17 +517,6 @@ return new Test(
                'reports' => $reports,
             ];
             $reports = [];
-            // ! One status-only Response per code, reused: the 503 one is the
-            //   same object after the 500 refusal
-            $Refusals = new ReflectionMethod($class, 'encode')->getStaticVariables()['Refusals'] ?? [];
-            ksort($Refusals);
-            $rows['thrown']['refusals'] = [
-               'codes' => array_map(
-                  static fn (mixed $Refusal): null|int => $Refusal instanceof Response ? $Refusal->code : null,
-                  $Refusals
-               ),
-               'kept' => $Refused !== null && ($Refusals[503] ?? null) === $Refused,
-            ];
 
             // # late — an unobserved refusal still closes its Exchange with the
             //   status the wire gets: an observer registered afterwards reads it
@@ -506,7 +539,8 @@ return new Test(
             ];
             $Kept = null;
 
-            // # health — a core-only request that never reaches routing
+            // # health — a core-only request that never reaches routing flushes
+            //   nothing: the wire stored before it still replays
             Cache::flush();
             Emitter::$Instance = new Emitter;
             $Send('/cached');
@@ -534,7 +568,7 @@ return new Test(
             $answered = ['escaped' => null, 'status' => 'HTTP/1.1 200 OK', 'handled' => 1];
 
             yield new Assertion(
-               description: "{$short}: dark, passive, public-only, core, public, foreign, public-only-lit, persistent, one-shot, refused, thrown, late and health legs",
+               description: "{$short}: dark, passive, public-only, core, core-hit, public, foreign, public-core, public-only-lit, persistent, one-shot, refused, thrown, late and health legs",
                fallback: 'A gate leg diverged: ' . json_encode($rows)
             )
                ->expect([...$rows, 'reports' => $reports])
@@ -549,13 +583,20 @@ return new Test(
                      'seen' => 1, 'admitting' => false,
                   ],
                   'core' => [
-                     ...$answered, 'exchange' => true, 'bound' => true, 'stored' => 0, 'mediated' => $mediated,
+                     ...$answered, 'exchange' => true, 'bound' => false, 'stored' => 1, 'mediated' => $unmediated,
                      'gates' => ['received' => false, 'handled' => false, 'admitting' => true],
                      'counts' => ['received' => 0, 'handled' => 0],
                      'metrics' => ['total' => 1.0, 'flight' => 0.0, 'classes' => ['2xx' => 1.0]],
                   ],
+                  'core-hit' => [
+                     'escaped' => null, 'status' => 'HTTP/1.1 200 OK', 'handled' => 0,
+                     'exchange' => null, 'bound' => null, 'mediated' => $unmediated,
+                     'counts' => ['received' => 0, 'handled' => 0],
+                     'metrics' => ['total' => 2.0, 'flight' => 0.0, 'classes' => ['2xx' => 2.0]],
+                  ],
                   'public' => [
-                     ...$answered, 'exchange' => true, 'bound' => true,
+                     ...$answered, 'exchange' => true, 'bound' => true, 'stored' => 0, 'mediated' => $mediated,
+                     'primed' => 1,
                      'counts' => ['received' => 1, 'handled' => 1],
                      'demanded' => ['received' => 1, 'handled' => 1],
                      'metrics' => ['total' => 1.0, 'flight' => 0.0, 'classes' => ['2xx' => 1.0]],
@@ -563,6 +604,12 @@ return new Test(
                   'foreign' => [
                      ...$answered, 'exchange' => false, 'bound' => false, 'stored' => 1, 'mediated' => $unmediated,
                      'admitting' => true,
+                  ],
+                  'public-core' => [
+                     ...$answered, 'exchange' => true, 'bound' => true, 'stored' => 0, 'mediated' => $mediated,
+                     'primed' => 1, 'seen' => 1,
+                     'counts' => ['received' => 1, 'handled' => 0],
+                     'metrics' => ['total' => 1.0, 'flight' => 0.0, 'classes' => ['2xx' => 1.0]],
                   ],
                   'public-only-lit' => [
                      ...$answered, 'exchange' => true, 'bound' => true, 'stored' => 0, 'mediated' => $mediated,
@@ -596,7 +643,6 @@ return new Test(
                      'metrics' => ['total' => 1.0, 'flight' => 0.0, 'classes' => ['5xx' => 1.0]],
                      'codes' => [500],
                      'reports' => ['RuntimeException: U194 listener failure'],
-                     'refusals' => ['codes' => [500 => 500, 503 => 503], 'kept' => true],
                   ],
                   'late' => [
                      'status' => 'HTTP/1.1 503 Service Unavailable',
@@ -609,8 +655,8 @@ return new Test(
                      'status' => 'HTTP/1.1 200 OK',
                      'handled' => 0,
                      'total' => 1.0,
-                     'stored' => 0,
-                     'replayed' => false,
+                     'stored' => 1,
+                     'replayed' => true,
                   ],
                   'reports' => [],
                ])

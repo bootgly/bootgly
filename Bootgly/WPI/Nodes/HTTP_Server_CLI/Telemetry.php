@@ -163,7 +163,7 @@ class Telemetry
             return;
          }
 
-         $Exchange->finish($Response instanceof Response ? $Response : null);
+         $Exchange->finish($Response instanceof Response ? $Response->code : null);
       }, priority: PHP_INT_MAX, passive: true);
    }
 

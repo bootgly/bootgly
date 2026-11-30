@@ -372,7 +372,7 @@ class SSE extends Resource implements Disconnecting
          // @ Select the final lifecycle before HTTP/2 Stream::close() can
          //   notify transport ownership as a cancellation.
          $this->Cancellation?->finish();
-         $this->Exchange?->finish($Response);
+         $this->Exchange?->finish($Response->code);
 
          if ($this->stream !== 0) {
             /**
@@ -471,7 +471,7 @@ class SSE extends Resource implements Disconnecting
       //   generation first so the surrounding deferred loop suppresses its
       //   ordinary encoder path, then close request telemetry as 200.
       $this->Cancellation?->finish();
-      $this->Exchange?->finish($Response);
+      $this->Exchange?->finish($Response->code);
       $written = $Connection->writing($Connection->Socket, strlen($head), $head);
 
       // ? A failed head write closes the connection synchronously — the

@@ -80,14 +80,17 @@ final class Admissions
     */
    public static function open (Emitter $Emitter, Request $Request): null|Exchange
    {
+      // ! One registry read per request: the observers read here are the
+      //   ones admitted below.
       $Emitters = self::$Emitters;
-      if ($Emitters === null || ($Emitters[$Emitter] ?? []) === []) {
+      $Observers = $Emitters === null ? [] : ($Emitters[$Emitter] ?? []);
+      if ($Observers === []) {
          return null;
       }
 
       $Exchange = new Exchange;
       Exchange::admit($Request, $Exchange);
-      self::admit($Emitter, $Exchange);
+      self::deliver($Observers, $Exchange);
 
       return $Exchange;
    }
@@ -102,7 +105,17 @@ final class Admissions
          return;
       }
 
-      foreach (($Emitters[$Emitter] ?? []) as $Observer) {
+      self::deliver($Emitters[$Emitter] ?? [], $Exchange);
+   }
+
+   /**
+    * Deliver an exchange to the given core observers, each one isolated.
+    *
+    * @param array<int,Closure(Exchange):void> $Observers
+    */
+   private static function deliver (array $Observers, Exchange $Exchange): void
+   {
+      foreach ($Observers as $Observer) {
          try {
             $Observer($Exchange);
          }

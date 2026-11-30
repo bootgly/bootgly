@@ -410,17 +410,24 @@ class Encoder_ extends Encoders
       //   Received listener also needs one because it can retain the
       //   pre-reset Response. Plain synchronous requests allocate neither
       //   Exchange nor lifecycle WeakMaps.
+      // ! A core observer runs no user code before reset(): its Exchange
+      //   travels on the Request alias alone, unbound from the Response, and
+      //   a clone/defer/SSE promotes the Response from that alias on escape.
       $Exchange = null;
-      if ($receiving || Admissions::$admitting) {
+      if ($receiving === false) {
+         if (Admissions::$admitting) {
+            $Exchange = Admissions::open($Emitter, $Request);
+         }
+      }
+      else {
          $Exchange = Admissions::open($Emitter, $Request);
          // ? The admission flag is process-wide; only a public listener of
          //   THIS emitter makes a lifecycle without a core observer.
-         if ($Exchange === null && $receiving) {
+         if ($Exchange === null) {
             $Exchange = new Exchange;
             Exchange::admit($Request, $Exchange);
          }
-      }
-      if ($Exchange !== null) {
+
          Exchange::bind($Response, $Packages, $Request, $Exchange);
          try {
             $Response->guard();
@@ -439,8 +446,7 @@ class Encoder_ extends Encoders
             Cache::flush();
             self::$guarded = true;
          }
-      }
-      if ($receiving) {
+
          try {
             $Emitter->emit(RequestEvents::Received, $Request);
          }
@@ -454,11 +460,7 @@ class Encoder_ extends Encoders
             //   routing catcher. A listener failure must still close the
             //   admitted observational token exactly once — with the status
             //   the wire gets, which an observer registered later still reads.
-            // ! finish() keeps the status alone: one Response per status serves
-            //   every refusal of the worker — handed to finish() and nothing else
-            static $Refusals = [];
-            $code = $refused ? 503 : 500;
-            $Exchange->finish($Refusals[$code] ??= new Response(code: $code, body: ''));
+            $Exchange->finish($refused ? 503 : 500);
             if ($refused === false) {
                Throwables::notify($Throwable, [
                   'interface' => 'WPI',
@@ -598,10 +600,11 @@ class Encoder_ extends Encoders
                // ! Cache eligibility keeps `count` as an ADDITIONAL term: its
                //   deliberate non-zero default fails closed for an instance
                //   that never ran the constructor.
-               // ! An admitted Exchange mediates, whoever admitted it: a core
-               //   observer (Telemetry) keeps the route cache out exactly as
-               //   a public `Received` listener does.
-               self::$mediated = $Exchange !== null
+               // ! A public `Received` listener mediates: it ran user code on
+               //   this request before routing. A core observer (Telemetry)
+               //   does not — it reads the final status alone, so a replay or
+               //   a stored wire is recorded like any other response.
+               self::$mediated = $receiving
                   || $piped
                   || $Middlewares->count > 0
                   || self::$observed;
@@ -890,7 +893,7 @@ class Encoder_ extends Encoders
             //   emit the stale success response or Session cookie.
             $Cancellation = $Exchange === null ? null : Cancellation::fetch($Exchange);
             if ($Cancellation !== null) {
-               $Exchange->finish($Errored);
+               $Exchange->finish($Errored->code);
                $Exchange = null;
             }
             unset($Response);
@@ -1157,7 +1160,7 @@ class Encoder_ extends Encoders
             && $Response->encoded === self::$admittedEncoded
          ) {
             $length = strlen(self::$wire);
-            $Exchange?->finish($Response);
+            $Exchange?->finish($Response->code);
             // @ The response no longer reads the head; drop it unless a decode
             //   template shares it (releasing a shared head frees nothing).
             if ($Packages->Template === null) {
@@ -1212,7 +1215,7 @@ class Encoder_ extends Encoders
       }
 
       // @ Commit only after the final representation is serializable.
-      $Exchange?->finish($Response);
+      $Exchange?->finish($Response->code);
 
       // @ The route cache stored or skipped the wire (it reads Cookie,
       //   Authorization, host and URI), so the head is no longer needed:

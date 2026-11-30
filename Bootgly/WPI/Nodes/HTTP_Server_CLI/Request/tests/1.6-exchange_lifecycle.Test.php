@@ -20,8 +20,6 @@ return new Test(
    description: 'Exchange should notify terminal observers exactly once and contain observer failures',
    test: new Assertions(Case: function (): \Generator {
       $Exchange = new Exchange;
-      $Response = new Response(202);
-      $Weak = WeakReference::create($Response);
       $calls = [];
       $nested = null;
       $initial = $Exchange->check();
@@ -75,12 +73,9 @@ return new Test(
       ];
       $observed = $Exchange->inspect();
 
-      $finished = $Exchange->finish($Response);
+      $finished = $Exchange->finish(202);
       $terminal = $Exchange->check();
       $terminalObserved = $Exchange->inspect();
-      unset($Response);
-      gc_collect_cycles();
-      $releasedBeforeReplay = $Weak->get() === null;
       $lateCalls = [];
       $late = $Exchange->observe(
          static function (Exchange $Observed, null|int $code) use (
@@ -95,8 +90,6 @@ return new Test(
             throw new RuntimeException('contained late exchange observer');
          },
       );
-      gc_collect_cycles();
-      $releasedAfterReplay = $Weak->get() === null;
       $duplicate = $Exchange->finish(null);
       $Exchange->disconnect();
 
@@ -114,8 +107,6 @@ return new Test(
             'nested' => $nested,
             'late' => $late,
             'late_calls' => $lateCalls,
-            'released_before_replay' => $releasedBeforeReplay,
-            'released_after_replay' => $releasedAfterReplay,
             'duplicate' => $duplicate,
             'calls' => $calls,
          ])
@@ -133,8 +124,6 @@ return new Test(
                'exchange' => true,
                'code' => 202,
             ]],
-            'released_before_replay' => true,
-            'released_after_replay' => true,
             'duplicate' => false,
             'calls' => [
                ['observer' => 'first', 'exchange' => true, 'code' => 202],
@@ -183,17 +172,12 @@ return new Test(
       $aliasSurvived = Exchange::fetch($Alias) === $Registry
          && $Registry->check() === false;
 
-      $Terminal = new Response(207);
-      $TerminalWeak = WeakReference::create($Terminal);
-      $finishedRegistry = $Registry->finish($Terminal);
+      $finishedRegistry = $Registry->finish(207);
       $aliasPurged = Exchange::fetch($Alias) === null;
       $TerminalAlias = new HTTPRequest;
       Exchange::admit($TerminalAlias, $Registry);
       $terminalAdmitRejected = Exchange::fetch($TerminalAlias) === null;
       $duplicateRegistry = $Registry->finish(null);
-      unset($Terminal);
-      gc_collect_cycles();
-      $terminalReleased = $TerminalWeak->get() === null;
 
       yield new Assertion(
          description: 'registry shares one exchange across weak Request aliases without moving its source',
@@ -212,7 +196,6 @@ return new Test(
             'alias_purged' => $aliasPurged,
             'terminal_admit_rejected' => $terminalAdmitRejected,
             'duplicate' => $duplicateRegistry,
-            'terminal_released' => $terminalReleased,
             'codes' => $registryCodes,
          ])
          ->to->be([
@@ -229,7 +212,6 @@ return new Test(
             'alias_purged' => true,
             'terminal_admit_rejected' => true,
             'duplicate' => false,
-            'terminal_released' => true,
             'codes' => [[
                'exchange' => true,
                'code' => 207,
@@ -243,7 +225,7 @@ return new Test(
       $SnapshotWeak = WeakReference::create($SnapshotOwner);
       Exchange::track($SnapshotOwner, $Snapshot);
       $snapshotActive = Exchange::fetch($SnapshotOwner) === $Snapshot;
-      $snapshotFinished = $Snapshot->finish(new Response(204));
+      $snapshotFinished = $Snapshot->finish(204);
       $snapshotTerminal = Exchange::fetch($SnapshotOwner) === $Snapshot
          && $Snapshot->check();
       Exchange::track($SnapshotOwner, null);
@@ -363,7 +345,7 @@ return new Test(
       Exchange::admit($ReentrantOwner, $Requested);
       $finalPublished = Exchange::fetch($ReentrantOwner) === $Requested;
       $sourceStillPublished = Exchange::fetch($RequestedOwner) === $Requested;
-      $requestedFinished = $Requested->finish(new Response(201));
+      $requestedFinished = $Requested->finish(201);
       $TerminalOwner = new HTTPRequest;
       Exchange::admit($TerminalOwner, $Requested);
 
@@ -454,7 +436,7 @@ return new Test(
       $reusableCleared = Exchange::fetch($ReusableOwner) === null;
       $capturedPreserved = Exchange::fetch($CapturedAlias) === $Captured;
       $capturedActive = $Captured->check() === false;
-      $capturedFinished = $Captured->finish(new Response(203));
+      $capturedFinished = $Captured->finish(203);
       $capturedPurged = Exchange::fetch($CapturedAlias) === null;
 
       $ReleaseOwner = new HTTPRequest;
@@ -629,7 +611,7 @@ return new Test(
       $Cancelled->disconnect();
       $cancelTerminal = $Cancelled->check();
       $Cancelled->disconnect();
-      $cancelFinished = $Cancelled->finish(new Response(500));
+      $cancelFinished = $Cancelled->finish(500);
       $cancelLateCalls = [];
       $cancelLate = $Cancelled->observe(
          static function (Exchange $Observed, null|int $code) use (

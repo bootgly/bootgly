@@ -482,10 +482,12 @@ class Response extends Server\Response
       $this->Package = $Package;
 
       $this->Request = $Request;
-      // ? No lifecycle lookup on the ordinary synchronous path. A pre-reset
-      //   observer/clone has already bound the current Exchange through
-      //   guard()/promote(); only a Response that still carries an older
-      //   lifecycle needs the registry comparison and tombstone reset.
+      // ? No lifecycle lookup on the ordinary synchronous path. A public
+      //   Received listener or a pre-reset clone has already bound the current
+      //   Exchange through guard()/promote(); a core-only Exchange stays on the
+      //   Request alias until an escape promotes it. Only a Response that
+      //   still carries an older lifecycle needs the registry comparison and
+      //   tombstone reset.
       $Exchange = $this->Exchange;
       if ($Exchange !== null && Exchange::fetch($Request) !== $Exchange) {
          $this->Exchange = null;
@@ -1892,7 +1894,7 @@ class Response extends Server\Response
                //   generation before Exchange so its observer never cancels
                //   the Fiber that just completed normally.
                $Cancellation->finish();
-               $Exchange?->finish($Response);
+               $Exchange?->finish($Response->code);
                $selected = true;
 
                if (is_resource($Package->Connection->Socket)) {
@@ -2037,7 +2039,7 @@ class Response extends Server\Response
                   if ($encoded) {
                      $selected = true;
                      $Cancellation->finish();
-                     $Exchange?->finish($Errored);
+                     $Exchange?->finish($Errored->code);
 
                      if (is_resource($Package->Connection->Socket)) {
                         if ($closing) {

@@ -135,15 +135,21 @@ class Encoder_Testing extends Encoders
       if ($Response->deferred || $Response->cacheable === false) {
          Exchange::release($Request);
       }
+      // ! Mirror production: a core observer runs no user code before
+      //   reset(), so its Exchange stays on the Request alias, unbound.
       $Exchange = null;
-      if ($receiving || Admissions::$admitting) {
+      if ($receiving === false) {
+         if (Admissions::$admitting) {
+            $Exchange = Admissions::open($Emitter, $Request);
+         }
+      }
+      else {
          $Exchange = Admissions::open($Emitter, $Request);
-         if ($Exchange === null && $receiving) {
+         if ($Exchange === null) {
             $Exchange = new Exchange;
             Exchange::admit($Request, $Exchange);
          }
-      }
-      if ($Exchange !== null) {
+
          Exchange::bind($Response, $Packages, $Request, $Exchange);
          try {
             $Response->guard();
@@ -158,8 +164,7 @@ class Encoder_Testing extends Encoders
             Cache::flush();
             $guarded = true;
          }
-      }
-      if ($receiving) {
+
          try {
             $Emitter->emit(RequestEvents::Received, $Request);
          }
@@ -171,11 +176,7 @@ class Encoder_Testing extends Encoders
             $refused = $Throwable instanceof Refusal;
             // ! Mirror production: close the admitted token with the status
             //   the wire gets, which a later observer still reads.
-            // ! finish() keeps the status alone: one Response per status serves
-            //   every refusal of the worker — handed to finish() and nothing else
-            static $Refusals = [];
-            $code = $refused ? 503 : 500;
-            $Exchange->finish($Refusals[$code] ??= new Response(code: $code, body: ''));
+            $Exchange->finish($refused ? 503 : 500);
             if ($refused === false) {
                Throwables::notify($Throwable, [
                   'interface' => 'WPI',
@@ -252,7 +253,9 @@ class Encoder_Testing extends Encoders
       $mutated = false;
       $observed = isSet($Emitter->demands[spl_object_id(RequestEvents::Handled)]);
       $Middlewares = SAPI::$Middlewares;
-      $mediated = $Exchange !== null
+      // ! Mirror production: a public Received listener mediates, a core
+      //   observer alone does not.
+      $mediated = $receiving
          || $Middlewares::class !== Middlewares::class
          || $Middlewares->count > 0
          || $observed;
@@ -466,7 +469,7 @@ class Encoder_Testing extends Encoders
 
             $Cancellation = $Exchange === null ? null : Cancellation::fetch($Exchange);
             if ($Cancellation !== null) {
-               $Exchange->finish($Errored);
+               $Exchange->finish($Errored->code);
                $Exchange = null;
             }
             unset($Response);
@@ -665,7 +668,7 @@ class Encoder_Testing extends Encoders
          // ?: Nothing touched the admitted response after $Next.
          if ($admitted === Encoder_::capture($Response)) {
             $length = strlen($cacheWire);
-            $Exchange?->finish($Response);
+            $Exchange?->finish($Response->code);
             if ($Packages->Template === null) {
                $Request->shed();
             }
@@ -704,7 +707,7 @@ class Encoder_Testing extends Encoders
          throw $Throwable;
       }
 
-      $Exchange?->finish($Response);
+      $Exchange?->finish($Response->code);
 
       // @ The head is no longer needed (mirror of `Encoder_`).
       if ($Packages->Template === null) {
