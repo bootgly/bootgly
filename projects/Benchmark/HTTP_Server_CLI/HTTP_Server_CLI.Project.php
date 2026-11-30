@@ -120,6 +120,9 @@ return new Project(
                // ? A/B: BOOTGLY_COLLECTORS=1 registers the transport and loop-lag probes in each
                //   worker, to measure their cost vs the OFF baseline
                collectors: getenv('BOOTGLY_COLLECTORS') === '1',
+               // ? A/B: BOOTGLY_METRICS=1 turns on the built-in metrics endpoint (and with it the
+               //   collectors and the request telemetry), to measure its cost vs the OFF baseline
+               metrics: getenv('BOOTGLY_METRICS') === '1' ? '/metrics' : null,
             ),
             // new RequestConfigs(
             //    maxFileSize: 500 * 1024 * 1024, // 500 MB (default)

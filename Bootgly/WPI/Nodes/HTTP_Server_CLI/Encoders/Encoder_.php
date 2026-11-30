@@ -43,6 +43,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Catcher;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Challenge;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Check;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Exposition;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Events as RequestEvents;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
@@ -290,6 +291,7 @@ class Encoder_ extends Encoders
          || $Request->closeConnection
          || $Request->protocol !== 'HTTP/1.1'
          || $Request->URI === Server::$health
+         || (Server::$metrics !== null && Exposition::match($Request->URI))
          || strncmp($Request->URI, Challenge::PREFIX, 28) === 0
       ) {
          // ? The URI pre-gate keeps every never-cached route (the common
@@ -529,6 +531,12 @@ class Encoder_ extends Encoders
             && ($Request->method === 'GET' || $Request->method === 'HEAD')
          ) {
             Check::respond($Request, $Response);
+         }
+         // ?: Built-in metrics endpoint (Prometheus) — dispatched before the
+         //   middleware pipeline: its access policy is its own, and no
+         //   middleware or route ever sees a request to its path
+         else if (Server::$metrics !== null && Exposition::match($Request->URI)) {
+            Exposition::respond($Request, $Response);
          }
          // ?: Built-in ACME HTTP-01 responder (Auto-TLS) — same rationale as
          //   the health probe: a certificate validation can never be broken

@@ -538,6 +538,8 @@ return new Suite(
          '3.12-sse_tick_stops_on_peer_close',
          // @ ENC-7: a request that asked to close never seeds the route cache (appended last)
          '2.17-route_cache_skips_close_request',
+         // @ 1.4.0: the metrics endpoint off — its path is the application's (appended last)
+         '4.5-metrics_off_reaches_router',
       ],
       'Router/' => [
          '1.1-route_callback-closure',

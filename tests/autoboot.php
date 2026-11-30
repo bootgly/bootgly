@@ -279,5 +279,8 @@ return new Suites(
       'Bootgly/API/RPC/MCP_Client/tests/',
       'Bootgly/CLI/MCP/Client/tests/',
       'Bootgly/WPI/Nodes/MCP_Client_CLI/tests/',
+      // # 1.4.0: the built-in metrics endpoint, live (TLS, two workers, recycling)
+      //   (appended last to keep every suite index above stable)
+      'Bootgly/WPI/Nodes/HTTP_Server_CLI/tests/E2E_Metrics/',
    ]
 );

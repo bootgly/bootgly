@@ -32,11 +32,13 @@ use const SIGTSTP;
 use const SIGURG;
 use const SIGUSR1;
 use const SIGUSR2;
+use const STDERR;
 use const STREAM_IPPROTO_IP;
 use const STREAM_PF_UNIX;
 use const STREAM_SOCK_STREAM;
 use const WNOHANG;
 use function array_key_first;
+use function array_keys;
 use function array_reverse;
 use function array_values;
 use function basename;
@@ -144,6 +146,7 @@ use Bootgly\ABI\Debugging\Data\Throwables\Exceptions;
 use Bootgly\ABI\IO\FS\File;
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Logs\Logger;
+use Bootgly\ACI\Observability;
 use Bootgly\ACI\Tests\Fixture;
 use Bootgly\ACI\Tests\Suite;
 use Bootgly\ACI\Tests\Suite\Test;
@@ -163,9 +166,11 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Modules\HTTP;
 use Bootgly\WPI\Modules\HTTP\Server;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Access;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\CertificateSnapshot;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\Challenges;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\AutoTLS;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Census;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Downloading\Downloads;
@@ -176,6 +181,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Events;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Telemetry;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test as E2ETest;
 
 
@@ -236,6 +242,25 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     * can never break a probe. `null` (default) disables it.
     */
    public static null|string $health = null;
+   // # Metrics
+   /**
+    * @var null|string Built-in metrics endpoint path (Prometheus text
+    * exposition). Driven by `Configs(metrics:)`; when set (e.g.
+    * `'/metrics'`), GET/HEAD requests to this path (any query) are answered
+    * by `Encoders\Exposition` BEFORE the middleware pipeline, with every
+    * worker's metrics merged. `null` (default) disables it.
+    */
+   public static null|string $metrics = null;
+   /**
+    * @var null|Access Who may scrape the metrics endpoint — `Configs(Access:)`,
+    * or this host's loopback addresses. `null` while the endpoint is off.
+    */
+   public static null|Access $Access = null;
+   /**
+    * @var null|Census The per-worker metric snapshots of this server instance,
+    * built at boot when the metrics endpoint is on; `null` otherwise.
+    */
+   public static null|Census $Census = null;
    // # Auto-TLS
    /**
     * Auto-TLS (ACME) configuration — set by
@@ -631,6 +656,14 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       //   inherit a previous configuration in the same process
       self::$health = $health;
 
+      // @ Metrics endpoint — opt-in, the same unconditional assign; its
+      //   snapshot directory is set up at boot, once the instance is named
+      self::$metrics = $Config->metrics;
+      self::$Access = $Config->metrics !== null
+         ? ($Config->Access ?? new Access)
+         : null;
+      self::$Census = null;
+
       if ($secure !== null && self::$enableHTTP2) {
          $secure['alpn_protocols'] ??= 'h2,http/1.1';
 
@@ -824,13 +857,121 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       //   first worker fork — no upload is in-flight yet, so a full sweep is
       //   safe (audit F-10). Filesystem deletion is never performed with root
       //   authority (audit H2). The shared counter is reset to 0 by init().
+      // ! The metrics endpoint's snapshot directory — before the purge, which
+      //   empties it with the runtime identity's authority
+      if (self::$metrics !== null) {
+         $this->census();
+      }
       $this->purge();
+      // ? A root launch: the instance directory was made by the purge's
+      //   demoted child — the workers must find it, the runtime user's own
+      if (self::$Census !== null && posix_getuid() === 0 && $this->user !== null) {
+         $this->census(created: true);
+      }
 
       // @ Auto-TLS — own the storage tree, bind the HTTP-01 gate and fork
       //   the port-80 helper. Master-side, pre-fork and PRE-DEMOTE: binding
       //   a port < 1024 is impossible after privileges are dropped.
       if ($this->AutoTLS !== null) {
          $this->prime();
+      }
+   }
+
+   /**
+    * Prepare the metrics endpoint's snapshot directory —
+    * `<storage>/observability/<instance>/`, owner-only — or refuse the launch.
+    *
+    * On a root launch with a runtime `user`, `observability/` is provisioned
+    * like every directory the workers write (created and handed over, or
+    * refused) and the instance directory is made inside it by `purge()`'s
+    * demoted child — root never creates a name below a directory another
+    * identity owns; a second call (`created: true`) checks it after the
+    * purge. Otherwise the process is the runtime identity: it creates both.
+    * Either way a link, an inode of another kind, a directory of another
+    * owner or one that others can read refuses the launch. The directory is
+    * emptied by `purge()` — here when no demotion follows, in its demoted
+    * child otherwise.
+    *
+    * @param bool $created Only check the instance directory the demoted child made.
+    */
+   private function census (bool $created = false): void
+   {
+      // ! `<ShortClass or project>.<port>` — one directory per instance
+      $instance = basename($this->Process->State->pidFile, '.json');
+      $directories = [
+         'observability' => 0o700,
+         "observability/{$instance}" => 0o700,
+      ];
+      $directory = BOOTGLY_STORAGE_DIR . "observability/{$instance}";
+
+      // @
+      $demoted = posix_getuid() === 0 && $this->user !== null;
+      $refusal = $demoted && $created === false
+         ? $this->provision(['observability' => 0o700])
+         : null;
+      if ($demoted === false || $created) {
+         $UID = posix_geteuid();
+         if ($created) {
+            $user = posix_getpwnam((string) $this->user);
+            $UID = $user === false ? -1 : (int) $user['uid'];
+         }
+         foreach ($directories as $name => $mode) {
+            $path = BOOTGLY_STORAGE_DIR . $name;
+            if ($created === false && @lstat($path) === false) {
+               @mkdir($path, $mode);
+            }
+            clearstatcache(true, $path);
+            $entry = @lstat($path);
+            if (is_array($entry) === false || ((int) $entry['mode'] & 0170000) !== 0040000) {
+               $made = $created
+                  ? "the startup child running as {$this->user} did not create it — see the cleanup line above"
+                  : 'a link, another kind of file, or it could not be created';
+               $refusal = "storage/{$name} is not a plain directory ({$made}): the metrics endpoint keeps its snapshots there.";
+               break;
+            }
+            if ((int) $entry['uid'] !== $UID) {
+               $refusal = "storage/{$name} belongs to another user: the metrics endpoint's snapshots must be this process' own.";
+               break;
+            }
+            if (((int) $entry['mode'] & 0o077) !== 0) {
+               $refusal = "storage/{$name} is open to other users: run `chmod 700 {$path}` before starting.";
+               break;
+            }
+         }
+      }
+      // ? Without its snapshot directory the endpoint could only answer
+      //   this worker's own metrics: the launch is refused
+      if ($refusal !== null) {
+         $this->Logger->log(critical: "@\\;Server not started: {$refusal}@\\;");
+         if (Display::$segments === Display::NONE) {
+            fwrite(STDERR, "Server not started: {$refusal}\n");
+         }
+         exit(1);
+      }
+
+      // ? The check after the purge: the endpoint is ready
+      if ($created) {
+         return;
+      }
+
+      self::$Census = new Census($directory);
+      // @ Nothing from a previous run is merged: emptied now when no
+      //   demotion follows (the directory is this process' own), else by the
+      //   purge's demoted child
+      if ($demoted === false) {
+         self::$Census->clear();
+      }
+
+      // ? Without a token, any process on an allowed address reads the
+      //   metrics — and so does every client of a reverse proxy on one that
+      //   adds no forwarding header: said at every start
+      $Access = self::$Access;
+      if ($Access !== null && $Access->guarded === false) {
+         $path = self::$metrics;
+         $allow = implode(', ', $Access->allow);
+         $this->Logger->log(
+            warning: "Metrics endpoint {$path} is served without a token to {$allow}: a reverse proxy on one of these addresses must not forward it, or set a token.@.;"
+         );
       }
    }
 
@@ -911,6 +1052,17 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             exit(1);
          }
 
+         // @ The metrics endpoint's instance directory first — the sweep may
+         //   outlast this child's budget: made by the runtime identity inside
+         //   the `observability/` it was handed (the master checks it before
+         //   forking the workers), then emptied
+         $Census = self::$Census;
+         if ($Census !== null) {
+            if (@lstat($Census->directory) === false) {
+               @mkdir($Census->directory, 0o700);
+            }
+            $Census->clear();
+         }
          Downloads::sweep();
          exit(0);
       }
@@ -1296,6 +1448,14 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    {
       parent::tick();
 
+      // @ Metrics endpoint — fold the snapshots of the workers that are gone
+      //   (recycled, crashed, killed) into the retired totals
+      $Census = self::$Census;
+      if ($Census !== null) {
+         $Children = $this->Process->Children;
+         $Census->fold([...array_values($Children->PIDs), ...array_keys($Children->retirees)]);
+      }
+
       if ($this->AutoTLS === null) {
          return;
       }
@@ -1411,6 +1571,31 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     */
    protected function wire (int $index): void
    {
+      // @ Metrics endpoint — the request telemetry (once per registry), this
+      //   worker's first snapshot, then one every `Census::INTERVAL` seconds
+      $Census = self::$Census;
+      $Observability = Observability::$Instance;
+      if ($Census !== null && $Observability !== null) {
+         $held = false;
+         foreach ($Observability->Metrics->Metrics as $Metric) {
+            if ($Metric->name === 'http_requests_total') {
+               $held = true;
+               break;
+            }
+         }
+         if ($held === false) {
+            new Telemetry($Observability)->boot();
+         }
+
+         $Census->write($Observability->gather());
+         $this->repeat(Census::INTERVAL, static function () use ($Census): void {
+            $Observability = Observability::$Instance;
+            if ($Observability !== null) {
+               $Census->write($Observability->gather());
+            }
+         });
+      }
+
       if (is_resource($this->Gate)) {
          fclose($this->Gate);
       }
@@ -1452,6 +1637,16 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
    public function stop (): void
    {
+      // @ Metrics endpoint — a stopping worker leaves its last counts for the
+      //   master to fold (a recycle, a reload, a stop)
+      if (isset($this->Process) && $this->Process->level === 'child') {
+         $Census = self::$Census;
+         $Observability = Observability::$Instance;
+         if ($Census !== null && $Observability !== null) {
+            $Census->write($Observability->gather());
+         }
+      }
+
       // @ Tear down cross-worker upload counter (master only). The
       //   `ServerStopped` hook itself is fired by the base `stop()`.
       if (isset($this->Process) && $this->Process->level === 'master') {
@@ -1469,12 +1664,28 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       parent::stop();
+
       // Test/CI stop paths return to their caller instead of exiting. Retire
       // this stopped server's descriptor explicitly so a retained object cannot
       // pin its namespace until PHP shutdown.
       if ($this->AutoTLS !== null && $this->Process->level === 'master') {
          $this->AutoTLS->retire();
       }
+   }
+
+   /**
+    * Remove the metrics endpoint's instance directory on the master's orderly
+    * stop: its workers are gone, so no snapshot outlives the server.
+    */
+   protected function conclude (): void
+   {
+      // ? Still root before the demotion: never work by name inside a
+      //   directory the runtime user owns
+      if (posix_geteuid() === 0 && $this->user !== null) {
+         return;
+      }
+
+      self::$Census?->remove();
    }
 
    /**

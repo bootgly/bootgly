@@ -20,9 +20,10 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 
 
 /**
- * The Demo's `/health` + `/metrics` route set reuses a registry built before it
- * (by `collectors: true` or by the app) and adds its HTTP bridge to it once,
- * without a second HTTP telemetry when the app booted its own.
+ * The Demo's `/health` route set reuses a registry built before it (by the
+ * server's collectors or metrics endpoint, or by the app) and adds its HTTP
+ * bridge to it once, without a second HTTP telemetry and without a timer or a
+ * `/metrics` route of its own — the server's built-in endpoint serves metrics.
  */
 return new Test(
    description: 'Demo observability routes join an existing registry once, keeping the app telemetry',
@@ -107,12 +108,16 @@ return new Test(
             description: "the HTTP bridge joins it once and no second telemetry is booted — got {$evidence}"
          );
          yield assert(
-            assertion: count($IDs($Tasks->getValue())) === count($IDs($before)) + 1,
-            description: 'one periodic dump timer is armed, once'
+            assertion: $IDs($Tasks->getValue()) === $IDs($before),
+            description: 'no timer is armed: the server writes the snapshots'
+         );
+         yield assert(
+            assertion: array_keys($Router->Handlers) === ['/health'],
+            description: 'no /metrics route: the built-in endpoint answers it'
          );
       }
       finally {
-         // @ Drop the dump timer the route set armed; with no other task, its alarm too
+         // @ Drop any timer the route set armed; with no other task, its alarm too
          foreach (array_diff($IDs($Tasks->getValue()), $IDs($before)) as $ID) {
             Timer::del($ID);
          }

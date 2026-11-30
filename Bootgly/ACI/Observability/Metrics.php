@@ -11,6 +11,9 @@
 namespace Bootgly\ACI\Observability;
 
 
+use function array_values;
+
+
 class Metrics
 {
    // * Data
@@ -29,6 +32,28 @@ class Metrics
       $this->Metrics[] = $Metric;
 
       return $this;
+   }
+
+   /**
+    * Unregister a metric instrument: it is no longer read.
+    *
+    * @param Metric $Metric The instrument to remove (the same object `push()` got).
+    * @return bool Whether it was registered.
+    */
+   public function remove (Metric $Metric): bool
+   {
+      // @@
+      foreach ($this->Metrics as $index => $Registered) {
+         if ($Registered === $Metric) {
+            unset($this->Metrics[$index]);
+            $this->Metrics = array_values($this->Metrics);
+
+            return true;
+         }
+      }
+
+      // :
+      return false;
    }
 
    /**

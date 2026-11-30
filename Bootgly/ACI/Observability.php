@@ -20,7 +20,6 @@ use function is_dir;
 use function json_decode;
 use function mkdir;
 use function time;
-use function umask;
 
 use Bootgly\ABI\IO\FS\File;
 use Bootgly\ACI\Observability\Collectors;
@@ -95,14 +94,17 @@ class Observability
     * Gather + encode the current snapshot and atomically write it to a file.
     *
     * Each worker calls this on a timer with its own per-PID path (e.g. `…/worker-123.json`); the
-    * write goes through `File->replace()` (synced temporary + rename) so readers never observe a
-    * partial document. The file gets the mode a plain write would give it (`0666` minus the umask).
+    * write goes through `File->replace()` (temporary + rename) so readers never observe a partial
+    * document. The file is owner-only (`0600`) unless `$permissions` says otherwise.
     *
     * @param Exporter $Exporter The exporter to encode with.
     * @param string $path Destination file path (its directory is created if missing).
+    * @param int $permissions The file's mode, `0` to `0777` (default `0600`: owner-only).
+    * @param bool $durable Whether the content and the rename are synced to disk before returning
+    *        (`false` for a snapshot rewritten every few seconds, where a crash only loses the last one).
     * @return bool True on success.
     */
-   public function dump (Exporter $Exporter, string $path): bool
+   public function dump (Exporter $Exporter, string $path, int $permissions = 0600, bool $durable = true): bool
    {
       // ? Ensure the destination directory exists
       $dir = dirname($path);
@@ -116,18 +118,18 @@ class Observability
       if ( $bytes === '' ) {
          return false;
       }
-      // ! The mode a plain write would give it (`0666` minus the umask)
-      $permissions = 0666 & ~umask();
-
       // :
-      return new File($path)->replace($bytes, $permissions);
+      return new File($path)->replace($bytes, $permissions, $durable);
    }
 
    /**
     * Read and merge every JSON snapshot matching a glob pattern into one cluster snapshot.
     *
-    * Used by the `/metrics` route to fold per-worker files into a fleet-wide view. Files older than
-    * `$maxAge` seconds (e.g. from dead workers) are skipped.
+    * Files older than `$maxAge` seconds (e.g. from dead workers) are skipped.
+    *
+    * @deprecated since 1.4.0 — the HTTP server's built-in metrics endpoint
+    *    (`HTTP_Server_CLI\Configs(metrics:)`) merges its workers itself, keeping the totals
+    *    monotonic when a worker leaves; this file-glob merge stays until 2.0.
     *
     * @param string $pattern Glob pattern (e.g. `…/metrics/worker-*.json`).
     * @param float $maxAge When > 0, skip files whose mtime is older than this many seconds.

@@ -152,6 +152,7 @@ use Bootgly\ACI\Logs\Data\Record;
 use Bootgly\ACI\Logs\Handlers;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Observability;
+use Bootgly\ACI\Observability\Metric;
 use Bootgly\ACI\Observability\Probes\Lag;
 use Bootgly\ACI\Observability\Probes\Transport;
 use Bootgly\ACI\Process;
@@ -237,8 +238,10 @@ class UDP_Server_CLI implements Servers
    // !
    /** @var resource */
    protected $Socket;
-   /** @var null|WeakMap<Observability,true> Registries this process's probes are registered on. */
-   private static null|WeakMap $Instrumented = null;
+   /** @var null|WeakMap<Metric,true> The instruments this process's probes registered — removed from the registry when a later boot arms its own. */
+   private static null|WeakMap $Probed = null;
+   /** @var null|WeakMap<Repeating,Lag> The loop-lag probe armed on each loop — cancelled when a later boot arms its own there. */
+   private static null|WeakMap $Lags = null;
 
    public static Events & Loops & Scheduler $Event;
 
@@ -1699,13 +1702,17 @@ class UDP_Server_CLI implements Servers
          return;
       }
 
+      // ! The registry stays the application's (its references hold), but
+      //   the probes a previous boot armed leave it — their loop may no
+      //   longer run: this boot arms its own
       $Observability = Observability::$Instance ??= new Observability;
-      // ? Once per registry
-      self::$Instrumented ??= new WeakMap;
-      if (isSet(self::$Instrumented[$Observability])) {
-         return;
+      self::$Probed ??= new WeakMap;
+      foreach ($Observability->Metrics->Metrics as $Metric) {
+         if (isSet(self::$Probed[$Metric])) {
+            $Observability->Metrics->remove($Metric);
+         }
       }
-      self::$Instrumented[$Observability] = true;
+      $carried = count($Observability->Metrics->Metrics);
 
       // @ Transport — live peers are the admitted ones still counted
       $Active = Closure::bind(
@@ -1730,7 +1737,18 @@ class UDP_Server_CLI implements Servers
       // @ Loop lag — only on a loop with recurring timers (else no timer)
       $Loop = self::$Event;
       if ($Loop instanceof Repeating) {
-         new Lag($Observability->Metrics, $Loop);
+         // ! One lag timer per loop: a previous boot's stops measuring here
+         self::$Lags ??= new WeakMap;
+         $Previous = self::$Lags[$Loop] ?? null;
+         if ($Previous !== null) {
+            $Loop->cancel($Previous->timer);
+         }
+         self::$Lags[$Loop] = new Lag($Observability->Metrics, $Loop);
+      }
+
+      // ! What the probes registered stays with this boot's registry
+      foreach (array_slice($Observability->Metrics->Metrics, $carried) as $Metric) {
+         self::$Probed[$Metric] = true;
       }
    }
 

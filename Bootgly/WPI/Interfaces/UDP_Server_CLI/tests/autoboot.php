@@ -81,5 +81,7 @@ return new Suite(
       '1.30-exceptions_reporter',
       // # 1.4.x (collectors): peer totals, rollback and refusals by reason, zero cost when off
       '1.31-collectors',
+      // # 1.4.x: a second boot in one process re-arms the probes on its own loop
+      '1.32-collectors-reboot',
    ]
 );

@@ -80,5 +80,7 @@ return new Suite(
       '1.38-redaction-buffers',
       // # 1.4.x (collectors): transport totals, refusals by reason, zero cost when off
       '1.39-collectors',
+      // # 1.4.x: a second boot in one process re-arms the probes on its own loop
+      '1.40-collectors-reboot',
    ]
 );

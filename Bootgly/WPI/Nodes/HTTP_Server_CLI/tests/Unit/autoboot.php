@@ -153,5 +153,10 @@ return new Suite(
       // # 1.4.0: the Demo observability routes join a registry built before
       //   them once, keeping the app's own telemetry
       '1.90-demo_observability_registry',
+      // # 1.4.0: the built-in metrics endpoint — its access policy, its
+      //   per-worker census and its configuration
+      '1.91-metrics_access',
+      '1.92-metrics_census',
+      '1.93-metrics_configs',
    ]
 );

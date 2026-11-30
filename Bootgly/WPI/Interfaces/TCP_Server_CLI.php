@@ -216,6 +216,7 @@ use Bootgly\ACI\Logs\Handlers;
 use Bootgly\ACI\Logs\Handlers\Pipe as PipeHandler;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Observability;
+use Bootgly\ACI\Observability\Metric;
 use Bootgly\ACI\Observability\Probes\Lag;
 use Bootgly\ACI\Observability\Probes\Transport;
 use Bootgly\ACI\Process;
@@ -445,8 +446,10 @@ class TCP_Server_CLI implements Servers
    //   observability registry when it boots (`observe()`); off, nothing
    //   is built and the hot paths gain no branch.
    public static bool $collectors = false;
-   /** @var null|WeakMap<Observability,true> Registries this process's probes are registered on. */
-   private static null|WeakMap $Instrumented = null;
+   /** @var null|WeakMap<Metric,true> The instruments this process's probes registered — removed from the registry when a later boot arms its own. */
+   private static null|WeakMap $Probed = null;
+   /** @var null|WeakMap<Repeating,Lag> The loop-lag probe armed on each loop — cancelled when a later boot arms its own there. */
+   private static null|WeakMap $Lags = null;
    /** @var array<string,true> */
    protected array $Events = [];
    // # Hooks — server lifecycle callbacks, set by the node `on()` overrides.
@@ -1691,13 +1694,17 @@ class TCP_Server_CLI implements Servers
       // ! The byte totals ride the stats branches
       Connections::$stats = true;
 
+      // ! The registry stays the application's (its references hold), but
+      //   the probes a previous boot armed leave it — their loop may no
+      //   longer run: this boot arms its own
       $Observability = Observability::$Instance ??= new Observability;
-      // ? Once per registry
-      self::$Instrumented ??= new WeakMap;
-      if (isSet(self::$Instrumented[$Observability])) {
-         return;
+      self::$Probed ??= new WeakMap;
+      foreach ($Observability->Metrics->Metrics as $Metric) {
+         if (isSet(self::$Probed[$Metric])) {
+            $Observability->Metrics->remove($Metric);
+         }
       }
-      self::$Instrumented[$Observability] = true;
+      $carried = count($Observability->Metrics->Metrics);
 
       // @ Transport
       new Transport(
@@ -1715,7 +1722,18 @@ class TCP_Server_CLI implements Servers
       // @ Loop lag — only on a loop with recurring timers (else no timer)
       $Loop = self::$Event;
       if ($Loop instanceof Repeating) {
-         new Lag($Observability->Metrics, $Loop);
+         // ! One lag timer per loop: a previous boot's stops measuring here
+         self::$Lags ??= new WeakMap;
+         $Previous = self::$Lags[$Loop] ?? null;
+         if ($Previous !== null) {
+            $Loop->cancel($Previous->timer);
+         }
+         self::$Lags[$Loop] = new Lag($Observability->Metrics, $Loop);
+      }
+
+      // ! What the probes registered stays with this boot's registry
+      foreach (array_slice($Observability->Metrics->Metrics, $carried) as $Metric) {
+         self::$Probed[$Metric] = true;
       }
    }
 
@@ -3760,6 +3778,9 @@ class TCP_Server_CLI implements Servers
             // @ Clean all per-project state files
             $this->Process->State->clean();
 
+            // @ The node's own state of the stopped workers
+            $this->conclude();
+
             // ? Test servers share the process with the native suite runner.
             //   Stopping one must return control instead of terminating every
             //   suite that follows it.
@@ -3997,7 +4018,7 @@ class TCP_Server_CLI implements Servers
     * @param int $interval Whole seconds between runs.
     * @param Closure():void $Task
     */
-   private function repeat (int $interval, Closure $Task): void
+   protected function repeat (int $interval, Closure $Task): void
    {
       $Loop = self::$Event;
       if ($Loop instanceof Repeating) {
@@ -4016,6 +4037,17 @@ class TCP_Server_CLI implements Servers
     * until their peers close them, or `drainTimeout` ends the drain.
     */
    protected function shed (): void
+   {
+      // ...
+   }
+
+   /**
+    * Release, on the master's orderly stop, what the node keeps for its
+    * workers: called once every worker is gone, before the process exits
+    * (or, in Test mode and on CI, returns to its caller). The transport
+    * keeps nothing of its own, so the default releases nothing.
+    */
+   protected function conclude (): void
    {
       // ...
    }

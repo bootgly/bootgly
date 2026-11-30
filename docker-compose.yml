@@ -36,6 +36,11 @@ services:
   #   `-f` runs the server in the foreground/headless (container-friendly): logs to
   #   stdout, stops cleanly on SIGTERM. Without it the server daemonizes and
   #   the container would exit immediately.
+  #
+  # ! The Demo's `/metrics` endpoint answers loopback scrapers only. A request
+  #   from the host reaches the container through the bridge gateway, not
+  #   loopback, so it gets a 404: scrape from inside the container, or give
+  #   the endpoint an `Access` with the scraper's range and a token.
   server:
     <<: *bootgly
     profiles: ["serve"]

@@ -26,13 +26,20 @@ return new Test(
          $Counter->increment(by: 7);
          $Observability->Metrics->push($Counter);
 
-         // @ A fresh snapshot gets the mode a plain write gives under the umask
+         // @ A fresh snapshot is owner-only by default, whatever the umask
          $file = "{$directory}/metrics/worker-1.json";
          $written = $Observability->dump(new JSON, $file);
          yield assert(
-            assertion: $written === true && $mode($file) === 0640,
-            description: 'a fresh snapshot is written with 0666 minus the umask (0640 under 0027), got: '
-               . decoct($mode($file))
+            assertion: $written === true && $mode($file) === 0600,
+            description: 'a fresh snapshot is written 0600 by default, got: ' . decoct($mode($file))
+         );
+
+         // @ The mode asked for, within what the umask allows a plain write
+         $shared = "{$directory}/shared.prom";
+         $opened = $Observability->dump(new JSON, $shared, permissions: 0640, durable: false);
+         yield assert(
+            assertion: $opened === true && $mode($shared) === 0640,
+            description: 'an explicit mode is honoured (0640), got: ' . decoct($mode($shared))
          );
 
          // @ A snapshot already on disk is replaced by a new inode

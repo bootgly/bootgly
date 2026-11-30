@@ -57,7 +57,9 @@ return new Project(
          new ServerConfigs(
             host: '0.0.0.0',
             port: getenv('PORT') ? (int) getenv('PORT') : 8082,
-            workers: 1
+            workers: 1,
+            // # Built-in Prometheus endpoint — this host's loopback, before the middlewares
+            metrics: '/metrics'
          ),
          // new RequestConfigs(
          //    maxFileSize: 500 * 1024 * 1024,         // 500 MB (default) — max size per uploaded file part

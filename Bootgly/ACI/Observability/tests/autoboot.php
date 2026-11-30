@@ -51,5 +51,7 @@ return new Suite(
       '12.1-probe-transport',
       '12.2-probe-lag',
       '12.3-collect-merge',
+      // # Registry removal — a probe leaves the registry it joined
+      '12.4-registry-remove',
    ]
 );

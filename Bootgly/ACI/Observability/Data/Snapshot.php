@@ -11,6 +11,7 @@
 namespace Bootgly\ACI\Observability\Data;
 
 
+use function array_key_last;
 use function array_keys;
 use function is_array;
 use function is_float;
@@ -71,6 +72,13 @@ class Snapshot
 
          // ! Work on a typed local series list, then write it back
          $series = $this->metrics[$name]['series'];
+         // ! Index the held series by label identity once — the first one
+         //   of a label set is the one a later series combines into
+         $index = [];
+         foreach ($series as $i => $had) {
+            $hadLabels = is_array($had['labels'] ?? null) ? $had['labels'] : [];
+            $index[self::identify($hadLabels)] ??= $i;
+         }
 
          // @ Merge each incoming series by label identity
          foreach ($metric['series'] as $incoming) {
@@ -78,18 +86,12 @@ class Snapshot
             $key = self::identify($labels);
 
             // # Locate a matching existing series (same labels)
-            $found = null;
-            foreach ($series as $i => $had) {
-               $hadLabels = is_array($had['labels'] ?? null) ? $had['labels'] : [];
-               if (self::identify($hadLabels) === $key) {
-                  $found = $i;
-                  break;
-               }
-            }
+            $found = $index[$key] ?? null;
 
             // ?: No match — union; else combine additively
             if ($found === null) {
                $series[] = $incoming;
+               $index[$key] = array_key_last($series);
             }
             else {
                $series[$found] = self::combine($series[$found], $incoming);

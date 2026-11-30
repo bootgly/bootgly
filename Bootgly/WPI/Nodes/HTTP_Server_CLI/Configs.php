@@ -11,6 +11,7 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI;
 
 
+use function preg_match;
 use InvalidArgumentException;
 use SensitiveParameter;
 
@@ -38,6 +39,10 @@ class Configs extends TCPConfigs
    public private(set) null|bool $enableHTTP2;
    /** Health endpoint path (e.g. `/health`); `null` keeps it off. */
    public private(set) null|string $health;
+   /** Metrics endpoint path (e.g. `/metrics`); `null` keeps it off. */
+   public private(set) null|string $metrics;
+   /** Who may scrape the metrics endpoint; `null` with `metrics` set = this host's loopback, no token. */
+   public private(set) null|Access $Access;
    /** Maximum established connections per worker. */
    public private(set) null|int $maxConnections;
    /** Maximum established connections per client IP. */
@@ -64,10 +69,14 @@ class Configs extends TCPConfigs
     * @param int $maxRequests Dispatches after which a worker recycles (`0` = never) — see `TCP_Server_CLI\Configs`.
     * @param float $jitter Spread of each worker's limit, a fraction from `0` to `1`.
     * @param int|string $maxMemory Memory ceiling of a worker in bytes, or a size such as `"512M"`; `0` = none.
-    * @param bool $collectors Register the transport and loop-lag probes in each worker — see `TCP_Server_CLI\Configs`.
+    * @param bool $collectors Register the transport and loop-lag probes in each worker — see `TCP_Server_CLI\Configs`. Implied by `metrics`.
+    * @param null|string $metrics Path of the built-in metrics endpoint (Prometheus text, e.g. `'/metrics'`), answered before the middleware pipeline to the scrapers `Access` allows; `null` keeps it off. Turns `collectors` on.
+    * @param null|Access $Access Who may scrape `metrics` — the socket peers and an optional Bearer token; `null` = this host's loopback addresses, no token.
     *
     * @throws InvalidArgumentException When both `secure` and `AutoTLS` are given,
-    *         or a recycling option is out of range (see `TCP_Server_CLI\Configs`).
+    *         a recycling option is out of range (see `TCP_Server_CLI\Configs`),
+    *         `metrics` is not an absolute path without query, fragment,
+    *         whitespace, empty segment or trailing slash (or equals `health`), or `Access` is given without `metrics`.
     */
    public function __construct (
       Argument $Named = Argument::Undefined,
@@ -88,7 +97,9 @@ class Configs extends TCPConfigs
       int $maxRequests = 0,
       float $jitter = 0.1,
       int|string $maxMemory = 0,
-      bool $collectors = false
+      bool $collectors = false,
+      null|string $metrics = null,
+      null|Access $Access = null
    )
    {
       // ? One TLS source — a manual context and Auto-TLS cannot both own it
@@ -97,6 +108,26 @@ class Configs extends TCPConfigs
 
          throw new InvalidArgumentException(
             "{$Configs} accepts either `secure` or `AutoTLS`, never both."
+         );
+      }
+
+      // ? The metrics endpoint is one exact path, apart from health
+      if ($metrics !== null) {
+         if (preg_match('#\A(?:/[\x21-\x22\x24-\x2E\x30-\x3E\x40-\x7E]+)+\z#', $metrics) !== 1) {
+            throw new InvalidArgumentException(
+               "`metrics` must be an absolute path without query, fragment, whitespace, empty segment or trailing slash (e.g. '/metrics')."
+            );
+         }
+         if ($metrics === $health) {
+            throw new InvalidArgumentException(
+               '`metrics` and `health` cannot be the same path.'
+            );
+         }
+      }
+      // ? A policy guards an endpoint
+      else if ($Access !== null) {
+         throw new InvalidArgumentException(
+            '`Access` decides who may scrape `metrics`: set `metrics` too.'
          );
       }
 
@@ -110,7 +141,8 @@ class Configs extends TCPConfigs
          maxRequests: $maxRequests,
          jitter: $jitter,
          maxMemory: $maxMemory,
-         collectors: $collectors
+         // ! The endpoint exposes what the collectors register — one switch
+         collectors: $collectors || $metrics !== null
       );
 
       // * Config
@@ -118,6 +150,8 @@ class Configs extends TCPConfigs
 
       $this->enableHTTP2 = $enableHTTP2;
       $this->health = $health;
+      $this->metrics = $metrics;
+      $this->Access = $Access;
 
       $this->maxConnections = $maxConnections;
       $this->maxConnectionsPerIP = $maxConnectionsPerIP;
