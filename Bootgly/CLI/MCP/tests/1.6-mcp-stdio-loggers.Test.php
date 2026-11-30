@@ -29,6 +29,7 @@ use function str_repeat;
 use function stream_get_contents;
 use function substr_count;
 use function sys_get_temp_dir;
+use function tmpfile;
 use function uniqid;
 use function unlink;
 use Throwable;
@@ -59,9 +60,12 @@ return new Test(
       $answer = '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"arguments\":[],\"context\":null}"}],"isError":false}}' . "\n";
       $fixture = __DIR__ . '/stdio.php';
       $run = static function (array $environment) use ($fixture, $call): array {
+         // ! stderr to a file, never a pipe: a server that logs past the pipe buffer
+         //   before it answers would block on it while stdout is read to its end
+         $Error = tmpfile();
          $Process = proc_open(
             [PHP_BINARY, $fixture],
-            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => $Error],
             $pipes,
             null,
             $environment
@@ -69,11 +73,13 @@ return new Test(
          fwrite($pipes[0], "{$call}\n{$call}\n");
          fclose($pipes[0]);
          $stdout = (string) stream_get_contents($pipes[1]);
-         $stderr = (string) stream_get_contents($pipes[2]);
          fclose($pipes[1]);
-         fclose($pipes[2]);
+         $status = proc_close($Process);
+         rewind($Error);
+         $stderr = (string) stream_get_contents($Error);
+         fclose($Error);
 
-         return [proc_close($Process), $stdout, $stderr];
+         return [$status, $stdout, $stderr];
       };
 
       // @@ A record with a line break, one without, a display turned back on and a tap cleared

@@ -20,10 +20,12 @@ use function fwrite;
 use function json_encode;
 use function proc_close;
 use function proc_open;
+use function rewind;
 use function str_contains;
 use function str_repeat;
 use function stream_get_contents;
 use function strlen;
+use function tmpfile;
 
 use Bootgly\ACI\Tests\Suite\Test;
 
@@ -50,9 +52,12 @@ return new Test(
             $command = array_merge($command, ['-d', $setting]);
          }
          $command[] = $fixture;
+         // ! stderr to a file, never a pipe: a server that logs past the pipe buffer
+         //   before it answers would block on it while stdout is read to its end
+         $Error = tmpfile();
          $Process = proc_open(
             $command,
-            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => $Error],
             $pipes,
             null,
             $environment
@@ -60,11 +65,13 @@ return new Test(
          fwrite($pipes[0], $input);
          fclose($pipes[0]);
          $stdout = (string) stream_get_contents($pipes[1]);
-         $stderr = (string) stream_get_contents($pipes[2]);
          fclose($pipes[1]);
-         fclose($pipes[2]);
+         $status = proc_close($Process);
+         rewind($Error);
+         $stderr = (string) stream_get_contents($Error);
+         fclose($Error);
 
-         return [proc_close($Process), $stdout, $stderr];
+         return [$status, $stdout, $stderr];
       };
 
       // @ Flushed, ended and cleaned buffers

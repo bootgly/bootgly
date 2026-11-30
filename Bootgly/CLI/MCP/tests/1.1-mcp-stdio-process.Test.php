@@ -23,7 +23,9 @@ use function json_decode;
 use function json_encode;
 use function proc_close;
 use function proc_open;
+use function rewind;
 use function stream_get_contents;
+use function tmpfile;
 use function trim;
 
 use Bootgly\ACI\Tests\Suite\Test;
@@ -39,10 +41,12 @@ use Bootgly\ACI\Tests\Suite\Test;
 return new Test(
    description: 'CLI\MCP: a child process serves a full MCP session over stdio',
    test: function () {
-      // !
+      // ! stderr to a file, never a pipe: a server that logs past the pipe buffer
+      //   before it answers would block on it while stdout is read to its end
+      $Error = tmpfile();
       $Process = proc_open(
          [PHP_BINARY, __DIR__ . '/stdio.php'],
-         [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+         [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => $Error],
          $pipes,
          null,
          ['MCP_STDIO_USER' => 'alice']
@@ -64,10 +68,11 @@ return new Test(
       }
       fclose($pipes[0]);
       $stdout = (string) stream_get_contents($pipes[1]);
-      $stderr = (string) stream_get_contents($pipes[2]);
       fclose($pipes[1]);
-      fclose($pipes[2]);
       $status = proc_close($Process);
+      rewind($Error);
+      $stderr = (string) stream_get_contents($Error);
+      fclose($Error);
 
       // !
       $lines = explode("\n", trim($stdout));
