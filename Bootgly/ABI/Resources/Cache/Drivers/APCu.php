@@ -19,6 +19,7 @@ use function apcu_delete;
 use function apcu_exists;
 use function apcu_fetch;
 use function apcu_inc;
+use function apcu_key_info;
 use function apcu_store;
 use function array_values;
 use function extension_loaded;
@@ -26,6 +27,8 @@ use function in_array;
 use function is_array;
 use function is_int;
 use function is_string;
+use function max;
+use function min;
 use function preg_quote;
 use function serialize;
 use function substr;
@@ -63,6 +66,14 @@ class APCu extends Driver
     * anything else.
     */
    private const int FORMAT = 2;
+   /**
+    * The longest TTL APCu keeps as a deadline: it stores a TTL in 32 signed
+    * bits, so `2^31` wraps negative (gone at once) and `2^32 + 5` lives 5
+    * seconds. Every TTL past it is stored as it (`Cache::HORIZON` too), and
+    * every negative one as `-1` (gone at once, as APCu keeps a small one):
+    * `-2^32` would wrap to `0` (forever).
+    */
+   private const int HORIZON = 2_147_483_647;
 
    // * Metadata
    /** Whether this instance has already reconciled the store's format. */
@@ -86,6 +97,9 @@ class APCu extends Driver
    {
       $this->guard();
 
+      // ! Past HORIZON, or far enough below 0, APCu would wrap the TTL
+      $TTL = max(-1, min($TTL, self::HORIZON));
+
       // @ Store the value with native TTL (0 = forever)
       if (apcu_store($key, $this->pack($value), $TTL) === false) {
          return false;
@@ -103,6 +117,9 @@ class APCu extends Driver
    public function create (string $key, mixed $value, int $TTL = 0, array $tags = []): bool
    {
       $this->guard();
+
+      // ! Past HORIZON, or far enough below 0, APCu would wrap the TTL
+      $TTL = max(-1, min($TTL, self::HORIZON));
 
       if (apcu_add($key, $this->pack($value), $TTL) === false) {
          return false;
@@ -145,6 +162,9 @@ class APCu extends Driver
    public function increment (string $key, int $by = 1, int $TTL = 0): int
    {
       $this->guard();
+
+      // ! Past HORIZON, or far enough below 0, APCu would wrap the TTL
+      $TTL = max(-1, min($TTL, self::HORIZON));
 
       // @ apcu_inc creates the counter at $by (with $TTL) when absent
       $value = apcu_inc($key, $by, $success, $TTL);
@@ -335,7 +355,10 @@ class APCu extends Driver
    }
 
    /**
-    * Append a key to a tag's member set.
+    * Append a key to a tag's member set. Its callers already bound the TTL to
+    * `[-1, HORIZON]`. The set keeps the longest lifetime written to it — `0`
+    * (no expiry) wins — so it outlives every member and `invalidate()` still
+    * finds the longest-lived one.
     */
    private function tag (string $tag, string $key, int $TTL): void
    {
@@ -346,12 +369,26 @@ class APCu extends Driver
          $members = [];
       }
 
-      // ?: Already a member
-      if (in_array($key, $members, true) === true) {
-         return;
+      // ! The lifetime the set already has left
+      $member = in_array($key, $members, true);
+      $Info = $members === [] ? null : apcu_key_info($index);
+      if (is_array($Info)) {
+         // ? `ttl` 0 is "no expiry"; a finite index in its last second still has 1 s, never 0
+         $lifetime = (int) $Info['ttl'];
+         $left = $lifetime === 0 ? 0 : max(1, (int) $Info['creation_time'] + $lifetime - time());
+
+         // ?: Already a member, and the set lives at least as long
+         if ($member && ($lifetime === 0 || ($TTL !== 0 && $left >= $TTL))) {
+            return;
+         }
+
+         $TTL = $lifetime === 0 || $TTL === 0 ? 0 : max($TTL, $left);
       }
 
-      $members[] = $key;
+      // @
+      if ($member === false) {
+         $members[] = $key;
+      }
       apcu_store($index, $this->pack(array_values($members)), $TTL);
    }
 }

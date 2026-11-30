@@ -97,5 +97,7 @@ return new Suite(
       '12.1-test-benchmark-command-redact',
       // # lint stub: a project's suite fixtures are excluded at any depth
       '10.5-lint-stub-excludes',
+      // # test: a Suite with `JIT: false` runs its cases with the JIT off, then restores it
+      '12.2-test-command-suite-jit',
    ]
 );

@@ -175,6 +175,9 @@ return new Suite(
       '11.1-s3_resource_parks_while_worker_answers',
       // RES-13: the budget re-arms on every expiry — work that catches the
       //   Timeout and parks again is interrupted again (appended last)
-      '12.1-budget_rearms_after_a_caught_timeout'
+      '12.1-budget_rearms_after_a_caught_timeout',
+      // RES-15: on the errored path, a seal that parks is bounded by the
+      //   boundary walk's deadline (appended last)
+      '12.2-errored_seal_is_bounded'
    ]
 );

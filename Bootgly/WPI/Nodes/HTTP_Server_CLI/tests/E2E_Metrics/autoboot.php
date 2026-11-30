@@ -19,7 +19,6 @@ use function fclose;
 use function feof;
 use function fread;
 use function fwrite;
-use function implode;
 use function preg_match;
 use function preg_match_all;
 use function stream_context_create;
@@ -32,7 +31,6 @@ use function strpos;
 use function substr;
 use function usleep;
 use Closure;
-use RuntimeException;
 
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Tests\Suite;
@@ -217,15 +215,6 @@ return new Suite(
          HTTP_Server_CLI::$Encoder = $Encoder;
          SAPI::$Middlewares = new Middlewares;
          unset($GLOBALS['BOOTGLY_METRICS_E2E']);
-      }
-
-      // ? Nested assertion failures MUST fail the outer run — the aggregate
-      //   runner treats any non-throwing autoBoot as passed
-      if ($Suite->failed > 0) {
-         $failures = implode('; ', $Suite->failures);
-         throw new RuntimeException(
-            "E2E_Metrics: {$Suite->failed} nested case(s) failed: {$failures}"
-         );
       }
 
       return true;

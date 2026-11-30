@@ -9,6 +9,7 @@
 #    env    BOOTGLY_CI_BUDGET  seconds before the run counts as stalled (default 600)
 #           BOOTGLY_CI_PHP     the PHP minor version the cell claims (preflight checks it)
 #           BOOTGLY_CI_XDEBUG  1 when the cell runs Xdebug in coverage mode (default 0: absent)
+#           BOOTGLY_CI_APCU    1 when the cell must run the APCu specs: ext-apcu with apc.enable_cli
 set -eo pipefail
 
 # ! Darwin ships no util-linux, procps nor iproute2. The macOS cell installs

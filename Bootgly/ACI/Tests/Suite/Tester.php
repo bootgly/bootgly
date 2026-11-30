@@ -27,10 +27,12 @@ use function microtime;
 use function ob_end_clean;
 use function ob_get_clean;
 use function ob_start;
+use function preg_replace;
 use function sprintf;
 use function str_pad;
 use function str_repeat;
 use function strlen;
+use function trim;
 use AssertionError;
 use Closure;
 use Generator;
@@ -661,7 +663,8 @@ class Tester
          file: $this->filename,
          status: 'failed',
          message: $help,
-         elapsedMs: ($this->finished - $this->started) * 1000
+         elapsedMs: ($this->finished - $this->started) * 1000,
+         skips: $this->list()
       );
 
       // @ exit
@@ -719,7 +722,38 @@ class Tester
          case: $this->Test->case ?? 0,
          file: $this->filename,
          status: 'passed',
-         elapsedMs: ($this->finished - $this->started) * 1000
+         elapsedMs: ($this->finished - $this->started) * 1000,
+         skips: $this->list()
       );
+   }
+
+   /**
+    * List the assertions this case skipped, by description: one plain line
+    * each (no color code, no line break), `assertion #<n>` when it has none.
+    *
+    * @return array<int,string>
+    */
+   private function list (): array
+   {
+      // ? A Results document is the only reader
+      if (Results::$enabled === false) {
+         return [];
+      }
+
+      $skips = [];
+      // @@ results[i] is assertion i + 1, whose description is descriptions[i + 1]
+      foreach ($this->results as $index => $result) {
+         // ?
+         if ($result !== null) {
+            continue;
+         }
+
+         $description = $this->descriptions[$index + 1] ?? null;
+         $line = trim((string) preg_replace(['/\e\[[\d;]*m/', '/\s+/'], ['', ' '], (string) $description));
+         $skips[] = $line !== '' ? $line : 'assertion #' . ($index + 1);
+      }
+
+      // :
+      return $skips;
    }
 }

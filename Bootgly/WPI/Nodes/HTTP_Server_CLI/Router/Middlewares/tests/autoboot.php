@@ -53,5 +53,7 @@ return new Suite(
       '11.6-authentication_deferred_mode',
       // # 1.4.0: a window below 1 second is refused at construction
       '2.6-rate_limit_window_floor',
+      // # 1.4.0: a window above half of Cache::HORIZON is refused at construction
+      '2.7-rate_limit_window_horizon',
    ]
 );

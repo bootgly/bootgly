@@ -12,7 +12,7 @@
 //
 // Every cell must run the suite on the same footing: the PHP it claims, the
 // same extension baseline, php.ini at parity with setup-php's development
-// profile, the Xdebug state it declares, an unprivileged user, a reaping PID 1
+// profile, the Xdebug state and the APCu it declares, an unprivileged user, a reaping PID 1
 // and an IPv6 loopback. A gap here would surface later as silent skips, or as
 // failures blamed on the code, so the preflight fails loudly first and prints
 // what the cell runs on.
@@ -46,6 +46,17 @@ foreach ($extensions as $extension) {
 }
 if (defined('PASSWORD_ARGON2ID') === false) {
    $failures[] = 'PASSWORD_ARGON2ID is undefined (PHP built without Argon2)';
+}
+
+// ? APCu: a cell that declares it (BOOTGLY_CI_APCU=1) runs the APCu Cache
+//   specs, which skip silently without ext-apcu and apc.enable_cli
+if ((string) getenv('BOOTGLY_CI_APCU') === '1') {
+   if (extension_loaded('apcu') === false) {
+      $failures[] = 'ext-apcu is not loaded (BOOTGLY_CI_APCU=1)';
+   }
+   else if (apcu_enabled() === false) {
+      $failures[] = 'APCu is not enabled for the CLI: apc.enable_cli is off (BOOTGLY_CI_APCU=1)';
+   }
 }
 
 // ? php.ini parity with setup-php `ini-file: development` + `disable_functions=""`

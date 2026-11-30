@@ -140,5 +140,7 @@ return new Suite(
       '1.33-timeout_answer',
       // # 1.4.0: the timeout re-arms for every message of a batch
       '1.34-timeout_batch',
+      // # 1.4.0: a TTL above Cache::HORIZON minus the index margin is refused at construction
+      '1.35-ttl_horizon',
    ]
 );

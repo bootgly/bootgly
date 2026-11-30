@@ -165,5 +165,7 @@ return new Suite(
       '1.95-defer_needs_a_transport',
       // # 1.4.0: the re-arming deferral deadline leaves no cycle behind
       '1.96-deadline_frees_by_refcount',
+      // # 1.4.0: a budgeted deferral leaves no expiry and no cycle, answered or errored
+      '1.97-budgeted_deferral_leaves_nothing',
    ]
 );

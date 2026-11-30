@@ -11,7 +11,6 @@ use function fclose;
 use function fsockopen;
 use function getenv;
 use function getmypid;
-use function implode;
 use function is_dir;
 use function is_resource;
 use function posix_kill;
@@ -145,15 +144,6 @@ return new Suite(
             }
             rmdir($storage);
          }
-      }
-
-      // ? Nested assertion failures MUST fail the outer run — the aggregate
-      //   runner treats any non-throwing autoBoot as passed
-      if ($Suite->failed > 0) {
-         $failures = implode('; ', $Suite->failures);
-         throw new RuntimeException(
-            "ACME_E2E: {$Suite->failed} nested case(s) failed: {$failures}"
-         );
       }
 
       return true;

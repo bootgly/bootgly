@@ -133,5 +133,9 @@ return new Suite(
       '2.0.2-Advanced_API-snapshots-file_storage',
       // # 1.4.0: a Suite lists its failed cases for runners that drive it
       '9.5.1-Suite-failures',
+      // # 1.4.0: a Suite driven by its own autoBoot fails the outer run, counting each failed case once
+      '9.5.2-Suite-nested_failure',
+      // # 1.4.0: the agent document lists the assertions each case skipped
+      '9.6.1-Results-skips',
    ]
 );

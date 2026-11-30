@@ -58,6 +58,15 @@ class Suite
     * Default Fixture propagated to Tests without their own Fixture.
     */
    public null|Fixture $Fixture;
+   // engine
+   /**
+    * Whether this Suite's cases run under the JIT. `false` makes the runner set
+    * `opcache.jit=0` for this Suite alone and put the previous value back after
+    * it — for a Suite an engine defect crashes under the JIT. A JIT that cannot
+    * change at runtime (disabled at startup, no JIT buffer) is left as it is,
+    * without an error: the Suite then runs as the whole process does.
+    */
+   public bool $JIT;
    // exit
    public static bool $exitOnFailure = false;
    // output
@@ -125,9 +134,9 @@ class Suite
    /**
     * One line per failed case, in run order — `file: description (message)`,
     * `file: message` when the failing assertion has no description of its own,
-    * `(suite)` for a failure outside any case — so a runner that drives this
-    * Suite itself (a nested E2E suite) can name in its own error which case
-    * failed and why.
+    * `(suite)` for a failure outside any case — what the runner prints for a
+    * Suite whose `autoBoot` muted the Display (a live E2E suite), and what any
+    * caller can report to name which case failed and why.
     * @var array<int,string>
     */
    public array $failures {
@@ -183,6 +192,7 @@ class Suite
     * @param null|array<object> $testables
     * @param null|string $suiteName
    * @param null|Fixture $Fixture
+    * @param null|bool $JIT `false` runs this Suite's cases with the JIT off (see `$JIT`).
     * @param array<int|string,string|array<string>> $tests
     */
    public function __construct (
@@ -197,6 +207,7 @@ class Suite
       null|array $testables = null,
       null|string $suiteName = null,
       null|Fixture $Fixture = null,
+      null|bool $JIT = null,
    )
    {
       // !
@@ -207,6 +218,8 @@ class Suite
       $this->autoReport = $autoReport ?? false;
       $this->autoSummarize = $autoSummarize ?? false;
       $this->Fixture = $Fixture;
+      // engine
+      $this->JIT = $JIT ?? true;
       // exit
       self::$exitOnFailure = $exitOnFailure ?? self::$exitOnFailure;
       // pretesting

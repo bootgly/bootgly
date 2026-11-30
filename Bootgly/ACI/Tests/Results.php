@@ -11,6 +11,7 @@
 namespace Bootgly\ACI\Tests;
 
 
+use const JSON_INVALID_UTF8_SUBSTITUTE;
 use const JSON_UNESCAPED_SLASHES;
 use const JSON_UNESCAPED_UNICODE;
 use const PHP_EOL;
@@ -28,7 +29,7 @@ class Results
    /**
     * Collected test case results.
     *
-    * @var array<int,array{suite:string,case:int,file:string,status:string,message:?string,elapsed_ms:float}>
+    * @var array<int,array{suite:string,case:int,file:string,status:string,message:?string,elapsed_ms:float,skips:array<int,string>}>
     */
    public static array $cases = [];
    /**
@@ -63,6 +64,8 @@ class Results
     * @param string $status 'passed'|'failed'|'skipped'
     * @param null|string $message
     * @param float $elapsedMs
+    * @param array<int,string> $skips The descriptions of the assertions the
+    *        case skipped (`Assertion->skip()`), one plain line each.
     *
     * @return void
     */
@@ -72,7 +75,8 @@ class Results
       string $file,
       string $status,
       null|string $message = null,
-      float $elapsedMs = 0
+      float $elapsedMs = 0,
+      array $skips = []
    ): void
    {
       if (self::$enabled === false) {
@@ -86,11 +90,14 @@ class Results
          'status'     => $status,
          'message'    => $message,
          'elapsed_ms' => round($elapsedMs, 2),
+         'skips'      => $skips,
       ];
    }
 
    /**
-    * Compile the collected records into the structured result array.
+    * Compile the collected records into the structured result array:
+    * `failures` lists the failed cases and `skips` the cases that skipped
+    * assertions, each key present only when it has an entry.
     *
     * @return array<string,mixed>
     */
@@ -101,6 +108,7 @@ class Results
       $casesSkipped = 0;
       $casesPassed = 0;
       $failures = [];
+      $skips = [];
 
       foreach (self::$cases as $entry) {
          match ($entry['status']) {
@@ -117,6 +125,17 @@ class Results
                'file'       => $entry['file'],
                'message'    => $entry['message'],
                'elapsed_ms' => $entry['elapsed_ms'],
+            ];
+         }
+
+         // ! A case that skipped some of its assertions still counts as ran:
+         //   the skipped legs are listed so the report never reads as full
+         if ($entry['skips'] !== []) {
+            $skips[] = [
+               'suite'      => $entry['suite'],
+               'case'       => $entry['case'],
+               'file'       => $entry['file'],
+               'assertions' => $entry['skips'],
             ];
          }
       }
@@ -159,6 +178,10 @@ class Results
          $result['failures'] = $failures;
       }
 
+      if ($skips !== []) {
+         $result['skips'] = $skips;
+      }
+
       if (self::$coverage !== null) {
          $result['coverage'] = self::$coverage;
       }
@@ -167,7 +190,9 @@ class Results
    }
 
    /**
-    * Encode the compiled results as a single-line JSON document.
+    * Encode the compiled results as a single-line JSON document. A byte that
+    * is not UTF-8 (in a failure message or a skipped assertion's description)
+    * becomes U+FFFD instead of failing the whole document.
     *
     * @return string
     */
@@ -175,7 +200,7 @@ class Results
    {
       return json_encode(
          self::compile(),
-         JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
+         JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE
       ) . PHP_EOL;
    }
 }

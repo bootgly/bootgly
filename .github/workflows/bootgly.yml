@@ -208,14 +208,19 @@ jobs:
         #   route's sessions bound): they read REDIS_HOST/REDIS_PORT, and a
         #   REDIS_HOST that does not answer fails them instead of skipping.
         #   Published on the host, so a container cell reaches it through
-        #   host-gateway. Pulled with retries over three registries (ECR
-        #   throttles the runners' shared addresses).
+        #   host-gateway. Bound to loopback and the Docker bridge gateway (what
+        #   host-gateway resolves to) only — never every interface: the
+        #   service has no password. Pulled with retries over three
+        #   registries (ECR throttles the runners' shared addresses).
         name: Start Redis
         if: runner.os == 'Linux'
         run: |
+          gateway=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+          # ! An empty gateway would publish on every interface: stop here
+          [ -n "$gateway" ] || { echo "::error::Docker's bridge network has no gateway to publish Redis on"; exit 1; }
           for attempt in 1 2 3; do
             for image in public.ecr.aws/docker/library/redis:7-alpine mirror.gcr.io/library/redis:7-alpine docker.io/library/redis:7-alpine; do
-              if docker run --detach --name bootgly-redis --publish 6379:6379 "$image" --save '' --appendonly no >/dev/null; then
+              if docker run --detach --name bootgly-redis --publish 127.0.0.1:6379:6379 --publish "$gateway:6379:6379" "$image" --save '' --appendonly no >/dev/null; then
                 for wait in $(seq 1 30); do
                   if docker exec bootgly-redis redis-cli ping 2>/dev/null | grep -q PONG; then
                     exit 0
@@ -244,11 +249,14 @@ jobs:
         with:
           php-version: ${{ matrix.php }}
           ini-file: 'development'
-          ini-values: disable_functions=""
+          # ! The Linux runner cells also run the APCu Cache specs, which skip
+          #   without ext-apcu and apc.enable_cli (BOOTGLY_CI_APCU: preflight
+          #   fails the cell when either is missing)
+          ini-values: disable_functions=""${{ runner.os == 'Linux' && ', apc.enable_cli=1' || '' }}
           # ! The baseline .github/scripts/preflight.php asserts, all built in
           #   or installed by default. setup-php installs what the image
           #   lacks but does not fail on a miss: preflight fails the cell.
-          extensions: mbstring, pcntl, posix, sockets, readline, session, sqlite3, fileinfo, ctype, iconv, tokenizer, zlib, sysvsem, sysvshm, simplexml, openssl
+          extensions: mbstring, pcntl, posix, sockets, readline, session, sqlite3, fileinfo, ctype, iconv, tokenizer, zlib, sysvsem, sysvshm, simplexml, openssl${{ runner.os == 'Linux' && ', apcu' || '' }}
           # ! Xdebug is set per cell, not left to the image (setup-php's PHP
           #   loads it in coverage mode unless told `none`).
           coverage: ${{ matrix.coverage }}
@@ -285,6 +293,7 @@ jobs:
           BOOTGLY_CI_BUDGET: ${{ matrix.budget }}
           BOOTGLY_CI_PHP: ${{ matrix.php }}
           BOOTGLY_CI_XDEBUG: ${{ matrix.coverage == 'xdebug' && '1' || '0' }}
+          BOOTGLY_CI_APCU: ${{ runner.os == 'Linux' && '1' || '0' }}
           REDIS_HOST: ${{ runner.os == 'Linux' && '127.0.0.1' || '' }}
           REDIS_PORT: ${{ runner.os == 'Linux' && '6379' || '' }}
         run: bash .github/scripts/test.sh

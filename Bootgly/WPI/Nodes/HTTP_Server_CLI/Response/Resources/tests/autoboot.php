@@ -13,6 +13,9 @@ return new Suite(
    autoReport: true,
    autoSummarize: true,
    exitOnFailure: true,
+   // ! The tracing JIT crashes this suite's runner (SIGSEGV in a Fiber, an
+   //   engine defect): its cases run with the JIT off until that is fixed
+   JIT: false,
    // * Data
    suiteName: __NAMESPACE__,
    tests: [

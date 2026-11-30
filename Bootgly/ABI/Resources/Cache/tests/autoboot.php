@@ -62,5 +62,9 @@ return new Suite(
       '7.7-security-redis-auth-trace',
       // # 1.4.0: a negative TTL and a renew() to no expiry are refused; a huge TTL saturates
       '1.14-ttl-contract',
+      // # 1.4.0: the APCu driver stores a TTL past 2^31 - 1 as 2^31 - 1, never wrapped
+      '1.15-apcu-ttl-horizon',
+      // # 1.4.0: an APCu tag index keeps the longest lifetime written to it
+      '1.16-apcu-tag-index-lifetime',
    ]
 );

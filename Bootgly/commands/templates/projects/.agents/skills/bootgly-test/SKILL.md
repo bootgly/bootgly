@@ -148,7 +148,7 @@ When `AI_AGENT` has any non-empty value (`0` counts), the runner prints one JSON
 {"result":"failed","agent":"1","suites":{"total":1,"failed":1,"skipped":0,"passed":0},"cases":{"total":2,"failed":1,"skipped":0,"passed":1},"assertions":2,"duration_ms":12.3,"failures":[{"suite":"Project","case":1,"file":"1.1-cart","message":"count is the number of items across the lines","elapsed_ms":0.4}]}
 ```
 
-Read `result` and `failures[]` (`suite` is the `suiteName`, `case` is the 1-based index, plus `file` and `message`). Do not go by the totals alone. `suites.total` counts every registered suite, so suites a targeted run skipped appear as `skipped`. Without `--fail-fast`, a run executes everything and lists every failure. A human run ends with `[test] PASSED — 1 suites: 0 failed, 0 skipped, 1 passed`. The loop: reproduce the failure with `bootgly test <suite> <case> --fail-fast`, fix it, re-run that case, then finish with a full project run.
+Read `result` and `failures[]` (`suite` is the `suiteName`, `case` is the 1-based index, plus `file` and `message`). When a case skipped assertions (a service the host cannot run), `skips[]` lists them per case (`suite`, `case`, `file`, `assertions`): a skipped leg does not make the case skipped — it passes or fails on the assertions that ran. Do not go by the totals alone. `suites.total` counts every registered suite, so suites a targeted run skipped appear as `skipped`. Without `--fail-fast`, a run executes everything and lists every failure. A human run ends with `[test] PASSED — 1 suites: 0 failed, 0 skipped, 1 passed`. The loop: reproduce the failure with `bootgly test <suite> <case> --fail-fast`, fix it, re-run that case, then finish with a full project run.
 
 ## 6. Route (HTTP) tests, when they are worth it
 

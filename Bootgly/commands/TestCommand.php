@@ -63,6 +63,7 @@ use function hash_equals;
 use function implode;
 use function in_array;
 use function ini_get;
+use function ini_set;
 use function is_array;
 use function is_dir;
 use function is_file;
@@ -1615,6 +1616,10 @@ class TestCommand extends Command
       // Suites (e.g. live-server E2E boots) mute the global Display for their
       // own run; restore the caller's mask so later suites stay visible.
       $segments = Display::$segments;
+      // ! JIT — a Suite an engine defect crashes under the JIT runs with it off
+      //   (`@`: a JIT disabled at startup cannot change at runtime — the call
+      //   warns and returns false, and the Suite runs as the process does)
+      $JIT = $Suite->JIT ? false : @ini_set('opcache.jit', '0');
 
       // @
       try {
@@ -1630,6 +1635,19 @@ class TestCommand extends Command
                $Suite->abort(new RuntimeException(
                   "The autoBoot of \"{$Suite->name}\" returned without running or recording any of its cases."
                ));
+            }
+            // ? An autoBoot that muted the Display (a live E2E boot) ran its
+            //   cases unseen: name each failed one where the list shows it
+            if (
+               $Suite->failed > 0
+               && Display::$segments === Display::NONE && $segments !== Display::NONE
+               && Results::$enabled === false && Suite::$quiet === false
+            ) {
+               Display::$segments = $segments;
+               // @@
+               foreach ($Suite->failures as $failure) {
+                  $Suite->Logger->log(debug: "\033[0;30;41m FAIL \033[0m {$failure}" . PHP_EOL);
+               }
             }
             // ? Closure suites run their own lifecycle (E2E boots often fork
             //   server workers, but run their client cases in this process).
@@ -1667,6 +1685,9 @@ class TestCommand extends Command
       finally {
          Display::$segments = $segments;
          Suite::$Observer = null;
+         if ($JIT !== false) {
+            @ini_set('opcache.jit', $JIT);
+         }
 
          // ? A live card interrupted mid-paint (exception) must restore the cursor
          if ($this->painted > 0.0 && getmypid() === $this->owner) {

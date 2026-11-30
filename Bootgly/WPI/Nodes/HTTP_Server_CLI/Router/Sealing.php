@@ -45,7 +45,10 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
  *   forfeited for a decorator.
  * - Seal synchronously. `wait()` is not refused: on the success path the
  *   generation's budget deadline is still armed, and a parked seal is
- *   interrupted with `Response\Timeout` exactly like the work itself.
+ *   interrupted with `Response\Timeout` exactly like the work itself; on the
+ *   errored path the boundary walk's deadline (the same budget, counted from
+ *   the error and again from each expiry) bounds the seal and the Session save, and the Timeout a
+ *   parked seal gets there is contained like any other throw.
  * - Session writes made by a seal persist with the generation — the pass
  *   runs before the deferred save point.
  * - The chain is the one the route was dispatched with, captured while the

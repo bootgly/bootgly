@@ -12,7 +12,6 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI;
 
 
 use const BOOTGLY_PROJECT;
-use const PHP_INT_MAX;
 use const STR_PAD_LEFT;
 use const ZLIB_ENCODING_DEFLATE;
 use const ZLIB_ENCODING_GZIP;
@@ -1689,10 +1688,10 @@ class Response extends Server\Response
     * Bound the boundary walk once the deferral's own budget was spent: a
     * deadline of the same budget that re-arms itself for as long as the walk
     * stays parked, interrupting the running Fiber with a fresh `Timeout` at
-    * each expiry. Returns the closure that disarms it, or null when nothing
-    * can bound the walk (no reactor scheduler, no Fiber).
+    * each expiry. Returns the armed deadline — the caller stops it — or null
+    * when nothing can bound the walk (no reactor scheduler, no Fiber).
     */
-   private static function bound (int|float $budget): null|Closure
+   private static function bound (int|float $budget): null|Deadline
    {
       $Event = TCP_Server_CLI::$Event;
       $Current = Fiber::getCurrent();
@@ -1700,37 +1699,18 @@ class Response extends Server\Response
          return null;
       }
 
-      $Reference = WeakReference::create($Current);
-      $Timer = new class {
-         // * Data
-         public int $ID = 0;
-      };
-      $arm = static function () use (&$arm, $Event, $Reference, $Timer, $budget): void {
-         // ! Same integer-domain clamp as defer(), on every arm: a budget
-         //   beyond the clock's remaining headroom would wrap to a deadline
-         //   in the past — or overflow to a float, which the scheduler files
-         //   as a wall-clock deadline that never fires
-         $now = (int) hrtime(true);
-         $deadline = $budget >= (PHP_INT_MAX - $now) / 1_000_000_000
-            ? PHP_INT_MAX
-            : $now + (int) ($budget * 1_000_000_000);
-         $Timer->ID = $Event->defer($deadline, static function () use (&$arm, $Event, $Reference, $budget): void {
-            $Parked = $Reference->get();
-            if ($Parked === null) {
-               return;
-            }
-            // ! Re-arm BEFORE delivering: interrupt() resumes the Fiber
-            //   synchronously, and the walk may park again
-            $arm();
-            $Event->interrupt($Parked, new Timeout($budget));
-         });
-      };
-      $arm();
+      // @
+      $Walk = new Deadline(
+         $Event,
+         $Current,
+         null,
+         $budget,
+         static fn (int|float $budget): Timeout => new Timeout($budget)
+      );
+      $Walk->arm();
 
       // :
-      return static function () use ($Event, $Timer): void {
-         $Event->cancel($Timer->ID);
-      };
+      return $Walk;
    }
 
    /**
@@ -1838,6 +1818,7 @@ class Response extends Server\Response
          $buffer = '';
          $selected = false;
          $closing = false;
+         $Walk = null;
 
          try {
             // @ Execute user work (may call Fiber::suspend()) — a second
@@ -1928,20 +1909,19 @@ class Response extends Server\Response
                //   ended on, the walk gets a deadline of its own of the same
                //   budget, counted from now — a fresh Timeout lands at the
                //   boundary's wait point and travels outward as any throwing
-               //   recover() would. Disarmed as soon as the walk returns; a
-               //   generation without a budget stays bounded by transport
-               //   teardown only.
+               //   recover() would. It also bounds the Catcher, the seal and
+               //   the Session save of the errored answer, and is stopped
+               //   before the answer is encoded (or once nothing is to be
+               //   sent); a generation without a budget stays bounded by
+               //   transport teardown only.
                $Deadline->stop();
-               $Disarm = $budget > 0 ? self::bound($budget) : null;
+               $Walk = $budget > 0 ? self::bound($budget) : null;
 
                // @ Error boundaries — the route onion has already unwound, so
                //   the route's middleware snapshot is walked here, innermost
                //   first, then the global pipeline. A boundary that throws
                //   hands its Throwable to the next one outward.
                $Errored = self::rescue($Response, $Throwable);
-               if ($Disarm !== null) {
-                  $Disarm();
-               }
 
                // ? A boundary may have handed this generation off (nested
                //   defer()/SSE) or parked while the transport left. A settled
@@ -2016,6 +1996,10 @@ class Response extends Server\Response
                      ]);
                   }
 
+                  // ! The walk's deadline ends with the errored answer's seal
+                  //   and save: the encode and the write never park on it
+                  $Walk?->stop();
+
                   $encoded = is_resource($Package->Connection->Socket) === false;
                   if ($encoded === false) {
                      // @ Connection management, as the success path above
@@ -2068,6 +2052,11 @@ class Response extends Server\Response
             }
          }
          finally {
+            // ! Every other path out of the catch (a boundary handed the
+            //   generation off, or the transport left) stops the walk's
+            //   deadline here
+            $Walk?->stop();
+
             // @ A terminal handoff (SSE, a nested child) settled this
             //   generation from INSIDE the work, so the pre-encode save above
             //   never ran. Persist here — the synchronous cycle does exactly
@@ -2159,7 +2148,7 @@ class Response extends Server\Response
          //   not keep the previous Response/Package/buffer alive, nor the
          //   request snapshot its ledger reservation was just returned for
          $work = $Response = $Package = $buffer = $length = null;
-         $Cancellation = $Exchange = $Deadline = null;
+         $Cancellation = $Exchange = $Deadline = $Walk = null;
          $Errored = $Throwable = null;
          $Request = $Snapshot = null;
          $Unsealed = $Unsaved = $Unreleased = null;

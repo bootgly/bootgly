@@ -254,9 +254,10 @@ final class MCP
     *        directory (`shared` driver, prefix `mcp:`) — never the one
     *        RateLimit or other caches use. Use a Redis-backed Cache when the
     *        workers span hosts.
-    * @param int $TTL Seconds a session survives without a request (an open
-    *        listening stream counts as one; each renewal grants at least 15
-    *        while `GET` streams are enabled).
+    * @param int $TTL Seconds a session survives without a request, from 1 to
+    *        `Cache::HORIZON` minus 5 (the margin its session index outlives
+    *        it by; an open listening stream counts as a request; each renewal
+    *        grants at least 15 while `GET` streams are enabled).
     * @param int $body The largest request body accepted, in bytes.
     * @param int $streams Listening streams one session may hold open; `0`
     *        disables the `GET` stream.
@@ -285,6 +286,11 @@ final class MCP
       // ? Bounds
       if ($TTL < 1 || $body < 1 || $streams < 0) {
          throw new InvalidArgumentException('MCP: TTL and body must be positive and streams not negative.');
+      }
+      // ! The session index outlives its sessions by MARGIN, within Cache::HORIZON
+      $ceiling = Cache::HORIZON - self::MARGIN;
+      if ($TTL > $ceiling) {
+         throw new InvalidArgumentException("MCP: TTL must be at most {$ceiling} seconds ({$TTL} given).");
       }
       if (is_finite($timeout) === false || $timeout < 0) {
          throw new InvalidArgumentException('MCP: timeout must be a finite number of seconds, 0 or more.');
