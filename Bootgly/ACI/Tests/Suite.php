@@ -23,9 +23,11 @@ use function key;
 use function method_exists;
 use function microtime;
 use function next;
+use function preg_replace;
 use function sprintf;
 use function str_pad;
 use function strlen;
+use function trim;
 use Closure;
 use Exception;
 use Throwable;
@@ -118,6 +120,42 @@ class Suite
          }
 
          return true;
+      }
+   }
+   /**
+    * One line per failed case, in run order — `file: description (message)`,
+    * `file: message` when the failing assertion has no description of its own,
+    * `(suite)` for a failure outside any case — so a runner that drives this
+    * Suite itself (a nested E2E suite) can name in its own error which case
+    * failed and why.
+    * @var array<int,string>
+    */
+   public array $failures {
+      get {
+         $failures = [];
+         // @@
+         foreach ($this->records as $record) {
+            // ?
+            if ($record['status'] !== 'failed') {
+               continue;
+            }
+
+            $file = $record['file'] !== '' ? $record['file'] : '(suite)';
+            $description = $record['description'] ?? '';
+            $message = $record['message'] ?? '';
+            $line = match (true) {
+               $description !== '' && $message !== '' => "{$file}: {$description} ({$message})",
+               $description !== '' => "{$file}: {$description}",
+               $message !== '' => "{$file}: {$message}",
+               default => "{$file}: failed"
+            };
+
+            // ! One plain line: no color codes, no line breaks
+            $failures[] = trim((string) preg_replace(['/\e\[[\d;]*m/', '/\s+/'], ['', ' '], $line));
+         }
+
+         // :
+         return $failures;
       }
    }
    // # Stats

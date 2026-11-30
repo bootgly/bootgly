@@ -203,6 +203,34 @@ jobs:
         uses: actions/checkout@v5
         with:
           persist-credentials: false
+      -
+        # ! A Redis for the specs that need one (Cache, Queues, KV, the MCP
+        #   route's sessions bound): they read REDIS_HOST/REDIS_PORT, and a
+        #   REDIS_HOST that does not answer fails them instead of skipping.
+        #   Published on the host, so a container cell reaches it through
+        #   host-gateway. Pulled with retries over three registries (ECR
+        #   throttles the runners' shared addresses).
+        name: Start Redis
+        if: runner.os == 'Linux'
+        run: |
+          for attempt in 1 2 3; do
+            for image in public.ecr.aws/docker/library/redis:7-alpine mirror.gcr.io/library/redis:7-alpine docker.io/library/redis:7-alpine; do
+              if docker run --detach --name bootgly-redis --publish 6379:6379 "$image" --save '' --appendonly no >/dev/null; then
+                for wait in $(seq 1 30); do
+                  if docker exec bootgly-redis redis-cli ping 2>/dev/null | grep -q PONG; then
+                    exit 0
+                  fi
+                  sleep 1
+                done
+                echo "::error::Redis ($image) did not answer PING"
+                exit 1
+              fi
+              docker rm -f bootgly-redis >/dev/null 2>&1 || true
+            done
+            sleep $(( attempt * 30 + RANDOM % 30 ))
+          done
+          echo "::error::cannot start Redis from any registry"
+          exit 1
 
       # # Runner cells
       -
@@ -257,6 +285,8 @@ jobs:
           BOOTGLY_CI_BUDGET: ${{ matrix.budget }}
           BOOTGLY_CI_PHP: ${{ matrix.php }}
           BOOTGLY_CI_XDEBUG: ${{ matrix.coverage == 'xdebug' && '1' || '0' }}
+          REDIS_HOST: ${{ runner.os == 'Linux' && '127.0.0.1' || '' }}
+          REDIS_PORT: ${{ runner.os == 'Linux' && '6379' || '' }}
         run: bash .github/scripts/test.sh
 
       # # Container cells
@@ -328,7 +358,8 @@ jobs:
         # ! --init: docker-init is PID 1 and reaps orphans (TEST-11).
         #   --user: the runner's uid/gid, so the suite runs unprivileged and
         #   owns the bind-mounted checkout. The rest gives the container what
-        #   the runner VM has: IPv6 loopback and the VM's open-file limit.
+        #   the runner VM has: IPv6 loopback, the VM's open-file limit and
+        #   the Redis the host publishes (redis.ci, through host-gateway).
         #   The checkout keeps the runner's short workspace path: the unix
         #   sockets the suite binds under storage/pids/ must fit in sun_path
         #   (108 bytes), and a deep mount silently truncates them.
@@ -340,6 +371,8 @@ jobs:
             --user "$(id -u):$(id -g)" \
             --sysctl net.ipv6.conf.lo.disable_ipv6=0 \
             --ulimit nofile=65536:65536 \
+            --add-host redis.ci:host-gateway \
+            --env REDIS_HOST=redis.ci --env REDIS_PORT=6379 \
             --env BOOTGLY_TEST_TRACE --env BOOTGLY_CI_BUDGET --env BOOTGLY_CI_PHP \
             --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             --workdir "$GITHUB_WORKSPACE" \

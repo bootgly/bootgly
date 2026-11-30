@@ -130,5 +130,7 @@ return new Suite(
       '1.27-sessions_pruning',
       '1.28-sessions_renewal',
       '1.29-sessions_race',
+      // # 1.4.0: the sessions bound on a Redis store (REDIS_HOST)
+      '1.30-sessions_redis',
    ]
 );

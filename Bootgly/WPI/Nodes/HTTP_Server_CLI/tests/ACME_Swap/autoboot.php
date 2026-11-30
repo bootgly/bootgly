@@ -8,6 +8,7 @@ use const SIGTERM;
 use function define;
 use function defined;
 use function getmypid;
+use function implode;
 use function is_dir;
 use function posix_kill;
 use function rmdir;
@@ -115,8 +116,9 @@ return new Suite(
       // ? Nested assertion failures MUST fail the outer run — the aggregate
       //   runner treats any non-throwing autoBoot as passed
       if ($Suite->failed > 0) {
+         $failures = implode('; ', $Suite->failures);
          throw new RuntimeException(
-            "ACME_Swap E2E: {$Suite->failed} nested case(s) failed."
+            "ACME_Swap E2E: {$Suite->failed} nested case(s) failed: {$failures}"
          );
       }
 

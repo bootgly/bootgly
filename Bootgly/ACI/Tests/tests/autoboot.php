@@ -131,5 +131,7 @@ return new Suite(
       '7.3.5-Coverage-paths_and_changes',
       '7.3.6-Coverage-runner_honesty_and_gate',
       '2.0.2-Advanced_API-snapshots-file_storage',
+      // # 1.4.0: a Suite lists its failed cases for runners that drive it
+      '9.5.1-Suite-failures',
    ]
 );
