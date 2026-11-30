@@ -103,23 +103,25 @@ jobs:
             php: '8.5'
         include:
           # # Runner cells (coverage: the Xdebug state; preflight asserts it)
-          # ! 8.5 keeps 900s until a runner run is timed (519s locally,
-          #   without Xdebug).
+          # ! 1200s on every cell since 2026-11-30: full runs reached 850-921s
+          #   (the metrics and MCP-bounds suites of v1.4.0), so 900s no longer
+          #   told a stall from a slow run.
           - os: ubuntu-24.04
             kind: runner
             runner: ubuntu-24.04
             coverage: none
-            budget: 900
+            budget: 1200
             experimental: false
           # ! The required lane: the original job, Xdebug in coverage mode
           #   included (what setup-php leaves on there by default), so the
           #   XDebug branch of 7.1.2-Coverage-detect_xdebug_mode_guard keeps
           #   running. 900s: its first matrix run took 582s of the original
-          #   600s (504s green, 506s at 9b2b958f) — too close to tell a stall.
+          #   600s (504s green, 506s at 9b2b958f) — too close to tell a stall
+          #   (1200s since 2026-11-30, above).
           - os: ubuntu-24.04
             php: '8.4'
             coverage: xdebug
-            budget: 900
+            budget: 1200
             experimental: false
           # ! arm64 is a shipped target (the image is multi-arch), but these
           #   cells cannot be reproduced on an x86_64 host.
@@ -127,7 +129,7 @@ jobs:
             kind: runner
             runner: ubuntu-24.04-arm
             coverage: none
-            budget: 900
+            budget: 1200
             experimental: false
           # ! setup-php supports this image only since 2.40.0, and its VM
           #   kernel (7.0) is not reproduced locally.
@@ -135,7 +137,7 @@ jobs:
             kind: runner
             runner: ubuntu-26.04
             coverage: none
-            budget: 900
+            budget: 1200
             experimental: false
           # ! Darwin (arm64, APFS case-insensitive, BSD userland, no procfs):
           #   the macOS port's proving ground. Expected red until the port
@@ -154,7 +156,7 @@ jobs:
             kind: container
             runner: ubuntu-24.04
             image: public.ecr.aws/docker/library/debian:13
-            budget: 900
+            budget: 1200
             experimental: false
           # ! musl and BusyBox: no GLOB_BRACE, its own strerror() wording, a
           #   setlocale() that accepts any name, BusyBox find and ls — the
@@ -171,7 +173,7 @@ jobs:
             kind: container
             runner: ubuntu-24.04
             image: quay.io/fedora/fedora:44
-            budget: 900
+            budget: 1200
             experimental: false
           # ! glibc 2.34 (the oldest userland) · EL · Remi. Its libedit
           #   (20210216) keeps a ^V read blocked through SIGCHLD, so the
@@ -192,7 +194,7 @@ jobs:
             kind: container
             runner: ubuntu-24.04
             image: bootgly-matrix-base
-            budget: 900
+            budget: 1200
             experimental: false
 
     steps:
