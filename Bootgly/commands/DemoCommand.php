@@ -217,6 +217,8 @@ class DemoCommand extends Command
          61 => 'UI/Button-01.demo.php',
          // Scrollbar
          62 => 'UI/Scrollbar-01.demo.php',
+         // Separator
+         63 => 'UI/Separator-01.demo.php',
       ];
 
       $last = array_key_last($examples);

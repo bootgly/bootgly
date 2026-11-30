@@ -26,5 +26,8 @@ return new Suite(
       '5.3-tabs-switch',
       '5.4-tabs-switching',
       '5.5-tabs-pointer',
+      // # Separator (appended last — earlier indexes stay stable)
+      '6.1-separator-layout',
+      '6.2-separator-glyphs',
    ]
 );
