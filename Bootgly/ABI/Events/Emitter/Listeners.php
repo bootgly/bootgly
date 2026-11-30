@@ -29,10 +29,16 @@ use Bootgly\ABI\Events\Emitter\Listener;
  * each one is still here.
  *
  * The emitter owns its collections: it drops the one left empty from its
- * `$Listeners` map, which is what `check()` and the emit sites read. Register
- * and remove through `Emitter::listen()` and `Emitter::forget()` — a
- * collection emptied directly stays in the map, and its event keeps
- * answering as observed.
+ * `$Listeners` map, which is what `check()` and the emit sites read, and keeps
+ * its `$demands` map in step with `$demanded`. `add()`, `remove()` and `drop()`
+ * are the emitter's: register and remove through `Emitter::listen()` and
+ * `Emitter::forget()`. A collection emptied directly stays in the map, and its
+ * event keeps answering as observed (and as demanded, when the registration
+ * removed was the last non-passive one). A registration added directly never
+ * puts its event in `$demands` — an emit site that reads it (the HTTP server's
+ * request events) emits for that registration only while one made through
+ * `listen()` demands the event — yet a non-passive one keeps that demand after
+ * those are forgotten.
  *
  * @implements IteratorAggregate<int,Listener|Closure>
  */
@@ -41,29 +47,53 @@ class Listeners implements IteratorAggregate
    // * Data
    /**
     * Registrations by id, in dispatch order — descending priority, then
-    * registration order: priority, listener, one-shot flag.
+    * registration order: priority, listener, one-shot flag, passive flag.
     *
     * Kept in order at registration, so an emission iterates it as it is.
     *
-    * @var array<int,array{0:int,1:Listener|Closure,2:bool}>
+    * @var array<int,array{0:int,1:Listener|Closure,2:bool,3:bool}>
     */
    public protected(set) array $entries = [];
 
    // * Metadata
    private int $sequence = 0;
+   /**
+    * Whether at least one registration is not passive — whether its event is
+    * demanded (see `Emitter::$demands`). Scans the registrations: read on
+    * removal only, never per emission.
+    */
+   public bool $demanded {
+      get {
+         foreach ($this->entries as $entry) {
+            if ($entry[3] === false) {
+               return true;
+            }
+         }
+
+         return false;
+      }
+   }
 
 
    /**
     * Register one listener with an optional priority (higher runs first).
     *
     * A one-shot registration (`$once`) is the emitter's to drop before it
-    * delivers to it.
+    * delivers to it. A passive registration (`$passive`) is delivered like any
+    * other, but does not make the collection `$demanded`.
+    *
+    * Called by `Emitter::listen()`, which also records the demand: a
+    * registration added here directly never puts its event in
+    * `Emitter::$demands`, though a non-passive one keeps a demand already
+    * recorded from being taken out.
     */
-   public function add (Listener|Closure $Listener, int $priority = 0, bool $once = false): void
+   public function add (
+      Listener|Closure $Listener, int $priority = 0, bool $once = false, bool $passive = false
+   ): void
    {
       // !
       $id = $this->sequence++;
-      $entry = [$priority, $Listener, $once];
+      $entry = [$priority, $Listener, $once, $passive];
 
       // ?: Not above the last one (the usual registration): it goes last
       $last = array_key_last($this->entries);

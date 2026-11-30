@@ -20,10 +20,10 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
  * An application listener registered before Telemetry at the maximum public
  * priority can stop ordinary event propagation. It must not blind core request
  * accounting. A second leg registers a throwing maximum-priority listener
- * after Telemetry and proves the exceptional terminal path closes without
- * inventing a status: the encoder refuses that request itself (BUGS ENC-12:
- * `500` through `Packages::reject()`), so no Throwable escapes `encode()` and
- * no wire is returned.
+ * after Telemetry and proves the exceptional terminal path closes with the
+ * status the wire gets: the encoder refuses that request itself (BUGS ENC-12:
+ * `500` through `Packages::reject()`), so no Throwable escapes `encode()`, no
+ * wire is returned, and the request is recorded under `5xx`.
  */
 $Probe = new class {
    public string $error = '';
@@ -150,8 +150,9 @@ return new Test(
 
             // ? Ordering control: Telemetry boots first, then a same-priority
             //   application listener throws. Accounting must observe admission
-            //   and replay terminal closure while the encoder refuses the
-            //   request (no escaping Throwable, no returned wire).
+            //   and terminal closure, with the refusal's status, while the
+            //   encoder refuses the request (no escaping Throwable, no
+            //   returned wire).
             $ThrownEvents = new Emitter;
             $ThrownObservability = new Observability(collectors: false);
             Emitter::$Instance = $ThrownEvents;
@@ -263,8 +264,9 @@ return new Test(
             . json_encode($stopped);
       }
 
-      $expectedNoStatus = $expected2xx;
-      $expectedNoStatus['responses_2xx'] = 0;
+      $expected5xx = $expected2xx;
+      $expected5xx['responses_2xx'] = 0;
+      $expected5xx['responses_5xx'] = 1;
       $thrown = $Probe->thrown;
       if (
          ($thrown['wire'] ?? null) !== ''
@@ -272,13 +274,13 @@ return new Test(
          || ($thrown['throwable_message'] ?? null) !== null
          || ($thrown['throwers'] ?? null) !== 1
          || ($thrown['handlers'] ?? null) !== 0
-         || ($thrown['metrics'] ?? null) !== $expectedNoStatus
+         || ($thrown['metrics'] ?? null) !== $expected5xx
       ) {
          Vars::$labels = ['L4 posterior maximum-priority Received throw evidence'];
          dump(json_encode($thrown));
 
          return 'L4 Received-priority throw control did not refuse the request '
-            . 'without a wire, an escaping Throwable or a status.';
+            . 'without a wire or an escaping Throwable, recorded under 5xx.';
       }
 
       return true;

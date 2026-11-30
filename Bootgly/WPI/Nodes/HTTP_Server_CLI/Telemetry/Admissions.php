@@ -11,14 +11,12 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Telemetry;
 
 
-use const PHP_INT_MIN;
 use Closure;
 use Throwable;
 use WeakMap;
 
 use Bootgly\ABI\Events\Emitter;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
-use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Events as RequestEvents;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
 
 
@@ -28,10 +26,26 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
  * Public Received listeners remain mutable and may stop propagation or throw.
  * Encoders invoke this final registry first so one application listener cannot
  * make an admitted exchange invisible to already-booted core telemetry.
+ *
+ * The encoders gate core admission on `$admitting`, never on the public event
+ * bus: an observer registered here is opened for whatever `Received` listeners
+ * exist or go away, and its admission makes the encoders emit nothing.
  */
 final class Admissions
 {
    // * Metadata
+   /**
+    * Whether any core observer was registered, on any emitter — the encoders'
+    * gate before they call `open()`, which still answers per emitter. Set by
+    * `listen()` only, and never cleared (observers are never removed).
+    *
+    * Publicly writable only because PHP 8.4 has no asymmetric visibility for
+    * a static property: it is the per-request gate, so it stays a property
+    * read. Never write it — cleared while an observer is registered, every
+    * observer stops being admitted, silently. A spec that darkens it for a
+    * case puts the value it found back in a `finally`.
+    */
+   public static bool $admitting = false;
    /** @var null|WeakMap<Emitter,array<int,Closure(Exchange):void>> */
    private static null|WeakMap $Emitters = null;
 
@@ -43,14 +57,9 @@ final class Admissions
     */
    public static function listen (Emitter $Emitter, Closure $Observer): void
    {
-      // ? Encoders already perform a direct, allocation-free Received-listener
-      //   lookup. Ensure that lookup also gates core admission, avoiding an
-      //   Admissions method call on the fully unobserved synchronous path.
-      if ($Emitter->check(RequestEvents::Received) === false) {
-         $Emitter->listen(RequestEvents::Received, static function (): void {
-            // Core admission runs before the mutable public event bus.
-         }, priority: PHP_INT_MIN);
-      }
+      // ! The encoders' admission gate: one static read on the unobserved
+      //   synchronous path, independent of any `Received` listener
+      self::$admitting = true;
 
       $Emitters = self::$Emitters ??= new WeakMap;
       /** @var array<int,Closure(Exchange):void> $Observers */
@@ -62,10 +71,12 @@ final class Admissions
    /**
     * Open and admit a lifecycle only when this emitter has core observers.
     *
-    * Encoders call this only after their direct Received-listener gate. Keeping
-    * the empty-registry branch allocation-free preserves the observability
-    * opt-in contract while observed requests still receive their token before
-    * the mutable public event bus runs.
+    * Encoders call this only behind their admission gate (`$admitting`, or a
+    * demanding public `Received` listener). Keeping the empty-registry branch
+    * allocation-free preserves the observability opt-in contract — an emitter
+    * without observers opens nothing even once another emitter has some —
+    * while observed requests still receive their token before the mutable
+    * public event bus runs.
     */
    public static function open (Emitter $Emitter, Request $Request): null|Exchange
    {

@@ -14,6 +14,7 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders;
 use function explode;
 use function implode;
 use function is_array;
+use function spl_object_id;
 use function stripos;
 use function strlen;
 use function strncmp;
@@ -126,18 +127,23 @@ class Encoder_Testing extends Encoders
       }
 
       // @ Public event — request fully decoded (no Emission when unobserved)
+      // ! Mirror production: the public gates read `demands` (a passive
+      //   listener never switches the lifecycle on); core admission has its
+      //   own gate.
       $Emitter = Emitter::$Instance;
-      $receiving = $Emitter->check(RequestEvents::Received);
+      $receiving = isSet($Emitter->demands[spl_object_id(RequestEvents::Received)]);
       if ($Response->deferred || $Response->cacheable === false) {
          Exchange::release($Request);
       }
       $Exchange = null;
-      if ($receiving) {
+      if ($receiving || Admissions::$admitting) {
          $Exchange = Admissions::open($Emitter, $Request);
-         if ($Exchange === null) {
+         if ($Exchange === null && $receiving) {
             $Exchange = new Exchange;
             Exchange::admit($Request, $Exchange);
          }
+      }
+      if ($Exchange !== null) {
          Exchange::bind($Response, $Packages, $Request, $Exchange);
          try {
             $Response->guard();
@@ -152,17 +158,24 @@ class Encoder_Testing extends Encoders
             Cache::flush();
             $guarded = true;
          }
-
+      }
+      if ($receiving) {
          try {
             $Emitter->emit(RequestEvents::Received, $Request);
          }
          catch (Throwable $Throwable) {
-            $Exchange->finish(null);
             // ? A pre-routing listener refused the request: answer it and close,
             //   never let its Throwable reach the reactor — the worker would
             //   die with every connection it serves. A budget refusal is
             //   answered unavailable and reported nowhere.
             $refused = $Throwable instanceof Refusal;
+            // ! Mirror production: close the admitted token with the status
+            //   the wire gets, which a later observer still reads.
+            // ! finish() keeps the status alone: one Response per status serves
+            //   every refusal of the worker — handed to finish() and nothing else
+            static $Refusals = [];
+            $code = $refused ? 503 : 500;
+            $Exchange->finish($Refusals[$code] ??= new Response(code: $code, body: ''));
             if ($refused === false) {
                Throwables::notify($Throwable, [
                   'interface' => 'WPI',
@@ -237,9 +250,9 @@ class Encoder_Testing extends Encoders
       $adopted = false;
       $handled = [];
       $mutated = false;
-      $observed = $Emitter->check(RequestEvents::Handled);
+      $observed = isSet($Emitter->demands[spl_object_id(RequestEvents::Handled)]);
       $Middlewares = SAPI::$Middlewares;
-      $mediated = $receiving
+      $mediated = $Exchange !== null
          || $Middlewares::class !== Middlewares::class
          || $Middlewares->count > 0
          || $observed;
@@ -518,7 +531,7 @@ class Encoder_Testing extends Encoders
 
       // @ Events — request handled, response ready (guarded: zero-alloc when no listeners)
       // ! A handler/middleware may have registered Handled after admission.
-      $handling = $Emitter->check(RequestEvents::Handled);
+      $handling = isSet($Emitter->demands[spl_object_id(RequestEvents::Handled)]);
       if ($handling) {
          if (
             $observed === false

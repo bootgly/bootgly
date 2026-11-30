@@ -38,14 +38,17 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
  * 1. a Received listener ordered after Telemetry throws before Response reset —
  *    the encoder refuses that request itself (BUGS ENC-12: `500` through
  *    `Packages::reject()`, the connection closed), so no Throwable escapes
- *    `encode()` and no wire is returned;
+ *    `encode()` and no wire is returned; the refusal closes the exchange with
+ *    that `500` (BUGS ENC-15);
  * 2. a persistent scoped Response resource throws from clean() during reset;
  * 3. a Session atomic handler throws while save() commits the selected response;
  *    Encoder_ must replace it with a fresh 500 before any wire is emitted.
  *
- * The first two failures are cancellation-like for observability. The
- * reversible Session failure is a completed 5xx lifecycle: total and duration
- * close, the in-flight gauge returns to zero, and exactly one 5xx is recorded.
+ * The refused request and the reversible Session failure are completed 5xx
+ * lifecycles: total and duration close, the in-flight gauge returns to zero,
+ * and exactly one 5xx is recorded. The Resource clean failure is
+ * cancellation-like for observability: it closes total and duration with no
+ * status class.
  */
 $Probe = new class {
    public string $error = '';
@@ -623,7 +626,7 @@ return new Test(
             . json_encode($Probe->control);
       }
 
-      $expectedExceptional = [
+      $expectedCancelled = [
          'requests_total' => 1,
          'in_flight' => 0,
          'duration_count' => 1,
@@ -633,7 +636,7 @@ return new Test(
          'responses_4xx' => 0,
          'responses_5xx' => 0,
       ];
-      $expectedContained = [
+      $expected5xx = [
          'requests_total' => 1,
          'in_flight' => 0,
          'duration_count' => 1,
@@ -703,29 +706,28 @@ return new Test(
 
       $accountingFailures = [];
       foreach ([
-         'posterior Received listener' => $received['metrics'] ?? null,
-         'Response resource clean' => $resource['metrics'] ?? null,
-      ] as $path => $metrics) {
-         if ($metrics !== $expectedExceptional) {
+         'posterior Received listener' => [$received['metrics'] ?? null, $expected5xx],
+         'Response resource clean' => [$resource['metrics'] ?? null, $expectedCancelled],
+         'Session commit' => [$session['metrics'] ?? null, $expected5xx],
+      ] as $path => [$metrics, $expected]) {
+         if ($metrics !== $expected) {
             $accountingFailures[$path] = $metrics;
          }
-      }
-      if (($session['metrics'] ?? null) !== $expectedContained) {
-         $accountingFailures['Session commit'] = $session['metrics'] ?? null;
       }
 
       if ($accountingFailures !== []) {
          Vars::$labels = ['L4 exceptional Telemetry terminal accounting'];
          dump(json_encode([
-            'expected exceptional' => $expectedExceptional,
-            'expected contained' => $expectedContained,
+            'expected cancelled' => $expectedCancelled,
+            'expected 5xx' => $expected5xx,
             'failures' => $accountingFailures,
             'probe' => $Probe,
          ]));
 
          return 'L4 regression: exceptional Encoder_ paths leaked or duplicated core '
             . 'Telemetry accounting. Every admitted throw must close total/duration, '
-            . 'balance in-flight, and count only the contained Session 500. Evidence: '
+            . 'balance in-flight, and count the refused and the contained 500 under 5xx '
+            . 'and the cancelled Resource clean under no class. Evidence: '
             . json_encode($accountingFailures);
       }
 

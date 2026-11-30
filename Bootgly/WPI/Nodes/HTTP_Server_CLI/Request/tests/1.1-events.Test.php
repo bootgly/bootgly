@@ -48,6 +48,27 @@ return new Test(
          description: 'Request.Received and Request.Handled are independent identities'
       );
 
+      // # A passive listener is delivered a hand-emitted pair, but does not
+      //   demand either event — the encoders read demands, never check()
+      $Passive = new Emitter();
+      $delivered = [];
+      $Passive->listen(RequestEvents::Received, function (Emission $Emission) use (&$delivered) {
+         $delivered[] = 'received';
+      }, passive: true);
+      $Passive->listen(RequestEvents::Handled, function (Emission $Emission) use (&$delivered) {
+         $delivered[] = 'handled';
+      }, passive: true);
+      $Passive->emit(RequestEvents::Received, $Request);
+      $Passive->emit(RequestEvents::Handled, $Request, $Response);
+
+      yield assert(
+         assertion: $delivered === ['received', 'handled']
+            && $Passive->demands === []
+            && $Passive->check(RequestEvents::Received)
+            && $Passive->check(RequestEvents::Handled),
+         description: 'Passive Received/Handled listeners receive a manual pair without demanding the events'
+      );
+
       // ! Restore a clean bus for any later suite using the shared instance
       Emitter::$Instance = new Emitter();
    }

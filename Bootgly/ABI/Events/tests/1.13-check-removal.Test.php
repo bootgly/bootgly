@@ -9,7 +9,7 @@ require_once __DIR__ . '/Events.php';
 
 
 return new Test(
-   description: 'Emitter: check() and the public Listeners map answer false again once the last listener of an event is removed',
+   description: 'Emitter: check(), the public Listeners map and demands answer false again once the last listener of an event is removed',
    test: function () {
       $alpha = spl_object_id(Events::Alpha);
       $beta = spl_object_id(Events::Beta);
@@ -36,8 +36,9 @@ return new Test(
       yield assert(
          assertion: $Emitter->check(Events::Alpha) === false
             && isSet($Emitter->Listeners[$alpha]) === false
+            && isSet($Emitter->demands[$alpha]) === false
             && $Emitter->emit(Events::Alpha, 'payload') === null,
-         description: 'Forgetting the last listener: check() is false, the map has no key, emit() returns null'
+         description: 'Forgetting the last listener: check() is false, neither map has a key, emit() returns null'
       );
       yield assert(
          assertion: $Emitter->check(Events::Beta) === true
@@ -87,8 +88,9 @@ return new Test(
       yield assert(
          assertion: $Emitter->check(Events::Alpha) === false
             && isSet($Emitter->Listeners[$alpha]) === false
-            && $Emitter->Listeners === [],
-         description: 'After the emission check() is false and the map is empty'
+            && $Emitter->Listeners === []
+            && $Emitter->demands === [],
+         description: 'After the emission check() is false and both maps are empty'
       );
 
       // # A one-shot listener beside a persistent one
@@ -100,8 +102,9 @@ return new Test(
 
       yield assert(
          assertion: $Emitter->check(Events::Alpha) === true
+            && isSet($Emitter->demands[$alpha]) === true
             && $Emitter->emit(Events::Alpha) instanceof Emission,
-         description: 'Delivering to a one-shot listener leaves an event with other listeners observed'
+         description: 'Delivering to a one-shot listener leaves an event with other listeners observed and demanded'
       );
 
       // # The last listener is forgotten in flight, and a new one registered

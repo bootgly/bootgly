@@ -386,15 +386,17 @@ class Encoder_ extends Encoders
       }
 
       // @ Public event — request fully decoded (no Emission when unobserved)
-      // ! Direct Listeners read instead of check(): the call frame +
+      // ! Direct `demands` read instead of check(): the call frame +
       //   Event&UnitEnum intersection-type check cost ~9% of worker CPU
       //   at 600k req/s. Enum-case object ids are stable per process.
+      //   `demands`, not `Listeners`: a passive listener (Telemetry's
+      //   compatibility pair) must not switch on the public lifecycle below.
       static $received = null, $handled = null;
       $received ??= spl_object_id(RequestEvents::Received);
       $handled ??= spl_object_id(RequestEvents::Handled);
 
       $Emitter = Emitter::$Instance;
-      $receiving = isSet($Emitter->Listeners[$received]);
+      $receiving = isSet($Emitter->demands[$received]);
 
       // ? A deferred capture owns its own Request alias. Detach the reusable
       //   connection Request before deciding whether this new message needs a
@@ -404,16 +406,21 @@ class Encoder_ extends Encoders
       }
 
       // ! Core telemetry opens a lifecycle only when an observer is actually
-      //   registered. A public Received listener also needs one because it can
-      //   retain the pre-reset Response. Plain synchronous requests allocate
-      //   neither Exchange nor lifecycle WeakMaps.
+      //   registered (its own gate, never a `Received` listener). A public
+      //   Received listener also needs one because it can retain the
+      //   pre-reset Response. Plain synchronous requests allocate neither
+      //   Exchange nor lifecycle WeakMaps.
       $Exchange = null;
-      if ($receiving) {
+      if ($receiving || Admissions::$admitting) {
          $Exchange = Admissions::open($Emitter, $Request);
-         if ($Exchange === null) {
+         // ? The admission flag is process-wide; only a public listener of
+         //   THIS emitter makes a lifecycle without a core observer.
+         if ($Exchange === null && $receiving) {
             $Exchange = new Exchange;
             Exchange::admit($Request, $Exchange);
          }
+      }
+      if ($Exchange !== null) {
          Exchange::bind($Response, $Packages, $Request, $Exchange);
          try {
             $Response->guard();
@@ -432,20 +439,26 @@ class Encoder_ extends Encoders
             Cache::flush();
             self::$guarded = true;
          }
-
+      }
+      if ($receiving) {
          try {
             $Emitter->emit(RequestEvents::Received, $Request);
          }
          catch (Throwable $Throwable) {
-            // ! Received runs before Response::reset() and before the main
-            //   routing catcher. A listener failure must still close the
-            //   admitted observational token exactly once.
-            $Exchange->finish(null);
             // ? A pre-routing listener refused the request: answer it and close,
             //   never let its Throwable reach the reactor — the worker would
             //   die with every connection it serves. A budget refusal is
             //   answered unavailable and reported nowhere.
             $refused = $Throwable instanceof Refusal;
+            // ! Received runs before Response::reset() and before the main
+            //   routing catcher. A listener failure must still close the
+            //   admitted observational token exactly once — with the status
+            //   the wire gets, which an observer registered later still reads.
+            // ! finish() keeps the status alone: one Response per status serves
+            //   every refusal of the worker — handed to finish() and nothing else
+            static $Refusals = [];
+            $code = $refused ? 503 : 500;
+            $Exchange->finish($Refusals[$code] ??= new Response(code: $code, body: ''));
             if ($refused === false) {
                Throwables::notify($Throwable, [
                   'interface' => 'WPI',
@@ -518,7 +531,7 @@ class Encoder_ extends Encoders
          self::$observed = false;
          self::$mediated = false;
       }
-      self::$observed = isSet($Emitter->Listeners[$handled]);
+      self::$observed = isSet($Emitter->demands[$handled]);
 
       // @
       try {
@@ -585,7 +598,10 @@ class Encoder_ extends Encoders
                // ! Cache eligibility keeps `count` as an ADDITIONAL term: its
                //   deliberate non-zero default fails closed for an instance
                //   that never ran the constructor.
-               self::$mediated = $receiving
+               // ! An admitted Exchange mediates, whoever admitted it: a core
+               //   observer (Telemetry) keeps the route cache out exactly as
+               //   a public `Received` listener does.
+               self::$mediated = $Exchange !== null
                   || $piped
                   || $Middlewares->count > 0
                   || self::$observed;
@@ -951,7 +967,7 @@ class Encoder_ extends Encoders
       // ! Re-read the same Emitter: handlers/middleware may register a
       //   listener after admission. A late listener cannot influence the
       //   earlier replay decision, so materialize a hit before it observes it.
-      $observed = isSet($Emitter->Listeners[$handled]);
+      $observed = isSet($Emitter->demands[$handled]);
       if ($observed) {
          if (
             self::$observed === false // @phpstan-ignore booleanAnd.alwaysFalse, booleanAnd.alwaysFalse, booleanAnd.alwaysFalse

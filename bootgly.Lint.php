@@ -23,6 +23,7 @@ $pending = 'Left to the in-flight coverage gate change that owns this file';
 $configured = 'Static, so PHP 8.4 gives it no asymmetric visibility: adopted from the Configs, read by the encoders';
 $booted = 'Static, so PHP 8.4 gives it no asymmetric visibility: built at boot, read by the encoders and the workers';
 $shared = 'Static, so PHP 8.4 gives it no asymmetric visibility: the transport\'s sibling classes bump this per-worker total';
+$admitted = 'Static, so PHP 8.4 gives it no asymmetric visibility: set when a core observer registers, read by the encoders';
 
 
 return new Lint(
@@ -588,6 +589,7 @@ return new Lint(
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Response.php', reason: $writable, symbol: 'Response::$stream'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Response/Raw/Header.php', reason: $writable, symbol: 'Header::$Cookies'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Router.php', reason: $writable, symbol: 'Router::$Route'),
+      new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Telemetry/Admissions.php', reason: $admitted, symbol: 'Admissions::$admitting'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/WS_Client_CLI/Message.php', reason: $writable, symbol: 'Message::$binary'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/WS_Client_CLI/Message/Frame.php', reason: $writable, symbol: 'Frame::$consumed'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/WS_Client_CLI/Message/Frame.php', reason: $writable, symbol: 'Frame::$error'),

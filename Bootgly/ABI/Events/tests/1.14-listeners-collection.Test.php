@@ -7,7 +7,7 @@ use Bootgly\ACI\Tests\Suite\Test;
 
 
 return new Test(
-   description: 'Emitter\Listeners: add(), remove(), drop() and iteration keep the registrations in dispatch order under stable ids',
+   description: 'Emitter\Listeners: add(), remove(), drop() and iteration keep the registrations in dispatch order under stable ids; demanded follows the non-passive ones',
    test: function () {
       $A = fn () => 'a';
       $B = fn () => 'b';
@@ -25,20 +25,68 @@ return new Test(
       $Listeners->add($A);
       $Listeners->add($B, 10);
       $Listeners->add($C, once: true);
-      $Listeners->add($D, 10);
+      $Listeners->add($D, 10, passive: true);
 
       yield assert(
          assertion: $Listeners->entries === [
-            1 => [10, $B, false],
-            3 => [10, $D, false],
-            0 => [0, $A, false],
-            2 => [0, $C, true],
+            1 => [10, $B, false, false],
+            3 => [10, $D, false, true],
+            0 => [0, $A, false, false],
+            2 => [0, $C, true, false],
          ],
-         description: 'entries holds priority, listener and one-shot flag by registration id, highest priority first, ties in registration order'
+         description: 'entries holds priority, listener, one-shot and passive flags by registration id, highest priority first, ties in registration order'
       );
       yield assert(
          assertion: iterator_to_array($Listeners) === [$B, $D, $A, $C],
          description: 'Iteration yields the listeners as a list in dispatch order — the ids are the keys of entries only'
+      );
+
+      // # demanded: whether a registration is not passive
+      $Listeners = new Listeners();
+
+      yield assert(
+         assertion: $Listeners->demanded === false,
+         description: 'An empty collection is not demanded'
+      );
+
+      $Once = new Listeners();
+      $Once->add($A, once: true);
+
+      yield assert(
+         assertion: $Once->demanded === true,
+         description: 'A non-passive one-shot registration alone makes the collection demanded'
+      );
+
+      $Listeners->add($A, passive: true);
+      $Listeners->add($B, 5, passive: true);
+
+      yield assert(
+         assertion: $Listeners->demanded === false && count($Listeners->entries) === 2,
+         description: 'Passive registrations alone do not make the collection demanded'
+      );
+
+      $Listeners->add($C, -5);
+
+      yield assert(
+         assertion: $Listeners->demanded === true,
+         description: 'One non-passive registration, whatever its priority, makes it demanded'
+      );
+
+      $Listeners->remove($C);
+
+      yield assert(
+         assertion: $Listeners->demanded === false
+            && iterator_to_array($Listeners) === [$B, $A],
+         description: 'Removing the only non-passive registration leaves it not demanded, the passive ones in place'
+      );
+
+      $Listeners->add($A);
+      $Listeners->remove($A);
+
+      yield assert(
+         assertion: $Listeners->demanded === false
+            && iterator_to_array($Listeners) === [$B],
+         description: 'remove() of a listener registered both passive and not removes both registrations'
       );
 
       // # Priorities below, between and above the registered ones

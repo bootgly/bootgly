@@ -153,8 +153,9 @@ class Response extends Server\Response
    /**
     * Whether this response may become worker-shared route-cache wire.
     *
-    * A Received listener, global middleware or a Handled listener makes this
-    * false before routing.
+    * An admitted request lifecycle — a core observer such as Telemetry, or a
+    * demanding (non-passive) Received listener —, global middleware or a
+    * demanding Handled listener makes this false before routing.
     * Deferred clones retain that decision, preventing their later stash()
     * from bypassing a lifecycle boundary the live encoder cannot serialize
     * into reusable raw wire.

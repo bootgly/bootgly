@@ -28,6 +28,7 @@ return new Suite(
       '1.12-one-shot-throw',
       '1.13-check-removal',
       '1.14-listeners-collection',
+      '1.15-passive-listeners',
 
       '2.1-selector-read',
       '2.2-selector-write',

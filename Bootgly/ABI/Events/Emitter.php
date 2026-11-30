@@ -43,6 +43,20 @@ final class Emitter
    // (forget(), or a one-shot delivered) removes the key.
    /** @var array<int,Listeners> */
    public protected(set) array $Listeners = [];
+   /**
+    * Events with at least one listener that is not passive, keyed like
+    * `$Listeners` (the `spl_object_id()` of the case).
+    *
+    * Where `$Listeners` (and `check()`) answers "would `emit()` deliver to
+    * anyone", this map answers "does a listener ask for the event". Read it
+    * only at an emit site whose emission switches on work beyond delivery —
+    * isSet($Emitter->demands[$id]) — so a passive listener never makes that
+    * site emit, and still receives every emission that happens anyway.
+    * Kept in step by `listen()`, `forget()` and a one-shot delivery.
+    *
+    * @var array<int,true>
+    */
+   public protected(set) array $demands = [];
 
 
    /**
@@ -54,16 +68,29 @@ final class Emitter
     * same event again. A one-shot listener that an emission never reaches
     * (propagation stopped above it) stays registered.
     *
+    * A `$passive` listener is delivered like any other, but does not demand
+    * the event: it never makes an emit site that reads `$demands` emit. Use
+    * it for a listener whose work those sites already do another way.
+    *
     * @param Event&UnitEnum $Event
     */
    public function listen (
       Event&UnitEnum $Event,
       Listener|Closure $Listener,
       int $priority = 0,
-      bool $once = false
+      bool $once = false,
+      bool $passive = false
    ): self
    {
-      ($this->Listeners[spl_object_id($Event)] ??= new Listeners)->add($Listener, $priority, $once);
+      // !
+      $id = spl_object_id($Event);
+
+      // @
+      ($this->Listeners[$id] ??= new Listeners)->add($Listener, $priority, $once, $passive);
+
+      if ($passive === false) {
+         $this->demands[$id] = true;
+      }
 
       // :
       return $this;
@@ -77,7 +104,8 @@ final class Emitter
     * it returns, the listener is not delivered to again, not even by an
     * emission already in flight; the other listeners of that emission run
     * as if it had never been registered. Removing the last listener of an
-    * event makes `check()` answer false again.
+    * event makes `check()` answer false again; removing the last one that is
+    * not passive takes the event out of `$demands`.
     *
     * @param Event&UnitEnum $Event
     *
@@ -98,7 +126,11 @@ final class Emitter
 
       // ? Last listener gone: the event is unobserved again
       if ($Listeners->entries === []) {
-         unset($this->Listeners[$id]);
+         unset($this->Listeners[$id], $this->demands[$id]);
+      }
+      // ? Last non-passive listener gone: the event is no longer demanded
+      else if ($Listeners->demanded === false) {
+         unset($this->demands[$id]);
       }
 
       // :
@@ -111,6 +143,9 @@ final class Emitter
     * Lets a hot emit site skip building the payload (and the Emission) when
     * nobody is listening, preserving zero allocation at the call site:
     * `$Emitter->check($Event) && $Emitter->emit($Event, ...$payload)`.
+    * Passive listeners count: `check()` answers whether `emit()` would
+    * deliver. A site whose emission switches on work beyond delivery reads
+    * `$demands` instead.
     *
     * @param Event&UnitEnum $Event
     */
@@ -173,7 +208,11 @@ final class Emitter
             $Listeners->drop($key);
 
             if ($Listeners->entries === []) {
-               unset($this->Listeners[$id]);
+               unset($this->Listeners[$id], $this->demands[$id]);
+            }
+            // ? The last non-passive registration was this one-shot
+            else if ($entry[3] === false && $Listeners->demanded === false) {
+               unset($this->demands[$id]);
             }
          }
 

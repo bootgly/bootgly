@@ -139,7 +139,8 @@ final class Exchange implements Disconnecting
     * Bind the current pre-reset transport context for one Response.
     *
     * The encoder consumes this context immediately through Response::guard()
-    * before invoking public Received listeners. Keeping it here avoids adding
+    * for every admitted exchange, before invoking any public Received
+    * listener. Keeping it here avoids adding
     * lifecycle arguments to Response's public, overridable method signature.
     */
    public static function bind (
@@ -239,9 +240,9 @@ final class Exchange implements Disconnecting
    /**
     * Inspect whether an active exchange has terminal observers.
     *
-    * A public Received listener alone still creates an exchange for clone
-    * tombstones, but only an observer such as Telemetry requires a scheduler
-    * that can deliver deterministic cancellation.
+    * A demanding (non-passive) public Received listener alone still creates
+    * an exchange for clone tombstones, but only an observer such as Telemetry
+    * requires a scheduler that can deliver deterministic cancellation.
     */
    public function inspect (): bool
    {

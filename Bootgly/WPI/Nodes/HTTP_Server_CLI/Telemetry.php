@@ -34,9 +34,14 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Telemetry\Admissions;
  * legacy/manual producers.
  *
  * Opt-in: nothing is recorded until `boot()` registers the observers. The HTTP
- * core opens a lifecycle token only for an observer, a public Received boundary
- * or the first clone/defer/SSE escape; ordinary synchronous requests keep the
- * allocation-free path when telemetry is off.
+ * core opens a lifecycle token only for a core observer, a public Received
+ * boundary or the first clone/defer/SSE escape; ordinary synchronous requests
+ * keep the allocation-free path when telemetry is off.
+ *
+ * The compatibility listeners are passive: they receive every Received/Handled
+ * emission that happens, but never make the HTTP core emit those events — a
+ * production request reaches Telemetry through its core admission alone, so
+ * turning Telemetry on does not switch on the public event path.
  *
  * Hot-path design: count / in-flight / status are plain scalar accumulators incremented per request
  * (no instrument method calls); they are exposed through *observable* instruments that read those
@@ -114,6 +119,10 @@ class Telemetry
       // ! Core admission must precede ordinary stoppable/throwing listeners;
       //   otherwise their propagation decision could make an admitted request
       //   invisible to Telemetry before the encoder terminalizes its token.
+      // ! Passive: the HTTP core admits production requests through
+      //   Admissions above, so this listener must not light the encoder's
+      //   public Received gate (which would emit, and mediate, every request).
+      //   A manual emit() still delivers to it.
       $Emitter->listen(RequestEvents::Received, function (Emission $Emission) use (
          $Observer,
       ): void {
@@ -133,8 +142,10 @@ class Telemetry
          // @ Production invokes the same observer through Admissions before
          //   the stoppable public bus; record() deduplicates this delivery.
          $Observer($Exchange);
-      }, priority: PHP_INT_MAX);
+      }, priority: PHP_INT_MAX, passive: true);
 
+      // @ Handled — closes a manual compatibility pair. Passive for the same
+      //   reason: production completion terminalizes its admitted Exchange.
       $Emitter->listen(RequestEvents::Handled, function (Emission $Emission): void {
          $Request = $Emission->payload[0] ?? null;
          $Response = $Emission->payload[1] ?? null;
@@ -153,7 +164,7 @@ class Telemetry
          }
 
          $Exchange->finish($Response instanceof Response ? $Response : null);
-      }, priority: PHP_INT_MAX);
+      }, priority: PHP_INT_MAX, passive: true);
    }
 
    /**

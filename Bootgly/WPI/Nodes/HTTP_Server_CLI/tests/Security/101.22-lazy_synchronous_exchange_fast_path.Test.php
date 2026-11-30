@@ -18,7 +18,9 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
  * A plain synchronous request on a fresh emitter has no lifecycle consumer
  * and must not allocate either Exchange registry. A separate observed request
  * proves the same production Decoder_ -> Encoder_ fixture still opens, binds
- * and terminalizes one Exchange when the lifecycle is actually requested.
+ * and terminalizes one Exchange when the lifecycle is actually requested. A
+ * last request, on an emitter without a core observer while another emitter
+ * has one, proves the process-wide admission gate opens nothing for it.
  */
 $Probe = new class {
    public string $error = '';
@@ -26,6 +28,8 @@ $Probe = new class {
    public array $fast = [];
    /** @var array<string,mixed> */
    public array $observed = [];
+   /** @var array<string,mixed> */
+   public array $foreign = [];
 };
 
 return new Test(
@@ -52,6 +56,9 @@ return new Test(
          $RegistryState[$name] = $Property->getValue();
          $Property->setValue(null, null);
       }
+      // ! The admission gate is process-wide: start it dark, put it back after
+      $admitting = Admissions::$admitting;
+      Admissions::$admitting = false;
 
       try {
          $Fixture(static function (
@@ -176,6 +183,42 @@ return new Test(
                'owner_cleared' => Exchange::fetch(Server::$Request) === null,
                'terminals' => $terminals,
             ];
+
+            // # An emitter without a core observer, the gate lit by another
+            $ForeignEmitter = new Emitter;
+            $Configure($ForeignEmitter);
+
+            $foreignHandlers = 0;
+            $foreignExchange = null;
+            SAPI::$Handler = static function (
+               Request $Request,
+               Response $Response,
+               Router $Router,
+            ) use (&$foreignHandlers, &$foreignExchange): Generator {
+               yield $Router->route('/l4/lazy-sync/foreign', static function (
+                  Request $Request,
+                  Response $Response,
+               ) use (&$foreignHandlers, &$foreignExchange): Response {
+                  $foreignHandlers++;
+                  $foreignExchange = Exchange::fetch($Request) instanceof Exchange;
+
+                  return $Response(
+                     code: 200,
+                     body: 'L4-LAZY-SYNC-FOREIGN',
+                  );
+               }, GET);
+            };
+
+            $foreign = $Run(static fn (): string => $Encode(
+               "GET /l4/lazy-sync/foreign HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            ));
+            $Probe->foreign = [
+               ...$foreign,
+               'handlers' => $foreignHandlers,
+               'exchange' => $foreignExchange,
+               'admissions' => $admissions,
+               'admitting' => Admissions::$admitting,
+            ];
          });
       }
       catch (Throwable $Throwable) {
@@ -185,6 +228,7 @@ return new Test(
          foreach ($Properties as $name => $Property) {
             $Property->setValue(null, $RegistryState[$name]);
          }
+         Admissions::$admitting = $admitting;
       }
 
       return "GET /l4/lazy-sync/harness HTTP/1.1\r\n"
@@ -255,6 +299,22 @@ return new Test(
       ) {
          return 'L4 security regression: pay-for-use skipped or corrupted the '
             . 'observed synchronous lifecycle. Evidence: ' . json_encode($observed);
+      }
+
+      $foreign = $Probe->foreign;
+      if (
+         ($foreign['throwable_class'] ?? null) !== null
+         || is_string($foreign['wire'] ?? null) === false
+         || str_contains($foreign['wire'], 'HTTP/1.1 200 OK') === false
+         || str_contains($foreign['wire'], 'L4-LAZY-SYNC-FOREIGN') === false
+         || ($foreign['handlers'] ?? null) !== 1
+         || ($foreign['exchange'] ?? null) !== false
+         || ($foreign['admissions'] ?? null) !== 1
+         || ($foreign['admitting'] ?? null) !== true
+      ) {
+         return 'L4 performance regression: the process-wide admission gate '
+            . 'opened a lifecycle for an emitter without a core observer. Evidence: '
+            . json_encode($foreign);
       }
 
       return true;
