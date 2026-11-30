@@ -18,7 +18,8 @@
  * - `silent-probe`: never answers `server/discover`;
  * - `exit-probe`: exits when `server/discover` arrives;
  * - `flood`: writes 1 MiB to stderr before reading stdin;
- * - `stubborn`: ignores the end of stdin and `SIGTERM`.
+ * - `stubborn`: ignores the end of stdin and `SIGTERM`;
+ * - `farewell`: writes `farewell` to stderr past the end of stdin, then dies at once (`SIGKILL`).
  *
  * Tools (`tools/call`): `ping-first` (asks the client `ping` and
  * `sampling/createMessage`, then returns both answers), `slow` (`ms`
@@ -163,6 +164,14 @@ while (($line = fgets(STDIN)) !== false) {
    }
 }
 
+// ? Past the end of stdin: last words on stderr, then the exit
+if ($has('farewell')) {
+   fwrite(STDERR, "farewell\n");
+   // ! Gone at once: no shutdown for the client to read through
+   if (function_exists('posix_kill')) {
+      posix_kill(getmypid(), 9);
+   }
+}
 // ? Past the end of stdin: a stubborn child stays
 if ($has('stubborn')) {
    // @@

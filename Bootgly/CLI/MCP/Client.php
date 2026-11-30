@@ -23,6 +23,7 @@ use function count;
 use function ctype_digit;
 use function error_clear_last;
 use function error_get_last;
+use function explode;
 use function fclose;
 use function feof;
 use function file_get_contents;
@@ -36,6 +37,8 @@ use function in_array;
 use function intdiv;
 use function is_array;
 use function is_dir;
+use function is_executable;
+use function is_file;
 use function is_int;
 use function is_resource;
 use function is_string;
@@ -44,6 +47,7 @@ use function min;
 use function octdec;
 use function posix_getrlimit;
 use function posix_setrlimit;
+use function posix_strerror;
 use function preg_match;
 use function preg_replace;
 use function proc_close;
@@ -52,10 +56,12 @@ use function proc_open;
 use function proc_terminate;
 use function random_bytes;
 use function restore_error_handler;
+use function rtrim;
 use function scandir;
 use function serialize;
 use function set_error_handler;
 use function str_contains;
+use function str_ends_with;
 use function stream_select;
 use function stream_set_blocking;
 use function strlen;
@@ -99,9 +105,17 @@ use Bootgly\API\RPC\MCP_Client\Transport;
  *   lists them). The start takes one more descriptor for each one mapped: the
  *   soft open-files limit is raised by exactly that much for it (within the
  *   hard limit) and restored in the parent — the child keeps the raised one.
+ *   Where that cannot make room (the soft limit equals the hard one, the hard
+ *   one caps the raise, or ext-posix is missing), they are closed in the child
+ *   instead: a shell (`/bin/sh`, else `/bin/bash --posix`) closes them and
+ *   `exec`s the command, found on the parent's `PATH`, which keeps the process
+ *   id. The shell's options (`SHELLOPTS`, `BASHOPTS`) are kept from it, it
+ *   adds `PWD` and `SHLVL`, and a program it cannot run fails the message as
+ *   an exit of the server.
  * - One `stream_select` loop under the deadline writes stdin without blocking
  *   and reads stdout and stderr apart: stderr goes to `Sink` (else it is
- *   read and dropped), so it never fills its pipe and stalls the child. A
+ *   read and dropped), so it never fills its pipe and stalls the child —
+ *   what a child that exited left in it too. A
  *   signal that cuts the wait short is waited through; any other failure to
  *   wait (pipes numbered past `FD_SETSIZE`) fails the call (`Transport`).
  * - Lines that are not the awaited answer: notifications are skipped; in the
@@ -130,6 +144,12 @@ final class Client extends Transport
    public const array ENVIRONMENT = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'LANG', 'TMPDIR'];
    /** Seconds the child gets to exit after its stdin closes, then again after `SIGTERM`. */
    public const int GRACE = 1;
+   /**
+    * The launcher of a start the parent has no descriptors to map: the shell
+    * closes the `$1` inherited descriptors that follow and `exec`s the rest
+    * (the command), keeping the process id.
+    */
+   private const string LAUNCHER = 'i=$1; shift; while :; do case $i in 0) break;; esac; eval "exec $1>&-"; shift; i=$((i-1)); done; exec -- "$@"';
 
    // * Config
    /**
@@ -163,6 +183,13 @@ final class Client extends Transport
    // * Metadata
    /** The per-process key of the peer digest. */
    private static string $key = '';
+   /**
+    * The shell that runs the launcher (it closes descriptors past 9); probed
+    * once per process: `[]` when none does, null until probed.
+    *
+    * @var null|list<string>
+    */
+   private static null|array $shell = null;
    /** The child's process id; `0` while none runs. */
    public private(set) int $pid = 0;
    /** @var null|resource */
@@ -442,9 +469,12 @@ final class Client extends Transport
       // ! The pipes — and every other descriptor the child would inherit (the
       //   parent's sockets and files are not close-on-exec) set to /dev/null
       //   in the child: `proc_open` closes nothing else
-      $descriptors = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+      $standard = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+      $descriptors = $standard;
+      $inherited = [];
       foreach (self::enumerate() as $descriptor) {
          $descriptors[$descriptor] = ['null'];
+         $inherited[] = "{$descriptor}";
       }
 
       // ! Room for the start: `proc_open` opens one more descriptor in the
@@ -486,14 +516,45 @@ final class Client extends Transport
             posix_setrlimit(POSIX_RLIMIT_NOFILE, $soft, $hard);
          }
       }
+      // ! PHP's reason (a missing program or directory, a descriptor limit…),
+      //   in the English of the C locale or in the one set (`EMFILE`: 24) —
+      //   at its end, as the system-wide `ENFILE` text extends it
+      $reason = is_resource($process) ? '' : (error_get_last()['message'] ?? '');
+      $translated = function_exists('posix_strerror') ? posix_strerror(24) : '';
+      $exhausted = static fn (string $reason): bool => str_ends_with(rtrim($reason, '.'), 'Too many open files')
+         || ($translated !== '' && str_ends_with(rtrim($reason, '.'), $translated));
+      // ? Out of descriptors for the mapping (no raise made room): the
+      //   inherited ones are closed in the child instead, by a shell that
+      //   `exec`s the command — only the pipes are opened here. The program is
+      //   found on the parent's `PATH`, as a direct start finds it; the
+      //   shell's own options (`SHELLOPTS`, `BASHOPTS`) stay out
+      $shell = $mapped > 0 && $exhausted($reason) ? self::probe() : [];
+      if ($shell !== []) {
+         $command = $this->command;
+         $command[0] = self::locate($command[0]);
+         $launcher = $environment;
+         unset($launcher['SHELLOPTS'], $launcher['BASHOPTS']);
+
+         $Pipes = [];
+         error_clear_last();
+         $process = @proc_open(
+            [...$shell, '-c', self::LAUNCHER, 'sh', (string) $mapped, ...$inherited, ...$command],
+            $standard,
+            $Pipes,
+            $this->directory,
+            $launcher
+         );
+         $reason = is_resource($process) ? '' : (error_get_last()['message'] ?? '');
+      }
       if (is_resource($process) === false) {
-         // ! PHP's reason (a missing program or directory, a descriptor limit…)
-         $reason = error_get_last()['message'] ?? '';
          $reason = $reason === '' ? '.' : ": {$reason}";
-         // ? Out of descriptors even so: each one mapped takes one more in the
-         //   parent for the start — the hard limit capped the raise, or the
-         //   soft one could not be raised, or no room was left for the pipes
-         if ($mapped > 0 && str_contains($reason, 'Too many open files')) {
+         // ? Out of descriptors even so: with the launcher, no room was left
+         //   for the pipes; without it (no shell closes descriptors past 9),
+         //   each one mapped takes one more in the parent for the start
+         if ($shell !== [] && $exhausted($reason)) {
+            $reason .= ' (no room is left for its pipes — raise the open-files limit).';
+         }
+         else if ($mapped > 0 && $exhausted($reason)) {
             // ! "hard" only when the hard limit capped the raise and the
             //   soft one had room for the pipes (3 × 2) before it
             $scope = $raised && $capped && $soft - $mapped - 3 >= 6 ? 'hard ' : '';
@@ -559,6 +620,74 @@ final class Client extends Transport
    }
 
    /**
+    * The shell that can run the launcher: `/bin/sh`, else `/bin/bash` (in
+    * POSIX mode, so `BASH_ENV` is not read) — the first that closes a
+    * descriptor past 9 (dash takes `10` for a command); `[]` when none can.
+    * A shell found is kept for the process; none, once every shell ran.
+    *
+    * @return list<string>
+    */
+   private static function probe (): array
+   {
+      // ? Probed once per process
+      if (self::$shell !== null) {
+         return self::$shell;
+      }
+
+      // ! Settled only by shells that ran: one that could not be spawned
+      //   (missing, or a passing limit) is tried again on the next start
+      $settled = true;
+
+      // @@ Nothing opened here or there: stderr closed, no command to find,
+      //    fd 10 closed twice (the second time, one that is not open)
+      foreach ([['/bin/sh'], ['/bin/bash', '--posix']] as $shell) {
+         $Pipes = [];
+         $process = @proc_open([...$shell, '-c', 'exec 2>&-; exec 10<&-; exec 10<&-', 'sh'], [], $Pipes, null, ['PATH' => '/nonexistent']);
+         if (is_resource($process) === false) {
+            $settled = false;
+
+            continue;
+         }
+         if (proc_close($process) === 0) {
+            self::$shell = $shell;
+
+            return $shell;
+         }
+      }
+      if ($settled) {
+         self::$shell = [];
+      }
+
+      // :
+      return [];
+   }
+
+   /**
+    * The file a program name runs, found on the parent's `PATH` as
+    * `posix_spawnp()` finds it; the name itself when it holds a `/` or no
+    * executable file matches.
+    */
+   private static function locate (string $program): string
+   {
+      // ? A path already
+      if ($program === '' || str_contains($program, '/')) {
+         return $program;
+      }
+
+      // @@
+      $path = getenv('PATH');
+      foreach (explode(':', is_string($path) ? $path : '/bin:/usr/bin') as $directory) {
+         $file = $directory === '' ? $program : "{$directory}/{$program}";
+         if (@is_file($file) && @is_executable($file)) {
+            return $directory === '' ? "./{$program}" : $file;
+         }
+      }
+
+      // :
+      return $program;
+   }
+
+   /**
     * Whether the child still runs.
     */
    private function check (): bool
@@ -602,7 +731,23 @@ final class Client extends Transport
     */
    private function discard (): void
    {
-      // @
+      // @ What the child left in stderr (its last words, a fatal trace)
+      //   still reaches the Sink — bounded: a grandchild may hold the pipe
+      //   and keep writing
+      $Error = $this->error;
+      if ($Error !== null && $this->process !== null) {
+         for ($read = 0; $read < 1_048_576; $read += strlen($chunk)) {
+            $chunk = @fread($Error, 65_536);
+            if ($chunk === false || $chunk === '') {
+               break;
+            }
+            $this->drain($chunk);
+            // ? The Sink let go of the child itself (a `close()` from it)
+            if ($this->error !== $Error) {
+               return;
+            }
+         }
+      }
       foreach ([$this->input, $this->output, $this->error] as $Pipe) {
          if ($Pipe !== null) {
             @fclose($Pipe);

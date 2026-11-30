@@ -15,8 +15,10 @@ use const PHP_BINARY;
 use function assert;
 use function json_decode;
 use function json_encode;
+use function str_contains;
 use function str_repeat;
 use function strlen;
+use function usleep;
 use Throwable;
 
 use Bootgly\ACI\Tests\Suite\Test;
@@ -53,11 +55,12 @@ return new Test(
          revision: '2025-11-25'
       ));
       $answer = json_decode((string) $Reply->message, true);
+      // ! The answer may overtake the end of stderr: `close()` drains the rest
+      $Transport->close();
       yield assert(
          assertion: ($answer['result']['content'][0]['text'] ?? null) === '102400' && $drained === 1_048_576,
          description: "a 100 KiB request reaches a child flooding stderr; the Sink gets all of it (drained {$drained})"
       );
-      $Transport->close();
       // @ The flood without a Sink: dropped, never stalling
       $Transport = new Client([PHP_BINARY, $child, 'flood'], timeout: 20);
       $Reply = $Transport->send(new Exchange(
@@ -70,6 +73,52 @@ return new Test(
          description: 'without a Sink, stderr is read and dropped'
       );
       $Transport->close();
+
+      // @ Last words: what a child writes to stderr as it exits reaches the Sink (20 times over)
+      $heard = 0;
+      for ($round = 0; $round < 20; $round++) {
+         $words = '';
+         $Transport = new Client([PHP_BINARY, $child, 'legacy,farewell'], timeout: 20, Sink: static function (string $chunk) use (&$words): void {
+            $words .= $chunk;
+         });
+         $Transport->send(new Exchange(
+            message: json_encode(['jsonrpc' => '2.0', 'method' => 'notifications/initialized']),
+            id: null,
+            revision: '2025-11-25'
+         ));
+         $Transport->close();
+         $heard += str_contains($words, 'farewell') ? 1 : 0;
+      }
+      yield assert(
+         assertion: $heard === 20,
+         description: "what a child writes to stderr as it exits reaches the Sink ({$heard}/20)"
+      );
+
+      // @ A Sink that stops the transport on the last words: the release ends there, quietly
+      $words = '';
+      $Thrown = null;
+      $Closing = null;
+      $Closing = new Client(['/bin/sh', '-c', 'read line; echo lastwords >&2'], timeout: 20, Sink: static function (string $chunk) use (&$words, &$Closing): void {
+         $words .= $chunk;
+         $Closing?->close();
+      });
+      try {
+         $Closing->send(new Exchange(
+            message: json_encode(['jsonrpc' => '2.0', 'method' => 'notifications/initialized']),
+            id: null,
+            revision: '2025-11-25'
+         ));
+         usleep(300_000);
+         $Closing->prepare();
+      }
+      catch (Throwable $Throwable) {
+         $Thrown = $Throwable;
+      }
+      yield assert(
+         assertion: $Thrown === null && str_contains($words, 'lastwords') && $Closing->pid === 0,
+         description: 'a Sink that closes the transport on the last words ends the release quietly ('
+            . ($Thrown === null ? 'no throwable' : $Thrown::class . ': ' . $Thrown->getMessage()) . ')'
+      );
 
       // @ Server requests in the session era
       $Transport = new Client([PHP_BINARY, $child, 'legacy'], timeout: 10);

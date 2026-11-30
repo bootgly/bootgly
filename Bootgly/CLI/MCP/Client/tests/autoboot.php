@@ -29,5 +29,6 @@ return new Suite(
       '1.3-mcp-stdio-client-pipes',
       '1.4-mcp-stdio-client-timeout',
       '1.5-mcp-stdio-client-lifecycle',
+      '1.6-mcp-stdio-client-tight',
    ]
 );
