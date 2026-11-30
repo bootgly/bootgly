@@ -28,6 +28,7 @@ use function hash;
 use function hash_equals;
 use function in_array;
 use function is_array;
+use function is_finite;
 use function is_float;
 use function is_int;
 use function is_string;
@@ -130,6 +131,24 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\SSE;
  * on the deferral's Request snapshot and the transport runs inside that
  * deferral, without deferring again. A handler that defers and invokes the
  * transport from inside works the same way.
+ *
+ * Bounds (both off by default). `timeout` gives a `POST`'s work a budget of
+ * its own — the seconds it may stay parked, from its first suspension; past
+ * it the call is answered JSON-RPC `-32603` (`200`), reported only through the
+ * server core's Reporter. The budget fires once: in a batch, the messages
+ * after the one it interrupted run unbounded, as does work that catches the
+ * `Timeout` and parks again. Inside a running deferral the work then hands off
+ * to a nested one bounded by `timeout` (a second request snapshot): code after
+ * `$next` in a middleware that is not `Sealing`, or after the transport call
+ * in a handler, no longer reaches the answer. `sessions` bounds the live
+ * sessions of one authenticated principal: an `initialize` past the bound
+ * ends that principal's oldest session (its next request gets `404`); the
+ * anonymous principal is never bounded. A principal's index is kept per
+ * store and session lifetime (the `TTL`, or `max(TTL, 15)` while `GET` streams
+ * are enabled): routes that share both share the bound, the minting route's
+ * `sessions` applying; a route of another lifetime answers a capped session
+ * with `404`, so it never outlives the index counting it. A batch goes past
+ * `timeout`; the core's `batch: 0` refuses batches.
  */
 final class MCP
 {
@@ -155,6 +174,10 @@ final class MCP
    private const array NAMES = ['tools/call' => 'name', 'prompts/get' => 'name', 'resources/read' => 'uri'];
    /** A header value made of visible ASCII, spaces and tabs only. */
    private const string VISIBLE = '/^[\x20-\x7E\t]*$/D';
+   /** The fingerprint of the anonymous principal (`identify()` of `null`): never bounded. */
+   private const string ANONYMOUS = '2f183a4e64493af3f377f745eda502363cd3e7ef6e4d266d444758de0a85fcc8';
+   /** Seconds a principal's index outlives the sessions it lists. */
+   private const int MARGIN = 5;
 
    // * Config
    /** The MCP server core this endpoint drives. */
@@ -175,6 +198,19 @@ final class MCP
    public private(set) int $body;
    /** Listening streams one session may hold open at once; `0` answers `GET` with 405. */
    public private(set) int $streams;
+   /**
+    * Seconds a `POST`'s work may stay parked — the tool calls of one request,
+    * from their first suspension — before it is answered `-32603`; `0` keeps
+    * the server default (`Response::$deferredTimeout`) and, inside a running
+    * deferral, the inline run under that deferral's budget.
+    */
+   public private(set) int|float $timeout;
+   /**
+    * Live sessions one authenticated principal may hold; an `initialize` past
+    * it ends the principal's oldest session. `0` = unbounded; the anonymous
+    * principal is never bounded.
+    */
+   public private(set) int $sessions;
 
    // * Data
    /** The session store (shared across workers). */
@@ -214,6 +250,14 @@ final class MCP
     * @param int $body The largest request body accepted, in bytes.
     * @param int $streams Listening streams one session may hold open; `0`
     *        disables the `GET` stream.
+    * @param int|float $timeout Seconds a `POST`'s work may stay parked before it
+    *        is answered `-32603` (finite, `0` or more); `0` keeps the server
+    *        default. It fires once: the messages of a batch after the one it
+    *        interrupted are not bounded. Inside a running deferral a positive
+    *        value hands the work off to a nested deferral bounded by it.
+    * @param int $sessions Live sessions one authenticated principal may hold
+    *        (`0` = unbounded); past it, its oldest session ends. The anonymous
+    *        principal is never bounded.
     *
     * @throws InvalidArgumentException An invalid origin or bound.
     */
@@ -223,12 +267,20 @@ final class MCP
       null|Cache $Cache = null,
       int $TTL = 3600,
       int $body = 1_048_576,
-      int $streams = 1
+      int $streams = 1,
+      int|float $timeout = 0,
+      int $sessions = 0
    )
    {
       // ? Bounds
       if ($TTL < 1 || $body < 1 || $streams < 0) {
          throw new InvalidArgumentException('MCP: TTL and body must be positive and streams not negative.');
+      }
+      if (is_finite($timeout) === false || $timeout < 0) {
+         throw new InvalidArgumentException('MCP: timeout must be a finite number of seconds, 0 or more.');
+      }
+      if ($sessions < 0) {
+         throw new InvalidArgumentException('MCP: sessions must not be negative.');
       }
 
       // @@ Origins: exact serialized origins only
@@ -248,6 +300,8 @@ final class MCP
       $this->TTL = $TTL;
       $this->body = $body;
       $this->streams = $streams;
+      $this->timeout = $timeout;
+      $this->sessions = $sessions;
 
       // * Data
       $scope = defined('BOOTGLY_WORKING_DIR')
@@ -423,18 +477,24 @@ final class MCP
          $Response->send($answer);
       };
 
-      // ?: Already inside a running deferral (the Request is its snapshot —
-      //    behind the deferring `Authentication`): the work runs here, with
-      //    no second snapshot of the request
+      // ? Already inside a running deferral (the Request is its snapshot —
+      //   behind the deferring `Authentication`)
       $Generation = Cancellation::fetch($Request);
       if ($Generation !== null && $Generation->check() === false) {
+         // ?: A budget of its own: hand off to a nested deferral bounded by it
+         if ($this->timeout > 0) {
+            return $Response->defer($work, $this->timeout);
+         }
+
+         // @ The work runs here, under that deferral's budget, with no second
+         //   snapshot of the request
          $work($Response, $Request);
 
          return $Response;
       }
 
-      // :
-      return $Response->defer($work);
+      // : (`0` is the server default)
+      return $Response->defer($work, $this->timeout);
    }
 
    /**
@@ -556,13 +616,35 @@ final class MCP
    private function terminate (Request $Request, Response $Response): Response
    {
       // ?
-      $id = $this->resume($Request, $Response, $this->identify($Request));
+      $principal = $this->identify($Request);
+      $id = $this->resume($Request, $Response, $principal);
       if ($id === null) {
          return $Response;
       }
 
       // @
       $this->Cache->delete("session:{$id}");
+      // @ Out of its principal's index — best effort: a stale id is pruned at
+      //   the next mint
+      if ($this->sessions > 0 && $principal !== self::ANONYMOUS) {
+         $key = "principal:{$principal}:{$this->lifetime}";
+         try {
+            $stored = $this->Cache->fetch($key);
+            if (is_array($stored) && in_array($id, $stored, true)) {
+               $listed = [];
+               // @@
+               foreach ($stored as $listedId) {
+                  if (is_string($listedId) && $listedId !== $id) {
+                     $listed[] = $listedId;
+                  }
+               }
+               $this->Cache->swap($key, $stored, $listed, $this->lifetime + self::MARGIN);
+            }
+         }
+         catch (RuntimeException) {
+            // ? The store refused: the next mint prunes the ended session
+         }
+      }
 
       // :
       return $Response->code(204)->send('');
@@ -587,11 +669,15 @@ final class MCP
       $record = preg_match('/^[0-9a-f]{32}$/D', $id) === 1
          ? $this->Cache->fetch("session:{$id}")
          : null;
-      // ? Unknown, ended, expired — or another principal's
+      // ? Unknown, ended, expired — or another principal's, or a capped
+      //   session whose index this route does not keep (another session
+      //   lifetime): renewed here, it would outlive the index counting it
+      $index = is_array($record) ? ($record['index'] ?? null) : null;
       if (
          is_array($record) === false
          || is_string($record['principal'] ?? null) === false
          || hash_equals($record['principal'], $principal) === false
+         || ($index !== null && $index !== "principal:{$principal}:{$this->lifetime}")
       ) {
          $this->refuse($Response, 404, 'Not Found: session not found');
 
@@ -605,7 +691,11 @@ final class MCP
          return null;
       }
 
-      // @ Sliding idle expiry
+      // @ Sliding idle expiry — the index of a capped session first, so it
+      //   never lapses under a session it lists
+      if (is_string($index)) {
+         $this->Cache->renew($index, $this->lifetime + self::MARGIN);
+      }
       $this->Cache->renew("session:{$id}", $this->lifetime);
 
       // :
@@ -743,7 +833,8 @@ final class MCP
     * only if no other worker changed it meanwhile (it is then read again, up
     * to three times), and the swap renews the session like a request does: a
     * stream opening, ticking or closing is activity of the session, and a
-    * renewal by a request landing meanwhile is never undone.
+    * renewal by a request landing meanwhile is never undone. A bounded
+    * principal's index is renewed with it.
     *
     * @param Closure(array<string,int>):(null|array<string,int>) $Change
     *
@@ -787,6 +878,18 @@ final class MCP
          $next['streams'] = $slots;
          // ?: Swapped
          if ($this->Cache->swap($key, $record, $next, $this->lifetime)) {
+            // @ The principal's index lives as long as the sessions it lists —
+            //   best effort: the record already changed
+            $index = $record['index'] ?? null;
+            if (is_string($index)) {
+               try {
+                  $this->Cache->renew($index, $this->lifetime + self::MARGIN);
+               }
+               catch (RuntimeException) {
+                  // ? Renewed again at the session's next activity
+               }
+            }
+
             return true;
          }
       }
@@ -832,7 +935,10 @@ final class MCP
    /**
     * Store a new session with a provisional lifetime (its first resumed
     * request extends it to the TTL). A full store is swept of expired
-    * sessions and tried once more.
+    * sessions and tried once more. With `sessions` on, a bounded principal's
+    * session then joins its index — or is deleted again when it cannot
+    * (fail closed: never over the bound); its record names that index, so
+    * only routes keeping it serve the session.
     *
     * @param array{principal:string,revision:string} $record
     */
@@ -841,10 +947,14 @@ final class MCP
       // !
       $key = "session:{$id}";
       $TTL = min($this->TTL, self::PROVISIONAL);
+      $bounded = $this->sessions > 0 && $record['principal'] !== self::ANONYMOUS;
+      // ! A capped session names the index that counts it
+      if ($bounded) {
+         $record['index'] = "principal:{$record['principal']}:{$this->lifetime}";
+      }
 
       try {
-         // :
-         return $this->Cache->create($key, $record, $TTL);
+         $created = $this->Cache->create($key, $record, $TTL);
       }
       catch (RuntimeException) {
          // ? Nothing swept
@@ -853,13 +963,135 @@ final class MCP
          }
 
          try {
-            // :
-            return $this->Cache->create($key, $record, $TTL);
+            $created = $this->Cache->create($key, $record, $TTL);
          }
          catch (RuntimeException) {
             return false;
          }
       }
+      // ?: Not stored, or not bounded
+      if ($created === false || $bounded === false) {
+         return $created;
+      }
+
+      // @ Into the principal's index — or out of the store again
+      $indexed = false;
+      try {
+         $indexed = $this->index($id, $record['principal']);
+      }
+      catch (RuntimeException) {
+         // ? The store failed a read, a check or a delete: refused as full
+      }
+      finally {
+         if ($indexed === false) {
+            try {
+               $this->Cache->delete($key);
+            }
+            catch (RuntimeException) {
+               // ? Its provisional lifetime ends it
+            }
+         }
+      }
+
+      // :
+      return $indexed;
+   }
+
+   /**
+    * Add a new session to its principal's index — the principal's session ids
+    * in the order their compare-and-swap landed, so the first live one is the
+    * oldest — ending the oldest sessions the bound leaves no room for. A
+    * changed index is read again (three attempts); a full store is swept once.
+    *
+    * At most `sessions` existence checks per mint prune the ids of sessions
+    * that ended; an id left unchecked counts as live (ending it is harmless).
+    *
+    * @return bool Whether the index lists the new session.
+    */
+   private function index (string $id, string $principal): bool
+   {
+      // !
+      $key = "principal:{$principal}:{$this->lifetime}";
+      $TTL = $this->lifetime + self::MARGIN;
+      $checks = $this->sessions;
+      /** @var array<string,bool> $live */
+      $live = [];
+      $swept = false;
+
+      // @@ Until the swap lands
+      for ($attempt = 0; $attempt < 3; $attempt++) {
+         $stored = $this->Cache->fetch($key);
+         // ?: Already listed — an earlier write landed though its answer was lost
+         if (is_array($stored) && in_array($id, $stored, true)) {
+            return true;
+         }
+
+         // ! The listed ids, oldest first — without the ones this mint
+         //   already found ended or ended itself (a retry re-reads them)
+         $listed = [];
+         if (is_array($stored)) {
+            // @@
+            foreach ($stored as $listedId) {
+               if (is_string($listedId) && ($live[$listedId] ?? true)) {
+                  $listed[] = $listedId;
+               }
+            }
+         }
+         // @ Prune the ended sessions once the bound is reached
+         if (count($listed) >= $this->sessions) {
+            $kept = [];
+            // @@
+            foreach ($listed as $listedId) {
+               if (isSet($live[$listedId]) === false) {
+                  $live[$listedId] = $checks > 0
+                     ? $this->Cache->check("session:{$listedId}")
+                     : true;
+                  $checks--;
+               }
+               if ($live[$listedId]) {
+                  $kept[] = $listedId;
+               }
+            }
+            $listed = $kept;
+         }
+         // @ End the oldest sessions the new one has no room beside
+         $excess = count($listed) - $this->sessions + 1;
+         // @@
+         for ($index = 0; $index < $excess; $index++) {
+            $this->Cache->delete("session:{$listed[$index]}");
+            $live[$listed[$index]] = false;
+         }
+         $next = [];
+         // @@
+         foreach ($listed as $index => $listedId) {
+            if ($index >= $excess) {
+               $next[] = $listedId;
+            }
+         }
+         $next[] = $id;
+
+         try {
+            $landed = $stored === null
+               ? $this->Cache->create($key, $next, $TTL)
+               : $this->Cache->swap($key, $stored, $next, $TTL);
+         }
+         catch (RuntimeException) {
+            // ? A full store with nothing to sweep, or swept already
+            if ($swept || $this->sweep() === false) {
+               return false;
+            }
+            $swept = true;
+
+            continue;
+         }
+         // ?: Swapped
+         if ($landed) {
+            return true;
+         }
+      }
+
+      // : Changed by other mints every time
+      return false;
    }
 
    /**

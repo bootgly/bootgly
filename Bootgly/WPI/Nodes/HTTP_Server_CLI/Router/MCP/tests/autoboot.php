@@ -69,12 +69,12 @@ return new Suite(
       $HTTP_Server_CLI->Process->State->clean();
 
       // @ The specs' session stores, the sweep stamps of the specs that fill
-      //   their stores and the stamp segment one spec makes refuse:
+      //   (or refuse) their stores and the stamp segment one spec makes refuse:
       //   shared-memory segments removed so no run leaves state behind
       //   (never the project's own stores or stamps)
       $scope = BOOTGLY_WORKING_DIR;
       $Segments = [0x4d435053 => 16_777_216, 0x4d435054 => 32_768, 0x4d435055 => 32_768, 0x4d435056 => 8_192];
-      foreach ([0x4d435054 => 'mcp-spec-1.11:', 0x4d435055 => 'mcp-spec-1.12:'] as $filled => $prefix) {
+      foreach ([[0x4d435054, 'mcp-spec-1.11:'], [0x4d435055, 'mcp-spec-1.12:'], [0x4d435053, 'mcp-spec-1.29-refuse:']] as [$filled, $prefix]) {
          $Segments[crc32("bootgly.mcp.sweeps\0{$scope}\0shared\0{$filled}\0{$prefix}") & 0x7fffffff] = 65_536;
       }
       foreach ($Segments as $segment => $size) {
@@ -121,5 +121,14 @@ return new Suite(
       '1.21-sessionless_cancellation',
       // Protocol extensions (Skills, Tasks) on the sessionless path
       '1.22-sessionless_extensions',
+      // The route's bounds: a tool-call budget of its own (`timeout`, a nested
+      //   handoff inside a running deferral) and live sessions per principal
+      '1.23-bounds_construction',
+      '1.24-timeout_plain',
+      '1.25-timeout_authentication',
+      '1.26-sessions_bound',
+      '1.27-sessions_pruning',
+      '1.28-sessions_renewal',
+      '1.29-sessions_race',
    ]
 );
