@@ -49,11 +49,12 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
  *   cancellation generation before serialization. A Response that is
  *   deferred and bound to no request is no answer: it counts as a decline.
  *   That is the detached stand-in a resource kept past its own deferred job
- *   answers for, and equally a fresh Response flagged deferred — `defer()`
- *   called on one, which has no transport, runs nothing and only sets the
- *   flag. Both encoders and the router apply the same test to a Response a
- *   handler returns: none of them adopts it as the worker's Response, and
- *   the encoders write nothing for it.
+ *   answers for, and equally a fresh Response flagged deferred
+ *   (`$Response->deferred = true`; `defer()` on one, which has no
+ *   transport, throws a `LogicException`). Both encoders and the router
+ *   apply the same test to a Response a handler returns: none of them
+ *   adopts it as the worker's Response, and the encoders write nothing for
+ *   it.
  * - Throwing hands the NEW Throwable to the next boundary outward, exactly as
  *   a rethrow inside `process()` reaches the enclosing middleware.
  * - `Response\Timeout` is offered as well. It is a server budget, not an

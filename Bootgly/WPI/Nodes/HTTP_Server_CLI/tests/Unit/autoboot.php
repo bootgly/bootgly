@@ -158,5 +158,9 @@ return new Suite(
       '1.91-metrics_access',
       '1.92-metrics_census',
       '1.93-metrics_configs',
+      // # 1.4.0: defer() on a Response bound to no request throws
+      '1.95-defer_needs_a_transport',
+      // # 1.4.0: the re-arming deferral deadline leaves no cycle behind
+      '1.96-deadline_frees_by_refcount',
    ]
 );

@@ -141,9 +141,10 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\SSE;
  * its own — the seconds it may stay parked, from its first suspension; past
  * it the call is answered JSON-RPC `-32001 Request timed out` (`200`, the
  * budget in `data.timeout`), logged as a warning and reported through the
- * server core's Reporter. The budget fires once: in a batch, the messages
- * after the one it interrupted run unbounded, as does work that catches the
- * `Timeout` and parks again. Inside a running deferral the work then hands off
+ * server core's Reporter. The budget re-arms on every expiry, counted from
+ * that expiry, and the messages of a batch share it until it expires: a
+ * message still parked then is answered `-32001`, and work that catches the
+ * `Timeout` and parks again is interrupted again. Inside a running deferral the work then hands off
  * to a nested one bounded by `timeout` (a second request snapshot): code after
  * `$next` in a middleware that is not `Sealing`, or after the transport call
  * in a handler, no longer reaches the answer. `sessions` bounds the live
@@ -261,8 +262,8 @@ final class MCP
     *        disables the `GET` stream.
     * @param int|float $timeout Seconds a `POST`'s work may stay parked before it
     *        is answered `-32001` (finite, `0` or more); `0` keeps the server
-    *        default. It fires once: the messages of a batch after the one it
-    *        interrupted are not bounded. Inside a running deferral a positive
+    *        default. It re-arms on every expiry (counted from that expiry),
+    *        so no message of a batch runs unbounded. Inside a running deferral a positive
     *        value hands the work off to a nested deferral bounded by it.
     * @param int $sessions Live sessions one authenticated principal may hold
     *        (`0` = unbounded); past it, its oldest session ends. The anonymous

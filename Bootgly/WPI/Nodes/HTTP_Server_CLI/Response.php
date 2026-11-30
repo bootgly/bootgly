@@ -91,6 +91,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Catcher;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Challenge;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Deadline;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw\Body;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw\Header;
@@ -1580,11 +1581,12 @@ class Response extends Server\Response
     * declines, and the next boundary outward is offered the same Throwable —
     * past the outermost one, the Catcher answers. That is the detached
     * stand-in a resource kept past its deferred job answers for, and equally
-    * a Response the boundary built and flagged deferred itself: `defer()` on
-    * a Response without a transport runs nothing and only sets the flag. It
-    * is the predicate both encoders and Router::complete() apply to a
-    * Response a handler returns: none of them adopts such a Response as the
-    * worker's Response, and the encoders write nothing for it.
+    * a Response the boundary built and flagged deferred itself
+    * (`$Response->deferred = true`; `defer()` on a Response without a
+    * transport throws). It is the predicate both encoders and
+    * Router::complete() apply to a Response a handler returns: none of them
+    * adopts such a Response as the worker's Response, and the encoders write
+    * nothing for it.
     *
     * Only `SAPI::$Middlewares->stack` is read: a pipeline subtype that
     * overrides process() with another composition is not visible here.
@@ -1812,14 +1814,15 @@ class Response extends Server\Response
     *    4:Cancellation,
     *    5:null|Exchange,
     *    6:bool,
-    *    7:int|float
+    *    7:int|float,
+    *    8:Deadline
     * } $job
     */
    private static function loop (array $job): void
    {
       // @@
       while (true) {
-         [$work, $Response, $Package, $locale, $Cancellation, $Exchange, $wants, $budget] = $job;
+         [$work, $Response, $Package, $locale, $Cancellation, $Exchange, $wants, $budget, $Deadline] = $job;
 
          // ! Bind the scheduling request's locale to this Fiber — deferred
          //   work must not translate (or stash) under a locale negotiated by
@@ -1918,14 +1921,14 @@ class Response extends Server\Response
                   self::warn($Response, $Throwable);
                }
 
-               // ! The generation's one-shot budget is spent by the time any
-               //   Throwable reaches this catch — the Timeout itself, or
-               //   whatever the work turned it into. A boundary that parks
-               //   now would have no deadline left, so the walk gets one of
-               //   the same budget: a fresh Timeout lands at the boundary's
-               //   wait point and travels outward as any throwing recover()
-               //   would. Disarmed as soon as the walk returns; a generation
-               //   without a budget stays bounded by transport teardown only.
+               // ! The work's deadline stops here: whatever Throwable the work
+               //   ended on, the walk gets a deadline of its own of the same
+               //   budget, counted from now — a fresh Timeout lands at the
+               //   boundary's wait point and travels outward as any throwing
+               //   recover() would. Disarmed as soon as the walk returns; a
+               //   generation without a budget stays bounded by transport
+               //   teardown only.
+               $Deadline->stop();
                $Disarm = $budget > 0 ? self::bound($budget) : null;
 
                // @ Error boundaries — the route onion has already unwound, so
@@ -2153,7 +2156,7 @@ class Response extends Server\Response
          //   not keep the previous Response/Package/buffer alive, nor the
          //   request snapshot its ledger reservation was just returned for
          $work = $Response = $Package = $buffer = $length = null;
-         $Cancellation = $Exchange = null;
+         $Cancellation = $Exchange = $Deadline = null;
          $Errored = $Throwable = null;
          $Request = $Snapshot = null;
          $Unsealed = $Unsaved = $Unreleased = null;
@@ -2181,7 +2184,8 @@ class Response extends Server\Response
           *    4:Cancellation,
           *    5:null|Exchange,
           *    6:bool,
-          *    7:int|float
+          *    7:int|float,
+          *    8:Deadline
           * } $job
           */
          $job = Fiber::suspend(Scheduler::DETACH);
@@ -2301,19 +2305,33 @@ class Response extends Server\Response
     *    snapshot it answers, the same object as `$Response->Request`.
     * @param int|float $timeout Seconds the work may stay parked before a
     *    `Response\Timeout` is delivered at its suspension point; `0` uses
-    *    `self::$deferredTimeout`, where `0` means unbounded.
+    *    `self::$deferredTimeout`, where `0` means unbounded. The budget
+    *    re-arms on every expiry, counted from that expiry: work that catches
+    *    the `Timeout` and parks again is interrupted again one budget later.
     *
     * @throws Refusal When the worker memory budget cannot hold the request
     *    snapshot; left unhandled it is answered `503`.
+    * @throws LogicException When this Response is bound to no request (one
+    *    the application built itself): the work would never run. The
+    *    detached stand-in a resource kept past its job answers for, deferred
+    *    from birth, defers nothing instead.
     */
    public function defer (Closure $work, int|float $timeout = 0): self
    {
       $Package = $this->Package;
 
-      // ?
+      // ? No transport: a Response the application built itself, or one used
+      //   outside a served request, has nowhere to run the work
       if ($Package === null) {
-         $this->deferred = true;
-         return $this;
+         // ? The detached stand-in (`substitute()`) is deferred from birth: a
+         //   late call from a resource kept past its job defers nothing
+         if ($this->deferred) {
+            return $this;
+         }
+
+         throw new LogicException(
+            'defer() needs a Response bound to a request: defer on the Response the handler received.'
+         );
       }
 
       // ! Validate the capability before cloning or executing user work. A
@@ -2537,6 +2555,16 @@ class Response extends Server\Response
          //   bounds the boundary walk with it once the work's own deadline
          //   was spent, whatever Throwable the work ended on.
          $budget = $timeout > 0 ? $timeout : self::$deferredTimeout;
+         // ! The generation's deadline: re-armed on every expiry while the
+         //   work runs, stopped by the loop once a Throwable reaches the
+         //   boundary walk (bound() takes it from there)
+         $Deadline = new Deadline(
+            $Event,
+            $Fiber,
+            $Cancellation,
+            $budget,
+            static fn (int|float $budget): Timeout => new Timeout($budget)
+         );
          $job = [
             $work,
             $Response,
@@ -2546,6 +2574,7 @@ class Response extends Server\Response
             $Exchange,
             $wants,
             $budget,
+            $Deadline,
          ];
          $Response->bind();
          try {
@@ -2598,41 +2627,16 @@ class Response extends Server\Response
             }
 
             // @ Deadline — a parked deferral is bounded by the per-call budget
-            //   or the server default. The Fiber is held weakly: a pooled
-            //   Fiber must not be retained by a stale deadline, and the
-            //   reactor re-checks identity before delivering.
+            //   or the server default, on every suspension: each expiry
+            //   delivers a `Timeout` and re-arms the same budget, so work that
+            //   catches one and parks again is interrupted again.
             if ($budget > 0) {
-               $Reference = WeakReference::create($Fiber);
-               // ! A budget beyond the monotonic clock's remaining nanosecond
-               //   headroom would wrap to a deadline in the past. Clamp in the
-               //   integer domain: a float round-trip would overflow the sum
-               //   and demote the deadline to the wall-clock timer bucket.
-               $now = (int) hrtime(true);
-               $headroom = PHP_INT_MAX - $now;
-               $nanoseconds = $budget >= $headroom / 1_000_000_000
-                  ? $headroom
-                  : (int) ($budget * 1_000_000_000);
-               $deadline = $now + $nanoseconds;
-               $timer = $Event->defer($deadline, static function () use (
-                  $Event,
-                  $Reference,
-                  $Cancellation,
-                  $budget,
-               ): void {
-                  // ? Settled meanwhile — completion, handoff or teardown
-                  if ($Cancellation->check()) { // @phpstan-ignore if.alwaysFalse
-                     return;
-                  }
-                  $Parked = $Reference->get();
-                  if ($Parked !== null) {
-                     $Event->interrupt($Parked, new Timeout($budget));
-                  }
-               });
+               $Deadline->arm();
                // ! Every terminal transition disarms the deadline. The token
                //   settles only after the Fiber left its suspension point, so
                //   a firing deadline always finds the generation still active.
-               $Cancellation->observe(static function () use ($Event, $timer): void {
-                  $Event->cancel($timer);
+               $Cancellation->observe(static function () use ($Deadline): void {
+                  $Deadline->stop();
                });
             }
 

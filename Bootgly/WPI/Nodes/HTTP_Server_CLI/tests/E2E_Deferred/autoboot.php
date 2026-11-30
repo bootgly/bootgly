@@ -172,6 +172,9 @@ return new Suite(
       // 1.4.0: S3 from a request handler — a deferral parked on the store
       //   leaves the worker answering, under the in-flight budget too
       //   (appended last)
-      '11.1-s3_resource_parks_while_worker_answers'
+      '11.1-s3_resource_parks_while_worker_answers',
+      // RES-13: the budget re-arms on every expiry — work that catches the
+      //   Timeout and parks again is interrupted again (appended last)
+      '12.1-budget_rearms_after_a_caught_timeout'
    ]
 );

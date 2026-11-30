@@ -138,5 +138,7 @@ return new Suite(
       '1.32-batches_by_revision',
       // # 1.4.0: a tool past timeout is answered -32001 and logged
       '1.33-timeout_answer',
+      // # 1.4.0: the timeout re-arms for every message of a batch
+      '1.34-timeout_batch',
    ]
 );

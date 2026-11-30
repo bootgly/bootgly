@@ -108,24 +108,23 @@ return new Test(
             $Configure($ReplacementEvents);
 
             $replacementHandlers = 0;
-            $replacementWork = 0;
             SAPI::$Handler = static function (
                Request $Request,
                Response $Response,
                Router $Router,
-            ) use (&$replacementHandlers, &$replacementWork): Generator {
+            ) use (&$replacementHandlers): Generator {
                yield $Router->route('/l4/orphan-deferred/replacement', static function (
                   Request $Request,
                   Response $Response,
-               ) use (&$replacementHandlers, &$replacementWork): Response {
+               ) use (&$replacementHandlers): Response {
                   $replacementHandlers++;
                   $Replacement = new Response(code: 203, body: 'L4-ORPHAN-REPLACEMENT-NO-WIRE');
+                  // ! Flagged deferred and bound to no request — the unbound
+                  //   replacement that suppresses the synchronous wire
+                  //   (`defer()` on it throws: it has no transport)
+                  $Replacement->deferred = true;
 
-                  return $Replacement->defer(static function () use (
-                     &$replacementWork,
-                  ): void {
-                     $replacementWork++;
-                  });
+                  return $Replacement;
                }, GET);
             };
             $replacement = $Run(static fn (): string => $Encode(
@@ -134,7 +133,6 @@ return new Test(
             $Probe->replacement = [
                ...$replacement,
                'handlers' => $replacementHandlers,
-               'work' => $replacementWork,
                'metrics' => $Snapshot($ReplacementObservability),
             ];
          });
@@ -191,9 +189,6 @@ return new Test(
          ) {
             $failures[$leg] = $evidence;
          }
-      }
-      if (($Probe->replacement['work'] ?? null) !== 0) {
-         $failures['replacement_work'] = $Probe->replacement;
       }
 
       if ($failures !== []) {
