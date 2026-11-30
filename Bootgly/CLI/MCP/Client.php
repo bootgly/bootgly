@@ -13,6 +13,8 @@ namespace Bootgly\CLI\MCP;
 
 use const JSON_UNESCAPED_SLASHES;
 use const PHP_OS_FAMILY;
+use const POSIX_RLIMIT_INFINITY;
+use const POSIX_RLIMIT_NOFILE;
 use function array_flip;
 use function array_intersect_key;
 use function array_is_list;
@@ -25,6 +27,7 @@ use function fclose;
 use function feof;
 use function file_get_contents;
 use function fread;
+use function function_exists;
 use function fwrite;
 use function getenv;
 use function hash_hmac;
@@ -39,14 +42,19 @@ use function is_string;
 use function json_encode;
 use function min;
 use function octdec;
+use function posix_getrlimit;
+use function posix_setrlimit;
 use function preg_match;
+use function preg_replace;
 use function proc_close;
 use function proc_get_status;
 use function proc_open;
 use function proc_terminate;
 use function random_bytes;
+use function restore_error_handler;
 use function scandir;
 use function serialize;
+use function set_error_handler;
 use function str_contains;
 use function stream_select;
 use function stream_set_blocking;
@@ -88,10 +96,14 @@ use Bootgly\API\RPC\MCP_Client\Transport;
  *   The parent's other descriptors (its sockets, its files) never reach the
  *   child: each one it would inherit is set to `/dev/null` there (read from
  *   `/proc/self/fd` on Linux, `/dev/fd` elsewhere; inherited where neither
- *   lists them). The start takes one more descriptor for each one mapped.
+ *   lists them). The start takes one more descriptor for each one mapped: the
+ *   soft open-files limit is raised by exactly that much for it (within the
+ *   hard limit) and restored in the parent — the child keeps the raised one.
  * - One `stream_select` loop under the deadline writes stdin without blocking
  *   and reads stdout and stderr apart: stderr goes to `Sink` (else it is
- *   read and dropped), so it never fills its pipe and stalls the child.
+ *   read and dropped), so it never fills its pipe and stalls the child. A
+ *   signal that cuts the wait short is waited through; any other failure to
+ *   wait (pipes numbered past `FD_SETSIZE`) fails the call (`Transport`).
  * - Lines that are not the awaited answer: notifications are skipped; in the
  *   session era a server `ping` is answered `{}` and any other server request
  *   Method not found; in the stateless era a server request is a violation,
@@ -309,9 +321,35 @@ final class Client extends Transport
          }
          $Writable = $this->queue !== '' && $this->input !== null ? [$this->input] : [];
          $Except = null;
-         $ready = @stream_select($Readable, $Writable, $Except, intdiv($remaining, 1_000_000_000), intdiv($remaining % 1_000_000_000, 1000));
+         // ! The wait's own warning, first: an application error handler or
+         //   a signal handler run right after it never hides or replaces it
+         $reason = '';
+         set_error_handler(function (int $level, string $message) use (&$reason): bool {
+            if ($reason === '') {
+               $reason = $message;
+            }
+
+            return true;
+         });
+         try {
+            $ready = stream_select($Readable, $Writable, $Except, intdiv($remaining, 1_000_000_000), intdiv($remaining % 1_000_000_000, 1000));
+         }
+         finally {
+            restore_error_handler();
+         }
          if ($ready === false) {
-            continue;
+            // ? A signal cut the wait short (EINTR): wait again
+            if (str_contains($reason, 'Unable to select [4]')) {
+               continue;
+            }
+
+            // ? Anything else never heals by waiting again (a pipe numbered
+            //   past `FD_SETSIZE` when the parent holds that many descriptors)
+            $this->discard();
+            $reason = preg_replace('/\s+/', ' ', $reason) ?? '';
+            $reason = $reason === '' ? '.' : ": {$reason}";
+
+            throw new Failure(Kinds::Transport, "MCP stdio client: could not wait on the server process{$reason}");
          }
 
          // @ Write what stdin takes now
@@ -409,24 +447,57 @@ final class Client extends Transport
          $descriptors[$descriptor] = ['null'];
       }
 
+      // ! Room for the start: `proc_open` opens one more descriptor in the
+      //   parent for each one mapped (and two per pipe) until the child runs —
+      //   the soft open-files limit is raised by exactly that for the moment,
+      //   within the hard limit, and restored right after (no margin: the
+      //   pipes kept must stay under the restored limit, where `select()`
+      //   can watch them)
+      $mapped = count($descriptors) - 3;
+      $soft = 0;
+      $hard = 0;
+      $raised = false;
+      $capped = false;
+      $limits = $mapped > 0 && function_exists('posix_setrlimit') ? posix_getrlimit() : false;
+      if (is_array($limits) && is_int($limits['soft openfiles'] ?? null)) {
+         $soft = $limits['soft openfiles'];
+         $limit = $limits['hard openfiles'] ?? null;
+         $hard = is_int($limit) ? $limit : POSIX_RLIMIT_INFINITY;
+         $room = $soft + $mapped;
+         $capped = is_int($limit) && $limit < $room;
+         $room = $capped ? $limit : $room;
+         $raised = $room > $soft && posix_setrlimit(POSIX_RLIMIT_NOFILE, $room, $hard);
+      }
+
       // @
       $Pipes = [];
       error_clear_last();
-      $process = @proc_open(
-         $this->command,
-         $descriptors,
-         $Pipes,
-         $this->directory,
-         $environment
-      );
+      try {
+         $process = @proc_open(
+            $this->command,
+            $descriptors,
+            $Pipes,
+            $this->directory,
+            $environment
+         );
+      }
+      finally {
+         if ($raised) {
+            posix_setrlimit(POSIX_RLIMIT_NOFILE, $soft, $hard);
+         }
+      }
       if (is_resource($process) === false) {
          // ! PHP's reason (a missing program or directory, a descriptor limit…)
          $reason = error_get_last()['message'] ?? '';
          $reason = $reason === '' ? '.' : ": {$reason}";
-         // ? Out of descriptors: each one mapped takes one more in the parent for the start
-         $mapped = count($descriptors) - 3;
+         // ? Out of descriptors even so: each one mapped takes one more in the
+         //   parent for the start — the hard limit capped the raise, or the
+         //   soft one could not be raised, or no room was left for the pipes
          if ($mapped > 0 && str_contains($reason, 'Too many open files')) {
-            $reason .= " (starting it maps {$mapped} inherited descriptors to /dev/null — check the open-files limit).";
+            // ! "hard" only when the hard limit capped the raise and the
+            //   soft one had room for the pipes (3 × 2) before it
+            $scope = $raised && $capped && $soft - $mapped - 3 >= 6 ? 'hard ' : '';
+            $reason .= " (starting it maps {$mapped} inherited descriptors to /dev/null, each taking one more for the start — raise the {$scope}open-files limit).";
          }
 
          throw new Failure(Kinds::Transport, "MCP stdio client: the server process could not start{$reason}");

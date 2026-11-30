@@ -12,24 +12,34 @@ namespace Bootgly\CLI\MCP\Client;
 
 
 use const PHP_BINARY;
+use const POSIX_RLIMIT_INFINITY;
+use const POSIX_RLIMIT_NOFILE;
 use function array_intersect;
 use function assert;
 use function count;
+use function ctype_digit;
 use function fclose;
 use function fopen;
 use function fstat;
 use function function_exists;
 use function hrtime;
+use function intdiv;
 use function is_array;
 use function is_dir;
+use function is_int;
+use function is_string;
 use function json_decode;
 use function json_encode;
+use function max;
 use function ob_get_clean;
 use function ob_start;
+use function posix_getrlimit;
 use function posix_kill;
+use function posix_setrlimit;
 use function print_r;
 use function putenv;
 use function realpath;
+use function scandir;
 use function str_contains;
 use function stream_socket_server;
 use function sys_get_temp_dir;
@@ -165,6 +175,109 @@ return new Test(
          assertion: count($mine) === 2 && is_array($held) && array_intersect($mine, $held) === [],
          description: "the parent's listening socket and open file never reach the child (" . json_encode([$mine, $held]) . ')'
       );
+
+      // @ A low soft open-files limit: the start finds room for the mapping
+      //   (raised by exactly that, within the hard limit, for the moment), the
+      //   limit restored; with no room left for its 3 pipes (6 descriptors) it
+      //   fails at once, as a start with nothing mapped would
+      if (function_exists('posix_setrlimit') && is_dir('/proc/self/fd')) {
+         $limits = posix_getrlimit();
+         $hard = is_int($limits['hard openfiles'] ?? null) ? $limits['hard openfiles'] : POSIX_RLIMIT_INFINITY;
+         $Files = [];
+         for ($index = 0; $index < 64; $index++) {
+            $Files[] = fopen(__FILE__, 'r');
+         }
+         // ! `scandir` lists `.`, `..` and its own descriptor
+         $open = count((array) scandir('/proc/self/fd')) - 3;
+         $Results = [];
+         foreach ([11, 3] as $free) {
+            $started = null;
+            $after = null;
+            $lowered = $open + $free;
+            if (is_int($limits['soft openfiles'] ?? null) && posix_setrlimit(POSIX_RLIMIT_NOFILE, $lowered, $hard)) {
+               try {
+                  $Tight = new MCP_Client(new Client([PHP_BINARY, $child, 'legacy'], timeout: 10), 'App', '1');
+                  $started = $text($Tight->call('pid'));
+                  $Tight->close();
+               }
+               catch (Throwable $Throwable) {
+                  $started = $Throwable->getMessage();
+               }
+               finally {
+                  $after = posix_getrlimit()['soft openfiles'] ?? null;
+                  posix_setrlimit(POSIX_RLIMIT_NOFILE, $limits['soft openfiles'], $hard);
+               }
+            }
+            $Results[$free] = [$started, $after, $lowered];
+         }
+         foreach ($Files as $File) {
+            if ($File !== false) {
+               fclose($File);
+            }
+         }
+         [$started, $after, $lowered] = $Results[11];
+         yield assert(
+            assertion: is_string($started) && ctype_digit($started) && $after === $lowered,
+            description: 'under a soft open-files limit with no room for the mapping, the server starts and the limit is restored ('
+               . json_encode($Results[11]) . ')'
+         );
+         [$started, $after, $lowered] = $Results[3];
+         yield assert(
+            assertion: is_string($started)
+               && str_contains($started, 'could not start')
+               && str_contains($started, 'raise the open-files limit')
+               && $after === $lowered,
+            description: 'with no room left for its pipes, the start fails at once, naming the soft limit, and the limit is restored ('
+               . json_encode($Results[3]) . ')'
+         );
+      }
+
+      // @ A parent holding descriptors past `FD_SETSIZE`: the server's pipes
+      //   cannot be waited on — the call fails at once, naming it, instead of
+      //   spinning to the deadline
+      $limits = function_exists('posix_setrlimit') ? posix_getrlimit() : false;
+      $hard = is_array($limits) ? ($limits['hard openfiles'] ?? null) : null;
+      // ! Room for 1060 more descriptors whatever the runner holds
+      $crowd = max(1200, count((array) scandir('/proc/self/fd')) + 1100);
+      if (is_array($limits) && is_int($limits['soft openfiles'] ?? null) && ($hard === 'unlimited' || (is_int($hard) && $hard >= $crowd))) {
+         $hard = is_int($hard) ? $hard : POSIX_RLIMIT_INFINITY;
+         $failure = null;
+         $elapsed = 0;
+         $Files = [];
+         if (posix_setrlimit(POSIX_RLIMIT_NOFILE, $crowd, $hard)) {
+            try {
+               for ($index = 0; $index < 1060; $index++) {
+                  $Files[] = fopen(__FILE__, 'r');
+               }
+               $Crowded = new MCP_Client(new Client([PHP_BINARY, $child, 'legacy'], timeout: 10), 'App', '1');
+               $started = hrtime(true);
+               try {
+                  $Crowded->call('pid');
+               }
+               catch (Throwable $Throwable) {
+                  $failure = $Throwable;
+               }
+               $elapsed = intdiv(hrtime(true) - $started, 1_000_000);
+               $Crowded->close();
+            }
+            finally {
+               foreach ($Files as $File) {
+                  if ($File !== false) {
+                     fclose($File);
+                  }
+               }
+               posix_setrlimit(POSIX_RLIMIT_NOFILE, $limits['soft openfiles'], $hard);
+            }
+         }
+         yield assert(
+            assertion: $failure instanceof Failure
+               && $failure->kind === Kinds::Transport
+               && str_contains($failure->getMessage(), 'FD_SETSIZE')
+               && $elapsed < 5000,
+            description: 'pipes numbered past FD_SETSIZE fail the call at once, naming it ('
+               . json_encode([$failure?->getMessage(), $elapsed]) . ')'
+         );
+      }
 
       // @ The working directory
       $directory = (string) realpath(sys_get_temp_dir());
