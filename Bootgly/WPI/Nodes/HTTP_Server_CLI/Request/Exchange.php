@@ -12,6 +12,7 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 
 
 use function count;
+use function hrtime;
 use Closure;
 use Throwable;
 use WeakMap;
@@ -48,7 +49,32 @@ final class Exchange implements Disconnecting
    /** @var array<int,Closure(self,null|int):void> */
    private array $Observers = [];
    private null|int $code = null;
+   /**
+    * Monotonic nanoseconds (`hrtime(true)`) at which this exchange was opened.
+    *
+    * A terminal observer measures the exchange's duration from it, so a
+    * long-lived observer needs no per-exchange state of its own.
+    */
+   public private(set) int $started;
+   /**
+    * Monotonic nanoseconds (`hrtime(true)`) at which this exchange finished;
+    * `0` while it is still open.
+    *
+    * Stamped once by the terminal transition, before any observer runs, so an
+    * observer handed a finished exchange late still reads its real duration
+    * (`ended - started`).
+    */
+   public private(set) int $ended = 0;
 
+
+   /**
+    * Open an exchange, stamping the monotonic time it was opened at.
+    */
+   public function __construct ()
+   {
+      // * Metadata
+      $this->started = hrtime(true);
+   }
 
    /**
     * Bind a newly admitted exchange to its live Request owner.
@@ -294,6 +320,9 @@ final class Exchange implements Disconnecting
 
       // ! Set before callbacks so a re-entrant disconnect/finish is a no-op.
       $this->finished = true;
+      // ! Stamp the end before callbacks too: every observer, present now or
+      //   registered late, reads the same duration.
+      $this->ended = hrtime(true);
       // ! The exchange keeps the status alone, never the terminal Response:
       //   holding it would pin its captured Request, body and resources for
       //   as long as any listener retained this token.

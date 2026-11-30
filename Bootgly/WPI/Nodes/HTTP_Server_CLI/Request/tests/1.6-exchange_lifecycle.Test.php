@@ -4,6 +4,7 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 
 
 use function gc_collect_cycles;
+use function hrtime;
 use RuntimeException;
 use WeakReference;
 
@@ -19,17 +20,23 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 return new Test(
    description: 'Exchange should notify terminal observers exactly once and contain observer failures',
    test: new Assertions(Case: function (): \Generator {
+      $opening = hrtime(true);
       $Exchange = new Exchange;
+      $opened = hrtime(true);
+      $started = $Exchange->started;
       $calls = [];
       $nested = null;
+      $seen = null;
       $initial = $Exchange->check();
       $unobserved = $Exchange->inspect();
+      $open = $Exchange->ended;
 
       $registered = [
          $Exchange->observe(
             static function (Exchange $Observed, null|int $code) use (
                &$calls,
                &$nested,
+               &$seen,
                $Exchange,
             ): void {
                $calls[] = [
@@ -37,6 +44,7 @@ return new Test(
                   'exchange' => $Observed === $Exchange,
                   'code' => $code,
                ];
+               $seen = $Observed->ended;
 
                // ! Terminal state is committed before observers run, so a
                //   re-entrant completion cannot notify the snapshot twice.
@@ -73,7 +81,10 @@ return new Test(
       ];
       $observed = $Exchange->inspect();
 
+      $finishing = hrtime(true);
       $finished = $Exchange->finish(202);
+      $closed = hrtime(true);
+      $ended = $Exchange->ended;
       $terminal = $Exchange->check();
       $terminalObserved = $Exchange->inspect();
       $lateCalls = [];
@@ -130,6 +141,60 @@ return new Test(
                ['observer' => 'throwing', 'exchange' => true, 'code' => 202],
                ['observer' => 'survivor', 'exchange' => true, 'code' => 202],
             ],
+         ])
+         ->assert();
+
+      // # The opening and end stamps: monotonic, each taken once (at
+      //   construction, at the terminal transition before any observer
+      //   runs), never moved afterwards nor writable from outside
+      $sealed = false;
+      try {
+         $Exchange->started = 0;
+      }
+      catch (\Error) {
+         $sealed = true;
+      }
+      $endSealed = false;
+      try {
+         $Exchange->ended = 0;
+      }
+      catch (\Error) {
+         $endSealed = true;
+      }
+      // ! A second exchange, opened after the clock moved, carries its own
+      //   stamp — not the first one's
+      while (hrtime(true) - $opened < 1_000_000);
+      $reopening = hrtime(true);
+      $Second = new Exchange;
+      $reopened = hrtime(true);
+      yield new Assertion(
+         description: 'an exchange is stamped with the monotonic times it was opened and finished at',
+      )
+         ->expect([
+            'within' => $started >= $opening && $started <= $opened,
+            'kept' => $Exchange->started === $started,
+            'sealed' => $sealed,
+            'open' => $open,
+            'ended' => $ended >= $finishing && $ended <= $closed && $ended >= $started,
+            'seen' => $seen === $ended,
+            'end_kept' => $Exchange->ended === $ended,
+            'end_sealed' => $endSealed,
+            'own' => $Second->started >= $reopening
+               && $Second->started <= $reopened
+               && $Second->started > $started,
+            'second_open' => $Second->ended,
+         ])
+         ->to->be([
+            'within' => true,
+            'kept' => true,
+            'sealed' => true,
+            'open' => 0,
+            'ended' => true,
+            'seen' => true,
+            'end_kept' => true,
+            'end_sealed' => true,
+            'own' => true,
+            'second_open' => 0,
          ])
          ->assert();
 

@@ -35,5 +35,26 @@ return new Test(
          assertion: $sample['count'] === 4 && abs($sample['sum'] - 6.05) < 1e-9,
          description: 'count and sum aggregate every observation'
       );
+      yield assert(
+         assertion: $Histogram->counts === [1, 2, 3],
+         description: 'the public counts read cumulative, aligned to the bounds'
+      );
+
+      // # Edges: a bound is inclusive (`le`), a value below the first bound
+      //   lands in it, one past the last bound (or NAN) in +Inf alone
+      $Edges = new Histogram(name: 'edges_seconds', buckets: [0.1, 0.5, 1.0]);
+      $Edges->observe(0.5);
+      $Edges->observe(-1.0);
+      $Edges->observe(1.0);
+      $Edges->observe(7.0);
+      $Edges->observe(NAN);
+      $edges = $Edges->read();
+
+      yield assert(
+         assertion: $edges['buckets'] === ['0.1' => 1, '0.5' => 2, '1' => 3, '+Inf' => 5]
+            && $Edges->counts === [1, 2, 3]
+            && $edges['count'] === 5,
+         description: 'a value equal to a bound counts in it; below the first and past the last land at the ends'
+      );
    }
 );

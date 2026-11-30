@@ -33,13 +33,31 @@ class Histogram extends Metric
    public private(set) array $buckets;
 
    // * Data
-   /** @var array<int, int> Per-bucket cumulative counts, aligned to $buckets. */
-   public private(set) array $counts;
+   /** @var array<int, int> Per-bucket counts, aligned to $buckets: each observation lands in one bin only. */
+   private array $bins;
    public private(set) float $sum = 0.0;
    public private(set) int $count = 0;
 
    // * Metadata
    public Types $Type { get => Types::Histogram; }
+   /**
+    * Per-bucket cumulative counts, aligned to $buckets — cumulated from the
+    * per-bin counts on read, so recording an observation touches one bin.
+    *
+    * @var array<int, int>
+    */
+   public array $counts {
+      get {
+         $counts = [];
+         $total = 0;
+         foreach ($this->bins as $i => $bin) {
+            $total += $bin;
+            $counts[$i] = $total;
+         }
+
+         return $counts;
+      }
+   }
 
 
    /**
@@ -73,7 +91,7 @@ class Histogram extends Metric
       $this->buckets = $buckets;
 
       // * Data
-      $this->counts = array_fill(0, count($buckets), 0);
+      $this->bins = array_fill(0, count($buckets), 0);
    }
 
    /**
@@ -84,10 +102,14 @@ class Histogram extends Metric
     */
    public function observe (float $value): void
    {
-      // @ A value falls into every bucket whose upper bound it does not exceed
+      // @ A value lands in the first bucket whose upper bound it does not
+      //   exceed — ascending bounds: a linear scan stops at once for the
+      //   small values a latency histogram mostly sees. Past the last bound
+      //   (or NAN) it lands in +Inf alone, which is the total count.
       foreach ($this->buckets as $i => $le) {
          if ($value <= $le) {
-            $this->counts[$i]++;
+            $this->bins[$i]++;
+            break;
          }
       }
 
@@ -102,10 +124,12 @@ class Histogram extends Metric
     */
    public function read (): array
    {
-      // @ Map each upper bound to its (already cumulative) count
+      // @ Map each upper bound to its cumulative count
       $buckets = [];
+      $total = 0;
       foreach ($this->buckets as $i => $le) {
-         $buckets[(string) $le] = $this->counts[$i];
+         $total += $this->bins[$i];
+         $buckets[(string) $le] = $total;
       }
       // @ +Inf bucket equals the total number of observations
       $buckets['+Inf'] = $this->count;

@@ -13,8 +13,8 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI;
 
 use const PHP_INT_MAX;
 use function array_shift;
-use function hrtime;
 use function intdiv;
+use Closure;
 use WeakMap;
 
 use Bootgly\ABI\Events\Emission;
@@ -46,8 +46,10 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Telemetry\Admissions;
  * Hot-path design: count / in-flight / status are plain scalar accumulators incremented per request
  * (no instrument method calls); they are exposed through *observable* instruments that read those
  * scalars only at scrape time. Only the duration histogram is recorded directly (per-observation
- * bucketing has no scalar form). A per-exchange terminal token correlates each monotonic start with
- * its own synchronous, deferred or cancelled completion even when requests finish out of order.
+ * bucketing has no scalar form). One long-lived terminal observer closes every exchange: it reads
+ * the exchange's own monotonic stamps (`Exchange->started`, `Exchange->ended`), so each synchronous,
+ * deferred or cancelled completion is timed from its own opening to its own end, even when requests
+ * finish out of order or an exchange is handed over after it finished.
  */
 class Telemetry
 {
@@ -63,6 +65,8 @@ class Telemetry
    private int $inFlight = 0;
    /** @var array<int, int> Per status class (1..5). */
    private array $status = [1 => 0, 2 => 0, 3 => 0, 4 => 0, 5 => 0];
+   /** @var Closure(Exchange,null|int):void The one terminal observer every recorded exchange shares. */
+   private Closure $Terminal;
 
 
    /**
@@ -75,6 +79,25 @@ class Telemetry
       // * Data — duration is recorded directly (histogram bucketing has no scalar accumulator form)
       $this->Duration = new Histogram(name: 'http_request_duration_seconds', help: 'HTTP request duration in seconds.');
       $this->Exchanges = new WeakMap;
+
+      // * Metadata — built once: no closure is allocated per request
+      $this->Terminal = function (Exchange $Exchange, null|int $code): void {
+         // ! Account first: a duration that cannot be read must never
+         //   unbalance the request count or the in-flight gauge.
+         $this->count++;
+         $this->inFlight--;
+
+         // # Status class (2xx, 4xx, …). A transport/scheduler
+         //   cancellation closes core accounting without inventing 499.
+         if ($code !== null) {
+            $class = intdiv($code, 100);
+            if (isSet($this->status[$class])) {
+               $this->status[$class]++;
+            }
+         }
+
+         $this->Duration->observe(($Exchange->ended - $Exchange->started) / 1_000_000_000);
+      };
 
       // @ Observable instruments — read the hot-path scalars at scrape time, not per request
       $Observability->Metrics
@@ -114,8 +137,9 @@ class Telemetry
       Admissions::listen($Emitter, $Observer);
 
       // @ Received — bind accounting directly to THIS exchange's idempotent
-      //   terminal owner. The closure-carried timestamp cannot be overwritten
-      //   when a synchronous request completes while a deferred one is parked.
+      //   terminal owner. Each exchange carries its own opening and end
+      //   stamps, so a synchronous request completing while a deferred one
+      //   is parked cannot move the parked one's start.
       // ! Core admission must precede ordinary stoppable/throwing listeners;
       //   otherwise their propagation decision could make an admitted request
       //   invisible to Telemetry before the encoder terminalizes its token.
@@ -177,26 +201,9 @@ class Telemetry
       }
       $this->Exchanges[$Exchange] = true;
 
-      $started = hrtime(true);
       // ! Increment before observe(): the exchange may already be terminal.
       //   Late replay then decrements synchronously without going negative.
       $this->inFlight++;
-      $Exchange->observe(function (
-         Exchange $Exchange,
-         null|int $code,
-      ) use ($started): void {
-         $this->Duration->observe((hrtime(true) - $started) / 1_000_000_000);
-         $this->count++;
-         $this->inFlight--;
-
-         // # Status class (2xx, 4xx, …). A transport/scheduler
-         //   cancellation closes core accounting without inventing 499.
-         if ($code !== null) {
-            $class = intdiv($code, 100);
-            if (isSet($this->status[$class])) {
-               $this->status[$class]++;
-            }
-         }
-      });
+      $Exchange->observe($this->Terminal);
    }
 }

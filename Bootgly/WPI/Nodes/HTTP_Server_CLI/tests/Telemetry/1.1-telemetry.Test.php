@@ -318,6 +318,74 @@ return new Test(
             assertion: $duplicate === false,
             description: 'duplicate terminal attempts are ignored'
          );
+
+         // # The duration runs from the exchange's own opening (`started`) to
+         //   its own end (`ended`): never from the moment Telemetry is handed
+         //   it, nor from another exchange (three were closed above)
+         $sumBefore = $metrics['http_request_duration_seconds']['series'][0]['sum'];
+         $opening = hrtime(true);
+         $Opened = new Exchange;
+         // ! Busy-wait from the exchange's own stamp (a signal can cut a
+         //   usleep() short; a preemption before the stamp must not count)
+         while (hrtime(true) - $Opened->started < 30_000_000);
+         Emitter::$Instance->emit(RequestEvents::Received, null, $Opened);
+         $Opened->finish(200);
+         $closed = hrtime(true);
+         $opened = $Observability->gather()->metrics['http_request_duration_seconds']['series'][0];
+         $elapsed = $opened['sum'] - $sumBefore;
+         yield assert(
+            assertion: $opened['count'] === 4
+               && $elapsed >= 0.03
+               && $elapsed <= ($closed - $opening) / 1_000_000_000,
+            description: 'an exchange is timed from its own opening to its own end: the 30 ms before it was recorded count, nothing earlier'
+         );
+
+         // # A finished exchange handed over late is timed by its own end,
+         //   not by the moment it is recorded
+         $Late = new Exchange;
+         $finishing = hrtime(true);
+         $Late->finish(200);
+         $done = hrtime(true);
+         $lifetime = ($Late->ended - $Late->started) / 1_000_000_000;
+         $waiting = hrtime(true);
+         while (hrtime(true) - $waiting < 30_000_000);
+         Emitter::$Instance->emit(RequestEvents::Received, null, $Late);
+         $lateMetrics = $Observability->gather()->metrics;
+         $late = $lateMetrics['http_request_duration_seconds']['series'][0];
+         yield assert(
+            assertion: $late['count'] === 5
+               && $Late->ended >= $finishing
+               && $Late->ended <= $done
+               && $lifetime >= 0
+               && $lifetime < 0.03
+               && abs(($late['sum'] - $opened['sum']) - $lifetime) < 1e-6
+               && $lateMetrics['http_requests_in_flight']['series'][0]['value'] === 0.0,
+            description: 'a late replay records the exchange\'s own lifetime, not the 30 ms it waited'
+         );
+
+         // # An exchange with no opening stamp (built without its constructor)
+         //   still closes the request count and the in-flight gauge: only its
+         //   duration is lost
+         $classify = static function (array $metrics): null|float {
+            foreach ($metrics['http_responses_total']['series'] as $Series) {
+               if (($Series['labels']['class'] ?? null) === '2xx') {
+                  return $Series['value'];
+               }
+            }
+
+            return null;
+         };
+         $Bare = new ReflectionClass(Exchange::class)->newInstanceWithoutConstructor();
+         Emitter::$Instance->emit(RequestEvents::Received, null, $Bare);
+         $Bare->finish(200);
+         $bareMetrics = $Observability->gather()->metrics;
+         yield assert(
+            assertion: $bareMetrics['http_requests_total']['series'][0]['value'] === 6.0
+               && $bareMetrics['http_requests_in_flight']['series'][0]['value'] === 0.0
+               && $classify($bareMetrics) === $classify($lateMetrics) + 1.0
+               && $bareMetrics['http_request_duration_seconds']['series'][0]['count'] === 5,
+            description: 'an unreadable duration never unbalances the request count, the in-flight gauge or the status class'
+         );
       }
       finally {
          Emitter::$Instance = $PreviousEmitter;
