@@ -1006,6 +1006,9 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $Request = $HTTP_Client_CLI->pendingRequests[$Connection->id] ?? null;
          if ($Request !== null) {
             $Response = $Request->Response;
+            // ! A chunked body is never ended by the close (read before settle()
+            //   swaps its decoder out)
+            $chunked = $Request->Decoder instanceof Decoder_Chunked;
             // @ A body still being collected reaches the Response first: the
             //   close ends a close-delimited body, or truncates a sized one
             $HTTP_Client_CLI->settle($Request);
@@ -1013,7 +1016,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                $Connection->peerEOF
                && $Response->code > 0
                && $Response->Body->waiting
-               && $Request->Decoder instanceof Decoder_Chunked === false
+               && $chunked === false
                && $Response->Body->length === $Response->Body->downloaded;
 
             if ($closeDelimited) {
@@ -2076,6 +2079,17 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    private function settle (Request $Request): void
    {
       $Decoder = $Request->Decoder;
+      // ? A chunked body: its decoded bytes, never the chunk framing the head
+      //   read left in the Body (HCLI-32); its length stays unknown
+      if ($Decoder instanceof Decoder_Chunked) {
+         $drained = $Decoder->drain();
+         $Body = $Request->Response->Body;
+         $Body->raw = $drained['body'];
+         $Body->downloaded = strlen($drained['body']);
+         $Request->Decoder = new Decoder_;
+
+         return;
+      }
       // ? Only a waiting body has bytes outside the Response
       if ($Decoder instanceof Decoder_Waiting === false) {
          return;

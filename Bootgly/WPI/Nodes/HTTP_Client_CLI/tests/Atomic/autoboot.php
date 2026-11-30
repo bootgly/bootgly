@@ -54,6 +54,8 @@ return new Suite(
          '6.6-decoder_chunked-line_limits',
          // # 1.0.x (H-HCLI-4): a waiting body is collected, never re-parsed
          '6.7-decoder_waiting-collect',
+         // # 1.4.0 (HCLI-32): an incomplete chunked body drains decoded bytes
+         '6.8-decoder_chunked-drain',
       ],
       // ! Client-level cases the E2E harness cannot host: event-driven mode is
       //   process-wide and its request() returns the client, not a Response.

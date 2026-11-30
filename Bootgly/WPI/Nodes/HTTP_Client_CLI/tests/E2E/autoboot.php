@@ -35,6 +35,9 @@ return new Suite(
          '6.5-truncated_chunked',
          // # 1.0.x (H-HCLI-4): a truncated body keeps every received byte
          '6.6-truncated_multi_read',
+         // # 1.4.0 (HCLI-32): EOF before any chunk data stays a transport failure
+         '6.7-truncated_chunked_head',
+         '6.8-truncated_chunked_size_line',
       ],
       'Headers/' => [
          '8.1-ows_parsing',
@@ -84,6 +87,8 @@ return new Suite(
          '10.3-redirect_leg_window',
          // # 1.0.x (H-HCLI-4): a timeout mid-body keeps the received bytes
          '10.4-timeout_mid_body',
+         // # 1.4.0 (HCLI-32): a chunked body cut off keeps its decoded bytes
+         '10.5-timeout_mid_chunked_body',
       ],
       'Retries/' => [
          '11.1-retry_on_failure',

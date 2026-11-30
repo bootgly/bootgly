@@ -279,4 +279,46 @@ class Decoder_Chunked extends Decoder
 
       return null; // Need more data
    }
+
+   /**
+    * Hand over the body decoded so far and release the decoder's bytes — the
+    * end of a chunked body that never completed in `decode()` (connection
+    * close, timeout, abort, refusal): every complete chunk, plus the part of
+    * the current chunk that arrived after a valid size line. Never the chunk
+    * framing (HCLI-32).
+    *
+    * @return array{body: string} The decoded body bytes.
+    */
+   public function drain (): array
+   {
+      // !
+      $body = $this->body;
+      $data = $this->leftover;
+      $this->body = '';
+      $this->leftover = '';
+
+      // @ The current chunk, cut off: its data bytes after a valid size line
+      $EOL = strpos($data, "\r\n");
+      if ($EOL !== false) {
+         $chunkSizeHex = substr($data, 0, $EOL);
+         $semicolon = strpos($chunkSizeHex, ';');
+         if ($semicolon !== false) {
+            $chunkSizeHex = rtrim(substr($chunkSizeHex, 0, $semicolon), self::BWS);
+         }
+         $significant = ltrim($chunkSizeHex, '0');
+         if (
+            $chunkSizeHex !== ''
+            && ctype_xdigit($chunkSizeHex)
+            && $significant !== ''
+            && strlen($significant) <= self::CHUNK_SIZE_DIGITS
+         ) {
+            $body .= substr($data, $EOL + 2, (int) hexdec($significant));
+         }
+      }
+
+      // :
+      return [
+         'body' => $body,
+      ];
+   }
 }
