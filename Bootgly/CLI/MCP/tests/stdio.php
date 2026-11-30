@@ -22,6 +22,7 @@
  * `flip`: turn the display back on after logging, as a client stopping
  * does; `untap`: clear the live tap after logging, as `@log off` does).
  * `MCP_STDIO_FILE` adds a `File` handler on that path to the logger.
+ * `MCP_STDIO_STATELESS=1` turns the core's stateless revision on.
  */
 
 // ! Classes only — the stdio process boots nothing that could write to stdout
@@ -95,7 +96,8 @@ $Server = new RPC\MCP(
          'content' => [['type' => 'text', 'text' => (string) json_encode(['arguments' => $arguments, 'context' => $context])]],
          'isError' => false
       ];
-   }
+   },
+   stateless: getenv('MCP_STDIO_STATELESS') === '1'
 );
 
 // ? A display_errors value exactly as written

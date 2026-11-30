@@ -274,5 +274,10 @@ return new Suites(
       //   (appended last to keep every suite index above stable)
       'Bootgly/WPI/Nodes/DNS_Client_CLI/tests/',
       'Bootgly/WPI/Nodes/DNS_Client_CLI/tests/E2E/',
+      // # 1.4.0: MCP client — the transport-independent core, the stdio transport and
+      //   the Streamable HTTP node (appended last to keep every suite index above stable)
+      'Bootgly/API/RPC/MCP_Client/tests/',
+      'Bootgly/CLI/MCP/Client/tests/',
+      'Bootgly/WPI/Nodes/MCP_Client_CLI/tests/',
    ]
 );

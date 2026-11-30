@@ -1,0 +1,172 @@
+<?php
+/*
+ * --------------------------------------------------------------------------
+ * Bootgly PHP Framework
+ * Developed by Rodrigo Vieira (@rodrigoslayertech)
+ * Copyright (c) 2023-present Bootgly and contributors
+ * Licensed under MIT
+ * --------------------------------------------------------------------------
+ */
+
+
+/**
+ * Child-process fixture of the MCP stdio client specs: a scripted MCP server
+ * on stdin/stdout, written by hand so it can misbehave on purpose.
+ *
+ * `php child.php <modes>` — a comma-separated list:
+ * - `stateless`: answers `server/discover` (else: `-32601`, the legacy era);
+ * - `silent-probe`: never answers `server/discover`;
+ * - `exit-probe`: exits when `server/discover` arrives;
+ * - `flood`: writes 1 MiB to stderr before reading stdin;
+ * - `stubborn`: ignores the end of stdin and `SIGTERM`.
+ *
+ * Tools (`tools/call`): `ping-first` (asks the client `ping` and
+ * `sampling/createMessage`, then returns both answers), `slow` (`ms`
+ * milliseconds, then answers), `die` (exits mid-call), `bye` (answers, then exits), `cancels` (the
+ * `requestId`s cancelled so far), `env` (the variable `name`, or `(unset)`),
+ * `size` (the length of `data`), `pid`, `cwd`; any other name returns its
+ * arguments. Every answer is preceded by a progress notification.
+ */
+
+// !
+$modes = explode(',', $argv[1] ?? '');
+$has = static fn (string $mode): bool => in_array($mode, $modes, true);
+$out = static function (array $message): void {
+   fwrite(STDOUT, json_encode($message, JSON_UNESCAPED_SLASHES) . "\n");
+   fflush(STDOUT);
+};
+$cancels = [];
+
+// ? Misbehaviours before anything is read
+if ($has('flood')) {
+   fwrite(STDERR, str_repeat('e', 1_048_576));
+}
+if ($has('stubborn') && function_exists('pcntl_signal')) {
+   pcntl_signal(SIGTERM, SIG_IGN);
+}
+
+// @@ One message per line
+while (($line = fgets(STDIN)) !== false) {
+   $message = json_decode($line, associative: true);
+   if (is_array($message) === false || isset($message['method']) === false) {
+      continue;
+   }
+   $method = $message['method'];
+   $id = $message['id'] ?? null;
+   $params = $message['params'] ?? [];
+
+   if ($method === 'notifications/cancelled') {
+      $cancels[] = $params['requestId'] ?? null;
+
+      continue;
+   }
+   if ($id === null) {
+      continue;
+   }
+
+   switch ($method) {
+      case 'server/discover':
+         if ($has('exit-probe')) {
+            exit(3);
+         }
+         if ($has('silent-probe')) {
+            break;
+         }
+         $out($has('stateless')
+            ? ['jsonrpc' => '2.0', 'id' => $id, 'result' => ['resultType' => 'complete', 'supportedVersions' => ['2026-07-28'], 'capabilities' => ['tools' => new stdClass]]]
+            : ['jsonrpc' => '2.0', 'id' => $id, 'error' => ['code' => -32601, 'message' => 'Method not found']]);
+         break;
+      case 'initialize':
+         $opened = true;
+         $out(['jsonrpc' => '2.0', 'id' => $id, 'result' => [
+            'protocolVersion' => $params['protocolVersion'] ?? '2025-11-25',
+            'capabilities' => ['tools' => new stdClass],
+            'serverInfo' => ['name' => 'Child', 'version' => '1']
+         ]]);
+         break;
+      case 'tools/list':
+         $out(['jsonrpc' => '2.0', 'id' => $id, 'result' => ['tools' => [['name' => 'echo', 'inputSchema' => ['type' => 'object']]]]]);
+         break;
+      case 'tools/call':
+         $name = $params['name'] ?? '';
+         $arguments = $params['arguments'] ?? [];
+         $out(['jsonrpc' => '2.0', 'method' => 'notifications/progress', 'params' => ['progressToken' => 1, 'progress' => 0]]);
+
+         switch ($name) {
+            case 'ping-first':
+               $out(['jsonrpc' => '2.0', 'id' => 'srv-1', 'method' => 'ping']);
+               $out(['jsonrpc' => '2.0', 'id' => 'srv-2', 'method' => 'sampling/createMessage', 'params' => new stdClass]);
+               $answers = [];
+               while (count($answers) < 2 && ($reply = fgets(STDIN)) !== false) {
+                  $answer = json_decode($reply, associative: true);
+                  if (is_array($answer) && isset($answer['method']) === false) {
+                     $answers[] = $answer;
+                  }
+               }
+               $text = json_encode($answers, JSON_UNESCAPED_SLASHES);
+               break;
+            case 'descriptors':
+               // (the device and inode of every descriptor above 2 this process holds)
+               $held = [];
+               foreach (scandir('/dev/fd') ?: [] as $entry) {
+                  if (ctype_digit($entry) && (int) $entry > 2) {
+                     $Stream = @fopen("php://fd/{$entry}", 'r');
+                     $stat = $Stream === false ? false : @fstat($Stream);
+                     if ($stat !== false) {
+                        $held[] = "{$stat['dev']}:{$stat['ino']}";
+                     }
+                  }
+               }
+               $text = json_encode($held);
+               break;
+            case 'opened':
+               // (whether this process was sent `initialize`)
+               $text = isset($opened) ? 'yes' : 'no';
+               break;
+            case 'slow':
+               usleep((int) ($arguments['ms'] ?? 0) * 1000);
+               $text = 'slow';
+               break;
+            case 'die':
+               exit(4);
+            case 'bye':
+               $out(['jsonrpc' => '2.0', 'id' => $id, 'result' => ['content' => [['type' => 'text', 'text' => 'bye']]]]);
+               exit(0);
+            case 'cancels':
+               $text = json_encode($cancels);
+               break;
+            case 'env':
+               $value = getenv((string) ($arguments['name'] ?? ''));
+               $text = $value === false ? '(unset)' : $value;
+               break;
+            case 'size':
+               $text = (string) strlen((string) ($arguments['data'] ?? ''));
+               break;
+            case 'pid':
+               $text = (string) getmypid();
+               break;
+            case 'cwd':
+               $text = (string) getcwd();
+               break;
+            default:
+               $text = json_encode($arguments, JSON_UNESCAPED_SLASHES);
+         }
+
+         $result = ['content' => [['type' => 'text', 'text' => $text]]];
+         if ($has('stateless')) {
+            $result = ['resultType' => 'complete'] + $result;
+         }
+         $out(['jsonrpc' => '2.0', 'id' => $id, 'result' => $result]);
+         break;
+      default:
+         $out(['jsonrpc' => '2.0', 'id' => $id, 'error' => ['code' => -32601, 'message' => 'Method not found']]);
+   }
+}
+
+// ? Past the end of stdin: a stubborn child stays
+if ($has('stubborn')) {
+   // @@
+   while (true) {
+      sleep(1);
+   }
+}
