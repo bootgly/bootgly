@@ -13,12 +13,14 @@ use Bootgly\ACI\Tests\Suite\Test;
 
 /**
  * Which consumer gives up durability is a decision, pinned here on the tokens of each
- * `->replace(` call: regenerable records (the file cache, the file queue) skip the syncs,
- * everything a user would lose (environment, compiled templates, project registry,
- * observability dumps, lint rewrites) keeps the durable default.
+ * `->replace(` call: regenerable records (the file cache, the file queue, the HTTP server's
+ * per-worker metrics snapshots, rewritten every few seconds) skip the syncs, everything a user
+ * would lose (environment, compiled templates, project registry, the retired workers' folded
+ * totals, lint rewrites) keeps the durable default, and `Observability::dump()` forwards its
+ * caller's choice with a durable default.
  */
 return new Test(
-   description: 'replace() consumers: only the file cache and the file queue give up durability',
+   description: 'replace() consumers: only regenerable records give up durability',
    test: function () {
       // ! The `durable` argument of every `->replace(` call in a source file, as written:
       //   `default` when absent, else its tokens (named `durable:` or the third positional)
@@ -109,8 +111,11 @@ return new Test(
          'Bootgly/API/Environment.php'                  => ['default', 'true'],
          'Bootgly/ABI/Templates/Template.php'           => ['default', 'true'],
          'Bootgly/API/Projects.php'                     => ['default', 'true'],
-         'Bootgly/ACI/Observability.php'                => ['default', 'true'],
          'Bootgly/commands/LintCommand.php'             => ['default', 'true'],
+         // * The caller's choice — `dump()`'s own `$durable`, durable by default (below)
+         'Bootgly/ACI/Observability.php'                => ['$durable'],
+         // * Worker snapshots regenerable, retired totals durable (in that order, below)
+         'Bootgly/WPI/Nodes/HTTP_Server_CLI/Census.php' => ['false', 'true'],
       ];
       foreach ($expected as $file => $allowed) {
          $found = $durabilities("{$base}/{$file}");
@@ -121,5 +126,40 @@ return new Test(
                . ' — expected only ' . json_encode($allowed) . ' (and at least one call)!'
          );
       }
+
+      // @ The census writes its snapshot first (not synced), its retired totals second (synced)
+      $found = $durabilities("{$base}/Bootgly/WPI/Nodes/HTTP_Server_CLI/Census.php");
+      yield assert(
+         assertion: $found === ['false', 'true'],
+         description: 'Census: the worker snapshot is not synced, the retired totals are — got ' . json_encode($found)
+      );
+
+      // @ `dump()` keeps the durable default: its parameter list, as tokens
+      $Tokens = token_get_all((string) file_get_contents("{$base}/Bootgly/ACI/Observability.php"));
+      $signature = '';
+      foreach ($Tokens as $index => $Token) {
+         if (is_array($Token) === false || $Token[0] !== T_FUNCTION) {
+            continue;
+         }
+         $next = $index + 1;
+         while (is_array($Tokens[$next]) && $Tokens[$next][0] === T_WHITESPACE) {
+            $next++;
+         }
+         if (is_array($Tokens[$next]) === false || $Tokens[$next][1] !== 'dump') {
+            continue;
+         }
+         // @@ The tokens up to the closing parenthesis, without whitespace
+         for ($at = $next + 1; $at < count($Tokens) && $Tokens[$at] !== ')'; $at++) {
+            if (is_array($Tokens[$at]) && $Tokens[$at][0] === T_WHITESPACE) {
+               continue;
+            }
+            $signature .= is_array($Tokens[$at]) ? $Tokens[$at][1] : $Tokens[$at];
+         }
+         break;
+      }
+      yield assert(
+         assertion: str_ends_with($signature, ',bool$durable=true'),
+         description: "Observability::dump() keeps a durable default — got {$signature}"
+      );
    }
 );
