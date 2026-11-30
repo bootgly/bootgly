@@ -31,6 +31,7 @@ use InvalidArgumentException;
 use JsonException;
 use Throwable;
 
+use Bootgly\ACI\Events\Overrun;
 use Bootgly\API\RPC\JSON\Fault;
 
 
@@ -41,9 +42,10 @@ use Bootgly\API\RPC\JSON\Fault;
  * Methods are closures `fn (array $params, mixed $context): mixed` registered
  * by name. Params arrive decoded as PHP arrays (a JSON object and a JSON array
  * both become an array); return a `stdClass` where the client must receive
- * `{}`. A method raises `JSON\Fault` for a designed error; anything else it
- * throws becomes `-32603 Internal error`, without its message, and is handed
- * to the Reporter.
+ * `{}`. A method raises `JSON\Fault` for a designed error; a time budget it
+ * outran (an `Overrun`) becomes `-32001 Request timed out` with the budget as
+ * `data.timeout`; anything else it throws becomes `-32603 Internal error`,
+ * without its message. Both are handed to the Reporter.
  *
  * `handle()` takes the raw payload and returns the JSON to send, or null when
  * nothing is owed (only notifications came in) — an HTTP transport answers
@@ -68,6 +70,11 @@ final class JSON
    public const int INVALID_PARAMS = -32602;
    /** Internal JSON-RPC error: a method failure the client does not see. */
    public const int INTERNAL_ERROR = -32603;
+   /**
+    * The method outran its time budget (an `Overrun` reached the dispatcher) —
+    * a server error of this implementation (`-32000` to `-32099`).
+    */
+   public const int REQUEST_TIMEOUT = -32001;
 
    // * Config
    /**
@@ -79,7 +86,7 @@ final class JSON
    // * Data
    /** @var array<string,Closure> name => fn (array $params, mixed $context): mixed */
    private array $Methods;
-   /** fn (Throwable $Throwable, array $request, mixed $context): void — internal failures, for the caller's logs. */
+   /** fn (Throwable $Throwable, array $request, mixed $context): void — internal failures and overruns, for the caller's logs. */
    private null|Closure $Reporter;
 
 
@@ -88,7 +95,8 @@ final class JSON
     *        `fn (array $params, mixed $context): mixed`.
     * @param null|Closure $Reporter Called with every internal failure — a
     *        method's unexpected `Throwable`, or a result that cannot be encoded
-    *        — the request object it came from and the call's context:
+    *        — and with every `Overrun` (answered `-32001`, not internal), the
+    *        request object it came from and the call's context:
     *        `fn (Throwable $Throwable, array $request, mixed $context): void`.
     *        It must not throw: an exception it raises is dropped, so the
     *        response still goes out.
@@ -224,6 +232,24 @@ final class JSON
       }
       catch (Fault $Fault) {
          return $notification ? null : self::fail($id, $Fault->getCode(), $Fault->getMessage(), $Fault->data);
+      }
+      catch (Overrun $Overrun) {
+         $this->report($Overrun, $request, $context);
+
+         // ! The budget rides along only when it reads as a finite number: an
+         //   application's Overrun may leave it unset or throw from a hook, and
+         //   nothing a method raises escapes the dispatcher
+         try {
+            $timeout = $Overrun->timeout;
+         }
+         catch (Throwable) {
+            $timeout = null;
+         }
+         $data = is_int($timeout) || (is_float($timeout) && is_finite($timeout))
+            ? ['timeout' => $timeout]
+            : null;
+
+         return $notification ? null : self::fail($id, self::REQUEST_TIMEOUT, 'Request timed out', $data);
       }
       catch (Throwable $Throwable) {
          $this->report($Throwable, $request, $context);

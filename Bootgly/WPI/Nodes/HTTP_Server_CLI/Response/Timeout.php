@@ -13,6 +13,8 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 
 use RuntimeException;
 
+use Bootgly\ACI\Events\Overrun;
+
 
 /**
  * Delivered at a deferred response's suspension point when its budget —
@@ -20,9 +22,10 @@ use RuntimeException;
  * while the work was still parked on the reactor.
  *
  * It arrives BEFORE the exchange settles: the deferred work may catch it and
- * answer whatever it wants; left unhandled, the server answers 503.
+ * answer whatever it wants; left unhandled, the server answers 503. It is an
+ * `Overrun`, so a JSON-RPC dispatcher answers it as a timed-out call.
  */
-final class Timeout extends RuntimeException
+final class Timeout extends RuntimeException implements Overrun
 {
    // * Config
    /** The budget that elapsed, in seconds. */

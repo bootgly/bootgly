@@ -135,6 +135,14 @@ final class MCP
     */
    public const array STATELESS = ['2026-07-28'];
    /**
+    * Session revisions that still define JSON-RPC batches: `2025-06-18` removed
+    * them, so a transport refuses a batch on a session that agreed a later
+    * revision (`-32600 Invalid Request`, the whole batch).
+    *
+    * @var array<int,string>
+    */
+   public const array BATCHES = ['2025-03-26', '2024-11-05'];
+   /**
     * MCP's error code for an unknown resource URI (session revisions; a
     * stateless request gets `-32602` instead).
     */

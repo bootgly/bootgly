@@ -33,5 +33,7 @@ return new Suite(
       '1.7-json-concurrency',
       '1.8-json-context',
       '1.9-json-error-classes',
+      // # 1.4.0: a method past its time budget is a timeout, not a crash
+      '1.10-json-overrun',
    ]
 );

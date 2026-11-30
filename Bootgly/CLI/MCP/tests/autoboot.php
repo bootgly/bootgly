@@ -33,5 +33,7 @@ return new Suite(
       '1.6-mcp-stdio-loggers',
       '1.7-mcp-stdio-stateless',
       '1.8-mcp-stdio-skills',
+      // # 1.4.0: no JSON-RPC batches on 2025-06-18+ sessions
+      '1.9-mcp-stdio-batches',
    ]
 );

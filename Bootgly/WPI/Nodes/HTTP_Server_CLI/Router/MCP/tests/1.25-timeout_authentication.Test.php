@@ -33,7 +33,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
 /**
  * `timeout` behind the deferring `Authentication`: with `timeout: 3` the
  * transport hands off to a nested deferral bounded by it — a tool parked 2 s
- * completes past the 1 s server default, one parked 5 s is answered `-32603`
+ * completes past the 1 s server default, one parked 5 s is answered `-32001`
  * after 3 s, and the tool sees the guard's identity on a second snapshot.
  * With `timeout: 0` the transport keeps the inline run (the tool's Request is
  * the guard's snapshot itself) under the server default. The guard's
@@ -160,7 +160,7 @@ return new Test(
 
          return $Answer;
       };
-      // @ One call: [status, outcome (-32603 / decoded result), elapsed, cookie, sealed, decorated]
+      // @ One call: [status, outcome (-32001 / decoded result), elapsed, cookie, sealed, decorated]
       $Call = static function (string $route, string $session, string $tool, float $seconds) use ($Post): array {
          $Answer = $Post($route, (string) json_encode([
             'jsonrpc' => '2.0', 'id' => 2, 'method' => 'tools/call',
@@ -237,7 +237,7 @@ return new Test(
          ->assert();
 
       yield new Assertion(
-         description: 'handed off: 2 s completes past the 1 s server default; 5 s is -32603 after 3 s',
+         description: 'handed off: 2 s completes past the 1 s server default; 5 s is -32001 after 3 s',
          fallback: "Failed — {$evidence}"
       )
          ->expect([
@@ -247,7 +247,7 @@ return new Test(
             $Pick('handoff-past', 1),
             ($Pick('handoff-past', 2) ?? 0) >= 3.0 && ($Pick('handoff-past', 2) ?? 9) < 4.5
          ])
-         ->to->be([200, ['identity' => 'alice', 'guarded' => false], 200, -32603, true])
+         ->to->be([200, ['identity' => 'alice', 'guarded' => false], 200, -32001, true])
          ->assert();
 
       yield new Assertion(
@@ -259,7 +259,7 @@ return new Test(
             $Pick('inline-within', 1),
             ($Pick('inline-within', 2) ?? 0) >= 1.0 && ($Pick('inline-within', 2) ?? 9) < 1.9
          ])
-         ->to->be([['identity' => 'alice', 'guarded' => true], -32603, true])
+         ->to->be([['identity' => 'alice', 'guarded' => true], -32001, true])
          ->assert();
 
       yield new Assertion(

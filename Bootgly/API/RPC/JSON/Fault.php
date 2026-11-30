@@ -18,8 +18,10 @@ use RuntimeException;
  * A JSON-RPC 2.0 error a method raises on purpose: its code, message and
  * optional data reach the client as the response's `error` member.
  *
- * Any other `Throwable` a method raises is an internal error: the client gets
- * `-32603 Internal error` and nothing of the exception.
+ * An `ACI\Events\Overrun` a method raises (it outran its time budget) is answered
+ * `-32001 Request timed out`; any other `Throwable` is an internal error: the
+ * client gets `-32603 Internal error` and nothing of the exception. A `Fault`
+ * that also implements `Overrun` keeps its own code.
  */
 class Fault extends RuntimeException
 {

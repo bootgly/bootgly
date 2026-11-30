@@ -132,5 +132,11 @@ return new Suite(
       '1.29-sessions_race',
       // # 1.4.0: the sessions bound on a Redis store (REDIS_HOST)
       '1.30-sessions_redis',
+      // # 1.4.0: an int identity and its digits are two principals
+      '1.31-identity_types',
+      // # 1.4.0: no JSON-RPC batches on 2025-06-18+ sessions
+      '1.32-batches_by_revision',
+      // # 1.4.0: a tool past timeout is answered -32001 and logged
+      '1.33-timeout_answer',
    ]
 );

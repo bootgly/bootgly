@@ -25,7 +25,10 @@ use function fwrite;
 use function in_array;
 use function ini_get;
 use function ini_set;
+use function is_array;
 use function is_resource;
+use function is_string;
+use function json_decode;
 use function ltrim;
 use function ob_clean;
 use function ob_end_flush;
@@ -34,6 +37,7 @@ use function ob_get_level;
 use function ob_start;
 use function preg_match;
 use function rtrim;
+use function str_contains;
 use function str_ends_with;
 use function strcmp;
 use function strlen;
@@ -59,7 +63,9 @@ use Bootgly\API\RPC;
  *
  * - stdin carries newline-delimited JSON-RPC, one message (or batch) per
  *   line; each answer is written to stdout as one line. Notifications get
- *   none; blank lines are skipped.
+ *   none; blank lines are skipped. Once the client's `initialize` agreed
+ *   `2025-06-18` or later (revisions that removed batching), a batch line is
+ *   answered `-32600 Invalid Request` (`id: null`), none of it run.
  * - stdout carries protocol messages only. Whatever a call prints (`echo`,
  *   `print`, `var_dump`, a flushed or ended output buffer, a fatal error) is
  *   captured and moved to stderr, the channel of every diagnostic: on the
@@ -122,6 +128,8 @@ final class MCP
    private int $level = 0;
    /** The live tap that carries every log record to stderr while serving. */
    private Stream $Tap;
+   /** The session revision agreed at the client's last `initialize` (`''` before it). */
+   private string $revision = '';
 
 
    /**
@@ -262,9 +270,37 @@ final class MCP
     */
    private function answer (string $message): null|string
    {
+      // ? A batch on a session revision that removed batching (`2025-06-18` on)
+      $batch = RPC\JSON::detect($message);
+      if ($batch && $this->revision !== '' && in_array($this->revision, RPC\MCP::BATCHES, true) === false) {
+         return '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request: this MCP revision does not support JSON-RPC batches"}}';
+      }
+
       try {
+         // !
+         $answer = $this->Server->handle($message, $this->context);
+
+         // @ An answered `initialize` sets the session revision
+         if (
+            $answer !== null
+            && $batch === false
+            // ? Only an `initialize` result carries `"protocolVersion"` as a key
+            //   (a string that echoes it escapes its quotes)
+            && str_contains($answer, '"protocolVersion"')
+         ) {
+            $request = json_decode($message, associative: true);
+            if (is_array($request) && ($request['method'] ?? null) === 'initialize') {
+               $decoded = json_decode($answer, associative: true);
+               $result = is_array($decoded) ? ($decoded['result'] ?? null) : null;
+               $revision = is_array($result) ? ($result['protocolVersion'] ?? null) : null;
+               if (is_string($revision)) {
+                  $this->revision = $revision;
+               }
+            }
+         }
+
          // :
-         return $this->Server->handle($message, $this->context);
+         return $answer;
       }
       finally {
          // @ Every buffer the call left open is folded into the capture

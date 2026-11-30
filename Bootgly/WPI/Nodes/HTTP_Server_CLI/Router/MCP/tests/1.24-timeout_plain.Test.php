@@ -28,7 +28,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
  * `timeout` on the plain path: the call's deferral is bounded by the route's
  * budget, not the server default (here 1 s, set by an outermost middleware
  * around the route and restored after it). With `timeout: 3` a tool parked
- * 2 s completes and one parked 5 s is answered JSON-RPC `-32603` (HTTP 200)
+ * 2 s completes and one parked 5 s is answered JSON-RPC `-32001` (HTTP 200)
  * after 3 s; with `timeout: 0` the server default bounds it. The sessionless
  * path honours `timeout` the same way.
  */
@@ -147,11 +147,11 @@ return new Test(
          ->assert();
 
       yield new Assertion(
-         description: 'a tool parked 5 s is answered -32603 (HTTP 200) after the route\'s 3 s',
+         description: 'a tool parked 5 s is answered -32001 (HTTP 200) after the route\'s 3 s',
          fallback: "Failed — {$evidence}"
       )
          ->expect([($A['bounded-past'] ?? [])[0] ?? 0, ($A['bounded-past'] ?? [])[1] ?? null, $Within($A['bounded-past'] ?? null, 3.0, 4.5)])
-         ->to->be([200, -32603, true])
+         ->to->be([200, -32001, true])
          ->assert();
 
       yield new Assertion(
@@ -159,11 +159,11 @@ return new Test(
          fallback: "Failed — {$evidence}"
       )
          ->expect([($A['default-past'] ?? [])[1] ?? null, $Within($A['default-past'] ?? null, 1.0, 1.9)])
-         ->to->be([-32603, true])
+         ->to->be([-32001, true])
          ->assert();
 
       yield new Assertion(
-         description: 'the sessionless path honours timeout: 2 s completes, 5 s is -32603 after 3 s',
+         description: 'the sessionless path honours timeout: 2 s completes, 5 s is -32001 after 3 s',
          fallback: "Failed — {$evidence}"
       )
          ->expect([
@@ -171,7 +171,7 @@ return new Test(
             ($A['sessionless-past'] ?? [])[1] ?? null,
             $Within($A['sessionless-past'] ?? null, 3.0, 4.5)
          ])
-         ->to->be(['ok', -32603, true])
+         ->to->be(['ok', -32001, true])
          ->assert();
    })
 );

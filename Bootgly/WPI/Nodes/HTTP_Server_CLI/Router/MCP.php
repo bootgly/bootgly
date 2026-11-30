@@ -44,6 +44,7 @@ use function str_contains;
 use function str_ends_with;
 use function str_starts_with;
 use function strlen;
+use function strpos;
 use function strtolower;
 use function substr;
 use function time;
@@ -54,6 +55,7 @@ use LogicException;
 use RuntimeException;
 
 use Bootgly\ABI\Resources\Cache;
+use Bootgly\ACI\Logs\Logger;
 use Bootgly\API\RPC;
 use Bootgly\API\Security\Identity;
 use Bootgly\WPI\Events\Cancellation;
@@ -72,7 +74,10 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\SSE;
  *
  * - `POST` carries one JSON-RPC message (or batch). The answer is
  *   `application/json` or a one-event `text/event-stream`, whichever the
- *   client's `Accept` prefers; notifications alone get `202 Accepted`.
+ *   client's `Accept` prefers; notifications alone get `202 Accepted`. A
+ *   batch on a session that agreed `2025-06-18` or later (the revisions
+ *   that removed batching; `RPC\MCP::BATCHES` lists those that keep it) is
+ *   answered `400` with `-32600 Invalid Request`, none of it run.
  * - `initialize` issues an `Mcp-Session-Id` (128 random bits, never
  *   client-chosen) bound to the authenticated principal; every later request
  *   must carry it: `400` when missing, `404` when unknown, ended, expired or
@@ -134,7 +139,8 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\SSE;
  *
  * Bounds (both off by default). `timeout` gives a `POST`'s work a budget of
  * its own — the seconds it may stay parked, from its first suspension; past
- * it the call is answered JSON-RPC `-32603` (`200`), reported only through the
+ * it the call is answered JSON-RPC `-32001 Request timed out` (`200`, the
+ * budget in `data.timeout`), logged as a warning and reported through the
  * server core's Reporter. The budget fires once: in a batch, the messages
  * after the one it interrupted run unbounded, as does work that catches the
  * `Timeout` and parks again. Inside a running deferral the work then hands off
@@ -147,8 +153,9 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\SSE;
  * store and session lifetime (the `TTL`, or `max(TTL, 15)` while `GET` streams
  * are enabled): routes that share both share the bound, the minting route's
  * `sessions` applying; a route of another lifetime answers a capped session
- * with `404`, so it never outlives the index counting it. A batch goes past
- * `timeout`; the core's `batch: 0` refuses batches.
+ * with `404`, so it never outlives the index counting it. A batch (on a
+ * revision that keeps batches) goes past `timeout`; the core's `batch: 0`
+ * refuses batches.
  */
 final class MCP
 {
@@ -200,7 +207,7 @@ final class MCP
    public private(set) int $streams;
    /**
     * Seconds a `POST`'s work may stay parked — the tool calls of one request,
-    * from their first suspension — before it is answered `-32603`; `0` keeps
+    * from their first suspension — before it is answered `-32001`; `0` keeps
     * the server default (`Response::$deferredTimeout`) and, inside a running
     * deferral, the inline run under that deferral's budget.
     */
@@ -227,6 +234,8 @@ final class MCP
    protected Cache $Stamps;
    /** The second this worker last swept, when the stamp cannot be kept. */
    private int $swept = 0;
+   /** The logger of the calls that outran their budget, built on the first one. */
+   private static null|Logger $Logger = null;
    /**
     * Seconds every renewal grants a session: the TTL — never less than a
     * stream's lease while `GET` streams are enabled, so no request ever
@@ -251,7 +260,7 @@ final class MCP
     * @param int $streams Listening streams one session may hold open; `0`
     *        disables the `GET` stream.
     * @param int|float $timeout Seconds a `POST`'s work may stay parked before it
-    *        is answered `-32603` (finite, `0` or more); `0` keeps the server
+    *        is answered `-32001` (finite, `0` or more); `0` keeps the server
     *        default. It fires once: the messages of a batch after the one it
     *        interrupted are not bounded. Inside a running deferral a positive
     *        value hands the work off to a nested deferral bounded by it.
@@ -412,8 +421,20 @@ final class MCP
          }
       }
       // ? Every request after `initialize` resumes its session
-      else if ($initializing === false && $this->resume($Request, $Response, $principal) === null) {
-         return $Response;
+      else if ($initializing === false) {
+         $Session = $this->resume($Request, $Response, $principal);
+         if ($Session === null) {
+            return $Response;
+         }
+         // ? A batch on a revision that removed batching (`2025-06-18` on)
+         if (RPC\JSON::detect($payload) && in_array($Session['revision'], RPC\MCP::BATCHES, true) === false) {
+            return $this->refuse(
+               $Response,
+               400,
+               'Invalid Request: this MCP revision does not support JSON-RPC batches',
+               error: RPC\JSON::INVALID_REQUEST
+            );
+         }
       }
 
       // !
@@ -430,6 +451,11 @@ final class MCP
          }
 
          $answer = $this->Server->handle($payload, $Request);
+         // ? A call that outran its budget is answered by the core
+         //   (`-32001`), so the server's own boundary never logs it: log it here
+         if ($answer !== null && str_contains($answer, '"code":-32001,"message":"Request timed out"')) {
+            self::warn($Request, $answer);
+         }
 
          // @ A successful `initialize` opens a session
          if ($initializing && $answer !== null) {
@@ -511,10 +537,11 @@ final class MCP
          return $this->refuse($Response, 406, 'Not Acceptable: accept text/event-stream');
       }
       // ?
-      $id = $this->resume($Request, $Response, $this->identify($Request));
-      if ($id === null) {
+      $Session = $this->resume($Request, $Response, $this->identify($Request));
+      if ($Session === null) {
          return $Response;
       }
+      $id = $Session['id'];
 
       // ! This stream's slot: a lease in the session record that every tick
       //   renews, so a stream that ends without its `Close` (a killed worker,
@@ -617,10 +644,11 @@ final class MCP
    {
       // ?
       $principal = $this->identify($Request);
-      $id = $this->resume($Request, $Response, $principal);
-      if ($id === null) {
+      $Session = $this->resume($Request, $Response, $principal);
+      if ($Session === null) {
          return $Response;
       }
+      $id = $Session['id'];
 
       // @
       $this->Cache->delete("session:{$id}");
@@ -651,10 +679,13 @@ final class MCP
    }
 
    /**
-    * The session a request names, renewed — or null once the refusal was
-    * written (`400` missing id or revision mismatch, `404` unknown session).
+    * The session a request names, renewed — its id and the revision agreed at
+    * `initialize` — or null once the refusal was written (`400` missing id or
+    * revision mismatch, `404` unknown session).
+    *
+    * @return null|array{id:string,revision:string}
     */
-   private function resume (Request $Request, Response $Response, string $principal): null|string
+   private function resume (Request $Request, Response $Response, string $principal): null|array
    {
       // !
       $id = $Request->Header->get('Mcp-Session-Id');
@@ -698,8 +729,11 @@ final class MCP
       }
       $this->Cache->renew("session:{$id}", $this->lifetime);
 
+      // !
+      $revision = $record['revision'] ?? null;
+
       // :
-      return $id;
+      return ['id' => $id, 'revision' => is_string($revision) ? $revision : ''];
    }
 
    /**
@@ -1161,7 +1195,9 @@ final class MCP
       $principal = match (true) {
          $identity === null => 'anonymous',
          $identity instanceof Identity && $identity->id !== '' => "identity:{$identity->id}",
-         is_string($identity) && $identity !== '', is_int($identity) => "value:{$identity}",
+         is_string($identity) && $identity !== '' => "value:{$identity}",
+         // ? An int is tagged apart: `7` and `"7"` are two principals
+         is_int($identity) => "int:{$identity}",
          default => null
       };
       // ? Only the identity's type is named — never its value (it may carry
@@ -1211,6 +1247,44 @@ final class MCP
          'id' => $id,
          'error' => $Error
       ], JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE));
+   }
+
+   /**
+    * Log each call of an answer that outran its time budget (`-32001 Request
+    * timed out`, the budget in `data.timeout`), as the server logs a deferral
+    * its budget ended. The request target is logged without its query.
+    */
+   private static function warn (Request $Request, string $answer): void
+   {
+      // !
+      $decoded = json_decode($answer, associative: true);
+      $answers = is_array($decoded) && array_is_list($decoded) ? $decoded : [$decoded];
+      $URI = $Request->URI;
+      $query = strpos($URI, '?');
+      $context = [
+         'method' => $Request->method,
+         'URI' => $query === false ? $URI : substr($URI, 0, $query)
+      ];
+
+      // @@
+      foreach ($answers as $entry) {
+         $error = is_array($entry) ? ($entry['error'] ?? null) : null;
+         // ? Not a timed-out call
+         if (is_array($error) === false || ($error['code'] ?? null) !== RPC\JSON::REQUEST_TIMEOUT) {
+            continue;
+         }
+         $data = $error['data'] ?? null;
+         $timeout = is_array($data) ? ($data['timeout'] ?? null) : null;
+         if (is_int($timeout) === false && is_float($timeout) === false) {
+            continue;
+         }
+
+         self::$Logger ??= new Logger(channel: self::class, global: true);
+         self::$Logger->log(
+            warning: "MCP call timed out after {$timeout}s.@.;",
+            context: $context
+         );
+      }
    }
 
    /**
