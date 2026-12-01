@@ -697,9 +697,10 @@ final class MCP_Client
 
                continue;
             }
-            // ? A server failure is `Transport` (trying again may help), even
-            //   with a JSON-RPC error in its body — kept as the previous
-            if ($status >= 500) {
+            // ? A server failure, a timeout or a rate limit is `Transport`
+            //   (trying again may help), even with a JSON-RPC error in its
+            //   body — kept as the previous
+            if ($status >= 500 || $status === 408 || $status === 429) {
                $Previous = null;
                try {
                   $error = $this->decode($Reply, $id)['error'] ?? null;
@@ -808,9 +809,9 @@ final class MCP_Client
          }
 
          // ? A stale legacy verdict (the peer moved to the stateless era):
-         //   refused, or answered with a 4xx other than 401/403/429 (a
-         //   rate limit is no verdict) or a revision this client does not
-         //   speak — forgotten, probed once
+         //   refused, or answered with a 4xx other than 401/403/408/429 (a
+         //   timeout or a rate limit is no verdict) or a revision this client
+         //   does not speak — forgotten, probed once
          try {
             $this->initialize($cached);
 
@@ -821,7 +822,7 @@ final class MCP_Client
          }
          catch (Failure $Failure) {
             $stale = $Failure->kind === Kinds::Version
-               || ($Failure->status >= 400 && $Failure->status < 500 && in_array($Failure->status, [401, 403, 429], true) === false);
+               || ($Failure->status >= 400 && $Failure->status < 500 && in_array($Failure->status, [401, 403, 408, 429], true) === false);
             if ($stale === false) {
                throw $Failure;
             }
@@ -878,7 +879,9 @@ final class MCP_Client
          if ($status === 401 || $status === 403) {
             throw $this->refuse($Reply);
          }
-         if (($status >= 300 && $status < 400) || $status >= 500 || in_array($status, [406, 413, 415], true) || $status < 200) {
+         // ? No verdict: a redirect, a server failure, a timeout, a rate limit
+         //   or a refused request shape — nothing is remembered
+         if (($status >= 300 && $status < 400) || $status >= 500 || in_array($status, [406, 408, 413, 415, 429], true) || $status < 200) {
             throw self::fail($Reply);
          }
          // ? A modern refusal of the probe's headers or capabilities: stateless
@@ -991,8 +994,8 @@ final class MCP_Client
          if ($status === 401 || $status === 403) {
             throw $this->refuse($Reply);
          }
-         // ? A server failure, whatever its body says
-         if ($status >= 500) {
+         // ? A server failure, a timeout or a rate limit, whatever its body says
+         if ($status >= 500 || $status === 408 || $status === 429) {
             throw self::fail($Reply);
          }
       }
@@ -1326,7 +1329,8 @@ final class MCP_Client
 
    /**
     * The failure for an HTTP answer the client cannot use: `Transport` for a
-    * `5xx` (or none), `Protocol` for any other status.
+    * `5xx` (or none), a `408` or a `429` (trying again may help), `Protocol`
+    * for any other status.
     */
    private static function fail (Reply $Reply): Failure
    {
@@ -1335,7 +1339,7 @@ final class MCP_Client
 
       // :
       return new Failure(
-         $status >= 500 || $status === 0 ? Kinds::Transport : Kinds::Protocol,
+         $status >= 500 || $status === 0 || $status === 408 || $status === 429 ? Kinds::Transport : Kinds::Protocol,
          "MCP client: the server answered HTTP {$status}.",
          $status
       );

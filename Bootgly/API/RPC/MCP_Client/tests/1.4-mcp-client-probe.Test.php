@@ -32,7 +32,8 @@ require_once __DIR__ . '/Loopback.php';
  * The HTTP probe table, case by case: the status first, then the body. A
  * discovery or a modern refusal (`-32020`/`-32021` → stateless, `-32022` →
  * choose) settle the era; `401`/`403` fail with the challenge and never fall
- * back; a redirect, a `5xx`, `406`/`413`/`415` or no answer fail and cache
+ * back; a redirect, a `5xx`, a `408`/`429` (with or without a JSON-RPC
+ * error), `406`/`413`/`415` or no answer fail and cache
  * nothing; any other answer — `200` with `-32601`, `400` with `-32602`, any
  * other `4xx`, an answer the transport could not read — means legacy.
  */
@@ -101,6 +102,9 @@ return new Test(
          '406' => [static fn (array $message): Reply => new Reply(status: 406), Kinds::Protocol],
          '413' => [static fn (array $message): Reply => new Reply(status: 413), Kinds::Protocol],
          '415' => [static fn (array $message): Reply => new Reply(status: 415), Kinds::Protocol],
+         '408' => [static fn (array $message): Reply => new Reply(status: 408), Kinds::Transport],
+         '429' => [static fn (array $message): Reply => new Reply(status: 429), Kinds::Transport],
+         '429 + -32000' => [static fn (array $message): Reply => Loopback::refuse($message, -32000, 'Rate limited', status: 429), Kinds::Transport],
          'a timeout' => [static fn (array $message): Reply => throw new Failure(Kinds::Timeout, 'timeout'), Kinds::Timeout],
          'no answer' => [static fn (array $message): Reply => throw new Failure(Kinds::Transport, 'refused'), Kinds::Transport]
       ];

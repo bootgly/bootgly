@@ -11,6 +11,7 @@
 namespace Bootgly\API\RPC\MCP_Client;
 
 
+use function array_map;
 use function array_slice;
 use function assert;
 use function base64_encode;
@@ -116,6 +117,11 @@ return new Test(
          '403' => [static fn (array $message): Reply => new Reply(status: 403, challenge: 'Bearer error="insufficient_scope"'), Kinds::Authentication],
          '503' => [static fn (array $message): Reply => new Reply(status: 503), Kinds::Transport],
          '502 + a result' => [static fn (array $message): Reply => Loopback::answer($message, ['content' => []], 502), Kinds::Transport],
+         '408' => [static fn (array $message): Reply => new Reply(status: 408), Kinds::Transport],
+         '429' => [static fn (array $message): Reply => new Reply(status: 429), Kinds::Transport],
+         '408 + a JSON-RPC error' => [static fn (array $message): Reply => Loopback::refuse($message, -32000, 'Request timeout', status: 408), Kinds::Transport],
+         '429 + a JSON-RPC error' => [static fn (array $message): Reply => Loopback::refuse($message, -32000, 'Rate limited', status: 429), Kinds::Transport],
+         '409' => [static fn (array $message): Reply => new Reply(status: 409), Kinds::Protocol],
          '201 + a result' => [static fn (array $message): Reply => Loopback::answer($message, ['content' => []], 201), Kinds::Protocol]
       ];
       foreach ($Cases as $case => [$Answer, $Kind]) {
@@ -132,6 +138,14 @@ return new Test(
             );
          }
       }
+
+      // @ The kinds are backed by their lowercase names
+      yield assert(
+         assertion: array_map(static fn (Kinds $Kind): string => $Kind->value, Kinds::cases()) === ['transport', 'timeout', 'protocol', 'authentication', 'version']
+            && Kinds::from('transport') === Kinds::Transport
+            && Kinds::tryFrom('Transport') === null,
+         description: 'each kind is backed by its lowercase name, read back with from()'
+      );
 
       // @ Stateless headers
       $Loopback = $Stateless($Ok);

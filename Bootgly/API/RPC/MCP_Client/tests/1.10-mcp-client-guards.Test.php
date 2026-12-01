@@ -132,7 +132,7 @@ return new Test(
       );
 
       // @ The other stale answers: a revision this client does not speak, a
-      //   bare 4xx — forgotten and probed; a 429 is no verdict — kept, thrown
+      //   bare 4xx — forgotten and probed; a 408 or a 429 is no verdict — kept, thrown
       $Stale = static function (string $peer, Closure $Initialize) use ($Catch, $Script, &$upgraded): array {
          $upgraded = false;
          (new MCP_Client(new Loopback(null, $peer, true, $Script), 'App', '1'))->call('x');
@@ -148,12 +148,17 @@ return new Test(
          => Loopback::answer($message, ['protocolVersion' => '1999-01-01', 'capabilities' => ['tools' => new stdClass]], 200));
       [$Bare, $BareTrace] = $Stale('https://engine.example.test/bare', static fn (array $message): Reply => new Reply(status: 404));
       [$Limited, $LimitedTrace] = $Stale('https://engine.example.test/limited', static fn (array $message): Reply => new Reply(status: 429));
+      [$Slow, $SlowTrace] = $Stale('https://engine.example.test/slow', static fn (array $message): Reply => new Reply(status: 408));
+      [$Wrapped, $WrappedTrace] = $Stale('https://engine.example.test/wrapped', static fn (array $message): Reply => Loopback::refuse($message, -32000, 'Rate limited', status: 429));
       yield assert(
          assertion: $Version === null && $VersionTrace === ['initialize', 'server/discover', 'tools/call']
             && $Bare === null && $BareTrace === ['initialize', 'server/discover', 'tools/call']
-            && $Limited instanceof Failure && $Limited->status === 429 && $LimitedTrace === ['initialize'],
-         description: 'an unknown revision or a bare 4xx forgets a cached legacy verdict; a 429 keeps it ('
-            . json_encode([$VersionTrace, $BareTrace, $LimitedTrace]) . ')'
+            && $Limited instanceof Failure && $Limited->status === 429 && $LimitedTrace === ['initialize']
+            && $Limited->kind === Kinds::Transport
+            && $Slow instanceof Failure && $Slow->status === 408 && $Slow->kind === Kinds::Transport && $SlowTrace === ['initialize']
+            && $Wrapped instanceof Failure && $Wrapped->status === 429 && $Wrapped->kind === Kinds::Transport && $WrappedTrace === ['initialize'],
+         description: 'an unknown revision or a bare 4xx forgets a cached legacy verdict; a 408 or a 429 (bare or with a JSON-RPC error) keeps it ('
+            . json_encode([$VersionTrace, $BareTrace, $LimitedTrace, $SlowTrace, $WrappedTrace]) . ')'
       );
 
       // @ A session opened by an initialize the client refuses is ended
