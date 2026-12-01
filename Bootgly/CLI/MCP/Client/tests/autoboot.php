@@ -30,5 +30,8 @@ return new Suite(
       '1.4-mcp-stdio-client-timeout',
       '1.5-mcp-stdio-client-lifecycle',
       '1.6-mcp-stdio-client-tight',
+      '1.7-mcp-stdio-client-start-trace',
+      '1.8-mcp-stdio-client-refusals',
+      '1.9-mcp-stdio-client-horizon',
    ]
 );

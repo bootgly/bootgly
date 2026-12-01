@@ -18,9 +18,9 @@ use function strncmp;
 
 use Bootgly\ACI\Observability;
 use Bootgly\ACI\Observability\Data\Snapshot;
-use Bootgly\ACI\Observability\Exporters\JSON;
 use Bootgly\ACI\Observability\Exporters\Prometheus;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI as Server;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Census;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 
@@ -35,7 +35,11 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
  * token; a refused scrape — or any method but `GET`/`HEAD` — is answered `404`
  * with an empty body. An allowed one gets every worker's metrics merged
  * (`Server::$Census`), never cached: Prometheus text, or the JSON exporter's
- * document when the request's `Accept` names `application/json`.
+ * document when the request's `Accept` names `application/json` (a non-finite
+ * sample, which JSON cannot hold, written as the token the text prints:
+ * `Census::encode()`) — or `503` with an empty body when the answering worker
+ * could not write its own snapshot (a frozen view of it would pass for a live
+ * one).
  */
 abstract class Exposition
 {
@@ -92,8 +96,9 @@ abstract class Exposition
    }
 
    /**
-    * Respond one scrape: `404` when the policy refuses it, the merged
-    * Prometheus text otherwise.
+    * Respond one scrape: `404` when the policy refuses it, `503` with an
+    * empty body when this worker's own snapshot could not be written (its
+    * log names why), the merged Prometheus text otherwise.
     */
    public static function respond (Request $Request, Response $Response): Response
    {
@@ -129,22 +134,32 @@ abstract class Exposition
       }
 
       // @ This worker live, published first — a later scrape answered by
-      //   another worker reads at least what this one exposes; a failed
-      //   write exposes the last published one — then merged with every
-      //   other worker's snapshot
+      //   another worker reads at least what this one exposes — then merged
+      //   with every other worker's snapshot
       $Live = $Observability->gather();
-      $Exposed = $Census->write($Live) ? $Live : ($Census->Published ?? new Snapshot);
+      $written = $Census->write($Live);
+      // ?: Not written (the directory gone or read-only, a full disk): no
+      //   frozen view of this worker — its log names why
+      if ($written === false && $Census->failure !== null) {
+         $Response->Header->set('Cache-Control', 'no-store');
+
+         // :
+         return $Response->code(503)->send('');
+      }
+      // ! Refused for its size: the last written one is exposed
+      $Exposed = $written ? $Live : ($Census->Published ?? new Snapshot);
       $Snapshot = $Census->merge($Exposed);
 
       // @ Never cached
       $Response->Header->set('Cache-Control', 'no-store');
 
-      // ?: JSON on an explicit `Accept` — the JSON exporter's document
+      // ?: JSON on an explicit `Accept` — the JSON exporter's document, a
+      //   non-finite sample as its token, as the worker files hold it
       $accept = $Request->headers['accept'] ?? '';
       if (is_string($accept) && str_contains($accept, 'application/json')) {
          $Response->Header->type = 'application/json';
 
-         return $Response->send(new JSON()->export($Snapshot));
+         return $Response->send(Census::encode($Snapshot));
       }
 
       // : Prometheus text exposition

@@ -144,5 +144,7 @@ return new Suite(
       '1.35-ttl_horizon',
       // # 1.4.0: the sessionless strip keeps the cookies a guard parsed (charged once)
       '1.36-sessionless_cookie_charge',
+      // # 1.4.0: a user row (an array or an object) binds a session by its id
+      '1.37-identity_rows',
    ]
 );

@@ -26,8 +26,9 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
 
 /**
  * A session binds to an `Identity` with an id, a non-empty string, an int
- * or no identity (anonymous). Any other identity shape — an array, another
- * object, an empty string, an `Identity` with an empty id, a float, a bool —
+ * or no identity (anonymous) — a user row by its id (`1.37`). Any other
+ * identity shape — an array or another object without an id, an empty
+ * string, an `Identity` with an empty id, a float, a bool —
  * is a wiring error: the request is answered 500 before a session opens —
  * on `POST`, `GET` and `DELETE` alike, before any session is looked up —
  * and leaves no record in the session store.
@@ -64,8 +65,8 @@ $shapes = [
    'string' => static fn (): mixed => 'alice',
    'int' => static fn (): mixed => 7,
    'anonymous' => static fn (): mixed => null,
-   'array' => static fn (): mixed => ['id' => 'alice'],
-   'object' => static fn (): mixed => (object) ['id' => 'alice'],
+   'array' => static fn (): mixed => ['name' => 'alice'],
+   'object' => static fn (): mixed => (object) ['name' => 'alice'],
    'empty' => static fn (): mixed => '',
    'unnamed' => static fn (): mixed => new Identity(''),
    'float' => static fn (): mixed => 1.5,

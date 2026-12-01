@@ -33,9 +33,14 @@ if (
 // in scope — CLI arguments come from the $_SERVER superglobal instead.
 // Help requests (--help/-h) print raw text for the caller, so they bypass
 // the redirection — like the `benchmark` subcommand already does.
+// Only a Bootgly launcher owns `test`: a Composer consumer's own script that
+// takes `test` as its first argument is left alone (never re-run twice).
 $arguments = (array) ($_SERVER['argv'] ?? []);
+$launcher = get_included_files()[0] ?? '';
 if (
    PHP_SAPI === 'cli'
+   && defined('BOOTGLY_ROOT_DIR')
+   && ($launcher === BOOTGLY_ROOT_DIR . 'bootgly' || $launcher === BOOTGLY_WORKING_DIR . 'bootgly')
    && ($arguments[1] ?? null) === 'test'
    && ($arguments[2] ?? null) !== 'benchmark'
    && in_array('--help', $arguments, true) === false
@@ -253,7 +258,7 @@ if (
       }
    }
 }
-unset($arguments, $entry);
+unset($arguments, $entry, $launcher);
 
 // @ Debugging reporters — ACI Observability hook
 // Skipped when this file is executed standalone (no autoloader registered).

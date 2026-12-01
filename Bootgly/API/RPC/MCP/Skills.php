@@ -11,6 +11,7 @@
 namespace Bootgly\API\RPC\MCP;
 
 
+use const PHP_ZTS;
 use const PREG_OFFSET_CAPTURE;
 use const SORT_STRING;
 use function array_key_exists;
@@ -19,7 +20,9 @@ use function array_pop;
 use function array_slice;
 use function base64_decode;
 use function base64_encode;
+use function chdir;
 use function chr;
+use function clearstatcache;
 use function closedir;
 use function count;
 use function ctype_digit;
@@ -27,6 +30,7 @@ use function explode;
 use function fclose;
 use function fopen;
 use function fstat;
+use function getcwd;
 use function hash_final;
 use function hash_init;
 use function hash_update_stream;
@@ -68,7 +72,6 @@ use RuntimeException;
 use Throwable;
 use UnexpectedValueException;
 
-use Bootgly\ABI\IO\FS\File;
 use Bootgly\API\RPC\JSON;
 use Bootgly\API\RPC\JSON\Fault;
 
@@ -87,19 +90,43 @@ use Bootgly\API\RPC\JSON\Fault;
  *   on every path: a skill it denies is answered exactly as one that does
  *   not exist (`-32602`, "No skill is served at <uri>"), never walked nor
  *   hashed.
- * - A skill is walked with `lstat`: symbolic links, dot entries and anything
- *   but regular files and directories are left out; at most 512 entries and
- *   8 levels, 16 MiB in all. A skill past a limit, with a malformed
- *   frontmatter or a file that cannot be read is left out — and reported
- *   once per path and modification time to the `Reporter`
- *   (`fn (Throwable $Throwable, array $request, mixed $context): void`).
+ * - A skill is walked with `lstat`, anchored to the directories it enters:
+ *   each one is entered (`chdir()`) and read only while the working
+ *   directory is the very directory its `lstat` found (same device and
+ *   inode), and its entries are `lstat`ed by name from inside it — so every
+ *   file the walk records is an entry of one of the skill's own directories,
+ *   never one a path led to through a link or a stale entry of PHP's
+ *   realpath cache. Symbolic links, dot entries and anything but regular
+ *   files and directories are left out; at most 512 entries and 8 levels,
+ *   16 MiB in all. A skill past a limit, with a malformed frontmatter, a
+ *   directory swapped while it was walked or a file that cannot be read is
+ *   left out — and reported once per path and modification time to the
+ *   `Reporter` (`fn (Throwable $Throwable, array $request, mixed $context): void`).
+ * - The walk changes the worker's working directory and comes back to it
+ *   before it returns — by its name, and only to the very directory it left
+ *   (the device and inode of its relative `lstat`); no Authorizer or
+ *   Reporter runs in between. A working directory this worker cannot read,
+ *   or enter again by its name (removed, closed to its user — itself or a
+ *   directory above it —, outside `open_basedir`), does not stop the walk:
+ *   the worker is left at `/` — or, where `open_basedir` keeps it out of
+ *   `/`, at the skills root — and relative paths resolve from there on,
+ *   reported once to the `Reporter` (launched from a directory its workers
+ *   can enter, a server keeps its working directory). One whose name leads
+ *   to another directory when it is entered again (renamed meanwhile), or
+ *   that is removed while a skill is walked, fails the call and leaves the
+ *   worker there too — never inside a skill, never wherever the name led
+ *   (`RuntimeException`, an "Internal error" answer). A thread-safe (ZTS)
+ *   build, where PHP resolves relative paths itself, is refused at
+ *   construction.
  * - A `skill://` URI is looked up exactly in the URIs the walk built (each
- *   path segment percent-encoded); the file opened is confined to its own
- *   skill's directory and must be the file walked.
+ *   path segment percent-encoded), and the file served is the file walked:
+ *   the handle `fopen()` returns must have its device and inode, whatever
+ *   path resolution PHP made (a link raced in, a stale realpath-cache
+ *   entry). Just before it is opened, its path must still `lstat` as that
+ *   regular file and resolve to itself (`realpath()`).
  * - Digests are computed streaming and cached per worker by device, inode,
  *   size and times (one full page of files at most) — only for a file left
- *   untouched for 2 seconds. Just before a file is opened, its path is
- *   checked again to still be the regular file walked.
+ *   untouched for 2 seconds.
  * - The frontmatter is read as a YAML subset: `key: value` scalars (plain,
  *   quoted, or `|`/`>` blocks) and one level of nested mapping
  *   (`metadata`); every value is a string, so a plain value YAML would read
@@ -226,11 +253,13 @@ final class Skills extends Extension
     * @param int $TTL `ttlMs` of every answer, in milliseconds.
     * @param string $scope `cacheScope` of every answer: `private` or `public`.
     * @param null|Closure $Authorizer `fn (string $name, mixed $context): bool` — whether this call may see the skill.
-    * @param null|Closure $Reporter `fn (Throwable $Throwable, array $request, mixed $context): void` — skills left out.
+    * @param null|Closure $Reporter `fn (Throwable $Throwable, array $request, mixed $context): void` — skills left out, and a working directory the walks cannot come back to.
     *
     * @throws InvalidArgumentException A root that is not a directory, an
     *         `Authorizer` with the `public` scope, a negative `$TTL` or a
     *         `$scope` other than `private` or `public`.
+    * @throws RuntimeException A thread-safe (ZTS) PHP build: it resolves
+    *         relative paths itself, so no walk could be anchored.
     */
    public function __construct (
       string $root,
@@ -241,6 +270,12 @@ final class Skills extends Extension
       null|Closure $Reporter = null
    )
    {
+      // ? A thread-safe build keeps a working directory per thread and
+      //   resolves every relative path itself, from its string: a walk could
+      //   never read a directory from inside it
+      if ((bool) PHP_ZTS) {
+         throw new RuntimeException('MCP Skills: this PHP build is thread-safe (ZTS), which resolves relative paths itself — skills are walked anchored to their directories only on a non-thread-safe (NTS) build.');
+      }
       // ? Answers scoped per caller are never shared across them
       if ($Authorizer !== null && $scope === 'public') {
          throw new InvalidArgumentException("MCP Skills: an Authorizer scopes the answers per caller, so the cache scope cannot be 'public'.");
@@ -871,18 +906,85 @@ final class Skills extends Extension
    }
 
    /**
-    * Walk a skill's directory — `lstat` only, no link followed — within the
-    * entry, depth and size limits.
+    * Leave for `/` — or, where `open_basedir` keeps the worker out of `/`,
+    * for the skills root: outside every skill either way.
+    *
+    * @return null|string The directory left at; null when neither can be
+    *         entered (the worker stays where it is).
+    */
+   private function leave (): null|string
+   {
+      // ?: `/`
+      if (@chdir('/')) {
+         return '/';
+      }
+
+      // :
+      return @chdir($this->root) ? $this->root : null;
+   }
+
+   /**
+    * Whether the working directory is the very directory recorded: the same
+    * device and inode, read afresh by a relative `lstat` — the working
+    * directory itself, whatever names it now.
+    *
+    * @param array<int|string,int> $Recorded
+    *
+    * @phpstan-impure The working directory can change between two calls.
+    */
+   private function recognize (array $Recorded): bool
+   {
+      // !
+      clearstatcache();
+      $Here = @lstat('.');
+
+      // :
+      return $Here !== false && $Here['dev'] === $Recorded['dev'] && $Here['ino'] === $Recorded['ino'];
+   }
+
+   /**
+    * Walk a skill's directory within the entry, depth and size limits,
+    * anchored to the directories it enters: each one is entered with
+    * `chdir()` and read only while the working directory is the very
+    * directory its `lstat` found (its parent's `lstat` of it; for the skill's
+    * own, the `lstat` of it in the root) — same type, device and inode — and
+    * each of its entries is `lstat`ed by name from inside it (`./<entry>`).
+    * So every file recorded is an entry of one of the skill's own
+    * directories, whatever its path resolves to meanwhile: a directory
+    * swapped (for a link, or for another directory) between its `lstat` and
+    * its entry leaves the skill out. No link is followed.
+    *
+    * The worker's working directory is left by its name and come back to by
+    * its name — stayed in only while it is the very directory left (the
+    * device and inode of its relative `lstat` before the walk); no Reporter
+    * runs while it is changed. One this worker cannot read, or enter again
+    * by its name (removed, closed to its user — itself or a directory above
+    * it —, outside `open_basedir`), is one the walk cannot come back to: it
+    * goes from, and back to, `/` — or, where `open_basedir` keeps the worker
+    * out of `/`, the skills root — instead, where relative paths resolve
+    * from then on, and reports it once. One whose name leads to another
+    * directory when it is entered again, or that cannot be entered once the
+    * skill is walked (removed meanwhile), fails the call and leaves the
+    * worker at `/` (or the skills root) too: never inside the skill, never
+    * wherever the name led.
     *
     * @param array<string,mixed> $request
     *
     * @return null|array{base:string,files:array<string,array<int|string,int>>,directories:array<string,true>}
     *         Null for a skill not served (reported when it is one).
+    *
+    * @throws RuntimeException The working directory's name leads to another
+    *         directory when it is entered again (nothing walked), or the walk
+    *         cannot come back to it (removed, or renamed, meanwhile) — the
+    *         worker left at `/` (or the skills root); or a working directory
+    *         that cannot be read or entered again has neither `/` nor the
+    *         skills root to give way to (nothing walked).
     */
    private function walk (string $name, array $request, mixed $context): null|array
    {
       // !
       $base = "{$this->root}/{$name}";
+      clearstatcache();
       $Stat = @lstat($base);
 
       // ? Not a directory: no skill
@@ -890,62 +992,141 @@ final class Skills extends Extension
          return null;
       }
 
-      // @@
-      $files = [];
-      $directories = ['' => true];
-      $entries = 0;
-      $pending = [''];
-      $levels = ['' => 0];
-      while ($pending !== []) {
-         $relative = (string) array_pop($pending);
-         $depth = $levels[$relative];
-
-         $Directory = @opendir($relative === '' ? $base : "{$base}/{$relative}");
-         if ($Directory === false) {
-            $this->report("the skill '{$name}' is left out: a directory cannot be read.", $base, $Stat['mtime'], $request, $context);
-
-            return null;
+      // ! The way back: the working directory's name, then the directory
+      //   itself — a relative lstat is the working directory, whatever names
+      //   it now
+      $origin = getcwd();
+      $Home = @lstat('.');
+      $lost = null;
+      // ? One this worker cannot read, or enter again by its name (removed,
+      //   closed to its user, outside open_basedir), is one the walk cannot
+      //   come back to: it goes from — and back to — `/` (or the skills root)
+      //   instead, where relative paths resolve from then on; reported once
+      //   the walk is back
+      if ($origin === false || $Home === false || @chdir($origin) === false) {
+         $lost = $origin === false ? '' : $origin;
+         $origin = $this->leave();
+         clearstatcache();
+         $Home = @lstat('.');
+         if ($origin === null || $Home === false) {
+            throw new RuntimeException("MCP Skills: the working directory cannot be read or entered again, and neither '/' nor the skills root can be entered instead, so the skill '{$name}' is not walked.");
          }
-         while (($entry = readdir($Directory)) !== false) {
-            if ($entry === '.' || $entry === '..') {
-               continue;
-            }
-            // ? The entry bound: the 513th entry stops the walk
-            if (++$entries > self::ENTRIES) {
-               closedir($Directory);
-               $this->report("the skill '{$name}' is left out: more than 512 entries.", $base, $Stat['mtime'], $request, $context);
+      }
+      // ? Entered again by its name: the very directory left — never the one
+      //   the name leads to now (renamed meanwhile)
+      else if ($this->recognize($Home) === false) {
+         $left = $this->leave();
+         $where = $left === null ? 'where its name led' : "at '{$left}'";
 
-               return null;
-            }
-            // ? Dot entries and names that are not UTF-8 are not served
-            if ($entry[0] === '.' || preg_match('//u', $entry) !== 1) {
-               continue;
-            }
-
-            $child = $relative === '' ? $entry : "{$relative}/{$entry}";
-            $Entry = @lstat("{$base}/{$child}");
-            if ($Entry === false) {
-               continue;
-            }
-            $type = $Entry['mode'] & 0o170000;
-            if ($type === 0o040000) {
-               if ($depth + 1 > self::DEPTH) {
-                  closedir($Directory);
-                  $this->report("the skill '{$name}' is left out: directories nested deeper than 8 levels.", $base, $Stat['mtime'], $request, $context);
-
-                  return null;
-               }
-               $directories[$child] = true;
-               $pending[] = $child;
-               $levels[$child] = $depth + 1;
-            }
-            else if ($type === 0o100000) {
-               $files[$child] = $Entry;
-            }
-         }
-         closedir($Directory);
+         throw new RuntimeException("MCP Skills: the working directory '{$origin}' names another directory now, so the skill '{$name}' is not walked — the worker is left {$where}.");
       }
 
+      // !
+      $files = [];
+      $directories = ['' => true];
+      $inodes = ['' => $Stat];
+      $levels = ['' => 0];
+      $pending = [''];
+      $entries = 0;
+      $reason = null;
+      // @@ Each directory entered, then read from inside it
+      try {
+         while ($pending !== [] && $reason === null) {
+            $relative = (string) array_pop($pending);
+            $Found = $inodes[$relative];
+
+            // ? Entered, and the very directory its lstat found — whatever the
+            //   path resolved to (a link swapped in, another directory)
+            clearstatcache();
+            if (@chdir($relative === '' ? $base : "{$base}/{$relative}") === false) {
+               $reason = 'a directory cannot be read.';
+
+               break;
+            }
+            $Here = @lstat('.');
+            if (
+               $Here === false
+               || ($Here['mode'] & 0o170000) !== 0o040000
+               || $Here['dev'] !== $Found['dev']
+               || $Here['ino'] !== $Found['ino']
+            ) {
+               $reason = 'a directory changed while it was walked.';
+
+               break;
+            }
+            $Directory = @opendir('.');
+            if ($Directory === false) {
+               $reason = 'a directory cannot be read.';
+
+               break;
+            }
+            while (($entry = readdir($Directory)) !== false) {
+               if ($entry === '.' || $entry === '..') {
+                  continue;
+               }
+               // ? The entry bound: the 513th entry stops the walk
+               if (++$entries > self::ENTRIES) {
+                  $reason = 'more than 512 entries.';
+
+                  break;
+               }
+               // ? Dot entries and names that are not UTF-8 are not served
+               if ($entry[0] === '.' || preg_match('//u', $entry) !== 1) {
+                  continue;
+               }
+
+               // ! By its name, from inside the directory entered
+               $Entry = @lstat("./{$entry}");
+               if ($Entry === false) {
+                  continue;
+               }
+               $child = $relative === '' ? $entry : "{$relative}/{$entry}";
+               $type = $Entry['mode'] & 0o170000;
+               if ($type === 0o040000) {
+                  if ($levels[$relative] + 1 > self::DEPTH) {
+                     $reason = 'directories nested deeper than 8 levels.';
+
+                     break;
+                  }
+                  $directories[$child] = true;
+                  $inodes[$child] = $Entry;
+                  $levels[$child] = $levels[$relative] + 1;
+                  $pending[] = $child;
+               }
+               else if ($type === 0o100000) {
+                  $files[$child] = $Entry;
+               }
+            }
+            closedir($Directory);
+         }
+      }
+      finally {
+         // ! Back to the very directory left, by its name, before anything
+         //   else runs — never to another one the name leads to now; when it
+         //   cannot be (removed or renamed meanwhile), out of the skill at least
+         if (@chdir($origin) === false || $this->recognize($Home) === false) {
+            $left = $this->leave();
+            $where = $left === null ? 'in the last directory it entered' : "at '{$left}'";
+
+            throw new RuntimeException("MCP Skills: the walk of the skill '{$name}' cannot come back to the working directory '{$origin}' (removed, or its name leads to another directory now) — the worker is left {$where}.");
+         }
+      }
+
+      // ? A working directory lost to this worker: told once, now that the
+      //   walk is back
+      if ($lost !== null) {
+         $named = $lost === '' ? 'the working directory' : "the working directory '{$lost}'";
+         $this->report(
+            "{$named} cannot be read or entered again (removed, closed to this worker's user or outside open_basedir), so the walks leave the worker at '{$origin}' — relative paths resolve from there on.",
+            $lost, 0, $request, $context
+         );
+      }
+      // ? A directory that cannot be walked
+      if ($reason !== null) {
+         $this->report("the skill '{$name}' is left out: {$reason}", $base, $Stat['mtime'], $request, $context);
+
+         return null;
+      }
       // ? Its SKILL.md
       if (isset($files['SKILL.md']) === false) {
          $this->report("the skill '{$name}' is left out: it has no SKILL.md file.", $base, $Stat['mtime'], $request, $context);
@@ -971,8 +1152,13 @@ final class Skills extends Extension
    }
 
    /**
-    * Open a walked file — confined to its skill's own directory, and only
-    * when the file opened is the regular file walked.
+    * Open a walked file — only when the file opened is the regular file the
+    * walk recorded: `fstat()` of the handle must give its device and inode,
+    * whatever path resolution `fopen()` made (a link raced in, a stale entry
+    * of PHP's realpath cache). Before the open, its path must still `lstat`
+    * as that regular file and resolve to itself (`realpath()`: no link on it,
+    * no realpath-cache entry leading elsewhere) — a resolution out of the
+    * skill already in place is refused before anything is opened.
     *
     * @param array{base:string,files:array<string,array<int|string,int>>,directories:array<string,true>} $Skill
     *
@@ -985,18 +1171,21 @@ final class Skills extends Extension
       $Walked = $Skill['files'][$relative] ?? null;
 
       // ?
-      if ($Walked === null || (new File($path, $Skill['base']))->guard($path)) {
+      if ($Walked === null) {
          return null;
       }
 
-      // ? Still the regular file walked: never open what may block (a FIFO
-      //   swapped in after the walk would hold the worker in fopen)
+      // ? Still the regular file walked, on a path that resolves to itself:
+      //   never open what may block (a FIFO swapped in after the walk would
+      //   hold the worker in fopen), nor what PHP resolves elsewhere
+      clearstatcache();
       $Now = @lstat($path);
       if (
          $Now === false
          || ($Now['mode'] & 0o170000) !== 0o100000
          || $Now['dev'] !== $Walked['dev']
          || $Now['ino'] !== $Walked['ino']
+         || realpath($path) !== $path
       ) {
          return null;
       }
@@ -1008,7 +1197,7 @@ final class Skills extends Extension
       }
       $Opened = fstat($handle);
 
-      // ? The file checked is the file opened
+      // ? The file opened is the file walked — whatever fopen() resolved
       if (
          $Opened === false
          || ($Opened['mode'] & 0o170000) !== 0o100000

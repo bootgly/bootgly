@@ -40,6 +40,18 @@ class Runtime extends Collector
 
 
    /**
+    * Build the runtime collector.
+    *
+    * Nothing is captured here — the PID is read at each collection — but a
+    * subclass may chain to `parent::__construct()`.
+    */
+   public function __construct ()
+   {
+      // * Metadata
+      // ... read at each collection
+   }
+
+   /**
     * Collect PHP runtime health: garbage collector, included files and OPcache (when enabled).
     *
     * @return array<string, array{type: string, help: string, series: list<array<string, mixed>>}>

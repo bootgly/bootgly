@@ -9,6 +9,9 @@
  */
 
 
+use Bootgly\ACI\Logs\Data\Display;
+use Bootgly\ACI\Logs\Handlers\Memory;
+use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Observability;
 use Bootgly\ACI\Observability\Data\Snapshot;
 use Bootgly\ACI\Observability\Metrics\Counter;
@@ -24,7 +27,8 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Census;
  * master folds the workers that are gone so counters never go back nor count
  * twice (also when a PID is reused); a stale file of a dead worker keeps only
  * what a fold keeps; planted or malformed entries are dropped; clear/remove
- * empty the directory.
+ * empty the directory. The warnings of the writes that fail on purpose land
+ * in a log tap, never on the console of the run.
  */
 return new Test(
    description: 'Metrics census: write, merge, fold, PID reuse, validation, clear',
@@ -64,8 +68,17 @@ return new Test(
          return (int) @fileperms($path) & 0777;
       };
 
+      // ! The log statics this case swaps, restored at its end: the warnings
+      //   of the writes that fail on purpose go to a tap of its own
+      $Tap = Logger::$Tap;
+      $segments = Display::$segments;
+      $Memory = new Memory;
+
       $Census = new Census($directory);
       try {
+         Display::show(Display::NONE);
+         Logger::$Tap = $Memory;
+
          // @ write(): never creates the directory
          yield assert(
             assertion: $Census->write($Registry(3)->gather()) === false && is_dir($directory) === false
@@ -102,6 +115,18 @@ return new Test(
                description: 'a write into a read-only directory fails and keeps the last published snapshot'
             );
          }
+         // @ Each failed write logged its warning — into the tap
+         $reasons = [];
+         foreach ($Memory->Records as $Record) {
+            if ($Record->channel === Census::class) {
+               $reasons[] = $Record->message;
+            }
+         }
+         yield assert(
+            assertion: count($reasons) === (posix_geteuid() !== 0 ? 2 : 1)
+               && str_contains($reasons[0] ?? '', "in {$directory}: no such directory."),
+            description: 'the failed writes log their warnings (into a tap here, off the console of the run) — got ' . json_encode($reasons)
+         );
 
          // @ merge(): own registry live (own file left out), other workers' files
          $Plant($File($live), [
@@ -282,6 +307,8 @@ return new Test(
          );
       }
       finally {
+         Logger::$Tap = $Tap;
+         Display::$segments = $segments;
          foreach ((array) glob("{$directory}/{,.}*", GLOB_BRACE) as $file) {
             if (is_link((string) $file) || is_file((string) $file)) {
                @unlink((string) $file);

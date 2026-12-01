@@ -267,11 +267,16 @@ spl_autoload_register (function (string $class) {
 // @ Native coverage must start before CLI boot when the SUT is part of the
 // command bootstrap itself (e.g. Bootgly\CLI\Commands). TestCommand reuses
 // this session and only applies suite filters/reporting after execution.
+// Only a Bootgly launcher owns `test`, never a Composer consumer's own script.
 if (BOOTGLY_SAPI === 'cli') {
    /** @var array<int, string> $argv */
    $argv = (array) ($_SERVER['argv'] ?? []);
+   $launcher = get_included_files()[0] ?? '';
 
-   if (in_array('test', $argv, true)) {
+   if (
+      ($launcher === BOOTGLY_ROOT_DIR . 'bootgly' || $launcher === BOOTGLY_WORKING_DIR . 'bootgly')
+      && in_array('test', $argv, true)
+   ) {
       $native = false;
       $mode = Bootgly\ACI\Tests\Coverage\Drivers\Native::MODE_STRICT;
 
@@ -323,6 +328,8 @@ if (BOOTGLY_SAPI === 'cli') {
          $GLOBALS['BOOTGLY_COVERAGE'] = $Coverage;
       }
    }
+
+   unset($launcher);
 }
 
 // @

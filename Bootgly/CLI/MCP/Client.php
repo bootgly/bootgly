@@ -13,6 +13,7 @@ namespace Bootgly\CLI\MCP;
 
 use const JSON_UNESCAPED_SLASHES;
 use const LC_MESSAGES;
+use const PHP_INT_MAX;
 use const PHP_OS_FAMILY;
 use const POSIX_RLIMIT_INFINITY;
 use const POSIX_RLIMIT_NOFILE;
@@ -20,6 +21,7 @@ use function array_flip;
 use function array_intersect_key;
 use function array_is_list;
 use function array_key_exists;
+use function array_key_first;
 use function count;
 use function ctype_digit;
 use function defined;
@@ -79,6 +81,7 @@ use Throwable;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
+use Bootgly\API\RPC\JSON;
 use Bootgly\API\RPC\MCP;
 use Bootgly\API\RPC\MCP_Client\Exchange;
 use Bootgly\API\RPC\MCP_Client\Failure;
@@ -132,6 +135,11 @@ use Bootgly\API\RPC\MCP_Client\Transport;
  *   Method not found; in the stateless era a server request is a violation,
  *   skipped and reported. Answers to earlier requests (late, after a timeout)
  *   are dropped.
+ * - A refusal that names no request (`id: null` with Parse error or Invalid
+ *   Request: a line the server could not read, one past its bound) is the
+ *   awaited request's — unless a request given up on (past its deadline) may
+ *   still be refused: until it is answered, or a later request is, such a
+ *   refusal is dropped (the awaited request waits for its own answer).
  * - The child is started on the first message. An unexpected exit fails the
  *   message in flight and the next message starts a new child; a child that
  *   exited while idle is started again for the next message (in the legacy
@@ -154,6 +162,11 @@ final class Client extends Transport
    /** Seconds the child gets to exit after its stdin closes, then again after `SIGTERM`. */
    public const int GRACE = 1;
    /**
+    * The longest single wait handed to the system, in seconds (about three
+    * years): the largest timeout every supported kernel accepts.
+    */
+   private const int HORIZON = 100_000_000;
+   /**
     * The launcher of a start the parent cannot map: the shell closes every
     * descriptor above 2 it finds open (`/proc/self/fd`, else `/dev/fd`; where
     * neither lists one above 2 — even the listing's own — it exits 126 saying
@@ -163,6 +176,8 @@ final class Client extends Transport
     * command, keeping the process id.
     */
    private const string LAUNCHER = 'BOOTGLY_L_p=$1; shift; BOOTGLY_L_s=; for BOOTGLY_L_d in /proc/self/fd /dev/fd; do for BOOTGLY_L_f in "$BOOTGLY_L_d"/*; do BOOTGLY_L_n=${BOOTGLY_L_f##*/}; case $BOOTGLY_L_n in \'\'|*[!0-9]*|0|1|2) ;; *) BOOTGLY_L_s=1; eval "exec $BOOTGLY_L_n>&-";; esac; done; case $BOOTGLY_L_s in 1) break;; esac; done; case $BOOTGLY_L_s in \'\') printf \'the open descriptors cannot be listed here (/proc/self/fd, /dev/fd)\\n\' >&2; exit 126;; esac; case $1 in */*) ;; *) set -f; BOOTGLY_L_o=$IFS; BOOTGLY_L_q=$BOOTGLY_L_p:; IFS=:; for BOOTGLY_L_d in $BOOTGLY_L_q; do IFS=$BOOTGLY_L_o; case $BOOTGLY_L_d in \'\') BOOTGLY_L_d=.;; esac; if test -f "$BOOTGLY_L_d/$1" && test -x "$BOOTGLY_L_d/$1"; then set +f; BOOTGLY_L_c=$BOOTGLY_L_d/$1; shift; exec -- "$BOOTGLY_L_c" "$@"; fi; done; IFS=$BOOTGLY_L_o; set +f; printf \'%s: not found\\n\' "$1" >&2; exit 127;; esac; exec -- "$@"';
+   /** The most requests given up on whose answer is still awaited, as `$stragglers` keeps them. */
+   private const int STRAGGLERS = 256;
 
    // * Config
    /**
@@ -175,7 +190,10 @@ final class Client extends Transport
    public private(set) null|string $directory;
    /** Whether the child gets the parent's whole environment instead of the allowlist. */
    public private(set) bool $inherit;
-   /** Seconds one request waits for its answer. */
+   /**
+    * Seconds one request waits for its answer; a span past the range of the
+    * monotonic clock (`INF`, `PHP_INT_MAX`) waits without a deadline.
+    */
    public private(set) int|float $timeout;
    /** The longest line read from the child, in bytes (its `\n` or `\r\n` excluded). */
    public private(set) int $line;
@@ -219,19 +237,31 @@ final class Client extends Transport
    private string $queue = '';
    /** Whether the rest of an overlong line is being dropped. */
    private bool $overflow = false;
+   /**
+    * The ids of the requests given up on (past their deadline, or failed on
+    * a line past the bound once written) not settled yet: neither answered
+    * nor followed by the answer to a later request. While one is left, a
+    * refusal that names no id may be its own, so none is taken as the
+    * awaited request's. At most `STRAGGLERS`, the oldest let go first.
+    *
+    * @var array<int,true>
+    */
+   private array $stragglers = [];
 
 
    /**
-    * @param array<mixed> $command The argv list (no shell): strings only.
+    * @param array<mixed> $command The argv list (no shell): strings only, the first (the program) not empty.
     * @param null|string $directory The working directory (null: the parent's).
-    * @param array<string,string> $environment Variables for the child, over the allowlist.
+    * @param array<mixed> $environment Variables for the child, over the allowlist: names to values, strings only.
     * @param bool $inherit Pass the parent's whole environment instead of the allowlist.
-    * @param int|float $timeout Seconds one request waits for its answer.
+    * @param int|float $timeout Seconds one request waits for its answer (`INF`: no deadline).
     * @param int $line The longest line read, in bytes (the Bootgly server's bound by default).
     * @param null|Closure $Sink `fn (string $chunk): void` — the child's stderr (else dropped).
     * @param null|Closure $Reporter `fn (Failure $Failure): void` — what the transport skips.
     *
-    * @throws InvalidArgumentException An empty command or a non-positive timeout or line bound.
+    * @throws InvalidArgumentException An empty command or program, an argument, directory or
+    *         environment name or value holding a NUL byte, an environment name or value that is
+    *         not a string, a timeout that is not a positive number or a non-positive line bound.
     * @throws RuntimeException On Windows.
     */
    public function __construct (
@@ -252,14 +282,36 @@ final class Client extends Transport
       if ($command === [] || array_is_list($command) === false) {
          throw new InvalidArgumentException('MCP stdio client: the command must be a non-empty argv list.');
       }
+      // ? What `proc_open()` throws on — from a frame that holds the
+      //   environment — or cuts short at a NUL byte: refused here, no value named
       $argv = [];
       foreach ($command as $argument) {
          if (is_string($argument) === false) {
             throw new InvalidArgumentException('MCP stdio client: every argument must be a string.');
          }
+         if (str_contains($argument, "\0")) {
+            throw new InvalidArgumentException('MCP stdio client: an argument holds a NUL byte.');
+         }
          $argv[] = $argument;
       }
-      if ($timeout <= 0 || $line < 1) {
+      if ($argv[0] === '') {
+         throw new InvalidArgumentException('MCP stdio client: the program (the first argument) must not be empty.');
+      }
+      if ($directory !== null && str_contains($directory, "\0")) {
+         throw new InvalidArgumentException('MCP stdio client: the directory holds a NUL byte.');
+      }
+      $variables = [];
+      foreach ($environment as $name => $value) {
+         if (is_string($name) === false || is_string($value) === false) {
+            throw new InvalidArgumentException('MCP stdio client: every environment name and value must be a string.');
+         }
+         if (str_contains($name, "\0") || str_contains($value, "\0")) {
+            throw new InvalidArgumentException('MCP stdio client: an environment name or value holds a NUL byte.');
+         }
+         $variables[$name] = $value;
+      }
+      // ? Positive (`NAN` is not); a span past the clock's range waits without a deadline
+      if (($timeout > 0) === false || $line < 1) {
          throw new InvalidArgumentException('MCP stdio client: the timeout and the line bound must be positive.');
       }
 
@@ -271,7 +323,7 @@ final class Client extends Transport
       $this->line = $line;
 
       // * Data
-      $this->environment = $environment;
+      $this->environment = $variables;
       $this->Sink = $Sink;
       $this->Reporter = $Reporter;
 
@@ -280,7 +332,7 @@ final class Client extends Transport
       //   (a variable may switch the server's era), keyed per process so the
       //   digest of a credential cannot be checked against guesses
       self::$key = self::$key === '' ? random_bytes(32) : self::$key;
-      $this->peer = 'stdio:' . hash_hmac('sha256', serialize([$argv, $directory, $environment, $inherit]), self::$key);
+      $this->peer = 'stdio:' . hash_hmac('sha256', serialize([$argv, $directory, $variables, $inherit]), self::$key);
    }
 
    public function __destruct ()
@@ -305,7 +357,8 @@ final class Client extends Transport
 
    /**
     * Write one message to the child and, for a request, read until the
-    * answer with its id arrives.
+    * answer with its id arrives — or a refusal that names none and can only
+    * be its own.
     *
     * @throws Failure `Transport` (the child cannot start or exited), `Timeout`
     *         (past the deadline) or `Protocol` (an answer line past the bound).
@@ -318,13 +371,17 @@ final class Client extends Transport
 
          throw new Failure(Kinds::Transport, 'MCP stdio client: the server process exited.');
       }
+      // ! The deadline, before the start: never past the clock's last tick
+      //   (a timeout beyond the int range of nanoseconds has none)
+      $now = (int) hrtime(true);
+      $span = $this->timeout * 1_000_000_000;
+      $deadline = $span < PHP_INT_MAX - $now ? $now + (int) $span : PHP_INT_MAX;
+      if ($Exchange->deadline !== null) {
+         $deadline = min($deadline, $Exchange->deadline);
+      }
       // !
       if ($this->process === null) {
          $this->launch();
-      }
-      $deadline = hrtime(true) + (int) ($this->timeout * 1_000_000_000);
-      if ($Exchange->deadline !== null) {
-         $deadline = min($deadline, $Exchange->deadline);
       }
       $stateless = in_array($Exchange->revision, MCP::STATELESS, true);
       $this->queue .= "{$Exchange->message}\n";
@@ -352,6 +409,10 @@ final class Client extends Transport
             else if ($end > 0) {
                $this->discard();
             }
+            // ? Written whole: its answer — or a refusal naming none — may still come
+            else if ($Exchange->id !== null) {
+               $this->abandon($Exchange->id);
+            }
 
             throw $Failure;
          }
@@ -360,10 +421,21 @@ final class Client extends Transport
             return new Reply;
          }
 
-         // ?
+         // ? Past the deadline: the request (written, or still queued) may still be answered — or refused naming no id
          $remaining = $deadline - hrtime(true);
          if ($remaining <= 0) {
+            if ($Exchange->id !== null) {
+               $this->abandon($Exchange->id);
+            }
+
             throw new Failure(Kinds::Timeout, 'MCP stdio client: no answer before the deadline.');
+         }
+         // ! One wait lasts at most `HORIZON` seconds (a deadline further away is waited for again)
+         $seconds = intdiv($remaining, 1_000_000_000);
+         $microseconds = intdiv($remaining % 1_000_000_000, 1000);
+         if ($seconds >= self::HORIZON) {
+            $seconds = self::HORIZON;
+            $microseconds = 0;
          }
 
          // ! Wait for the pipes
@@ -387,7 +459,7 @@ final class Client extends Transport
             return true;
          });
          try {
-            $ready = stream_select($Readable, $Writable, $Except, intdiv($remaining, 1_000_000_000), intdiv($remaining % 1_000_000_000, 1000));
+            $ready = stream_select($Readable, $Writable, $Except, $seconds, $microseconds);
          }
          finally {
             restore_error_handler();
@@ -557,14 +629,22 @@ final class Client extends Transport
                   $this->directory,
                   $environment
                );
+               // ! PHP's reason (a missing program or directory, a descriptor limit…)
+               $reason = is_resource($process) ? '' : (error_get_last()['message'] ?? '');
+            }
+            catch (Throwable $Throwable) {
+               // ? Not raised by the call (a signal handler's): the caller's
+               if (self::attribute($Throwable) === false) {
+                  throw $Throwable;
+               }
+               // ! Its reason alone: what the call raised holds the environment in its frame
+               $reason = $Throwable->getMessage();
             }
             finally {
                if ($raised) {
                   posix_setrlimit(POSIX_RLIMIT_NOFILE, $soft, $hard);
                }
             }
-            // ! PHP's reason (a missing program or directory, a descriptor limit…)
-            $reason = is_resource($process) ? '' : (error_get_last()['message'] ?? '');
          }
 
          // ? Out of descriptors for the mapping (no raise made room), or the
@@ -586,14 +666,24 @@ final class Client extends Transport
 
             $Pipes = [];
             error_clear_last();
-            $process = @proc_open(
-               [...$shell, '-c', self::LAUNCHER, 'sh', is_string($path) ? $path : '/bin:/usr/bin', ...$this->command],
-               $standard,
-               $Pipes,
-               $this->directory,
-               $launcher
-            );
-            $reason = is_resource($process) ? '' : (error_get_last()['message'] ?? '');
+            try {
+               $process = @proc_open(
+                  [...$shell, '-c', self::LAUNCHER, 'sh', is_string($path) ? $path : '/bin:/usr/bin', ...$this->command],
+                  $standard,
+                  $Pipes,
+                  $this->directory,
+                  $launcher
+               );
+               $reason = is_resource($process) ? '' : (error_get_last()['message'] ?? '');
+            }
+            catch (Throwable $Throwable) {
+               // ? Not raised by the call (a signal handler's): the caller's
+               if (self::attribute($Throwable) === false) {
+                  throw $Throwable;
+               }
+               // ! Its reason alone: what the call raised holds the environment in its frame
+               $reason = $Throwable->getMessage();
+            }
          }
       }
       finally {
@@ -724,6 +814,30 @@ final class Client extends Transport
    }
 
    /**
+    * Whether `$Throwable` came out of one of this class's `proc_open()`
+    * calls — raised by it (a `ValueError`), by what it called or by an error
+    * handler for its warning — and not by a signal handler that ran after
+    * it: that call's frame, holding the environment, is in its trace.
+    */
+   private static function attribute (Throwable $Throwable): bool
+   {
+      // @@
+      foreach ($Throwable->getTrace() as $frame) {
+         // ?:
+         if (
+            $frame['function'] === 'proc_open'
+            && isset($frame['class']) === false
+            && ($frame['file'] ?? '') === __FILE__
+         ) {
+            return true;
+         }
+      }
+
+      // :
+      return false;
+   }
+
+   /**
     * Whether the child still runs.
     */
    private function check (): bool
@@ -804,7 +918,25 @@ final class Client extends Transport
       $this->buffer = '';
       $this->queue = '';
       $this->overflow = false;
+      // ! A new process never saw the requests given up on
+      $this->stragglers = [];
       $this->generation++;
+   }
+
+   /**
+    * Keep the id of a request given up on, whose answer — or refusal naming
+    * no id — may still come: the oldest is let go past `STRAGGLERS` (the
+    * likeliest settled already).
+    */
+   private function abandon (int $id): void
+   {
+      // ?
+      if (count($this->stragglers) >= self::STRAGGLERS) {
+         unset($this->stragglers[array_key_first($this->stragglers)]);
+      }
+
+      // @
+      $this->stragglers[$id] = true;
    }
 
    /**
@@ -856,8 +988,9 @@ final class Client extends Transport
    }
 
    /**
-    * Read one line: the awaited answer (returned), or something answered,
-    * skipped or dropped (null).
+    * Read one line: the awaited answer — or a refusal naming no id that can
+    * only be its own — (returned), or something answered, skipped or
+    * dropped (null).
     */
    private function handle (string $line, Exchange $Exchange, bool $stateless): null|Reply
    {
@@ -901,17 +1034,44 @@ final class Client extends Transport
       if (isset($message['method'])) {
          return null;
       }
+      // ? Not an answer
+      if (array_key_exists('result', $message) === false && array_key_exists('error', $message) === false) {
+         return null;
+      }
+      // !
+      $id = $message['id'] ?? null;
 
-      // ?: The awaited answer
+      // ?: The awaited answer — it settles every request given up on before it
+      //    (a server refuses a line it cannot read before reading the next)
+      if ($Exchange->id !== null && $id === $Exchange->id) {
+         $this->stragglers = [];
+
+         return new Reply(message: $line);
+      }
+      // ? An answer to another request (late, after a timeout): it is settled; dropped
+      if (is_int($id)) {
+         unset($this->stragglers[$id]);
+
+         return null;
+      }
+      // ?: A refusal that names no request (JSON-RPC's Parse error or Invalid
+      //    Request: a line the server could not read) is the awaited request's
+      //    — while no request given up on may still be refused
+      $error = $message['error'] ?? null;
       if (
          $Exchange->id !== null
-         && ($message['id'] ?? null) === $Exchange->id
-         && (array_key_exists('result', $message) || array_key_exists('error', $message))
+         && $this->stragglers === []
+         && array_key_exists('id', $message)
+         && $id === null
+         && ($message['jsonrpc'] ?? null) === '2.0'
+         && is_array($error)
+         && in_array($error['code'] ?? null, [JSON::PARSE_ERROR, JSON::INVALID_REQUEST], true)
+         && is_string($error['message'] ?? null)
       ) {
          return new Reply(message: $line);
       }
 
-      // : An answer to another request (late): dropped
+      // : Anything else: dropped
       return null;
    }
 

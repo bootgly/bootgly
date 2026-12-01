@@ -25,6 +25,7 @@ use function str_ends_with;
 use function str_starts_with;
 use function strlen;
 use function strpbrk;
+use function strspn;
 use function strtolower;
 use function substr;
 use function substr_count;
@@ -33,6 +34,8 @@ use Fiber;
 
 use Bootgly\ABI\Configs as Configuring;
 use Bootgly\ABI\Data\DNS;
+use Bootgly\ABI\Data\DNS\Faults;
+use Bootgly\ABI\Data\DNS\Name;
 use Bootgly\ABI\IO\Resolver;
 use Bootgly\ACI\Events\Loops;
 use Bootgly\ACI\Events\Scheduler;
@@ -79,6 +82,8 @@ final class DNS_Client_CLI
 
    /** Addresses per family `resolve()` returns, at most. */
    public const int ADDRESSES = 32;
+   /** Bytes a name already in its canonical form is made of: printable ASCII but `\`, `%`, `[` and `]` (most frequent first). */
+   private const string PLAIN = '.abcdefghijklmnopqrstuvwxyz0123456789-_ABCDEFGHIJKLMNOPQRSTUVWXYZ!"#$&\'()*+,/:;<=>?@^`{|}~';
 
    // * Config
    /** The configuration in effect. */
@@ -141,6 +146,13 @@ final class DNS_Client_CLI
     * glibc's `res_search()` walks it. An unresolved name is never retried
     * through the system resolver on a worker loop.
     *
+    * The name is read in presentation form (RFC 1035 §5.1: `\DDD` and `\X`
+    * escape a byte; any other byte stands for itself). DNS, its cache and
+    * the special names above (the machine's own name read the same way) see
+    * its canonical form — the DNS codec's (`Name::decode()`), lowercased —
+    * so a name holding a space, a UTF-8 byte or an escape matches the
+    * answer to it; the hosts file and the system resolver read it as given.
+    *
     * @param string $host A host name (one trailing dot: no search list) or an IP literal.
     * @param null|Closure $Wait The caller's wait bridge: with one, inside a Fiber, on a worker
     *    loop, the lookup parks instead of blocking.
@@ -150,8 +162,9 @@ final class DNS_Client_CLI
     *    when it is the worker's (or none is given); on another loop it blocks.
     *
     * @return list<string> Canonical addresses, ordered for dialing (at most 32 per family); `[]`
-    *    when the name does not resolve (or is refused: empty, over 253 characters, a NUL byte,
-    *    `%`, a stray bracket, an empty label or one over 63 characters).
+    *    when the name does not resolve (or is refused: empty, a NUL byte, `%`, a stray bracket, a
+    *    malformed escape, an empty label, a label over 63 bytes or a name over 255 bytes on the
+    *    wire — 253 characters of plain text).
     */
    public function resolve (
       string $host,
@@ -191,9 +204,9 @@ final class DNS_Client_CLI
       if ($name === 'invalid' || str_ends_with($name, '.invalid')) {
          return [];
       }
-      // ? The hosts file wins
+      // ? The hosts file wins (matched on the name as given, as the system resolver's `files` does)
       if ($Settings->files) {
-         $addresses = $State->Hosts->find($name, $now);
+         $addresses = $State->Hosts->find($host, $now);
          if ($addresses !== []) {
             return $this->limit($Precedence->order($addresses, $now));
          }
@@ -215,13 +228,20 @@ final class DNS_Client_CLI
          && $Worker !== null
          && ($Reactor === null || $Reactor === $Worker)
          && Fiber::getCurrent() !== null;
+      // ! The machine's own name, read as `$name` is: a plain host name is canonical already (or
+      //   refused, and so matches no name); another one (a space, a UTF-8 byte) reads `\DDD`
+      $hostname = $Settings->hostname;
+      if (strspn($hostname, self::PLAIN) !== strlen($hostname)) {
+         $hostname = self::check($hostname);
+      }
       if (
          $parking === false
          || ($Settings->mDNS && ($name === 'local' || str_ends_with($name, '.local')))
-         || ($Settings->myhostname && ($name === $Settings->hostname || in_array($name, ['_gateway', '_outbound'], true)))
+         || ($Settings->myhostname && ($name === $hostname || in_array($name, ['_gateway', '_outbound'], true)))
          || preg_match('/(?:^|\.)(?:\d+|0x[0-9a-f]*)$/D', $name) === 1
       ) {
-         return $this->limit($State->climb($absolute ? "{$name}." : $name, $now, negative: $Worker !== null));
+         // ! The system resolver reads the name as given: its escapes are its own to parse
+         return $this->limit($State->climb(strtolower($host), $now, negative: $Worker !== null));
       }
 
       // @ DNS, through the search list (glibc res_search)
@@ -238,7 +258,8 @@ final class DNS_Client_CLI
       // @@ Each search domain
       foreach ($Settings->search as $domain) {
          $candidate = "{$name}.{$domain}";
-         if (strlen($candidate) > 253) {
+         // ? Over 255 bytes on the wire: 253 characters of plain text, an escaped name measured by the codec
+         if (strlen($candidate) > 253 && (str_contains($name, '\\') === false || Name::encode($candidate) instanceof Faults)) {
             continue;
          }
 
@@ -285,8 +306,12 @@ final class DNS_Client_CLI
     * `*.local` (`Failed`, never asked over unicast DNS). Answers come from the
     * cache while fresh; a failed lookup (or a cached failure) returns an
     * expired positive answer kept for up to 300 seconds, when there is one.
+    * The name is read in presentation form and asked, cached and answered in
+    * its canonical form (see `resolve()`): the answer's `name` reads `\DDD`
+    * for a byte outside `!`–`~`. A name `resolve()` refuses is `Failed`, never
+    * asked.
     *
-    * @param string $name An absolute name (a trailing dot is optional).
+    * @param string $name An absolute name in presentation form (a trailing dot is optional).
     * @param int $type A record type (`DNS::TYPE_MX`, `DNS::TYPE_TXT`, …).
     * @param null|Closure $Wait The caller's wait bridge (see `resolve()`).
     *
@@ -357,28 +382,53 @@ final class DNS_Client_CLI
    }
 
    /**
-    * Check a name: the lowercased absolute form (no trailing dot), or `null` when it is refused.
+    * Check a name: its canonical form — the DNS codec's presentation form (`Name::decode()`),
+    * lowercased, without the trailing dot — or `null` when it is refused.
+    *
+    * Printable ASCII without `\` is that form already (one trailing dot dropped); any other name
+    * goes through the codec once, so its limits are the wire's and the answer's question reads back
+    * the same text.
     */
    private static function check (string $name): null|string
    {
-      // ? Empty, a byte no name holds, a trailing dot pair
-      if ($name === '' || strpbrk($name, "\0%[]") !== false || str_ends_with($name, '..')) {
-         return null;
-      }
-
-      $name = strtolower(rtrim($name, '.'));
-      if ($name === '' || strlen($name) > 253) {
-         return null;
-      }
-
-      // ? No empty label, none over 63 characters
-      foreach (explode('.', $name) as $label) {
-         if ($label === '' || strlen($label) > 63) {
+      // ? Already canonical: its text measures as its wire form does
+      if (strspn($name, self::PLAIN) === strlen($name)) {
+         // ! One trailing dot: the root
+         if (str_ends_with($name, '.')) {
+            $name = substr($name, 0, -1);
+         }
+         // ? Empty, over 253 characters (255 bytes on the wire)
+         if ($name === '' || strlen($name) > 253) {
             return null;
          }
+
+         // ? No empty label, none over 63 characters
+         foreach (explode('.', $name) as $label) {
+            if ($label === '' || strlen($label) > 63) {
+               return null;
+            }
+         }
+
+         // :
+         return strtolower($name);
       }
 
-      return $name;
+      // ? A byte no name holds
+      if (strpbrk($name, "\0%[]") !== false) {
+         return null;
+      }
+
+      // @ Through the codec: refused when it cannot be written (a malformed escape, an empty label,
+      //   a label over 63 bytes, over 255 bytes) or names the root
+      $wire = Name::encode($name);
+      if ($wire instanceof Faults || $wire === "\x00") {
+         return null;
+      }
+      $offset = 0;
+      $canonical = Name::decode($wire, $offset);
+
+      // :
+      return $canonical instanceof Faults ? null : strtolower($canonical);
    }
 
    /**

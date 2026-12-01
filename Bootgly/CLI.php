@@ -14,7 +14,9 @@ namespace Bootgly;
 use const BOOTGLY_ROOT_DIR;
 use const BOOTGLY_SAPI;
 use const BOOTGLY_WORKING_DIR;
+use function get_included_files;
 use function is_array;
+use function str_starts_with;
 use Exception;
 
 use const Bootgly\ABI\BOOTSTRAP_FILENAME;
@@ -44,6 +46,18 @@ class CLI extends Projects // Command Line Interface
    public readonly Terminal $Terminal;
 
 
+   /**
+    * Boot the CLI for the running script, by its `Scripts::validate()` status.
+    *
+    * A launcher (`1`) registers and routes the commands; a registered script
+    * (`0`) or no script at all (`-2`) boots nothing CLI-specific. An unregistered
+    * script (`-1`) throws, unless no launcher moved the working directory and the
+    * script lies outside the framework root — a Composer consumer, booted like a
+    * registered script. An unregistered custom launcher outside the root is then a
+    * silent no-op: it must define `BOOTGLY_WORKING_BASE` to route commands.
+    *
+    * @throws Exception An unregistered script inside the root or under a launcher.
+    */
    public function autoboot (): void
    {
       // ?
@@ -70,6 +84,25 @@ class CLI extends Projects // Command Line Interface
          case -2:
             break;
          case -1:
+            // ? Library consumer: Composer's `files` autoload booted Bootgly for a script
+            //   outside the framework root, and no launcher moved the working directory —
+            //   boot nothing CLI-specific and route no command (as status `0`).
+            //   `get_included_files()[0]` is the entry script as PHP resolved it (absolute,
+            //   symlink-free, whatever `PWD`, `chdir()` or a relative `SCRIPT_FILENAME` say);
+            //   `BOOTGLY_ROOT_DIR` comes from `__DIR__`, resolved the same way, and ends with
+            //   a separator. `BOOTGLY_WORKING_DIR === BOOTGLY_ROOT_DIR` holds for the core
+            //   launcher too: the resolved path is what keeps it (and every in-root
+            //   script) loud. An unregistered launcher wrapper outside the root that
+            //   defines no working directory is a silent no-op.
+            $entry = get_included_files()[0] ?? '';
+            if (
+               BOOTGLY_WORKING_DIR === BOOTGLY_ROOT_DIR
+               && $entry !== ''
+               && str_starts_with($entry, BOOTGLY_ROOT_DIR) === false
+            ) {
+               break;
+            }
+
             // TODO custom bootgly exception
             throw new Exception(<<<MESSAGE
                Invalid script: script `{$Scripts->filename}` not registered in bootstrap file!

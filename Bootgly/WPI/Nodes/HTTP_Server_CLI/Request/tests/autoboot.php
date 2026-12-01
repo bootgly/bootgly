@@ -27,5 +27,7 @@ return new Suite(
       // # 1.4.0: secrets stay out of debug dumps and exception traces
       '1.11-request_dump_redaction',
       '1.12-basic_trace_redaction',
+      // # 1.4.0: Exchange::finish() keeps the 1.3 Response forms beside the status code
+      '1.13-exchange_finish_forms',
    ]
 );

@@ -47,5 +47,7 @@ return new Suite(
       '3.3-dial_cancel',
       // # 1.4.x: seams keyed by their code
       '3.4-seams',
+      // # 1.4.x: names in presentation form, matched in their canonical form
+      '2.6-names',
    ]
 );

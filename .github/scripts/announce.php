@@ -18,10 +18,11 @@
 //                website serves it: its summary and, like the post, Features,
 //                Improvements and Fixes, with the post and release links.
 // A MINOR/MAJOR release event posts nothing: the publication of its blog post
-// dispatches its announcement, the only one. A network that fails, or whose
-// secret is not set, does not stop the next one; the run fails at the end when
-// any did. `DRY_RUN` (any non-empty value) prints each payload instead of
-// posting it, and needs no secret.
+// dispatches its announcement, the only one. A network that fails, whose
+// secret is not set, or whose message is longer than it accepts (Telegram
+// 4096, Discord 2000 characters: refused, never cut) does not stop the next
+// one; the run fails at the end when any did. `DRY_RUN` (any non-empty value)
+// prints each payload instead of posting it, and needs no secret.
 //
 // Environment:
 //   TAG                  release tag, `vX.Y.Z` (a pre-release is refused)
@@ -190,8 +191,9 @@ function parse (string $notes): array
 
 /**
  * Outlines a release post as the website serves it in Markdown: its summary,
- * the titles of its Features, each Improvements subsection with its leads, and
- * the leads of its Fixes.
+ * the titles of its Features (up to 8 lines), each Improvements subsection
+ * with its leads (up to 4 a subsection) and the leads of its Fixes (up to 3)
+ * — past a cap, a pointer to the rest (cap()).
  *
  * @return array{string, list<array{string, list<string>}>}
  */
@@ -212,12 +214,12 @@ function outline (string $post): array
       $sections[] = ['✨ Features', cap($matches[1], 8)];
    }
 
-   // @ Improvements: one line per area (`Performance: …`)
+   // @ Improvements: one line per area (`Performance: …`), its first leads
    $improvements = [];
    preg_match_all('/^### (.+?)[ \t]*\n(.*?)(?=^### |\z)/ms', $parts['Improvements'] ?? '', $matches, PREG_SET_ORDER);
    // @@
    foreach ($matches as $match) {
-      $leads = implode(', ', collect($match[2]));
+      $leads = implode(', ', cap(collect($match[2]), 4));
       $improvements[] = $leads !== '' ? "{$match[1]}: {$leads}" : $match[1];
    }
    if ($improvements !== []) {
@@ -448,27 +450,23 @@ if ($post !== '') {
 }
 $discord = implode("\n", $lines);
 
-// ? Limits: refuse rather than post a cut message
-if (mb_strlen($telegram) > 4096 || mb_strlen($discord) > 2000) {
-   report('error', "The announcement of {$tag} is longer than Telegram (4096) or Discord (2000) accepts.");
-   exit(1);
-}
-
 // ---
 
 // @@ Networks
 $results = [];
 $failed = false;
 foreach ($networks as $network) {
-   // ! Payload and endpoint
+   // ! Message and its limit, payload and endpoint
    switch ($network) {
       case 'telegram':
+         $message = $telegram;
+         $limit = 4096;
          $secret = (string) getenv('TELEGRAM_BOT_TOKEN');
          $chat = (string) getenv('TELEGRAM_CHAT');
          $chat = $chat !== '' ? $chat : '@bootgly';
          $payload = [
             'chat_id' => $chat,
-            'text' => $telegram,
+            'text' => $message,
             'parse_mode' => 'HTML',
             'link_preview_options' => ['url' => $link],
          ];
@@ -477,13 +475,24 @@ foreach ($networks as $network) {
          $endpoint = "https://api.telegram.org/bot{$secret}/sendMessage";
          break;
       default: // discord
+         $message = $discord;
+         $limit = 2000;
          $secret = (string) getenv('DISCORD_WEBHOOK_URL');
          $payload = [
-            'content' => $discord,
+            'content' => $message,
             'allowed_mentions' => ['parse' => []],
          ];
          $valid = preg_match('#^https://(?:discord|discordapp)\.com/api/(?:v\d+/)?webhooks/\d+/[\w-]+$#D', $secret) === 1;
          $endpoint = "{$secret}?wait=true";
+   }
+
+   // ? Longer than this network accepts: refused rather than cut — in a dry run too
+   $length = mb_strlen($message);
+   if ($length > $limit) {
+      report('error', "{$network}: the announcement of {$tag} has {$length} characters, more than the {$limit} it accepts — not posted.");
+      $results[$network] = 'too long';
+      $failed = true;
+      continue;
    }
    $body = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
 

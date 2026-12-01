@@ -12,17 +12,18 @@ namespace Bootgly\ACI\Observability\Exporters;
 
 
 use const JSON_PRESERVE_ZERO_FRACTION;
-use const JSON_THROW_ON_ERROR;
 use const JSON_UNESCAPED_SLASHES;
 use const JSON_UNESCAPED_UNICODE;
 use const PHP_EOL;
+use function array_walk_recursive;
 use function is_array;
+use function is_finite;
 use function is_float;
 use function is_int;
+use function is_nan;
 use function is_scalar;
 use function is_string;
 use function json_encode;
-use JsonException;
 
 use Bootgly\ACI\Observability\Data\Snapshot;
 use Bootgly\ACI\Observability\Exporter;
@@ -58,8 +59,14 @@ class OTLP implements Exporter
     * with de-cumulated `bucketCounts` + `explicitBounds`. int64 fields (`timeUnixNano`, `count`,
     * `bucketCounts`) are encoded as strings per the OTLP/JSON mapping.
     *
+    * A non-finite double — `NAN`, `INF`, `-INF`, which JSON cannot hold — is written as the string
+    * the proto3 JSON mapping names for it (`"NaN"`, `"Infinity"`, `"-Infinity"`), which an
+    * OTLP/JSON receiver reads back as the number. Only a document that holds one is walked for it:
+    * a finite snapshot is encoded once.
+    *
     * @param Snapshot $Snapshot The snapshot to encode.
-    * @return string A single JSON document (`{resourceMetrics: […]}`).
+    * @return string A single JSON document (`{resourceMetrics: […]}`), or '' when it cannot be JSON
+    *    even so (invalid UTF-8) — never a misleading partial or `{}` body.
     */
    public function export (Snapshot $Snapshot): string
    {
@@ -119,14 +126,21 @@ class OTLP implements Exporter
       ];
 
       // @ Encode (preserve float fractions; int64 fields are already strings)
-      //   Fail loud — return '' on an encoding error rather than a misleading partial/`{}` body.
-      try {
-         $JSON = json_encode(
-            $document,
-            JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR
-         );
+      $flags = JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE;
+      $JSON = json_encode($document, $flags);
+      // ? A non-finite double, which JSON cannot hold: the string the proto3
+      //   JSON mapping names for it (every float of the document is a double)
+      if ($JSON === false) {
+         array_walk_recursive($document, static function (mixed &$value): void {
+            if (is_float($value) && is_finite($value) === false) {
+               $value = is_nan($value) ? 'NaN' : ($value > 0 ? 'Infinity' : '-Infinity');
+            }
+         });
+         $JSON = json_encode($document, $flags);
       }
-      catch (JsonException) {
+      // ? Not even so (invalid UTF-8) — fail loud: '' rather than a
+      //   misleading partial/`{}` body
+      if ($JSON === false) {
          return '';
       }
 

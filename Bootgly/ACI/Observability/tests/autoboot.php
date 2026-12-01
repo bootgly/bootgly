@@ -53,5 +53,7 @@ return new Suite(
       '12.3-collect-merge',
       // # Registry removal — a probe leaves the registry it joined
       '12.4-registry-remove',
+      // # Subclassing — an application collector chains to the parent constructor
+      '13.1-collector-subclass',
    ]
 );

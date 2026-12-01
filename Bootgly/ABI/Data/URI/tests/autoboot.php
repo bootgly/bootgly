@@ -20,5 +20,6 @@ return new Suite(
       '1.4-uri-references-hostile',
       '1.5-uri-reduce-linear',
       '1.6-uri-redact',
+      '1.7-uri-redact-raw-delimiters',
    ]
 );

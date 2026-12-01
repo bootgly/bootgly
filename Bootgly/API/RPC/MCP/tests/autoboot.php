@@ -50,5 +50,9 @@ return new Suite(
       '1.24-mcp-tasks',
       '1.25-mcp-skills-scoping',
       '1.26-mcp-skills-bounds',
+      '1.27-mcp-skills-confinement',
+      '1.28-mcp-skills-memory',
+      '1.29-mcp-skills-anchored-walk',
+      '1.30-mcp-skills-working-directory',
    ]
 );

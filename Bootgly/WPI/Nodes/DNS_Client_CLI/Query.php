@@ -30,7 +30,6 @@ use function microtime;
 use function min;
 use function pack;
 use function random_int;
-use function rtrim;
 use function str_contains;
 use function str_ends_with;
 use function strcasecmp;
@@ -85,7 +84,7 @@ use Bootgly\WPI\Nodes\DNS_Client_CLI\Answer\Outcomes;
 final class Query
 {
    // * Config
-   /** The absolute name asked (lowercased, no trailing dot). */
+   /** The absolute name asked: the DNS codec's presentation form (`Name::decode()`), lowercased, no trailing dot. */
    public private(set) string $name;
    /** @var list<int> The record types asked. */
    public private(set) array $types;
@@ -136,7 +135,8 @@ final class Query
 
 
    /**
-    * @param string $name The absolute name (lowercased, no trailing dot).
+    * @param string $name The absolute name in the DNS codec's presentation form (`Name::decode()`),
+    *    lowercased, no trailing dot: the form a reply's question is compared with.
     * @param list<int> $types One or two record types.
     * @param list<string> $nameservers Nameserver IP literals.
     * @param int $port The nameservers' port.
@@ -578,6 +578,9 @@ final class Query
 
    /**
     * Decode and check a message: a response to a standard query whose one question is ours.
+    *
+    * The question's name is the codec's presentation form, as `$name` is: one text per wire name,
+    * compared without regard to ASCII case (RFC 4343).
     */
    private function check (string $bytes, int $id, string $name, int $type): null|Message
    {
@@ -593,7 +596,7 @@ final class Query
          || $Message->opcode !== DNS::OPCODE_QUERY
          || count($Message->Questions) !== 1
          || $Question === null
-         || strcasecmp(rtrim($Question->name, '.'), $name) !== 0
+         || strcasecmp($Question->name, $name) !== 0
          || $Question->type !== $type
          || $Question->class !== DNS::CLASS_IN
       ) {
@@ -777,15 +780,17 @@ final class Query
       while (true) {
          $Records = [];
          $targets = [];
+         // ! Decoded names are in presentation form, as `$canonical` is: never a trailing dot to drop
+         //   (a last label ending in `\.` keeps it)
          foreach ($Message->Answers as $Record) {
-            if ($Record->class !== DNS::CLASS_IN || strcasecmp(rtrim($Record->name, '.'), $canonical) !== 0) {
+            if ($Record->class !== DNS::CLASS_IN || strcasecmp($Record->name, $canonical) !== 0) {
                continue;
             }
             if ($Record->type === $type) {
                $Records[] = $Record;
             }
             else if ($Record->type === DNS::TYPE_CNAME && is_string($Record->data)) {
-               $targets[strtolower(rtrim($Record->data, '.'))] = $Record->TTL;
+               $targets[strtolower($Record->data)] = $Record->TTL;
             }
          }
 
@@ -852,7 +857,7 @@ final class Query
    private function find (Message $Message, string $name): null|Record
    {
       foreach ($Message->Authorities as $Record) {
-         $owner = strtolower(rtrim($Record->name, '.'));
+         $owner = strtolower($Record->name);
          if (
             $Record->type === DNS::TYPE_SOA
             && is_array($Record->data)

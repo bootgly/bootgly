@@ -28,5 +28,9 @@ return new Suite(
       'TestCommand-vacant-01',
       // # 1.1.1: an unreadable project registry is named as such
       'TestCommand-registry-01',
+      // # CMD-35: a Composer consumer's own script boots through `vendor/autoload.php`
+      'Scripts-library-01',
+      // # ROOT-5: a library consumer's own `test` argument is its own
+      'Scripts-library-02',
    ]
 );

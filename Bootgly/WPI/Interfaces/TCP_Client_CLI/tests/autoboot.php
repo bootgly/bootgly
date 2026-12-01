@@ -37,5 +37,7 @@ return new Suite(
       '5.6-dial_tls',
       '5.7-dial_parked',
       '5.8-dial_edges',
+      // # 1.4.x: a connect hook that closes its connection ends the dial, blaming no address
+      '5.9-dial_hook',
    ]
 );

@@ -12,22 +12,28 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI;
 
 
 use const GLOB_BRACE;
+use const INF;
 use const JSON_PRESERVE_ZERO_FRACTION;
-use const JSON_THROW_ON_ERROR;
 use const JSON_UNESCAPED_SLASHES;
 use const JSON_UNESCAPED_UNICODE;
+use const NAN;
 use const PHP_EOL;
 use function array_flip;
 use function basename;
 use function clearstatcache;
 use function count;
+use function error_clear_last;
+use function error_get_last;
 use function file_get_contents;
 use function getmypid;
 use function glob;
 use function in_array;
 use function is_array;
+use function is_dir;
+use function is_finite;
 use function is_float;
 use function is_int;
+use function is_nan;
 use function is_scalar;
 use function is_string;
 use function json_decode;
@@ -37,14 +43,16 @@ use function posix_kill;
 use function preg_match;
 use function rmdir;
 use function strlen;
+use function strrpos;
+use function substr;
 use function time;
 use function unlink;
-use JsonException;
 use Throwable;
 
 use Bootgly\ABI\IO\FS\File;
+use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Observability\Data\Snapshot;
-use Bootgly\ACI\Observability\Exporters\JSON;
+use Bootgly\WPI\Endpoints\Servers\Reporter;
 
 
 /**
@@ -59,7 +67,9 @@ use Bootgly\ACI\Observability\Exporters\JSON;
  * the master folds the counters and histograms of the workers that are gone
  * (recycled, crashed, killed): the totals never go backwards when a worker
  * leaves. Gauges and series labelled by `pid` describe a live process and are
- * dropped with it.
+ * dropped with it. A non-finite sample (`NAN`, `INF`) — which JSON cannot hold
+ * — is written as the token the text exposition prints and read back as the
+ * number (`encode()`).
  */
 class Census
 {
@@ -78,8 +88,29 @@ class Census
    public const int BYTES = 4_194_304;
    /** The master's fold of the workers that are gone. */
    public const string RETIRED = 'retired.json';
-   /** The last snapshot this worker wrote — what a scrape may expose of it when a later write fails. */
+   /** How a census document is encoded — as the JSON exporter encodes a snapshot. */
+   private const int FLAGS = JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE;
+   /** The token a non-finite sample is written as — the one the text exposition prints. */
+   private const array TOKENS = ['NaN' => NAN, '+Inf' => INF, '-Inf' => -INF];
+   /** The fields of a series that hold a float sample — a histogram's count and buckets are integers. */
+   private const array SAMPLES = ['value', 'sum'];
+   /** The last snapshot this worker wrote — what a scrape exposes of it while a later one is refused for its size (`BYTES`). */
    public private(set) null|Snapshot $Published = null;
+   /**
+    * Why this worker's last write failed — the cause PHP gave (`No space
+    * left on device`, never the byte count of the write it refused), or
+    * what is missing — or `null` when it was written, or refused for its
+    * size (`BYTES`). A scrape whose own write failed is answered `503`.
+    */
+   public private(set) null|string $failure = null;
+   /**
+    * The cause the current failure streak logged last — `null` while no
+    * streak runs: one warning a streak, and one more whenever its cause
+    * changes.
+    */
+   private null|string $logged = null;
+   /** The logger of the failed writes, built on the first one. */
+   private static null|Logger $Logger = null;
 
 
    /**
@@ -92,11 +123,42 @@ class Census
    }
 
    /**
+    * Encode a snapshot as one JSON line: the JSON exporter's document
+    * (`timestamp`, `metrics`), as a worker file holds it and the endpoint
+    * answers an `Accept: application/json` scrape. JSON holds no non-finite
+    * number, so only when the snapshot holds one is each non-finite sample —
+    * a counter's or a gauge's value, a histogram's sum — written as the token
+    * the text exposition prints (`"NaN"`, `"+Inf"`, `"-Inf"`), in a document
+    * marked `"finite": false`; a scrape reads it back as the number. A finite
+    * snapshot is encoded once, as the exporter encodes it.
+    *
+    * @param Snapshot $Snapshot The snapshot to encode.
+    *
+    * @return string The JSON line, or `''` when it cannot be JSON even so:
+    *    invalid UTF-8, or a non-finite number outside a sample.
+    */
+   public static function encode (Snapshot $Snapshot): string
+   {
+      // :
+      return self::compose($Snapshot->timestamp, $Snapshot->metrics);
+   }
+
+   /**
     * Write this worker's snapshot (`worker-<pid>.json`, `0600`, atomic
     * replace, not synced: it is rewritten every few seconds) and keep it as
     * `Published`. Never creates the instance directory: a directory removed
     * while the server runs is not recreated with other permissions. A
-    * snapshot larger than `BYTES` is refused: no worker could read it.
+    * snapshot larger than `BYTES` is refused: no worker could read it, and
+    * the last written one stays exposed. A non-finite sample is written as
+    * its token (`encode()`): it is no failure.
+    *
+    * A write that fails — the directory removed or read-only, a full disk, a
+    * snapshot JSON cannot hold even so (invalid UTF-8) — sets `failure`; the
+    * first failure of a streak logs one warning naming the directory and the
+    * cause, and so does a failure whose cause is not the one logged last — a
+    * full disk stays one cause, however many bytes each refused write held.
+    * The next write that lands, or that is refused for its size, ends the
+    * streak.
     *
     * @param Snapshot $Snapshot This worker's registry, gathered.
     *
@@ -105,27 +167,38 @@ class Census
    public function write (Snapshot $Snapshot): bool
    {
       $PID = getmypid();
+      $this->failure = null;
 
-      // : A failed write keeps the previous snapshot; a scrape still answers
+      // : A failed write keeps the previous snapshot
       try {
-         $JSON = new JSON()->export($Snapshot);
-         // ? The encoder failed (a non-finite value), or no reader could
-         //   take it whole
-         if ($JSON === '' || strlen($JSON) > self::BYTES) {
+         $JSON = self::encode($Snapshot);
+         // ? No reader could take it whole: the last written one stays
+         //   exposed — no failure, so no streak goes on
+         if (strlen($JSON) > self::BYTES) {
+            $this->logged = null;
+
             return false;
          }
-
-         $File = new File("{$this->directory}/worker-{$PID}.json");
-         $written = $File->replace($JSON, 0600, false);
-         if ($written) {
-            $this->Published = $Snapshot;
+         // ? JSON cannot hold it, not even with tokens
+         if ($JSON === '') {
+            return $this->fail('the snapshot cannot be encoded as JSON (invalid UTF-8, or a value JSON cannot hold)');
          }
 
-         return $written;
+         error_clear_last();
+         $File = new File("{$this->directory}/worker-{$PID}.json");
+         if ($File->replace($JSON, 0600, false) === false) {
+            return $this->fail(error_get_last()['message'] ?? null);
+         }
       }
-      catch (Throwable) {
-         return false;
+      catch (Throwable $Throwable) {
+         return $this->fail($Throwable->getMessage());
       }
+
+      $this->Published = $Snapshot;
+      $this->logged = null;
+
+      // :
+      return true;
    }
 
    /**
@@ -181,19 +254,15 @@ class Census
          }
       }
 
-      // @ The fold first — a worker file goes only once its counts are safe
-      try {
-         $JSON = json_encode([
-            'timestamp' => $Retired->timestamp,
-            'metrics' => (object) $Retired->metrics,
-            'folded' => (object) $folded,
-         ], JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
-      }
-      catch (JsonException) {
+      // @ The fold first — a worker file goes only once its counts are safe;
+      //   a non-finite sample is folded as its token, as a worker writes it
+      $JSON = self::compose($Retired->timestamp, $Retired->metrics, $folded);
+      // ? Not even as tokens: nothing folded
+      if ($JSON === '') {
          return 0;
       }
       try {
-         $written = new File("{$this->directory}/" . self::RETIRED)->replace($JSON . PHP_EOL, 0600, true);
+         $written = new File("{$this->directory}/" . self::RETIRED)->replace($JSON, 0600, true);
       }
       catch (Throwable) {
          $written = false;
@@ -217,10 +286,11 @@ class Census
     * with the retired totals into one view.
     *
     * A worker that answers a scrape writes the same live snapshot first
-    * (`write()`) and merges it only when written — else its last `Published`
-    * one: a later scrape answered by another worker then reads at least
-    * what this one exposed, so a merged counter never goes back from one
-    * scrape to the next.
+    * (`write()`) and merges it when written — or its last `Published` one
+    * when the write was refused for its size (`BYTES`); a scrape whose own
+    * write failed is answered `503` and merges nothing. A later scrape
+    * answered by another worker then reads at least what this one exposed,
+    * so a merged counter never goes back from one scrape to the next.
     *
     * The file of a worker that no longer runs and was not rewritten for `AGE`
     * seconds keeps only what the master would fold from it — its counters
@@ -328,6 +398,124 @@ class Census
    }
 
    /**
+    * Record why a write failed, and log it once per failure streak — and
+    * once more whenever its cause changes, so the log never names a cause
+    * that no longer applies: the directory and the cause — PHP's reason,
+    * after its last `: ` (the function and the paths it quotes are left
+    * out) and after the `errno=<n>` it names (a refused write counts the
+    * bytes it held, which change from one write to the next: a full disk is
+    * one cause however long each snapshot is), or what is missing. A cause
+    * that still names a path is replaced: no path outside the directory
+    * reaches the log.
+    *
+    * @param null|string $message PHP's message, when it gave one.
+    */
+   private function fail (null|string $message): false
+   {
+      // ! The cause alone — never the byte count a refused write names
+      $at = $message === null ? false : strrpos($message, ': ');
+      $reason = $at === false ? $message : substr($message, $at + 2);
+      if ($reason !== null && preg_match('/\berrno=[0-9]+ (.+)\z/', $reason, $matches) === 1) {
+         $reason = $matches[1];
+      }
+      $reason = match (true) {
+         $reason === null || $reason === '' => @is_dir($this->directory)
+            ? 'the file cannot be replaced'
+            : 'no such directory',
+         preg_match('#(?:\A|[^A-Za-z0-9])/#', $reason) === 1 => 'the file cannot be replaced',
+         default => $reason
+      };
+      $this->failure = $reason;
+
+      // ? Logged once per streak — again only when the cause changes
+      if ($reason === $this->logged) {
+         return false;
+      }
+      $this->logged = $reason;
+
+      // @ The directory and the cause, inert
+      $PID = getmypid();
+      $directory = Reporter::defuse($this->directory);
+      $reason = Reporter::defuse($reason);
+      self::$Logger ??= new Logger(channel: self::class, global: true);
+      self::$Logger->log(
+         warning: "Worker {$PID} cannot write its metrics snapshot in {$directory}: {$reason}. Until one is written, the scrapes it answers get 503.@.;"
+      );
+
+      // :
+      return false;
+   }
+
+   /**
+    * Encode a census document as one JSON line: a snapshot's `timestamp`
+    * and `metrics`, as the JSON exporter writes them, and the PIDs folded
+    * into the retired totals. JSON holds no non-finite number: only when
+    * that encoding fails is each non-finite sample written as its token
+    * (`tokenize()`), in a document marked `"finite": false` — what `read()`
+    * reads back.
+    *
+    * @param float $timestamp The snapshot's timestamp.
+    * @param array<string,array{type:string,help:string,series:list<array<string,mixed>>}> $metrics The snapshot's metrics.
+    * @param null|array<int,int> $folded The folded PIDs (`retired.json` only).
+    *
+    * @return string The JSON line, or `''` when it cannot be JSON even so.
+    */
+   private static function compose (float $timestamp, array $metrics, null|array $folded = null): string
+   {
+      // ! The document, as the JSON exporter writes a snapshot
+      $document = ['timestamp' => $timestamp, 'metrics' => (object) $metrics];
+      if ($folded !== null) {
+         $document['folded'] = (object) $folded;
+      }
+
+      // @ As it is: every finite document
+      $JSON = json_encode($document, self::FLAGS);
+      // ? A non-finite sample, which JSON cannot hold: its token, in a
+      //   document that says so
+      if ($JSON === false) {
+         $tokenized = [];
+         foreach ($metrics as $name => $metric) {
+            $series = [];
+            foreach ($metric['series'] as $Series) {
+               $series[] = self::tokenize($Series);
+            }
+            $metric['series'] = $series;
+            $tokenized[$name] = $metric;
+         }
+         $document['metrics'] = (object) $tokenized;
+         $document['finite'] = false;
+         $JSON = json_encode($document, self::FLAGS);
+      }
+
+      // :
+      return $JSON === false ? '' : $JSON . PHP_EOL;
+   }
+
+   /**
+    * Write each non-finite float sample of one series (`SAMPLES`) as its
+    * token (`TOKENS`): `NAN` as `"NaN"`, `INF` as `"+Inf"`, `-INF` as
+    * `"-Inf"`, as the text exposition prints them. Labels, counts and
+    * buckets are left as they are.
+    *
+    * @param array<string,mixed> $Series
+    *
+    * @return array<string,mixed>
+    */
+   private static function tokenize (array $Series): array
+   {
+      // @@ A non-finite sample: its token
+      foreach (self::SAMPLES as $field) {
+         $sample = $Series[$field] ?? null;
+         if (is_float($sample) && is_finite($sample) === false) {
+            $Series[$field] = is_nan($sample) ? 'NaN' : ($sample > 0 ? '+Inf' : '-Inf');
+         }
+      }
+
+      // :
+      return $Series;
+   }
+
+   /**
     * Keep, of a snapshot's metrics, what outlives its worker: the counters
     * and histograms without a `pid` label. A gauge, or a series labelled by
     * its process, describes a process that is gone.
@@ -388,7 +576,9 @@ class Census
     * `BYTES` long, holding a JSON object with a `metrics` object. Only
     * well-formed metrics are kept — a valid name, a known type, series whose
     * label keys are valid names and whose label values are scalars — so a
-    * malformed or planted entry never reaches the exposition text.
+    * malformed or planted entry never reaches the exposition text. In a
+    * document marked `"finite": false` the samples written as tokens are
+    * read back as the non-finite numbers (`restore()`).
     *
     * @return null|array{metrics:array<string,array{type:string,help:string,series:list<array<string,mixed>>}>,timestamp:null|float,folded:array<int,int>}
     */
@@ -408,6 +598,8 @@ class Census
       if (is_array($data) === false || is_array($data['metrics'] ?? null) === false) {
          return null;
       }
+      // ! Whether every sample is a number, or the non-finite ones are tokens
+      $finite = ($data['finite'] ?? true) !== false;
 
       // @@ The well-formed metrics
       $metrics = [];
@@ -442,7 +634,7 @@ class Census
                   $fields[$field] = $value;
                }
             }
-            $series[] = $fields;
+            $series[] = $finite ? $fields : self::restore($fields);
          }
          $metrics[$name] = [
             'type' => (string) $metric['type'],
@@ -466,6 +658,30 @@ class Census
          'timestamp' => is_int($timestamp) || is_float($timestamp) ? (float) $timestamp : null,
          'folded' => $folded,
       ];
+   }
+
+   /**
+    * Read back the float samples of one series a document wrote as tokens
+    * (`tokenize()`): a value or a sum holding `"NaN"`, `"+Inf"` or `"-Inf"`
+    * is that number again. Labels are text, and stay as written; so do
+    * counts and buckets, which are integers.
+    *
+    * @param array<string,mixed> $Series One series of a document marked `"finite": false`.
+    *
+    * @return array<string,mixed>
+    */
+   private static function restore (array $Series): array
+   {
+      // @@ A token: its number
+      foreach (self::SAMPLES as $field) {
+         $sample = $Series[$field] ?? null;
+         if (is_string($sample) && isSet(self::TOKENS[$sample])) {
+            $Series[$field] = self::TOKENS[$sample];
+         }
+      }
+
+      // :
+      return $Series;
    }
 
    /**

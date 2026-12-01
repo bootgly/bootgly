@@ -24,6 +24,7 @@ use function crc32;
 use function defined;
 use function explode;
 use function get_debug_type;
+use function get_object_vars;
 use function hash;
 use function hash_equals;
 use function in_array;
@@ -31,6 +32,7 @@ use function is_array;
 use function is_finite;
 use function is_float;
 use function is_int;
+use function is_object;
 use function is_string;
 use function json_decode;
 use function json_encode;
@@ -128,8 +130,11 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\SSE;
  * `$context`, and runs as deferred work: a tool may await asynchronous I/O.
  *
  * The principal is read on arrival from `Request->identity`: an `Identity`
- * with an id, a non-empty string or an int binds the session; `null` is
- * anonymous; any other value is answered `500` before a session opens. An
+ * with an id, a non-empty string or an int binds the session — and so does
+ * a user row (an array with an `id` key, an object with a public `id`
+ * property) by that id, when it is a non-empty string (as an `Identity` with
+ * that id) or an int (as that int); `null` is anonymous; any other value is
+ * answered `500` before a session opens. An
  * authentication that must wait for I/O (a token stored in a database) runs
  * in the deferring mode of the `Authentication` middleware
  * (`new Authentication($Authenticating, deferred: true)`): the guards resolve
@@ -1183,10 +1188,15 @@ final class MCP
     * `Request->identity` as an `Identity` with a non-empty id, a non-empty
     * string or an int; none (`null`) = anonymous.
     *
-    * Any other identity — an empty string, `true`, an array, another object,
-    * an `Identity` with an empty id — is a wiring error of the guard that
-    * exposed it, not a client error: it is refused before any session is
-    * opened or resumed (answered `500`).
+    * A user row — an array with an `id` key, or another object with a public
+    * `id` property — binds by that id when it is a non-empty string or an
+    * int: as an `Identity` with that id would, an int id as that int (so `7`
+    * and `"7"` stay two principals).
+    *
+    * Any other identity — an empty string, `true`, a float, an array or
+    * object without such an id, an `Identity` with an empty id — is a wiring
+    * error of the guard that exposed it, not a client error: it is refused
+    * before any session is opened or resumed (answered `500`).
     *
     * @throws LogicException When the identity cannot name a principal.
     */
@@ -1194,6 +1204,13 @@ final class MCP
    {
       // !
       $identity = $Request->identity;
+      // ! A user row's id: an array's `id` key, another object's public
+      //   `id` property — never one a magic accessor makes up
+      $id = match (true) {
+         is_array($identity) => $identity['id'] ?? null,
+         is_object($identity) && $identity instanceof Identity === false => get_object_vars($identity)['id'] ?? null,
+         default => null
+      };
 
       $principal = match (true) {
          $identity === null => 'anonymous',
@@ -1201,15 +1218,24 @@ final class MCP
          is_string($identity) && $identity !== '' => "value:{$identity}",
          // ? An int is tagged apart: `7` and `"7"` are two principals
          is_int($identity) => "int:{$identity}",
+         // ? A user row binds as an `Identity` with its id would — an int id
+         //   as that int
+         is_string($id) && $id !== '' => "identity:{$id}",
+         is_int($id) => "int:{$id}",
          default => null
       };
       // ? Only the identity's type is named — never its value (it may carry
       //   personal data or claims, and the message reaches logs)
       if ($principal === null) {
-         $type = $identity instanceof Identity ? 'an Identity with an empty id' : get_debug_type($identity);
+         $type = get_debug_type($identity);
+         $type = match (true) {
+            $identity instanceof Identity => 'an Identity with an empty id',
+            is_array($identity), is_object($identity) => "{$type} without such an id",
+            default => $type
+         };
 
          throw new LogicException(
-            "MCP sessions bind to an Identity with an id, a non-empty string or an int; the request identity is {$type}."
+            "MCP sessions bind to an Identity with an id, a non-empty string, an int, or an array or object whose id is a non-empty string or an int; the request identity is {$type}."
          );
       }
 

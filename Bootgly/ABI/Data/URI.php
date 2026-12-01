@@ -68,6 +68,8 @@ final class URI implements Stringable
       "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E\x0F"
       . "\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F"
       . "\x20\x7F\\";
+   /** White space and quotes — where a URL written in a text ends. */
+   private const string DELIMITERS = " \t\n\r\v\f\"'`";
    /** RFC 3986 §3.1 scheme. */
    private const string SCHEME = '/^[a-z][a-z0-9+.\-]*$/iD';
    /** The bytes a scheme is made of. */
@@ -241,6 +243,16 @@ final class URI implements Stringable
     * path) and everything up to the LAST `@` before the next `/` is dropped,
     * so a password, a token or a lone name that may be one is never shown.
     *
+    * A password with a raw `/`, `?` or `#` (an unencoded base64 token) puts
+    * its `@` past that `/`. So when what is left of the authority is not
+    * `host[:port]` — it starts with a `:`, or its first `:` is not followed
+    * by a port of 1 to 5 digits up to a `?`, a `#` or the `/` — the userinfo
+    * runs on to the last `@` before the next white space, quote (`"`, `'`,
+    * `` ` ``) or `://` (`https://u:pa/ss@h/x` → `https://h/x`). An IPv6
+    * literal, or a `:` past a `?` or a `#`, never does: an authority that is
+    * `host[:port]` keeps every `@` past its first `/` (`https://h:8443/a@b`
+    * stays as is).
+    *
     * Lexical and tolerant: the text need not be one URI (a log line, an error
     * message, a command line), nothing is parsed or refused, and no regular
     * expression runs — a malformed or hostile text costs one linear pass and
@@ -248,8 +260,17 @@ final class URI implements Stringable
     *
     * Display only: it neither validates nor dials anything, and it errs on
     * the safe side — an `@` before the first `/` goes even when it sits in a
-    * query or a fragment (`https://h?a@b/x` → `https://b/x`). A URL with no
-    * `://` (an scp-like `user:password@host:path`) is not one it can see.
+    * query or a fragment (`https://h?a@b/x` → `https://b/x`), and one past it
+    * when the port is empty or longer than 5 digits (`https://h:/a@b` →
+    * `https://b`).
+    *
+    * Shapes it cannot see: a raw `/`, `?` or `#` with no `:` before it in
+    * the userinfo (a token alone, `https://tok/en@h/x`), a password whose
+    * part before it is a port (`https://u:123/x@h`) or holds an `@`
+    * (`https://u:p@ss/x@h`), a userinfo that starts with `[`, and a white
+    * space, a quote or a `://` (a password that starts with `//`) between it
+    * and the `@`; nor a URL with no `://` (an scp-like
+    * `user:password@host:path`).
     *
     * @param string $text Any text — one URL, a line, a message.
     *
@@ -265,16 +286,24 @@ final class URI implements Stringable
       // !
       $redacted = '';
       $kept = 0;
-      $from = 0;
-      // @@ Each `://` opens an authority
-      while (($opening = strpos($text, '://', $from)) !== false) {
-         $slashes = strspn($text, '/', $opening + 3);
-         $authority = $opening + 3 + $slashes;
-         $from = $authority;
+      $host = 0;
+      // ! The first `@` not passed yet — no userinfo ends before it
+      $sign = strpos($text, '@');
+      // @@ Each `://` opens an authority; the next one is looked for from its host on
+      while (($opening = strpos($text, '://', $host)) !== false) {
+         $authority = $opening + 3 + strspn($text, '/', $opening + 3);
+         $host = $authority;
 
+         if ($sign !== false && $sign < $authority) {
+            $sign = strpos($text, '@', $authority);
+         }
+         // ? No `@` left — no userinfo from here on
+         if ($sign === false) {
+            break;
+         }
          // ? `file://` past its second slash is a path, not an authority
          if (
-            $slashes > 0
+            $authority > $opening + 3
             && $opening >= 4
             && strtolower(substr($text, $opening - 4, 4)) === 'file'
             && ($opening === 4 || strspn($text[$opening - 5], self::SCHEME_BYTES) === 0)
@@ -284,21 +313,60 @@ final class URI implements Stringable
 
          // ! The authority runs to the next `/`; the userinfo, to its last `@`
          $end = strpos($text, '/', $authority);
-         $at = strrpos(substr($text, $authority, ($end === false ? strlen($text) : $end) - $authority), '@');
+         $end = $end === false ? strlen($text) : $end;
+         if ($sign < $end) {
+            $host += strrpos(substr($text, $authority, $end - $authority), '@') + 1;
+            $sign = strpos($text, '@', $end);
+         }
+
+         // ? An `@` past the `/` may close a userinfo with a raw `/`, `?` or `#`
+         if ($sign !== false) {
+            // ! A `:` in what is left of the authority: before a port, or in such a password
+            $colon = strpos($text, ':', $host);
+            if ($colon !== false && $colon < $end) {
+               $port = $colon + 1 + strspn($text, '0123456789', $colon + 1);
+
+               // ? Not `host:port` — it starts with the `:`, or no port of 1 to 5 digits follows it up to a
+               //   `?`, a `#` or the `/` — and no IPv6 literal, query or fragment holds that `:`: the
+               //   userinfo runs on to the last `@` before a white space, a quote or the next `://`
+               if (
+                  (
+                     $colon === $host
+                     || $port === $colon + 1
+                     || $port > $colon + 6
+                     || ($port < $end && $text[$port] !== '?' && $text[$port] !== '#')
+                  )
+                  && $text[$host] !== '['
+                  && strcspn($text, '?#', $host, $colon - $host) === $colon - $host
+               ) {
+                  $end = strpos($text, '://', $host);
+                  $end = $host + strcspn($text, self::DELIMITERS, $host, ($end === false ? strlen($text) : $end) - $host);
+                  if ($sign < $end) {
+                     $host += strrpos(substr($text, $host, $end - $host), '@') + 1;
+                  }
+               }
+            }
+         }
+
          // ? No userinfo
-         if ($at === false) {
+         if ($host === $authority) {
             continue;
          }
 
          $redacted .= substr($text, $kept, $authority - $kept);
-         $kept = $authority + $at + 1;
-         $from = $kept;
+         $kept = $host;
       }
 
-      $tail = substr($text, $kept);
+      // ?: Nothing dropped — the text as it is
+      if ($kept === 0) {
+         return $text;
+      }
+
+      // @ The rest of the text
+      $redacted .= substr($text, $kept);
 
       // :
-      return "{$redacted}{$tail}";
+      return $redacted;
    }
 
    /**

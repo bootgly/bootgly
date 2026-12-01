@@ -300,8 +300,14 @@ class Connections implements WPI\Connections
          $monotonicDeadline
       );
       if ($Connection->status !== Connection::STATUS_ESTABLISHED || ($secure && $Connection->encrypted === false)) {
-         // ! The peer vanished before its name could be read, or the handshake failed
-         $this->Fault = $secure && isSet($Connection->address) ? Faults::TLS : Faults::Refused;
+         // ! The peer vanished before its name could be read, or the handshake failed. Past
+         //   both, the connect hook ran and closed the connection: a local outcome, never the
+         //   address's — another address would run the hook again
+         $this->Fault = match (true) {
+            isSet($Connection->address) === false => Faults::Refused,
+            $secure && $Connection->encrypted === false => Faults::TLS,
+            default => Faults::Local,
+         };
          $this->errors['connection']++;
          return false;
       }

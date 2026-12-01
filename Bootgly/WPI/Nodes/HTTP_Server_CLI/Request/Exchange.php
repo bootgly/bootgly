@@ -13,6 +13,7 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 
 use function count;
 use function hrtime;
+use function is_int;
 use Closure;
 use Throwable;
 use WeakMap;
@@ -308,11 +309,16 @@ final class Exchange implements Disconnecting
    /**
     * Finish the exchange exactly once, with the final response's status code.
     *
+    * The final Response itself is accepted too (the 1.3 form, positional or
+    * named `Response:`): its `code` is read and the Response is not kept.
     * A null code denotes transport/scheduler cancellation before a final
     * response became observable. Core request/duration metrics still close;
     * no response-status class is invented for that cancellation.
+    *
+    * @param null|int|Response $Response The final status code, or the final
+    *        Response; `null` for a cancellation.
     */
-   public function finish (null|int $code): bool
+   public function finish (null|int|Response $Response): bool
    {
       if ($this->finished) {
          return false;
@@ -325,8 +331,11 @@ final class Exchange implements Disconnecting
       $this->ended = hrtime(true);
       // ! The exchange keeps the status alone, never the terminal Response:
       //   holding it would pin its captured Request, body and resources for
-      //   as long as any listener retained this token.
-      $this->code = $code;
+      //   as long as any listener retained this token. A code (the hot path)
+      //   is kept as it is; a Response hands over its code.
+      $this->code = is_int($Response)
+         ? $Response
+         : ($Response instanceof Response ? $Response->code : null);
 
       // ! Remove every discovery alias before callbacks. A retained Request
       //   clone must never propagate a completed exchange into later work,

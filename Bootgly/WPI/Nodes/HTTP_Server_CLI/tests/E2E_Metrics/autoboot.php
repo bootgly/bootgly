@@ -32,7 +32,9 @@ use function substr;
 use function usleep;
 use Closure;
 
+use Bootgly\ABI\Events\Emitter;
 use Bootgly\ACI\Logs\Data\Display;
+use Bootgly\ACI\Process\Events as Worker;
 use Bootgly\ACI\Tests\Suite;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\API\Workables\Server as SAPI;
@@ -72,8 +74,15 @@ return new Suite(
       $port = 8107;
 
       $Encoder = HTTP_Server_CLI::$Encoder;
+      // ! The workers' console stays off, as this process's: 1.10 takes the
+      //   snapshot directory away on purpose, and the warning each worker
+      //   logs about it would land in the output of the run
+      $Quiet = static function (): void {
+         Display::show(Display::NONE);
+      };
       $HTTP_Server_CLI = new HTTP_Server_CLI(Mode: Modes::Test);
       try {
+         Emitter::$Instance->listen(Worker::Boot, $Quiet);
          $HTTP_Server_CLI->configure(new HTTP_Server_CLI\Configs(
             host: '0.0.0.0',
             port: $port,
@@ -212,6 +221,7 @@ return new Suite(
          HTTP_Server_CLI::$Census?->remove();
          $HTTP_Server_CLI->Process->State->clean();
 
+         Emitter::$Instance->forget(Worker::Boot, $Quiet);
          HTTP_Server_CLI::$Encoder = $Encoder;
          SAPI::$Middlewares = new Middlewares;
          unset($GLOBALS['BOOTGLY_METRICS_E2E']);
@@ -232,6 +242,8 @@ return new Suite(
       '1.6-storage_layout',
       '1.7-h2_scrape',
       '1.8-recycle_monotonic',
-      '1.9-scrape_monotonic'
+      '1.9-scrape_monotonic',
+      // # 1.4.0: a scrape whose own snapshot write fails answers 503
+      '1.10-scrape_write_failure'
    ]
 );

@@ -169,5 +169,7 @@ return new Suite(
       '1.97-budgeted_deferral_leaves_nothing',
       // # 1.4.0: removing or appending a header field keeps the parsed cookies in step
       '1.98-header_field_edits_keep_cookies',
+      // # 1.4.0: a failed metrics snapshot write logs once per streak; its scrape answers 503
+      '1.99-metrics_write_failure',
    ]
 );
