@@ -309,10 +309,24 @@ return new Test(
          ->assert();
 
       // ? Another account's directories need a second uid: a user namespace
-      //   mapping subordinate uids (unshare --map-auto), when the host has one
-      $userns = trim((string) shell_exec('unshare --map-auto -r id -u 2>/dev/null'));
+      //   mapping subordinate uids (unshare --map-auto) whose root may chown —
+      //   a host can grant the namespace and deny its capabilities (Ubuntu's
+      //   AppArmor `unprivileged_userns` profile). A plain namespace is tried
+      //   first: where none can be made (a container's seccomp), `--map-auto`
+      //   leaves its mapping helper blocked for good. The answer goes to a
+      //   file, bounded: a helper left behind must not hold a pipe this run reads
+      $answer = "{$reserved}/userns";
+      $plain = trim((string) shell_exec('timeout -k 5 20 unshare -r id -u < /dev/null 2>/dev/null'));
+      if ($plain === '0') {
+         shell_exec(
+            'timeout -k 5 20 unshare --map-auto -r sh -c ' . escapeshellarg('touch "$0" && chown 1234:1234 "$0" && echo 0 > "$0"')
+            . ' ' . escapeshellarg($answer) . ' < /dev/null > /dev/null 2>&1'
+         );
+      }
+      $userns = trim((string) @file_get_contents($answer));
+      @unlink($answer);
       if ($userns !== '0') {
-         yield new Assertion(description: 'no user namespace with subordinate uids: the owner legs are not measured')->skip();
+         yield new Assertion(description: 'no user namespace that maps and may chown subordinate uids: the owner legs are not measured')->skip();
       }
       else {
          $planted = $plant('owner', 'unshare --map-auto -r ');
