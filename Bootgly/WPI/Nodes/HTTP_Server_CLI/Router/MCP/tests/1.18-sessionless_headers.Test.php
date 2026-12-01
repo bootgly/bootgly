@@ -142,6 +142,8 @@ return new Test(
 
          // # Not one request
          $A['not-json'] = $Raw('{nope', $headers);
+         // (it names the revision, so the screen decodes it — and must still refuse it)
+         $A['screened-not-json'] = $Raw('{"protocolVersion":', $headers);
          $A['batch'] = $Raw((string) json_encode([$call()]), $headers);
 
          // # The id and the body's era
@@ -250,11 +252,11 @@ return new Test(
          ->assert();
 
       yield new Assertion(
-         description: 'a body that is not JSON or not one request: 400 -32700 / -32600 without id',
+         description: 'a body that is not JSON (screened or not) or not one request: 400 -32700 / -32600 without id',
          fallback: "Failed — {$evidence}"
       )
-         ->expect([$A['not-json'] ?? null, $A['batch'] ?? null])
-         ->to->be([[400, -32700, null], [400, -32600, null]])
+         ->expect([$A['not-json'] ?? null, $A['screened-not-json'] ?? null, $A['batch'] ?? null])
+         ->to->be([[400, -32700, null], [400, -32700, null], [400, -32600, null]])
          ->assert();
 
       yield new Assertion(

@@ -31,7 +31,8 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
  * The deferring mode of `Authentication` in front of the transport: the
  * route middleware defers once and its `Bearer` Resolver suspends on the
  * snapshot; the transport, reached inside that deferral, runs inline on the
- * same snapshot — it does not defer (nor capture) again. The session binds
+ * same snapshot — it does not defer (nor capture) again, whether it answers
+ * JSON or an event stream. The session binds
  * to the resolved identity on POST, GET and DELETE; a tool reads it through
  * the ambient `WPI->Response`; refusals keep the guard's 401 challenge.
  */
@@ -100,6 +101,10 @@ return new Test(
          $Call = Client::call($hostPort, $testIndex, $call, $bearer('tok-alice', $session));
          $content = $Call['json']['result']['content'][0]['text'] ?? '';
          $A['call'] = [$Call['code'], json_decode(is_string($content) ? $content : '', true)];
+         // @ An event-stream answer is asked for: still inline, on that snapshot
+         $Streamed = Client::call($hostPort, $testIndex, $call, $bearer('tok-alice', $session + ['Accept' => 'text/event-stream']));
+         $content = $Streamed['json']['result']['content'][0]['text'] ?? '';
+         $A['streamed'] = [$Streamed['code'], $Streamed['headers']['content-type'] ?? '', json_decode(is_string($content) ? $content : '', true)];
 
          $A['bob'] = [
             Client::call($hostPort, $testIndex, $call, $bearer('tok-bob', $session))['code'],
@@ -149,6 +154,14 @@ return new Test(
       )
          ->expect([$A['init'] ?? null, $A['call'] ?? null])
          ->to->be([[200, true], [200, ['context' => 'alice', 'ambient' => 'alice', 'owner' => true, 'authenticated' => true]]])
+         ->assert();
+
+      yield new Assertion(
+         description: 'a call that asks for an event stream runs inline too: on the snapshot the guard authenticated, not a second one',
+         fallback: "Failed — {$evidence}"
+      )
+         ->expect($A['streamed'] ?? null)
+         ->to->be([200, 'text/event-stream', ['context' => 'alice', 'ambient' => 'alice', 'owner' => true, 'authenticated' => true]])
          ->assert();
 
       yield new Assertion(

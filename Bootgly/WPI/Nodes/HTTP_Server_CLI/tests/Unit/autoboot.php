@@ -167,5 +167,7 @@ return new Suite(
       '1.96-deadline_frees_by_refcount',
       // # 1.4.0: a budgeted deferral leaves no expiry and no cycle, answered or errored
       '1.97-budgeted_deferral_leaves_nothing',
+      // # 1.4.0: removing or appending a header field keeps the parsed cookies in step
+      '1.98-header_field_edits_keep_cookies',
    ]
 );

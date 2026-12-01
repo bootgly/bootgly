@@ -254,8 +254,67 @@ class Header
       }
 
       $this->fields[$key] = $value;
+      // ? The cookies arrive with this field: drop a memo parsed without it
+      if ($key === 'cookie') {
+         $this->reset();
+      }
 
       return true;
+   }
+
+   /**
+    * Remove a field from the Request Header: `get()` and the Request's
+    * `headers` no longer see it.
+    *
+    * The parsed cookies are kept — and what a deferred snapshot was charged
+    * for them with it — unless the field removed is `Cookie` itself: then
+    * they are dropped, while their charge stays on the snapshot until it is
+    * cleaned (a later parse is charged on top). The raw
+    * header block is left as it was, and so is every value the Request
+    * already parsed from the field (its Bearer `token`, its Basic
+    * credentials).
+    *
+    * @param string $name Field name (any letter case)
+    *
+    * @return bool Whether the field was present.
+    */
+   public function remove (string $name): bool
+   {
+      if ($this->built === false) {
+         $this->build();
+      }
+
+      $key = strtolower($name);
+
+      if ( isSet($this->fields[$key]) === false ) {
+         return false;
+      }
+
+      unset($this->fields[$key]);
+      // ? The cookies were parsed from this field: drop the stale memo
+      if ($key === 'cookie') {
+         $this->reset();
+      }
+
+      return true;
+   }
+
+   /**
+    * Drop the parsed cookies once the `Cookie` field changed: the next read
+    * parses the field anew — still charged to the ledger a deferred snapshot
+    * handed the parser (`Request::capture()`), never to none.
+    */
+   private function reset (): void
+   {
+      // ! The ledger the parsed cookies are charged to, if any
+      $Bodies = isSet($this->Cookies) ? $this->Cookies->Bodies : null;
+
+      // @
+      unset($this->Cookies);
+      if ($Bodies !== null) {
+         $this->Cookies = new Cookies($this);
+         $this->Cookies->Bodies = $Bodies;
+      }
    }
 
    /**

@@ -448,13 +448,9 @@ final class MCP
       $work = function (Response $Response, Request $Request) use ($payload, $initializing, $sessionless, $principal, $mode): void {
          // ! No session on the sessionless path: the closures never see a
          //   client's `Mcp-Session-Id`, which nothing here validated
-         if ($sessionless && array_key_exists('mcp-session-id', $Request->headers)) {
-            $fields = $Request->headers;
-            unset($fields['mcp-session-id']);
-            // ! Carry the snapshot's cookie ledger to the parser `adopt()` rebuilds
-            $Bodies = $Request->Header->Cookies->Bodies;
-            $Request->Header->adopt($fields);
-            $Request->Header->Cookies->Bodies = $Bodies;
+         //   — the cookies a guard parsed (and the snapshot was charged for) kept
+         if ($sessionless) {
+            $Request->Header->remove('Mcp-Session-Id');
          }
 
          $answer = $this->Server->handle($payload, $Request);

@@ -178,6 +178,9 @@ return new Suite(
       '12.1-budget_rearms_after_a_caught_timeout',
       // RES-15: on the errored path, a seal that parks is bounded by the
       //   boundary walk's deadline (appended last)
-      '12.2-errored_seal_is_bounded'
+      '12.2-errored_seal_is_bounded',
+      // 1.4.0: the guard bound ends with its generation — a chain parked on
+      //   an application Fiber past it is never interrupted (appended last)
+      '10.7-authentication_mode_bound_ends_with_its_generation'
    ]
 );

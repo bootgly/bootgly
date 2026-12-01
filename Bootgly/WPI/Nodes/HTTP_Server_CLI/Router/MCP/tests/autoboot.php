@@ -142,5 +142,7 @@ return new Suite(
       '1.34-timeout_batch',
       // # 1.4.0: a TTL above Cache::HORIZON minus the index margin is refused at construction
       '1.35-ttl_horizon',
+      // # 1.4.0: the sessionless strip keeps the cookies a guard parsed (charged once)
+      '1.36-sessionless_cookie_charge',
    ]
 );

@@ -77,16 +77,25 @@ return new Suite(
       //   needs it (the last one)
       $armed = false;
       // ! The deferring mode of Authentication over h2: a Bearer lookup
-      //   that suspends — longer for alice than for bob
+      //   that suspends — longer for alice than for bob, past the 1.5 s
+      //   guard bound for `tok-slow`; any other token is refused. The 503
+      //   proves the guard bound only while no generation deadline is
+      //   shorter than that lookup (`Response::$deferredTimeout` 0 here):
+      //   one would answer first and hide a missing bound
       $Mode = new Authentication(new Authenticating(new Bearer(
          Resolver: static function (string $token, Request $Request): mixed {
             $identity = ['tok-alice' => 'alice', 'tok-bob' => 'bob'][$token] ?? null;
+            $seconds = match (true) {
+               $token === 'tok-slow' => 3.0,
+               $identity === 'alice' => 0.4,
+               default => 0.1
+            };
             $WPI = WPI;
-            Routes::park($WPI->Response, $identity === 'alice' ? 0.4 : 0.1);
+            Routes::park($WPI->Response, $seconds);
 
             return $identity;
          }
-      )), deferred: true, timeout: 3);
+      )), deferred: true, timeout: 1.5);
       $HTTP_Server_CLI->on(
          Events::RequestReceived,
          function ($Request, Response $Response) use (&$hooked, &$holdHooks, &$capSent, &$capHooks, &$armed, $Mode): Response {
@@ -328,7 +337,9 @@ return new Suite(
       // # 1.0.x (ENC-12): a throwing Received listener refuses its h2 stream alone, never the connection
       '6.12-received_refusal_stream',
       // # 1.4.0: the deferring mode of Authentication — two streams, two
-      //   identities, each resolved on its own snapshot while the other waits
+      //   identities, each resolved on its own snapshot while the other waits;
+      //   a refused token (401) and a lookup past the bound (503) answer on
+      //   their own streams, their siblings unaffected
       '6.13-authentication_mode_streams'
    ]
 );
