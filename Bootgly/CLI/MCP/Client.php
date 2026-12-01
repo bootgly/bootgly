@@ -12,6 +12,7 @@ namespace Bootgly\CLI\MCP;
 
 
 use const JSON_UNESCAPED_SLASHES;
+use const LC_MESSAGES;
 use const PHP_OS_FAMILY;
 use const POSIX_RLIMIT_INFINITY;
 use const POSIX_RLIMIT_NOFILE;
@@ -21,9 +22,9 @@ use function array_is_list;
 use function array_key_exists;
 use function count;
 use function ctype_digit;
+use function defined;
 use function error_clear_last;
 use function error_get_last;
-use function explode;
 use function fclose;
 use function feof;
 use function file_get_contents;
@@ -37,8 +38,6 @@ use function in_array;
 use function intdiv;
 use function is_array;
 use function is_dir;
-use function is_executable;
-use function is_file;
 use function is_int;
 use function is_resource;
 use function is_string;
@@ -60,8 +59,10 @@ use function rtrim;
 use function scandir;
 use function serialize;
 use function set_error_handler;
+use function setlocale;
 use function str_contains;
 use function str_ends_with;
+use function str_starts_with;
 use function stream_select;
 use function stream_set_blocking;
 use function strlen;
@@ -101,17 +102,25 @@ use Bootgly\API\RPC\MCP_Client\Transport;
  *   the spec wants for stdio. `inherit: true` passes the whole environment.
  *   The parent's other descriptors (its sockets, its files) never reach the
  *   child: each one it would inherit is set to `/dev/null` there (read from
- *   `/proc/self/fd` on Linux, `/dev/fd` elsewhere; inherited where neither
- *   lists them). The start takes one more descriptor for each one mapped: the
- *   soft open-files limit is raised by exactly that much for it (within the
- *   hard limit) and restored in the parent — the child keeps the raised one.
- *   Where that cannot make room (the soft limit equals the hard one, the hard
- *   one caps the raise, or ext-posix is missing), they are closed in the child
- *   instead: a shell (`/bin/sh`, else `/bin/bash --posix`) closes them and
- *   `exec`s the command, found on the parent's `PATH`, which keeps the process
- *   id. The shell's options (`SHELLOPTS`, `BASHOPTS`) are kept from it, it
- *   adds `PWD` and `SHLVL`, and a program it cannot run fails the message as
- *   an exit of the server.
+ *   `/proc/self/fd` on Linux, `/dev/fd` elsewhere). The start takes one more
+ *   descriptor for each one mapped: the soft open-files limit is raised by
+ *   exactly that much for it (within the hard limit) and restored in the
+ *   parent — the child keeps the raised one. Where that cannot make room (the
+ *   soft limit equals the hard one, the hard one caps the raise, or ext-posix
+ *   is missing — the reason is read in the `C` locale) or the descriptors
+ *   cannot be listed (an `open_basedir` without `/proc` and `/dev`), they are
+ *   closed in the child instead: a shell (`/bin/sh`, else `/bin/bash --posix`)
+ *   closes every one above 2 it finds open and `exec`s the command, which
+ *   keeps the process id; a program named without a `/` is found on the
+ *   parent's `PATH`, relative entries read from `directory`, as
+ *   `posix_spawnp()` finds it. The shell's options and functions
+ *   (`SHELLOPTS`, `BASHOPTS`, `BASH_FUNC_*`) and its own names (`BOOTGLY_L_*`)
+ *   are kept from it, it adds `PWD`
+ *   and `SHLVL`, and a program it cannot run fails the message as an exit of
+ *   the server. A shell that cannot list them either (no `/proc/self/fd`,
+ *   no `/dev/fd`) runs nothing: the message fails as that exit, its reason
+ *   in `Sink`. A host with no shell that can close descriptors above 9
+ *   (`dash` alone) fails such a start at once, saying why.
  * - One `stream_select` loop under the deadline writes stdin without blocking
  *   and reads stdout and stderr apart: stderr goes to `Sink` (else it is
  *   read and dropped), so it never fills its pipe and stalls the child —
@@ -145,11 +154,15 @@ final class Client extends Transport
    /** Seconds the child gets to exit after its stdin closes, then again after `SIGTERM`. */
    public const int GRACE = 1;
    /**
-    * The launcher of a start the parent has no descriptors to map: the shell
-    * closes the `$1` inherited descriptors that follow and `exec`s the rest
-    * (the command), keeping the process id.
+    * The launcher of a start the parent cannot map: the shell closes every
+    * descriptor above 2 it finds open (`/proc/self/fd`, else `/dev/fd`; where
+    * neither lists one above 2 — even the listing's own — it exits 126 saying
+    * so, before running anything; its own names are `BOOTGLY_L_*`), finds a
+    * program named without a `/` on the parent's `PATH` (`$1`, walked as
+    * `posix_spawnp()` walks it, from the child's directory) and `exec`s the
+    * command, keeping the process id.
     */
-   private const string LAUNCHER = 'i=$1; shift; while :; do case $i in 0) break;; esac; eval "exec $1>&-"; shift; i=$((i-1)); done; exec -- "$@"';
+   private const string LAUNCHER = 'BOOTGLY_L_p=$1; shift; BOOTGLY_L_s=; for BOOTGLY_L_d in /proc/self/fd /dev/fd; do for BOOTGLY_L_f in "$BOOTGLY_L_d"/*; do BOOTGLY_L_n=${BOOTGLY_L_f##*/}; case $BOOTGLY_L_n in \'\'|*[!0-9]*|0|1|2) ;; *) BOOTGLY_L_s=1; eval "exec $BOOTGLY_L_n>&-";; esac; done; case $BOOTGLY_L_s in 1) break;; esac; done; case $BOOTGLY_L_s in \'\') printf \'the open descriptors cannot be listed here (/proc/self/fd, /dev/fd)\\n\' >&2; exit 126;; esac; case $1 in */*) ;; *) set -f; BOOTGLY_L_o=$IFS; BOOTGLY_L_q=$BOOTGLY_L_p:; IFS=:; for BOOTGLY_L_d in $BOOTGLY_L_q; do IFS=$BOOTGLY_L_o; case $BOOTGLY_L_d in \'\') BOOTGLY_L_d=.;; esac; if test -f "$BOOTGLY_L_d/$1" && test -x "$BOOTGLY_L_d/$1"; then set +f; BOOTGLY_L_c=$BOOTGLY_L_d/$1; shift; exec -- "$BOOTGLY_L_c" "$@"; fi; done; IFS=$BOOTGLY_L_o; set +f; printf \'%s: not found\\n\' "$1" >&2; exit 127;; esac; exec -- "$@"';
 
    // * Config
    /**
@@ -471,10 +484,9 @@ final class Client extends Transport
       //   in the child: `proc_open` closes nothing else
       $standard = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
       $descriptors = $standard;
-      $inherited = [];
-      foreach (self::enumerate() as $descriptor) {
+      $inherited = self::enumerate();
+      foreach ($inherited ?? [] as $descriptor) {
          $descriptors[$descriptor] = ['null'];
-         $inherited[] = "{$descriptor}";
       }
 
       // ! Room for the start: `proc_open` opens one more descriptor in the
@@ -499,62 +511,101 @@ final class Client extends Transport
          $raised = $room > $soft && posix_setrlimit(POSIX_RLIMIT_NOFILE, $room, $hard);
       }
 
+      // ! PHP's reasons in the C locale's English, whatever locale is set
+      $messages = defined('LC_MESSAGES') ? setlocale(LC_MESSAGES, '0') : false;
+      if (is_string($messages)) {
+         setlocale(LC_MESSAGES, 'C');
+      }
+      // ! Out of descriptors (`EMFILE`), as each libc words it: glibc, musl and this one
+      $Exhaustions = ['Too many open files', 'No file descriptors available'];
+      if (function_exists('posix_strerror')) {
+         $Exhaustions[] = posix_strerror(24);
+      }
+      $exhaust = static function (string $reason) use ($Exhaustions): bool {
+         $reason = rtrim($reason, '.');
+         foreach ($Exhaustions as $exhaustion) {
+            if ($exhaustion !== '' && str_ends_with($reason, $exhaustion)) {
+               return true;
+            }
+         }
+
+         return false;
+      };
+
       // @
       $Pipes = [];
-      error_clear_last();
+      $process = false;
+      $reason = '';
+      $shell = [];
       try {
-         $process = @proc_open(
-            $this->command,
-            $descriptors,
-            $Pipes,
-            $this->directory,
-            $environment
-         );
-      }
-      finally {
-         if ($raised) {
-            posix_setrlimit(POSIX_RLIMIT_NOFILE, $soft, $hard);
+         // @ Mapped: the descriptors listed set to /dev/null in the child
+         if ($inherited !== null) {
+            error_clear_last();
+            try {
+               $process = @proc_open(
+                  $this->command,
+                  $descriptors,
+                  $Pipes,
+                  $this->directory,
+                  $environment
+               );
+            }
+            finally {
+               if ($raised) {
+                  posix_setrlimit(POSIX_RLIMIT_NOFILE, $soft, $hard);
+               }
+            }
+            // ! PHP's reason (a missing program or directory, a descriptor limit…)
+            $reason = is_resource($process) ? '' : (error_get_last()['message'] ?? '');
+         }
+
+         // ? Out of descriptors for the mapping (no raise made room), or the
+         //   descriptors cannot be listed here: they are closed in the child
+         //   instead, by a shell that lists them itself and `exec`s the
+         //   command — only the pipes are opened here. The shell's own options
+         //   and functions (`SHELLOPTS`, `BASHOPTS`, `BASH_FUNC_*`) and the
+         //   launcher's own names (`BOOTGLY_L_*`) stay out
+         $exhausted = $mapped > 0 && $exhaust($reason);
+         $shell = $inherited === null || $exhausted ? self::probe() : [];
+         if ($shell !== []) {
+            $path = getenv('PATH');
+            $launcher = [];
+            foreach ($environment as $name => $value) {
+               if (in_array($name, ['SHELLOPTS', 'BASHOPTS'], true) === false && str_starts_with($name, 'BASH_FUNC_') === false && str_starts_with($name, 'BOOTGLY_L_') === false) {
+                  $launcher[$name] = $value;
+               }
+            }
+
+            $Pipes = [];
+            error_clear_last();
+            $process = @proc_open(
+               [...$shell, '-c', self::LAUNCHER, 'sh', is_string($path) ? $path : '/bin:/usr/bin', ...$this->command],
+               $standard,
+               $Pipes,
+               $this->directory,
+               $launcher
+            );
+            $reason = is_resource($process) ? '' : (error_get_last()['message'] ?? '');
          }
       }
-      // ! PHP's reason (a missing program or directory, a descriptor limit…),
-      //   in the English of the C locale or in the one set (`EMFILE`: 24) —
-      //   at its end, as the system-wide `ENFILE` text extends it
-      $reason = is_resource($process) ? '' : (error_get_last()['message'] ?? '');
-      $translated = function_exists('posix_strerror') ? posix_strerror(24) : '';
-      $exhausted = static fn (string $reason): bool => str_ends_with(rtrim($reason, '.'), 'Too many open files')
-         || ($translated !== '' && str_ends_with(rtrim($reason, '.'), $translated));
-      // ? Out of descriptors for the mapping (no raise made room): the
-      //   inherited ones are closed in the child instead, by a shell that
-      //   `exec`s the command — only the pipes are opened here. The program is
-      //   found on the parent's `PATH`, as a direct start finds it; the
-      //   shell's own options (`SHELLOPTS`, `BASHOPTS`) stay out
-      $shell = $mapped > 0 && $exhausted($reason) ? self::probe() : [];
-      if ($shell !== []) {
-         $command = $this->command;
-         $command[0] = self::locate($command[0]);
-         $launcher = $environment;
-         unset($launcher['SHELLOPTS'], $launcher['BASHOPTS']);
-
-         $Pipes = [];
-         error_clear_last();
-         $process = @proc_open(
-            [...$shell, '-c', self::LAUNCHER, 'sh', (string) $mapped, ...$inherited, ...$command],
-            $standard,
-            $Pipes,
-            $this->directory,
-            $launcher
-         );
-         $reason = is_resource($process) ? '' : (error_get_last()['message'] ?? '');
+      finally {
+         if (is_string($messages)) {
+            setlocale(LC_MESSAGES, $messages);
+         }
       }
       if (is_resource($process) === false) {
+         $full = $exhaust($reason);
          $reason = $reason === '' ? '.' : ": {$reason}";
          // ? Out of descriptors even so: with the launcher, no room was left
          //   for the pipes; without it (no shell closes descriptors past 9),
          //   each one mapped takes one more in the parent for the start
-         if ($shell !== [] && $exhausted($reason)) {
+         if ($inherited === null && $shell === []) {
+            $reason = ': the descriptors it would inherit cannot be listed here (`/proc/self/fd`, `/dev/fd` — `open_basedir`?) and no shell can close them in the child.';
+         }
+         else if ($shell !== [] && $full) {
             $reason .= ' (no room is left for its pipes — raise the open-files limit).';
          }
-         else if ($mapped > 0 && $exhausted($reason)) {
+         else if ($mapped > 0 && $full) {
             // ! "hard" only when the hard limit capped the raise and the
             //   soft one had room for the pipes (3 × 2) before it
             $scope = $raised && $capped && $soft - $mapped - 3 >= 6 ? 'hard ' : '';
@@ -581,18 +632,19 @@ final class Client extends Transport
    /**
     * The parent's descriptors above 2 a child would inherit: on Linux the
     * open ones without close-on-exec (`/proc/self/fdinfo`), elsewhere every
-    * open one (`/dev/fd`); none when neither can be read.
+    * open one (`/dev/fd`); null when neither can be read (no such listing,
+    * or one `open_basedir` hides).
     *
-    * @return array<int,int>
+    * @return null|array<int,int>
     */
-   private static function enumerate (): array
+   private static function enumerate (): null|array
    {
       // !
-      $linux = is_dir('/proc/self/fdinfo');
+      $linux = @is_dir('/proc/self/fdinfo');
       $Entries = @scandir($linux ? '/proc/self/fd' : '/dev/fd');
       // ?
       if ($Entries === false) {
-         return [];
+         return null;
       }
 
       // @@
@@ -639,10 +691,11 @@ final class Client extends Transport
       $settled = true;
 
       // @@ Nothing opened here or there: stderr closed, no command to find,
-      //    fd 10 closed twice (the second time, one that is not open)
+      //    fd 10 closed twice (the second time, one that is not open, through
+      //    `exec --` as the launcher calls it — dash rejects both)
       foreach ([['/bin/sh'], ['/bin/bash', '--posix']] as $shell) {
          $Pipes = [];
-         $process = @proc_open([...$shell, '-c', 'exec 2>&-; exec 10<&-; exec 10<&-', 'sh'], [], $Pipes, null, ['PATH' => '/nonexistent']);
+         $process = @proc_open([...$shell, '-c', 'exec 2>&-; exec 10<&-; exec -- 10<&-', 'sh'], [], $Pipes, null, ['PATH' => '/nonexistent']);
          if (is_resource($process) === false) {
             $settled = false;
 
@@ -660,31 +713,6 @@ final class Client extends Transport
 
       // :
       return [];
-   }
-
-   /**
-    * The file a program name runs, found on the parent's `PATH` as
-    * `posix_spawnp()` finds it; the name itself when it holds a `/` or no
-    * executable file matches.
-    */
-   private static function locate (string $program): string
-   {
-      // ? A path already
-      if ($program === '' || str_contains($program, '/')) {
-         return $program;
-      }
-
-      // @@
-      $path = getenv('PATH');
-      foreach (explode(':', is_string($path) ? $path : '/bin:/usr/bin') as $directory) {
-         $file = $directory === '' ? $program : "{$directory}/{$program}";
-         if (@is_file($file) && @is_executable($file)) {
-            return $directory === '' ? "./{$program}" : $file;
-         }
-      }
-
-      // :
-      return $program;
    }
 
    /**

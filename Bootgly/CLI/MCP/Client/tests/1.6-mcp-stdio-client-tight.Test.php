@@ -95,19 +95,35 @@ return new Test(
             . json_encode($Run['optioned'] ?? null) . ')'
       );
       yield assert(
+         assertion: is_array($Run) && is_string($Run['functioned'] ?? null) && ctype_digit($Run['functioned']),
+         description: 'shell functions given for the server (BASH_FUNC_test%%) do not stop the launcher ('
+            . json_encode($Run['functioned'] ?? null) . ')'
+      );
+      yield assert(
+         assertion: is_array($Run) && ($Run['kept'] ?? null) === 'given',
+         description: "a variable named like one of the launcher's own reaches the server as given ("
+            . json_encode($Run['kept'] ?? null) . ')'
+      );
+      yield assert(
+         assertion: is_array($Run) && ($Run['relative'] ?? null) === 'system',
+         description: "a relative PATH entry is read from the child's directory, as posix_spawnp reads it ("
+            . json_encode($Run['relative'] ?? null) . ')'
+      );
+      yield assert(
          assertion: is_array($Run) && is_array($Run['missing'] ?? null)
             && str_contains((string) $Run['missing'][0], 'Failure')
             && str_contains((string) $Run['missing'][1], 'the server process exited'),
          description: 'a program that does not exist fails the call as the server exiting (' . json_encode($Run['missing'] ?? null) . ')'
       );
 
-      // @ The error in another language (`strerror` follows the locale set)
-      $Run = $run(20, 'pt_BR.UTF-8,de_DE.UTF-8,fr_FR.UTF-8,es_ES.UTF-8,it_IT.UTF-8,de_DE,fr_FR');
+      // @ The error in another language (`strerror` follows the locale set), with no
+      //   `posix_strerror()` to tell the client how this one words it
+      $Run = $run(20, 'pt_BR.UTF-8,de_DE.UTF-8,fr_FR.UTF-8,es_ES.UTF-8,it_IT.UTF-8,de_DE,fr_FR', ['-d', 'disable_functions=posix_strerror']);
       $locale = is_array($Run) ? ($Run['locale'] ?? '') : '';
       yield assert(
-         assertion: $locale === ''
-            || (is_string($Run['pid'] ?? null) && ctype_digit($Run['pid'])),
-         description: "under a translated locale the start still finds room (locale: "
+         assertion: is_array($Run) && ($locale === ''
+            || (is_string($Run['pid'] ?? null) && ctype_digit($Run['pid']))),
+         description: "under a translated locale, without posix_strerror, the start still finds room (locale: "
             . ($locale === '' ? 'none installed — not exercised' : $locale) . ', '
             . json_encode([$Run['pid'] ?? null, $Run['failure'] ?? null]) . ')'
       );
@@ -118,6 +134,19 @@ return new Test(
          assertion: is_array($Run) && is_string($Run['pid'] ?? null) && ctype_digit($Run['pid']),
          description: 'under open_basedir the server starts ('
             . json_encode([$Run['pid'] ?? null, $Run['failure'] ?? null]) . ')'
+      );
+
+      // @ Under an `open_basedir` that hides `/proc` and `/dev`: the descriptors cannot be listed,
+      //   so the launcher closes them in the child all the same
+      $Run = $run(20, '', ['-d', 'open_basedir=' . dirname(__DIR__, 5)], 'blind');
+      yield assert(
+         assertion: is_array($Run)
+            && is_string($Run['pid'] ?? null) && ctype_digit($Run['pid'])
+            && is_array($Run['held'] ?? null) && is_array($Run['mine'] ?? null)
+            && count($Run['mine']) === 2
+            && array_intersect($Run['mine'], $Run['held']) === [],
+         description: "where the descriptors cannot be listed, the parent's still never reach the server ("
+            . json_encode([$Run['pid'] ?? null, $Run['failure'] ?? null, $Run['mine'] ?? null, $Run['held'] ?? null]) . ')'
       );
 
       // @ No room for the pipes either
