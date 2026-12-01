@@ -166,10 +166,14 @@ return new Test(
             $pipes,
             BOOTGLY_WORKING_DIR
          );
+         // ! The verdict is the last line of stdout; stderr (a run trace the
+         //   environment turns on, a warning) is evidence only
          $output = '';
+         $errors = '';
          if (is_resource($process)) {
             /** @var array<int,resource> $pipes */
-            $output = (string) stream_get_contents($pipes[1]) . (string) stream_get_contents($pipes[2]);
+            $output = (string) stream_get_contents($pipes[1]);
+            $errors = (string) stream_get_contents($pipes[2]);
             fclose($pipes[1]);
             fclose($pipes[2]);
             proc_close($process);
@@ -187,7 +191,7 @@ return new Test(
          else {
             yield assert(
                assertion: $child === [true, true, 0, null],
-               description: 'with opcache.jit=disable at startup, a `JIT: false` suite runs and passes without an error: ' . json_encode($child ?? $output)
+               description: 'with opcache.jit=disable at startup, a `JIT: false` suite runs and passes without an error: ' . json_encode($child ?? "{$output}{$errors}")
             );
          }
 
