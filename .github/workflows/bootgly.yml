@@ -13,8 +13,9 @@ on:
       - 'main'
     paths-ignore:
       - '**/README.md'
-  # ! A release runs the coverage jobs only (the matrix ran on the push of the
-  #   tagged commit): the tree gate on the tag, its clover attached to the release.
+  # ! A release runs the coverage jobs only (the matrix ran on the candidate; the
+  #   version-bump commit the tag points at is pushed with `[skip ci]`): the tree
+  #   gate on the tag, its clover attached to the release.
   release:
     types: [published]
   # ! The distro, Sury and Remi packages the container cells install move
