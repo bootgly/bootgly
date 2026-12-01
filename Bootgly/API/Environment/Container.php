@@ -39,7 +39,8 @@ class Container
     * writes into a mounted `projects/`, the wording of the `kit` refusal —
     * and every one of those moves toward LESS privilege when armed: arming
     * it from outside costs privilege, and disarming it would need both the
-    * variable erased and no marker present. It is never a security verdict
+    * variable erased and no marker present — or none visible: a marker an
+    * `open_basedir` hides counts as absent. It is never a security verdict
     * on its own — a canary must not read the variable (see the docker-context
     * fixtures of the Environment suite).
     *
@@ -54,9 +55,9 @@ class Container
          return true;
       }
 
-      // @ The runtime's marker files
+      // @ The runtime's marker files (one an `open_basedir` hides counts as absent, as under containerd)
       foreach ($markers as $marker) {
-         if (file_exists($marker) === true) {
+         if (@file_exists($marker) === true) {
             return true;
          }
       }

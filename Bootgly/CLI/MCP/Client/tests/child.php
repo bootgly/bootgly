@@ -25,7 +25,13 @@
  * `sampling/createMessage`, then returns both answers), `slow` (`ms`
  * milliseconds, then answers), `die` (exits mid-call), `bye` (answers, then exits), `cancels` (the
  * `requestId`s cancelled so far), `env` (the variable `name`, or `(unset)`),
- * `size` (the length of `data`), `pid`, `cwd`; any other name returns its
+ * `size` (the length of `data`), `pid`, `cwd`, `endless` (200 KB of one line
+ * that never ends, then 30 seconds of silence), `exact` (an answer line of exactly
+ * `bytes` bytes, ended by `\r\n` when `crlf`, its `\n` 100 ms late when `split`), `twice` (two lines of `bytes` bytes, then
+ * the answer, in one write; a server `ping` first when `ping`), `calls` (the tool names called
+ * so far), `answered` (the ids of the client's answers read so far), `stall` (answers, then
+ * reads nothing for `ms` milliseconds and writes `bytes` bytes of a line that never ends);
+ * any other name returns its
  * arguments. Every answer is preceded by a progress notification.
  */
 
@@ -37,6 +43,8 @@ $out = static function (array $message): void {
    fflush(STDOUT);
 };
 $cancels = [];
+$calls = [];
+$answered = [];
 
 // ? Misbehaviours before anything is read
 if ($has('flood')) {
@@ -49,7 +57,13 @@ if ($has('stubborn') && function_exists('pcntl_signal')) {
 // @@ One message per line
 while (($line = fgets(STDIN)) !== false) {
    $message = json_decode($line, associative: true);
-   if (is_array($message) === false || isset($message['method']) === false) {
+   if (is_array($message) === false) {
+      continue;
+   }
+   // ? An answer of the client's (to a server request)
+   if (isset($message['method']) === false) {
+      $answered[] = $message['id'] ?? null;
+
       continue;
    }
    $method = $message['method'];
@@ -91,6 +105,7 @@ while (($line = fgets(STDIN)) !== false) {
       case 'tools/call':
          $name = $params['name'] ?? '';
          $arguments = $params['arguments'] ?? [];
+         $calls[] = $name;
          $out(['jsonrpc' => '2.0', 'method' => 'notifications/progress', 'params' => ['progressToken' => 1, 'progress' => 0]]);
 
          switch ($name) {
@@ -149,6 +164,49 @@ while (($line = fgets(STDIN)) !== false) {
             case 'cwd':
                $text = (string) getcwd();
                break;
+            case 'exact':
+               // (the whole answer line padded to `bytes`, its line break excluded)
+               $answer = ['jsonrpc' => '2.0', 'id' => $id, 'result' => ['content' => [['type' => 'text', 'text' => '']]]];
+               $pad = (int) ($arguments['bytes'] ?? 0) - strlen(json_encode($answer, JSON_UNESCAPED_SLASHES));
+               $answer['result']['content'][0]['text'] = str_repeat('y', max(0, $pad));
+               $line = json_encode($answer, JSON_UNESCAPED_SLASHES);
+               // ? `split`: the `\r` with the line, its `\n` 100 ms later
+               if (empty($arguments['crlf']) === false && empty($arguments['split']) === false) {
+                  fwrite(STDOUT, "{$line}\r");
+                  fflush(STDOUT);
+                  usleep(100_000);
+                  fwrite(STDOUT, "\n");
+               }
+               else {
+                  fwrite(STDOUT, $line . (empty($arguments['crlf']) ? "\n" : "\r\n"));
+               }
+               fflush(STDOUT);
+               continue 3;
+            case 'twice':
+               // (one write under PIPE_BUF, so the client reads the three lines at once)
+               $long = str_repeat('z', (int) ($arguments['bytes'] ?? 0));
+               $answer = ['jsonrpc' => '2.0', 'id' => $id, 'result' => ['content' => [['type' => 'text', 'text' => 'twice']]]];
+               $ping = empty($arguments['ping']) ? '' : '{"jsonrpc":"2.0","id":"srv-9","method":"ping"}' . "\n";
+               fwrite(STDOUT, "{$ping}{$long}\n{$long}\n" . json_encode($answer, JSON_UNESCAPED_SLASHES) . "\n");
+               fflush(STDOUT);
+               continue 3;
+            case 'calls':
+               $text = json_encode($calls);
+               break;
+            case 'answered':
+               $text = json_encode($answered);
+               break;
+            case 'stall':
+               $out(['jsonrpc' => '2.0', 'id' => $id, 'result' => ['content' => [['type' => 'text', 'text' => 'stall']]]]);
+               usleep((int) ($arguments['ms'] ?? 0) * 1000);
+               fwrite(STDOUT, str_repeat('s', (int) ($arguments['bytes'] ?? 0)));
+               fflush(STDOUT);
+               continue 3;
+            case 'endless':
+               fwrite(STDOUT, str_repeat('x', 204_800));
+               fflush(STDOUT);
+               sleep(30);
+               exit(0);
             default:
                $text = json_encode($arguments, JSON_UNESCAPED_SLASHES);
          }

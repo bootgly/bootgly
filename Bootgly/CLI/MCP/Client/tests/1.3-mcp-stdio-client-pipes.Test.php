@@ -13,6 +13,7 @@ namespace Bootgly\CLI\MCP\Client;
 
 use const PHP_BINARY;
 use function assert;
+use function hrtime;
 use function json_decode;
 use function json_encode;
 use function str_contains;
@@ -154,6 +155,141 @@ return new Test(
          assertion: $Failure instanceof Failure && $Failure->kind === Kinds::Protocol
             && ($result['content'][0]['text'] ?? null) === '{"small":1}',
          description: 'an answer line past the bound fails its request; the next is read cleanly'
+      );
+      $Client->close();
+
+      // @ A whole line past the bound in one read: the answer (~3 KB) leaves the child in one write
+      $Transport = new Client([PHP_BINARY, $child, 'legacy'], timeout: 10, line: 1024);
+      $Client = new MCP_Client($Transport, 'App', '1');
+      $Failure = null;
+      try {
+         $Client->call('echo', ['big' => str_repeat('x', 3_000)]);
+      }
+      catch (Throwable $Throwable) {
+         $Failure = $Throwable;
+      }
+      $result = $Client->call('echo', ['small' => 1]);
+      yield assert(
+         assertion: $Failure instanceof Failure && $Failure->kind === Kinds::Protocol
+            && ($result['content'][0]['text'] ?? null) === '{"small":1}',
+         description: 'a whole answer line past the bound, read at once, fails its request; the next is read cleanly'
+      );
+      $Client->close();
+
+      // @ A line past the bound that never ends: the request fails at once, never at the deadline
+      $Transport = new Client([PHP_BINARY, $child, 'legacy'], timeout: 10, line: 1024);
+      $Client = new MCP_Client($Transport, 'App', '1');
+      $Failure = null;
+      $started = hrtime(true);
+      try {
+         $Client->call('endless', []);
+      }
+      catch (Throwable $Throwable) {
+         $Failure = $Throwable;
+      }
+      $elapsed = (hrtime(true) - $started) / 1e9;
+      yield assert(
+         assertion: $Failure instanceof Failure && $Failure->kind === Kinds::Protocol && $elapsed < 5,
+         description: 'a partial answer line past the bound fails its request before the deadline'
+      );
+      $Client->close();
+
+      // @ Lines at the bound, ended by `\n` or `\r\n`, are read; past it, the rest of the line is skipped unreported
+      $reports = [];
+      $Transport = new Client([PHP_BINARY, $child, 'legacy'], timeout: 10, line: 1024, Reporter: static function (Failure $Failure) use (&$reports): void {
+         $reports[] = $Failure->getMessage();
+      });
+      $Client = new MCP_Client($Transport, 'App', '1');
+      $LF = $Client->call('exact', ['bytes' => 1024]);
+      $CRLF = $Client->call('exact', ['bytes' => 1024, 'crlf' => true]);
+      $Failure = null;
+      try {
+         // (past one read of 64 KiB: the bound trips on the partial line, the rest is skipped)
+         $Client->call('exact', ['bytes' => 70_000]);
+      }
+      catch (Throwable $Throwable) {
+         $Failure = $Throwable;
+      }
+      $result = $Client->call('echo', ['small' => 1]);
+      yield assert(
+         assertion: strlen($LF['content'][0]['text'] ?? '') > 900 && strlen($CRLF['content'][0]['text'] ?? '') > 900
+            && $Failure instanceof Failure && $Failure->kind === Kinds::Protocol
+            && ($result['content'][0]['text'] ?? null) === '{"small":1}' && $reports === [],
+         description: 'a line of exactly the bound is read, with `\n` or `\r\n`; the rest of a line past it is skipped unreported (reports: ' . json_encode($reports) . ')'
+      );
+      $Client->close();
+
+      // @ A refused line still buffered fails the next request before it is written: the server never runs it
+      $Transport = new Client([PHP_BINARY, $child, 'legacy'], timeout: 10, line: 1024);
+      $Client = new MCP_Client($Transport, 'App', '1');
+      $Failures = [];
+      foreach (['twice', 'echo'] as $name) {
+         try {
+            $Client->call($name, ['bytes' => 1500]);
+         }
+         catch (Failure $Failure) {
+            $Failures[] = $Failure->kind;
+         }
+      }
+      $result = $Client->call('calls');
+      yield assert(
+         assertion: $Failures === [Kinds::Protocol, Kinds::Protocol]
+            && ($result['content'][0]['text'] ?? null) === '["twice","calls"]',
+         description: 'a request failed before it was written never reaches the server (it got ' . ($result['content'][0]['text'] ?? '?') . ')'
+      );
+      $Client->close();
+
+      // @ The same with a server ping first: its answer, queued before the cut request, still goes out
+      $Transport = new Client([PHP_BINARY, $child, 'legacy'], timeout: 10, line: 1024);
+      $Client = new MCP_Client($Transport, 'App', '1');
+      $Failures = [];
+      foreach (['twice', 'echo'] as $name) {
+         try {
+            $Client->call($name, ['bytes' => 1500, 'ping' => true]);
+         }
+         catch (Failure $Failure) {
+            $Failures[] = $Failure->kind;
+         }
+      }
+      $calls = $Client->call('calls');
+      $answered = $Client->call('answered');
+      yield assert(
+         assertion: $Failures === [Kinds::Protocol, Kinds::Protocol]
+            && ($calls['content'][0]['text'] ?? null) === '["twice","calls"]'
+            && ($answered['content'][0]['text'] ?? null) === '["srv-9"]',
+         description: 'the cut request is the only one withheld: the ping answer queued before it reaches the server (calls '
+            . ($calls['content'][0]['text'] ?? '?') . ', answered ' . ($answered['content'][0]['text'] ?? '?') . ')'
+      );
+      $Client->close();
+
+      // @ A request partly written when a line past the bound arrives: the process is replaced, so it never runs
+      $Transport = new Client([PHP_BINARY, $child, 'legacy'], timeout: 10, line: 1024);
+      $Client = new MCP_Client($Transport, 'App', '1');
+      $Client->call('stall', ['ms' => 300, 'bytes' => 5_000]);
+      $pid = $Transport->pid;
+      $Failure = null;
+      try {
+         // (300 KB: more than the pipe takes while the child reads nothing)
+         $Client->call('size', ['data' => str_repeat('d', 300_000)]);
+      }
+      catch (Throwable $Throwable) {
+         $Failure = $Throwable;
+      }
+      $calls = $Client->call('calls');
+      yield assert(
+         assertion: $Failure instanceof Failure && $Failure->kind === Kinds::Protocol
+            && $Transport->pid !== $pid && ($calls['content'][0]['text'] ?? null) === '["calls"]',
+         description: 'a partly written request is never run: a new process answers next (calls ' . ($calls['content'][0]['text'] ?? '?') . ')'
+      );
+      $Client->close();
+
+      // @ A last `\r` waits for its `\n`: a line of the bound split there is read whole
+      $Transport = new Client([PHP_BINARY, $child, 'legacy'], timeout: 10, line: 1024);
+      $Client = new MCP_Client($Transport, 'App', '1');
+      $result = $Client->call('exact', ['bytes' => 1024, 'crlf' => true, 'split' => true]);
+      yield assert(
+         assertion: strlen($result['content'][0]['text'] ?? '') > 900,
+         description: 'a line of the bound whose `\r\n` arrives split is read'
       );
       $Client->close();
    }

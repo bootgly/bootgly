@@ -177,7 +177,7 @@ final class Client extends Transport
    public private(set) bool $inherit;
    /** Seconds one request waits for its answer. */
    public private(set) int|float $timeout;
-   /** The longest line read from the child, in bytes (newline excluded). */
+   /** The longest line read from the child, in bytes (its `\n` or `\r\n` excluded). */
    public private(set) int $line;
 
    // * Data
@@ -334,11 +334,26 @@ final class Client extends Transport
       // @@
       while (true) {
          // @@ The whole lines read so far
-         while (($line = $this->next()) !== null) {
-            $Reply = $this->handle($line, $Exchange, $stateless);
-            if ($Reply !== null) {
-               return $Reply;
+         try {
+            while (($line = $this->next()) !== null) {
+               $Reply = $this->handle($line, $Exchange, $stateless);
+               if ($Reply !== null) {
+                  return $Reply;
+               }
             }
+         }
+         catch (Failure $Failure) {
+            // ? A line refused before this message was written: the server never gets it
+            $length = strlen($Exchange->message) + 1;
+            if ($end >= $length) {
+               $this->queue = substr($this->queue, 0, $end - $length) . substr($this->queue, $end);
+            }
+            // ? Partly written: only a new process keeps it from running
+            else if ($end > 0) {
+               $this->discard();
+            }
+
+            throw $Failure;
          }
          // ?: A notification is done once written
          if ($Exchange->id === null && $end <= 0) {
@@ -428,13 +443,6 @@ final class Client extends Transport
                throw new Failure(Kinds::Transport, 'MCP stdio client: the server process exited.');
             }
             $this->buffer .= $chunk;
-            // ? A line past the bound: drop it, fail the request
-            if (strpos($this->buffer, "\n") === false && strlen($this->buffer) > $this->line) {
-               $this->buffer = '';
-               $this->overflow = true;
-
-               throw new Failure(Kinds::Protocol, "MCP stdio client: the server wrote a line longer than {$this->line} bytes.");
-            }
          }
       }
    }
@@ -802,6 +810,9 @@ final class Client extends Transport
    /**
     * The next whole line read from stdout (its line break removed), the rest
     * of an overlong line skipped; null when none is whole yet.
+    *
+    * @throws Failure `Protocol` when a line runs past the `line` bound, whole
+    *         or still partial; that line is dropped.
     */
    private function next (): null|string
    {
@@ -811,6 +822,13 @@ final class Client extends Transport
          if ($position === false) {
             if ($this->overflow) {
                $this->buffer = '';
+            }
+            // ? A partial line past the bound (a last `\r` awaits its `\n`): drop it and the rest of it, fail the request
+            else if (strlen($this->buffer) > $this->line + (str_ends_with($this->buffer, "\r") ? 1 : 0)) {
+               $this->buffer = '';
+               $this->overflow = true;
+
+               throw new Failure(Kinds::Protocol, "MCP stdio client: the server wrote a line longer than {$this->line} bytes.");
             }
 
             return null;
@@ -823,9 +841,17 @@ final class Client extends Transport
 
             continue;
          }
+         // ! The line without a `\r` before its `\n`, measured as the server measures it
+         if (substr($line, -1) === "\r") {
+            $line = substr($line, 0, -1);
+         }
+         // ? A whole line past the bound (it arrived in one read): drop it, fail the request
+         if (strlen($line) > $this->line) {
+            throw new Failure(Kinds::Protocol, "MCP stdio client: the server wrote a line longer than {$this->line} bytes.");
+         }
 
          // :
-         return substr($line, -1) === "\r" ? substr($line, 0, -1) : $line;
+         return $line;
       }
    }
 

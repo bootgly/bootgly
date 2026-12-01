@@ -65,16 +65,21 @@ return new Test(
 
             return [$Source, (string) stream_socket_get_name($Source, false)];
          };
-         /** Send datagrams from one source, then run ONE readiness turn. */
+         /** Send each datagram from one source, wait until the server socket holds it, then run ONE readiness turn. */
          $Turn = static function ($Source, array $payloads) use ($Socket, $target, $Connections): void {
             foreach ($payloads as $payload) {
                stream_socket_sendto($Source, $payload, 0, $target);
-            }
-            usleep(20_000);
-            $read = [$Socket];
-            $write = null;
-            $except = null;
-            if (@stream_select($read, $write, $except, 0, 200_000) === 1) {
+               // @@ Loopback delivery can lag on a loaded runner, and a SIGALRM interrupts the wait
+               $deadline = hrtime(true) + 5_000_000_000;
+               do {
+                  $read = [$Socket];
+                  $write = null;
+                  $except = null;
+                  $ready = @stream_select($read, $write, $except, 0, 200_000);
+               } while ($ready !== 1 && hrtime(true) < $deadline);
+               if ($ready !== 1) {
+                  throw new RuntimeException("The datagram {$payload} never reached the server socket.");
+               }
                $Connections->Router->reading($Socket);
             }
          };

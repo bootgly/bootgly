@@ -39,6 +39,7 @@ use function strrpos;
 use function substr;
 use function unpack;
 use Fiber;
+use RuntimeException;
 
 use Bootgly\ABI\Data\DNS;
 use Bootgly\ABI\Data\DNS\Message;
@@ -55,12 +56,29 @@ return new Test(
    description: 'DNS_Client_CLI TCP leg: an answer in quick pieces never trips the stall guard; a parked one waits on the reactor',
    test: function () {
       // ! An in-process nameserver: UDP answers TC, TCP answers in 24 pieces — one per wake
-      $UDP = stream_socket_server('udp://127.0.0.1:0', $code, $message, STREAM_SERVER_BIND);
-      assert(is_resource($UDP));
-      $local = (string) stream_socket_get_name($UDP, false);
-      $port = (int) substr($local, (int) strrpos($local, ':') + 1);
-      $TCP = stream_socket_server("tcp://127.0.0.1:{$port}", $code, $message);
-      assert(is_resource($TCP));
+      //   UDP first (port 0), then TCP on the same port — a few tries if another process holds it
+      $UDP = false;
+      $TCP = false;
+      $port = 0;
+      // @@
+      for ($attempt = 0; $attempt < 8 && $TCP === false; $attempt++) {
+         if (is_resource($UDP)) {
+            fclose($UDP);
+         }
+         $UDP = stream_socket_server('udp://127.0.0.1:0', $code, $message, STREAM_SERVER_BIND);
+         assert(is_resource($UDP));
+         $local = (string) stream_socket_get_name($UDP, false);
+         $port = (int) substr($local, (int) strrpos($local, ':') + 1);
+         $TCP = @stream_socket_server("tcp://127.0.0.1:{$port}", $code, $message);
+      }
+      // ? Every try taken: let go of the UDP socket and fail loud, naming the TCP bind
+      if ($TCP === false) {
+         if (is_resource($UDP)) {
+            fclose($UDP);
+         }
+
+         throw new RuntimeException("No free UDP+TCP port pair in 8 tries: {$message}");
+      }
       stream_set_blocking($TCP, false);
 
       $Peer = null;

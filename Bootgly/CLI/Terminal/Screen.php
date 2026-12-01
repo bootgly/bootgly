@@ -122,7 +122,7 @@ class Screen
 
       $binary = null;
       foreach (self::TPUT_BINARIES as $candidate) {
-         if (is_executable($candidate)) {
+         if (@is_executable($candidate)) {
             $binary = $candidate;
             break;
          }

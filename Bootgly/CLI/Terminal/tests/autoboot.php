@@ -43,5 +43,7 @@ return new Suite(
       '15.1-terminal-prompting',
       '6.3-input-reading-restore',
       '15.2-terminal-prompting-plain',
+      // # TERM-16: the tput probe under an open_basedir that hides it
+      '11.4-screen-probe-confined',
    ]
 );
