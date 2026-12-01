@@ -38,6 +38,7 @@ return new Test(
       // ! Save the runner's global state — the probe records into the same collector
       $exitOnFailure = Suite::$exitOnFailure;
       $quiet = Suite::$quiet;
+      $assertions = Assertions::$count;
       $saved = [
          Results::$enabled, Results::$cases, Results::$suitesTotal, Results::$suitesFailed,
          Results::$suitesSkipped, Results::$suitesPassed, Results::$assertions, Results::$durationMs,
@@ -119,6 +120,7 @@ return new Test(
          // ! Restore
          Suite::$exitOnFailure = $exitOnFailure;
          Suite::$quiet = $quiet;
+         Assertions::$count = $assertions;
          [
             Results::$enabled, Results::$cases, Results::$suitesTotal, Results::$suitesFailed,
             Results::$suitesSkipped, Results::$suitesPassed, Results::$assertions, Results::$durationMs,

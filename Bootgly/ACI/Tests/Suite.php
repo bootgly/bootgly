@@ -62,9 +62,12 @@ class Suite
    /**
     * Whether this Suite's cases run under the JIT. `false` makes the runner set
     * `opcache.jit=0` for this Suite alone and put the previous value back after
-    * it — for a Suite an engine defect crashes under the JIT. A JIT that cannot
-    * change at runtime (disabled at startup, no JIT buffer) is left as it is,
-    * without an error: the Suite then runs as the whole process does.
+    * it — for a Suite an engine defect crashes under the JIT. It reaches the
+    * code first compiled while the Suite runs (its cases and what they load);
+    * code the process compiled before (classes earlier suites loaded, this
+    * Suite's own `autoboot.php`) keeps its JIT. A JIT that cannot change at
+    * runtime (disabled at startup, no JIT buffer) is left as it is, without an
+    * error: the Suite then runs as the whole process does.
     */
    public bool $JIT;
    // exit

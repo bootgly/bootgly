@@ -74,6 +74,7 @@ return new Test(
          $now = microtime(true);
          usleep((int) ((ceil($now) - $now) * 1_000_000) + 50_000);
          $Driver->store("{$prefix}edge", 'v', 1, ['edge']);
+         $Driver->store("{$prefix}floor", 'v', 1, ['floor']);
          $Driver->store("{$prefix}late", 'v', 600, ['late']);
          $Driver->store("{$prefix}brief2", 'v', 1, ['late']);
 
@@ -84,6 +85,13 @@ return new Test(
          yield assert(
             assertion: $remain >= 1 && $remain <= 5,
             description: "an index in its last second keeps a finite lifetime (remain {$remain})"
+         );
+         // @ ... even when the member that joins it is already gone (TTL -1)
+         $Driver->store("{$prefix}dead", 'v', -1, ['floor']);
+         $remain = $Driver->remain("{$prefix}@tag:floor");
+         yield assert(
+            assertion: $remain >= 1 && $remain <= 2,
+            description: "an index in its last second joined by an expired member stays finite (remain {$remain})"
          );
 
          // @ invalidate() reaches the long-lived member after the short one expired

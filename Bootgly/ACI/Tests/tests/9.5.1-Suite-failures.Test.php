@@ -38,6 +38,7 @@ return new Test(
       // ! Save the runner's global state — the probe runs failing cases
       $exitOnFailure = Suite::$exitOnFailure;
       $quiet = Suite::$quiet;
+      $assertions = Assertions::$count;
       $enabled = Results::$enabled;
 
       try {
@@ -121,6 +122,7 @@ return new Test(
          // ! Restore
          Suite::$exitOnFailure = $exitOnFailure;
          Suite::$quiet = $quiet;
+         Assertions::$count = $assertions;
          Results::$enabled = $enabled;
          array_map('unlink', glob("{$directory}/*.Test.php") ?: []);
          @rmdir($directory);

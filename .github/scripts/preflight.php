@@ -50,7 +50,11 @@ if (defined('PASSWORD_ARGON2ID') === false) {
 
 // ? APCu: a cell that declares it (BOOTGLY_CI_APCU=1) runs the APCu Cache
 //   specs, which skip silently without ext-apcu and apc.enable_cli
-if ((string) getenv('BOOTGLY_CI_APCU') === '1') {
+$APCu = (string) getenv('BOOTGLY_CI_APCU');
+if (in_array($APCu, ['', '0', '1'], true) === false) {
+   $failures[] = "BOOTGLY_CI_APCU is '{$APCu}', not 0 or 1";
+}
+else if ($APCu === '1') {
    if (extension_loaded('apcu') === false) {
       $failures[] = 'ext-apcu is not loaded (BOOTGLY_CI_APCU=1)';
    }

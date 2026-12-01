@@ -75,6 +75,7 @@ use function json_decode;
 use function json_encode;
 use function ltrim;
 use function max;
+use function mb_scrub;
 use function mb_strlen;
 use function microtime;
 use function min;
@@ -125,7 +126,9 @@ use Throwable;
 use const Bootgly\ABI\BOOTSTRAP_FILENAME;
 use const Bootgly\CLI;
 use Bootgly\ABI\Code\__String;
+use Bootgly\ABI\Code\__String\Controls;
 use Bootgly\ABI\Code\__String\Escapeable\Text\Formattable;
+use Bootgly\ABI\Templates\Template\Escaped;
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Tests;
 use Bootgly\ACI\Tests\Assertion;
@@ -1626,27 +1629,37 @@ class TestCommand extends Command
          $autoBoot = $Suite->autoBoot ?? false;
          if ($autoBoot instanceof Closure) {
             $runner = getmypid();
-            $autoBoot($Suite);
-            // ? A Suite that expects cases but whose autoBoot ran none of them
-            //   — a harness that never connected, a command chain that broke
-            //   off — is a failure, never a green suite with nothing in it
-            if ($Suite->vacant && getmypid() === $runner) {
-               $Suite->case = 0;
-               $Suite->abort(new RuntimeException(
-                  "The autoBoot of \"{$Suite->name}\" returned without running or recording any of its cases."
-               ));
+            try {
+               $autoBoot($Suite);
+
+               // ? A Suite that expects cases but whose autoBoot ran none of them
+               //   — a harness that never connected, a command chain that broke
+               //   off — is a failure, never a green suite with nothing in it
+               if ($Suite->vacant && getmypid() === $runner) {
+                  $Suite->case = 0;
+                  $Suite->abort(new RuntimeException(
+                     "The autoBoot of \"{$Suite->name}\" returned without running or recording any of its cases."
+                  ));
+               }
             }
-            // ? An autoBoot that muted the Display (a live E2E boot) ran its
-            //   cases unseen: name each failed one where the list shows it
-            if (
-               $Suite->failed > 0
-               && Display::$segments === Display::NONE && $segments !== Display::NONE
-               && Results::$enabled === false && Suite::$quiet === false
-            ) {
-               Display::$segments = $segments;
-               // @@
-               foreach ($Suite->failures as $failure) {
-                  $Suite->Logger->log(debug: "\033[0;30;41m FAIL \033[0m {$failure}" . PHP_EOL);
+            finally {
+               // ? An autoBoot that muted the Display (a live E2E boot) ran its
+               //   cases unseen: name each failure where the list shows it —
+               //   a failed case or a vacant run, whether it returned or threw,
+               //   never from a forked worker
+               if (
+                  getmypid() === $runner
+                  && $Suite->failed > 0
+                  && Display::$segments === Display::NONE && $segments !== Display::NONE
+                  && Results::$enabled === false && Suite::$quiet === false
+               ) {
+                  Display::$segments = $segments;
+                  // @@
+                  foreach ($Suite->failures as $failure) {
+                     // ! Case text is not this program's: plain, never markup
+                     $failure = Escaped::scrub(Controls::escape(mb_scrub($failure, 'UTF-8')));
+                     $Suite->Logger->log(debug: "\033[0;30;41m FAIL \033[0m {$failure}" . PHP_EOL);
+                  }
                }
             }
             // ? Closure suites run their own lifecycle (E2E boots often fork
