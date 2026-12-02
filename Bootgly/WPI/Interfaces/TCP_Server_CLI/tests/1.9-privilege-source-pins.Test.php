@@ -17,6 +17,7 @@ use function in_array;
 use function php_strip_whitespace;
 use function preg_match;
 use function str_contains;
+use function str_replace;
 use function strpos;
 use function substr;
 use function var_export;
@@ -66,7 +67,11 @@ return new Test(
       $Trait = new ReflectionClass(TCPServer::class);
       $store = $slice(TCPServer::class, 'store');
       $provision = $slice(TCPServer::class, 'provision');
-      $decide = $slice(TCPServer::class, 'decide');
+      // ! decide() reaches a nested directory's parent by inode (reach()) and
+      //   decides the directory itself in assign() — one decision, split
+      $reach = $slice(TCPServer::class, 'reach');
+      $assign = $slice(TCPServer::class, 'assign');
+      $decide = $slice(TCPServer::class, 'decide') . $reach . $assign;
       $cede = $slice(TCPServer::class, 'cede');
       $entered = strpos($cede, 'chdir(');
       $pinned = strpos($cede, "lstat('.')");
@@ -76,17 +81,20 @@ return new Test(
       $walked = str_contains($cede, 'scandir(') || str_contains($cede, '$this->hand($')
          || str_contains($cede, 'lstat($') || str_contains($cede, 'lchown($')
          || str_contains($store, 'opendir(') || str_contains($store, 'scandir(')
-         || str_contains($decide, 'opendir(') || str_contains($decide, 'scandir(')
+         // ! reach() proves an ancestor it made is still empty the way cede()
+         //   does — `.` only, never a name
+         || str_contains(str_replace("opendir('.')", '', $decide), 'opendir(') || str_contains($decide, 'scandir(')
          || str_contains($provision, 'opendir(') || str_contains($provision, 'scandir(');
 
       yield assert(
          assertion: in_array('Bootgly\\WPI\\Endpoints\\Demotable', $Trait->getTraitNames(), true)
             && $store !== '' && str_contains($store, '$this->decide(\'logs\'')
             && $provision !== '' && str_contains($provision, '$this->decide(')
-            && $decide !== '' && str_contains($decide, '$this->cede(')
+            && $reach !== '' && $assign !== '' && str_contains($assign, '$this->cede(')
+            && str_contains($reach, 'chdir(') && str_contains($reach, "lstat('.')") && str_contains($reach, "['ino']")
             && str_contains($store . $provision . $decide, '$this->hand(') === false
             && str_contains($store . $provision, '$this->cede(') === false,
-         description: 'Demotable::store() (storage/logs) and provision() (the node\'s worker directories) hand a directory over only through decide() and cede() — never by its pathname'
+         description: 'Demotable::store() (storage/logs) and provision() (the node\'s worker directories) hand a directory over only through decide() and cede() — a nested one from inside its parent, entered by inode — never by its pathname'
       );
 
       yield assert(
@@ -128,12 +136,14 @@ return new Test(
          description: 'TCP_Server_CLI::start() provisions every node\'s worker cache tree cache-{uid}, softly, only once the strict '
             . 'directories were not refused (SRV-4)'
       );
-      // ! The ancestor warning: once per directory and ancestor, a cache tree
-      //   walking through a link it can trust (its storage root is resolved)
+      // ! The ancestor warning: once per directory and ancestor — or below an
+      //   ancestor whose `chown -R` the nested walk already named —, a cache
+      //   tree walking through a link it can trust (its storage root is resolved)
       yield assert(
-         assertion: str_contains($provision, '$found = $this->inspect($path, $UID, links: $sessions === false);')
-            && str_contains($provision, 'isSet($this->ancestors["{$name}:{$found[0]}"]) === false')
-            && str_contains($provision, '$this->ancestors["{$name}:{$ancestor}"] = true;')
+         assertion: str_contains($provision, ': $this->inspect($path, $UID, links: $sessions === false);')
+            && str_contains($provision, 'if ($key === "{$name}:{$ancestor}" || ($tree && $owner && str_starts_with("{$name}:{$ancestor}", "{$key}/"))) {')
+            && str_contains($provision, '$this->ancestors["{$name}:{$ancestor}"] = false;')
+            && str_contains($decide, '$this->ancestors["{$name}:{$path}"] = $owned;')
             && str_contains($provision, 'Until then the workers keep it in a private temporary directory.'),
          description: 'Demotable::provision() warns about an ancestor once per directory, lets a cache tree walk through a trusted link, '
             . 'and keeps the workers\' caches elsewhere when a soft directory is refused'

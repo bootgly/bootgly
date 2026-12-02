@@ -171,5 +171,8 @@ return new Suite(
       '1.98-header_field_edits_keep_cookies',
       // # 1.4.0: a failed metrics snapshot write logs once per streak; its scrape answers 503
       '1.99-metrics_write_failure',
+      // # 1.4.2: a root launch hands the upload directory to the runtime
+      //   identity, or refuses to start
+      '1.100-root_launch_upload_storage',
    ]
 );

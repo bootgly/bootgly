@@ -13,14 +13,19 @@ namespace Bootgly\WPI\Endpoints;
 
 use const BOOTGLY_STORAGE_DIR;
 use const DIRECTORY_SEPARATOR;
+use function array_pop;
+use function array_slice;
 use function basename;
 use function chdir;
+use function chmod;
 use function class_exists;
 use function clearstatcache;
 use function closedir;
 use function decoct;
 use function dirname;
+use function explode;
 use function getcwd;
+use function implode;
 use function in_array;
 use function is_array;
 use function lchgrp;
@@ -28,6 +33,7 @@ use function lchown;
 use function lstat;
 use function mkdir;
 use function opendir;
+use function posix_getgrgid;
 use function posix_getgrnam;
 use function posix_getpwnam;
 use function posix_getuid;
@@ -37,6 +43,7 @@ use function register_shutdown_function;
 use function rmdir;
 use function rtrim;
 use function str_replace;
+use function str_starts_with;
 
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Logs\Data\Levels;
@@ -86,8 +93,8 @@ trait Demotable
    /** Whether store() already decided — it runs once, as soon as the transport is configured. */
    private bool $stored = false;
    /**
-    * The ancestors provision() already warned about in this launch, as `<directory>:<ancestor>` — said once per directory.
-    * @var array<string,true>
+    * The ancestors already warned about in this launch, as `<directory>:<ancestor>` => whether the remedy named covers what is below it too (a `chown -R`) — said once per directory and ancestor.
+    * @var array<string,bool>
     */
    private array $ancestors = [];
 
@@ -321,9 +328,11 @@ trait Demotable
             }
             else {
                // ? A directory of somebody else's: the one case a chown fixes
+               //   (never for an ancestor's issue: its own remedy says it all)
                $foreign = is_array($entry)
                   && ((int) $entry['mode'] & 0170000) === 0040000
-                  && (int) $entry['uid'] !== $UID;
+                  && (int) $entry['uid'] !== $UID
+                  && str_starts_with($issue, "storage/{$name} ");
                $refusal = $foreign
                   ? "{$issue} The workers run as {$this->user} and write there: `chown -R {$this->user}: {$path}` before starting."
                   : $issue;
@@ -332,8 +341,16 @@ trait Demotable
          else {
             // ? The runtime identity's, but opener than its workers require: the
             //   session handler refuses a group/world-writable key directory
+            //   (a directory of its own only: what a runtime identity keeps
+            //   below an ancestor of its own — a link included — is left to
+            //   it, and what lies below an ancestor root makes nothing under
+            //   was already said in a warning)
             $entry = @lstat($path);
-            $open = is_array($entry) ? (int) $entry['mode'] & 0o022 & ~$mode : 0;
+            $open = is_array($entry)
+               && ((int) $entry['mode'] & 0170000) === 0040000
+               && (int) $entry['uid'] === $UID
+               ? (int) $entry['mode'] & 0o022 & ~$mode
+               : 0;
             if ($open !== 0) {
                $found = decoct((int) $entry['mode'] & 0o777);
                $wanted = decoct($mode);
@@ -356,14 +373,34 @@ trait Demotable
          //   layout), since what lives under it may still work
          //   — a cache tree follows a link it can trust (Config::locate()
          //   resolves the storage root), the session store never does
+         //   — and only once it exists: below an ancestor of the runtime
+         //   identity's, the workers make the rest of a nested one themselves
          $sessions = $name === 'sessions';
-         $found = $this->inspect($path, $UID, links: $sessions === false);
-         if ($found !== null && isSet($this->ancestors["{$name}:{$found[0]}"]) === false) {
-            [$ancestor, $reason] = $found;
-            $this->ancestors["{$name}:{$ancestor}"] = true;
-            $fails = $sessions
-               ? 'the session store refuses such a path, so every session access will fail'
-               : "the workers' caches cannot be kept there and move to a private temporary directory";
+         $found = @lstat($path) === false
+            ? null
+            : $this->inspect($path, $UID, links: $sessions === false);
+         // ? Said already: this very ancestor, or an owner below one whose
+         //   remedy covers it (the nested walk's `chown -R` of another
+         //   account's tree — which changes owners, never a mode)
+         $said = $found === null;
+         $ancestor = $found[0] ?? '';
+         $owner = ($found[1] ?? '') === 'owner';
+         foreach ($said ? [] : $this->ancestors as $key => $tree) {
+            if ($key === "{$name}:{$ancestor}" || ($tree && $owner && str_starts_with("{$name}:{$ancestor}", "{$key}/"))) {
+               $said = true;
+               break;
+            }
+         }
+         if ($found !== null && $said === false) {
+            $reason = $found[1];
+            $this->ancestors["{$name}:{$ancestor}"] = false;
+            $fails = match (true) {
+               $sessions => 'the session store refuses such a path, so every session access will fail',
+               str_starts_with($name, 'cache') => "the workers' caches cannot be kept there and move to a private temporary directory",
+               // ! Nothing else re-checks its path: whoever can replace the
+               //   ancestor chooses where the workers write
+               default => 'whoever can replace it chooses where the workers write',
+            };
             $cause = match ($reason) {
                'link' => "is a symbolic link — {$fails}: point the storage directory at the real path",
                'kind' => "is not a directory — {$fails}",
@@ -443,6 +480,11 @@ trait Demotable
     * Decide one directory under the storage root for the runtime identity —
     * create it when absent and hand over what this launch created, by inode.
     *
+    * A nested name (`temp/files/downloaded`) is reached through its ancestors
+    * first, by inode (see reach()): the ones absent are made root's and
+    * traversable, and the directory itself is then decided from inside its
+    * parent — a directory nobody but root may write.
+    *
     * @param string $name The directory under the storage root.
     * @param int $mode The mode it is created with when absent.
     * @param int $UID The runtime identity.
@@ -453,6 +495,259 @@ trait Demotable
    private function decide (string $name, int $mode, int $UID, int $GID): null|string
    {
       $directory = BOOTGLY_STORAGE_DIR . $name;
+
+      // ? A nested directory: decided from inside its parent, entered by inode
+      $parents = explode('/', $name);
+      $leaf = array_pop($parents);
+      if ($parents === []) {
+         return $this->assign($directory, $name, $mode, $UID, $GID);
+      }
+      // ! A launcher whose working directory is gone comes back to `/`
+      $previous = getcwd();
+      try {
+         $reached = $this->reach($parents, $leaf, $UID, $GID);
+
+         // :
+         return $reached === true
+            ? $this->assign($leaf, $name, $mode, $UID, $GID)
+            : $reached;
+      }
+      finally {
+         // ! Back where the launcher was — by name, the only way there is
+         if ($previous === false || @chdir($previous) === false) {
+            @chdir('/');
+         }
+      }
+   }
+
+   /**
+    * Enter, by inode, the ancestors of a nested directory under the storage
+    * root — making the absent ones — and stay inside its parent.
+    *
+    * Root makes a name only inside a directory nobody else may write (the
+    * storage root aside: the deployment's, as for every directory decide()
+    * makes): each ancestor is entered with `chdir()` and proven to be the
+    * inode just examined, so a name swapped in between leads nowhere. One the
+    * runtime identity already owns ends the walk: root makes nothing below it
+    * — the workers make the rest themselves — and only checks, without
+    * writing, that what exists further down is that identity's too.
+    *
+    * @param array<int,string> $parents The ancestors under the storage root, outermost first.
+    * @param string $leaf The directory itself.
+    * @param int $UID The runtime identity.
+    * @param int $GID Its group.
+    *
+    * @return true|null|string `true` once inside the parent; `null` when the runtime identity owns an ancestor (nothing for root to do); otherwise why the directory cannot be the runtime identity's.
+    */
+   private function reach (array $parents, string $leaf, int $UID, int $GID): true|null|string
+   {
+      $name = implode('/', [...$parents, $leaf]);
+      if (@chdir(BOOTGLY_STORAGE_DIR) === false) {
+         return "storage/{$name} could not be created: is the storage directory there?";
+      }
+      // ! Whether the runtime identity may enter a directory it does not own:
+      //   as the kernel decides — group-execute when it is in the directory's
+      //   group (its own, or one it is a member of), other-execute otherwise
+      $member = [];
+      $traversable = function (array $entry) use ($GID, &$member): bool {
+         $group = (int) $entry['gid'];
+         if ($group !== $GID && isSet($member[$group]) === false) {
+            $info = posix_getgrgid($group);
+            $member[$group] = is_array($info) && in_array($this->user, $info['members'], true);
+         }
+         $bit = $group === $GID || $member[$group] ? 0o010 : 0o001;
+
+         return ((int) $entry['mode'] & $bit) !== 0;
+      };
+
+      // @@
+      $walked = '';
+      foreach ($parents as $index => $segment) {
+         $walked = $walked === '' ? $segment : "{$walked}/{$segment}";
+         $path = BOOTGLY_STORAGE_DIR . $walked;
+
+         $entry = @lstat($segment);
+         $created = false;
+         if ($entry === false) {
+            // ! Root's, traversable once entered: made only where nobody else
+            //   may write
+            $created = @mkdir($segment, 0o755);
+            // @phpstan-ignore function.impossibleType (stat()/lstat() are never cached; PHPStan 2.3 remembers them until clearstatcache())
+            $entry = @lstat($segment);
+         }
+         if ($entry === false) {
+            return "storage/{$walked} could not be created: storage/{$name} is made below it.";
+         }
+         $kind = (int) $entry['mode'] & 0170000;
+         $permissions = (int) $entry['mode'] & 0o7777;
+         if ($kind === 0120000) {
+            return "storage/{$walked} is a link: storage/{$name} is reached only through plain directories, and root follows no link to make it. Replace the link with a directory before starting.";
+         }
+         if ($kind !== 0040000) {
+            return "storage/{$walked} is not a plain directory: storage/{$name} is made below it.";
+         }
+
+         // ?: The runtime identity's from here: root makes nothing below it,
+         //    and what that identity keeps there — a link it planted included —
+         //    is its own business, written with its own authority. Only an
+         //    entry of somebody else's, which its workers could not use, is
+         //    refused — checked by name, without a write: the workers make
+         //    the rest
+         if ($created === false && (int) $entry['uid'] === $UID) {
+            $below = $walked;
+            foreach ([...array_slice($parents, $index + 1), $leaf] as $next) {
+               $below = "{$below}/{$next}";
+               $found = @lstat(BOOTGLY_STORAGE_DIR . $below);
+               if ($found === false) {
+                  break;
+               }
+               if ((int) $found['uid'] !== $UID) {
+                  return "storage/{$below} is not {$this->user}'s and was left as found: make it {$this->user}'s yourself.";
+               }
+               // ? A link or a file of its own: nothing below it is looked at
+               //   (a name past a link would be resolved through it)
+               if (((int) $found['mode'] & 0170000) !== 0040000) {
+                  break;
+               }
+            }
+
+            return null;
+         }
+         // ?: Another identity's, or open to others — a host account's
+         //    bind-mounted tree, typically: a name made below it could be
+         //    swapped for a link before it is handed over, so root makes
+         //    nothing there. Said, not refused: everything else still works
+         if ($created === false && ((int) $entry['uid'] !== 0 || ($permissions & 0o022) !== 0)) {
+            // ? The directory already the runtime identity's — a plain one,
+            //   given by hand — and every directory on the way there one its
+            //   workers can enter (plain directories, looked at by name,
+            //   outermost first):
+            //   nothing for root to make, nothing to say here
+            $target = @lstat(BOOTGLY_STORAGE_DIR . $name);
+            if (
+               is_array($target)
+               && (int) $target['uid'] === $UID
+               && ((int) $target['mode'] & 0170000) === 0040000
+            ) {
+               $reachable = true;
+               $step = $walked;
+               foreach ([null, ...array_slice($parents, $index + 1)] as $next) {
+                  $step = $next === null ? $step : "{$step}/{$next}";
+                  $state = @lstat(BOOTGLY_STORAGE_DIR . $step);
+                  if (
+                     $state === false
+                     || ((int) $state['mode'] & 0170000) !== 0040000
+                     || ((int) $state['uid'] === $UID ? ((int) $state['mode'] & 0o100) === 0 : $traversable($state) === false)
+                  ) {
+                     $reachable = false;
+                     break;
+                  }
+               }
+               if ($reachable) {
+                  return null;
+               }
+            }
+            $owned = (int) $entry['uid'] !== 0;
+            if (isSet($this->ancestors["{$name}:{$path}"]) === false) {
+               $this->ancestors["{$name}:{$path}"] = $owned;
+               $found = decoct($permissions);
+               // ! Another account's tree is given away; a shared directory of
+               //   root's is closed, or the directory made the runtime
+               //   identity's by hand — never every account's files handed over
+               $remedy = $owned
+                  ? "it is {$this->user}'s: `chown -R {$this->user}: {$path}`"
+                  : "it is closed to others (`chmod go-w {$path}`) or storage/{$name} is made {$this->user}'s by hand, with every directory above it one {$this->user} can enter";
+               $this->Logger->log(
+                  warning: "@\;storage/{$walked} ({$found}) is neither root's and closed to others nor {$this->user}'s: root makes nothing below it, so the workers cannot write storage/{$name} until {$remedy}.@\;"
+               );
+            }
+
+            return null;
+         }
+         // ? Root's, but the runtime identity could never reach what is below:
+         //   every such ancestor, and the directory itself when it is not the
+         //   runtime identity's, in one remedy
+         if ($created === false && $traversable($entry) === false) {
+            $closed = [$path];
+            $below = $walked;
+            foreach (array_slice($parents, $index + 1) as $next) {
+               $below = "{$below}/{$next}";
+               $deeper = @lstat(BOOTGLY_STORAGE_DIR . $below);
+               if ($deeper === false || ((int) $deeper['mode'] & 0170000) !== 0040000) {
+                  break;
+               }
+               if ((int) $deeper['uid'] === 0 && $traversable($deeper) === false) {
+                  $closed[] = BOOTGLY_STORAGE_DIR . $below;
+               }
+            }
+            $chmod = implode(' ', $closed);
+            $own = '';
+            $target = BOOTGLY_STORAGE_DIR . implode('/', $parents) . "/{$leaf}";
+            $found = @lstat($target);
+            if (is_array($found) && (int) $found['uid'] !== $UID) {
+               $own = " and `chown -R {$this->user}: {$target}`";
+            }
+            $modes = decoct($permissions);
+
+            return "storage/{$walked} ({$modes}) cannot be entered by {$this->user}, who writes into storage/{$name}: `chmod 755 {$chmod}`{$own} before starting.";
+         }
+
+         // @ Entered by inode — never a name that came to resolve elsewhere
+         if (@chdir($segment) === false) {
+            return "storage/{$name} was not handed to {$this->user}: storage/{$walked} could not be entered as decided.";
+         }
+         clearstatcache(true);
+         $here = @lstat('.');
+         if (is_array($here) === false || $here['dev'] !== $entry['dev'] || $here['ino'] !== $entry['ino']) {
+            return "storage/{$name} was not handed to {$this->user}: storage/{$walked} could not be entered as decided.";
+         }
+         if ($created) {
+            // ? Made by this launch: still root's and empty, or the name was
+            //   swapped for a directory of somebody's choosing before it was
+            //   read — the rule cede() applies to what it hands over
+            $listing = (int) $here['uid'] === 0 ? @opendir('.') : false;
+            $empty = $listing !== false;
+            while ($listing !== false && ($entryName = readdir($listing)) !== false) {
+               if ($entryName !== '.' && $entryName !== '..') {
+                  $empty = false;
+
+                  break;
+               }
+            }
+            if ($listing !== false) {
+               closedir($listing);
+            }
+            if ($empty === false) {
+               return "storage/{$name} was not handed to {$this->user}: storage/{$walked} could not be entered as decided.";
+            }
+            // ! Traversable whatever the umask — by inode
+            if (@chmod('.', 0o755) === false) {
+               return "storage/{$walked} could not be made traversable for {$this->user}: storage/{$name} is made below it.";
+            }
+         }
+      }
+
+      // :
+      return true;
+   }
+
+   /**
+    * Decide one directory — the storage root's, or inside the parent reach()
+    * entered — for the runtime identity.
+    *
+    * @param string $directory The directory: an absolute path, or relative to the current working directory.
+    * @param string $name The directory under the storage root, as said in a refusal.
+    * @param int $mode The mode it is created with when absent.
+    * @param int $UID The runtime identity.
+    * @param int $GID Its group.
+    *
+    * @return null|string What keeps the directory from being the runtime identity's, or `null` when it is.
+    */
+   private function assign (string $directory, string $name, int $mode, int $UID, int $GID): null|string
+   {
+      // ! Inside the parent reach() entered: its inode, so a failed handover
+      //   removes only from there (cede() comes back to it by name)
+      $parent = $directory[0] === '/' ? null : @lstat('.');
       $entry = @lstat($directory);
       $created = false;
       if ($entry === false) {
@@ -497,11 +792,19 @@ trait Demotable
       }
       if ($this->cede($directory, (int) $entry['dev'], (int) $entry['ino'], $UID, $GID, $created) === false) {
          // ?: The name came to resolve elsewhere between the decision and the
-         //    handover, or the working directory could not be kept: nothing
-         //    changed hands. What this launch created goes again — removed
+         //    handover: nothing changed hands. What this launch created goes
+         //    again — removed
          //    only while empty — so the next launch never blames the operator
-         //    for a root-owned directory the framework made
-         @rmdir($directory);
+         //    for a root-owned directory the framework made, and only from
+         //    the parent it was made in
+         clearstatcache(true);
+         $here = $parent === null ? null : @lstat('.');
+         if (
+            $parent === null
+            || (is_array($parent) && is_array($here) && $here['dev'] === $parent['dev'] && $here['ino'] === $parent['ino'])
+         ) {
+            @rmdir($directory);
+         }
 
          return "storage/{$name} was not handed to {$this->user}: it could not be entered as decided.";
       }
@@ -651,8 +954,9 @@ trait Demotable
     */
    private function cede (string $directory, int $dev, int $ino, int $UID, int $GID, bool $fresh): bool
    {
+      // ! A launcher whose working directory is gone comes back to `/`
       $previous = getcwd();
-      if ($previous === false || @chdir($directory) === false) {
+      if (@chdir($directory) === false) {
          return false;
       }
       try {
@@ -692,7 +996,7 @@ trait Demotable
       finally {
          // ! Back where the launcher was — by name, the only way there is —
          //   and never left inside what was just given away
-         if (@chdir($previous) === false) {
+         if ($previous === false || @chdir($previous) === false) {
             @chdir('/');
          }
       }

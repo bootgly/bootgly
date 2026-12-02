@@ -37,8 +37,8 @@ return new Test(
       $directories = new ReflectionClassConstant(HTTP_Server_CLI::class, 'DIRECTORIES')->getValue();
 
       yield assert(
-         assertion: $directories === ['sessions' => 0o700],
-         description: 'HTTP_Server_CLI::DIRECTORIES is exactly storage/sessions, owner-only — the workers\' cache-<uid> is every node\'s, provisioned softly (' . var_export($directories, true) . ')'
+         assertion: $directories === ['sessions' => 0o700, 'temp/files/downloaded' => 0o700],
+         description: 'HTTP_Server_CLI::DIRECTORIES is exactly storage/sessions and the upload directory (DEC-11), owner-only — the workers\' cache-<uid> is every node\'s, provisioned softly (' . var_export($directories, true) . ')'
       );
 
       // @ The constructor's default, read from the source: no I/O on the real storage
