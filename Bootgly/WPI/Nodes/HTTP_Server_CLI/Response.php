@@ -2659,8 +2659,12 @@ class Response extends Server\Response
                   ): void {
                      $Connection = $Package->Connection;
                      $Socket = $Connection->Socket;
-                     // ? Closed
-                     if ($Connection->status > Connections::STATUS_ESTABLISHED) {
+                     // ? Closed, or lingering after a close that shut the
+                     //   write side: nothing held can be answered
+                     if (
+                        $Connection->status > Connections::STATUS_ESTABLISHED
+                        || $Connection->lingering > 0
+                     ) {
                         return;
                      }
                      // ? The slot changed hands (an SSE stream): its decoder

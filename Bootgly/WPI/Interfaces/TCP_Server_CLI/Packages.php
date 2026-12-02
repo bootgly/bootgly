@@ -39,6 +39,7 @@ use function lstat;
 use function max;
 use function microtime;
 use function min;
+use function stream_socket_enable_crypto;
 use function stream_socket_shutdown;
 use function strlen;
 use function substr;
@@ -52,6 +53,7 @@ use Bootgly\API\Workables\Server as SAPI;
 use Bootgly\WPI;
 use Bootgly\WPI\Endpoints\Servers\Decoder\States;
 use Bootgly\WPI\Endpoints\Servers\Feeding;
+use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Endpoints\Servers\Packages as Server_Packages;
 use Bootgly\WPI\Endpoints\Servers\Resuming;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI as Server;
@@ -133,13 +135,18 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    //   true at the moment a write deferred; the actual close happens once
    //   `$pendingBuffer` fully drains.
    public bool $closeAfterDrain = false;
-   //   Lingering close after a rejection (RFC 9112 §9.6): the bytes left to
-   //   discard from the peer. A head-decided rejection (413, 414, 400) fires
-   //   while the body is still arriving; closing at once makes the kernel
-   //   answer those bytes with a reset, which destroys the unread status in
-   //   the peer's receive buffer. 0 = not lingering: a connection that
-   //   lingers serves no further request and closes on its own.
+   //   Lingering close (RFC 9112 §9.6): the bytes left to discard from the
+   //   peer once the last response is out. Closing while the peer still
+   //   sends — a head-decided rejection (413, 414, 400) with the body still
+   //   arriving, a late pipelined request behind `Connection: close` — makes
+   //   the kernel answer those bytes with a reset, which discards the
+   //   response bytes not transmitted or not read yet. 0 = not lingering: a
+   //   connection that lingers serves no further request and closes on its
+   //   own.
    public private(set) int $lingering = 0;
+   //   The peer's FIN was read while owed output drains: it sends nothing
+   //   more, so the close after the drain needs no lingering.
+   private bool $peerClosed = false;
    //   One-shot timer that ends the lingering at `LINGER_DEADLINE`, and its
    //   owning Scheduler: cancelled by `release()` on every close path, so an
    //   early close (peer EOF, spent budget) leaves no timer behind.
@@ -414,6 +421,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          // ? A half-closed peer still reads: owed output drains, then the
          //   connection closes — never cut short by the peer's FIN.
          if ($this->idle === false && @feof($Socket)) {
+            $this->peerClosed = true;
             $this->closeAfterDrain = true;
             $this->unwatch($Socket);
 
@@ -498,13 +506,16 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
       if ($state === States::Complete) {
          // ? A failed first write already aborted, released and closed this
-         //   Package. A successful terminal drain can also close here. Stop
-         //   before a pipelined incomplete tail can reacquire retained-byte
-         //   ownership on the dead connection. An encoder that refused the
-         //   request (`reject()`) closes it too: nothing pipelined runs.
+         //   Package. A successful terminal drain can also close here, or
+         //   start lingering (the write side is shut: nothing more can be
+         //   answered). Stop before a pipelined incomplete tail can reacquire
+         //   retained-byte ownership on the dead connection. An encoder that
+         //   refused the request (`reject()`) closes it too: nothing
+         //   pipelined runs.
          if (
             $this->write($Socket) === false // @phpstan-ignore deadCode.unreachable
             || $this->Connection->status > Connections::STATUS_ESTABLISHED
+            || $this->lingering > 0 // @phpstan-ignore greater.alwaysFalse (write() → drain() may linger())
             || $this->rejected // @phpstan-ignore booleanOr.rightAlwaysFalse (write() → encode() may reject())
          ) {
             return true;
@@ -527,9 +538,11 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          }
 
          // @ Close connection if signaled (Connection: close, HTTP/1.0, etc.)
+         //   — lingering: the peer may still be sending, and a plain close
+         //   would reset the response bytes it has not received yet.
          if ($this->closeAfterWrite) {
             $this->closeAfterWrite = false;
-            $this->Connection->close();
+            $this->linger();
             return true;
          }
 
@@ -588,11 +601,13 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                }
 
                // ? `write()` propagates `writing() === false` on abort. A
-               //   successful terminal drain can also close here. Either
-               //   outcome stops decoding for the dead connection.
+               //   successful terminal drain can also close here, or start
+               //   lingering. Any of them stops decoding for the dead
+               //   connection.
                if ( // @phpstan-ignore deadCode.unreachable
                   $this->write($Socket) === false
                   || $this->Connection->status > Connections::STATUS_ESTABLISHED
+                  || $this->lingering > 0
                   || $this->rejected
                ) {
                   return true;
@@ -610,7 +625,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
                if ($this->closeAfterWrite) {
                   $this->closeAfterWrite = false;
-                  $this->Connection->close();
+                  $this->linger();
                   return true;
                }
 
@@ -785,9 +800,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
             if ($this->closeAfterDrain) {
                $this->closeAfterDrain = false;
-               $this->lingering > 0
-                  ? $this->linger()
-                  : $this->Connection->close();
+               $this->linger();
             }
 
             // :
@@ -1043,9 +1056,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       if ($this->closeAfterDrain) {
          $this->closeAfterDrain = false;
          $this->uploadClosing = false;
-         $this->lingering > 0
-            ? $this->linger()
-            : $this->Connection->close();
+         $this->linger();
       }
       else if ($this->decoded instanceof Resuming) {
          // @ A protocol-local tail (HTTP/2 DATA) may have intentionally
@@ -2163,13 +2174,11 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          return;
       }
       // ? The write completed a deferred `closeAfterDrain` (an earlier
-      //   `Connection: close` response, a GOAWAY): the drain already closed.
+      //   `Connection: close` response, a GOAWAY): the drain already closed
+      //   (a drain that lingers instead makes the `linger()` below a no-op).
       if ($this->Connection->status > Connections::STATUS_ESTABLISHED) {
          return;
       }
-
-      // ! The peer may still be sending the body the rejection refused.
-      $this->lingering = self::LINGER_BUDGET;
 
       // ?: Idle writer — the error is on the wire; linger, then close.
       if ($this->idle) {
@@ -2185,43 +2194,57 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $this->unwatch($this->Connection->Socket);
    }
    /**
-    * Start the lingering close of a rejected connection (RFC 9112 §9.6),
-    * once its error response is on the wire: shut the write side, so the
-    * peer reads the status and then EOF, and keep reading — `discard()` —
-    * until the peer's EOF, `LINGER_BUDGET` bytes or `LINGER_DEADLINE`
-    * seconds, whichever comes first.
+    * Start the lingering close of a connection whose last response is on the
+    * wire (RFC 9112 §9.6): shut the write side, so the peer reads the
+    * response and then EOF, and keep reading — `discard()` — until the
+    * peer's EOF, `LINGER_BUDGET` bytes or `LINGER_DEADLINE` seconds,
+    * whichever comes first. A plain close while the peer still sends would
+    * make the kernel answer with a reset, which discards the response bytes
+    * the peer has not received or read yet.
     *
-    * A TLS connection closes at once: a bare FIN skips `close_notify`, so
-    * its peer would read a truncated record stream instead of the status.
+    * A TLS connection first sends its `close_notify` — turning the record
+    * layer off runs `SSL_shutdown()` — so the peer reads the response to
+    * its end, and its late records are discarded raw.
     */
    private function linger (): void
    {
       $Connection = $this->Connection;
       $Socket = $Connection->Socket;
 
-      // ? Already closed (a drain or a teardown got there first): nothing
-      //   left to shut down.
-      if ($Connection->status > Connections::STATUS_ESTABLISHED) {
-         $this->lingering = 0;
-
+      // ? Already closed (a teardown got there first), or already lingering
+      //   (a rejection whose write completed a pending close finds the drain
+      //   lingering): nothing left to shut down — a second deadline timer
+      //   would outlive the connection.
+      if ($Connection->status > Connections::STATUS_ESTABLISHED || $this->lingering > 0) {
          return;
       }
-      // ? TLS or no event loop: close at once.
-      if ($Connection->encrypted || isSet(Server::$Event) === false) {
-         $this->lingering = 0;
+      // ? No event loop to linger on, or a peer whose FIN was read — it
+      //   sends nothing more: close at once.
+      if (isSet(Server::$Event) === false || $this->peerClosed) {
          $Connection->close();
 
          return;
       }
 
-      // @ Bounded in time: a slow sender cannot hold the slot.
+      // @ Bounded in bytes and in time: a slow sender cannot hold the slot.
+      $this->lingering = self::LINGER_BUDGET;
+      // ! Nothing more is written: pending work attached to the connection (a
+      //   parked deferral) ends now, as on a close — not when the peer leaves.
       try {
+         Ownership::close($Connection);
+      }
+      catch (Throwable) {}
+      try {
+         if ($Connection->encrypted) {
+            // @ `close_notify`; the stream reads raw bytes from here on.
+            @stream_socket_enable_crypto($Socket, false);
+         }
          if (@stream_socket_shutdown($Socket, STREAM_SHUT_WR) === false) {
             throw new RuntimeException('Write side shutdown failed.');
          }
 
          $Event = Server::$Event;
-         // ! A rejection queued behind owed output dropped the read watcher
+         // ! A close queued behind owed output dropped the read watcher
          //   while it drained (`reject()`); idempotent otherwise.
          $Event->add($Socket, $Event::EVENT_READ, $Connection);
          $this->lingerTimer = $Event->defer(
@@ -2270,8 +2293,10 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $buffer = false;
       }
 
-      // ? Peer EOF while owed output drains: stop reading, the drain closes.
+      // ? Peer EOF while owed output drains: stop reading, the drain closes
+      //   — at once, as the peer sends nothing more.
       if ($buffer === '' && $this->closeAfterDrain && feof($Socket)) {
+         $this->peerClosed = true;
          $this->unwatch($Socket);
 
          return true;

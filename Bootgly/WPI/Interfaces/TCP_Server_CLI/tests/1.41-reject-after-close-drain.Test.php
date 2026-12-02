@@ -13,16 +13,19 @@ namespace Bootgly\WPI\Interfaces\TCP_Server_CLI;
 
 use const STREAM_IPPROTO_IP;
 use const STREAM_PF_UNIX;
+use const STREAM_SHUT_WR;
 use const STREAM_SOCK_STREAM;
 use function assert;
 use function count;
 use function fclose;
+use function feof;
 use function fread;
 use function get_class;
 use function is_resource;
-use function str_ends_with;
 use function stream_set_blocking;
 use function stream_socket_pair;
+use function stream_socket_shutdown;
+use function usleep;
 use ReflectionClass;
 use ReflectionProperty;
 use RuntimeException;
@@ -42,12 +45,15 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
  * is followed by a request the server rejects. When the socket drained in the
  * meantime, the rejection's own write flushes the tail and the drain closes the
  * connection; the lingering close used to run next and shut the closed stream,
- * a TypeError that left the reactor and killed the worker. Pinned on a real
- * connection over a socket pair, with a `Select` loop installed:
+ * a TypeError that left the reactor and killed the worker. Since `TCP-75` the
+ * drain itself lingers, so the rejection must not linger a second time.
+ * Pinned on a real connection over a socket pair, with a `Select` loop
+ * installed:
  *
  * - `reject()` returns without a Throwable;
- * - the connection is closed, not lingering, and left no lingering timer on the loop;
- * - the peer reads the queued tail and then the rejection, in that order.
+ * - the connection lingers once: one deadline timer on the loop;
+ * - the peer reads the queued tail, then the rejection, then EOF;
+ * - the peer's EOF closes the connection and leaves no timer behind.
  */
 return new Test(
    description: 'TCP_Server_CLI: a rejection that completes a deferred close never lingers on the closed socket',
@@ -87,17 +93,28 @@ return new Test(
             description: "reject() returns without a Throwable when its write completes a deferred close (got: {$error})"
          );
          yield assert(
-            assertion: $Connection->status > Connections::STATUS_ESTABLISHED
-               && $Connection->lingering === 0
-               && count($Timers->getValue($Selector)) === 0,
-            description: 'the connection is closed, not lingering, and left no timer on the loop'
+            assertion: $Connection->status === Connections::STATUS_ESTABLISHED
+               && $Connection->lingering > 0
+               && count($Timers->getValue($Selector)) === 1,
+            description: 'the drained close lingers once: one deadline timer on the loop, not a second one for the rejection'
          );
 
          $wire = (string) fread($Client, 4096);
          yield assert(
             assertion: $wire === "queued-tail;HTTP/1.1 400 Bad Request\r\n\r\n"
-               && str_ends_with($wire, "\r\n\r\n"),
-            description: 'the peer reads the queued tail, then the rejection'
+               && fread($Client, 4096) === '' && feof($Client),
+            description: 'the peer reads the queued tail, then the rejection, then EOF'
+         );
+
+         // @ The peer's EOF ends the lingering and its timer
+         stream_socket_shutdown($Client, STREAM_SHUT_WR);
+         usleep(1_000);
+         $Connection->reading($Server);
+         yield assert(
+            assertion: $Connection->status > Connections::STATUS_ESTABLISHED
+               && $Connection->lingering === 0
+               && count($Timers->getValue($Selector)) === 0,
+            description: 'the peer EOF closes the connection and leaves no timer on the loop'
          );
       }
       finally {

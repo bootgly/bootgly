@@ -414,15 +414,20 @@ return new Test(
          $Connection->reading($Socket);
          $wire = $Receive($Client);
          $Gates['/d3']->Generation?->cancel();
-         $escaped = $Run($Select, static fn (): bool => $Connection->status === TCPConnections::STATUS_CLOSED, 1.0);
+         // ! The close lingers (RFC 9112 §9.6): the peer reads EOF, and its
+         //   own EOF ends the connection
+         $escaped = $Run($Select, static fn (): bool => $Connection->status === TCPConnections::STATUS_CLOSED || $Connection->lingering > 0, 1.0);
          $wire .= $Receive($Client);
+         $EOF = feof($Client);
+         stream_socket_shutdown($Client, STREAM_SHUT_WR);
+         $escaped ??= $Run($Select, static fn (): bool => $Connection->status === TCPConnections::STATUS_CLOSED, 1.0);
          $abandoned = [
             'escaped' => $escaped,
             'cancelled' => $Gates['/d3']->Generation?->cancelled,
             'status' => $Connection->status,
             'wire' => $wire,
             'echoes' => $echoes,
-            'EOF' => feof($Client),
+            'EOF' => $EOF,
          ];
          $evidence = json_encode($abandoned);
 
@@ -447,14 +452,20 @@ return new Test(
          $Connection->reading($Socket);
          $wire = $Receive($Client);
          $Gates['/d4']->open = true;
-         $escaped = $Run($Select, static fn (): bool => $Connection->status === TCPConnections::STATUS_CLOSED, 1.0);
+         // ! The close lingers (RFC 9112 §9.6): the peer reads the answer
+         //   and EOF, and its own EOF ends the connection
+         $escaped = $Run($Select, static fn (): bool => $Connection->status === TCPConnections::STATUS_CLOSED || $Connection->lingering > 0, 1.0);
          $wire .= $Receive($Client);
+         $EOF = feof($Client);
+         stream_socket_shutdown($Client, STREAM_SHUT_WR);
+         $escaped ??= $Run($Select, static fn (): bool => $Connection->status === TCPConnections::STATUS_CLOSED, 1.0);
          $closing = [
             'escaped' => $escaped,
             'status' => $Connection->status,
             'answered' => substr_count($wire, 'HTTP/1.1 200'),
             'last' => str_ends_with($wire, 'deferred:/d4'),
             'echoes' => $echoes,
+            'EOF' => $EOF,
          ];
          $evidence = json_encode(['state' => $closing, 'wire' => $wire]);
 
@@ -465,6 +476,7 @@ return new Test(
                'answered' => 1,
                'last' => true,
                'echoes' => 0,
+               'EOF' => true,
             ],
             description: "A parked request that asked Connection: close is answered and the connection closes; the request behind it is not answered: {$evidence}",
          );
@@ -569,6 +581,9 @@ return new Test(
             'status' => $Connection->status,
          ];
          [$wire, $EOF] = $Drain($Select, $Client);
+         // ! The close lingers (RFC 9112 §9.6): the peer's own EOF ends it
+         stream_socket_shutdown($Client, STREAM_SHUT_WR);
+         $escaped ??= $Run($Select, static fn (): bool => $Connection->status === TCPConnections::STATUS_CLOSED, 1.0);
          $head = strstr($wire, "\r\n\r\n", true);
          $draining = [
             'escaped' => $escaped,
@@ -619,6 +634,9 @@ return new Test(
             'status' => $Connection->status,
          ];
          [$wire, $EOF] = $Drain($Select, $Client);
+         // ! The close lingers (RFC 9112 §9.6): the peer's own EOF ends it
+         stream_socket_shutdown($Client, STREAM_SHUT_WR);
+         $escaped ??= $Run($Select, static fn (): bool => $Connection->status === TCPConnections::STATUS_CLOSED, 1.0);
          $abandoned = [
             'escaped' => $escaped,
             'parked' => $parked,

@@ -86,5 +86,7 @@ return new Suite(
       '1.41-reject-after-close-drain',
       // # 1.4.x: a draining close reads no further request and survives the peer half-close (TCP-72, TCP-73)
       '1.42-close-drain-reading',
+      // # 1.4.x: a close after the last response lingers, on plain TCP and on TLS (TCP-75, TCP-71)
+      '1.43-lingering-close',
    ]
 );

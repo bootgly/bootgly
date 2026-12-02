@@ -236,7 +236,7 @@ return new Test(
          $refused = [
             'observed' => $observed['B1'] ?? null,
             'ran' => in_array('B1', $runs, true),
-            'status' => $Connection->status,
+            'ended' => $Connection->status === TCPConnections::STATUS_CLOSED || $Connection->lingering > 0,
             'written' => $Receive($Client),
             'owner' => $Owner->calls,
             'pooled' => count($Parked->getValue()) - $pooled,
@@ -254,13 +254,13 @@ return new Test(
                   'idle' => true,
                ],
                'ran' => false,
-               'status' => TCPConnections::STATUS_CLOSED,
+               'ended' => true,
                'written' => '',
                'owner' => 1,
                'pooled' => 0,
                'warm' => true,
             ],
-            description: "B1: an HTTP/1.1 connection that owns a parked deferral refuses another before the snapshot — the work never runs, nothing is charged, the connection closes after the write: {$evidence}",
+            description: "B1: an HTTP/1.1 connection that owns a parked deferral refuses another before the snapshot — the work never runs, nothing is charged, the connection ends after the write (closed, or lingering until the peer leaves): {$evidence}",
          );
 
          // @@ B2) The same owner on an HTTP/2 stream: admitted

@@ -483,12 +483,14 @@ class SSE extends Resource implements Disconnecting
       //   `writing()` can also close the connection and still return true
       //   (a pending `closeAfterDrain` applies on the drained write) — on
       //   HTTP/1.1 the decoder is not hijacked yet at this point, so that
-      //   close does not notify this unit: check the connection status too.
+      //   close does not notify this unit: check the connection status too,
+      //   and whether it lingers (that close shut the write side first).
       //   (PHPStan cannot see the re-entrant `$this->closed` mutation
       //   through the transport call chain.)
       if (
          $written === false || $this->closed // @phpstan-ignore booleanOr.rightAlwaysFalse
          || $Connection->status > Connections::STATUS_ESTABLISHED
+         || $Connection->lingering > 0
       ) {
          $this->disconnect();
          return $this;
