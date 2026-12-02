@@ -194,5 +194,7 @@ return new Suite(
       '11.1-redaction_dumps',
       '11.2-redaction_config_traces',
       '11.3-redaction_wire_traces',
+      // # 1.5.0: binary temporal values build without a string round-trip
+      '10.28-mysql_binary_temporal',
    ]
 );

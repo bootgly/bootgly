@@ -11,7 +11,10 @@
 namespace Bootgly\ADI\Databases\SQL\Drivers\MySQL;
 
 
+use function checkdate;
 use function count;
+use function date_default_timezone_get;
+use function gmdate;
 use function intdiv;
 use function is_int;
 use function is_string;
@@ -22,7 +25,9 @@ use function strlen;
 use function strpos;
 use function substr;
 use function unpack;
+use DateTimeImmutable;
 use InvalidArgumentException;
+use Throwable;
 
 use Bootgly\ADI\Databases\SQL\Drivers\MySQL\Capabilities;
 use Bootgly\ADI\Databases\SQL\Drivers\MySQL\Message;
@@ -85,6 +90,20 @@ class Decoder
    private int $offset = 0;
    /** Coalesced payload of a 16 MB packet continuation in progress. */
    private string $fragment = '';
+   /**
+    * Midnight of 1970-01-01 per default timezone seen (at most 32, then reset): the base binary
+    * temporal values are set on.
+    *
+    * @var array<string,DateTimeImmutable>
+    */
+   private array $Epochs = [];
+   /**
+    * Per default timezone and year read so far: the local days (`Ymd` as int) next to a
+    * transition of that timezone.
+    *
+    * @var array<string,array<int,array<int,true>>>
+    */
+   private array $transitions = [];
 
 
    /**
@@ -469,8 +488,16 @@ class Decoder
 
    /**
     * Read one binary date/datetime/timestamp value.
+    *
+    * A valid date away from any transition of the default timezone is built
+    * straight from the wire components on a per-timezone epoch — the instant
+    * `new DateTimeImmutable("Y-m-d H:i:s.u")` gives, without formatting a string
+    * only to parse it back. Every other value (out-of-range parts, invalid
+    * dates, years outside 1901–2099, days next to a DST or offset change, where
+    * `setTime()` would keep the midnight offset of an ambiguous hour) takes the
+    * constructor as before. Zero dates cannot be represented and stay strings.
     */
-   private function stamp (string $payload, int &$cursor): string
+   private function stamp (string $payload, int &$cursor): DateTimeImmutable|string
    {
       $length = ord($payload[$cursor] ?? "\0");
       $cursor += 1;
@@ -483,24 +510,99 @@ class Decoder
       $year = $this->unpack($payload, $cursor, 2);
       $month = ord($payload[$cursor + 2] ?? "\0");
       $day = ord($payload[$cursor + 3] ?? "\0");
-      $value = sprintf('%04d-%02d-%02d', $year, $month, $day);
+      $hour = 0;
+      $minute = 0;
+      $second = 0;
+      $micro = 0;
 
       if ($length >= 7) {
          $hour = ord($payload[$cursor + 4] ?? "\0");
          $minute = ord($payload[$cursor + 5] ?? "\0");
          $second = ord($payload[$cursor + 6] ?? "\0");
-         $value .= sprintf(' %02d:%02d:%02d', $hour, $minute, $second);
       }
 
       if ($length >= 11) {
          $micro = $this->unpack($payload, $cursor + 7, 4);
-         $value .= sprintf('.%06d', $micro);
       }
 
       $cursor += $length;
 
-      // :
-      return $value;
+      // ?: Fast path — a valid date, away from every transition of the zone
+      if (
+         $year >= 1901 && $year <= 2099
+         && $hour <= 23 && $minute <= 59 && $second <= 59 && $micro <= 999999
+         && checkdate($month, $day, $year)
+      ) {
+         try {
+            // ! Epoch of the current default timezone
+            $zone = date_default_timezone_get();
+            $Epoch = $this->Epochs[$zone] ?? null;
+            if ($Epoch === null) {
+               // ? Bound the per-timezone caches: an application may switch among many zones
+               if (count($this->Epochs) >= 32) {
+                  $this->Epochs = [];
+                  $this->transitions = [];
+               }
+
+               $Epoch = new DateTimeImmutable('1970-01-01 00:00:00');
+               $this->Epochs[$zone] = $Epoch;
+            }
+
+            // ! Transition days of the value's year, under both offsets, ±1 day
+            if (isset($this->transitions[$zone][$year]) === false) {
+               $begin = $Epoch->setDate($year, 1, 1)->getTimestamp() - 259200;
+               $end = $Epoch->setDate($year + 1, 1, 1)->getTimestamp() + 259200;
+               $Transitions = $Epoch->getTimezone()->getTransitions($begin, $end) ?: [];
+               $days = [];
+               $previous = null;
+               // @@ Mark the local day of each transition
+               foreach ($Transitions as $Transition) {
+                  foreach ([$previous ?? $Transition['offset'], $Transition['offset']] as $offset) {
+                     foreach ([-86400, 0, 86400] as $padding) {
+                        $days[(int) gmdate('Ymd', $Transition['ts'] + $offset + $padding)] = true;
+                     }
+                  }
+
+                  $previous = $Transition['offset'];
+               }
+
+               $this->transitions[$zone][$year] = $days;
+            }
+
+            if (isset($this->transitions[$zone][$year][$year * 10000 + $month * 100 + $day]) === false) {
+               // :
+               return $Epoch
+                  ->setDate($year, $month, $day)
+                  ->setTime($hour, $minute, $second, $micro);
+            }
+         }
+         catch (Throwable) {
+            // ? A broken timezone database: the string path below decides
+         }
+      }
+
+      // @ Everything else: the string form, parsed by the constructor
+      $value = sprintf('%04d-%02d-%02d', $year, $month, $day);
+      if ($length >= 7) {
+         $value .= sprintf(' %02d:%02d:%02d', $hour, $minute, $second);
+      }
+      if ($length >= 11) {
+         $value .= sprintf('.%06d', $micro);
+      }
+
+      // ? Zero dates (with or without a time part) cannot be represented
+      if ($year === 0 && $month === 0 && $day === 0) {
+         return $value;
+      }
+
+      try {
+         // :
+         return new DateTimeImmutable($value);
+      }
+      catch (Throwable) {
+         // :
+         return $value;
+      }
    }
 
    /**
