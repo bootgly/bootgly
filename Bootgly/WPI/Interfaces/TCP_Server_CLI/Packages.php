@@ -14,6 +14,7 @@ namespace Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use const PHP_EOL;
 use const PHP_INT_MAX;
 use const SEEK_SET;
+use const STREAM_SHUT_WR;
 use function array_key_exists;
 use function array_key_first;
 use function clearstatcache;
@@ -38,8 +39,10 @@ use function lstat;
 use function max;
 use function microtime;
 use function min;
+use function stream_socket_shutdown;
 use function strlen;
 use function substr;
+use RuntimeException;
 use Throwable;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
@@ -64,6 +67,13 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     * such a read holds `READ` bytes, whatever its length.
     */
    public const int READ = 65_536;
+   /**
+    * Lingering close (RFC 9112 §9.6): how many bytes a rejected connection
+    * still discards from its peer, and for how many seconds, before it
+    * closes.
+    */
+   private const int LINGER_BUDGET = 65_536;
+   private const int LINGER_DEADLINE = 2;
 
    // * Data
    // ? Lazy: constructed on first read only. The transport hot path logs
@@ -123,6 +133,18 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    //   true at the moment a write deferred; the actual close happens once
    //   `$pendingBuffer` fully drains.
    public bool $closeAfterDrain = false;
+   //   Lingering close after a rejection (RFC 9112 §9.6): the bytes left to
+   //   discard from the peer. A head-decided rejection (413, 414, 400) fires
+   //   while the body is still arriving; closing at once makes the kernel
+   //   answer those bytes with a reset, which destroys the unread status in
+   //   the peer's receive buffer. 0 = not lingering: a connection that
+   //   lingers serves no further request and closes on its own.
+   public private(set) int $lingering = 0;
+   //   One-shot timer that ends the lingering at `LINGER_DEADLINE`, and its
+   //   owning Scheduler: cancelled by `release()` on every close path, so an
+   //   early close (peer EOF, spent budget) leaves no timer behind.
+   private int $lingerTimer = 0;
+   private null|Scheduler $LingerEvent = null;
    //   Absolute reservation for this Package's persistent in-memory transport
    //   bytes. Independent protocol owners use their own token against the
    //   same worker ledger.
@@ -291,6 +313,12 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          }
 
          return $negotiation !== false;
+      }
+
+      // ? Lingering close: the rejection is out (or still draining), so the
+      //   peer's late bytes are only discarded — never decoded.
+      if ($this->lingering > 0) {
+         return $this->discard($Socket);
       }
 
       // !
@@ -733,7 +761,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
             if ($this->closeAfterDrain) {
                $this->closeAfterDrain = false;
-               $this->Connection->close();
+               $this->lingering > 0
+                  ? $this->linger()
+                  : $this->Connection->close();
             }
 
             // :
@@ -989,7 +1019,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       if ($this->closeAfterDrain) {
          $this->closeAfterDrain = false;
          $this->uploadClosing = false;
-         $this->Connection->close();
+         $this->lingering > 0
+            ? $this->linger()
+            : $this->Connection->close();
       }
       else if ($this->decoded instanceof Resuming) {
          // @ A protocol-local tail (HTTP/2 DATA) may have intentionally
@@ -1399,6 +1431,19 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    protected function release (): void
    {
       $this->disarm();
+
+      // ! End the lingering: its deadline timer has no connection left to close.
+      $this->lingering = 0;
+      $timer = $this->lingerTimer;
+      $Event = $this->LingerEvent;
+      $this->lingerTimer = 0;
+      $this->LingerEvent = null;
+      if ($timer > 0 && $Event !== null) {
+         try {
+            $Event->cancel($timer);
+         }
+         catch (Throwable) {}
+      }
 
       // ? Record abandoned output before discarding it, so teardown paths
       //   that still run after this release (`Connection::close()` invokes
@@ -2093,8 +2138,16 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       if ($this->writing($this->Connection->Socket, buffer: $raw) === false) {
          return;
       }
+      // ? The write completed a deferred `closeAfterDrain` (an earlier
+      //   `Connection: close` response, a GOAWAY): the drain already closed.
+      if ($this->Connection->status > Connections::STATUS_ESTABLISHED) {
+         return;
+      }
 
-      // ?: Idle writer — the error is on the wire; close immediately.
+      // ! The peer may still be sending the body the rejection refused.
+      $this->lingering = self::LINGER_BUDGET;
+
+      // ?: Idle writer — the error is on the wire; linger, then close.
       if (
          $this->pendingBuffer === ''
          && $this->uploading === []
@@ -2104,7 +2157,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          && ! $this->uploadAwaiting
          && ! $this->writeRegistered
       ) {
-         $this->Connection->close();
+         $this->linger();
 
          return;
       }
@@ -2119,5 +2172,91 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          }
          catch (Throwable) {}
       }
+   }
+   /**
+    * Start the lingering close of a rejected connection (RFC 9112 §9.6),
+    * once its error response is on the wire: shut the write side, so the
+    * peer reads the status and then EOF, and keep reading — `discard()` —
+    * until the peer's EOF, `LINGER_BUDGET` bytes or `LINGER_DEADLINE`
+    * seconds, whichever comes first.
+    *
+    * A TLS connection closes at once: a bare FIN skips `close_notify`, so
+    * its peer would read a truncated record stream instead of the status.
+    */
+   private function linger (): void
+   {
+      $Connection = $this->Connection;
+      $Socket = $Connection->Socket;
+
+      // ? Already closed (a drain or a teardown got there first): nothing
+      //   left to shut down.
+      if ($Connection->status > Connections::STATUS_ESTABLISHED) {
+         $this->lingering = 0;
+
+         return;
+      }
+      // ? TLS or no event loop: close at once.
+      if ($Connection->encrypted || isSet(Server::$Event) === false) {
+         $this->lingering = 0;
+         $Connection->close();
+
+         return;
+      }
+
+      // @ Bounded in time: a slow sender cannot hold the slot.
+      try {
+         if (@stream_socket_shutdown($Socket, STREAM_SHUT_WR) === false) {
+            throw new RuntimeException('Write side shutdown failed.');
+         }
+
+         $Event = Server::$Event;
+         // ! A rejection queued behind owed output dropped the read watcher
+         //   while it drained (`reject()`); idempotent otherwise.
+         $Event->add($Socket, $Event::EVENT_READ, $Connection);
+         $this->lingerTimer = $Event->defer(
+            (int) hrtime(true) + self::LINGER_DEADLINE * 1_000_000_000,
+            static function () use ($Connection): void {
+               $Connection->close();
+            }
+         );
+         $this->LingerEvent = $Event;
+      }
+      catch (Throwable) {
+         $this->lingering = 0;
+         $Connection->close();
+      }
+   }
+   /**
+    * Discard what the peer of a lingering connection still sends, closing at
+    * its EOF or once the lingering budget is spent.
+    *
+    * @param resource $Socket
+    */
+   private function discard ($Socket): bool
+   {
+      try {
+         $buffer = @fread($Socket, self::READ);
+      }
+      catch (Throwable) {
+         $buffer = false;
+      }
+
+      // ? Peer EOF or a dead socket — the lingering is over.
+      if ($buffer === false || ($buffer === '' && feof($Socket))) {
+         $this->lingering = 0;
+         $this->Connection->close();
+
+         return true;
+      }
+
+      // ? Budget spent — stop reading on the peer's behalf.
+      $this->lingering -= strlen($buffer);
+      if ($this->lingering <= 0) {
+         $this->lingering = 0;
+         $this->Connection->close();
+      }
+
+      // :
+      return true;
    }
 }

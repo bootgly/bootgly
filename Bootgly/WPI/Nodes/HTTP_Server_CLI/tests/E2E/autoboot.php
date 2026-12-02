@@ -424,6 +424,14 @@ return new Suite(
          '1.15.5-request_as_response-header-accept_language-exclusions',
          // Uploads validated by content; part headers in any order (M6 + DEC-4 — appended last)
          '1.20.10-request_as_response-content-streaming-part_headers_mime',
+         // Chunked multipart parsed; an unselected part repeating a name; an early
+         // rejection survives a body still in flight; chunked edges; a rejection behind a
+         // deferred close (DEC-6, DEC-7, TCP-70 — appended last)
+         '1.20.11-request_as_response-content-streaming-chunked',
+         '1.20.12-request_as_response-content-streaming-unselected_repeat',
+         '4.20-request_compliance-early_reject_lingering',
+         '1.20.13-request_as_response-content-streaming-chunked_edges',
+         '4.21-request_compliance-reject_behind_close_drain',
       ],
       'Response/' => [
          '1.1-respond_with_a_simple_hello_world',

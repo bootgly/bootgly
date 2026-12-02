@@ -631,9 +631,10 @@ final class Frame
          return null;
       }
 
-      // @ Multipart detection + body-size cap (only when CL is set).
+      // @ Multipart detection (any body framing) + body-size cap (only when
+      //   CL is set: a chunked body is capped as it is de-chunked).
       $multipartBoundary = '';
-      if ($contentLength !== null) {
+      if ($contentLength !== null || $chunked) {
          $isMultipart = $contentType !== ''
             && stripos($contentType, 'multipart/form-data') === 0;
 
@@ -667,7 +668,7 @@ final class Frame
          $maxSize = $isMultipart
             ? Request::$maxFileSize
             : Request::$maxBodySize;
-         if ($contentLength > $maxSize) {
+         if ($contentLength !== null && $contentLength > $maxSize) {
             $Package->reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
             return null;
          }

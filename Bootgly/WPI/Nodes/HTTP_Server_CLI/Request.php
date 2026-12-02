@@ -1599,6 +1599,45 @@ class Request
          $Decoder = new Decoder_Chunked;
          $Decoder->init();
          $Decoder->Request = $this;
+         // ? Multipart: hand the de-chunked body to the multipart parser on
+         //   the terminal chunk, the way a complete Content-Length body is
+         //   handed below — `Decoder_Chunked` sorts before that parser.
+         if ($Frame->multipartBoundary !== '') {
+            $boundary = $Frame->multipartBoundary;
+            $Decoder->Parser = function (Packages $Package, string $body) use ($boundary): bool {
+               $length = strlen($body);
+               $this->Body->downloaded = 0;
+               $this->Body->length = $length;
+               $this->Body->waiting = true;
+               $this->Body->streaming = true;
+
+               $Multipart = new Decoder_Downloading;
+               $Multipart->init($boundary);
+               $Multipart->Request = $this;
+
+               // @@ One transport read at a time, as a Content-Length body
+               //    arrives: the parser copies the rest of its input per part,
+               //    so a whole body at once would cost parts × body size.
+               $offset = 0;
+               do {
+                  $slice = substr($body, $offset, Packages::READ);
+                  $offset += strlen($slice);
+                  $State = $Multipart->decode($Package, $slice, strlen($slice));
+               } while ($State === States::Incomplete && $offset < $length);
+
+               if ($State === States::Complete) {
+                  return true;
+               }
+
+               // ? Fail closed: a parse that neither completed nor refused
+               //   cannot route as an empty request.
+               if ($Package->rejected === false) {
+                  $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
+               }
+
+               return false;
+            };
+         }
          // ? The decoder keeps this parsed head until the body completes,
          //   so it draws on the same budget the body will.
          if ($Decoder->Bodies->hold(Frame::weigh($Frame->headerRaw, $Frame->fields)) === false) {

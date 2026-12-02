@@ -40,6 +40,7 @@ use function mkdir;
 use function parse_str;
 use function preg_replace;
 use function random_bytes;
+use function str_contains;
 use function str_starts_with;
 use function strcasecmp;
 use function strcspn;
@@ -1938,8 +1939,51 @@ class Decoder_Downloading extends Decoders implements Disconnecting
          if (! empty($this->files)) {
             $filesEncoded = '';
 
+            // ! An unselected file part (`filename=""`) owns no tempfile, so
+            //   it may lose a repeated name: to a real upload, or — between
+            //   unselected parts only — to the last one, as PHP keeps it.
+            //   A name with any `[]` segment (`a[]`, `rows[][doc]`) appends:
+            //   it never repeats, and its parts keep their positions.
+            /** @var array<string,list<int>> $named */
+            $named = [];
             // @@
             foreach ($this->files as $index => $file) {
+               $uploadKey = $this->filesKeys[$index] ?? '';
+               if (str_contains($uploadKey, '[]') === false) {
+                  $named[$uploadKey][] = $index;
+               }
+            }
+            /** @var array<int,true> $unselected */
+            $unselected = [];
+            // @@
+            foreach ($named as $indexes) {
+               if (count($indexes) < 2) {
+                  continue;
+               }
+
+               $kept = [];
+               foreach ($indexes as $index) {
+                  if ($this->files[$index]['error'] !== UPLOAD_ERR_NO_FILE) {
+                     $kept[$index] = true;
+                  }
+               }
+               if ($kept === []) {
+                  $kept[$indexes[count($indexes) - 1]] = true;
+               }
+
+               foreach ($indexes as $index) {
+                  if (isSet($kept[$index]) === false && $this->files[$index]['error'] === UPLOAD_ERR_NO_FILE) {
+                     $unselected[$index] = true;
+                  }
+               }
+            }
+
+            // @@
+            foreach ($this->files as $index => $file) {
+               if (isSet($unselected[$index])) {
+                  continue;
+               }
+
                $uploadKey = $this->filesKeys[$index] ?? '';
                $filesEncoded .= urlencode($uploadKey) . '=' . $index . '&';
             }
@@ -1982,7 +2026,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                //   parent/child collisions. Requiring an exact index bijection
                //   prevents any created tempfile from disappearing outside
                //   both decoder and Request cleanup ownership.
-               if (! $valid || count($seen) !== count($filesData)) {
+               if (! $valid || count($seen) !== count($filesData) - count($unselected)) {
                   $Request->Body->waiting = false;
                   $this->abort();
 

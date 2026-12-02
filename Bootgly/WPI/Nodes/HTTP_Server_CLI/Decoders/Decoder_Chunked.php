@@ -25,6 +25,7 @@ use function strpos;
 use function strspn;
 use function substr;
 use function time;
+use Closure;
 
 use const Bootgly\WPI;
 use Bootgly\WPI\Endpoints\Servers\Decoder\States;
@@ -94,6 +95,13 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
    final public Request $Request;
    private string $buffer = '';
    private string $body = '';
+   //   Multipart hand-off, bound at the install site in Request::decode()
+   //   for a `multipart/form-data` body: it takes the de-chunked body on the
+   //   terminal chunk and parses its parts, so they reach `fields`/`files`
+   //   exactly as a Content-Length body's do. Answers whether the parts were
+   //   accepted; a refusal has already rejected the request.
+   /** @var null|Closure(TCP_Packages, string): bool */
+   public null|Closure $Parser = null;
 
    // * Metadata
    //   Share of the worker-wide unfinished-body budget held by this decoder.
@@ -240,6 +248,7 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
    {
       $this->body = '';
       $this->buffer = '';
+      $this->Parser = null;
       $this->Bodies->release();
    }
 
@@ -577,13 +586,31 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                   $consumed = $size;
                }
 
-               $Body->raw = $this->body;
-               $Body->length = $this->totalSize;
-               $Body->downloaded = $this->totalSize;
-               $Body->waiting = false;
-
-               $this->reset();
                $Package->Decoder = null;
+
+               // ?: Multipart — the parts go to the multipart parser, never
+               //   to `raw` (an empty body has no parts, as with Content-Length).
+               $Parser = $this->Parser;
+               if ($Parser !== null && $this->totalSize > 0) {
+                  $body = $this->body;
+                  $this->reset();
+
+                  if ($Parser($Package, $body) === false) {
+                     $Body->waiting = false;
+                     $Package->consumed = 0;
+                     return States::Rejected;
+                  }
+               }
+               else {
+                  $Body->raw = $this->body;
+                  $Body->length = $this->totalSize;
+                  $Body->downloaded = $this->totalSize;
+                  $Body->waiting = false;
+
+                  $this->reset();
+               }
+
+               // ! The parser counts the decoded body; the wire cursor is ours.
                $Package->consumed = $consumed;
 
                // ! Restore the worker-global Request before the response cycle:

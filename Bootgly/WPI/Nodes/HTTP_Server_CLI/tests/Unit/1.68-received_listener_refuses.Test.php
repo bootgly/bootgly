@@ -54,7 +54,8 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
  *
  * - a listener that throws an application error: `reading()` returns without
  *   a Throwable, the wire is `500 Internal Server Error`, the error is
- *   reported once, the connection is closed and the handler never runs;
+ *   reported once, the connection is closed (or lingering: its write side
+ *   shut, closing on its own — TCP-70) and the handler never runs;
  * - a listener that throws a budget `Decoders\Bodies\Refusal`: the wire is
  *   `503 Service Unavailable`, nothing is reported, the connection is closed;
  * - a listener that does not throw: the handler answers `200`;
@@ -279,7 +280,7 @@ return new Test(
                   'status' => strstr($wire, "\r\n", true) ?: $wire,
                   'reports' => array_column($reports, 'class'),
                   'handled' => $handled,
-                  'closed' => $Connection->status > Connections::STATUS_ESTABLISHED,
+                  'closed' => $Connection->status > Connections::STATUS_ESTABLISHED || $Connection->lingering > 0,
                   // ! The refused request is shed: no URI, no head
                   'shed' => $Refused instanceof Request
                      ? $Refused->URI === '' && $Refused->headers === []
@@ -431,7 +432,7 @@ return new Test(
                         'escaped' => $escaped,
                         'status' => strstr($wire, "\r\n", true) ?: $wire,
                         'handled' => $handled,
-                        'closed' => $Connection->status > Connections::STATUS_ESTABLISHED,
+                        'closed' => $Connection->status > Connections::STATUS_ESTABLISHED || $Connection->lingering > 0,
                         'during' => [
                            'exists' => $seen['exists'] ?? null,
                            'size' => $seen['size'] ?? null,
