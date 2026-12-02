@@ -145,6 +145,16 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    //   early close (peer EOF, spent budget) leaves no timer behind.
    private int $lingerTimer = 0;
    private null|Scheduler $LingerEvent = null;
+   //   No output owed: nothing queued, uploading or awaiting a write event.
+   private bool $idle {
+      get => $this->pendingBuffer === ''
+         && $this->uploading === []
+         && $this->pendingResponses === []
+         && $this->stagedUploading === []
+         && $this->directUploadRemaining === 0
+         && ! $this->uploadAwaiting
+         && ! $this->writeRegistered;
+   }
    //   Absolute reservation for this Package's persistent in-memory transport
    //   bytes. Independent protocol owners use their own token against the
    //   same worker ledger.
@@ -320,6 +330,11 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       if ($this->lingering > 0) {
          return $this->discard($Socket);
       }
+      // ? A close is pending behind owed output (RFC 9112 §9.6): no later
+      //   request on this connection is processed — its bytes are dropped.
+      if ($this->closeAfterDrain) {
+         return $this->discard($Socket);
+      }
 
       // !
       $input = '';
@@ -396,6 +411,15 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       //   socket with a held carry decodes it (a parked deferral released
       //   the requests pipelined behind it).
       if ($buffer === '' && $input === '') {
+         // ? A half-closed peer still reads: owed output drains, then the
+         //   connection closes — never cut short by the peer's FIN.
+         if ($this->idle === false && @feof($Socket)) {
+            $this->closeAfterDrain = true;
+            $this->unwatch($Socket);
+
+            return true;
+         }
+
          $failed = $this->fail($Socket, 'read');
          if ($failed || $this->carry === '') {
             return $failed;
@@ -2148,15 +2172,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $this->lingering = self::LINGER_BUDGET;
 
       // ?: Idle writer — the error is on the wire; linger, then close.
-      if (
-         $this->pendingBuffer === ''
-         && $this->uploading === []
-         && $this->pendingResponses === []
-         && $this->stagedUploading === []
-         && $this->directUploadRemaining === 0
-         && ! $this->uploadAwaiting
-         && ! $this->writeRegistered
-      ) {
+      if ($this->idle) {
          $this->linger();
 
          return;
@@ -2166,12 +2182,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       //   bounded by `maxPendingBytes` and the write stall deadline. A
       //   rejected connection accepts no further input while it drains.
       $this->closeAfterDrain = true;
-      if (isset(Server::$Event)) {
-         try {
-            Server::$Event->del($this->Connection->Socket, Server::$Event::EVENT_READ);
-         }
-         catch (Throwable) {}
-      }
+      $this->unwatch($this->Connection->Socket);
    }
    /**
     * Start the lingering close of a rejected connection (RFC 9112 §9.6),
@@ -2227,8 +2238,26 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
    }
    /**
+    * Stop reading a connection that only drains owed output before it closes.
+    *
+    * @param resource $Socket
+    */
+   private function unwatch ($Socket): void
+   {
+      if (isSet(Server::$Event) === false) {
+         return;
+      }
+
+      try {
+         Server::$Event->del($Socket, Server::$Event::EVENT_READ);
+      }
+      catch (Throwable) {}
+   }
+   /**
     * Discard what the peer of a lingering connection still sends, closing at
-    * its EOF or once the lingering budget is spent.
+    * its EOF or once the lingering budget is spent. While a close waits for
+    * owed output to drain, the peer's bytes are dropped the same way and its
+    * EOF only stops the reading.
     *
     * @param resource $Socket
     */
@@ -2241,6 +2270,12 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $buffer = false;
       }
 
+      // ? Peer EOF while owed output drains: stop reading, the drain closes.
+      if ($buffer === '' && $this->closeAfterDrain && feof($Socket)) {
+         $this->unwatch($Socket);
+
+         return true;
+      }
       // ? Peer EOF or a dead socket — the lingering is over.
       if ($buffer === false || ($buffer === '' && feof($Socket))) {
          $this->lingering = 0;
@@ -2250,10 +2285,12 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
 
       // ? Budget spent — stop reading on the peer's behalf.
-      $this->lingering -= strlen($buffer);
-      if ($this->lingering <= 0) {
-         $this->lingering = 0;
-         $this->Connection->close();
+      if ($this->lingering > 0) {
+         $this->lingering -= strlen($buffer);
+         if ($this->lingering <= 0) {
+            $this->lingering = 0;
+            $this->Connection->close();
+         }
       }
 
       // :

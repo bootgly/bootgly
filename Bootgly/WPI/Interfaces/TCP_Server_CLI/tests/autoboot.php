@@ -84,5 +84,7 @@ return new Suite(
       '1.40-collectors-reboot',
       // # 1.4.x: a rejection that completes a deferred close never lingers on the closed socket (TCP-70)
       '1.41-reject-after-close-drain',
+      // # 1.4.x: a draining close reads no further request and survives the peer half-close (TCP-72, TCP-73)
+      '1.42-close-drain-reading',
    ]
 );
