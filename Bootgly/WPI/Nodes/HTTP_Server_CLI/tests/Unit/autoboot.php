@@ -171,6 +171,9 @@ return new Suite(
       '1.98-header_field_edits_keep_cookies',
       // # 1.4.0: a failed metrics snapshot write logs once per streak; its scrape answers 503
       '1.99-metrics_write_failure',
+      // # 1.4.2: a root launch hands the upload directory to the runtime
+      //   identity, or refuses to start
+      '1.100-root_launch_upload_storage',
       // # 1.4.2: a closing upload() ends the connection at encode time —
       //   nothing pipelined behind it is handled
       '1.101-closing_upload_ends_pipeline',
@@ -184,8 +187,5 @@ return new Suite(
       // # 1.4.3: a deferred closing upload() ends the connection too —
       //   nothing pipelined behind it is handled, answered or errored
       '1.105-deferred_closing_upload_ends_pipeline',
-      // # 1.4.2: a root launch hands the upload directory to the runtime
-      //   identity, or refuses to start
-      '1.100-root_launch_upload_storage',
    ]
 );
