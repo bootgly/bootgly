@@ -1078,7 +1078,10 @@ class Response extends Server\Response
     * @param string $file The project-relative file path to upload.
     * @param int $offset The data offset.
     * @param int|null $length The length of the data to upload.
-    * @param bool $close Close the connection after sending.
+    * @param bool $close Close the connection after sending (HTTP/1.x: the
+    *        answer says `Connection: close` and nothing pipelined behind it
+    *        is handled). An HTTP/2 stream ends only itself, and a `HEAD`
+    *        answer sends no file, so both keep the connection.
     *
     * @return Response The Response instance, for chaining
     */
@@ -1880,8 +1883,11 @@ class Response extends Server\Response
 
                if (is_resource($Package->Connection->Socket)) {
                   // ! Armed only now: a throw before this point may still be
-                  //   answered by a boundary that hands the connection off
-                  if ($closing) {
+                  //   answered by a boundary that hands the connection off.
+                  //   The encode may have asked to close too — a closing
+                  //   `upload()` (Raw): a pipelined request held behind
+                  //   this deferral is then dropped, never handled
+                  if ($closing || $Package->closeAfterWrite) {
                      $Package->closeAfterDrain = true;
                      $Package->closeAfterWrite = true;
                   }
@@ -2026,7 +2032,9 @@ class Response extends Server\Response
                      $Exchange?->finish($Errored->code);
 
                      if (is_resource($Package->Connection->Socket)) {
-                        if ($closing) {
+                        // ! As the success path: the encode may have asked
+                        //   to close too (a closing `upload()`)
+                        if ($closing || $Package->closeAfterWrite) {
                            $Package->closeAfterDrain = true;
                            $Package->closeAfterWrite = true;
                         }

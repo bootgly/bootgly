@@ -171,6 +171,19 @@ return new Suite(
       '1.98-header_field_edits_keep_cookies',
       // # 1.4.0: a failed metrics snapshot write logs once per streak; its scrape answers 503
       '1.99-metrics_write_failure',
+      // # 1.4.2: a closing upload() ends the connection at encode time —
+      //   nothing pipelined behind it is handled
+      '1.101-closing_upload_ends_pipeline',
+      // # 1.4.2: a recycling worker leaves a lingering connection to its deadline
+      '1.102-shed_keeps_lingering',
+      // # 1.4.2: a stream whose head write ends in a lingering close never
+      //   starts; a deferred-hold release on a lingering connection replays
+      //   nothing
+      '1.103-sse_open_on_lingering',
+      '1.104-hold_release_on_lingering',
+      // # 1.4.3: a deferred closing upload() ends the connection too —
+      //   nothing pipelined behind it is handled, answered or errored
+      '1.105-deferred_closing_upload_ends_pipeline',
       // # 1.4.2: a root launch hands the upload directory to the runtime
       //   identity, or refuses to start
       '1.100-root_launch_upload_storage',

@@ -70,7 +70,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    public const int READ = 65_536;
    /**
-    * Lingering close (RFC 9112 §9.6): how many bytes a rejected connection
+    * Lingering close (RFC 9112 §9.6): how many bytes a connection that
+    * closes after its last response — a rejection, `Connection: close` —
     * still discards from its peer, and for how many seconds, before it
     * closes.
     */

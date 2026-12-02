@@ -154,6 +154,23 @@ trait Raw
          );
       }
 
+      // ? A streamed file that closes the connection once it is sent
+      //   (`upload(close: true)`, the default) ends it as `Connection: close`
+      //   does (RFC 9112 §9.6): the head says so, and nothing pipelined
+      //   behind it is handled — the transport drains, then lingers.
+      if ($this->stream && $Request->method !== 'HEAD') {
+         foreach ($this->files as $queued) {
+            if (($queued['close'] ?? false) === true) {
+               if ($Request->protocol === 'HTTP/1.1') {
+                  $Header->set('Connection', 'close');
+               }
+               $Package->closeAfterWrite = true;
+
+               break;
+            }
+         }
+      }
+
       // HTTP/1.0 backward compatibility (RFC 9110 §2.5)
       if ($Request->protocol === 'HTTP/1.0') {
          // Respond with HTTP/1.0 status-line for 1.0 clients

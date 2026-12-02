@@ -1484,10 +1484,13 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       /** @var array<int,resource> $Sockets */
       $Sockets = [];
       foreach (Connections::$Connections as $id => $Connection) {
-         // ? A TLS handshake, a closing connection, or no answer yet
+         // ? A TLS handshake, a closing connection, or no answer yet — or a
+         //   lingering one: its own deadline ends it, and a close now would
+         //   answer what the peer still sends with a reset
          if (
             $Connection->status !== Connections::STATUS_ESTABLISHED
             || $Connection->writes === 0
+            || $Connection->lingering > 0
          ) {
             continue;
          }

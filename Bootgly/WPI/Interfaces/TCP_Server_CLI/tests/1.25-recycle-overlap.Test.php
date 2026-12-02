@@ -179,8 +179,11 @@ PHP;
             }
             $Observed = $Drive($port, $Read, $Client !== false);
             $Observed['master alive'] = is_resource($Process) && proc_get_status($Process)['running'];
-            // ! Let the last drains finish so their log lines are read
-            $settle = hrtime(true) + 1_000_000_000;
+            // ! Let the last drains finish so their log lines are read: a
+            //   drain tick (one second) after the connections that linger
+            //   after their last response end — within their two-second
+            //   deadline, as a recycling worker leaves them to it
+            $settle = hrtime(true) + 4_000_000_000;
             while (hrtime(true) < $settle) {
                $Read();
                usleep(50_000);

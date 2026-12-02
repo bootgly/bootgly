@@ -114,6 +114,11 @@ return new Test(
             if ($Pump !== null) {
                $Pump();
             }
+            // ? Closed by the server already: nothing left to wait for, and
+            //   the case's own assertion names what broke
+            if (is_resource($Socket) === false) {
+               return;
+            }
             $Reads = [$Socket];
             $Writes = null;
             $Excepts = null;
