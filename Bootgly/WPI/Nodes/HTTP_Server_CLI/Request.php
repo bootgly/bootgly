@@ -1638,18 +1638,12 @@ class Request
                return false;
             };
          }
-         // ? The decoder keeps this parsed head until the body completes,
-         //   so it draws on the same budget the body will.
-         if ($Decoder->Bodies->hold(Frame::weigh($Frame->headerRaw, $Frame->fields)) === false) {
-            $Decoder->Bodies->release();
-            $this->Body->waiting = false;
-            $Package->consumed = 0;
-            $Package->reject("HTTP/1.1 503 Service Unavailable\r\n\r\n");
-            return States::Rejected;
-         }
-         // @ Decoder_Chunked implements Feeding, so TCP_Server_CLI pipelines
-         //   every byte after the request head into it exactly once.
-         $Package->Decoder = $Decoder;
+         // ! Installed (and charged) at the end of this decode, after the
+         //   body bytes this read already carries were decoded inline.
+         $Chunked = $Decoder;
+      }
+      else {
+         $Chunked = null;
       }
 
       // @ Expect: 100-continue — write the interim response only after
@@ -1826,6 +1820,41 @@ class Request
 
       // @ return Request length
       $Package->consumed = $length;
+
+      // ? Chunked body: decode what this read already carries inline, as a
+      //   complete Content-Length body is — a body that completes here
+      //   holds nothing past this read, so it never draws on the worker
+      //   budget nor stays installed.
+      if ($Chunked !== null) {
+         if ($size > $length) {
+            $State = $Chunked->decode($Package, substr($buffer, $length), $size - $length);
+
+            if ($State === States::Complete) {
+               // ! The decoder reported its wire cursor; the head precedes it
+               $Package->consumed += $length;
+               return States::Complete;
+            }
+            if ($State === States::Rejected) {
+               return States::Rejected;
+            }
+
+            // ! Incomplete: the decoder kept every byte after the head
+            $Package->consumed = $size;
+         }
+
+         // ? The body outlives this read: the decoder keeps it, and this
+         //   parsed head, until it completes, so both draw on the budget.
+         if ($Chunked->charge(Frame::weigh($Frame->headerRaw, $Frame->fields)) === false) {
+            $Chunked->disconnect();
+            $Package->consumed = 0;
+            $Package->reject("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+            return States::Rejected;
+         }
+         // @ Decoder_Chunked implements Feeding, so TCP_Server_CLI pipelines
+         //   every later byte into it exactly once.
+         $Package->Decoder = $Chunked;
+      }
+
       return States::Complete;
    }
 

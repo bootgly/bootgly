@@ -953,9 +953,15 @@ return new Test(
                ];
             };
 
-            // @ The transport pipelines the rest of read 1 — the size line —
-            //   into the decoder the head installed
-            $row['first'] = $Step(substr($wire, $Package->consumed));
+            // @ `Request::decode()` decoded the rest of read 1 — the size
+            //   line — inline and installed the decoder for the body it left
+            //   unfinished: every byte of the read consumed, nothing held yet
+            $row['first'] = [
+               'consumed' => $Package->consumed === strlen($wire),
+               'body' => strlen((string) $Body->getValue($Decoder)),
+               'wire' => strlen((string) $Wire->getValue($Decoder)),
+               'charged' => $Measure(),
+            ];
             // @ Read 2: exactly the chunk's data, half a transport read — the
             //   empty body keeps this read's string, and its allocation, whole
             $row['second'] = $Step(str_repeat('i', $half));
@@ -1173,7 +1179,7 @@ return new Test(
             && Buffers::weigh($h['adopted'] ?? 0) < Buffers::weigh($slice),
          'i' => ($i['half'] ?? null) === intdiv($slice, 2)
             && ($i['parsed'] ?? null) === States::Complete->name
-            && ($i['first']['state'] ?? null) === States::Incomplete->name
+            && ($i['first']['consumed'] ?? null) === true
             && ($i['first']['body'] ?? null) === 0
             && ($i['first']['wire'] ?? null) === 0
             && ($i['second']['state'] ?? null) === States::Incomplete->name

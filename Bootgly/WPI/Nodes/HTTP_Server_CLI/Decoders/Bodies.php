@@ -68,19 +68,17 @@ final class Bodies
    public private(set) int $head = 0;
 
    // * Metadata
-   /** This decoder's footprint in the worker memory budget (Inbound share). */
-   private Buffers $Buffers;
+   /**
+    * This decoder's footprint in the worker memory budget (Inbound share),
+    * opened by its first charge: a body that completes in the read that
+    * carried its head is never charged, so it never builds one.
+    */
+   private null|Buffers $Buffers = null;
    /** Footprint of the body bytes this decoder holds, the head excluded. */
    private int $footprint = 0;
    /** Whether `release()` returned everything this token held. */
    private bool $released = false;
 
-
-   public function __construct ()
-   {
-      // * Metadata
-      $this->Buffers = new Buffers(Shares::Inbound);
-   }
 
    /**
     * Hold exactly `$bytes` for this decoder, spending `$footprint` bytes of
@@ -105,6 +103,7 @@ final class Bodies
       // ? The footprint — with the kept head — must fit the Inbound share
       //   of the worker budget
       $footprint = max(0, $footprint);
+      $this->Buffers ??= new Buffers(Shares::Inbound);
       if ($this->Buffers->reserve($footprint + $this->head) === false) {
          return false;
       }
@@ -130,6 +129,7 @@ final class Bodies
       $head = max(0, $head);
 
       // ?
+      $this->Buffers ??= new Buffers(Shares::Inbound);
       if ($this->Buffers->reserve($this->footprint + $head) === false) {
          return false;
       }
@@ -165,12 +165,8 @@ final class Bodies
     */
    public function release (): void
    {
-      // ? A token built without its constructor (a test double) holds nothing
-      if (isSet($this->Buffers) === false) { // @phpstan-ignore isset.initializedProperty
-         return;
-      }
-
-      $this->Buffers->release();
+      // ! A token never charged has no footprint to return
+      $this->Buffers?->release();
       $this->footprint = 0;
       $this->head = 0;
       $this->released = true;

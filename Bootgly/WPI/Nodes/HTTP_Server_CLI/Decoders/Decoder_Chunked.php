@@ -112,6 +112,11 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
    private int $chunkSize = 0;
    private int $chunkRead = 0;
    private int $totalSize = 0;
+   //   Whether this decoder draws on the worker budget: set by `charge()` once
+   //   it stays installed past the read that carried the request head. Until
+   //   then `decode()` runs inline in `Request::decode()` and holds nothing
+   //   across reads.
+   private bool $charging = false;
 
 
    /**
@@ -229,6 +234,7 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
 
    public function init (): void
    {
+      $this->charging = false;
       $this->Bodies = new Bodies;
       $this->buffer = '';
       $this->body = '';
@@ -250,6 +256,57 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
       $this->buffer = '';
       $this->Parser = null;
       $this->Bodies->release();
+   }
+
+   /**
+    * Draw on the worker budget for what this decoder keeps once it stays
+    * installed across reads: the parsed request head (`$head`, its
+    * `Request\Frame::weigh()`) and the body and wire it holds now. From here
+    * on every `decode()` re-prices the reservation before it parses.
+    *
+    * A body that completes in the read that carried its head never calls
+    * this: nothing of it outlives that read, as with a Content-Length body.
+    *
+    * Returns false when it does not fit — the caller must reject the request.
+    *
+    * @param int $head The footprint of the parsed request head.
+    */
+   public function charge (int $head): bool
+   {
+      // !
+      $this->charging = true;
+
+      // :
+      return $this->Bodies->hold($head) && $this->reserve();
+   }
+
+   /**
+    * Reserve the body and wire this decoder holds in the worker budget.
+    *
+    * `Request::$maxBodySize` bounds THIS body; the worker budget bounds the
+    * sum of every unfinished one. Both the decoded body and the
+    * not-yet-parsed wire behind it survive across reads, so both count.
+    *
+    * The footprint is priced for the end of the read being decoded: decoding
+    * moves wire bytes into the body, which may then cross an allocator class
+    * the two strings did not reach apart. At most the whole wire joins the
+    * body and at most the whole wire stays behind it — and either string, at
+    * half a transport read or more, may be that read adopted whole
+    * (`Packages::READ`).
+    */
+   private function reserve (): bool
+   {
+      // !
+      $body = strlen($this->body) + strlen($this->buffer);
+      $wire = strlen($this->buffer);
+      $read = intdiv(TCP_Packages::READ, 2);
+
+      // :
+      return $this->Bodies->reserve(
+         $body,
+         Buffers::weigh($body >= $read ? max($body, TCP_Packages::READ) : $body)
+            + Buffers::weigh($wire >= $read ? max($wire, TCP_Packages::READ) : $wire)
+      );
    }
 
    /**
@@ -320,27 +377,12 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
       $carried = strlen($this->buffer);
       $this->buffer .= $buffer;
 
-      // ? `Request::$maxBodySize` bounds THIS body; the worker budget bounds
-      //   the sum of every unfinished one. Both the decoded body and the
-      //   not-yet-parsed wire behind it survive across reads, so both count.
-      //   Checked right after the append, so the reservation covers what is
-      //   now held; a refusal drops all of it.
-      //   The footprint is priced for the end of this read: decoding moves
-      //   wire bytes into the body, which may then cross an allocator class
-      //   the two strings did not reach apart. At most the whole wire joins
-      //   the body and at most the whole wire stays behind it — and either
-      //   string, at half a transport read or more, may be that read adopted
-      //   whole (`Packages::READ`).
-      $body = strlen($this->body) + strlen($this->buffer);
-      $wire = strlen($this->buffer);
-      $read = intdiv(TCP_Packages::READ, 2);
-      if (
-         $this->Bodies->reserve(
-            $body,
-            Buffers::weigh($body >= $read ? max($body, TCP_Packages::READ) : $body)
-               + Buffers::weigh($wire >= $read ? max($wire, TCP_Packages::READ) : $wire)
-         ) === false
-      ) {
+      // ? An installed decoder holds its body across reads: re-price it in
+      //   the worker budget right after the append, so the reservation
+      //   covers what is now held; a refusal drops all of it. The inline
+      //   decode of the head's own read is charged by `Request::decode()`
+      //   only if the body outlives it (`charge()`).
+      if ($this->charging && $this->reserve() === false) {
          $Body->waiting = false;
          $this->reset();
          $Package->Decoder = null;

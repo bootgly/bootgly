@@ -187,5 +187,8 @@ return new Suite(
       // # 1.4.3: a deferred closing upload() ends the connection too —
       //   nothing pipelined behind it is handled, answered or errored
       '1.105-deferred_closing_upload_ends_pipeline',
+      // # 1.4.4: a chunked body completed in the read that carried its head
+      //   is decoded inline and never charged; one that outlives it is
+      '1.106-chunked_body_charged_across_reads',
    ]
 );
