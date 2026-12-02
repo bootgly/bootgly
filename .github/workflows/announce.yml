@@ -15,26 +15,68 @@ name: Announce (social networks)
 # Pre-releases (-beta.N, -rc.N) are never announced; `released` also fires when
 # a pre-release is promoted to stable, and never for a pre-release.
 #
-# Networks and their repository secrets:
-#   telegram — TELEGRAM_BOT_TOKEN: a bot allowed to post in @bootgly.
-#   discord  — DISCORD_WEBHOOK_URL: the webhook of the announcements channel.
+# Networks and their secrets:
+#   telegram — TELEGRAM_BOT_TOKEN (repository): a bot allowed to post in @bootgly.
+#   discord  — DISCORD_WEBHOOK_URL (repository): the announcements channel's webhook.
+#   x        — in the environment `x`, deployed from the branch `main` and the
+#              tags `v*` (a tag rule, never a branch rule); the ruleset "Release
+#              tags" lets only admins create, move or delete a `v*` tag, so only
+#              main, the monthly run and release tags read them. They are
+#              X_CLIENT_ID and X_CLIENT_SECRET, the OAuth 2.0 client
+#              of the X app (scopes tweet.read, tweet.write, users.read,
+#              offline.access); X_REFRESH_TOKEN, its refresh token;
+#              GH_SECRETS_PAT, a fine-grained token of this repository allowed
+#              to write that environment's secrets (Environments: Read and write).
+#              Create the environment with its rules before setting its secrets:
+#              a job that names a missing environment creates it without rules.
 # Each network is a job of its own: a missing secret or a failed post fails
 # that job only, and "Re-run failed jobs" retries only the networks that
-# failed (a post that timed out after the network accepted it is posted again).
+# failed (a post that timed out after the network accepted it is posted again;
+# X refuses the same text twice: check @bootgly before re-running its job).
+#
+# X accepts a refresh token once: every X job that posts trades it for an
+# access token and saves the new one into X_REFRESH_TOKEN, after saving the
+# current one back (a token that cannot write the secret fails the job before
+# the trade). Those jobs and `rotate`, which trades it on the 1st of every
+# month so it never expires between releases, share the concurrency group
+# `x-token`, queued in order: no two trade the same token. Dry runs (run by
+# the `announce` job, without the environment) and MINOR/MAJOR release events
+# never trade and stay out of it. Never cancel a running X job: one cancelled
+# between the trade and the save loses the token (the script holds off the
+# runner's first signals and keeps them from gh, but not its kill).
+#
+# When X refuses the refresh token, or one is lost, authorize the app again,
+# signed in to X as @bootgly (PKCE; the client's id and secret in the shell),
+# while no X job is queued or running — each saves back the token it started
+# with before trading it:
+#   1. verifier=$(openssl rand -hex 32)
+#      challenge=$(printf %s "$verifier" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d =)
+#   2. Open https://x.com/i/oauth2/authorize?response_type=code&client_id=<X_CLIENT_ID>&redirect_uri=<callback>&scope=tweet.read%20tweet.write%20users.read%20offline.access&state=bootgly&code_challenge=<challenge>&code_challenge_method=S256
+#      (<callback>: a callback URL registered in the app, URL-encoded), approve,
+#      and copy `code` from the address X redirects to.
+#   3. curl -s -u "$X_CLIENT_ID:$X_CLIENT_SECRET" -d grant_type=authorization_code -d code=<code> --data-urlencode redirect_uri=<callback> -d code_verifier="$verifier" https://api.x.com/2/oauth2/token
+#      answers with `refresh_token`.
+#   4. gh secret set X_REFRESH_TOKEN --env x --repo bootgly/bootgly (paste it),
+#      then dispatch this workflow with `rotate` to check it.
 #
 # A manual dispatch announces a given tag (and post, for MINOR/MAJOR) — a dry
-# run by default, which prints each payload and posts nothing.
+# run by default, which prints each payload, posts nothing and never trades
+# X's token. `rotate` only trades it: a check of the X secrets that posts
+# nothing.
 
-run-name: Announce ${{ github.event.release.tag_name || inputs.tag }}
+run-name: ${{ (github.event_name == 'schedule' || inputs.rotate) && 'Rotate the X token' || format('Announce {0}', github.event.release.tag_name || inputs.tag) }}
 
 on:
   release:
     types: [released]
+  schedule:
+    - cron: '17 12 1 * *'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Stable release tag to announce (e.g. v1.3.0).'
-        required: true
+        description: 'Stable release tag to announce (e.g. v1.3.0); not needed with rotate.'
+        required: false
+        default: ''
       post:
         description: 'Slug of its post on bootgly.com/blog (MINOR/MAJOR only, e.g. whats-new-in-bootgly-1-3).'
         required: false
@@ -42,19 +84,25 @@ on:
       network:
         description: 'Network to post on.'
         type: choice
-        options: [all, telegram, discord]
+        options: [all, telegram, discord, x]
         default: all
       dry_run:
         description: 'Print the messages without posting them.'
         type: boolean
         default: true
+      rotate:
+        description: 'Only rotate the X refresh token (posts nothing; the other inputs are ignored).'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# ! Queued in order: a later run of the same tag never cancels a pending one
 concurrency:
   group: announce-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   announce:
@@ -63,8 +111,9 @@ jobs:
     #   pre-release), and the script refuses anything that is not stable.
     if: >-
       github.repository == 'bootgly/bootgly' &&
-      (github.event_name == 'workflow_dispatch' ||
-      (!github.event.release.prerelease && !contains(github.event.release.tag_name, '-')))
+      ((github.event_name == 'workflow_dispatch' && !inputs.rotate && (inputs.network != 'x' || inputs.dry_run)) ||
+      (github.event_name == 'release' &&
+      !github.event.release.prerelease && !contains(github.event.release.tag_name, '-')))
     runs-on: ubuntu-latest
     # ! A post is announced right after its push to the website: the script
     #   waits up to 15 minutes for the deploy to serve it.
@@ -72,17 +121,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        network: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.network != 'all' && format('["{0}"]', inputs.network) || '["telegram","discord"]') }}
+        # ! X posts from its own job; its dry run, which never trades, runs here
+        network: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.network != 'all' && format('["{0}"]', inputs.network) || (github.event_name == 'workflow_dispatch' && inputs.dry_run) && '["telegram","discord","x"]' || '["telegram","discord"]') }}
 
     steps:
       - name: Checkout the announcement script
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           sparse-checkout: .github/scripts
           persist-credentials: false
 
       - name: Set up PHP
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: '8.4'
           coverage: none
@@ -99,4 +149,88 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ matrix.network == 'telegram' && secrets.TELEGRAM_BOT_TOKEN || '' }}
           TELEGRAM_CHAT: '@bootgly'
           DISCORD_WEBHOOK_URL: ${{ matrix.network == 'discord' && secrets.DISCORD_WEBHOOK_URL || '' }}
+        run: php .github/scripts/announce.php
+
+  x:
+    name: announce on x
+    if: >-
+      github.repository == 'bootgly/bootgly' &&
+      ((github.event_name == 'workflow_dispatch' && !inputs.rotate && !inputs.dry_run && (inputs.network == 'all' || inputs.network == 'x')) ||
+      (github.event_name == 'release' &&
+      !github.event.release.prerelease && !contains(github.event.release.tag_name, '-') &&
+      !endsWith(github.event.release.tag_name, '.0')))
+    runs-on: ubuntu-latest
+    # ! The wait for the post comes before the trade: room left to save the token
+    timeout-minutes: 25
+    environment: x
+    # ! X's refresh token is single-use: one trading job at a time, across
+    #   runs, in order (a MINOR/MAJOR release event, which only says it waits
+    #   for its post, and a dry run never get here)
+    concurrency:
+      group: x-token
+      cancel-in-progress: false
+      queue: max
+
+    steps:
+      - name: Checkout the announcement script
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.4'
+          coverage: none
+
+      - name: Announce
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          POST: ${{ inputs.post }}
+          NETWORKS: x
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+          GH_TOKEN: ${{ github.token }}
+          X_CLIENT_ID: ${{ secrets.X_CLIENT_ID }}
+          X_CLIENT_SECRET: ${{ secrets.X_CLIENT_SECRET }}
+          X_REFRESH_TOKEN: ${{ secrets.X_REFRESH_TOKEN }}
+          X_ENVIRONMENT: x
+          GH_SECRETS_PAT: ${{ secrets.GH_SECRETS_PAT }}
+        run: php .github/scripts/announce.php
+
+  rotate:
+    name: rotate the X token
+    if: >-
+      github.repository == 'bootgly/bootgly' &&
+      (github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.rotate))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: x
+    concurrency:
+      group: x-token
+      cancel-in-progress: false
+      queue: max
+
+    steps:
+      - name: Checkout the announcement script
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.4'
+          coverage: none
+
+      - name: Rotate
+        env:
+          ROTATE: '1'
+          X_CLIENT_ID: ${{ secrets.X_CLIENT_ID }}
+          X_CLIENT_SECRET: ${{ secrets.X_CLIENT_SECRET }}
+          X_REFRESH_TOKEN: ${{ secrets.X_REFRESH_TOKEN }}
+          X_ENVIRONMENT: x
+          GH_SECRETS_PAT: ${{ secrets.GH_SECRETS_PAT }}
         run: php .github/scripts/announce.php
