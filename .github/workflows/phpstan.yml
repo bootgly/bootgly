@@ -5,8 +5,17 @@ on:
   push:
     branches:
       - 'main'
+      - 'dev'
+      - 'hotfix/**'
     paths-ignore:
       - '**/README.md'
+  # ! No `paths-ignore`: a filtered pull request would leave its required
+  #   checks pending forever.
+  pull_request:
+    branches:
+      - 'main'
+      - 'dev'
+      - 'hotfix/**'
 
 permissions:
   contents: read

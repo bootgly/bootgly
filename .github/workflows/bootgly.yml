@@ -2,20 +2,26 @@ name: Bootgly (test)
 
 on:
   workflow_dispatch:
+  # ! Release model: `main` is the latest release (pull requests only), `dev`
+  #   the next MINOR/MAJOR, `hotfix/vX.Y.Z` the next PATCH.
   push:
     branches:
       - 'main'
+      - 'dev'
+      - 'hotfix/**'
     paths-ignore:
       - '**/README.md'
   # ! A pull request runs every job; its coverage job gates the lines it changed.
+  #   No `paths-ignore`: a filtered pull request would leave its required
+  #   checks pending forever.
   pull_request:
     branches:
       - 'main'
-    paths-ignore:
-      - '**/README.md'
-  # ! A release runs the coverage jobs only (the matrix ran on the candidate; the
-  #   version-bump commit the tag points at is pushed with `[skip ci]`): the tree
-  #   gate on the tag, its clover attached to the release.
+      - 'dev'
+      - 'hotfix/**'
+  # ! A release runs the coverage jobs only (the matrix ran on the release pull
+  #   request and on the push of its merge commit to `main`, which the tag
+  #   points at): the tree gate on the tag, its clover attached to the release.
   release:
     types: [published]
   # ! The distro, Sury and Remi packages the container cells install move
@@ -26,6 +32,12 @@ on:
 
 permissions:
   contents: read
+
+# ! A newer push to a pull request cancels its older run; every other run is
+#   its own group, so a push to a branch is never cancelled while pending.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # The style rules are OS- and PHP-independent (token-level checks): one job.
@@ -421,9 +433,15 @@ jobs:
   # The coverage gate: the whole suite under PCOV, measured over every PHP
   # source in Bootgly/ (files no test loads count at zero). Not on the weekly
   # schedule: that run watches distro drift, which does not move coverage.
-  #   push to main  — the statements floor over the tree; clover as an artifact.
+  #   push          — the statements floor over the tree; clover as an artifact.
   #   pull request  — the same floor over the lines the pull request changed,
-  #                   and no changed class left without a covered statement.
+  #                   and no changed class left without a covered statement;
+  #                   a pull request from this repository's `dev` or
+  #                   `hotfix/vX.Y.Z`, or from `main` into `dev` (a
+  #                   back-merge), keeps the tree floor only: an integration
+  #                   branch spans many changes, and their forked-worker
+  #                   lines (invisible to PCOV, below) would fail it by
+  #                   construction.
   #   release       — the tree gate on the tag; its clover is attached to the
   #                   release as bootgly-<tag>-coverage.clover.xml.
   coverage:
@@ -431,11 +449,6 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    # ! A newer pull-request push cancels the older gate; every other run is
-    #   its own group, so a push to main is never cancelled while pending.
-    concurrency:
-      group: coverage-${{ github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     env:
       # ! The statements floor (percent of executable statements in Bootgly/).
       #   Baseline over the 1.2.0 tree (these flags run locally on PHP 8.5):
@@ -483,6 +496,10 @@ jobs:
           BOOTGLY_CI_XDEBUG: 0
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
+          # ! A fork names its branches freely: only this repository's own
+          #   integration branches skip the changed-lines gate
+          INTERNAL: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           set -- --coverage --coverage-driver=pcov --coverage-path=Bootgly/ \
              --coverage-floor="$BOOTGLY_COVERAGE_FLOOR" \
@@ -490,7 +507,17 @@ jobs:
           # ? A pull request is gated on the lines it changed; the checkout is
           #   its merge commit, so the range ends at the measured tree
           if [ "$EVENT" = pull_request ]; then
-             set -- "$@" --coverage-diff="origin/$BASE...HEAD" --coverage-classes
+             integration=false
+             if [ "$INTERNAL" = true ]; then
+                if [ "$HEAD" = dev ] || [ "$HEAD:$BASE" = main:dev ] ||
+                   [[ "$HEAD" =~ ^hotfix/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                   integration=true
+                fi
+             fi
+             # ? An integration branch's pull request keeps the tree floor only
+             if [ "$integration" = false ]; then
+                set -- "$@" --coverage-diff="origin/$BASE...HEAD" --coverage-classes
+             fi
           fi
           bash .github/scripts/test.sh "$@"
       -

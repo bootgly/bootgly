@@ -38,7 +38,9 @@ name: Announce (social networks)
 # access token and saves the new one into X_REFRESH_TOKEN, after saving the
 # current one back (a token that cannot write the secret fails the job before
 # the trade). Those jobs and `rotate`, which trades it on the 1st of every
-# month so it never expires between releases, share the concurrency group
+# month so it never expires between releases (the scheduled run starts on the
+# default branch, `dev`, which `x` does not allow: its `handoff` job dispatches
+# the rotation onto `main`), share the concurrency group
 # `x-token`, queued in order: no two trade the same token. Dry runs (run by
 # the `announce` job, without the environment) and MINOR/MAJOR release events
 # never trade and stay out of it. Never cancel a running X job: one cancelled
@@ -198,12 +200,30 @@ jobs:
           GH_SECRETS_PAT: ${{ secrets.GH_SECRETS_PAT }}
         run: php .github/scripts/announce.php
 
+  # ! A schedule runs on the default branch (`dev`), which the environment `x`
+  #   never allows: the secrets stay readable from `main` and release tags
+  #   only. The monthly run hands the rotation to `main` instead (a dispatch
+  #   by the workflow token is the one event that token may start).
+  handoff:
+    name: hand the X token rotation to main
+    if: github.repository == 'bootgly/bootgly' && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+
+    steps:
+      - name: Dispatch the rotation on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: gh workflow run announce.yml --repo "$REPOSITORY" --ref main -f rotate=true
+
   rotate:
     name: rotate the X token
     if: >-
       github.repository == 'bootgly/bootgly' &&
-      (github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && inputs.rotate))
+      github.event_name == 'workflow_dispatch' && inputs.rotate
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: x
