@@ -71,5 +71,7 @@ return new Suite(
       '8.14-s3-reader-fold',
       // # 1.4.5: the type, ETag and metadata of an object
       '8.15-s3-reader-inspect',
+      // # 1.4.6: the wait of a disk, and the completion's floor
+      '7.13-s3-fake-timeout',
    ]
 );

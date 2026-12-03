@@ -18,12 +18,16 @@ use function count;
 use function explode;
 use function fclose;
 use function feof;
+use function fmod;
 use function fread;
 use function fwrite;
 use function hexdec;
 use function implode;
 use function in_array;
 use function is_array;
+use function is_finite;
+use function is_float;
+use function is_int;
 use function is_string;
 use function ksort;
 use function max;
@@ -76,7 +80,18 @@ use Bootgly\ABI\Resources\Storage\Drivers\S3\Writer;
  */
 class S3 extends Driver
 {
+   /** Seconds a disk without a `timeout` option waits to connect and for each socket read. */
    private const int TIMEOUT = 30;
+   /**
+    * Seconds the answer of a request the store answers only once its work is done waits at
+    * least: the completion of a Multipart Upload (the store joins every part) and a server-side
+    * copy. Its connection waits the disk's `timeout`.
+    */
+   private const int COMPLETION = 120;
+   /** The shortest `timeout` a disk takes, in seconds: a socket wait counts whole milliseconds. */
+   private const float RESOLUTION = 0.001;
+   /** The longest `timeout` a disk takes, in seconds (the socket calls take whole seconds as an int). */
+   private const int HORIZON = 2_147_483_647;
    private const int PART = 16 * 1024 * 1024;   // 16 MiB (S3 min part = 5 MiB; max 10000 parts)
    private const int CONCURRENCY = 4;           // multipart parts uploaded in parallel
    private const int ANSWER = 32 * 1024 * 1024; // a buffered (XML) answer never legitimately gets near this
@@ -138,6 +153,17 @@ class S3 extends Driver
    protected bool $pathStyle;
    /** Whether TLS peers are verified (a snapshot). */
    protected bool $verify;
+   /**
+    * Seconds the disk waits to connect, and for each read or write of a socket, before the
+    * request fails as `Transport` (the `timeout` option, a snapshot). The answer of a
+    * `CompleteMultipartUpload` and of a `CopyObject` waits at least `COMPLETION`.
+    */
+   protected int|float $timeout;
+   /**
+    * Seconds the answer of the request being sent waits at least: `COMPLETION` while `prolong()`
+    * sends one, else 0 (the connection always waits `$timeout`).
+    */
+   private int $floor = 0;
    /** The key prefix (a snapshot). */
    protected string $prefix;
    /** The `Host` value (a snapshot). */
@@ -160,12 +186,17 @@ class S3 extends Driver
 
    /**
     * Build the S3 driver from a disk's `root` (key prefix) and `options`
-    * (bucket, region, key, secret, optional endpoint/path_style/token/service).
+    * (bucket, region, key, secret, optional endpoint/path_style/token/service/timeout).
+    *
+    * `timeout` is the seconds (`int|float` from 0.001 to 2147483647, default 30) the disk waits to
+    * connect and for each read or write of a socket; the answer of a `CompleteMultipartUpload`
+    * and of a `CopyObject` waits at least 120 s.
     *
     * @param array<string,mixed> $options
     *
-    * @throws InvalidArgumentException For an insecure transport that was not opted into, or a
-    *    key, region, service or token holding a space or a control character.
+    * @throws InvalidArgumentException For an insecure transport that was not opted into, a
+    *    key, region, service or token holding a space or a control character, or a `timeout`
+    *    that is not a number of seconds from 0.001 to 2147483647.
     */
    public function __construct (string $root, #[SensitiveParameter] array $options = [])
    {
@@ -186,6 +217,19 @@ class S3 extends Driver
       $this->verify = $this->Writer->verify;
       $this->prefix = $this->Writer->prefix;
       $this->authority = $this->Writer->authority;
+      $timeout = $options['timeout'] ?? self::TIMEOUT;
+      // ? A store that never answers must not park the caller forever, nor one that answers
+      //   slowly fail every request: the wait is a finite number of seconds, at least one
+      //   millisecond (below it a socket wait is no wait: it fails at once or never blocks)
+      if (
+         (is_int($timeout) === false && is_float($timeout) === false)
+         || is_finite($timeout) === false
+         || $timeout < self::RESOLUTION
+         || $timeout > self::HORIZON
+      ) {
+         throw new InvalidArgumentException("S3 disk: the 'timeout' option is a number of seconds from 0.001 to 2147483647.");
+      }
+      $this->timeout = $timeout;
       $this->Calls = new WeakMap;
 
       $this->Uploads = new Uploads(
@@ -520,7 +564,8 @@ class S3 extends Driver
     * Copy a key to another (PUT + x-amz-copy-source).
     *
     * False — with the reason on `$error` — when the store refuses the copy, including a copy
-    * it reports failed inside a `200` answer.
+    * it reports failed inside a `200` answer. The copy waits at least 120 s for its answer: the
+    * store copies the object before it answers.
     */
    public function copy (string $from, string $to): bool
    {
@@ -528,7 +573,7 @@ class S3 extends Driver
       try {
          $this->error = '';
          $target = $this->Writer->locate($to);
-         [$code, $headers, $body] = $this->call('PUT', $target, [], '', [
+         [$code, $headers, $body] = $this->prolong('PUT', $target, [], '', [
             'x-amz-copy-source' => $this->Writer->source($from),
          ]);
          $Failure = Reader::judge(Operations::CopyObject, $code, $headers, $body, "S3 COPY {$target}");
@@ -844,6 +889,28 @@ class S3 extends Driver
    }
 
    /**
+    * Sign and send one request the store answers only once its work is done (the completion of
+    * a Multipart Upload, a server-side copy), waiting at least `COMPLETION` seconds for its
+    * answer — its connection still waits `$timeout`; `[code, headers, body]` like `call()`.
+    *
+    * @param array<string,string> $query
+    * @param array<string,string> $extra
+    *
+    * @return array{0:int,1:array<string,string|array<int,string>>,2:string}
+    */
+   private function prolong (string $method, string $path, array $query, string $body, array $extra): array
+   {
+      $this->floor = self::COMPLETION;
+      try {
+         // :
+         return $this->call($method, $path, $query, $body, $extra);
+      }
+      finally {
+         $this->floor = 0;
+      }
+   }
+
+   /**
     * Connect to the disk's endpoint (TLS for `https`); false when the connection fails.
     *
     * @return resource|false
@@ -857,7 +924,7 @@ class S3 extends Driver
          ($secure !== null ? 'tls' : 'tcp') . "://{$this->Writer->host}:{$this->Writer->port}",
          $errno,
          $error,
-         self::TIMEOUT,
+         (float) $this->timeout,
          STREAM_CLIENT_CONNECT,
          $context
       );
@@ -865,7 +932,10 @@ class S3 extends Driver
       if ($socket === false) {
          return false;
       }
-      stream_set_timeout($socket, self::TIMEOUT);
+      // @ Each read or write waits the timeout — at least the floor of a request the store answers
+      //   only once its work is done
+      $wait = max($this->timeout, $this->floor);
+      stream_set_timeout($socket, (int) $wait, (int) (fmod($wait, 1) * 1_000_000));
 
       // :
       return $socket;
@@ -1138,10 +1208,13 @@ class S3 extends Driver
    /**
     * Complete a multipart upload from its CompleteMultipartUpload body (`Writer::join()`);
     * false with the reason on `$error`. The upload stays open on failure: the caller decides.
+    *
+    * The completion waits at least `COMPLETION` seconds: the store joins every part before it
+    * answers.
     */
    private function conclude (string $key, string $uploadId, string $completion): bool
    {
-      [$code, $headers, $body] = $this->call('POST', $key, ['uploadId' => $uploadId], $completion, [
+      [$code, $headers, $body] = $this->prolong('POST', $key, ['uploadId' => $uploadId], $completion, [
          'Content-Type' => 'application/xml',
       ]);
       // ? S3 can return 200 with an <Error> body on Complete
@@ -1455,7 +1528,7 @@ class S3 extends Driver
          $write = null;
          $except = null;
          // ? false = select error; 0 = timeout, no socket readable (stuck/half-open peer → don't spin)
-         $ready = @stream_select($read, $write, $except, self::TIMEOUT);
+         $ready = @stream_select($read, $write, $except, (int) $this->timeout, (int) (fmod($this->timeout, 1) * 1_000_000));
          if ($ready === false || $ready === 0) {
             $this->reap($socks);
 
