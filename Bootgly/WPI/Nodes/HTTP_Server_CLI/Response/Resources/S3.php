@@ -583,6 +583,8 @@ class S3 extends Resource implements Scheduling
          if ($code === 0 && $status !== '') {
             return $this->record(match ($status) {
                'Response Too Large' => new Failure(0, '', Kinds::Protocol, "S3 GET {$key}: the answer is larger than the read limit ({$this->maxResponseBytes} bytes)"),
+               // ! The client refused the answer's framing (a Content-Length that is no length)
+               'Invalid Response' => new Failure(0, '', Kinds::Protocol, "S3 GET {$key}: malformed answer"),
                'Truncated Response' => new Failure(0, '', Kinds::Transport, 'S3 GET: incomplete response body'),
                default => new Failure(0, '', Kinds::Transport, "S3 GET {$key}: read failed")
             });
@@ -625,7 +627,9 @@ class S3 extends Resource implements Scheduling
     * Whether an object exists (`HeadObject`).
     *
     * False both when it does not exist and when the store could not tell: a missing key
-    * (`404`) leaves no failure, any other answer leaves one.
+    * (`404`) leaves no failure, any other answer leaves one. On AWS, credentials without
+    * `s3:ListBucket` get a `403` for a missing key too: a bodiless `HEAD` cannot tell it from a
+    * denial, so it leaves its failure.
     *
     * @throws LogicException When called outside a live deferred context, or while another one owns this resource.
     */
@@ -649,6 +653,52 @@ class S3 extends Resource implements Scheduling
 
          // :
          return $this->record($Failure);
+      }
+      finally {
+         $this->leave();
+      }
+   }
+
+   /**
+    * An object's metadata (`HeadObject`), as the S3 driver's `inspect()` reads it
+    * (`S3\Reader::inspect()`): `size` in bytes, `modified` Unix mtime (`0` when the store sent no
+    * HTTP date), `type` (the stored Content-Type), `etag` (as the store sent it, quoted) and `meta`
+    * (the `x-amz-meta-*` map, by name without the prefix; a name made of digits only is an integer
+    * key); a header the store did not send reads `''` or `[]`.
+    *
+    * False when the object is missing, the store could not tell, or the answer declares no valid
+    * `Content-Length` (a `Protocol` failure), with the failure on `$Failure` every time. A missing
+    * key is `$Failure->status === 404` — or `403` on AWS when the credentials lack `s3:ListBucket`,
+    * which a bodiless `HEAD` cannot tell from a denial (`check()` is the call that answers a `404`
+    * without a failure).
+    *
+    * @return array{size:int,modified:int,type:string,etag:string,meta:array<array-key,string>}|false
+    *
+    * @throws LogicException When called outside a live deferred context, or while another one owns this resource.
+    */
+   public function inspect (string $path): array|false
+   {
+      if ($this->own() === true) {
+         $this->sweep();
+      }
+      $this->enter();
+      try {
+         $key = $this->Writer->locate($path);
+         [$code, $headers, $body, $status] = $this->send('HEAD', $key, [], '', [], self::ANSWER);
+         // ? The client refused the answer's framing (a Content-Length that is no length)
+         if ($code === 0 && $status === 'Invalid Response') {
+            return $this->record(new Failure(0, '', Kinds::Protocol, "S3 HEAD {$key}: malformed answer"));
+         }
+         $Failure = Reader::judge(Operations::HeadObject, $code, $headers, $body, "S3 HEAD {$key}");
+         // ?
+         if ($Failure !== null) {
+            return $this->record($Failure);
+         }
+
+         $described = Reader::inspect($headers, "S3 HEAD {$key}");
+
+         // :
+         return $described instanceof Failure ? $this->record($described) : $described;
       }
       finally {
          $this->leave();

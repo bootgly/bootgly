@@ -18,8 +18,10 @@ use function assert;
 use function count;
 use function fake_skip;
 use function grab;
+use function md5;
 use function sort;
 use function source;
+use function str_contains;
 use function wipe;
 
 use Bootgly\ABI\Resources\Storage\Drivers\S3;
@@ -137,11 +139,21 @@ return new Test(
             assertion: $S3->measure('docs/a b/c+d&e=f?.txt') === 11 && $S3->measure('missing.txt') === false,
             description: 'measure() reports the size, false when missing'
          );
-         $Inspected = $S3->inspect('docs/a b/c+d&e=f?.txt');
+         $inspected = $S3->inspect('docs/a b/c+d&e=f?.txt');
          yield assert(
-            assertion: $Inspected !== false && $Inspected['size'] === 11 && $Inspected['modified'] > 0
-               && $S3->inspect('missing.txt') === false,
-            description: 'inspect() reports size and modification time, false when missing'
+            assertion: $inspected !== false && $inspected['size'] === 11 && $inspected['modified'] > 0
+               && $inspected['type'] === 'text/plain'
+               && $inspected['etag'] === '"' . md5('hello world') . '"'
+               && $inspected['meta'] === ['owner' => 'rodrigo', 'pages' => '2']
+               && $S3->Failure === null
+               && $S3->error === '',
+            description: 'inspect() reports the size, modification time, type, quoted ETag and metadata'
+         );
+         yield assert(
+            assertion: $S3->inspect('missing.txt') === false
+               && $S3->Failure?->status === 404
+               && str_contains($S3->error, 'HTTP 404'),
+            description: 'inspect() of a missing key is false with a 404 failure and its reason'
          );
 
          // # The root prefix jail: traversal is clamped inside the prefix

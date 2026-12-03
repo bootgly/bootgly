@@ -114,9 +114,11 @@ abstract class Driver
     */
    abstract public function measure (string $path): int|false;
    /**
-    * File metadata (`size` in bytes, `modified` Unix mtime); false when missing.
+    * File metadata (`size` in bytes, `modified` Unix mtime); false when missing. A driver
+    * that knows more about the object adds it: S3 gives its `type` (Content-Type), `etag` and
+    * `meta` (`x-amz-meta-*` map).
     *
-    * @return array{size:int,modified:int}|false
+    * @return array{size:int,modified:int,type?:string,etag?:string,meta?:array<array-key,string>}|false
     */
    abstract public function inspect (string $path): array|false;
    /**

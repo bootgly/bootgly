@@ -195,9 +195,10 @@ class Storage
    }
 
    /**
-    * File metadata (size + modified time) on the default disk.
+    * File metadata (size + modified time) on the default disk; an S3 disk adds `type`, `etag`
+    * and `meta`.
     *
-    * @return array{size:int,modified:int}|false
+    * @return array{size:int,modified:int,type?:string,etag?:string,meta?:array<array-key,string>}|false
     */
    public function inspect (string $path): array|false
    {

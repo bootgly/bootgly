@@ -23,6 +23,7 @@ use function in_array;
 use function is_array;
 use function is_string;
 use function json_encode;
+use function md5;
 use function preg_match;
 use function source;
 use function str_contains;
@@ -72,8 +73,16 @@ return new Test(
          catch (LogicException $Exception) {
             $refusal = $Exception->getMessage();
          }
+         $inspection = '';
+         try {
+            $S3->inspect('a.txt');
+         }
+         catch (LogicException $Exception) {
+            $inspection = $Exception->getMessage();
+         }
          yield assert(
             assertion: $refusal === 'S3 response resource must be used inside a live deferred context — call it from defer(), before handing off to SSE or a nested defer().'
+               && $inspection === $refusal
                && $Fake->log() === [],
             description: 'Outside a deferred context every call refuses and nothing reaches the store'
          );
@@ -112,6 +121,55 @@ return new Test(
                && ($Write['headers']['x-amz-meta-owner'] ?? '') === '7'
                && in_array(403, array_column($Fake->log(), 'status'), true) === false,
             description: 'The type and metadata travel signed, and the verifier accepted every request'
+         );
+
+         // # inspect() first in its context: a missing key fails with its 404, and the next
+         //   inspect() reads the stored type, ETag and metadata and clears that failure
+         run(static fn (): bool => $S3->write('docs/inspected.txt', 'alpha', ['type' => 'text/plain', 'meta' => ['owner' => '7']]));
+         $result = run(static function () use ($S3): array {
+            $missing = [$S3->inspect('docs/missing.txt'), $S3->Failure?->status, $S3->Failure?->kind, $S3->error];
+            $inspected = $S3->inspect('docs/inspected.txt');
+            $found = [
+               $inspected === false
+                  ? false
+                  : [$inspected['size'], $inspected['type'], $inspected['etag'], $inspected['meta'], $inspected['modified'] > 0],
+               $S3->Failure,
+               $S3->error,
+            ];
+            $S3->delete('docs/inspected.txt');
+
+            return [$missing, $found];
+         });
+         yield assert(
+            assertion: $result === [
+               [false, 404, Kinds::Refusal, 'S3 HEAD /test-bucket/docs/missing.txt: HTTP 404'],
+               [[5, 'text/plain', '"' . md5('alpha') . '"', ['owner' => '7'], true], null, ''],
+            ],
+            description: 'inspect() reads the size, type, quoted ETag and metadata; a missing key is false with a 404 failure, found: ' . var_export($result, true)
+         );
+
+         // # inspect() and read() of an answer with no length, or one that is no length: Protocol, never Transport
+         $Fake->inject('HeadObject', 200, raw: "HTTP/1.1 200 OK\r\nETag: \"x\"\r\n\r\n");
+         $Fake->inject('HeadObject', 200, raw: "HTTP/1.1 200 OK\r\nETag: \"x\"\r\nContent-Length: 0\r\n\r\n");
+         $Fake->inject('HeadObject', 200, raw: "HTTP/1.1 200 OK\r\nETag: \"x\"\r\nContent-Length: -5\r\n\r\n");
+         $Fake->inject('GetObject', 200, raw: "HTTP/1.1 200 OK\r\nContent-Length: 12abc\r\n\r\nabc");
+         $result = run(static function () use ($S3): array {
+            $none = [$S3->inspect('docs/any.txt'), $S3->Failure?->kind, $S3->error];
+            $zero = $S3->inspect('docs/any.txt');
+            $zero = [$zero === false ? false : $zero['size'], $S3->Failure];
+            $negative = [$S3->inspect('docs/any.txt'), $S3->Failure?->kind, $S3->error];
+            $lettered = [$S3->read('docs/any.txt'), $S3->Failure?->kind, $S3->error];
+
+            return [$none, $zero, $negative, $lettered];
+         });
+         yield assert(
+            assertion: $result === [
+               [false, Kinds::Protocol, 'S3 HEAD /test-bucket/docs/any.txt: no Content-Length'],
+               [0, null],
+               [false, Kinds::Protocol, 'S3 HEAD /test-bucket/docs/any.txt: malformed answer'],
+               [false, Kinds::Protocol, 'S3 GET /test-bucket/docs/any.txt: malformed answer'],
+            ],
+            description: 'No length fails inspect() as Protocol, a zero length is a size; a negative or lettered Content-Length fails inspect() and read() as Protocol, found: ' . var_export($result, true)
          );
 
          // # A write larger than one part: a Multipart Upload, from a string and from a stream

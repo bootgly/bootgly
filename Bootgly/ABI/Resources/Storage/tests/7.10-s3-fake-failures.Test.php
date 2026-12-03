@@ -17,6 +17,7 @@ use function assert;
 use function count;
 use function fake_skip;
 use function fopen;
+use function json_encode;
 use function preg_match;
 use function rewind;
 use function source;
@@ -208,6 +209,38 @@ return new Test(
                && $S3->Failure?->kind === Kinds::Protocol
                && $S3->Failure->status === 200,
             description: 'a HEAD answer without Content-Length is a Protocol failure of measure()'
+         );
+         $Fake->inject('HeadObject', 200, raw: "HTTP/1.1 200 OK\r\nETag: \"x\"\r\n\r\n");
+         yield assert(
+            assertion: $S3->inspect('b.txt') === false
+               && $S3->error === 'S3 HEAD /test-bucket/b.txt: no Content-Length'
+               && $S3->Failure?->kind === Kinds::Protocol,
+            description: 'a HEAD answer without Content-Length is a Protocol failure of inspect() too: the size is never guessed'
+         );
+         // # A Content-Length that is not a length: a sign, a letter
+         $Fake->inject('HeadObject', 200, raw: "HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\n");
+         $Fake->inject('HeadObject', 200, raw: "HTTP/1.1 200 OK\r\nContent-Length: 12abc\r\n\r\n");
+         $negative = [$S3->measure('b.txt'), $S3->error, $S3->Failure?->kind];
+         $lettered = [$S3->inspect('b.txt'), $S3->error, $S3->Failure?->kind];
+         yield assert(
+            assertion: $negative === [false, 'S3 HEAD /test-bucket/b.txt: malformed Content-Length', Kinds::Protocol]
+               && $lettered === [false, 'S3 HEAD /test-bucket/b.txt: malformed Content-Length', Kinds::Protocol],
+            description: 'measure() and inspect() refuse a negative or non-numeric Content-Length as a Protocol failure'
+         );
+         // # read(): a zero length ends the body; a negative one is no length at all
+         $Fake->inject('GetObject', 200, raw: "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nEXTRA-BYTES");
+         $Sink = fopen('php://memory', 'r+');
+         $zero = $S3->read('a.txt', $Sink);
+         rewind($Sink);
+         $zero = [$zero, stream_get_contents($Sink)];
+         $Fake->inject('GetObject', 200, raw: "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\nabc");
+         $Sink = fopen('php://memory', 'r+');
+         $minus = $S3->read('a.txt', $Sink);
+         rewind($Sink);
+         $minus = [$minus, stream_get_contents($Sink), $S3->Failure?->kind];
+         yield assert(
+            assertion: $zero === [true, ''] && $minus === [false, '', Kinds::Protocol],
+            description: 'read() of a zero-length answer writes nothing of the bytes after it; a negative length is a Protocol failure that writes nothing, found: ' . json_encode([$zero, $minus])
          );
 
          // # A refusal of the driver (nothing sent) vs a dropped connection

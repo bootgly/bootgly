@@ -37,7 +37,6 @@ use function stripos;
 use function strlen;
 use function strpos;
 use function strtolower;
-use function strtotime;
 use function substr;
 use function trim;
 use Closure;
@@ -415,7 +414,9 @@ class S3 extends Driver
     * Whether a key exists (HEAD object).
     *
     * False both when it does not exist and when the store could not tell: a missing key
-    * (`404`) leaves no failure, any other answer leaves one (a `403`, a dropped connection).
+    * (`404`) leaves no failure, any other answer leaves one (a `403`, a dropped connection). On
+    * AWS, credentials without `s3:ListBucket` get a `403` for a missing key too: a bodiless `HEAD`
+    * cannot tell it from a denial, so it leaves its failure.
     */
    public function check (string $path): bool
    {
@@ -561,7 +562,8 @@ class S3 extends Driver
    }
 
    /**
-    * Object size in bytes (HEAD `Content-Length`); false when missing.
+    * Object size in bytes (HEAD `Content-Length`); false when missing, and a `Protocol` failure
+    * when the answer declares no length or one that is not a length.
     */
    public function measure (string $path): int|false
    {
@@ -576,12 +578,14 @@ class S3 extends Driver
             return $this->record($Failure);
          }
 
-         $length = $this->extract($headers, 'content-length');
+         $length = Reader::weigh($headers, "S3 HEAD {$key}", $code);
+         // ?
+         if ($length === null) {
+            return $this->record(new Failure($code, '', Kinds::Protocol, "S3 HEAD {$key}: no Content-Length"));
+         }
 
          // :
-         return $length !== null
-            ? (int) $length
-            : $this->record(new Failure($code, '', Kinds::Protocol, "S3 HEAD {$key}: no Content-Length"));
+         return $length instanceof Failure ? $this->record($length) : $length;
       }
       finally {
          $this->leave();
@@ -589,9 +593,19 @@ class S3 extends Driver
    }
 
    /**
-    * Object metadata (HEAD): `['size' => bytes, 'modified' => Unix mtime]`; false when missing.
+    * Object metadata (`HeadObject`, read by `S3\Reader::inspect()`): `size` in bytes, `modified`
+    * Unix mtime (`0` when the store sent no HTTP date), `type` (the stored Content-Type), `etag` (as
+    * the store sent it, quoted) and `meta` (the `x-amz-meta-*` map, by name without the prefix; a
+    * name made of digits only is an integer key); a header the store did not send reads `''` or
+    * `[]`.
     *
-    * @return array{size:int,modified:int}|false
+    * False when the object is missing, the store could not tell, or the answer declares no valid
+    * `Content-Length` (a `Protocol` failure), with the failure on `$Failure` every time. A missing
+    * key is `$Failure->status === 404` — or `403` on AWS when the credentials lack `s3:ListBucket`,
+    * which a bodiless `HEAD` cannot tell from a denial (`check()` is the call that answers a `404`
+    * without a failure).
+    *
+    * @return array{size:int,modified:int,type:string,etag:string,meta:array<array-key,string>}|false
     */
    public function inspect (string $path): array|false
    {
@@ -606,14 +620,10 @@ class S3 extends Driver
             return $this->record($Failure);
          }
 
-         $length = $this->extract($headers, 'content-length');
-         $modified = $this->extract($headers, 'last-modified');
+         $described = Reader::inspect($headers, "S3 HEAD {$key}");
 
          // :
-         return [
-            'size' => $length !== null ? (int) $length : 0,
-            'modified' => $modified !== null ? (int) strtotime($modified) : 0,
-         ];
+         return $described instanceof Failure ? $this->record($described) : $described;
       }
       finally {
          $this->leave();
@@ -783,23 +793,6 @@ class S3 extends Driver
 
       // :
       return is_string($value) ? $value : $default;
-   }
-
-   /**
-    * Read one response header (case-insensitive; first value when repeated).
-    *
-    * @param array<string,string|array<int,string>> $headers
-    */
-   private function extract (array $headers, string $name): null|string
-   {
-      $value = $headers[$name] ?? null;
-      // ?
-      if ($value === null) {
-         return null;
-      }
-
-      // :
-      return is_array($value) ? ($value[0] ?? null) : $value;
    }
 
    /**
@@ -1645,13 +1638,20 @@ class S3 extends Driver
          $complete = $this->siphon($socket, $leftover, $sink, $span);
       }
       else {
-         $length = $headers['content-length'] ?? null;
-         $length = is_array($length) ? ($length[0] ?? null) : $length;
-         $remaining = $length !== null ? (int) $length : -1;
+         $length = Reader::weigh($headers, 'S3 GET', $code);
+         // ? A length that is no length: the body has no known end
+         if ($length instanceof Failure) {
+            @fclose($socket);
+            $this->record($length);
+
+            return [0, $headers, ''];
+         }
+         // ! null: no declared length — the body runs until the connection closes
+         $remaining = $length;
          $complete = true;
          if ($span !== -1) {
             // ? A length that disagrees with the announced window
-            if ($remaining !== -1 && $remaining !== $span) {
+            if ($remaining !== null && $remaining !== $span) {
                @fclose($socket);
                $this->record(new Failure($code, '', Kinds::Protocol, 'S3 GET: the answer is not the requested range'));
 
@@ -1662,34 +1662,34 @@ class S3 extends Driver
          }
 
          if ($leftover !== '') {
-            if ($remaining > 0 && strlen($leftover) > $remaining) {
+            if ($remaining !== null && strlen($leftover) > $remaining) {
                $leftover = substr($leftover, 0, $remaining);
             }
-            if (fwrite($sink, $leftover) === false) {
+            if ($leftover !== '' && fwrite($sink, $leftover) === false) {
                $complete = false;
             }
-            if ($remaining > 0) {
+            if ($remaining !== null) {
                $remaining -= strlen($leftover);
             }
          }
-         while ($complete === true && ($remaining === -1 || $remaining > 0) && feof($socket) === false) {
+         while ($complete === true && ($remaining === null || $remaining > 0) && feof($socket) === false) {
             $chunk = @fread($socket, 8192);
             if ($chunk === false || $chunk === '') {
                break;
             }
-            if ($remaining > 0 && strlen($chunk) > $remaining) {
+            if ($remaining !== null && strlen($chunk) > $remaining) {
                $chunk = substr($chunk, 0, $remaining);
             }
             if (fwrite($sink, $chunk) === false) {
                $complete = false;
                break;
             }
-            if ($remaining > 0) {
+            if ($remaining !== null) {
                $remaining -= strlen($chunk);
             }
          }
          // ? Connection closed before the declared Content-Length arrived
-         if ($remaining > 0) {
+         if ($remaining !== null && $remaining > 0) {
             $complete = false;
          }
       }

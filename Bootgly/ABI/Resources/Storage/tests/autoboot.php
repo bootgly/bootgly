@@ -69,5 +69,7 @@ return new Suite(
       '8.13-s3-answer-head-offline',
       // # 1.4.0: the ETag a lost completion is judged by
       '8.14-s3-reader-fold',
+      // # 1.4.5: the type, ETag and metadata of an object
+      '8.15-s3-reader-inspect',
    ]
 );

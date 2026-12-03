@@ -12,7 +12,9 @@ namespace Bootgly\ABI\Resources\Storage\Drivers\S3;
 
 
 use const LIBXML_NONET;
+use function array_key_first;
 use function count;
+use function explode;
 use function hex2bin;
 use function in_array;
 use function is_array;
@@ -27,10 +29,13 @@ use function preg_replace;
 use function simplexml_load_string;
 use function str_starts_with;
 use function stripos;
+use function strlen;
 use function strpos;
 use function strtolower;
 use function substr;
 use function trim;
+use DateTimeImmutable;
+use DateTimeZone;
 use SimpleXMLElement;
 
 use Bootgly\ABI\Resources\Storage\Drivers\S3\Failure\Kinds;
@@ -286,6 +291,126 @@ final class Reader
 
       // :
       return $last === $expected ? $last - $first + 1 : 0;
+   }
+
+   /**
+    * The object a `HeadObject` success describes: `size` (`Content-Length`, bytes), `modified`
+    * (`Last-Modified`, Unix time — `0` when missing or not an HTTP date, and for the epoch
+    * itself), `type` (`Content-Type`), `etag` (the `ETag` as the store sent it, quoted) and
+    * `meta` (every `x-amz-meta-*` header, by its name without the prefix — a name made of digits
+    * only becomes an integer key, as PHP keys every array). A header the answer lacks reads `''` or `[]`; a
+    * header sent more than once, in any letter case, its first value. A `Protocol` failure when
+    * the `Content-Length` is missing or is not a length: the size is the one field a caller must
+    * not guess.
+    *
+    * @param array<string,string|array<int,string>> $headers
+    *
+    * @return array{size:int,modified:int,type:string,etag:string,meta:array<array-key,string>}|Failure
+    */
+   public static function inspect (array $headers, string $subject): array|Failure
+   {
+      $fields = [];
+      $lengths = [];
+      $meta = [];
+      foreach ($headers as $name => $value) {
+         $name = strtolower((string) $name);
+         // ! Every Content-Length, in any letter case: two different ones are no length
+         if ($name === 'content-length') {
+            foreach (is_array($value) === true ? $value : [$value] as $length) {
+               $lengths[] = $length;
+            }
+         }
+         $value = is_array($value) === true ? ($value[0] ?? null) : $value;
+         // ?
+         if (is_string($value) === false) {
+            continue;
+         }
+         $fields[$name] ??= $value;
+         if (str_starts_with($name, 'x-amz-meta-') === true && strlen($name) > 11) {
+            $meta[substr($name, 11)] ??= $value;
+         }
+      }
+      $size = self::weigh($lengths === [] ? [] : ['content-length' => $lengths], $subject);
+      // ?
+      if ($size === null) {
+         return new Failure(200, '', Kinds::Protocol, "{$subject}: no Content-Length");
+      }
+      if ($size instanceof Failure) {
+         return $size;
+      }
+
+      // :
+      return [
+         'size' => $size,
+         'modified' => self::stamp($fields['last-modified'] ?? ''),
+         'type' => $fields['content-type'] ?? '',
+         'etag' => $fields['etag'] ?? '',
+         'meta' => $meta,
+      ];
+   }
+
+   /**
+    * The body length an answer declares (`Content-Length`): null when it declares none, a
+    * `Protocol` failure when the header is not a length (a sign, a letter, more than 18 digits)
+    * or holds two different ones. Repeated fields, and a list of equal values a proxy merged them
+    * into (`5, 5`), read as that one length (RFC 9110 §8.6).
+    *
+    * @param array<string,mixed> $headers Lowercase names; a value may be a list of them.
+    * @param int $status The status of the answer, carried by the failure.
+    */
+   public static function weigh (array $headers, string $subject, int $status = 200): null|int|Failure
+   {
+      $value = $headers['content-length'] ?? null;
+      // ?
+      if ($value === null) {
+         return null;
+      }
+
+      $lengths = [];
+      foreach (is_array($value) === true ? $value : [$value] as $field) {
+         // ?
+         if (is_string($field) === false) {
+            return new Failure($status, '', Kinds::Protocol, "{$subject}: malformed Content-Length");
+         }
+         // @@ A proxy may merge repeated fields into one list (`5, 5`): every element counts
+         foreach (explode(',', $field) as $length) {
+            // ?
+            if (preg_match('/^\d{1,18}$/D', trim($length)) !== 1) {
+               return new Failure($status, '', Kinds::Protocol, "{$subject}: malformed Content-Length");
+            }
+            $lengths[(int) trim($length)] = true;
+         }
+      }
+      // ? Two lengths: no telling which one the body follows
+      if (count($lengths) !== 1) {
+         return new Failure($status, '', Kinds::Protocol, "{$subject}: malformed Content-Length");
+      }
+
+      // :
+      return (int) array_key_first($lengths);
+   }
+
+   /**
+    * The Unix time of an HTTP date (RFC 9110 §5.6.7): the IMF-fixdate S3 sends, or one of the two
+    * obsolete forms a recipient must accept (RFC 850, asctime); `0` for anything else — a
+    * relative date (`tomorrow`), an overflow (`32 Dec`), another zone, a wrong weekday.
+    */
+   private static function stamp (string $date): int
+   {
+      $date = trim($date);
+      // ! asctime pads a one-digit day with a space: read it as one space
+      $normalized = preg_replace('/^([A-Z][a-z]{2} [A-Z][a-z]{2})  (\d) /', '$1 $2 ', $date) ?? $date;
+      $UTC = new DateTimeZone('UTC');
+      foreach (['D, d M Y H:i:s \G\M\T', 'l, d-M-y H:i:s \G\M\T', 'D M j H:i:s Y'] as $format) {
+         $Date = DateTimeImmutable::createFromFormat("!{$format}", $normalized, $UTC);
+         // ?: Only a date that reads back as it was written
+         if ($Date !== false && $Date->format($format) === $normalized) {
+            return $Date->getTimestamp();
+         }
+      }
+
+      // :
+      return 0;
    }
 
    /**
