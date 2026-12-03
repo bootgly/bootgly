@@ -13,6 +13,24 @@ starter kit (`bootgly.kit`) follow the same rules; their own specifics live in t
   existing capability will be declined even if the code is good.
 - **Security issues:** never open a public issue. Follow the [security policy](SECURITY.md).
 
+## Branches: where a pull request goes
+
+`bootgly`, `bootgly-console` and `bootgly-web` keep two permanent branches:
+
+| Branch | What it is | Your pull request goes here when… |
+|---|---|---|
+| `dev` (default) | The next MINOR or MAJOR in development | it adds a feature, an improvement, or fixes a defect that is **not** in the latest release |
+| `hotfix/vX.Y.Z` | The next PATCH, while one is open | it fixes a defect present in the latest release |
+| `main` | Exactly the latest release | never — `main` takes only the maintainers' release pull requests |
+
+- A `hotfix/vX.Y.Z` branch is opened by a maintainer. If your fix is for the latest release and
+  no hotfix branch is open, target `dev` and say so in the pull request: the maintainer moves it
+  to the next patch.
+- `hotfix/*` branches and other pull-request heads are temporary: GitHub deletes them on merge.
+- `bootgly.kit` has no `dev`: its pull requests target `main`.
+- Commits must be signed (GPG, SSH or S/MIME) for a pull request into `dev`, `hotfix/*` or
+  `main` to merge.
+
 ## Setup
 
 ```bash
@@ -86,7 +104,9 @@ changes update the pages that describe them; examples must run against the curre
   A breaking change adds `!` after the type/scope or a `BREAKING CHANGE:` footer — and,
   after `1.0.0`, targets the next major (see the
   [versioning guide](https://docs.bootgly.com/guide/versioning/)).
-- Keep pull requests focused: one concern per PR. Fill in the pull request template; the
-  checklist there is the review checklist.
+- Keep pull requests focused: one concern per PR, against the right base (see
+  [Branches](#branches-where-a-pull-request-goes)). Fill in the pull request template; the
+  checklist there is the review checklist. CI runs on every pull request into `dev`,
+  `hotfix/*` and `main`.
 - By contributing you agree that your contribution is licensed under the
   [MIT license](../LICENSE) and that you follow the [Code of Conduct](CODE_OF_CONDUCT.md).

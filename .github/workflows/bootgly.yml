@@ -89,6 +89,10 @@ jobs:
     #   (each green in three runs in a row). The others are experimental: they
     #   report but never block. Promote a cell (`experimental: false`) once the
     #   known failures noted on its row are fixed and it has a green streak.
+    #   Every blocking cell (and `lint`, `coverage`, both `phpstan` legs) is a
+    #   required check of `main` by its job name: adding, renaming, pausing or
+    #   promoting one updates the branch protection in the same change, or
+    #   pull requests into `main` wait forever on a check that never reports.
     continue-on-error: ${{ matrix.experimental }}
 
     strategy:
