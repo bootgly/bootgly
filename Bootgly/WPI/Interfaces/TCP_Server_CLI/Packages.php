@@ -39,7 +39,10 @@ use function lstat;
 use function max;
 use function microtime;
 use function min;
+use function restore_error_handler;
+use function set_error_handler;
 use function stream_socket_enable_crypto;
+use function stream_socket_get_name;
 use function stream_socket_shutdown;
 use function strlen;
 use function substr;
@@ -819,7 +822,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             $this->account($sent);
             return true;
          }
-         // ? Zero write: the ordered writer gets its single retry below.
+         // ? Zero write: the ordered writer retries below — on TLS once more,
+         //   to tell a failed session from a full socket.
       }
 
       // :
@@ -1073,7 +1077,11 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     *
     * A zero or short write transfers ownership of the unsent suffix to
     * pendingBuffer and returns successfully; false means an unrecoverable
-    * transport/event-registration failure.
+    * transport/event-registration failure — a failed TLS write included,
+    * which PHP reports as a zero-byte write. A failed TLS write is told from
+    * a full socket by the warning its retry raises, caught by a handler of
+    * its own whatever the application's handler returns, or by a peer
+    * already gone.
     *
     * @param resource $Socket
     */
@@ -1090,6 +1098,41 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
       catch (Throwable) {
          $sent = false;
+      }
+      // ? A TLS stream returns 0 both for a full socket (`WANT_WRITE`) and
+      //   for a failed `SSL_write()` — a reset peer, a fatal record or
+      //   alert — where plain TCP returns false. A failed session fails
+      //   again, with a warning: write once more under a handler of its own
+      //   (an application handler that does not return false would keep PHP
+      //   from recording it), so a write that makes progress never pays for
+      //   telling the two apart.
+      if ($sent === 0 && $this->Connection->encrypted) {
+         $failed = false;
+         set_error_handler(static function () use (&$failed): bool {
+            $failed = true;
+
+            return true;
+         });
+         try {
+            $sent = @fwrite($Socket, $buffer, $length); // @phpstan-ignore-line
+         }
+         catch (Throwable) {
+            $sent = false;
+         }
+         finally {
+            restore_error_handler();
+         }
+         // ? A failed write never recovers: a dead TLS session parked behind
+         //   the write watcher would spin the worker on a socket that stays
+         //   writable until the write deadline. Fail as plain TCP does. The
+         //   failure warns, except after a reset on OpenSSL 3.0, where only
+         //   the lost peer tells it from a full socket.
+         if (
+            $sent === 0
+            && ($failed || @stream_socket_get_name($Socket, true) === false)
+         ) {
+            $sent = false;
+         }
       }
 
       if ($sent === false) {
