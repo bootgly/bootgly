@@ -2,11 +2,12 @@ name: PHPStan (analyze)
 
 on:
   workflow_dispatch:
+  # ! A `hotfix/**` push runs on its pull request only: a push trigger too
+  #   would run the whole matrix twice on the same commit.
   push:
     branches:
       - 'main'
       - 'dev'
-      - 'hotfix/**'
     paths-ignore:
       - '**/README.md'
   # ! No `paths-ignore`: a filtered pull request would leave its required

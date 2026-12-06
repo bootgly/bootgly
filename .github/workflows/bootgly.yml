@@ -4,11 +4,12 @@ on:
   workflow_dispatch:
   # ! Release model: `main` is the latest release (pull requests only), `dev`
   #   the next MINOR/MAJOR, `hotfix/vX.Y.Z` the next PATCH.
+  #   A `hotfix/**` push runs on its pull request only: a push trigger too
+  #   would run the whole matrix twice on the same commit.
   push:
     branches:
       - 'main'
       - 'dev'
-      - 'hotfix/**'
     paths-ignore:
       - '**/README.md'
   # ! A pull request runs every job; its coverage job gates the lines it changed.

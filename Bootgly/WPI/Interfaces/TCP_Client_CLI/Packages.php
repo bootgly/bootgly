@@ -19,6 +19,9 @@ use function get_resource_type;
 use function hrtime;
 use function is_resource;
 use function microtime;
+use function restore_error_handler;
+use function set_error_handler;
+use function stream_socket_get_name;
 use function strlen;
 use function substr;
 use Throwable;
@@ -160,6 +163,12 @@ class Packages implements WPI\Connections\Packages
     * next write-ready event — a short `fwrite()` is progress, never
     * completion. The completion hook fires only when the buffer drains.
     *
+    * A failed TLS write — which PHP reports as a zero-byte write, the value
+    * a full socket returns — fails the connection as plain TCP does instead
+    * of waiting for a socket that never drains: it is told from a full
+    * socket by the warning its retry raises, caught by a handler of its own
+    * whatever the application's handler returns, or by a peer already gone.
+    *
     * @param resource $Socket
     * @param null|int<0, max> $length
     *
@@ -181,7 +190,46 @@ class Packages implements WPI\Connections\Packages
       // @
       try {
          while ($written < $target) {
-            $sent = @fwrite($Socket, substr($buffer, $written, $target - $written));
+            $chunk = substr($buffer, $written, $target - $written);
+            $sent = @fwrite($Socket, $chunk);
+
+            // ? A TLS stream returns 0 both for a full socket (`WANT_WRITE`)
+            //   and for a failed `SSL_write()` — a reset server, a fatal record
+            //   or alert — where plain TCP returns false. A failed session
+            //   fails again, with a warning: write the same chunk once more —
+            //   the buffer an OpenSSL retry expects, and no second copy of the
+            //   unsent body — under a handler of its own (an application
+            //   handler that does not return false would keep PHP from
+            //   recording it).
+            if ($sent === 0 && $this->Connection->encrypted) {
+               $failed = false;
+               set_error_handler(static function () use (&$failed): bool {
+                  $failed = true;
+
+                  return true;
+               });
+               // ! A retry that throws reaches the catch below, which fails
+               //   the write keeping the prefix already accepted
+               try {
+                  $sent = @fwrite($Socket, $chunk);
+               }
+               finally {
+                  restore_error_handler();
+               }
+               // ? A failed write never recovers: fail as plain TCP does. The
+               //   failure warns, except on OpenSSL 3.0 once the reset has
+               //   been read: there only the lost peer tells it from a full
+               //   socket.
+               if (
+                  $sent === 0
+                  && ($failed || @stream_socket_get_name($Socket, true) === false)
+               ) {
+                  $sent = false;
+               }
+            }
+            // ! Released before the unsent remainder is copied again below:
+            //   the call never holds two copies of it
+            unset($chunk);
 
             if ($sent === false) {
                // ! Preserve any prefix accepted by earlier writes in this
@@ -231,6 +279,7 @@ class Packages implements WPI\Connections\Packages
       catch (Throwable) {
          // ! A stream exception after partial progress must not resurrect
          //   bytes already accepted by the kernel.
+         unset($chunk);
          $this->output = substr($buffer, $written);
          return $this->fail($Socket, 'write', $written);
       }

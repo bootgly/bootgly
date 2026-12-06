@@ -39,5 +39,7 @@ return new Suite(
       '5.8-dial_edges',
       // # 1.4.x: a connect hook that closes its connection ends the dial, blaming no address
       '5.9-dial_hook',
+      // # 1.4.x: a failed TLS write fails the connection at once instead of spinning
+      '3.2-dead_tls_write',
    ]
 );
