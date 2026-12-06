@@ -154,10 +154,15 @@ if (! class_exists(TCPServerCLIRootProbe::class, false)) {
  *      runtime identity, no notice;
  *   F) a demotion that fails (unknown user): the probe exits 1, root has
  *      created no file, and the held records reach the system logger;
- *   G) a privileged file sink writes through a link of root's, refuses a link of
- *      another identity on the way and an attacker-owned sticky directory, and
- *      accepts sticky directories of third identities on the way only once
- *      store() named whom to guard against;
+ *   G) a privileged file sink writes through a link of root's — a relative one
+ *      stepping back over a real directory too, and a deployer's relative link
+ *      stepping back over another link — refuses a link of another identity on
+ *      the way (inside the target of a link of root's as well), a link of
+ *      root's held in another identity's directory, a target whose `..` lands
+ *      where the kernel lands — another identity's directory — or steps back
+ *      over another identity's directory or over itself, and an attacker-owned
+ *      sticky directory, and accepts sticky directories of third identities on
+ *      the way only once store() named whom to guard against;
  *   H) a root-owned tree renamed onto storage/logs before the launch is left as
  *      found — root gives away only the directory it created in this launch;
  *   J) a third identity's storage/logs is left as found too;
@@ -665,6 +670,70 @@ return new Test(
             $fourth = $Fresh->handle(new Record(Levels::Info, 'Web', 'into-a-directory-root-just-made'));
             umask($mask);
             $made = @lstat("$aside/fresh/sub");
+            // ! A link of root's whose target holds a third identity's link: read
+            //   one level and never resolved through — refused, nothing written
+            //   where the inner link points
+            @mkdir("$aside/third", 0o755);
+            lchown("$aside/third", 3);
+            lchgrp("$aside/third", 3);
+            @mkdir("$aside/sealed", 0o755);
+            symlink("$aside/sealed", "$aside/third/logs");
+            lchown("$aside/third/logs", 3);
+            symlink("$aside/third/logs", "$aside/via");
+            $Nested = new FileHandler("$aside/via/nested.log");
+            $fifth = $Nested->handle(new Record(Levels::Info, 'Web', 'through-a-foreign-link-inside-a-link-of-roots'));
+            // ! A link of root's held in a third identity's directory — whose
+            //   owner may replace it at will: refused, nothing written
+            @mkdir("$aside/holder", 0o755);
+            lchown("$aside/holder", 3);
+            lchgrp("$aside/holder", 3);
+            @mkdir("$aside/real3", 0o755);
+            symlink("$aside/real3", "$aside/holder/logs");
+            $Holder = new FileHandler("$aside/holder/logs/held.log");
+            $sixth = $Holder->handle(new Record(Levels::Info, 'Web', 'through-a-link-of-roots-in-a-foreign-dir'));
+            // ! A relative link of root's stepping back over a real directory: written
+            @mkdir("$aside/srv", 0o755);
+            @mkdir("$aside/real4", 0o755);
+            symlink('../real4', "$aside/srv/logs");
+            $Relative = new FileHandler("$aside/srv/logs/relative.log");
+            $seventh = $Relative->handle(new Record(Levels::Info, 'Web', 'through-a-relative-link-of-roots'));
+            // ! A link of root's whose target steps back over another link of
+            //   root's: the kernel steps back from where that link leads — a
+            //   third identity's directory here, not the one a lexical fold
+            //   names: refused, nothing written in either
+            @mkdir("$aside/elsewhere/deep", 0o755, true);
+            @mkdir("$aside/elsewhere/real", 0o755);
+            lchown("$aside/elsewhere/real", 3);
+            lchgrp("$aside/elsewhere/real", 3);
+            @mkdir("$aside/real", 0o755);
+            symlink("$aside/elsewhere/deep", "$aside/jump");
+            symlink("$aside/jump/../real", "$aside/stepped");
+            $Stepped = new FileHandler("$aside/stepped/stepped.log");
+            $eighth = $Stepped->handle(new Record(Levels::Info, 'Web', 'through-a-dotdot-over-a-link-of-roots'));
+            // ! A link of root's whose target steps back over a third identity's
+            //   directory — whose owner can turn what the `..` leaves into a
+            //   link: refused, nothing written
+            @mkdir("$aside/other/sub", 0o755, true);
+            lchown("$aside/other", 3);
+            lchgrp("$aside/other", 3);
+            @mkdir("$aside/real5", 0o755);
+            symlink("$aside/other/sub/../../real5", "$aside/over");
+            $Over = new FileHandler("$aside/over/over.log");
+            $ninth = $Over->handle(new Record(Levels::Info, 'Web', 'through-a-dotdot-over-a-foreign-dir'));
+            // ! A deployer's layout: `current` → `releases/5`, and in it a
+            //   relative `storage` → `../../shared/storage` — its `..` steps
+            //   back from where `current` leads: written to the shared storage
+            @mkdir("$aside/deploy/releases/5", 0o755, true);
+            @mkdir("$aside/deploy/shared/storage/logs", 0o755, true);
+            symlink('releases/5', "$aside/deploy/current");
+            symlink('../../shared/storage', "$aside/deploy/releases/5/storage");
+            $Deployed = new FileHandler("$aside/deploy/current/storage/logs/deployed.log");
+            $tenth = $Deployed->handle(new Record(Levels::Info, 'Web', 'through-a-deployers-links'));
+            // ! A link of root's that steps back over itself: a loop — refused
+            @mkdir("$aside/real6", 0o755);
+            symlink("$aside/loop/../real6", "$aside/loop");
+            $Loop = new FileHandler("$aside/loop/loop.log");
+            $eleventh = $Loop->handle(new Record(Levels::Info, 'Web', 'through-a-link-stepping-back-over-itself'));
             $legs['G'] = $first === true
                && $fourth === true
                && is_array($made) && ((int) $made['mode'] & 0o777) === 0o755
@@ -677,15 +746,36 @@ return new Test(
                && $unguarded === false
                && $guarded === true
                && str_contains((string) @file_get_contents("$aside/sticky3/keep.log"), 'guarded')
-               && str_contains((string) @file_get_contents("$aside/sticky3/keep.log"), 'unguarded') === false;
+               && str_contains((string) @file_get_contents("$aside/sticky3/keep.log"), 'unguarded') === false
+               && $fifth === false
+               && array_diff((array) @scandir("$aside/sealed"), ['.', '..']) === []
+               && $sixth === false
+               && array_diff((array) @scandir("$aside/real3"), ['.', '..']) === []
+               && $seventh === true
+               && str_contains((string) @file_get_contents("$aside/real4/relative.log"), 'through-a-relative-link-of-roots')
+               && $eighth === false
+               && array_diff((array) @scandir("$aside/elsewhere/real"), ['.', '..']) === []
+               && array_diff((array) @scandir("$aside/real"), ['.', '..']) === []
+               && $ninth === false
+               && array_diff((array) @scandir("$aside/real5"), ['.', '..']) === []
+               && $tenth === true
+               && str_contains((string) @file_get_contents("$aside/deploy/shared/storage/logs/deployed.log"), 'through-a-deployers-links')
+               && $eleventh === false
+               && array_diff((array) @scandir("$aside/real6"), ['.', '..']) === [];
 
             yield assert(
                assertion: $legs['G'],
                description: 'as root, the file sink writes through a link of root\'s, refuses a link of another identity '
                   . 'on the way, refuses an attacker-owned sticky directory — nothing is created in either — creates a '
                   . 'missing directory 0755 whatever the umask, and sticky directories of third identities on the way are '
-                  . 'refused until store() names whom to guard against (first=' . var_export($first, true) . ', second='
-                  . var_export($second, true) . ', third=' . var_export($third, true) . ', fourth=' . var_export($fourth, true)
+                  . 'refused until store() names whom to guard against; a third identity\'s link inside a link of root\'s, and '
+                  . 'a link of root\'s in a third identity\'s directory, and a target whose `..` lands in or steps back over a '
+                  . 'third identity\'s directory, or steps back over itself, are refused with nothing written, and a relative link of root\'s — a '
+                  . 'deployer\'s stepping back over another link too — is written through (first=' . var_export($first, true)
+                  . ', second=' . var_export($second, true) . ', third=' . var_export($third, true) . ', fourth=' . var_export($fourth, true)
+                  . ', fifth=' . var_export($fifth, true) . ', sixth=' . var_export($sixth, true) . ', seventh=' . var_export($seventh, true)
+                  . ', eighth=' . var_export($eighth, true) . ', ninth=' . var_export($ninth, true) . ', tenth=' . var_export($tenth, true)
+                  . ', eleventh=' . var_export($eleventh, true)
                   . ', mode=' . (is_array($made) ? decoct((int) $made['mode'] & 0o777) : 'none') . ', unguarded='
                   . var_export($unguarded, true) . ', guarded=' . var_export($guarded, true) . ')'
             );

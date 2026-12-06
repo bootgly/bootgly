@@ -20,11 +20,16 @@ use const LOG_USER;
 use const LOG_WARNING;
 use const PREG_SET_ORDER;
 use const SEEK_END;
+use function array_filter;
+use function array_pop;
+use function array_push;
+use function array_values;
 use function basename;
 use function bin2hex;
 use function clearstatcache;
 use function defined;
 use function dirname;
+use function explode;
 use function fclose;
 use function file_exists;
 use function file_get_contents;
@@ -36,6 +41,7 @@ use function function_exists;
 use function fwrite;
 use function getcwd;
 use function hrtime;
+use function implode;
 use function is_dir;
 use function is_link;
 use function is_string;
@@ -49,7 +55,6 @@ use function preg_match_all;
 use function preg_replace;
 use function random_bytes;
 use function readlink;
-use function realpath;
 use function scandir;
 use function str_contains;
 use function str_replace;
@@ -278,12 +283,18 @@ class File extends Handler
     * not theirs — and a link on the way must belong to root, who then chose
     * its target — or a sticky directory, where only its owner may replace what
     * is not theirs, unless that owner is the identity guarded against (see
-    * guard()). Inside a user namespace an owner with no identity here (the
-    * overflow uid) cannot act from within it and counts as root's — a volume
-    * owned by an unmapped host identity is therefore accepted, and that
-    * identity can still read or rotate what lands there from outside; the
-    * inode checks on open() keep it from steering a write. An unprivileged
-    * writer is trusted with whatever it can reach.
+    * guard()). A link is read one level and its target walked as written —
+    * never resolved further, so a link inside the target is judged like any
+    * other component, save that a `..` after a link steps back from where
+    * that link leads, as the kernel does, and whatever a `..` steps back over
+    * is walked too — and the directory that holds the link is walked too:
+    * whoever can write there can replace the link. Inside a user namespace an
+    * owner with no identity here (the overflow uid) cannot act from within it
+    * and counts as root's — a volume owned by an unmapped host identity is
+    * therefore accepted, and that identity can still read or rotate what
+    * lands there from outside; the inode checks on open() keep it from
+    * steering a write. An unprivileged writer is trusted with whatever it can
+    * reach.
     *
     * @param string $path The destination pathname (named in a refusal).
     * @param string $directory Its directory.
@@ -312,53 +323,131 @@ class File extends Handler
       while ($current !== '' && $current !== '/' && $current !== '.' && @file_exists($current) === false && @is_link($current) === false) {
          $current = dirname($current);
       }
+      // @@ Walk each chain up to the filesystem root: the directory's own and,
+      //    for every link of root's met on the way, the chain of the directory
+      //    holding it and of every path a `..` in its target steps back over.
+      //    A directory already vetted ends a chain — everything above it is
+      //    vetted, or waiting here to be
+      $chains = [$current];
+      $vetted = [];
       $walked = 0;
-      while ($current !== '' && $current !== '/' && $current !== '.') {
-         if (++$walked > 64) {
-            return $this->refuse($path, 'the directory path is too deep or loops');
-         }
-         $inode = @lstat($current);
-         if ($inode === false) {
-            return $this->refuse($path, 'a component of the directory path is missing');
-         }
-         $mode = (int) $inode['mode'];
-         $foreign = (int) $inode['uid'] !== 0 && (int) $inode['uid'] !== $overflow;
-         // # A link: root's, and followed once
-         if (($mode & 0170000) === 0120000) {
-            if ($foreign) {
-               return $this->refuse($path, 'a link on the directory path belongs to another identity');
+      while ($chains !== []) {
+         $current = array_pop($chains);
+         while ($current !== '' && $current !== '/' && $current !== '.' && isset($vetted[$current]) === false) {
+            if (++$walked > 128) {
+               return $this->refuse($path, 'the directory path is too deep or loops');
             }
-            $target = @readlink($current);
-            $resolved = $target === false ? false
-               : @realpath($target[0] === '/' ? $target : dirname($current) . '/' . $target);
-            if ($resolved === false) {
-               return $this->refuse($path, 'a link on the directory path does not resolve');
+            $inode = @lstat($current);
+            if ($inode === false) {
+               return $this->refuse($path, 'a component of the directory path is missing');
             }
-            $current = $resolved;
-            continue;
-         }
-         if (($mode & 0170000) !== 0040000) {
-            return $this->refuse($path, 'a component of the directory path is not a directory');
-         }
-         // # A directory: root's and private to root — or sticky, where only
-         //   its owner may replace what is not theirs: fine unless that owner
-         //   is the very identity guarded against (or nobody was named)
-         $sticky = ($mode & 0o1000) !== 0;
-         $owner = (int) $inode['uid'];
-         if ($sticky) {
-            // ? Nobody named, or root named (nobody to exempt): every foreign one is refused
-            if ($foreign && (self::$guarded === null || self::$guarded === 0 || $owner === self::$guarded)) {
-               return $this->refuse($path, 'a sticky directory on the path belongs to the identity guarded against');
+            $mode = (int) $inode['mode'];
+            $foreign = (int) $inode['uid'] !== 0 && (int) $inode['uid'] !== $overflow;
+            // # A link: root's, read one level — its target is walked as written
+            if (($mode & 0170000) === 0120000) {
+               if ($foreign) {
+                  return $this->refuse($path, 'a link on the directory path belongs to another identity');
+               }
+               $target = @readlink($current);
+               $folded = $target === false ? null : self::fold($target, dirname($current));
+               if ($folded === null || @lstat($folded[0]) === false) {
+                  return $this->refuse($path, 'a link on the directory path does not resolve');
+               }
+               $chains[] = dirname($current);
+               array_push($chains, ...$folded[1]);
+               $current = $folded[0];
+               continue;
             }
+            if (($mode & 0170000) !== 0040000) {
+               return $this->refuse($path, 'a component of the directory path is not a directory');
+            }
+            // # A directory: root's and private to root — or sticky, where only
+            //   its owner may replace what is not theirs: fine unless that owner
+            //   is the very identity guarded against (or nobody was named)
+            $sticky = ($mode & 0o1000) !== 0;
+            $owner = (int) $inode['uid'];
+            if ($sticky) {
+               // ? Nobody named, or root named (nobody to exempt): every foreign one is refused
+               if ($foreign && (self::$guarded === null || self::$guarded === 0 || $owner === self::$guarded)) {
+                  return $this->refuse($path, 'a sticky directory on the path belongs to the identity guarded against');
+               }
+            }
+            else if ($foreign || ($mode & 0o022) !== 0) {
+               return $this->refuse($path, 'a directory on the path can be written by another identity');
+            }
+            $vetted[$current] = true;
+            $current = dirname($current);
          }
-         else if ($foreign || ($mode & 0o022) !== 0) {
-            return $this->refuse($path, 'a directory on the path can be written by another identity');
-         }
-         $current = dirname($current);
       }
 
       // :
       return true;
+   }
+
+   /**
+    * Make a link's target absolute and fold it the way the kernel walks it.
+    *
+    * A relative target is taken from the directory holding the link. Empty
+    * and `.` components drop; `..` steps back from where the path before it
+    * leads: over a directory it drops that directory, and over a link it
+    * expands the link first — its target, folded alike, replaces the path
+    * before the `..`. Every path a `..` steps back over is returned with the
+    * folded one: the kernel passes through it, so it is walked too.
+    *
+    * @param string $target The link's target, as read.
+    * @param string $directory The directory holding the link.
+    * @param int $links The links expanded so far — one count for every fold of
+    *                   a call, so a loop or a tree of links ends at 32.
+    * @return null|array{string, list<string>} The absolute path and the paths a `..` stepped back over,
+    *                                         or null when a `..` steps back over a missing path, over
+    *                                         anything but a directory or a link, or through too many links.
+    */
+   private static function fold (string $target, string $directory, int &$links = 0): null|array
+   {
+      // @@ Fold component by component
+      $parts = [];
+      $passed = [];
+      foreach (explode('/', $target[0] === '/' ? $target : "$directory/$target") as $part) {
+         if ($part === '' || $part === '.') {
+            continue;
+         }
+         if ($part !== '..') {
+            $parts[] = $part;
+            continue;
+         }
+         // # `..`: step back from where the path so far leads — above the root is the root
+         while ($parts !== []) {
+            $joined = implode('/', $parts);
+            $prefix = "/$joined";
+            $inode = @lstat($prefix);
+            if ($inode === false) {
+               return null;
+            }
+            $passed[] = $prefix;
+            $type = (int) $inode['mode'] & 0170000;
+            if ($type === 0040000) {
+               array_pop($parts);
+               break;
+            }
+            // ? Anything but a directory or a link, or a loop
+            if ($type !== 0120000 || ++$links > 32) {
+               return null;
+            }
+            // @ A link: its target replaces the path so far, then step back from there
+            $link = @readlink($prefix);
+            $expanded = $link === false ? null : self::fold($link, dirname($prefix), $links);
+            if ($expanded === null) {
+               return null;
+            }
+            [$resolved, $through] = $expanded;
+            array_push($passed, ...$through);
+            $parts = array_values(array_filter(explode('/', $resolved), static fn (string $part): bool => $part !== ''));
+         }
+      }
+      $joined = implode('/', $parts);
+
+      // :
+      return ["/$joined", $passed];
    }
 
    /**
@@ -374,7 +463,14 @@ class File extends Handler
     * either; a missing file is created beside the destination under an
     * unguessable name, locked, and `link()`ed into place — `link()` fails on
     * any entry already there instead of following it, and the lock keeps
-    * every other writer out until the temporary name is gone.
+    * every other writer out until the temporary name is gone. Only when a
+    * second link under a short name nobody can guess fails too, while the
+    * temporary still names the file — a filesystem without hard links, or a
+    * writer of the directory that moved the temporary away and back within
+    * those microseconds — does an unprivileged writer create the file in
+    * place, with `fopen()`'s `x` — which follows a dangling link: a link
+    * planted at that instant has its target created, empty (the checks on
+    * the handle refuse the write).
     *
     * @param string $path The destination pathname.
     * @param bool $last Whether this is the last open allowed: a race then refuses instead of opening again.
@@ -409,6 +505,30 @@ class File extends Handler
             return $this->refuse($path, 'the file could not be locked');
          }
          $linked = @link($temporary, $path);
+         $linkless = false;
+         // ? Not linked: a name already there — a lost race —, the temporary
+         //   taken away, or a filesystem without hard links. A second link,
+         //   under a short name nobody can guess, tells the first apart; only
+         //   a temporary that still names this file tells the last apart
+         if ($linked === false && isset(self::$linkable[$directory]) === false) {
+            try {
+               $probe = "$directory/." . bin2hex(random_bytes(8));
+            }
+            catch (Throwable) {
+               $probe = null;
+            }
+            if ($probe !== null && @link($temporary, $probe) === true) {
+               @unlink($probe);
+               self::$linkable[$directory] = true;
+            }
+            else {
+               clearstatcache();
+               $mine = @fstat($made);
+               $still = @lstat($temporary);
+               $linkless = $mine !== false && $still !== false
+                  && $mine['dev'] === $still['dev'] && $mine['ino'] === $still['ino'];
+            }
+         }
          @unlink($temporary);
          // ?: Linked: the new file, locked, under its one name
          if ($linked === true) {
@@ -420,13 +540,15 @@ class File extends Handler
          clearstatcache();
          $named = @lstat($path);
          if ($named === false) {
-            // ? No hard links on this filesystem — or, where link() has worked,
-            //   another creator's file linked first and already rotated away:
-            //   an unprivileged writer may create in place — `O_EXCL` still
-            //   follows a dangling link, so a privileged one may not: it opens
-            //   again after a lost race — once per record until link() has
-            //   worked there, since a second failure in a row means it never does
-            if ($privileged) {
+            // ? Taken and gone again — another creator's file already rotated
+            //   away, or a link planted and removed —, or the temporary taken
+            //   away: open again, never create in place — `fopen()`'s `x`
+            //   follows a dangling link (PHP resolves the pathname before its
+            //   O_EXCL), so a link planted at that instant would have its
+            //   target created. Only an unprivileged writer the probe found
+            //   linkless creates in place; a privileged one opens again once
+            //   there, then refuses
+            if ($privileged || $linkless === false) {
                return $last === false && (isset(self::$linkable[$directory]) || $this->races++ < 1)
                   ? null
                   : $this->refuse($path, 'the file could not be created');

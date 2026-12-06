@@ -59,5 +59,7 @@ return new Suite(
       '7.3-file-rotation-policy',
       // # 1.3.x (LOGS-3): Display::NONE mutes only the Stream handlers
       '2.3-logger-display-none',
+      // # 1.5.x: a lost creation race never creates through a dangling link
+      '9.8-file-creation-race',
    ]
 );
