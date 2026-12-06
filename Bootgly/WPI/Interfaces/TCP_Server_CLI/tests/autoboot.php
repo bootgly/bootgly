@@ -88,5 +88,7 @@ return new Suite(
       '1.42-close-drain-reading',
       // # 1.4.x: a close after the last response lingers, on plain TCP and on TLS (TCP-75, TCP-71)
       '1.43-lingering-close',
+      // # 1.4.x: a failed TLS write closes the connection at once instead of spinning until the write deadline (TCP-79)
+      '1.44-dead-tls-write',
    ]
 );
