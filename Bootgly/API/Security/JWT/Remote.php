@@ -178,6 +178,15 @@ class Remote implements KeyResolver
    private null|Failures $Fault = null;
    // ? Why the native fetch refused a hop ('' when it did not)
    private string $refusal = '';
+   /**
+    * Why the shared cache last failed — the exception's class and message, any
+    * URL credentials redacted — or `''` once it answers again. A cache that
+    * throws is skipped for one `cooldown`: the worker reads and writes nothing
+    * shared meanwhile and asks the origin under its own floor.
+    */
+   public private(set) string $outage = '';
+   // ? Until when the shared cache is skipped after it threw (ns, monotonic)
+   private int $bypass = 0;
 
 
    /**
@@ -258,6 +267,12 @@ class Remote implements KeyResolver
 
    /**
     * Use a shared JWKS cache across workers.
+    *
+    * The cache is an optimization, never a dependency: a cache operation that
+    * throws (a lost or hung Redis connection) counts as a miss — the worker
+    * asks the origin under its own `cooldown`, as it does without a cache —
+    * and the cache is skipped for one `cooldown`, so a hung store costs one
+    * timeout per window, not one per request. `$outage` says why it failed.
     */
    public function cache (Cache $Cache): self
    {
@@ -347,8 +362,13 @@ class Remote implements KeyResolver
          return $Keys;
       }
 
-      if ($force === false && $this->Cache !== null && $this->ttl > 0) {
-         $value = $this->Cache->read($this->index());
+      if ($force === false && $this->Cache !== null && $this->ttl > 0 && $tick >= $this->bypass) {
+         // ? A shared cache that throws is a miss — never the verdict
+         $value = $this->consult(
+            $this->Cache,
+            fn (Cache $Cache): null|string => $Cache->read($this->index()),
+            null
+         );
          if ($value !== null) {
             $record = $this->unpack($value, $now);
             if ($record !== null) {
@@ -363,7 +383,13 @@ class Remote implements KeyResolver
                return $Keys;
             }
 
-            $this->Cache->delete($this->index());
+            // ? One that throws leaves the record: the origin answer below may
+            //   rewrite it
+            $this->consult(
+               $this->Cache,
+               fn (Cache $Cache): bool => $Cache->delete($this->index()),
+               false
+            );
          }
       }
 
@@ -408,10 +434,16 @@ class Remote implements KeyResolver
       $this->pause = $this->hold;
 
       $remaining = $this->expires - $this->Clock->time;
-      if ($this->Cache !== null && $remaining > 0) {
+      if ($this->Cache !== null && $remaining > 0 && $this->Clock->tick >= $this->bypass) {
          $value = $this->pack($Response->body, $this->expires);
          if ($value !== null) {
-            $this->Cache->write($this->index(), $value, $remaining);
+            // ? One that throws leaves the worker its own set — the fleet asks
+            //   the origin
+            $this->consult(
+               $this->Cache,
+               fn (Cache $Cache): bool => $Cache->write($this->index(), $value, $remaining),
+               false
+            );
          }
       }
 
@@ -587,17 +619,50 @@ class Remote implements KeyResolver
       }
       // ? ... and one per fleet while the worker's set is still fresh: its answer
       //   then reaches the fleet through the Vault — a zero-TTL set never does
-      if (
-         $this->Cache !== null
-         && $this->expires > $now
-         && $this->Cache->claim($this->index('miss'), (string) $now, $this->cooldown) === false
-      ) {
-         return true;
+      if ($this->Cache !== null && $this->expires > $now && $this->Clock->tick >= $this->bypass) {
+         // ? A shared cache that throws elects no one: the worker throttles
+         //   itself, as it does without a cache
+         $claimed = $this->consult(
+            $this->Cache,
+            fn (Cache $Cache): bool => $Cache->claim($this->index('miss'), (string) $now, $this->cooldown),
+            true
+         );
+         if ($claimed === false) {
+            return true;
+         }
       }
 
       $this->missed = $now;
 
       return false;
+   }
+
+   /**
+    * Run one shared-cache operation. One that throws (a lost or hung store)
+    * yields `$fallback`, skips the cache for one `cooldown` and records why in
+    * `$outage`; one that answers clears `$outage`.
+    *
+    * @template T
+    * @param Closure(Cache): T $Operation
+    * @param T $fallback
+    * @return T
+    */
+   private function consult (Cache $Cache, Closure $Operation, mixed $fallback): mixed
+   {
+      try {
+         $result = $Operation($Cache);
+      }
+      catch (Throwable $Throwable) {
+         $class = $Throwable::class;
+         $this->bypass = $this->Clock->tick + $this->cooldown * 1_000_000_000;
+         $this->outage = URI::redact("{$class}: {$Throwable->getMessage()}");
+
+         return $fallback;
+      }
+
+      $this->outage = '';
+
+      return $result;
    }
 
    /**
