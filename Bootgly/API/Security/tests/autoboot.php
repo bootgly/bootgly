@@ -94,5 +94,7 @@ return new Suite(
       '1.64-jwt_remote_name_resolution',
       // # 1.4.0: a negative RBAC cache lifetime is refused at construction
       '1.65-authorization_rbac_lifetime_floor',
+      // # 1.4.8: a shared JWKS cache that throws counts as a miss, never a verdict
+      '1.66-jwt_remote_cache_outage',
    ]
 );
