@@ -1248,13 +1248,16 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $Stream->length = $size;
       $this->Streams[$stream] = $Stream;
       $this->opened++;
-      $this->watch();
+      // ? Only an incomplete stream can move the nearest request deadline:
+      //   one that ended with its HEADERS is built with deadline 0, never armed
+      if ($deadline > 0) {
+         $this->watch();
+      }
 
       // ?: END_STREAM on HEADERS — bodyless request, dispatch now
       if ($this->ending) {
+         // ! Its deadline is already 0: marking it ended moves no timer
          $Stream->ended = true;
-         $Stream->deadline = 0;
-         $this->watch();
          if ($this->dispatch($Package, $Stream)) {
             return States::Complete;
          }

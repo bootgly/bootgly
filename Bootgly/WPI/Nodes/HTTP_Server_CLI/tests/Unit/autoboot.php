@@ -217,5 +217,8 @@ return new Suite(
       //   its held response counts, and the HTTP/2 preface behind it is
       //   refused as an HTTP/1.1 request line
       '1.115-pipelined_prior_knowledge_after_response',
+      // # 1.5.0: a stream that ends with its HEADERS never moves the
+      //   request-deadline timer an incomplete stream armed
+      '1.116-http2_bodyless_streams_keep_deadline_timer',
    ]
 );
