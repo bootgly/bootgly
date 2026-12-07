@@ -213,6 +213,10 @@ return new Suite(
       // # 1.4.10: the 100 Continue interim response queues behind a
       //   response still draining, never ahead of it
       '1.114-expect_continue_ordered_writer',
+      // # 1.5.0: a connection answered in a pipelined read stays HTTP/1.1 —
+      //   its held response counts, and the HTTP/2 preface behind it is
+      //   refused as an HTTP/1.1 request line
+      '1.115-pipelined_prior_knowledge_after_response',
       // # 1.4.12: every spelling of the root (a query string, an empty
       //   query, extra slashes) reaches the root route, path '/'
       '1.125-router_root_spellings',

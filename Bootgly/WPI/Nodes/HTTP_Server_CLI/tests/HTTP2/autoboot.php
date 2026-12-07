@@ -528,6 +528,12 @@ return new Suite(
       '7.7-connection_pressure_refusal_stream',
       // # 1.5.0: an undecodable header block (bad Huffman, bad integer, unknown
       //   index) is a connection error: GOAWAY(COMPRESSION_ERROR), then close
-      '8.1-hpack_compression_errors'
+      '8.1-hpack_compression_errors',
+      // # 1.5.0: the wire order of one read — control frames, an interim 103
+      //   and a connection error's GOAWAY keep their place among the stream
+      //   responses of the same read
+      '8.2-gathered_streams_wire_order',
+      '8.3-early_hints_in_batch',
+      '8.4-goaway_after_answered'
    ]
 );
