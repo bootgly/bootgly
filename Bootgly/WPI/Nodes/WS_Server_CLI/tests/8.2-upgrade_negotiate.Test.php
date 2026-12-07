@@ -29,7 +29,8 @@ use Bootgly\WPI\Nodes\WS_Server_CLI\Upgrade;
  *   scheme ignored on plaintext and required on TLS — or an allowed one; no
  *   `Origin` passes, `null` never does.
  * - The identity: a request the route left unauthenticated is refused `403`
- *   (one warning per endpoint) unless the endpoint is `anonymous`.
+ *   unless the endpoint is `anonymous`, with one warning per worker — a
+ *   second endpoint (one a route builds per request) logs no second one.
  * - The order: handshake, `Connection: close`, `Expect`, Origin, identity.
  *
  * Also: the `origins` list is validated and normalized at construction, and
@@ -52,8 +53,12 @@ return new Test(
       $SavedUpgrades = HTTP_Server_CLI::$Upgrades;
       $previousSegments = Display::$segments;
       $PreviousTap = Logger::$Tap;
+      $Warned = new ReflectionProperty(Upgrade::class, 'warned');
+      $previousWarned = $Warned->getValue();
 
       try {
+         // ! A worker that logged nothing yet
+         $Warned->setValue(null, []);
          // ! Warnings land on a tap, never on the terminal
          Display::$segments = Display::NONE;
          $Tap = new Memory;
@@ -198,6 +203,12 @@ return new Test(
             'authenticated' => $Code($Authenticated, $Make($Head(), identity: 'user')),
          ];
          $warnings = count($Tap->Records);
+         // @ A second endpoint in the same worker: refused, no second warning
+         $Second = new Upgrade();
+         $Evidence['codes']['unauthenticated, another endpoint'] = $Code($Second, $Make($Head()));
+         $secondWarnings = count($Tap->Records);
+         // ! A worker that logged nothing yet: an identity check reached below would warn
+         $Warned->setValue(null, []);
 
          // @ The order: handshake < Connection: close < Expect < Origin < identity
          $Order = new Upgrade();
@@ -209,6 +220,7 @@ return new Test(
          ];
          $Evidence['warnings'] = [
             $warnings,
+            $secondWarnings,
             count($Tap->Records),
             $Tap->Records[0]->Level->name ?? null,
             str_contains($Tap->Records[0]->message ?? '', 'anonymous: true'),
@@ -242,6 +254,7 @@ return new Test(
          HTTP_Server_CLI::$Upgrades = $SavedUpgrades;
          Display::$segments = $previousSegments;
          Logger::$Tap = $PreviousTap;
+         $Warned->setValue(null, $previousWarned);
       }
 
       yield assert(
@@ -309,6 +322,7 @@ return new Test(
             'unauthenticated' => 403,
             'unauthenticated, again' => 403,
             'authenticated' => 101,
+            'unauthenticated, another endpoint' => 403,
             'plain GET, cross origin' => 400,
             'close and Expect' => 400,
             'Expect, cross origin' => 417,
@@ -317,8 +331,8 @@ return new Test(
          description: 'each rule answers its code: ' . json_encode($Evidence['codes'])
       );
       yield assert(
-         assertion: $Evidence['warnings'] === [1, 1, 'Warning', true],
-         description: 'an unauthenticated refusal warns once per endpoint, and an Origin refusal never reaches the identity rule: ' . json_encode($Evidence['warnings'])
+         assertion: $Evidence['warnings'] === [1, 1, 1, 'Warning', true],
+         description: 'an unauthenticated refusal warns once per worker, a second endpoint included, and an Origin refusal never reaches the identity rule: ' . json_encode($Evidence['warnings'])
       );
       yield assert(
          assertion: $Evidence['accepted'] === [

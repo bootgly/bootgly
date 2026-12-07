@@ -59,11 +59,14 @@ return new Test(
          Session::$onDisconnected,
       ];
       $previousIdle = TCP_Server_CLI::$connectionIdleTimeout;
+      // ! A TLS context an earlier suite left would make every in-process Connection handshake
+      $oldContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : null;
       $HadHandler = new ReflectionProperty(SAPI::class, 'Handler')->isInitialized();
       $OldHandler = $HadHandler ? SAPI::$Handler : null;
 
       try {
          TCP_Server_CLI::$connectionIdleTimeout = 0;
+         TCP_Server_CLI::$context = [];
          $Open = static function (null|Policy $Policy = null) use (&$Pairs, &$Sessions): array {
             $Pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
             if ($Pair === false) {
@@ -194,6 +197,9 @@ return new Test(
             Session::$onDisconnected,
          ] = $Saved;
          TCP_Server_CLI::$connectionIdleTimeout = $previousIdle;
+         if ($oldContext !== null) {
+            TCP_Server_CLI::$context = $oldContext;
+         }
          SAPI::$Handler = $OldHandler instanceof Closure
             ? $OldHandler
             : static fn (): null => null;

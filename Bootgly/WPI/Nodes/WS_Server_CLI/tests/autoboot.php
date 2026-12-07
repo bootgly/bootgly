@@ -59,6 +59,10 @@ return new Suite(
       '8.15-upgrade_live_capacity',
       // # The framer under the tracing JIT, on both nodes
       '8.16-upgrade_live_jit',
+      // # The upgrade predicate survives configure(), whatever the order
+      '8.18-handshake_predicate_order',
+      // # The retire pass and the HTTP node's upgrade teardown
+      '8.19-retire_pass_teardown',
       // # Keep last: the suite leaves no upgrade registry, relay or drain state behind
       '8.17-upgrade_state_clean'
    ]

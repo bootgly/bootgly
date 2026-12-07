@@ -106,12 +106,14 @@ class Upgrade implements Protocol
    // * Metadata
    /** The limits and handlers every session this endpoint opens carries. */
    public private(set) Policy $Policy;
-   /** @var array<string,true> The warnings this worker already logged, by kind. */
-   private array $warnings = [];
-   private null|Logger $Logger = null;
+   private static null|Logger $Logger = null;
    private static null|Encoder_ $Encoder = null;
-   /** The worker that already logged it joined no bus: a fact of the worker, never of one endpoint. */
-   private static int $isolated = 0;
+   /**
+    * @var array<string,int> The worker (`getmypid()`) that already logged each
+    *      kind of warning: a fact of the worker, never of one endpoint — a
+    *      route that builds its endpoint per request logs each kind once too.
+    */
+   private static array $warned = [];
 
 
    /**
@@ -320,9 +322,7 @@ class Upgrade implements Protocol
       // ? More than one worker and no bus joined here: the endpoint was built
       //   after the fork (or the master could not build the bus) — once per
       //   worker, as a closure builds a new endpoint for every request
-      $process = (int) getmypid();
-      if (HTTP_Server_CLI::$siblings > 0 && Relay::$Instance === null && self::$isolated !== $process) {
-         self::$isolated = $process;
+      if (HTTP_Server_CLI::$siblings > 0 && Relay::$Instance === null) {
          $this->warn(
             'relay',
             'A WebSocket endpoint upgraded a connection in a worker that joined no cross-worker bus: its broadcasts reach only this worker\'s sessions. Build the endpoint at the top level of the route file, before the workers fork.'
@@ -528,18 +528,19 @@ class Upgrade implements Protocol
    }
 
    /**
-    * Log a warning once per worker and kind.
+    * Log a warning once per worker and kind, whatever endpoint meets it.
     */
    private function warn (string $kind, string $message): void
    {
       // ?
-      if (isSet($this->warnings[$kind])) {
+      $process = (int) getmypid();
+      if ((self::$warned[$kind] ?? 0) === $process) {
          return;
       }
-      $this->warnings[$kind] = true;
+      self::$warned[$kind] = $process;
 
       // @
-      $this->Logger ??= new Logger(channel: 'WS.Upgrade', global: true);
-      $this->Logger->log(warning: "@\\;{$message}@\\;");
+      self::$Logger ??= new Logger(channel: 'WS.Upgrade', global: true);
+      self::$Logger->log(warning: "@\\;{$message}@\\;");
    }
 }

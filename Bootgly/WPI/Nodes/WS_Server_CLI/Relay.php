@@ -11,6 +11,7 @@
 namespace Bootgly\WPI\Nodes\WS_Server_CLI;
 
 
+use function count;
 use function fclose;
 use function fread;
 use function fwrite;
@@ -23,6 +24,7 @@ use function strlen;
 use function substr;
 use function unpack;
 
+use Bootgly\ACI\Logs\Logger;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Nodes\WS_Server_CLI\Channels;
 
@@ -41,7 +43,9 @@ use Bootgly\WPI\Nodes\WS_Server_CLI\Channels;
  * socket registered for reads, a single broadcast is one datagram per peer,
  * and a peer whose mailbox is full (a worker that falls behind, a slot whose
  * worker is gone) drops the envelope at once (`$dropped`) instead of
- * stopping the broadcasting worker.
+ * stopping the broadcasting worker. An envelope longer than `$maxDatagram`
+ * (the channel name and the encoded frame) reaches no peer: it counts as
+ * dropped for each of them, and the worker logs a warning the first time.
  *
  * A worker joins the bus once (`wire()`, from the node that built it — the
  * dedicated server, or the HTTP node for the endpoints its routes upgrade
@@ -59,12 +63,18 @@ class Relay
    // The process that wired its relay (`getmypid()`): a second `wire()` in it
    // — after a `detach()` too — is a no-op; a fork wires its own
    private static int $wired = 0;
+   // The process that warned of an envelope over the cap (`getmypid()`):
+   // one warning per worker
+   private static int $warned = 0;
 
    /** @var resource Per-worker receive mailbox (datagram socket). */
    public $Socket;
    /** @var array<int, resource> Send ends of every peer worker's mailbox. */
    public array $Peers = [];
-   /** Envelopes a full peer mailbox refused (each one lost for that peer). */
+   /**
+    * Envelopes a peer did not get, one per peer: refused by its full
+    * mailbox, or longer than `$maxDatagram`.
+    */
    public private(set) int $dropped = 0;
 
 
@@ -157,18 +167,43 @@ class Relay
       // ! Envelope: 4-byte channel length + channel + pre-encoded WS frame.
       $envelope = pack('N', strlen($channel)) . $channel . $frame;
 
-      // ? A single datagram must carry the whole envelope.
-      if (strlen($envelope) > self::$maxDatagram) {
+      $length = strlen($envelope);
+
+      // ? A single datagram must carry the whole envelope: over the cap, no
+      //   peer gets it — counted for each, and said once per worker
+      if ($length > self::$maxDatagram) {
+         $this->dropped += count($this->Peers);
+         self::warn($length);
+
          return;
       }
 
       // @@ A full peer refuses the datagram at once: it is dropped for that peer
-      $length = strlen($envelope);
       foreach ($this->Peers as $Peer) {
          if (@fwrite($Peer, $envelope) !== $length) {
             $this->dropped++;
          }
       }
+   }
+
+   /**
+    * Log, once per worker, that a broadcast was too long for the peers.
+    */
+   private static function warn (int $length): void
+   {
+      // ?
+      $process = (int) getmypid();
+      if (self::$warned === $process) {
+         return;
+      }
+      self::$warned = $process;
+
+      // @
+      $cap = self::$maxDatagram;
+      $Logger = new Logger(channel: 'WS.Relay', global: true);
+      $Logger->log(
+         warning: "@\\;A broadcast envelope of {$length} bytes is over the relay's {$cap}-byte datagram cap: only this worker's members got it (logged once per worker).@\\;"
+      );
    }
 
    /**

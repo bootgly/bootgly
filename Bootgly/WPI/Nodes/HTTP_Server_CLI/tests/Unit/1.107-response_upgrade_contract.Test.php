@@ -36,13 +36,15 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Protocol;
  * - a protocol refusal sets its status and its string header fields;
  * - an accepted switch sets `101 Switching Protocols` and the protocol; then
  *   `hint()` writes nothing, `defer()` and an SSE stream throw, a status set
- *   afterwards (`code()`, `__invoke()`) or `reset()` cancels it, and a clone
- *   keeps the `101` without the protocol.
+ *   afterwards (`code()`, `__invoke()`) or `reset()` cancels it, an
+ *   in-place `__invoke(code: 101)` throws like `code(101)` and sets no body,
+ *   and a clone keeps the `101` without the protocol.
  *
  * `transfer()`:
  * - with the switch still holding: ends the exchange with `101`, hands the
  *   protocol the connection, the live Request, the negotiated fields and the
- *   queued `Set-Cookie` lines alone (CRLF-terminated), and drops the
+ *   `Set-Cookie` lines alone (CRLF-terminated) — queued, or set as a field
+ *   under any casing, as the head would serialize them — and drops the
  *   connection's decode template;
  * - otherwise — no protocol (a copy), a closed socket, a connection no
  *   longer established, one lingering after a rejection, one asked to close,
@@ -100,6 +102,8 @@ return new Test(
    description: 'Response: upgrade() decides a protocol switch and transfer() performs it, or answers 503 and closes',
    test: function () {
       $oldIdle = TCP_Server_CLI::$connectionIdleTimeout;
+      // ! A TLS context an earlier suite left would make every in-process Connection handshake
+      $oldContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : null;
       $oldDraining = TCP_Server_CLI::$draining;
       $oldRecycling = TCP_Server_CLI::$recycling;
       $Sockets = [];
@@ -162,6 +166,7 @@ return new Test(
 
       try {
          TCP_Server_CLI::$connectionIdleTimeout = 0;
+         TCP_Server_CLI::$context = [];
          TCP_Server_CLI::$draining = false;
          TCP_Server_CLI::$recycling = false;
 
@@ -265,10 +270,14 @@ return new Test(
          [$Reset, $ResetConnection, $ResetRequest] = $Bind();
          $Reset->upgrade($Accepting);
          $Reset->reset($ResetConnection, $ResetRequest);
+         [$Invoked101] = $Bind();
+         $Invoked101->upgrade($Accepting);
+         $invoked101 = $Throws(static fn () => $Invoked101(code: 101, body: 'dropped body'));
          $Evidence['cancelled'] = [
             [$Coded->code, $Coded->Protocol],
             [$Invoked->code, $Invoked->Protocol],
             [$Reset->code, $Reset->Protocol],
+            [str_starts_with($invoked101, 'InvalidArgumentException: '), $Invoked101->Body->raw],
          ];
 
          // @ A clone keeps the 101, never the protocol
@@ -286,6 +295,8 @@ return new Test(
          $Switched->Header->set('X-Other', 'dropped');
          $Switched->Header->queue('X-Queued', 'dropped');
          $Switched->Header->queue('Set-Cookie', 'theme=dark');
+         $Switched->Header->set('set-cookie', 'lang=en');
+         $Switched->Header->prepare(['X-Prepared' => 'dropped']);
          $Switched->upgrade($Switching);
          $SwitchExchange = new Exchange;
          $codes = [];
@@ -361,6 +372,9 @@ return new Test(
       }
       finally {
          TCP_Server_CLI::$connectionIdleTimeout = $oldIdle;
+         if ($oldContext !== null) {
+            TCP_Server_CLI::$context = $oldContext;
+         }
          TCP_Server_CLI::$draining = $oldDraining;
          TCP_Server_CLI::$recycling = $oldRecycling;
          foreach ($Sockets as $Socket) {
@@ -419,8 +433,8 @@ return new Test(
             . json_encode($Evidence['accepted'] ?? null)
       );
       yield assert(
-         assertion: ($Evidence['cancelled'] ?? null) === [[500, null], [500, null], [200, null]],
-         description: 'code(), __invoke() and reset() cancel a pending switch: ' . json_encode($Evidence['cancelled'] ?? null)
+         assertion: ($Evidence['cancelled'] ?? null) === [[500, null], [500, null], [200, null], [true, '']],
+         description: 'code(), __invoke() and reset() cancel a pending switch; __invoke(code: 101) throws like code(101) and sets no body: ' . json_encode($Evidence['cancelled'] ?? null)
       );
       yield assert(
          assertion: ($Evidence['clone'] ?? null) === [101, null, true],
@@ -433,14 +447,14 @@ return new Test(
             true,
             true,
             ['accept' => 'key', 'subprotocol' => 'chat'],
-            "Set-Cookie: session=abc; HttpOnly\r\nSet-Cookie: theme=dark\r\n",
+            "Set-Cookie: session=abc; HttpOnly\r\nSet-Cookie: theme=dark\r\nset-cookie: lang=en\r\n",
             [101],
             null,
             '',
             null,
             false,
          ],
-         description: 'transfer() ends the exchange with 101 and hands the protocol the connection, the Request, the fields and the Set-Cookie lines alone: '
+         description: 'transfer() ends the exchange with 101 and hands the protocol the connection, the Request, the fields and the Set-Cookie lines alone, from every source: '
             . json_encode($Evidence['transfer'] ?? null)
       );
       yield assert(

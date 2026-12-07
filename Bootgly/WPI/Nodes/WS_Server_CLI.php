@@ -79,6 +79,10 @@ class WS_Server_CLI extends TCP_Server_CLI implements WS, Server
       // @ Configure Logger
       $this->Logger = new Logger(channel: 'WS.Server.CLI', global: true);
 
+      // ! A new server starts with no upgrade predicate (the slot is static);
+      //   `on(HandshakeRequested)` sets it, in any order with `configure()`
+      Handshake::$predicate = null;
+
       // . Decoders, Encoders
       self::$Decoder = new Decoder_;
       // @ Shared, stateless frame decoder swapped in per-connection after the
@@ -146,8 +150,6 @@ class WS_Server_CLI extends TCP_Server_CLI implements WS, Server
       Handshake::$subprotocols = $Config->subprotocols;
       Handshake::$compression = $Config->compression;
       Handshake::$Guards = $Config->Guards;
-      // @ Clear any prior custom upgrade predicate; on(HandshakeRequested) re-sets it.
-      Handshake::$predicate = null;
       // @ HTTP fallback for plain (non-upgrade) requests — e.g. the client page
       Handshake::$fallback = $Config->Fallback;
       // @ Connection-exhaustion caps

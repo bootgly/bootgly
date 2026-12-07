@@ -9,6 +9,9 @@
  */
 
 
+use Bootgly\ACI\Logs\Data\Display;
+use Bootgly\ACI\Logs\Handlers\Memory;
+use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Connections;
 use Bootgly\WPI\Events\Select;
@@ -27,6 +30,9 @@ use Bootgly\WPI\Nodes\WS_Server_CLI\Relay;
  *   control, is inherited); one envelope of 60 KB crosses as one datagram.
  * - A peer whose mailbox is full drops the envelope at once: `relay()` never
  *   waits on it (each call well under 50 ms) and counts the drops.
+ * - An envelope over `Relay::$maxDatagram` (a 70 KiB broadcast) reaches no
+ *   peer: it is counted as dropped for each one, and the worker logs one
+ *   warning, however many such broadcasts follow.
  * - `wire()` joins a worker once per process: it reads the mailbox on the
  *   worker loop, a second call keeps the same Relay and one registration,
  *   `detach()` unregisters it, and a later `wire()` in the same process does
@@ -39,12 +45,16 @@ return new Test(
          return TCP_Server_CLI::pair($type);
       }, null, TCP_Server_CLI::class);
       $Wired = new ReflectionProperty(Relay::class, 'wired');
+      $Warned = new ReflectionProperty(Relay::class, 'warned');
       $Reads = new ReflectionProperty(Select::class, 'reads');
 
       $Ends = [];
       $OldEvent = isset(TCP_Server_CLI::$Event) ? TCP_Server_CLI::$Event : null;
       $OldInstance = Relay::$Instance;
       $oldWired = $Wired->getValue();
+      $oldWarned = $Warned->getValue();
+      $previousSegments = Display::$segments;
+      $PreviousTap = Logger::$Tap;
       $Select = null;
       $Evidence = ['error' => ''];
 
@@ -175,6 +185,28 @@ return new Test(
             $delivered > 0,
          ];
 
+         // @ Over the cap: no peer gets it, each counts a drop, one warning
+         //   per worker however many follow
+         Display::$segments = Display::NONE;
+         $Tap = new Memory;
+         Logger::$Tap = $Tap;
+         $Warned->setValue(null, 0);
+         [$Pairs, $Mailbox] = $Worker();
+         $Relay = new Relay($Pairs, 0, 2);
+         $Relay->relay('lobby', str_repeat('O', 70 * 1024));
+         $Relay->relay('lobby', str_repeat('O', 70 * 1024));
+         stream_set_blocking($Mailbox, false);
+         stream_set_chunk_size($Mailbox, Relay::$maxDatagram);
+         $Evidence['over'] = [
+            fread($Mailbox, Relay::$maxDatagram),
+            $Relay->dropped,
+            count($Tap->Records),
+            $Tap->Records[0]->Level->name ?? null,
+            str_contains($Tap->Records[0]->message ?? '', 'datagram cap'),
+         ];
+         Display::$segments = $previousSegments;
+         Logger::$Tap = $PreviousTap;
+
          // @ One wiring per process
          $Wired->setValue(null, 0);
          Relay::$Instance = null;
@@ -222,6 +254,9 @@ return new Test(
       finally {
          Relay::$Instance = $OldInstance;
          $Wired->setValue(null, $oldWired);
+         $Warned->setValue(null, $oldWarned);
+         Display::$segments = $previousSegments;
+         Logger::$Tap = $PreviousTap;
          if ($OldEvent !== null) {
             TCP_Server_CLI::$Event = $OldEvent;
          }
@@ -263,6 +298,11 @@ return new Test(
          assertion: ($Evidence['full'] ?? null) === [true, true, true, true],
          description: 'a full peer mailbox never stops relay() (each call under 50 ms): the envelope is dropped and counted: '
             . json_encode($Evidence['full'] ?? null)
+      );
+      yield assert(
+         assertion: ($Evidence['over'] ?? null) === ['', 2, 1, 'Warning', true],
+         description: 'a 70 KiB broadcast reaches no peer: each counts a drop, and the worker warns once: '
+            . json_encode($Evidence['over'] ?? null)
       );
       yield assert(
          assertion: ($Evidence['wire'] ?? null) === [true, [true, 1], [null, false], null],

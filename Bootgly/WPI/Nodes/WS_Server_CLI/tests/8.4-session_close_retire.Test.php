@@ -25,7 +25,8 @@ use Bootgly\WPI\Nodes\WS_Server_CLI\Session\Policy;
  *
  * - One Close (RFC 6455 §5.5.1): `close()` sends it and says so; a second
  *   `close()`, a later `deliver()`/`send()` and a reply the handler returns
- *   after closing write nothing.
+ *   after closing write nothing. A Close that cannot be written (the peer is
+ *   gone) is not reported sent, and the session still ends.
  * - `retire()` (the worker is leaving): an established session closes `1001
  *   Going Away`, once; one still in its handshake, or already closed, is left
  *   as it is.
@@ -42,6 +43,7 @@ return new Test(
       $Evidence = [
          'error' => '',
          'close' => null,
+         'unsent' => null,
          'reply' => null,
          'retire' => null,
          'connected' => null,
@@ -50,9 +52,12 @@ return new Test(
       ];
       $PreviousReporters = Throwables::$reporters;
       $previousIdle = TCP_Server_CLI::$connectionIdleTimeout;
+      // ! A TLS context an earlier suite left would make every in-process Connection handshake
+      $oldContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : null;
 
       try {
          TCP_Server_CLI::$connectionIdleTimeout = 0;
+         TCP_Server_CLI::$context = [];
          $Reports = [];
          Throwables::$reporters = [static function (Throwable $Throwable, array $context) use (&$Reports): void {
             $Reports[] = [$Throwable->getMessage(), $context];
@@ -109,6 +114,12 @@ return new Test(
          $delivered = $Closing->deliver(ServerFrame::encode(WS::OPCODE_TEXT, 'after'));
          $sent = $Closing->send('after');
          $Evidence['close'] = [$first, $second, $delivered, $sent, $Frames($ClosingPeer)];
+
+         // @ The peer is gone: the Close cannot be written, so it is not reported sent
+         [, $Orphan, $OrphanPeer] = $Open();
+         $Orphan->establish();
+         fclose($OrphanPeer);
+         $Evidence['unsent'] = [@$Orphan->close(1000), $Orphan->disconnected];
 
          // @ A handler that closes and still returns a reply: the reply is dropped
          [$ReplyingConnection, , $ReplyingPeer] = $Open(new Policy(
@@ -179,6 +190,9 @@ return new Test(
             catch (Throwable) {}
          }
          TCP_Server_CLI::$connectionIdleTimeout = $previousIdle;
+         if ($oldContext !== null) {
+            TCP_Server_CLI::$context = $oldContext;
+         }
          foreach ($Pairs as $Pair) {
             foreach ($Pair as $Stream) {
                if (is_resource($Stream)) {
@@ -195,6 +209,10 @@ return new Test(
       yield assert(
          assertion: $Evidence['close'] === [true, false, false, false, [[['close', 4000, 'bye']], true]],
          description: 'close() sends one Close and ends the connection; nothing is written after it: ' . json_encode($Evidence['close'])
+      );
+      yield assert(
+         assertion: $Evidence['unsent'] === [false, true],
+         description: 'a Close the peer can no longer get is not reported sent, and the session ends: ' . json_encode($Evidence['unsent'])
       );
       yield assert(
          assertion: $Evidence['reply'] === ['', 0, [[['close', 4001, '']], true]],

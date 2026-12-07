@@ -68,7 +68,9 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Recovering;
  *   a deferred work that throws after `upgrade()`, answered by an error
  *   boundary with the upgraded Response itself, is answered `500`;
  * - the route cache never replays a page to an upgrade request: a cached
- *   route that upgrades when asked to is switched, not replayed.
+ *   route that upgrades when asked to is switched, not replayed;
+ * - a protocol whose `upgrade()` throws is reported and its connection
+ *   closed with nothing written; the worker answers the next request.
  */
 if (! class_exists('U1108Framer', false)) {
    /**
@@ -141,6 +143,30 @@ if (! class_exists('U1108Protocol', false)) {
 
          $head = "HTTP/1.1 101 Switching Protocols\r\nX-Protocol: u1108\r\n{$extra}\r\n";
          $Connection->writing($Connection->Socket, strlen($head), $head);
+      }
+   }
+}
+if (! class_exists('U1108Boom', false)) {
+   /**
+    * A protocol endpoint that accepts, then throws while taking the connection.
+    */
+   final class U1108Boom implements Protocol
+   {
+      public function negotiate (Request $Request, array &$fields): int
+      {
+         $fields = [];
+
+         return 101;
+      }
+
+      public function upgrade (
+         Connection $Connection,
+         Request $Request,
+         #[SensitiveParameter] array $fields,
+         #[SensitiveParameter] string $extra
+      ): void
+      {
+         throw new RuntimeException('U1108 protocol failure');
       }
    }
 }
@@ -316,7 +342,10 @@ return new Test(
          SAPI::$Environment = Environments::Test;
          SAPI::$testIndexHeader = null;
          Catcher::$Environment = null;
-         Throwables::$reporters = [static function (Throwable $Throwable, array $context): void {}];
+         $Reports = [];
+         Throwables::$reporters = [static function (Throwable $Throwable, array $context) use (&$Reports): void {
+            $Reports[] = [$Throwable->getMessage(), $context['phase'] ?? null];
+         }];
 
          HTTP_Server_CLI::$Request = new Request;
          HTTP_Server_CLI::$Response = new Response;
@@ -336,6 +365,7 @@ return new Test(
                })(),
                '/ws-500' => $Response->upgrade($Protocol)(code: 500, body: 'cancelled'),
                '/ws-replace' => $Response->upgrade($Protocol),
+               '/ws-boom' => $Response->upgrade(new U1108Boom),
                '/ws-copy' => clone $Response->upgrade($Protocol),
                '/ws-throw' => (static function () use ($Response, $Protocol): never {
                   $Response->upgrade($Protocol);
@@ -491,6 +521,28 @@ return new Test(
                count($Protocol->Upgrades) - $before,
             ];
 
+            // @ A protocol that throws while taking the connection: reported,
+            //   the connection closed with nothing written, the worker serving on
+            HTTP_Server_CLI::$Response = $Persistent;
+            $reported = count($Reports);
+            [$Connection, $Server, $Client] = $Open();
+            fwrite($Client, $Head('/ws-boom'));
+            $escaped = '';
+            try {
+               $Connection->reading($Server);
+            }
+            catch (Throwable $Throwable) {
+               $escaped = $Throwable->getMessage();
+            }
+            $wire = $Receive($Client);
+            $rows["{$short} failed"] = [
+               $escaped,
+               $wire,
+               feof($Client),
+               array_slice($Reports, $reported),
+               $Status($Send("GET /plain HTTP/1.1\r\nHost: localhost\r\n\r\n")),
+            ];
+
             unset($Connection, $Server, $Client);
          }
          $Evidence['rows'] = $rows;
@@ -620,6 +672,11 @@ return new Test(
             assertion: ($rows["{$short} cached"] ?? null) === ['HTTP/1.1 200 OK', true, [1, 1], true, 1],
             description: "{$short}: a page the route cache stored is replayed to a plain request, never to an upgrade request: "
                . json_encode($rows["{$short} cached"] ?? null)
+         );
+         yield assert(
+            assertion: ($rows["{$short} failed"] ?? null) === ['', '', true, [['U1108 protocol failure', 'upgrade']], 'HTTP/1.1 200 OK'],
+            description: "{$short}: a protocol whose upgrade() throws is reported and its connection closed with nothing written; the next request is answered 200: "
+               . json_encode($rows["{$short} failed"] ?? null)
          );
       }
    }

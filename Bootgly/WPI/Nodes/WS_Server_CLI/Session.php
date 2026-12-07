@@ -522,7 +522,9 @@ class Session implements Disconnecting, Resident
     * sends is discarded instead of resetting the connection. A session that
     * already sent its Close (or lost its connection) sends nothing more.
     *
-    * @return bool Whether this call sent the Close frame.
+    * @return bool Whether this call sent the Close frame: written, or queued
+    *         behind the output owed before it — `false` when the session had
+    *         already closed or the write failed (the peer is gone).
     */
    public function close (int $code = 1000, string $reason = ''): bool
    {
@@ -531,14 +533,14 @@ class Session implements Disconnecting, Resident
          return false;
       }
 
-      $this->deliver(Frame::encode(WS::OPCODE_CLOSE, pack('n', $code) . $reason));
+      $sent = $this->deliver(Frame::encode(WS::OPCODE_CLOSE, pack('n', $code) . $reason));
       $this->disconnect();
 
       // @ Linger once the owed output drains — never an immediate close
       $this->Connection->finish();
 
       // :
-      return true;
+      return $sent;
    }
 
    /**

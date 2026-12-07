@@ -464,7 +464,9 @@ class Response extends Server\Response
     */
    public function __invoke (int $code = 200, array $headers = [], string $body = ''): self
    {
-      if ($code !== $this->code) {
+      // ! A pending switch's 101 is not a status this sets: `code()` throws
+      //   on it and cancels the switch on any other
+      if ($code !== $this->code || $this->Protocol !== null) {
          $this->code($code);
       }
       if ($headers !== []) {
@@ -1776,17 +1778,32 @@ class Response extends Server\Response
       $this->Cancellation?->finish();
       $Exchange?->finish(101);
 
-      // ! Only the cookies the route set reach the 101: every other field
-      //   (Server, Date, the middlewares' headers) belongs to HTTP responses
+      // ! Only the cookies the route set reach the 101 — from every source
+      //   a head serializes (queued lines, fields, prepared, preset), through
+      //   the head's own build: every other field (Server, Date, the
+      //   middlewares' headers) belongs to HTTP responses
       $extra = '';
-      foreach ($this->Header->queued as $line) {
+      $this->Header->build();
+      foreach (explode("\r\n", $this->Header->raw) as $line) {
          if (strncasecmp($line, 'set-cookie:', 11) === 0) {
             $extra .= "{$line}\r\n";
          }
       }
 
-      // @ Hand the connection over
-      $Protocol->upgrade($Connection, $Request, $fields, $extra);
+      // @ Hand the connection over. A protocol that throws cannot be answered
+      //   (the switch began): it is reported and the connection closed — the
+      //   worker, and every other connection it holds, goes on
+      try {
+         $Protocol->upgrade($Connection, $Request, $fields, $extra);
+      }
+      catch (Throwable $Throwable) {
+         Throwables::notify($Throwable, [
+            'interface' => 'WPI',
+            'phase' => 'upgrade',
+            'peer' => $Connection->ip,
+         ]);
+         $Connection->close();
+      }
 
       // @ The request ends with the switch: its uploads, body and head go,
       //   and so does the connection's decode template

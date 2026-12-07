@@ -63,14 +63,21 @@ return new Test(
       $SavedFraming = Decoders::$Framing;
       $previousCompression = Handshake::$compression;
       $previousIdle = TCP_Server_CLI::$connectionIdleTimeout;
+      // ! A TLS context an earlier suite left would make every in-process Connection handshake
+      $oldContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : null;
       $previousSegments = Display::$segments;
       $PreviousTap = Logger::$Tap;
+      $Warned = new ReflectionProperty(Upgrade::class, 'warned');
+      $previousWarned = $Warned->getValue();
 
       try {
+         // ! A worker that logged nothing yet
+         $Warned->setValue(null, []);
          Display::$segments = Display::NONE;
          $Tap = new Memory;
          Logger::$Tap = $Tap;
          TCP_Server_CLI::$connectionIdleTimeout = 0;
+         TCP_Server_CLI::$context = [];
 
          // @ The handshake helpers
          $Evidence['build'] = Handshake::build('acc', '', '', "Set-Cookie: s=1\r\nSet-Cookie: r=2\r\n")
@@ -183,9 +190,9 @@ return new Test(
             ? [$PlainSession->identity, $PlainSession->claims, $PlainSession->tokenHeaders]
             : null;
 
-         // @ An endpoint without a message handler warns, once
-         $Silent = new Upgrade(anonymous: true);
-         foreach ([1, 2] as $round) {
+         // @ An endpoint without a message handler warns, once per worker — a
+         //   second one (a route that builds it per request) included
+         foreach ([new Upgrade(anonymous: true), new Upgrade(anonymous: true)] as $Silent) {
             [$SilentConnection] = $Open();
             $SilentRequest = $Make();
             $fields = [];
@@ -211,8 +218,12 @@ return new Test(
          Decoders::$Framing = $SavedFraming;
          Handshake::$compression = $previousCompression;
          TCP_Server_CLI::$connectionIdleTimeout = $previousIdle;
+         if ($oldContext !== null) {
+            TCP_Server_CLI::$context = $oldContext;
+         }
          Display::$segments = $previousSegments;
          Logger::$Tap = $PreviousTap;
+         $Warned->setValue(null, $previousWarned);
          foreach ($Pairs as $Pair) {
             foreach ($Pair as $Stream) {
                if (is_resource($Stream)) {
@@ -256,7 +267,7 @@ return new Test(
       );
       yield assert(
          assertion: $Evidence['warnings'] === [1, true],
-         description: 'an endpoint without a message handler warns once: ' . json_encode($Evidence['warnings'])
+         description: 'endpoints without a message handler warn once per worker: ' . json_encode($Evidence['warnings'])
       );
    }
 );
