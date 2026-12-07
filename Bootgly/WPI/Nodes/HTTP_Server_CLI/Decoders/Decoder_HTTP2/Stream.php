@@ -20,6 +20,7 @@ use Throwable;
 use Bootgly\WPI\Endpoints\Servers\Disconnecting;
 use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers\Shares;
 
 
 /**
@@ -28,19 +29,25 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
  * Holds the decoded request head (pseudo-header targets + regular fields)
  * and accumulates the request body until END_STREAM, when the stream is
  * dispatched as a Bootgly Request.
+ *
+ * Built once per request, so every property that can take a default declares
+ * it: a typed property that starts uninitialized sends the write that
+ * initializes it through PHP's generic property handler, while one that
+ * starts at its default takes the typed-property fast path from its first
+ * write. Only the object slots and the readonly `$id` start uninitialized.
  */
-class Stream
+final class Stream
 {
    // * Data
    // # Request head (from the HEADERS block pseudo-headers)
-   public string $method;
-   public string $target;
-   public string $scheme;
-   public string $authority;
+   public string $method = '';
+   public string $target = '';
+   public string $scheme = '';
+   public string $authority = '';
    /** @var array<string, string|array<int, string>> lowercased regular fields */
-   public array $fields;
+   public array $fields = [];
    // # Request body (DATA frames accumulate here until END_STREAM)
-   public string $body;
+   public string $body = '';
    public Bodies $Bodies;
    // @ Worker-wide reservation for the persistent decoded request head.
    //   Kept separate from outbound Buffers because response encoders resize
@@ -51,19 +58,19 @@ class Stream
    public readonly int $id;
    // @ Absolute monotonic deadline for receiving END_STREAM. Zero means the
    //   remote side already ended while the opening HEADERS was resolved.
-   public int $deadline;
+   public int $deadline = 0;
    // # Flow control
    // @ Outbound (send) window — decremented by DATA we send, raised by
    //   WINDOW_UPDATE / SETTINGS_INITIAL_WINDOW_SIZE deltas from the peer.
-   public int $window;
+   public int $window = 0;
    // @ Inbound (receive) window we granted the peer — decremented by every
    //   DATA payload, credited back by the WINDOW_UPDATEs we emit; a peer
    //   driving it negative gets RST_STREAM(FLOW_CONTROL_ERROR).
-   public int $supply;
+   public int $supply = 0;
    // @ Inbound octets pending replenishment (since the last stream WINDOW_UPDATE).
-   public int $pending;
+   public int $pending = 0;
    // @ Outbound DATA blocked by an exhausted window, waiting for credit.
-   public string $backlog;
+   public string $backlog = '';
    // @ Worker-wide reservation for this stream's in-memory outbound tail.
    public Buffers $Buffers;
    // @ Flow-control progress clock: stamped when backlog bytes are actually
@@ -71,26 +78,26 @@ class Stream
    //   backlog. A non-empty backlog whose clock stops advancing is a real
    //   stall — net-size sampling alone cannot tell progress from
    //   replenishment (SSE stall deadline reads this).
-   public int $drained;
+   public int $drained = 0;
    /** @var array<int, array<string, mixed>> Outbound file/pad segments. */
-   public array $chunks;
+   public array $chunks = [];
    // @ Current outbound file/pad segment index.
-   public int $chunk;
+   public int $chunk = 0;
    // # State
    // @ Declared `content-length` (mismatch at END_STREAM is a stream error)
-   public null|int $length;
+   public null|int $length = null;
    // @ Remote side closed (END_STREAM received)
-   public bool $ended;
+   public bool $ended = false;
    // @ Local side responded (response frames fully emitted)
-   public bool $responded;
+   public bool $responded = false;
    // @ Long-lived local stream (e.g. SSE) — `drain()`/`pump()` never emit
    //   END_STREAM nor release the stream while set
-   public bool $sustained;
-   private bool $closed;
+   public bool $sustained = false;
+   private bool $closed = false;
    // @ Teardown owner of a sustained stream (e.g. the SSE resource) —
    //   notified exactly once by close(), on every release path (RST_STREAM,
    //   GOAWAY, connection teardown, graceful end)
-   public null|Disconnecting $Owner;
+   public null|Disconnecting $Owner = null;
 
 
    public function __construct (
@@ -102,32 +109,18 @@ class Stream
    )
    {
       // * Data
-      $this->method = '';
-      $this->target = '';
-      $this->scheme = '';
-      $this->authority = '';
-      $this->fields = [];
-      $this->body = '';
+      // ! Every other property starts at its declared default
       $this->Bodies = $Bodies;
-      $this->HeadBuffers = new Buffers;
+      // ! The share passed explicitly: the enum default would be evaluated
+      //   again on every construction
+      $this->HeadBuffers = new Buffers(Shares::Transport);
 
       // * Metadata
       $this->id = $id;
       $this->deadline = $deadline;
       $this->window = $window;
       $this->supply = $supply;
-      $this->pending = 0;
-      $this->backlog = '';
-      $this->Buffers = new Buffers;
-      $this->drained = 0;
-      $this->chunks = [];
-      $this->chunk = 0;
-      $this->length = null;
-      $this->ended = false;
-      $this->responded = false;
-      $this->sustained = false;
-      $this->closed = false;
-      $this->Owner = null;
+      $this->Buffers = new Buffers(Shares::Transport);
    }
 
    public function close (): void
