@@ -8,6 +8,7 @@
  * --------------------------------------------------------------------------
  */
 
+use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
@@ -35,17 +36,21 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Protocol;
  *   body or a `Transfer-Encoding` (`400`);
  * - a protocol refusal sets its status and its string header fields;
  * - an accepted switch sets `101 Switching Protocols` and the protocol; then
- *   `hint()` writes nothing, `defer()` and an SSE stream throw, a status set
- *   afterwards (`code()`, `__invoke()`) or `reset()` cancels it, an
- *   in-place `__invoke(code: 101)` throws like `code(101)` and sets no body,
- *   and a clone keeps the `101` without the protocol.
+ *   `hint()` writes nothing, `defer()`, an SSE stream, `send()` and
+ *   `upload()` throw, a status set afterwards (`code()`, `__invoke()`) or
+ *   `reset()` cancels it, an in-place `__invoke(code: 101)` throws like
+ *   `code(101)` and sets no body, and a clone keeps the `101` without the
+ *   protocol, its own `__invoke(code: 101)` throwing too.
  *
  * `transfer()`:
  * - with the switch still holding: ends the exchange with `101`, hands the
  *   protocol the connection, the live Request, the negotiated fields and the
- *   `Set-Cookie` lines alone (CRLF-terminated) — queued, or set as a field
- *   under any casing, as the head would serialize them — and drops the
- *   connection's decode template;
+ *   `Set-Cookie` lines alone (CRLF-terminated) — queued, set as a field
+ *   under any casing or prepared, as the head would serialize them — and drops the
+ *   connection's decode template; a protocol that throws while it takes
+ *   the connection is reported and the connection closed, and the exchange
+ *   ends as a cancellation (`null`), never `101`, the request and the
+ *   decode template still released;
  * - otherwise — no protocol (a copy), a closed socket, a connection no
  *   longer established, one lingering after a rejection, one asked to close,
  *   a draining worker — never switches: the response becomes `503`,
@@ -61,6 +66,7 @@ if (! class_exists('U1107Protocol', false)) {
       public int $answer;
       /** @var array<string,mixed> */
       public array $fields;
+      public null|string $failure;
 
       // * Metadata
       public private(set) int $negotiations = 0;
@@ -71,10 +77,11 @@ if (! class_exists('U1107Protocol', false)) {
       /**
        * @param array<string,mixed> $fields
        */
-      public function __construct (int $answer = 101, array $fields = ['accept' => 'k'])
+      public function __construct (int $answer = 101, array $fields = ['accept' => 'k'], null|string $failure = null)
       {
          $this->answer = $answer;
          $this->fields = $fields;
+         $this->failure = $failure;
       }
 
       public function negotiate (Request $Request, array &$fields): int
@@ -93,6 +100,9 @@ if (! class_exists('U1107Protocol', false)) {
       ): void
       {
          $this->Upgrades[] = [$Connection, $Request, $fields, $extra];
+         if ($this->failure !== null) {
+            throw new RuntimeException($this->failure);
+         }
       }
    }
 }
@@ -259,6 +269,9 @@ return new Test(
             str_starts_with($Throws(static fn () => $Accepted->defer(static function (): void {})), 'LogicException: '),
             str_starts_with($Throws(static fn () => $Accepted->SSE->open()), 'LogicException: '),
             str_starts_with($Throws(static fn () => $Accepted->code(101)), 'InvalidArgumentException: '),
+            str_starts_with($Throws(static fn () => $Accepted->send('sent body')), 'LogicException: '),
+            str_starts_with($Throws(static fn () => $Accepted->upload('uploaded.txt')), 'LogicException: '),
+            $Accepted->Body->raw,
             $Accepted->Protocol === $Accepting,
          ];
 
@@ -284,7 +297,14 @@ return new Test(
          [$Source] = $Bind();
          $Source->upgrade($Accepting);
          $Clone = clone $Source;
-         $Evidence['clone'] = [$Clone->code, $Clone->Protocol, $Source->Protocol === $Accepting];
+         $cloned = $Throws(static fn () => $Clone(code: 101, body: 'clone body'));
+         $Evidence['clone'] = [
+            $Clone->code,
+            $Clone->Protocol,
+            $Source->Protocol === $Accepting,
+            str_starts_with($cloned, 'InvalidArgumentException: '),
+            $Clone->Body->raw,
+         ];
 
          // @ transfer(): the switch holds
          $Switching = new U1107Protocol(101, ['accept' => 'key', 'subprotocol' => 'chat']);
@@ -317,6 +337,48 @@ return new Test(
             $SwitchedConnection->known,
             $Switched->Protocol,
             $SwitchedConnection->closeAfterWrite,
+         ];
+
+         // @ transfer(): a cookie only prepared reaches the 101 too
+         $Preparing = new U1107Protocol;
+         [$Prepared, $PreparedConnection] = $Bind();
+         $Prepared->Header->prepare(['Set-Cookie' => 'prepared=1', 'X-Prepared' => 'dropped']);
+         $Prepared->upgrade($Preparing);
+         $Prepared->transfer($PreparedConnection, null);
+         $Evidence['prepared'] = $Preparing->Upgrades[0][3] ?? null;
+
+         // @ transfer(): a protocol that throws — reported, closed, the
+         //   exchange cancelled rather than switched
+         $Failing = new U1107Protocol(failure: 'U1107 protocol failure');
+         [$Failed, $FailedConnection, $FailedRequest] = $Bind();
+         $FailedConnection->Template = new stdClass;
+         $FailedConnection->known = 'GET /ws';
+         $Failed->upgrade($Failing);
+         // ! A payload the request still held: the switch's cleanup releases it
+         $FailedRequest->Body->raw = 'held body';
+         $FailedExchange = new Exchange;
+         $failedCodes = [];
+         $FailedExchange->observe(static function (Exchange $Exchange, null|int $code) use (&$failedCodes): void {
+            $failedCodes[] = $code;
+         });
+         $PreviousReporters = Throwables::$reporters;
+         $failedReports = [];
+         Throwables::$reporters = [static function (Throwable $Throwable, array $context) use (&$failedReports): void {
+            $failedReports[] = [$Throwable->getMessage(), $context['phase'] ?? null];
+         }];
+         try {
+            $failed = $Failed->transfer($FailedConnection, $FailedExchange);
+         }
+         finally {
+            Throwables::$reporters = $PreviousReporters;
+         }
+         $Evidence['failed'] = [
+            $failed,
+            count($Failing->Upgrades),
+            $failedCodes,
+            $failedReports,
+            $FailedConnection->Connection->status === Connections::STATUS_CLOSED,
+            [$FailedConnection->Template, $FailedConnection->known, $FailedRequest->Body->raw],
          ];
 
          // @ transfer(): the switch no longer holds — 503, close
@@ -428,8 +490,11 @@ return new Test(
             true,
             true,
             true,
+            true,
+            '',
+            true,
          ],
-         description: 'an accepted switch is 101 with the protocol pending; hint() writes nothing; defer(), an SSE stream and code(101) throw: '
+         description: 'an accepted switch is 101 with the protocol pending; hint() writes nothing; defer(), an SSE stream, code(101), send() and upload() throw and set no body: '
             . json_encode($Evidence['accepted'] ?? null)
       );
       yield assert(
@@ -437,8 +502,8 @@ return new Test(
          description: 'code(), __invoke() and reset() cancel a pending switch; __invoke(code: 101) throws like code(101) and sets no body: ' . json_encode($Evidence['cancelled'] ?? null)
       );
       yield assert(
-         assertion: ($Evidence['clone'] ?? null) === [101, null, true],
-         description: 'a clone keeps the 101 without the protocol: ' . json_encode($Evidence['clone'] ?? null)
+         assertion: ($Evidence['clone'] ?? null) === [101, null, true, true, ''],
+         description: 'a clone keeps the 101 without the protocol, and its __invoke(code: 101) throws and sets no body: ' . json_encode($Evidence['clone'] ?? null)
       );
       yield assert(
          assertion: ($Evidence['transfer'] ?? null) === [
@@ -456,6 +521,15 @@ return new Test(
          ],
          description: 'transfer() ends the exchange with 101 and hands the protocol the connection, the Request, the fields and the Set-Cookie lines alone, from every source: '
             . json_encode($Evidence['transfer'] ?? null)
+      );
+      yield assert(
+         assertion: ($Evidence['prepared'] ?? null) === "Set-Cookie: prepared=1\r\n",
+         description: 'a Set-Cookie only prepared (no queued line, no field) reaches the 101 alone: ' . json_encode($Evidence['prepared'] ?? null)
+      );
+      yield assert(
+         assertion: ($Evidence['failed'] ?? null) === [true, 1, [null], [['U1107 protocol failure', 'upgrade']], true, [null, '', '']],
+         description: 'a protocol that throws while it takes the connection is reported, the connection closed, the exchange ends as a cancellation, never 101, and the request is still released: '
+            . json_encode($Evidence['failed'] ?? null)
       );
       yield assert(
          assertion: ($Evidence['unheld'] ?? null) === [

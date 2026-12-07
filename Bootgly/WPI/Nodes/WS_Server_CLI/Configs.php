@@ -48,7 +48,10 @@ class Configs extends TCPConfigs
    // # Session policy
    /** Seconds between heartbeat pings sent to an idle peer. */
    public private(set) int $heartbeatInterval;
-   /** Seconds of silence before a session is closed; `null` keeps it off. */
+   /**
+    * Seconds of silence before a session is closed, when `heartbeatInterval`
+    * is `0`; `null` keeps it off.
+    */
    public private(set) null|int $idleTimeout;
    /** Maximum size, in bytes, of a single inbound frame. */
    public private(set) int $maxFrameSize;

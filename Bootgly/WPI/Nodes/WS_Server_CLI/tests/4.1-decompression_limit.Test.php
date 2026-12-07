@@ -97,6 +97,10 @@ return new Test(
       $previousIdle = TCP_Server_CLI::$connectionIdleTimeout;
       $previousLimit = Session::$maxMessageSize;
 
+      // ! A TLS context an earlier suite left would make every in-process Connection handshake
+      $oldContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : null;
+      TCP_Server_CLI::$context = [];
+
       try {
          $controlPayload = 'H4-server-control';
          $control = $compress($controlPayload);
@@ -212,6 +216,9 @@ return new Test(
          $Evidence['error'] = $Throwable::class . ': ' . $Throwable->getMessage();
       }
       finally {
+         if ($oldContext !== null) {
+            TCP_Server_CLI::$context = $oldContext;
+         }
          TCP_Server_CLI::$connectionIdleTimeout = $previousIdle;
          Session::$maxMessageSize = $previousLimit;
 

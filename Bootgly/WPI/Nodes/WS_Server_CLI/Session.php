@@ -28,6 +28,7 @@ use function time;
 use Closure;
 use DeflateContext;
 use InflateContext;
+use SensitiveParameter;
 use Throwable;
 
 use Bootgly\ABI\Debugging\Data\Throwables;
@@ -55,7 +56,7 @@ class Session implements Disconnecting, Resident
    // @ Session policy defaults, set by WS_Server_CLI::configure(). A session
    //   built with a Policy (an HTTP route's upgrade) never reads them.
    public static int $heartbeatInterval = Configs::HEARTBEAT_INTERVAL;       // seconds between server pings (0 disables)
-   public static null|int $idleTimeout = null;      // seconds of inbound silence before reaping
+   public static null|int $idleTimeout = null;      // seconds of inbound silence before reaping, with the heartbeat off
    public static int $maxFrameSize = Configs::MAX_FRAME_SIZE;               // 1 MiB — close 1009 on exceed
    public static int $maxMessageSize = Configs::MAX_MESSAGE_SIZE;           // 8 MiB — close 1009 on exceed
    public static int $maxMessageWallTime = Configs::MAX_MESSAGE_WALL_TIME;  // seconds from an inbound message's first byte to its final frame — close 1008 (clamped to >= 1)
@@ -146,7 +147,10 @@ class Session implements Disconnecting, Resident
    public int $heartbeat {
       get => $this->Policy !== null ? $this->Policy->heartbeatInterval : self::$heartbeatInterval;
    }
-   /** Seconds of inbound silence before the session is reaped; `null` keeps it off. */
+   /**
+    * Seconds of inbound silence before the session is reaped, when the
+    * heartbeat is off (`heartbeat` `0`); `null` keeps it off.
+    */
    public null|int $timeout {
       get => $this->Policy !== null ? $this->Policy->idleTimeout : self::$idleTimeout;
    }
@@ -201,12 +205,14 @@ class Session implements Disconnecting, Resident
 
    /**
     * Mark the connection established, install the heartbeat supervisor, and
-    * fire the Connected hook.
+    * fire the Connected hook. A session already disconnected (its `101` could
+    * not be written: the client was gone) is left as it is — no supervisor,
+    * no Connected for a connection that no longer exists.
     */
    public function establish (): void
    {
       // ?
-      if ($this->established) {
+      if ($this->established || $this->disconnected) {
          return;
       }
       $this->established = true;
@@ -548,7 +554,7 @@ class Session implements Disconnecting, Resident
     * A session that sent its Close frame writes nothing more (RFC 6455
     * §5.5.1): it returns `false`.
     */
-   public function deliver (string $frame): bool
+   public function deliver (#[SensitiveParameter] string $frame): bool
    {
       // ? No data after the Close frame
       if ($this->disconnected) {

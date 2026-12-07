@@ -34,7 +34,10 @@ class Policy
    // # Limits
    /** Seconds between heartbeat pings sent to an idle peer (`0` disables them). */
    public private(set) int $heartbeatInterval;
-   /** Seconds of inbound silence before the session is closed; `null` keeps it off. */
+   /**
+    * Seconds of inbound silence before the session is closed, when the
+    * heartbeat is off (`heartbeatInterval` `0`); `null` keeps it off.
+    */
    public private(set) null|int $idleTimeout;
    /** Maximum size, in bytes, of a single inbound frame — close `1009` past it. */
    public private(set) int $maxFrameSize;
@@ -56,7 +59,9 @@ class Policy
 
    /**
     * @param int $heartbeatInterval Seconds between heartbeat pings (`0` disables them).
-    * @param null|int $idleTimeout Seconds of silence before closing; `null` keeps it off.
+    * @param null|int $idleTimeout Seconds of silence before closing, when `$heartbeatInterval`
+    *        is `0`; `null` keeps it off. With the heartbeat on, a peer that answers pings is
+    *        never closed as idle (one that misses a pong is).
     * @param int $maxFrameSize Maximum inbound frame size, in bytes.
     * @param int $maxMessageSize Maximum inbound message size, in bytes.
     * @param int $maxMessageWallTime Seconds an unfinished inbound message may stay held.

@@ -43,6 +43,7 @@ return new Test(
          'error' => '',
          'origins' => null,
          'invalid' => null,
+         'messages' => null,
          'on' => null,
          'codes' => null,
          'accepted' => null,
@@ -89,6 +90,7 @@ return new Test(
             new Upgrade()->origins,
          ];
          $Invalid = [];
+         $Messages = [];
          foreach ([
             'trailing slash' => ['https://a.test/'],
             'path' => ['https://a.test/app'],
@@ -97,16 +99,28 @@ return new Test(
             'star with others' => ['*', 'https://a.test'],
             'null' => ['null'],
             'port out of range' => ['https://a.test:70000'],
+            'wildcard' => ['https://*.example.com'],
+            'non-ASCII' => ['https://bücher.example'],
+            'percent' => ['https://app%2eexample.com'],
+            'whitespace' => [' https://a.test'],
          ] as $case => $origins) {
             try {
                new Upgrade(origins: $origins);
                $Invalid[$case] = 'accepted';
             }
-            catch (InvalidArgumentException) {
+            catch (InvalidArgumentException $Exception) {
                $Invalid[$case] = 'refused';
+               $Messages[$case] = $Exception->getMessage();
             }
          }
          $Evidence['invalid'] = $Invalid;
+         // @ Each kind of bad entry says what is wrong with it
+         $Evidence['messages'] = [
+            str_contains($Messages['wildcard'] ?? '', 'has a wildcard'),
+            str_contains($Messages['non-ASCII'] ?? '', 'is not ASCII'),
+            str_contains($Messages['whitespace'] ?? '', 'whitespace or a control character'),
+            str_contains($Messages['percent'] ?? '', 'is not a serialized origin'),
+         ];
 
          // @ on(): the session events, once each; the Policy follows
          $Upgrade = new Upgrade(anonymous: true, maxFrameSize: 7, idleTimeout: 9);
@@ -276,10 +290,17 @@ return new Test(
       );
       yield assert(
          assertion: $Evidence['invalid'] === array_fill_keys(
-            ['trailing slash', 'path', 'userinfo', 'no scheme', 'star with others', 'null', 'port out of range'],
+            [
+               'trailing slash', 'path', 'userinfo', 'no scheme', 'star with others', 'null', 'port out of range',
+               'wildcard', 'non-ASCII', 'percent', 'whitespace',
+            ],
             'refused'
          ),
          description: 'an entry that is not a serialized origin is refused at construction: ' . json_encode($Evidence['invalid'])
+      );
+      yield assert(
+         assertion: $Evidence['messages'] === [true, true, true, true],
+         description: 'a wildcard, a non-ASCII host, whitespace and any other malformed entry each get their own message: ' . json_encode($Evidence['messages'])
       );
       yield assert(
          assertion: $Evidence['on'] === [

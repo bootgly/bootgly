@@ -47,6 +47,7 @@ use function stream_socket_shutdown;
 use function strlen;
 use function substr;
 use RuntimeException;
+use SensitiveParameter;
 use Throwable;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
@@ -756,7 +757,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     *
     * @return bool 
     */
-   public function writing (&$Socket, null|int $length = null, string $buffer = ''): bool
+   public function writing (&$Socket, null|int $length = null, #[SensitiveParameter] string $buffer = ''): bool
    {
       if ($this->Connection->handshaking) {
          // ! EVENT_WRITE is level-triggered for an ordinary TCP socket. Keep
@@ -847,7 +848,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    private function drain (
       &$Socket,
       null|int $length,
-      string &$buffer,
+      #[SensitiveParameter] string &$buffer,
       int $available
    ): bool
    {
@@ -1089,7 +1090,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     *
     * @param resource $Socket
     */
-   protected function transmit (&$Socket, string $buffer, int &$written): null|bool
+   protected function transmit (&$Socket, #[SensitiveParameter] string $buffer, int &$written): null|bool
    {
       $written = 0;
       $length = strlen($buffer);
@@ -1159,7 +1160,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     *
     * @param resource $Socket
     */
-   protected function defer (&$Socket, string $buffer): bool
+   protected function defer (&$Socket, #[SensitiveParameter] string $buffer): bool
    {
       if ($buffer === '') {
          return true;
@@ -1271,7 +1272,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     * @param resource $Socket
     * @param array<int, array<string, mixed>> $uploads
     */
-   protected function queue (&$Socket, string $buffer, array $uploads): bool
+   protected function queue (&$Socket, #[SensitiveParameter] string $buffer, array $uploads): bool
    {
       $bytes = Buffers::weigh(strlen($buffer));
       $uploadBytes = $this->weigh($uploads);

@@ -18,6 +18,7 @@ use Bootgly\WPI\Modules\WS;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\WS_Client_CLI\Message\Frame as ClientFrame;
+use Bootgly\WPI\Nodes\WS_Server_CLI\Channels;
 use Bootgly\WPI\Nodes\WS_Server_CLI\Decoders;
 use Bootgly\WPI\Nodes\WS_Server_CLI\Decoders\Decoder_Framing;
 use Bootgly\WPI\Nodes\WS_Server_CLI\Encoders\Encoder_;
@@ -37,6 +38,10 @@ use Bootgly\WPI\Nodes\WS_Server_CLI\Upgrade;
  * authenticated, and is established — a Connected handler's frames follow the
  * `101` on the wire. An HTTP process never built the frame decoder: the
  * upgrade builds it.
+ *
+ * A `101` that cannot be written (the client is gone) disconnects the session:
+ * it is never established after that — no Connected, no room membership — on
+ * the upgrade and on the dedicated server's handshake alike.
  *
  * Also the two handshake helpers it relies on: `Handshake::build()` places the
  * extra header lines in the `101`, and `Handshake::resolve()` follows the
@@ -58,6 +63,7 @@ return new Test(
          'echo' => null,
          'anonymous' => null,
          'warnings' => null,
+         'dead' => null,
       ];
       $SavedUpgrades = HTTP_Server_CLI::$Upgrades;
       $SavedFraming = Decoders::$Framing;
@@ -69,6 +75,9 @@ return new Test(
       $PreviousTap = Logger::$Tap;
       $Warned = new ReflectionProperty(Upgrade::class, 'warned');
       $previousWarned = $Warned->getValue();
+      $previousOnConnected = Session::$onConnected;
+      $previousOnDisconnected = Session::$onDisconnected;
+      $SavedChannels = Channels::$Channels;
 
       try {
          // ! A worker that logged nothing yet
@@ -202,10 +211,65 @@ return new Test(
                $Sessions[] = $SilentConnection->decoded;
             }
          }
+         $handlerWarnings = count($Tap->Records);
+         // @ Another kind in the same worker warns once of its own: an
+         //   unauthenticated request refused by two endpoints
+         $identityCodes = [];
+         foreach ([new Upgrade(), new Upgrade()] as $Guarded) {
+            $fields = [];
+            $identityCodes[] = $Guarded->negotiate($Make(), $fields);
+         }
          $Evidence['warnings'] = [
-            count($Tap->Records),
+            $handlerWarnings,
             str_contains($Tap->Records[0]->message ?? '', 'no MessageReceived handler'),
+            $identityCodes,
+            count($Tap->Records),
+            str_contains($Tap->Records[1]->message ?? '', 'unauthenticated'),
          ];
+
+         // @ A 101 that cannot be written: the client is gone before it
+         $Order = [];
+         $Joining = static function (Session $Session) use (&$Order): void {
+            $Order[] = 'Connected';
+            $Session->join('8.3-dead');
+         };
+         $Left = [];
+         $Leaving = static function (Session $Session) use (&$Order, &$Left): void {
+            $Order[] = 'Disconnected';
+            $Left[] = $Session;
+         };
+         $Dead = [];
+         // # On the upgrade
+         $Gone = new Upgrade(anonymous: true);
+         $Gone->on(Events::MessageReceived, static fn (Session $Session, Message $Message): null => null);
+         $Gone->on(Events::Connected, $Joining);
+         $Gone->on(Events::Disconnected, $Leaving);
+         [$GoneConnection, $GonePeer] = $Open();
+         fclose($GonePeer);
+         $GoneRequest = $Make();
+         $fields = [];
+         $Gone->negotiate($GoneRequest, $fields);
+         $Gone->upgrade($GoneConnection, $GoneRequest, $fields, '');
+         // ! The connection's slot is cleared on close: read the session its handler got
+         $GoneSession = $Left[0] ?? null;
+         $Dead[] = $Order;
+         $Dead[] = $GoneSession instanceof Session && $GoneSession->established;
+         $Dead[] = Channels::find('8.3-dead')?->count() ?? 0;
+         // # On the dedicated server's handshake
+         $Order = [];
+         Session::$onConnected = $Joining;
+         Session::$onDisconnected = $Leaving;
+         [$DedicatedConnection, $DedicatedPeer] = $Open();
+         fclose($DedicatedPeer);
+         $DedicatedSession = new Session($DedicatedConnection);
+         $DedicatedConnection->decoded = $DedicatedSession;
+         $DedicatedSession->handshake = "HTTP/1.1 101 Switching Protocols\r\n\r\n";
+         $length = null;
+         Encoder_::encode($DedicatedConnection, $length);
+         $Dead[] = $Order;
+         $Dead[] = $DedicatedSession->established;
+         $Dead[] = Channels::find('8.3-dead')?->count() ?? 0;
+         $Evidence['dead'] = $Dead;
       }
       catch (Throwable $Throwable) {
          $Evidence['error'] = $Throwable::class . ': ' . $Throwable->getMessage();
@@ -224,6 +288,9 @@ return new Test(
          Display::$segments = $previousSegments;
          Logger::$Tap = $PreviousTap;
          $Warned->setValue(null, $previousWarned);
+         Session::$onConnected = $previousOnConnected;
+         Session::$onDisconnected = $previousOnDisconnected;
+         Channels::$Channels = $SavedChannels;
          foreach ($Pairs as $Pair) {
             foreach ($Pair as $Stream) {
                if (is_resource($Stream)) {
@@ -266,8 +333,12 @@ return new Test(
          description: 'an anonymous session carries no identity, claims nor token headers: ' . json_encode($Evidence['anonymous'])
       );
       yield assert(
-         assertion: $Evidence['warnings'] === [1, true],
-         description: 'endpoints without a message handler warn once per worker: ' . json_encode($Evidence['warnings'])
+         assertion: $Evidence['warnings'] === [1, true, [403, 403], 2, true],
+         description: 'endpoints without a message handler warn once per worker; another kind (an identity refusal) warns once of its own: ' . json_encode($Evidence['warnings'])
+      );
+      yield assert(
+         assertion: $Evidence['dead'] === [['Disconnected'], false, 0, ['Disconnected'], false, 0],
+         description: 'a 101 the gone client cannot read disconnects the session, never established after it nor left in a room: ' . json_encode($Evidence['dead'])
       );
    }
 );

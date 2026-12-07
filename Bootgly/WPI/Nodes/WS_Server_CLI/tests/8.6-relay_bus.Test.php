@@ -195,11 +195,16 @@ return new Test(
          $Relay = new Relay($Pairs, 0, 2);
          $Relay->relay('lobby', str_repeat('O', 70 * 1024));
          $Relay->relay('lobby', str_repeat('O', 70 * 1024));
+         // ! A 3-worker bus: worker #0 has two peers, one drop each
+         $Wide = new Relay($Bus(3), 0, 3);
+         $Wide->relay('lobby', str_repeat('O', 70 * 1024));
+         $Wide->relay('lobby', str_repeat('O', 70 * 1024));
          stream_set_blocking($Mailbox, false);
          stream_set_chunk_size($Mailbox, Relay::$maxDatagram);
          $Evidence['over'] = [
             fread($Mailbox, Relay::$maxDatagram),
             $Relay->dropped,
+            $Wide->dropped,
             count($Tap->Records),
             $Tap->Records[0]->Level->name ?? null,
             str_contains($Tap->Records[0]->message ?? '', 'datagram cap'),
@@ -300,8 +305,8 @@ return new Test(
             . json_encode($Evidence['full'] ?? null)
       );
       yield assert(
-         assertion: ($Evidence['over'] ?? null) === ['', 2, 1, 'Warning', true],
-         description: 'a 70 KiB broadcast reaches no peer: each counts a drop, and the worker warns once: '
+         assertion: ($Evidence['over'] ?? null) === ['', 2, 4, 1, 'Warning', true],
+         description: 'a 70 KiB broadcast reaches no peer: each peer counts a drop (two peers, two per envelope), and the worker warns once: '
             . json_encode($Evidence['over'] ?? null)
       );
       yield assert(

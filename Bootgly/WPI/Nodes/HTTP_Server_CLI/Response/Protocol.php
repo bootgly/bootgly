@@ -52,13 +52,17 @@ interface Protocol
     *
     * The Request is live only during the call: copy what the protocol keeps
     * (an identity) before returning. The callee may close the Connection
-    * synchronously, and the caller never touches it afterwards.
+    * synchronously; the caller writes nothing more to it afterwards — it only
+    * drops the connection's HTTP decode state (its template and known slot),
+    * and closes it when the call throws.
     *
     * @param Connection $Connection The connection to take over.
     * @param Request $Request The upgrade request.
     * @param array<string,mixed> $fields What `negotiate()` returned with `101`.
     * @param string $extra Header lines the `101` carries besides the protocol's
-    *        own — the `Set-Cookie` lines the route queued, each ending in CRLF.
+    *        own — the `Set-Cookie` lines the response's head would carry
+    *        (queued, set as a field, prepared or preset), each ending in
+    *        CRLF.
     */
    public function upgrade (
       Connection $Connection,

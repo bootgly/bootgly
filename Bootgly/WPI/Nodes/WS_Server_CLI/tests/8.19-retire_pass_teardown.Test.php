@@ -27,21 +27,25 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI;
  *   goes on to the next; a connection with no resident unit is skipped.
  * - The HTTP node's teardown (`disband()`, on unload and conclude) closes
  *   the protocol buses it built and forgets the protocols its routes
- *   registered.
+ *   registered: `unload()` (a reload) and `conclude()` (a stop) both run it.
  */
 return new Test(
    description: 'The retire pass survives a throwing resident unit; the HTTP node tears its upgrade buses and registry down',
    test: function () {
-      $Evidence = ['error' => '', 'dismiss' => null, 'disband' => null];
+      $Evidence = ['error' => '', 'dismiss' => null, 'disband' => null, 'callers' => null];
       $Pairs = [];
       $Peers = Connections::$Connections;
       $PreviousReporters = Throwables::$reporters;
       $SavedUpgrades = HTTP_Server_CLI::$Upgrades;
+      $SavedCensus = HTTP_Server_CLI::$Census;
       // ! A TLS context an earlier suite left would make every in-process Connection handshake
       $oldContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : null;
+      // ! An idle timeout would arm `SIGALRM` for every Connection built here
+      $previousIdle = TCP_Server_CLI::$connectionIdleTimeout;
 
       try {
          TCP_Server_CLI::$context = [];
+         TCP_Server_CLI::$connectionIdleTimeout = 0;
          // ! Resident units that record their retirement, the first one throwing
          $Retired = [];
          $Unit = static function (string $name, bool $throws) use (&$Retired): Resident {
@@ -125,6 +129,27 @@ return new Test(
             is_resource($Bus[0]),
             is_resource($Bus[1]),
          ];
+
+         // @ Its callers: a reload's unload() and a stop's conclude()
+         //   (no metrics census here: conclude() would remove its directory)
+         HTTP_Server_CLI::$Census = null;
+         $Callers = [];
+         foreach (['unload', 'conclude'] as $caller) {
+            $Ends = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_DGRAM, STREAM_IPPROTO_IP);
+            if ($Ends === false) {
+               throw new RuntimeException('U819 could not open a datagram pair.');
+            }
+            $Pairs[] = $Ends;
+            $Buses->setValue($HTTP, ['U819' => [0 => $Ends]]);
+            HTTP_Server_CLI::$Upgrades = ['U819' => ['wire' => static function (): void {}, 'detach' => static function (): void {}, 'limit' => 1]];
+            Closure::bind(fn () => $this->{$caller}(), $HTTP, HTTP_Server_CLI::class)();
+            $Callers[$caller] = [
+               $Buses->getValue($HTTP),
+               HTTP_Server_CLI::$Upgrades,
+               is_resource($Ends[0]),
+            ];
+         }
+         $Evidence['callers'] = $Callers;
       }
       catch (Throwable $Throwable) {
          $Evidence['error'] = $Throwable::class . ": {$Throwable->getMessage()} @ {$Throwable->getFile()}:{$Throwable->getLine()}";
@@ -133,6 +158,8 @@ return new Test(
          Connections::$Connections = $Peers;
          Throwables::$reporters = $PreviousReporters;
          HTTP_Server_CLI::$Upgrades = $SavedUpgrades;
+         HTTP_Server_CLI::$Census = $SavedCensus;
+         TCP_Server_CLI::$connectionIdleTimeout = $previousIdle;
          if ($oldContext !== null) {
             TCP_Server_CLI::$context = $oldContext;
          }
@@ -157,6 +184,10 @@ return new Test(
       yield assert(
          assertion: $Evidence['disband'] === [[], [], false, false],
          description: 'disband() closes the HTTP node\'s upgrade buses and empties its protocol registry: ' . json_encode($Evidence['disband'])
+      );
+      yield assert(
+         assertion: $Evidence['callers'] === ['unload' => [[], [], false], 'conclude' => [[], [], false]],
+         description: 'unload() and conclude() both tear the upgrade buses and the registry down: ' . json_encode($Evidence['callers'])
       );
    }
 );

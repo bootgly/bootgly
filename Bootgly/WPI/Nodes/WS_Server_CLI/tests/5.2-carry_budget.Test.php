@@ -49,6 +49,10 @@ return new Test(
       $previousCap = TCP_Server_CLI::$maxWorkerPendingBytes;
       $base = TCP_Server_CLI::$pendingBytes;
 
+      // ! A TLS context an earlier suite left would make every in-process Connection handshake
+      $oldContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : null;
+      TCP_Server_CLI::$context = [];
+
       try {
          // ? Every cap below is exact: a reservation an earlier test leaked
          //   would skew it, so the spec says so instead of guessing
@@ -158,6 +162,9 @@ return new Test(
          $Evidence['error'] = $Throwable::class . ': ' . $Throwable->getMessage();
       }
       finally {
+         if ($oldContext !== null) {
+            TCP_Server_CLI::$context = $oldContext;
+         }
          foreach ($Sessions as $Session) {
             $Session->disconnect();
          }

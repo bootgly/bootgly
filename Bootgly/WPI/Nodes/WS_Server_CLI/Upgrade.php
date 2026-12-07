@@ -16,6 +16,7 @@ use function is_array;
 use function is_string;
 use function max;
 use function preg_match;
+use function str_contains;
 use function strtolower;
 use Closure;
 use InvalidArgumentException;
@@ -63,9 +64,10 @@ use Bootgly\WPI\Nodes\WS_Server_CLI\Session\Policy;
  *
  * With more than one worker, the HTTP node builds a cross-worker bus for the
  * endpoints before the fork, and each worker joins it (`Relay`): a broadcast
- * reaches a room's members on every worker. An endpoint built after the fork
- * (inside a route's closure) has no bus in its worker — it says so once per
- * worker, whichever endpoint (a closure builds a new one per request) finds it.
+ * reaches a room's members on every worker. When no endpoint is built before
+ * the fork (each one inside a route's closure), the worker joins no bus — the
+ * first endpoint that finds it says so once per worker (a closure builds a new
+ * one per request).
  */
 class Upgrade implements Protocol
 {
@@ -85,7 +87,10 @@ class Upgrade implements Protocol
    // # Limits
    /** Seconds between heartbeat pings sent to an idle peer (`0` disables them). */
    public private(set) int $heartbeatInterval;
-   /** Seconds of inbound silence before a session is closed; `null` keeps it off. */
+   /**
+    * Seconds of inbound silence before a session is closed, when the heartbeat
+    * is off (`heartbeatInterval` `0`); `null` keeps it off.
+    */
    public private(set) null|int $idleTimeout;
    /** Maximum size, in bytes, of a single inbound frame — close `1009` past it. */
    public private(set) int $maxFrameSize;
@@ -119,10 +124,13 @@ class Upgrade implements Protocol
    /**
     * @param bool $anonymous Accept a handshake the route left unauthenticated.
     * @param array<string> $origins Cross-origin pages allowed to connect, as
-    *        serialized origins (`scheme://host[:port]`, no path, no trailing
-    *        slash, no userinfo), or `['*']` alone for every origin but `null`.
+    *        serialized origins (`scheme://host[:port]`, an ASCII host — an IDN
+    *        in punycode —, no wildcard, path, trailing slash or userinfo), or
+    *        `['*']` alone for every origin but `null`.
     * @param int $heartbeatInterval Seconds between heartbeat pings (`0` disables them).
-    * @param null|int $idleTimeout Seconds of inbound silence before closing; `null` keeps it off.
+    * @param null|int $idleTimeout Seconds of inbound silence before closing, when
+    *        `$heartbeatInterval` is `0`; `null` keeps it off. With the heartbeat on, a
+    *        peer that answers pings is never closed as idle (one that misses a pong is).
     * @param int $maxFrameSize Maximum inbound frame size, in bytes.
     * @param int $maxMessageSize Maximum inbound message size, in bytes.
     * @param int $maxMessageWallTime Seconds an unfinished inbound message may stay held.
@@ -293,7 +301,8 @@ class Upgrade implements Protocol
     * connection over, and its supervisor replaces the HTTP idle timer.
     *
     * @param array<string,mixed> $fields What `negotiate()` returned with `101`.
-    * @param string $extra The `Set-Cookie` lines the route queued, each ending in CRLF.
+    * @param string $extra The `Set-Cookie` lines the response's head would carry
+    *        (queued, set as a field, prepared or preset), each ending in CRLF.
     */
    public function upgrade (
       Connection $Connection,
@@ -433,13 +442,15 @@ class Upgrade implements Protocol
     * scheme's default when absent; `0` when the scheme has none).
     *
     * @return null|array{string,string,int} `null` when `$origin` is not a
-    *         serialized origin (a path, a trailing slash, userinfo, a query).
+    *         serialized origin (a path, a trailing slash, userinfo, a query, a
+    *         host that is not ASCII letters, digits, hyphens, underscores and
+    *         dots — or a bracketed IPv6 address — as a browser serializes it).
     */
    private static function parse (string $origin): null|array
    {
       // ?
       $matched = preg_match(
-         '/^([a-z][a-z0-9+.\-]*):\/\/(\[[0-9a-f:.]+\]|[^\/?#@:\[\]\s]+)(?::(\d{1,5}))?$/',
+         '/^([a-z][a-z0-9+.\-]*):\/\/(\[[0-9a-f:.]+\]|[a-z0-9_](?:[a-z0-9_\-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_\-]*[a-z0-9_])?)*\.?)(?::(\d{1,5}))?$/',
          strtolower($origin),
          $Parts
       );
@@ -511,6 +522,21 @@ class Upgrade implements Protocol
          }
          if (strtolower($origin) === 'null') {
             throw new InvalidArgumentException("The opaque origin 'null' is always refused: it cannot be allowed.");
+         }
+         if (str_contains($origin, '*')) {
+            throw new InvalidArgumentException(
+               "The Upgrade origin '{$origin}' has a wildcard: list each origin (scheme://host[:port]); only ['*'] alone allows every origin."
+            );
+         }
+         if (preg_match('/[\x00-\x20\x7f]/', $origin) === 1) {
+            throw new InvalidArgumentException(
+               "The Upgrade origin '{$origin}' has whitespace or a control character: write scheme://host[:port] alone."
+            );
+         }
+         if (preg_match('/[\x80-\xff]/', $origin) === 1) {
+            throw new InvalidArgumentException(
+               "The Upgrade origin '{$origin}' is not ASCII: write its host as a browser sends it (an IDN in punycode, xn--…)."
+            );
          }
 
          $Parts = self::parse($origin);

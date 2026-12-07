@@ -460,13 +460,18 @@ class Response extends Server\Response
     * @param array<string> $headers The headers of the response.
     * @param string $body The body of the response.
     *
+    * @throws InvalidArgumentException On an informational status (1xx): only
+    *    `hint()` emits a 103 and only `upgrade()` a 101 — a copy of an
+    *    upgraded Response included.
+    *
     * @return self The Response instance, for chaining 
     */
    public function __invoke (int $code = 200, array $headers = [], string $body = ''): self
    {
-      // ! A pending switch's 101 is not a status this sets: `code()` throws
-      //   on it and cancels the switch on any other
-      if ($code !== $this->code || $this->Protocol !== null) {
+      // ! A 101 is never a status this sets: `code()` throws on any
+      //   informational status (a copy that kept an upgrade's 101 included)
+      //   and cancels a pending switch on any other
+      if ($code !== $this->code || $this->Protocol !== null || $code < 200) {
          $this->code($code);
       }
       if ($headers !== []) {
@@ -1075,10 +1080,21 @@ class Response extends Server\Response
     * @param mixed|null $body The body of the response.
     * @param mixed ...$options Additional options for the response
     *
+    * @throws LogicException When a protocol switch is pending (`upgrade()`):
+    *    the connection leaves HTTP when this response is emitted, so the body
+    *    would never be written.
+    *
     * @return Response The Response instance, for chaining
     */
    public function send (mixed $body = null, mixed ...$options): self
    {
+      // ? A protocol switch is pending: the connection leaves HTTP when this
+      //   response is emitted, and no body may follow it
+      if ($this->Protocol !== null) {
+         throw new LogicException(
+            'send() after upgrade(): the connection switches protocols when this response is emitted.'
+         );
+      }
       // ?
       if ($this->sent === true) {
          return $this;
@@ -1119,10 +1135,21 @@ class Response extends Server\Response
     *        is handled). An HTTP/2 stream ends only itself, and a `HEAD`
     *        answer sends no file, so both keep the connection.
     *
+    * @throws LogicException When a protocol switch is pending (`upgrade()`):
+    *    the connection leaves HTTP when this response is emitted, so the file
+    *    would never be written.
+    *
     * @return Response The Response instance, for chaining
     */
    public function upload (string $file, int $offset = 0, null|int $length = null, bool $close = true): self
    {
+      // ? A protocol switch is pending: the connection leaves HTTP when this
+      //   response is emitted, and no file may follow it
+      if ($this->Protocol !== null) {
+         throw new LogicException(
+            'upload() after upgrade(): the connection switches protocols when this response is emitted.'
+         );
+      }
       // ?!
       if ( !defined('BOOTGLY_PROJECT') ) {
          throw new Error('HTTP_Server_CLI must be started through a Project. BOOTGLY_PROJECT is not defined.');
@@ -1397,7 +1424,8 @@ class Response extends Server\Response
     *
     * - accepted: the status is `101`, and the switch happens when the
     *   response is emitted — after every middleware and the `Handled` event.
-    *   Only the `Set-Cookie` lines the response queued travel with the `101`;
+    *   Only the `Set-Cookie` lines the response's head would carry — queued,
+    *   set as a field, prepared or preset — travel with the `101`;
     *   a status set afterwards (`code()`, `__invoke()`, `redirect()`…) or a
     *   replaced response cancels the switch and is sent as it is;
     * - refused: a normal response with the protocol's status (`400`, `403`,
@@ -1407,8 +1435,8 @@ class Response extends Server\Response
     * stream or with a body (`400`), and a worker that is draining or
     * recycling (`503`).
     *
-    * After an accepted upgrade, `hint()` sends nothing and `defer()` and an
-    * SSE stream throw.
+    * After an accepted upgrade, `hint()` sends nothing, and `defer()`,
+    * `send()`, `upload()` and an SSE stream throw.
     *
     * @param Protocol $Protocol The protocol endpoint to switch to.
     *
@@ -1733,10 +1761,15 @@ class Response extends Server\Response
     *
     * The switch holds while the upgrade is still pending on this response
     * (not cancelled, not a copy), the connection is open and not closing,
-    * and the worker is not draining. Then this request's generation and
-    * exchange end with `101`, the protocol takes the connection with the
-    * `Set-Cookie` lines the response queued (and writes its own head), and
-    * the request is dropped. Otherwise no `101` is ever serialized: the
+    * and the worker is not draining. Then this request's generation ends,
+    * the protocol takes the connection with the `Set-Cookie` lines the
+    * response's head would carry — queued, set as a field, prepared or
+    * preset, each ending in CRLF — (and writes its own head), the exchange
+    * ends with `101`, and the request is dropped. A protocol that throws
+    * while it takes the connection is reported (the `exceptions` channel)
+    * and its connection closed — nothing can be answered once the switch
+    * began, so the call still returns `true` —, and the exchange ends as a
+    * cancellation (`null`). Otherwise no `101` is ever serialized: the
     * response becomes `503` and the connection closes after it.
     *
     * @param Packages $Packages The connection this response answers.
@@ -1773,10 +1806,8 @@ class Response extends Server\Response
          return false;
       }
 
-      // @ This generation, then the exchange, end here: the protocol answers
-      //   from now on
+      // @ This generation ends here: the protocol answers from now on
       $this->Cancellation?->finish();
-      $Exchange?->finish(101);
 
       // ! Only the cookies the route set reach the 101 — from every source
       //   a head serializes (queued lines, fields, prepared, preset), through
@@ -1793,10 +1824,12 @@ class Response extends Server\Response
       // @ Hand the connection over. A protocol that throws cannot be answered
       //   (the switch began): it is reported and the connection closed — the
       //   worker, and every other connection it holds, goes on
+      $switched = true;
       try {
          $Protocol->upgrade($Connection, $Request, $fields, $extra);
       }
       catch (Throwable $Throwable) {
+         $switched = false;
          Throwables::notify($Throwable, [
             'interface' => 'WPI',
             'phase' => 'upgrade',
@@ -1804,6 +1837,10 @@ class Response extends Server\Response
          ]);
          $Connection->close();
       }
+
+      // @ The exchange ends with what the client got: the switch when the
+      //   protocol took the connection, a cancellation when it threw
+      $Exchange?->finish($switched ? 101 : null);
 
       // @ The request ends with the switch: its uploads, body and head go,
       //   and so does the connection's decode template
@@ -2099,8 +2136,9 @@ class Response extends Server\Response
 
                // ?: A protocol switch (`upgrade()`): the protocol takes the
                //   connection and writes its own head. `transfer()` ends this
-               //   generation, then the exchange, with `101` — nothing is
-               //   encoded or written here
+               //   generation, hands the connection over, then ends the
+               //   exchange (`101`, or `null` when the protocol threw) —
+               //   nothing is encoded or written here
                if ($Response->code === 101 && $Response->transfer($Package, $Exchange)) {
                   $selected = true;
                }
