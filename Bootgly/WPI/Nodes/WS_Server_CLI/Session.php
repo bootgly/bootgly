@@ -114,6 +114,8 @@ class Session implements Disconnecting, Resident
    public string $handshake = '';                   // pending 101 bytes; '' once sent
    public bool $established = false;
    public bool $disconnected = false;
+   /** Whether the Connected handler is running: a teardown then holds its Disconnected until it returns. */
+   private bool $connecting = false;
    // @ Framing
    public string $carry = '';                       // trailing partial-frame bytes between reads
    public string $reassembly = '';                  // concatenated fragment payloads
@@ -208,6 +210,11 @@ class Session implements Disconnecting, Resident
     * fire the Connected hook. A session already disconnected (its `101` could
     * not be written: the client was gone) is left as it is — no supervisor,
     * no Connected for a connection that no longer exists.
+    *
+    * A session that goes while its Connected handler runs (a greeting whose
+    * write fails) is torn down at once, but its Disconnected runs only after
+    * the handler has returned, thrown or been unwound (a handler that
+    * suspended, its Fiber destroyed): the pair always comes in order.
     */
    public function establish (): void
    {
@@ -267,6 +274,7 @@ class Session implements Disconnecting, Resident
       //   reported, and the session it could not set up is closed (1011).
       $Connected = $this->Connected;
       if ($Connected !== null) {
+         $this->connecting = true;
          try {
             $Connected($this);
          }
@@ -274,12 +282,31 @@ class Session implements Disconnecting, Resident
             $this->report($Throwable, 'Connected');
             $this->close(1011);
          }
+         // ! Also when a handler that suspended is unwound (its Fiber
+         //   destroyed): the hold ends with the handler, however it ends
+         finally {
+            $this->connecting = false;
+
+            // ? A session that went while the handler ran: its Disconnected,
+            //   held by the teardown, runs now — after its Connected
+            if ($this->disconnected) {
+               $this->notify();
+            }
+         }
       }
    }
 
    /**
     * Mark the connection disconnected, stop the supervisor, and fire the
     * Disconnected hook. Idempotent.
+    *
+    * Disconnected fires only for a session that was established — the one
+    * Connected fired for — and never before its Connected handler has
+    * returned: a session that goes while that handler runs gets its
+    * Disconnected once the handler is done. A session whose `101` could not be
+    * written (the client was gone) is torn down without either hook. Handlers
+    * that keep a pair (a presence counter, a registry, join/leave broadcasts)
+    * stay even and in order.
     */
    public function disconnect (): void
    {
@@ -315,15 +342,31 @@ class Session implements Disconnecting, Resident
       }
       $this->Channels = [];
 
-      // # Hook — a handler that throws is reported; the teardown goes on.
+      // # Hook — held while the Connected handler runs: `establish()` fires
+      //   it once that handler returns
+      if ($this->connecting === false) {
+         $this->notify();
+      }
+   }
+
+   /**
+    * Fire the Disconnected hook — only after a Connected: a session never
+    * established gets neither. A handler that throws is reported; the
+    * teardown goes on.
+    */
+   private function notify (): void
+   {
+      // ?
       $Disconnected = $this->Disconnected;
-      if ($Disconnected !== null) {
-         try {
-            $Disconnected($this);
-         }
-         catch (Throwable $Throwable) {
-            $this->report($Throwable, 'Disconnected');
-         }
+      if ($Disconnected === null || $this->established === false) {
+         return;
+      }
+
+      try {
+         $Disconnected($this);
+      }
+      catch (Throwable $Throwable) {
+         $this->report($Throwable, 'Disconnected');
       }
    }
 
@@ -566,9 +609,19 @@ class Session implements Disconnecting, Resident
 
    /**
     * Join a channel (room).
+    *
+    * A disconnected session joins nothing — its teardown already left every
+    * channel, and nothing would remove it again: the channel is returned
+    * without it (a detached, empty one when no session holds that name).
     */
    public function join (string $channel): Channel
    {
+      // ?: A session that is gone (a write that failed before the join, a
+      //   client that left during an await) never enters a room
+      if ($this->disconnected) {
+         return Channels::find($channel) ?? new Channel($channel);
+      }
+
       $Channel = Channels::fetch($channel);
       $Channel->join($this);
       $this->Channels[$channel] = $Channel;

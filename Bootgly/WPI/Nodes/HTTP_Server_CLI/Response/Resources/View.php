@@ -18,6 +18,7 @@ use function preg_match;
 use function str_contains;
 use Closure;
 use Error;
+use LogicException;
 use Throwable;
 
 use const Bootgly\WPI;
@@ -107,14 +108,26 @@ class View extends Resource
     * @param array<string,mixed>|null $data
     * @param null|string|false $layout Layout override: null uses the configured
     *   default, false/'' renders bare, a name selects that layout.
+    *
+    * @throws LogicException After an accepted `Response::upgrade()`: the
+    *    connection switches protocols when the response is emitted, and no
+    *    body may follow the `101`.
     */
    public function render (string $view, null|array $data = null, null|Closure $callback = null, null|string|false $layout = null): Response
    {
+      $Response = $this->Response ?? $this->resolve(); // @phpstan-ignore nullCoalesce.initializedProperty
+
+      // ? A protocol switch is pending: the connection leaves HTTP when this
+      //   response is emitted, and no view may follow it
+      if ($Response->Protocol !== null) {
+         throw new LogicException(
+            'render() after upgrade(): the connection switches protocols when this response is emitted.'
+         );
+      }
+      // ?!
       if ( !defined('BOOTGLY_PROJECT') ) {
          throw new Error('HTTP_Server_CLI must be started through a Project. BOOTGLY_PROJECT is not defined.');
       }
-
-      $Response = $this->Response ?? $this->resolve(); // @phpstan-ignore nullCoalesce.initializedProperty
 
       // ? Normalize + whitelist the view name locally (audit F-12). `render()`
       //   is include-based, so a traversal here is RCE, not mere LFI. The

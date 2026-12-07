@@ -197,8 +197,11 @@ class Upgrade implements Protocol
     * session is established — it must not suspend), `Events::MessageReceived`
     * (`fn (Session $Session, Message $Message): null|string`, whose string
     * return is sent back as one message) and `Events::Disconnected`
-    * (`fn (Session $Session): void`). The handlers apply to the sessions the
-    * endpoint opens from then on.
+    * (`fn (Session $Session): void`, run once when an established session
+    * ends, never before its Connected handler has returned — and never for
+    * one whose `101` could not be written, which gets no Connected either).
+    * The handlers apply to the sessions the endpoint opens
+    * from then on.
     *
     * @throws InvalidArgumentException On any other event (the handshake is
     *         the route's: its middlewares authenticate it), or on an event
@@ -441,16 +444,24 @@ class Upgrade implements Protocol
     * Split a serialized origin into its lowercase scheme, host and port (the
     * scheme's default when absent; `0` when the scheme has none).
     *
+    * @param bool $strict Read a configured entry: its host must be ASCII
+    *        letters, digits, hyphens and underscores in dot-separated labels
+    *        that neither start nor end with a hyphen, or a bracketed IPv6
+    *        address. Without it (an incoming `Origin`), any host a browser may
+    *        send passes; one that is not matches no listed entry, and an
+    *        `['*']` endpoint admits it like any other origin.
+    *
     * @return null|array{string,string,int} `null` when `$origin` is not a
-    *         serialized origin (a path, a trailing slash, userinfo, a query, a
-    *         host that is not ASCII letters, digits, hyphens, underscores and
-    *         dots — or a bracketed IPv6 address — as a browser serializes it).
+    *         serialized origin (a path, a trailing slash, userinfo, a query,
+    *         or a host the mode refuses).
     */
-   private static function parse (string $origin): null|array
+   private static function parse (string $origin, bool $strict = false): null|array
    {
       // ?
       $matched = preg_match(
-         '/^([a-z][a-z0-9+.\-]*):\/\/(\[[0-9a-f:.]+\]|[a-z0-9_](?:[a-z0-9_\-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_\-]*[a-z0-9_])?)*\.?)(?::(\d{1,5}))?$/',
+         $strict
+            ? '/^([a-z][a-z0-9+.\-]*):\/\/(\[[0-9a-f:.]+\]|[a-z0-9_](?:[a-z0-9_\-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_\-]*[a-z0-9_])?)*\.?)(?::(\d{1,5}))?$/'
+            : '/^([a-z][a-z0-9+.\-]*):\/\/(\[[0-9a-f:.]+\]|[^\/?#@:\[\]\s]+)(?::(\d{1,5}))?$/',
          strtolower($origin),
          $Parts
       );
@@ -539,7 +550,7 @@ class Upgrade implements Protocol
             );
          }
 
-         $Parts = self::parse($origin);
+         $Parts = self::parse($origin, strict: true);
          if ($Parts === null) {
             throw new InvalidArgumentException(
                "The Upgrade origin '{$origin}' is not a serialized origin: write scheme://host[:port], with no path, trailing slash or userinfo."

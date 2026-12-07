@@ -27,7 +27,10 @@ use Bootgly\WPI\Nodes\WS_Server_CLI\Upgrade;
  * - The Origin (Cross-Site WebSocket Hijacking): the server's own origin — the
  *   `Origin` authority equals the `Host`, case and default port aside, the
  *   scheme ignored on plaintext and required on TLS — or an allowed one; no
- *   `Origin` passes, `null` never does.
+ *   `Origin` passes, `null` never does. An incoming `Origin` is read as a
+ *   browser sends it (a label that starts or ends with a hyphen included);
+ *   only the configured entries take the strict host form. Even an `['*']`
+ *   endpoint refuses what is not a serialized origin (a path, userinfo).
  * - The identity: a request the route left unauthenticated is refused `403`
  *   unless the endpoint is `anonymous`, with one warning per worker — a
  *   second endpoint (one a route builds per request) logs no second one.
@@ -212,6 +215,10 @@ return new Test(
             'listed host, other scheme' => $Code($Listed, $Make($Head(Extra: ['Origin: http://partner.test']))),
             'star' => $Code($Star, $Make($Head(Extra: ['Origin: https://anything.test']))),
             'star, null' => $Code($Star, $Make($Head(Extra: ['Origin: null']))),
+            'same origin, hyphen-edge label' => $Code($Anonymous, $Make($Head('foo-.app.test:8080', ['Origin: http://foo-.app.test:8080']))),
+            'star, browser-valid host' => $Code($Star, $Make($Head(Extra: ['Origin: http://a~b.test']))),
+            'star, origin with a path' => $Code($Star, $Make($Head(Extra: ['Origin: http://a.test/app']))),
+            'star, origin with userinfo' => $Code($Star, $Make($Head(Extra: ['Origin: http://u@a.test']))),
             'unauthenticated' => $Code($Authenticated, $Make($Head())),
             'unauthenticated, again' => $Code($Authenticated, $Make($Head())),
             'authenticated' => $Code($Authenticated, $Make($Head(), identity: 'user')),
@@ -340,6 +347,10 @@ return new Test(
             'listed host, other scheme' => 403,
             'star' => 101,
             'star, null' => 403,
+            'same origin, hyphen-edge label' => 101,
+            'star, browser-valid host' => 101,
+            'star, origin with a path' => 403,
+            'star, origin with userinfo' => 403,
             'unauthenticated' => 403,
             'unauthenticated, again' => 403,
             'authenticated' => 101,

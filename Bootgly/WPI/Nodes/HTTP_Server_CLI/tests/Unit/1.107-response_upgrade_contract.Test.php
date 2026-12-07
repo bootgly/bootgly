@@ -36,8 +36,8 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Protocol;
  *   body or a `Transfer-Encoding` (`400`);
  * - a protocol refusal sets its status and its string header fields;
  * - an accepted switch sets `101 Switching Protocols` and the protocol; then
- *   `hint()` writes nothing, `defer()`, an SSE stream, `send()` and
- *   `upload()` throw, a status set afterwards (`code()`, `__invoke()`) or
+ *   `hint()` writes nothing, `defer()`, an SSE stream, `send()`,
+ *   `upload()` and `View->render()` throw, a status set afterwards (`code()`, `__invoke()`) or
  *   `reset()` cancels it, an in-place `__invoke(code: 101)` throws like
  *   `code(101)` and sets no body, and a clone keeps the `101` without the
  *   protocol, its own `__invoke(code: 101)` throwing too.
@@ -271,6 +271,7 @@ return new Test(
             str_starts_with($Throws(static fn () => $Accepted->code(101)), 'InvalidArgumentException: '),
             str_starts_with($Throws(static fn () => $Accepted->send('sent body')), 'LogicException: '),
             str_starts_with($Throws(static fn () => $Accepted->upload('uploaded.txt')), 'LogicException: '),
+            str_starts_with($Throws(static fn () => $Accepted->View->render('page')), 'LogicException: '),
             $Accepted->Body->raw,
             $Accepted->Protocol === $Accepting,
          ];
@@ -491,10 +492,11 @@ return new Test(
             true,
             true,
             true,
+            true,
             '',
             true,
          ],
-         description: 'an accepted switch is 101 with the protocol pending; hint() writes nothing; defer(), an SSE stream, code(101), send() and upload() throw and set no body: '
+         description: 'an accepted switch is 101 with the protocol pending; hint() writes nothing; defer(), an SSE stream, code(101), send(), upload() and View->render() throw and set no body: '
             . json_encode($Evidence['accepted'] ?? null)
       );
       yield assert(

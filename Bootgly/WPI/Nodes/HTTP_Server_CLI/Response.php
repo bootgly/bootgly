@@ -158,7 +158,8 @@ class Response extends Server\Response
     * demanding Handled listener makes this false before routing.
     * Deferred clones retain that decision, preventing their later stash()
     * from bypassing a lifecycle boundary the live encoder cannot serialize
-    * into reusable raw wire.
+    * into reusable raw wire. Every escape from the synchronous path makes it
+    * false too: a clone, `defer()`, an SSE stream and an accepted `upgrade()`.
    */
    public private(set) bool $cacheable = true;
    /**
@@ -1436,7 +1437,13 @@ class Response extends Server\Response
     * recycling (`503`).
     *
     * After an accepted upgrade, `hint()` sends nothing, and `defer()`,
-    * `send()`, `upload()` and an SSE stream throw.
+    * `send()`, `upload()`, `View->render()` and an SSE stream throw.
+    *
+    * An accepted upgrade opens the request's lifecycle, as a `clone`,
+    * `defer()` or an SSE stream does: what observes it (the `AccessLog`
+    * middleware, telemetry) settles on the outcome of the switch — `101`,
+    * none when the protocol fails to take the connection, or the `503` a
+    * switch that no longer holds is answered with.
     *
     * @param Protocol $Protocol The protocol endpoint to switch to.
     *
@@ -1526,6 +1533,10 @@ class Response extends Server\Response
       $this->response = parent::PROTOCOL . " {$this->status}";
       $this->Protocol = $Protocol;
       $this->handshake = $fields;
+      // ! The outcome is known only when the response is emitted: give the
+      //   switch a lifecycle to settle, so a synchronous route's observers
+      //   (`AccessLog`) wait for it instead of taking the `101` as final
+      $this->promote();
 
       // :
       return $this;

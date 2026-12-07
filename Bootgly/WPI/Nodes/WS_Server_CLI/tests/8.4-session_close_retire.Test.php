@@ -33,6 +33,11 @@ use Bootgly\WPI\Nodes\WS_Server_CLI\Session\Policy;
  * - A Connected handler that throws is reported (`exceptions` channel, with its
  *   phase and peer) and its session closed `1011`; a Disconnected handler that
  *   throws is reported and the teardown goes on.
+ * - The pair: Disconnected runs once, after Connected — never for a session
+ *   still up when its Connected returns; once, at once, after a Connected that
+ *   throws; and, for a Connected that suspended and is unwound (its Fiber
+ *   destroyed), at the unwind when the session went meanwhile, or when it goes
+ *   afterwards.
  */
 return new Test(
    description: 'A WebSocket session should send one Close, retire with 1001, and survive its hooks throwing',
@@ -49,6 +54,7 @@ return new Test(
          'connected' => null,
          'disconnected' => null,
          'reports' => null,
+         'pairs' => null,
       ];
       $PreviousReporters = Throwables::$reporters;
       $previousIdle = TCP_Server_CLI::$connectionIdleTimeout;
@@ -177,6 +183,70 @@ return new Test(
          $Leaving->disconnect();
          $Evidence['disconnected'] = [$Leaving->disconnected, $Leaving->timer, $Leaving->watched];
          $Evidence['reports'] = $Reports;
+
+         // @ The pair: Disconnected once, after Connected, however Connected ends
+         $Order = [];
+         $Paired = static function (bool $throws = false, bool $suspends = false) use (&$Order): Policy {
+            return new Policy(
+               heartbeatInterval: 3600,
+               Connected: static function (Session $Session) use (&$Order, $throws, $suspends): void {
+                  $Order[] = 'Connected';
+                  if ($suspends) {
+                     Fiber::suspend();
+                  }
+                  if ($throws) {
+                     throw new RuntimeException('pair-failure');
+                  }
+               },
+               Disconnected: static function (Session $Session) use (&$Order): void {
+                  $Order[] = 'Disconnected';
+               }
+            );
+         };
+         $Pairing = [];
+         // # A live session: nothing after Connected until it goes, then once
+         [, $Live] = $Open($Paired());
+         $Live->establish();
+         $Pairing['live'] = [$Order];
+         $Live->disconnect();
+         $Live->disconnect();
+         $Pairing['live'][] = $Order;
+         // # A Connected that throws: closed 1011, Disconnected once, after it
+         $Order = [];
+         [, $Throwing] = $Open($Paired(throws: true));
+         $Throwing->establish();
+         $Pairing['throws'] = [$Order, $Throwing->disconnected];
+         $Throwing->disconnect();
+         $Pairing['throws'][] = $Order;
+         // # A Connected that suspends and is unwound (its Fiber destroyed),
+         //   the session gone meanwhile: the held Disconnected runs at the unwind
+         $Order = [];
+         [, $Gone] = $Open($Paired(suspends: true));
+         $Fiber = new Fiber(static function () use ($Gone): void {
+            $Gone->establish();
+         });
+         $Fiber->start();
+         $Gone->disconnect();
+         $Pairing['gone'] = [$Order];
+         unset($Fiber);
+         gc_collect_cycles();
+         $Pairing['gone'][] = $Order;
+         $Gone->disconnect();
+         $Pairing['gone'][] = $Order;
+         // # The same, the session still up at the unwind: its Disconnected
+         //   is no longer held when it goes
+         $Order = [];
+         [, $Unwound] = $Open($Paired(suspends: true));
+         $Fiber = new Fiber(static function () use ($Unwound): void {
+            $Unwound->establish();
+         });
+         $Fiber->start();
+         unset($Fiber);
+         gc_collect_cycles();
+         $Pairing['unwound'] = [$Order, $Unwound->disconnected];
+         $Unwound->disconnect();
+         $Pairing['unwound'][] = $Order;
+         $Evidence['pairs'] = $Pairing;
       }
       catch (Throwable $Throwable) {
          $Evidence['error'] = $Throwable::class . ': ' . $Throwable->getMessage();
@@ -240,6 +310,15 @@ return new Test(
             ['disconnected-failure', ['interface' => 'WPI', 'phase' => 'Disconnected', 'peer' => '127.0.0.1']],
          ],
          description: 'each hook failure is reported once, with its phase and peer: ' . json_encode($Evidence['reports'])
+      );
+      yield assert(
+         assertion: $Evidence['pairs'] === [
+            'live' => [['Connected'], ['Connected', 'Disconnected']],
+            'throws' => [['Connected', 'Disconnected'], true, ['Connected', 'Disconnected']],
+            'gone' => [['Connected'], ['Connected', 'Disconnected'], ['Connected', 'Disconnected']],
+            'unwound' => [['Connected'], false, ['Connected', 'Disconnected']],
+         ],
+         description: 'Disconnected runs once, after Connected — whether the handler returns, throws or is unwound: ' . json_encode($Evidence['pairs'])
       );
    }
 );

@@ -14,6 +14,9 @@ use Bootgly\ABI\Data\Language;
 use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ABI\Events\Emission;
 use Bootgly\ABI\Events\Emitter;
+use Bootgly\ACI\Logs\Data\Record;
+use Bootgly\ACI\Logs\Handler;
+use Bootgly\ACI\Logs\Handlers;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\API\Environments;
 use Bootgly\API\Workables\Server as SAPI;
@@ -38,6 +41,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Events as RequestEvents;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Protocol;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\AccessLog;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Recovering;
 
 
@@ -70,7 +74,10 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Recovering;
  * - the route cache never replays a page to an upgrade request: a cached
  *   route that upgrades when asked to is switched, not replayed;
  * - a protocol whose `upgrade()` throws is reported and its connection
- *   closed with nothing written; the worker answers the next request.
+ *   closed with nothing written; the worker answers the next request;
+ * - the access log waits for the switch: a synchronous route's line takes
+ *   the status the switch ends with — `101`, the `503` a copy is answered
+ *   with, none (`cancelled`) when the protocol failed —, marked synchronous.
  */
 if (! class_exists('U1108Framer', false)) {
    /**
@@ -543,6 +550,45 @@ return new Test(
                $Status($Send("GET /plain HTTP/1.1\r\nHost: localhost\r\n\r\n")),
             ];
 
+            // @ The access log, outermost: no lifecycle was admitted (no
+            //   Received listener, no telemetry), so the switch opens its own
+            $Capture = new class extends Handler {
+               /** @var array<int,Record> */
+               public array $Records = [];
+               protected function write (string $formatted, Record $Record): bool
+               {
+                  $this->Records[] = $Record;
+                  return true;
+               }
+            };
+            $Log = new AccessLog;
+            $Log->Logger->Handlers = new Handlers;
+            $Log->Logger->Handlers->push($Capture);
+            SAPI::$Middlewares = new Middlewares()->pipe($Log, new U1108Global);
+            foreach (['/ws', '/ws-copy', '/ws-boom'] as $path) {
+               HTTP_Server_CLI::$Response = $Persistent;
+               [$Connection, $Server, $Client] = $Open();
+               fwrite($Client, $Head($path));
+               try {
+                  $Connection->reading($Server);
+               }
+               catch (Throwable) {
+                  // The wire, not the escape, is what this leg reads
+               }
+               $Receive($Client);
+            }
+            HTTP_Server_CLI::$Response = $Persistent;
+            $Send("GET /plain HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            $rows["{$short} logged"] = array_map(
+               static fn (Record $Record): array => [
+                  $Record->context['URI'] ?? null,
+                  $Record->context['code'] ?? null,
+                  $Record->context['cancelled'] ?? null,
+                  $Record->context['deferred'] ?? null,
+               ],
+               $Capture->Records
+            );
+
             unset($Connection, $Server, $Client);
          }
          $Evidence['rows'] = $rows;
@@ -677,6 +723,16 @@ return new Test(
             assertion: ($rows["{$short} failed"] ?? null) === ['', '', true, [['U1108 protocol failure', 'upgrade']], 'HTTP/1.1 200 OK'],
             description: "{$short}: a protocol whose upgrade() throws is reported and its connection closed with nothing written; the next request is answered 200: "
                . json_encode($rows["{$short} failed"] ?? null)
+         );
+         yield assert(
+            assertion: ($rows["{$short} logged"] ?? null) === [
+               ['/ws', 101, false, false],
+               ['/ws-copy', 503, false, false],
+               ['/ws-boom', null, true, false],
+               ['/plain', 200, false, false],
+            ],
+            description: "{$short}: the access log writes a synchronous switch's line with the status it ends with — 101, the 503 of a copy, cancelled when the protocol fails: "
+               . json_encode($rows["{$short} logged"] ?? null)
          );
       }
    }

@@ -292,6 +292,30 @@ class WS_Server_CLI extends TCP_Server_CLI implements WS, Server
    protected function unload (): void
    {
       // @
+      $this->disband();
+
+      parent::unload();
+   }
+
+   /**
+    * Release the cross-worker bus on the master's orderly stop: its workers
+    * are gone, and a master that lives on (Test mode) must not keep it.
+    */
+   protected function conclude (): void
+   {
+      // @ The bus of the stopped workers
+      $this->disband();
+
+      parent::conclude();
+   }
+
+   /**
+    * Close every end of the cross-worker bus: the workers are gone (a stop),
+    * or this image is about to be replaced (a reload).
+    */
+   private function disband (): void
+   {
+      // @@
       foreach ($this->buses as $Pair) {
          foreach ($Pair as $End) {
             if (is_resource($End)) {
@@ -300,8 +324,6 @@ class WS_Server_CLI extends TCP_Server_CLI implements WS, Server
          }
       }
       $this->buses = [];
-
-      parent::unload();
    }
 
    public static function boot (Environments $Environment): void

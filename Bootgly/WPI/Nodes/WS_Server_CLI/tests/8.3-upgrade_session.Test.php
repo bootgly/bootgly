@@ -40,8 +40,13 @@ use Bootgly\WPI\Nodes\WS_Server_CLI\Upgrade;
  * upgrade builds it.
  *
  * A `101` that cannot be written (the client is gone) disconnects the session:
- * it is never established after that — no Connected, no room membership — on
- * the upgrade and on the dedicated server's handshake alike.
+ * it is never established after that — no Connected, no room membership — and
+ * gets no Disconnected either, so handlers that keep a pair stay even; on the
+ * upgrade and on the dedicated server's handshake alike. A session whose `101`
+ * left but whose next write fails (the client sent a FIN) gets both hooks —
+ * its Disconnected only after its Connected handler returned, so a registry
+ * the handler fills after its greeting ends empty — and a room it joins after
+ * that failure does not keep it, nor stays registered empty.
  *
  * Also the two handshake helpers it relies on: `Handshake::build()` places the
  * extra header lines in the `101`, and `Handshake::resolve()` follows the
@@ -64,6 +69,7 @@ return new Test(
          'anonymous' => null,
          'warnings' => null,
          'dead' => null,
+         'joined' => null,
       ];
       $SavedUpgrades = HTTP_Server_CLI::$Upgrades;
       $SavedFraming = Decoders::$Framing;
@@ -228,6 +234,26 @@ return new Test(
          ];
 
          // @ A 101 that cannot be written: the client is gone before it
+         // ! The connection's slot is cleared on close: keep what it held
+         $Closing = static function () use (&$Pairs): array {
+            $Pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            if ($Pair === false) {
+               throw new RuntimeException('could not create a socket pair');
+            }
+            $Pairs[] = $Pair;
+            $Connection = new class ($Pair[0], '127.0.0.1', 43000 + count($Pairs)) extends Connection {
+               public mixed $held = null;
+
+               public function close (): true
+               {
+                  $this->held ??= $this->decoded;
+
+                  return parent::close();
+               }
+            };
+
+            return [$Connection, $Pair[1]];
+         };
          $Order = [];
          $Joining = static function (Session $Session) use (&$Order): void {
             $Order[] = 'Connected';
@@ -244,14 +270,13 @@ return new Test(
          $Gone->on(Events::MessageReceived, static fn (Session $Session, Message $Message): null => null);
          $Gone->on(Events::Connected, $Joining);
          $Gone->on(Events::Disconnected, $Leaving);
-         [$GoneConnection, $GonePeer] = $Open();
+         [$GoneConnection, $GonePeer] = $Closing();
          fclose($GonePeer);
          $GoneRequest = $Make();
          $fields = [];
          $Gone->negotiate($GoneRequest, $fields);
          $Gone->upgrade($GoneConnection, $GoneRequest, $fields, '');
-         // ! The connection's slot is cleared on close: read the session its handler got
-         $GoneSession = $Left[0] ?? null;
+         $GoneSession = $GoneConnection->held;
          $Dead[] = $Order;
          $Dead[] = $GoneSession instanceof Session && $GoneSession->established;
          $Dead[] = Channels::find('8.3-dead')?->count() ?? 0;
@@ -270,6 +295,75 @@ return new Test(
          $Dead[] = $DedicatedSession->established;
          $Dead[] = Channels::find('8.3-dead')?->count() ?? 0;
          $Evidence['dead'] = $Dead;
+
+         // @ The 101 leaves (the client sent a FIN, not a RST), then the
+         //   Connected handler's greeting fails before it joins a room
+         $Order = [];
+         $Registry = [];
+         $Greeting = static function (Session $Session) use (&$Order, &$Registry, &$Sessions): void {
+            // ! Closed by the teardown, whatever the row's outcome
+            $Sessions[] = $Session;
+            $Order[] = 'Connected';
+            // ! The peer's RST may trail the first write on a slow host
+            for ($attempt = 0; $attempt < 5 && $Session->disconnected === false; $attempt++) {
+               $Session->send('welcome');
+               usleep(1_000);
+            }
+            $Order[] = $Session->disconnected ? 'gone' : 'here';
+            $Session->join('8.3-lobby');
+            $Registry[$Session->id] = $Session;
+         };
+         $Leaving = static function (Session $Session) use (&$Order, &$Registry): void {
+            $Order[] = 'Disconnected';
+            unset($Registry[$Session->id]);
+         };
+         $Listener = stream_socket_server('tcp://127.0.0.1:0', $errno, $error);
+         if ($Listener === false) {
+            throw new RuntimeException("could not listen: {$error}");
+         }
+         $Pairs[] = [$Listener];
+         $address = (string) stream_socket_get_name($Listener, false);
+         $Accept = static function () use ($Listener, $address, &$Pairs): Connection {
+            $Client = stream_socket_client("tcp://{$address}", $errno, $error, 1);
+            $Accepted = stream_socket_accept($Listener, 1);
+            if ($Client === false || $Accepted === false) {
+               throw new RuntimeException("could not connect: {$error}");
+            }
+            $Pairs[] = [$Accepted, $Client];
+            stream_set_blocking($Accepted, false);
+            // ! A FIN: the server's next write still succeeds, the one after it fails
+            fclose($Client);
+            usleep(2_000);
+
+            return new Connection($Accepted, '127.0.0.1', 44000 + count($Pairs));
+         };
+         $Joined = [];
+         // # On the upgrade
+         $Lobby = new Upgrade(anonymous: true);
+         $Lobby->on(Events::MessageReceived, static fn (Session $Session, Message $Message): null => null);
+         $Lobby->on(Events::Connected, $Greeting);
+         $Lobby->on(Events::Disconnected, $Leaving);
+         $LobbyRequest = $Make();
+         $fields = [];
+         $Lobby->negotiate($LobbyRequest, $fields);
+         $Lobby->upgrade($Accept(), $LobbyRequest, $fields, '');
+         $Joined[] = $Order;
+         $Joined[] = Channels::find('8.3-lobby') === null;
+         $Joined[] = count($Registry);
+         // # On the dedicated server's handshake
+         $Order = [];
+         Session::$onConnected = $Greeting;
+         Session::$onDisconnected = $Leaving;
+         $LobbyConnection = $Accept();
+         $LobbySession = new Session($LobbyConnection);
+         $LobbyConnection->decoded = $LobbySession;
+         $LobbySession->handshake = "HTTP/1.1 101 Switching Protocols\r\n\r\n";
+         $length = null;
+         Encoder_::encode($LobbyConnection, $length);
+         $Joined[] = $Order;
+         $Joined[] = Channels::find('8.3-lobby') === null;
+         $Joined[] = count($Registry);
+         $Evidence['joined'] = $Joined;
       }
       catch (Throwable $Throwable) {
          $Evidence['error'] = $Throwable::class . ': ' . $Throwable->getMessage();
@@ -337,8 +431,12 @@ return new Test(
          description: 'endpoints without a message handler warn once per worker; another kind (an identity refusal) warns once of its own: ' . json_encode($Evidence['warnings'])
       );
       yield assert(
-         assertion: $Evidence['dead'] === [['Disconnected'], false, 0, ['Disconnected'], false, 0],
-         description: 'a 101 the gone client cannot read disconnects the session, never established after it nor left in a room: ' . json_encode($Evidence['dead'])
+         assertion: $Evidence['dead'] === [[], false, 0, [], false, 0],
+         description: 'a 101 the gone client cannot read disconnects the session, never established after it nor left in a room, with neither hook: ' . json_encode($Evidence['dead'])
+      );
+      yield assert(
+         assertion: $Evidence['joined'] === [['Connected', 'gone', 'Disconnected'], true, 0, ['Connected', 'gone', 'Disconnected'], true, 0],
+         description: 'a session whose write fails after its 101 gets both hooks in order, a room it joins afterwards does not keep it nor stays registered, and a registry its handlers keep ends empty: ' . json_encode($Evidence['joined'])
       );
    }
 );

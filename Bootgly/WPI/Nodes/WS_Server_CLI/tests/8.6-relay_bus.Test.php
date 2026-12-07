@@ -16,6 +16,7 @@ use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Connections;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
+use Bootgly\WPI\Nodes\WS_Server_CLI;
 use Bootgly\WPI\Nodes\WS_Server_CLI\Relay;
 
 
@@ -37,6 +38,9 @@ use Bootgly\WPI\Nodes\WS_Server_CLI\Relay;
  *   worker loop, a second call keeps the same Relay and one registration,
  *   `detach()` unregisters it, and a later `wire()` in the same process does
  *   nothing — while a forked process wires its own.
+ * - The dedicated server's orderly stop (`conclude()`) closes every end of the
+ *   bus its master built: a master that lives on (Test mode) keeps none; so
+ *   does a reload (`unload()`), for a bus the exec would not close itself.
  */
 return new Test(
    description: 'The cross-worker relay bus: close-on-exec datagram pairs, a full peer never blocks, one wiring per process',
@@ -252,6 +256,61 @@ return new Test(
             }
          }
          $Evidence['fork'] = $forked;
+
+         // @ The master's orderly stop closes the bus it built
+         $Node = new ReflectionClass(WS_Server_CLI::class)->newInstanceWithoutConstructor();
+         new ReflectionProperty(TCP_Server_CLI::class, 'workers')->setValue($Node, 2);
+         $Booting = Closure::bind(function (): array {
+            $this->booting();
+
+            return $this->buses;
+         }, $Node, WS_Server_CLI::class);
+         $Concluding = Closure::bind(function (): array {
+            $this->conclude();
+
+            return $this->buses;
+         }, $Node, WS_Server_CLI::class);
+         $Unloading = Closure::bind(function (): array {
+            $this->unload();
+
+            return $this->buses;
+         }, $Node, WS_Server_CLI::class);
+         $Released = static function (callable $Release) use ($Booting, &$Ends): array {
+            $Built = $Booting();
+            $Members = [];
+            foreach ($Built as $Pair) {
+               foreach ($Pair as $End) {
+                  $Ends[] = $End;
+                  $Members[] = $End;
+               }
+            }
+            $Left = $Release();
+            $open = 0;
+            foreach ($Members as $End) {
+               if (is_resource($End)) {
+                  $open++;
+               }
+            }
+
+            return [count($Built), count($Members), $open, $Left];
+         };
+         $Evidence['reload'] = $Released($Unloading);
+         $Built = $Booting();
+         $Stopped = [];
+         foreach ($Built as $Members) {
+            foreach ($Members as $End) {
+               $Ends[] = $End;
+               $Stopped[] = $End;
+            }
+         }
+         $Left = $Concluding();
+         $open = 0;
+         foreach ($Stopped as $End) {
+            if (is_resource($End)) {
+               $open++;
+            }
+         }
+         $Evidence['stop'] = [count($Built), count($Stopped), $open, $Left];
       }
       catch (Throwable $Throwable) {
          $Evidence['error'] = $Throwable::class . ": {$Throwable->getMessage()} @ {$Throwable->getFile()}:{$Throwable->getLine()}";
@@ -317,6 +376,16 @@ return new Test(
       yield assert(
          assertion: in_array($Evidence['fork'] ?? null, ['wired', 'skipped'], true),
          description: 'a forked process wires its own Relay: ' . json_encode($Evidence['fork'] ?? null)
+      );
+      yield assert(
+         assertion: ($Evidence['reload'] ?? null) === [2, 4, 0, []],
+         description: 'the dedicated server\'s reload closes every end of the bus before the exec: '
+            . json_encode($Evidence['reload'] ?? null)
+      );
+      yield assert(
+         assertion: ($Evidence['stop'] ?? null) === [2, 4, 0, []],
+         description: 'the dedicated server\'s orderly stop closes every end of the bus its master built: '
+            . json_encode($Evidence['stop'] ?? null)
       );
    }
 );
