@@ -61,5 +61,7 @@ return new Suite(
       '2.3-logger-display-none',
       // # 1.5.x: a lost creation race never creates through a dangling link
       '9.8-file-creation-race',
+      // # 1.5.x: where hard links fail, a log is created in place only in a directory nobody else can write
+      '9.9-file-linkless-creation',
    ]
 );

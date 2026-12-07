@@ -56,6 +56,7 @@ use function preg_replace;
 use function random_bytes;
 use function readlink;
 use function scandir;
+use function stat;
 use function str_contains;
 use function str_replace;
 use function str_starts_with;
@@ -294,7 +295,17 @@ class File extends Handler
     * therefore accepted, and that identity can still read or rotate what
     * lands there from outside; the inode checks on open() keep it from
     * steering a write. An unprivileged writer is trusted with whatever it can
-    * reach.
+    * reach, and follows a link on the way: whoever else can write a directory
+    * on that path can replace what follows it with a link and redirect the
+    * writes and the rotation — to the same file name in another directory
+    * this writer can write, or, by winning a race around the creation (see
+    * open()), to an empty file created at a path of their choosing. Its log
+    * directory, and every directory above it, must therefore be writable only
+    * by identities it trusts. That path is not
+    * walked for it — a walk on every record would still lose to a writer of
+    * a directory on it, who swaps in a link between the walk and the open,
+    * and refusing a directory its group can write would refuse the usual
+    * deploy layout.
     *
     * @param string $path The destination pathname (named in a refusal).
     * @param string $directory Its directory.
@@ -465,12 +476,19 @@ class File extends Handler
     * any entry already there instead of following it, and the lock keeps
     * every other writer out until the temporary name is gone. Only when a
     * second link under a short name nobody can guess fails too, while the
-    * temporary still names the file — a filesystem without hard links, or a
-    * writer of the directory that moved the temporary away and back within
-    * those microseconds — does an unprivileged writer create the file in
-    * place, with `fopen()`'s `x` — which follows a dangling link: a link
-    * planted at that instant has its target created, empty (the checks on
-    * the handle refuse the write).
+    * temporary still names the file — a filesystem without hard links, a tmpfs
+    * out of inodes, or a writer of the directory that moved the temporary away
+    * and back within those microseconds — does an unprivileged writer create
+    * the file in place, with `fopen()`'s `x`, and only in a directory it owns
+    * that its group and others cannot write: `x` follows a dangling link, so
+    * anywhere else a link planted at that instant would have its target
+    * created. Anywhere else it opens again once, then refuses — on a
+    * filesystem without hard links, a log is never created in a directory
+    * shared with the group or others, one this writer created under a umask
+    * that leaves it to its group (`002`) included. The directory is judged by
+    * its name, so this holds only while every directory above it is trusted
+    * too (see trust()): a writer of one of them could show this check a
+    * private directory and `x` a planted link.
     *
     * @param string $path The destination pathname.
     * @param bool $last Whether this is the last open allowed: a race then refuses instead of opening again.
@@ -506,6 +524,8 @@ class File extends Handler
          }
          $linked = @link($temporary, $path);
          $linkless = false;
+         // ! Who owns a file this writer creates — the owner its directory must have to create in place
+         $creator = -1;
          // ? Not linked: a name already there — a lost race —, the temporary
          //   taken away, or a filesystem without hard links. A second link,
          //   under a short name nobody can guess, tells the first apart; only
@@ -525,8 +545,10 @@ class File extends Handler
                clearstatcache();
                $mine = @fstat($made);
                $still = @lstat($temporary);
-               $linkless = $mine !== false && $still !== false
-                  && $mine['dev'] === $still['dev'] && $mine['ino'] === $still['ino'];
+               if ($mine !== false && $still !== false && $mine['dev'] === $still['dev'] && $mine['ino'] === $still['ino']) {
+                  $linkless = true;
+                  $creator = (int) $mine['uid'];
+               }
             }
          }
          @unlink($temporary);
@@ -552,6 +574,16 @@ class File extends Handler
                return $last === false && (isset(self::$linkable[$directory]) || $this->races++ < 1)
                   ? null
                   : $this->refuse($path, 'the file could not be created');
+            }
+            // ? ...and only in a directory of its own that nobody else can
+            //   write: whoever can write it could move the temporary away and
+            //   back across both `link()`s, or plant a dangling link now, for
+            //   `x` to follow. Anywhere else: open again once, then refuse
+            $folder = @stat($directory);
+            if ($folder === false || (int) $folder['uid'] !== $creator || ((int) $folder['mode'] & 0o022) !== 0) {
+               return $last === false && $this->races++ < 1
+                  ? null
+                  : $this->refuse($path, 'the file could not be created in place: another identity can write its directory');
             }
             $created = @fopen($path, 'x');
             if ($created === false) {
