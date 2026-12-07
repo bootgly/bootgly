@@ -21,6 +21,14 @@ return new Suite(
       '2.2-hpack_decode_requests',
       '2.3-hpack_decode_responses',
       '2.4-hpack_edges',
-      '2.5-hpack_encode'
+      '2.5-hpack_encode',
+      // # 1.5.0: Huffman padding/EOS errors, an oracle over every 1- and 2-octet
+      //   input, multi-octet integers, dynamic-table accounting and eviction,
+      //   never-indexed literals
+      '2.6-hpack_huffman_padding',
+      '2.7-hpack_huffman_oracle',
+      '2.8-hpack_integers',
+      '2.9-hpack_dynamic_table',
+      '2.10-hpack_never_indexed'
    ]
 );
