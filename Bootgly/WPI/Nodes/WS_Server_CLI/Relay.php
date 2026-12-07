@@ -14,6 +14,7 @@ namespace Bootgly\WPI\Nodes\WS_Server_CLI;
 use function fclose;
 use function fread;
 use function fwrite;
+use function getmypid;
 use function max;
 use function pack;
 use function stream_set_blocking;
@@ -22,6 +23,7 @@ use function strlen;
 use function substr;
 use function unpack;
 
+use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Nodes\WS_Server_CLI\Channels;
 
 
@@ -36,7 +38,15 @@ use Bootgly\WPI\Nodes\WS_Server_CLI\Channels;
  * to every peer; each peer delivers it to its local room members.
  *
  * Best-effort and event-loop-native: the mailbox is a non-blocking datagram
- * socket registered for reads, and a single broadcast is one datagram per peer.
+ * socket registered for reads, a single broadcast is one datagram per peer,
+ * and a peer whose mailbox is full (a worker that falls behind, a slot whose
+ * worker is gone) drops the envelope at once (`$dropped`) instead of
+ * stopping the broadcasting worker.
+ *
+ * A worker joins the bus once (`wire()`, from the node that built it — the
+ * dedicated server, or the HTTP node for the endpoints its routes upgrade
+ * to) and leaves it when it drains for a recycle (`detach()`), so its slot's
+ * mailbox is read by the replacement.
  */
 class Relay
 {
@@ -46,11 +56,16 @@ class Relay
 
    // * Metadata
    public static null|Relay $Instance = null;
+   // The process that wired its relay (`getmypid()`): a second `wire()` in it
+   // — after a `detach()` too — is a no-op; a fork wires its own
+   private static int $wired = 0;
 
    /** @var resource Per-worker receive mailbox (datagram socket). */
    public $Socket;
    /** @var array<int, resource> Send ends of every peer worker's mailbox. */
    public array $Peers = [];
+   /** Envelopes a full peer mailbox refused (each one lost for that peer). */
+   public private(set) int $dropped = 0;
 
 
    /**
@@ -73,10 +88,57 @@ class Relay
             @fclose($buses[$worker][1]);
             continue;
          }
+         // ! Never wait on a peer: a full mailbox refuses the envelope at once
+         stream_set_blocking($buses[$worker][1], false);
          $this->Peers[] = $buses[$worker][1];
          // ? Peer receive ends belong to the peer worker's process.
          @fclose($buses[$worker][0]);
       }
+   }
+
+   /**
+    * Join this worker to its server's bus and read its mailbox on the worker
+    * loop — once per process: a second call, or one after `detach()`, does
+    * nothing. No bus (a single worker, or one the master could not build):
+    * nothing to join.
+    *
+    * @param array<int, array<int, resource>> $buses One datagram socketpair per worker.
+    * @param int $index This worker's slot.
+    * @param int $workers The server's worker count.
+    */
+   public static function wire (array $buses, int $index, int $workers): void
+   {
+      // ? No bus, or this process already joined it
+      $process = (int) getmypid();
+      if ($buses === [] || self::$wired === $process) {
+         return;
+      }
+      self::$wired = $process;
+
+      // @
+      $Relay = new self($buses, $index, $workers);
+      self::$Instance = $Relay;
+      $Event = TCP_Server_CLI::$Event;
+      $Event->add($Relay->Socket, $Event::EVENT_READ, $Relay);
+   }
+
+   /**
+    * Leave the bus: this worker's mailbox is no longer read here (a
+    * recycling worker hands its slot to the replacement), and its broadcasts
+    * reach its own members only.
+    */
+   public static function detach (): void
+   {
+      // ?
+      $Relay = self::$Instance;
+      if ($Relay === null) {
+         return;
+      }
+
+      // @
+      self::$Instance = null;
+      $Event = TCP_Server_CLI::$Event;
+      $Event->del($Relay->Socket, $Event::EVENT_READ);
    }
 
    /**
@@ -100,9 +162,12 @@ class Relay
          return;
       }
 
-      // @
+      // @@ A full peer refuses the datagram at once: it is dropped for that peer
+      $length = strlen($envelope);
       foreach ($this->Peers as $Peer) {
-         @fwrite($Peer, $envelope);
+         if (@fwrite($Peer, $envelope) !== $length) {
+            $this->dropped++;
+         }
       }
    }
 

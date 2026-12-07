@@ -30,6 +30,7 @@ use function trim;
 use Closure;
 use Fiber;
 use InvalidArgumentException;
+use LogicException;
 use Throwable;
 use WeakReference;
 
@@ -254,6 +255,9 @@ class SSE extends Resource implements Disconnecting
     * @param null|Closure(self):void $Tick
     * @param int|float $interval Seconds between two `Tick` runs.
     * @param null|Closure(self):void $Close
+    *
+    * @throws LogicException When the Response was upgraded (`upgrade()`): its
+    *    connection switches protocols instead.
     */
    public function open (null|Closure $Tick = null, int|float $interval = 1, null|Closure $Close = null): self
    {
@@ -267,6 +271,13 @@ class SSE extends Resource implements Disconnecting
       $Connection = $this->Connection;
       if ($Response === null || $Connection === null) {
          return $this;
+      }
+      // ? A protocol switch is pending (`Response::upgrade()`): the
+      //   connection leaves HTTP when the response is emitted
+      if ($Response->Protocol !== null) {
+         throw new LogicException(
+            'An SSE stream cannot open after upgrade(): the connection switches protocols when the response is emitted.'
+         );
       }
       // ! A carried resource binds during __clone(), which runs BEFORE defer()
       //   opens the generation on that clone — so a null snapshot means "not

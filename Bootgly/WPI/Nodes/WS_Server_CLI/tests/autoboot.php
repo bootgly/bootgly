@@ -39,6 +39,27 @@ return new Suite(
       '6.1-message_failure_report',
       // # 1.4.x: the upgrade credentials never reach a debug dump nor a stack trace
       '7.1-redaction_dumps',
-      '7.2-redaction_traces'
+      '7.2-redaction_traces',
+      // # 1.4.x: a route's WebSocket endpoint (one port) — per-endpoint policy, negotiation, session
+      '8.1-session_policy',
+      '8.2-upgrade_negotiate',
+      '8.3-upgrade_session',
+      '8.4-session_close_retire',
+      '8.5-session_close_live',
+      // # 1.4.x: the cross-worker bus — close-on-exec datagram pairs, a full peer never blocks (WS-17), one wiring per process
+      '8.6-relay_bus',
+      // # 1.4.x: a route's WebSocket endpoint on a live HTTP node (one port)
+      '8.8-upgrade_live_handshake',
+      '8.9-upgrade_live_stack',
+      '8.10-upgrade_live_unswitched',
+      '8.11-upgrade_live_deferred',
+      '8.12-upgrade_live_drain',
+      '8.13-upgrade_live_workers',
+      '8.14-upgrade_live_peers',
+      '8.15-upgrade_live_capacity',
+      // # The framer under the tracing JIT, on both nodes
+      '8.16-upgrade_live_jit',
+      // # Keep last: the suite leaves no upgrade registry, relay or drain state behind
+      '8.17-upgrade_state_clean'
    ]
 );

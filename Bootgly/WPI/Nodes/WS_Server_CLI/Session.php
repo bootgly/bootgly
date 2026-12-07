@@ -28,9 +28,12 @@ use function time;
 use Closure;
 use DeflateContext;
 use InflateContext;
+use Throwable;
 
+use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ACI\Events\Timer;
 use Bootgly\WPI\Endpoints\Servers\Disconnecting;
+use Bootgly\WPI\Endpoints\Servers\Resident;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers\Shares;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
@@ -40,22 +43,31 @@ use Bootgly\WPI\Modules\WS\Deflater;
 use Bootgly\WPI\Modules\WS\Inflater;
 use Bootgly\WPI\Nodes\WS_Server_CLI\Channels;
 use Bootgly\WPI\Nodes\WS_Server_CLI\Channels\Channel;
+use Bootgly\WPI\Nodes\WS_Server_CLI\Configs;
 use Bootgly\WPI\Nodes\WS_Server_CLI\Message\Frame;
 use Bootgly\WPI\Nodes\WS_Server_CLI\Relay;
+use Bootgly\WPI\Nodes\WS_Server_CLI\Session\Policy;
 
 
-class Session implements Disconnecting
+class Session implements Disconnecting, Resident
 {
    // * Config
-   // @ Session policy defaults, set by WS_Server_CLI::configure().
-   public static int $heartbeatInterval = 30;       // seconds between server pings (0 disables)
+   // @ Session policy defaults, set by WS_Server_CLI::configure(). A session
+   //   built with a Policy (an HTTP route's upgrade) never reads them.
+   public static int $heartbeatInterval = Configs::HEARTBEAT_INTERVAL;       // seconds between server pings (0 disables)
    public static null|int $idleTimeout = null;      // seconds of inbound silence before reaping
-   public static int $maxFrameSize = 1048576;       // 1 MiB — close 1009 on exceed
-   public static int $maxMessageSize = 8388608;     // 8 MiB — close 1009 on exceed
-   public static int $maxMessageWallTime = 60;      // seconds from an inbound message's first byte to its final frame — close 1008 (clamped to >= 1)
+   public static int $maxFrameSize = Configs::MAX_FRAME_SIZE;               // 1 MiB — close 1009 on exceed
+   public static int $maxMessageSize = Configs::MAX_MESSAGE_SIZE;           // 8 MiB — close 1009 on exceed
+   public static int $maxMessageWallTime = Configs::MAX_MESSAGE_WALL_TIME;  // seconds from an inbound message's first byte to its final frame — close 1008 (clamped to >= 1)
    // # Hooks (set by WS_Server_CLI::on()).
    public static null|Closure $onConnected = null;
    public static null|Closure $onDisconnected = null;
+   /**
+    * The limits and handlers of this session's endpoint — an HTTP route's
+    * `Upgrade` — or `null` for the dedicated server's sessions, which read
+    * the statics above live.
+    */
+   public private(set) null|Policy $Policy;
 
 
    // * Data
@@ -129,10 +141,47 @@ class Session implements Disconnecting
    public int $timer = 0;
    /** Whether the supervisor runs as the connection's periodic check on the worker's sweep. */
    public private(set) bool $watched = false;
+   // # Policy — read from the endpoint's Policy, else from the statics, live
+   /** Seconds between heartbeat pings sent to an idle peer (`0` disables them). */
+   public int $heartbeat {
+      get => $this->Policy !== null ? $this->Policy->heartbeatInterval : self::$heartbeatInterval;
+   }
+   /** Seconds of inbound silence before the session is reaped; `null` keeps it off. */
+   public null|int $timeout {
+      get => $this->Policy !== null ? $this->Policy->idleTimeout : self::$idleTimeout;
+   }
+   /** Maximum size, in bytes, of a single inbound frame. */
+   public int $frameLimit {
+      get => $this->Policy !== null ? $this->Policy->maxFrameSize : self::$maxFrameSize;
+   }
+   /** Maximum size, in bytes, of a reassembled inbound message. */
+   public int $messageLimit {
+      get => $this->Policy !== null ? $this->Policy->maxMessageSize : self::$maxMessageSize;
+   }
+   /** Seconds an unfinished inbound message may stay held (clamped to at least one where used). */
+   public int $wallTime {
+      get => $this->Policy !== null ? $this->Policy->maxMessageWallTime : self::$maxMessageWallTime;
+   }
+   /** The Connected handler of this session. */
+   public null|Closure $Connected {
+      get => $this->Policy !== null ? $this->Policy->Connected : self::$onConnected;
+   }
+   /** The Disconnected handler of this session. */
+   public null|Closure $Disconnected {
+      get => $this->Policy !== null ? $this->Policy->Disconnected : self::$onDisconnected;
+   }
 
 
-   public function __construct (Connection $Connection)
+   /**
+    * @param Connection $Connection The transport connection this session runs on.
+    * @param null|Policy $Policy The endpoint's limits and handlers; `null` reads
+    *        the statics `WS_Server_CLI` configures.
+    */
+   public function __construct (Connection $Connection, null|Policy $Policy = null)
    {
+      // * Config
+      $this->Policy = $Policy;
+
       // * Data
       $this->Connection = $Connection;
       $this->ip = $Connection->ip;
@@ -168,9 +217,14 @@ class Session implements Disconnecting
       //   long-lived socket is governed by ping/pong + idle-timeout instead.
       //   Without a heartbeat the tick also bounds how late an unfinished
       //   message's deadline is enforced (`maxMessageWallTime`).
-      $interval = self::$heartbeatInterval > 0
-         ? self::$heartbeatInterval
-         : min(self::$idleTimeout ?? 30, max(1, self::$maxMessageWallTime));
+      //   Each policy hook is read into a local before it reaches a call: a
+      //   hook read passed straight as an argument crashed PHP 8.5's tracing JIT.
+      $heartbeat = $this->heartbeat;
+      $timeout = $this->timeout ?? 30;
+      $wallTime = $this->wallTime;
+      $interval = $heartbeat > 0
+         ? $heartbeat
+         : min($timeout, max(1, $wallTime));
       if ($interval < 1) {
          $interval = 1;
       }
@@ -202,9 +256,18 @@ class Session implements Disconnecting
          }
       }
 
-      // # Hook
-      if (self::$onConnected !== null) {
-         (self::$onConnected)($this);
+      // # Hook — synchronous: it must not suspend (await I/O), because the
+      //   session's frames flow only once it returns. A handler that throws is
+      //   reported, and the session it could not set up is closed (1011).
+      $Connected = $this->Connected;
+      if ($Connected !== null) {
+         try {
+            $Connected($this);
+         }
+         catch (Throwable $Throwable) {
+            $this->report($Throwable, 'Connected');
+            $this->close(1011);
+         }
       }
    }
 
@@ -246,10 +309,45 @@ class Session implements Disconnecting
       }
       $this->Channels = [];
 
-      // # Hook
-      if (self::$onDisconnected !== null) {
-         (self::$onDisconnected)($this);
+      // # Hook — a handler that throws is reported; the teardown goes on.
+      $Disconnected = $this->Disconnected;
+      if ($Disconnected !== null) {
+         try {
+            $Disconnected($this);
+         }
+         catch (Throwable $Throwable) {
+            $this->report($Throwable, 'Disconnected');
+         }
       }
+   }
+
+   /**
+    * Close an established session with `1001 Going Away` because the worker
+    * is leaving (a recycle, a reload, a stop), so its client reconnects to a
+    * serving worker. A session still in its handshake, or already closing, is
+    * left as it is.
+    */
+   public function retire (): void
+   {
+      // ?
+      if ($this->established === false || $this->disconnected) {
+         return;
+      }
+
+      // @
+      $this->close(1001, 'Going Away');
+   }
+
+   /**
+    * Report a session handler's failure on the `exceptions` channel.
+    */
+   private function report (Throwable $Throwable, string $phase): void
+   {
+      Throwables::notify($Throwable, [
+         'interface' => 'WPI',
+         'phase' => $phase,
+         'peer' => $this->ip,
+      ]);
    }
 
    /**
@@ -354,7 +452,8 @@ class Session implements Disconnecting
 
       // @ Overflow-safe monotonic deadline (mirrors Decoder_HTTP2).
       $now = (int) hrtime(true);
-      $seconds = max(1, self::$maxMessageWallTime);
+      $wallTime = $this->wallTime; // a local: see establish()
+      $seconds = max(1, $wallTime);
       $this->deadline = $seconds > intdiv(PHP_INT_MAX - $now, 1_000_000_000)
          ? PHP_INT_MAX
          : $now + ($seconds * 1_000_000_000);
@@ -416,29 +515,44 @@ class Session implements Disconnecting
    }
 
    /**
-    * Send a close frame and tear the connection down.
+    * Send a close frame and end the connection.
+    *
+    * The connection ends through the transport's lingering close, once the
+    * output owed before the Close frame is on the wire: what the peer still
+    * sends is discarded instead of resetting the connection. A session that
+    * already sent its Close (or lost its connection) sends nothing more.
+    *
+    * @return bool Whether this call sent the Close frame.
     */
    public function close (int $code = 1000, string $reason = ''): bool
    {
+      // ? One Close per session (RFC 6455 §5.5.1)
+      if ($this->disconnected) {
+         return false;
+      }
+
       $this->deliver(Frame::encode(WS::OPCODE_CLOSE, pack('n', $code) . $reason));
       $this->disconnect();
 
-      // ? If the close frame deferred under backpressure, let it drain before
-      //   closing the socket — Packages::writing() honors closeAfterDrain.
-      $Connection = $this->Connection;
-      if ($Connection->pendingBuffer !== '') {
-         $Connection->closeAfterDrain = true;
-         return true;
-      }
+      // @ Linger once the owed output drains — never an immediate close
+      $this->Connection->finish();
 
-      return $Connection->close();
+      // :
+      return true;
    }
 
    /**
     * Write an already-encoded frame to this client's socket (Channels\Member).
+    * A session that sent its Close frame writes nothing more (RFC 6455
+    * §5.5.1): it returns `false`.
     */
    public function deliver (string $frame): bool
    {
+      // ? No data after the Close frame
+      if ($this->disconnected) {
+         return false;
+      }
+
       return $this->Connection->writing($this->Connection->Socket, strlen($frame), $frame);
    }
 
@@ -560,8 +674,9 @@ class Session implements Disconnecting
       //   retained, so the configured limit governs allocation as well as wire.
       //   `false` signals invalid compressed data — the decoder closes 1007.
       $this->Inflator = $Inflator;
+      $limit = $this->messageLimit; // a local: see establish()
       try {
-         $out = Inflater::inflate($Inflator, $payload, self::$maxMessageSize);
+         $out = Inflater::inflate($Inflator, $payload, $limit);
       }
       finally {
          $this->Inflator = null;
@@ -630,9 +745,10 @@ class Session implements Disconnecting
       }
 
       // # Heartbeat mode
-      if (self::$heartbeatInterval > 0) {
+      $heartbeat = $this->heartbeat;
+      if ($heartbeat > 0) {
          // ? Recent inbound activity — peer is alive, reset the pong-wait.
-         if ((time() - $this->lastActivity) < self::$heartbeatInterval) {
+         if ((time() - $this->lastActivity) < $heartbeat) {
             $this->awaitingPong = false;
             return;
          }
@@ -648,7 +764,7 @@ class Session implements Disconnecting
       }
 
       // # Idle-timeout mode (heartbeat disabled).
-      $idle = self::$idleTimeout;
+      $idle = $this->timeout;
       if ($idle !== null && $idle > 0 && (time() - $this->lastActivity) >= $idle) {
          $this->disconnect();
          $Connection->close();

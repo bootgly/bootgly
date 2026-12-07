@@ -719,6 +719,11 @@ return new Suite(
       ],
       'Queues/' => [
          '1.1-http-enqueue',
-      ]
+      ],
+      // # WS-14 (one-port WebSocket upgrade): LAST — its teardown restores the
+      //   master's upgrade registry and frame decoder before the next suite
+      'Response/Upgrade/' => [
+         '1.1-upgrade_echo_session',
+      ],
    ]
 );
