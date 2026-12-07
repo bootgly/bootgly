@@ -25,7 +25,6 @@ use function date;
 use function explode;
 use function fclose;
 use function fopen;
-use function fwrite;
 use function intdiv;
 use function is_array;
 use function is_file;
@@ -1649,8 +1648,16 @@ class Request
       // @ Expect: 100-continue — write the interim response only after
       //   `Frame::parse()` has validated CL bound and rejected the
       //   Expect+chunked combo. Socket I/O stays out of the parser.
-      if ($Frame->expectContinue) {
-         @fwrite($Package->Connection->Socket, "HTTP/1.1 100 Continue\r\n\r\n");
+      //   Through the ordered writer: it queues behind a response still
+      //   draining on this connection instead of landing inside it. A
+      //   connection that closes once drained skips it (RFC 9110 §10.1.1
+      //   lets a server omit it): its body is never read.
+      if ($Frame->expectContinue && $Package->closeAfterDrain === false) {
+         // ? `false`: abort() already closed the connection.
+         if ($Package->writing($Package->Connection->Socket, null, "HTTP/1.1 100 Continue\r\n\r\n") === false) {
+            $Package->consumed = 0;
+            return States::Rejected;
+         }
       }
 
       // @ Body buffer setup when Content-Length is known.

@@ -820,7 +820,11 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          }
          if ($sent > 0) {
             // ? Short write: the unsent suffix moves to EVENT_WRITE ownership.
+            //   A refused suffix never reaches `pendingBuffer`, so release()
+            //   cannot see that the wire stops inside this buffer.
             if ($this->defer($Socket, substr($buffer, $sent)) === false) {
+               $this->truncated = true;
+
                return $this->abort($Socket);
             }
 
@@ -1146,7 +1150,11 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
       $written = $sent;
       if ($sent < $length) {
+         // ? A refused suffix never reaches `pendingBuffer`: record the cut
+         //   here, before the caller's abort() releases the empty queues.
          if ($this->defer($Socket, substr($buffer, $sent)) === false) {
+            $this->truncated = true;
+
             return false;
          }
 
