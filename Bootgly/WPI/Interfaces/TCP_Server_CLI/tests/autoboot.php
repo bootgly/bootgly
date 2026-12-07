@@ -92,5 +92,7 @@ return new Suite(
       '1.44-dead-tls-write',
       // # 1.4.x: one listener readiness drains the accept backlog up to a budget, so a busy worker does not starve a connection burst (TCP-83)
       '1.45-accept-burst',
+      // # 1.5.0: a new Buffers token is empty, Transport by default and stamped with the current ledger generation
+      '1.46-buffers_construction_defaults',
    ]
 );

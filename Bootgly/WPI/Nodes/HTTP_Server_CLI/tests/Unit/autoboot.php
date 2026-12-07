@@ -197,6 +197,16 @@ return new Suite(
       // # 1.4.9: both encoders and the deferred job loop emit the switch —
       //   the protocol's head alone, never a 101 without it
       '1.108-upgrade_emission',
+      // # 1.5.0: an HTTP/2 Stream starts in one exact state and its id is
+      //   written once; a request head reserves its exact price on the
+      //   stream's head token; every request-head check keeps its exact
+      //   outcome and order
+      '1.109-http2_stream_initial_state',
+      '1.110-http2_head_price',
+      '1.111-http2_field_validation_outcomes',
+      // # 1.5.0: the worker byte ledger returns to its base after every
+      //   HTTP/2 response — one frame, several, parked, reset or torn down
+      '1.112-http2_response_ledger_restored',
       // # 1.4.10: a short write whose unsent suffix is refused records the
       //   truncation, so no teardown write (HTTP/2 GOAWAY) follows the cut
       '1.113-refused_suffix_records_truncation',

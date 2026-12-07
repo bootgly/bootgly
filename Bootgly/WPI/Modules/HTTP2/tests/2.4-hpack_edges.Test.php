@@ -48,10 +48,11 @@ return new Test(
          ->to->be(Type::Null)
          ->assert();
 
-      // @ Integer overflow (endless continuation)
+      // @ Index far past both tables (six continuation octets; the 28-bit
+      //   guard itself is pinned by 2.8-hpack_integers)
       $HPACK = new HPACK;
       yield new Assertion(
-         description: 'Varint wider than 28 bits of continuation → null',
+         description: 'Varint index past both tables → null',
       )
          ->expect($HPACK->decode("\xff\x80\x80\x80\x80\x80\x80\x01", PHP_INT_MAX))
          ->to->be(Type::Null)
