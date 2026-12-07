@@ -197,5 +197,11 @@ return new Suite(
       // # 1.4.9: both encoders and the deferred job loop emit the switch —
       //   the protocol's head alone, never a 101 without it
       '1.108-upgrade_emission',
+      // # 1.4.10: a short write whose unsent suffix is refused records the
+      //   truncation, so no teardown write (HTTP/2 GOAWAY) follows the cut
+      '1.113-refused_suffix_records_truncation',
+      // # 1.4.10: the 100 Continue interim response queues behind a
+      //   response still draining, never ahead of it
+      '1.114-expect_continue_ordered_writer',
    ]
 );
