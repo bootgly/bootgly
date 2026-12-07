@@ -94,5 +94,19 @@ return new Suite(
       '1.45-accept-burst',
       // # 1.5.0: a new Buffers token is empty, Transport by default and stamped with the current ledger generation
       '1.46-buffers_construction_defaults',
+      // # 1.5.0: the responses of a pipelined read leave in one write — held only while the ordered writer owes nothing, bounded in bytes and age, behind nothing and ahead of every later write, close or rejection
+      '1.47-gathered-pipeline-write',
+      '1.48-gather-arming',
+      '1.49-gathered-interleaved-order',
+      '1.50-gathered-close-intent',
+      '1.51-gathered-reject',
+      '1.52-gathered-short-write',
+      '1.53-gathered-close-in-window',
+      '1.54-gathered-bounds',
+      '1.55-gathered-file-head-order',
+      '1.56-gathered-empty-encode',
+      '1.57-gathered-dead-connection',
+      '1.58-gathered-encoder-length',
+      '1.59-gathered-unwound-read',
    ]
 );
