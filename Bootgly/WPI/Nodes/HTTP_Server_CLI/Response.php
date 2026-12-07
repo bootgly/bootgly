@@ -788,10 +788,22 @@ class Response extends Server\Response
     *
     * @param mixed $body The data that should be appended to the response body.
     *
+    * @throws LogicException When a protocol switch is pending (`upgrade()`):
+    *    the connection leaves HTTP when this response is emitted, so the body
+    *    would never be written.
+    *
     * @return self The Response instance, for chaining
     */
    public function append ($body): self
    {
+      // ? A protocol switch is pending: the connection leaves HTTP when this
+      //   response is emitted, and no body may follow it
+      if ($this->Protocol !== null) {
+         throw new LogicException(
+            'append() after upgrade(): the connection switches protocols when this response is emitted.'
+         );
+      }
+
       $this->initied = true;
 
       $current = is_string($this->content) ? $this->content : '';
@@ -1437,7 +1449,8 @@ class Response extends Server\Response
     * recycling (`503`).
     *
     * After an accepted upgrade, `hint()` sends nothing, and `defer()`,
-    * `send()`, `upload()`, `View->render()` and an SSE stream throw.
+    * `send()`, `append()`, `upload()`, `View->render()` and an SSE stream
+    * throw.
     *
     * An accepted upgrade opens the request's lifecycle, as a `clone`,
     * `defer()` or an SSE stream does: what observes it (the `AccessLog`

@@ -36,7 +36,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Protocol;
  *   body or a `Transfer-Encoding` (`400`);
  * - a protocol refusal sets its status and its string header fields;
  * - an accepted switch sets `101 Switching Protocols` and the protocol; then
- *   `hint()` writes nothing, `defer()`, an SSE stream, `send()`,
+ *   `hint()` writes nothing, `defer()`, an SSE stream, `send()`, `append()`,
  *   `upload()` and `View->render()` throw, a status set afterwards (`code()`, `__invoke()`) or
  *   `reset()` cancels it, an in-place `__invoke(code: 101)` throws like
  *   `code(101)` and sets no body, and a clone keeps the `101` without the
@@ -274,6 +274,9 @@ return new Test(
             str_starts_with($Throws(static fn () => $Accepted->View->render('page')), 'LogicException: '),
             $Accepted->Body->raw,
             $Accepted->Protocol === $Accepting,
+            str_starts_with($Throws(static fn () => $Accepted->append('appended body')), 'LogicException: '),
+            // ! The content is internal: read it in the Response's scope
+            (fn (): mixed => $this->content)->call($Accepted),
          ];
 
          // @ Cancelled: a status set afterwards, an in-place __invoke(), reset()
@@ -495,8 +498,10 @@ return new Test(
             true,
             '',
             true,
+            true,
+            '',
          ],
-         description: 'an accepted switch is 101 with the protocol pending; hint() writes nothing; defer(), an SSE stream, code(101), send(), upload() and View->render() throw and set no body: '
+         description: 'an accepted switch is 101 with the protocol pending; hint() writes nothing; defer(), an SSE stream, code(101), send(), append(), upload() and View->render() throw and set no body: '
             . json_encode($Evidence['accepted'] ?? null)
       );
       yield assert(
