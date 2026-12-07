@@ -5,6 +5,7 @@ use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Modules\WS;
@@ -49,6 +50,10 @@ return new Test(
       $control = Frame::encode(WS::OPCODE_TEXT, 'control!');
       $big = Frame::encode(WS::OPCODE_TEXT, str_repeat('b', 20000));
       $expected = $control . $big;
+
+      // ! A TLS context an earlier suite left would make the child's Connection handshake
+      $oldContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : null;
+      TCP_Server_CLI::$context = [];
 
       $pid = pcntl_fork();
       if ($pid === 0) {
@@ -111,6 +116,9 @@ return new Test(
       }
 
       // # Parent — worker 0: the origin worker's whole send path
+      if ($oldContext !== null) {
+         TCP_Server_CLI::$context = $oldContext;
+      }
       $Relay = new Relay($buses, 0, 2);
       fclose($Writer);
 

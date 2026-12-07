@@ -66,6 +66,10 @@ return new Test(
       }
       [$Server, $Client] = $Pair;
 
+      // ! A TLS context an earlier suite left would make every in-process Connection handshake
+      $oldContext = isset(TCPServer::$context) ? TCPServer::$context : null;
+      TCPServer::$context = [];
+
       try {
          stream_set_blocking($Server, false);
          stream_set_blocking($Client, false);
@@ -118,6 +122,9 @@ return new Test(
          );
       }
       finally {
+         if ($oldContext !== null) {
+            TCPServer::$context = $oldContext;
+         }
          if (is_resource($Server)) {
             fclose($Server);
          }

@@ -91,6 +91,10 @@ return new Test(
       $previousIdle = TCP_Server_CLI::$connectionIdleTimeout;
       $previousCap = TCP_Server_CLI::$maxWorkerPendingBytes;
 
+      // ! A TLS context an earlier suite left would make every in-process Connection handshake
+      $oldContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : null;
+      TCP_Server_CLI::$context = [];
+
       try {
          TCP_Server_CLI::$connectionIdleTimeout = 0;
          $base = TCP_Server_CLI::$pendingBytes;
@@ -169,6 +173,9 @@ return new Test(
          $Evidence['error'] = $Throwable::class . ': ' . $Throwable->getMessage();
       }
       finally {
+         if ($oldContext !== null) {
+            TCP_Server_CLI::$context = $oldContext;
+         }
          TCP_Server_CLI::$connectionIdleTimeout = $previousIdle;
          TCP_Server_CLI::$maxWorkerPendingBytes = $previousCap;
          foreach ($Pairs as $Pair) {

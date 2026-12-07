@@ -11,6 +11,7 @@ use function usleep;
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Tests\Suite;
 use Bootgly\API\Endpoints\Server\Modes;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Events;
@@ -21,6 +22,10 @@ return new Suite(
    // * Config
    autoBoot: function (Suite|null $Suite = null): true {
       Display::show(Display::NONE);
+
+      // ! The TLS context configure() leaves on this master process: restored in
+      //   the teardown, or every in-process Connection of a later suite handshakes
+      $savedContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : [];
 
       // @ A project context is required for the process state lock.
       if ( ! defined('BOOTGLY_PROJECT') ) {
@@ -68,6 +73,7 @@ return new Suite(
          $HTTP_Server_CLI->Process->stopping = true;
          $HTTP_Server_CLI->Process->Children->terminate();
          $HTTP_Server_CLI->Process->State->clean();
+         TCP_Server_CLI::$context = $savedContext;
       }
 
       return true;

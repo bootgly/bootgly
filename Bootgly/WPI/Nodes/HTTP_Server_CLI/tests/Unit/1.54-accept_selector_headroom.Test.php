@@ -27,8 +27,9 @@ use Bootgly\WPI\Nodes\WS_Server_CLI\Session;
  * lets the worker admit clients — the global connection ceiling still applies
  * when it is lower, and both server Configs carry the knob into the static.
  *
- * `Connections::check()` is the exact predicate `connect()` consults once per
- * accept: driven with a synthetic census, no socket, no race.
+ * `Connections::check()` answers from the same ceilings `connect()` consults
+ * once per accept (the private `classify()` it wraps): driven with a synthetic
+ * census, no socket, no race.
  */
 return new Test(
    description: 'The accept gate should keep the selector headroom free for dependency waits — clamped, under a lower global ceiling, configurable through the server Configs',

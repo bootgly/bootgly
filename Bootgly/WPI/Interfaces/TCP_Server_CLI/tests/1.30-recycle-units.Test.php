@@ -42,7 +42,8 @@ use Bootgly\WPI\Nodes\WS_Server_CLI\Relay;
  *   mailbox to its replacement: it stops reading it here.
  * - A recycling worker's drain hands its idle connections back at once —
  *   `drain()` calls the node's `shed()` before any drain tick — and a
- *   second SIGQUIT finds the drain running.
+ *   second SIGQUIT finds the drain running. The drain flag it raises is put
+ *   back after: the suites after this one share the process.
  * - A beacon pair is close-on-exec where ext-sockets offers `SOCK_CLOEXEC`:
  *   a process a worker's handler starts never inherits its end (a plain
  *   stream pair, the control, is inherited).
@@ -250,6 +251,7 @@ return new Test(
       $Event = isSet(TCP_Server_CLI::$Event) ? TCP_Server_CLI::$Event : null;
       $Peers = Connections::$Connections;
       $recycling = TCP_Server_CLI::$recycling;
+      $draining = TCP_Server_CLI::$draining;
       $segments = Display::$segments;
       $Spy = new class extends TCP_Server_CLI {
          public int $sheds = 0;
@@ -287,11 +289,13 @@ return new Test(
             'shed at once, before any drain tick' => $once,
             'the loop ends: nothing in flight' => $Select->loop === false,
             'a second SIGQUIT finds the drain running' => $Spy->sheds,
+            'the worker is flagged draining' => TCP_Server_CLI::$draining,
          ];
       }
       finally {
          Display::show($segments);
          TCP_Server_CLI::$recycling = $recycling;
+         TCP_Server_CLI::$draining = $draining;
          Connections::$Connections = $Peers;
          if ($Event !== null) {
             TCP_Server_CLI::$Event = $Event;
@@ -340,7 +344,11 @@ return new Test(
             'shed at once, before any drain tick' => 1,
             'the loop ends: nothing in flight' => true,
             'a second SIGQUIT finds the drain running' => 1,
+            'the worker is flagged draining' => true,
          ])
+         ->assert();
+      yield new Assertion(description: 'the drain flag is put back after the drain units: the suites after this one see the worker as it was')
+         ->expect(TCP_Server_CLI::$draining, Op::Identical, $draining)
          ->assert();
 
       // @@ The go — a retiree that exits or is killed lets its own slot recycle

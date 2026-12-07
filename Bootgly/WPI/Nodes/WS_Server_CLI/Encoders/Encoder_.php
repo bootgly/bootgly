@@ -68,10 +68,23 @@ class Encoder_ extends Encoders
       if ($Message !== null) {
          $Session->Message = null;
 
+         // ! The endpoint's handler (an HTTP route's upgrade), else the
+         //   dedicated server's — never the HTTP handler of the same process
+         $Policy = $Session->Policy;
+         if ($Policy !== null) {
+            $Handler = $Policy->Handler;
+         }
+         else if ( isSet(SAPI::$Handler) ) {
+            $Handler = SAPI::$Handler;
+         }
+         else {
+            $Handler = null;
+         }
+
          $reply = null;
-         if ( isSet(SAPI::$Handler) ) {
+         if ($Handler !== null) {
             try {
-               $reply = (SAPI::$Handler)($Session, $Message);
+               $reply = $Handler($Session, $Message);
             }
             catch (Throwable $Throwable) {
                // @ Report — the session goes on, so the failure must leave
@@ -86,8 +99,9 @@ class Encoder_ extends Encoders
             }
          }
 
-         // ?: Handler returned a string reply — frame it as one message.
-         if (is_string($reply) && $reply !== '') {
+         // ?: Handler returned a string reply — frame it as one message,
+         //    unless the handler closed the session (no data after its Close)
+         if (is_string($reply) && $reply !== '' && $Session->disconnected === false) {
             $opcode = $Message->binary
                ? WS::OPCODE_BINARY
                : WS::OPCODE_TEXT;

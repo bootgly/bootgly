@@ -302,7 +302,9 @@ class Encoder_ extends Encoders
 
       // ! Request header fields are lowercase-normalized by the decoder.
       $fields = $Request->headers;
-      if (isSet($fields['cookie']) || isSet($fields['authorization'])) {
+      // ? An upgrade request is answered by its route (a protocol switch),
+      //   never by stored wire
+      if (isSet($fields['cookie']) || isSet($fields['authorization']) || isSet($fields['upgrade'])) {
          return null;
       }
 
@@ -1111,6 +1113,15 @@ class Encoder_ extends Encoders
             $Request->shed();
          }
 
+         return '';
+      }
+
+      // ?: A protocol switch (`Response::upgrade()`): the protocol takes the
+      //   connection and writes its own head, after every middleware and
+      //   `Handled`. A switch that no longer holds becomes a `503` that closes
+      //   the connection, encoded below. Before `scrub()`: the protocol reads
+      //   the request during the handoff
+      if ($Response->code === 101 && $Response->transfer($Packages, $Exchange)) {
          return '';
       }
 

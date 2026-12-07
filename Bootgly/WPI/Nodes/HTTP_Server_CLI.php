@@ -35,6 +35,7 @@ use const SIGUSR2;
 use const STDERR;
 use const STREAM_IPPROTO_IP;
 use const STREAM_PF_UNIX;
+use const STREAM_SOCK_DGRAM;
 use const STREAM_SOCK_STREAM;
 use const WNOHANG;
 use function array_key_first;
@@ -223,9 +224,38 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
    // * Data
    // ...inherited from TCP_Server_CLI
+   // # Protocol upgrades
+   /**
+    * @var array<class-string, array{wire: Closure(array<int,array<int,resource>>, int, int): void, detach: Closure(): void, limit: int}>
+    *      The protocols this process's routes upgrade to, keyed by their
+    *      endpoint class and registered by each endpoint's constructor (a
+    *      WebSocket `WS_Server_CLI\Upgrade`) — at the top level of a route
+    *      file, before the workers fork. Each entry wires the protocol's
+    *      cross-worker plumbing into a worker (`wire`, given the protocol's
+    *      bus — one datagram socketpair per worker, none with one worker —,
+    *      the worker index and the worker count), detaches it from a worker
+    *      that drains for a recycle (`detach`), and says how many bytes one
+    *      message of the protocol may hold in a worker (`limit`, checked
+    *      against the worker memory budget at boot). The node never names the
+    *      protocol: it only runs these hooks.
+    */
+   public static array $Upgrades = [];
+   /**
+    * @var array<class-string, array<int, array<int, resource>>> Each
+    *      registered protocol's cross-worker bus, built on the master before
+    *      the fork (`booting()`).
+    */
+   protected array $buses = [];
 
    // * Metadata
    // ...inherited from TCP_Server_CLI
+   /**
+    * How many other workers this worker's server runs: set when the worker
+    * is wired, 0 before that and in the master. A protocol endpoint built
+    * after the fork reads it to warn that its sessions cannot reach those
+    * workers. Public for the protocols to read; never assign it.
+    */
+   public static int $siblings = 0;
    // # Socket
    protected string $process = 'Bootgly_HTTP_Server';
    // # HTTP/2
@@ -878,6 +908,46 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       if ($this->AutoTLS !== null) {
          $this->prime();
       }
+
+      // @@ Protocol upgrades the routes registered (built at the top level of
+      //    their route files, so before this fork)
+      $share = intdiv(max(0, self::$maxWorkerPendingBytes), 2);
+      foreach (self::$Upgrades as $class => $Upgrade) {
+         // ? One message must fit what unfinished inbound data may hold
+         $limit = $Upgrade['limit'];
+         if ($limit > $share || Buffers::weigh($limit) > $share) {
+            $this->Logger->log(
+               warning: "A message of up to {$limit} bytes, which the routes upgrading to {$class} accept, cannot fit what unfinished inbound data may hold ({$share} bytes, half of maxWorkerPendingBytes, at its allocator footprint): such messages are refused. Raise maxWorkerPendingBytes (and memory_limit) or lower the endpoint's message limit.@.;"
+            );
+         }
+
+         // ? One worker relays to no one
+         if ($this->workers <= 1) {
+            continue;
+         }
+
+         // @@ One datagram socketpair per worker, inherited by every worker
+         $Pairs = [];
+         for ($worker = 0; $worker < $this->workers; $worker++) {
+            $Pair = self::pair(STREAM_SOCK_DGRAM);
+            if ($Pair === false) {
+               foreach ($Pairs as $Built) {
+                  foreach ($Built as $End) {
+                     fclose($End);
+                  }
+               }
+               $Pairs = [];
+               $this->Logger->log(
+                  warning: "@\\;The cross-worker bus of {$class} could not be created: its sessions reach only the ones on their own worker.@\\;"
+               );
+               break;
+            }
+            $Pairs[$worker] = $Pair;
+         }
+         if ($Pairs !== []) {
+            $this->buses[$class] = $Pairs;
+         }
+      }
    }
 
    /**
@@ -1270,11 +1340,35 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    /** Do not carry the old Auto-TLS namespace lease through pcntl_exec. */
    protected function unload (): void
    {
+      // @ The protocol buses: the fresh image builds its own
+      $this->disband();
+
       $AutoTLS = $this->AutoTLS;
       if ($AutoTLS !== null) {
          $AutoTLS->Swaps->release();
       }
       parent::unload();
+   }
+
+   /**
+    * Close the protocol upgrades' cross-worker buses and forget the
+    * protocols the routes registered: the workers are gone (a stop), or this
+    * image is about to be replaced (a reload).
+    */
+   private function disband (): void
+   {
+      // @@
+      foreach ($this->buses as $Pairs) {
+         foreach ($Pairs as $Pair) {
+            foreach ($Pair as $End) {
+               if (is_resource($End)) {
+                  fclose($End);
+               }
+            }
+         }
+      }
+      $this->buses = [];
+      self::$Upgrades = [];
    }
 
    /**
@@ -1480,6 +1574,11 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     */
    protected function shed (): void
    {
+      // @@ The protocol upgrades leave the slot's bus to the replacement
+      foreach (self::$Upgrades as $Upgrade) {
+         ($Upgrade['detach'])();
+      }
+
       // @@ The connections that carry no work
       /** @var array<int,resource> $Sockets */
       $Sockets = [];
@@ -1602,6 +1701,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          });
       }
 
+      // @@ Protocol upgrades: each protocol joins this worker to its bus
+      self::$siblings = max(0, $this->workers - 1);
+      foreach (self::$Upgrades as $class => $Upgrade) {
+         ($Upgrade['wire'])($this->buses[$class] ?? [], $index, $this->workers);
+      }
+
       if (is_resource($this->Gate)) {
          fclose($this->Gate);
       }
@@ -1685,6 +1790,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     */
    protected function conclude (): void
    {
+      // @ The protocol buses of the stopped workers
+      $this->disband();
+
       // ? Still root before the demotion: never work by name inside a
       //   directory the runtime user owns
       if (posix_geteuid() === 0 && $this->user !== null) {

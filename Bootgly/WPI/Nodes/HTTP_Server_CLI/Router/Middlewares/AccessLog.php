@@ -75,7 +75,11 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Sealing;
  *   boundary's or the Catcher's — and NO status when the client left with
  *   the response parked or the generation was abandoned: that request gets
  *   its line too, as `cancelled`. The sealing pass (`Sealing`) only records
- *   the bytes and the id the wire will carry; it never writes.
+ *   the bytes and the id the wire will carry; it never writes. A synchronous
+ *   protocol switch (`Response::upgrade()`, a `101`) waits the same way: the
+ *   line takes the status the switch ends with — `101`, `cancelled` when the
+ *   protocol failed to take the connection, or the `503` a switch that no
+ *   longer holds is answered with.
  *
  * ! Nothing is parked on the Request: the entry of a deferred generation is
  *   held against its own lifecycle token. The per-request attribute bag is
@@ -198,8 +202,12 @@ class AccessLog implements Middleware, Sealing
       /** @var Response $Result */
       $this->record($Entry, $Request, $Result);
 
-      // ?: Synchronous outcome — the status and the body are final
-      if ($Result->deferred === false) {
+      // ?: Synchronous outcome — the status and the body are final. Not a
+      //   switch (`101`): the client gets it only if the connection is still
+      //   there when the response is emitted, so its line waits below for the
+      //   lifecycle the upgrade opened (`101`, none, or the `503` the encoder
+      //   answers a switch that no longer holds with)
+      if ($Result->deferred === false && $Result->code !== 101) {
          $this->write($Entry);
 
          return $Result;
@@ -208,8 +216,9 @@ class AccessLog implements Middleware, Sealing
       // @ Deferred — the clone answers later; the lifecycle settles the line
       //   with the status the wire carries, or with none when the client left.
       //   The Response lookup covers a generation that completed inline: its
-      //   Request aliases are gone, its snapshot survives.
-      $Entry->deferred = true;
+      //   Request aliases are gone, its snapshot survives. A synchronous
+      //   switch waits the same way, and stays marked synchronous.
+      $Entry->deferred = $Result->deferred;
       $Exchange = Exchange::fetch($Request) ?? Exchange::fetch($Result);
       // ? No lifecycle to wait for (a double, a detached context): the line
       //   goes out now, with what is known

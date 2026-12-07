@@ -24,6 +24,8 @@ $configured = 'Static, so PHP 8.4 gives it no asymmetric visibility: adopted fro
 $booted = 'Static, so PHP 8.4 gives it no asymmetric visibility: built at boot, read by the encoders and the workers';
 $shared = 'Static, so PHP 8.4 gives it no asymmetric visibility: the transport\'s sibling classes bump this per-worker total';
 $admitted = 'Static, so PHP 8.4 gives it no asymmetric visibility: set when a core observer registers, read by the encoders';
+$drained = 'Static, so PHP 8.4 gives it no asymmetric visibility: set when the worker starts draining, read by the nodes';
+$wired = 'Static, so PHP 8.4 gives it no asymmetric visibility: set when the worker is wired, read by the protocol endpoints';
 
 
 return new Lint(
@@ -398,6 +400,7 @@ return new Lint(
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Interfaces/TCP_Server_CLI.php', reason: $writable, symbol: 'TCP_Server_CLI::$context'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Interfaces/TCP_Server_CLI.php', reason: $writable, symbol: 'TCP_Server_CLI::$counting'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Interfaces/TCP_Server_CLI.php', reason: $writable, symbol: 'TCP_Server_CLI::$dispatches'),
+      new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Interfaces/TCP_Server_CLI.php', reason: $drained, symbol: 'TCP_Server_CLI::$draining'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Interfaces/TCP_Server_CLI.php', reason: $writable, symbol: 'TCP_Server_CLI::$gated'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Interfaces/TCP_Server_CLI.php', reason: $writable, symbol: 'TCP_Server_CLI::$quota'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Interfaces/TCP_Server_CLI.php', reason: $writable, symbol: 'TCP_Server_CLI::$recycling'),
@@ -534,6 +537,7 @@ return new Lint(
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $writable, symbol: 'HTTP_Server_CLI::$enableHTTP2'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $writable, symbol: 'HTTP_Server_CLI::$health'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $configured, symbol: 'HTTP_Server_CLI::$metrics'),
+      new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $wired, symbol: 'HTTP_Server_CLI::$siblings'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $writable, symbol: 'HTTP_Server_CLI::$swapAckRetries'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $writable, symbol: 'HTTP_Server_CLI::$swapAckTimeout'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Decoders/Decoder_HTTP2.php', reason: $writable, symbol: 'Decoder_HTTP2::$buffer'),

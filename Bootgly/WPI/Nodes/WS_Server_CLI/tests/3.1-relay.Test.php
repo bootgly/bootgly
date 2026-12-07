@@ -6,6 +6,7 @@ use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Modules\WS;
@@ -25,6 +26,10 @@ return new Test(
       $PeerSocket = null;
       $ChannelsBefore = Channels::$Channels;
       $InstanceBefore = Relay::$Instance;
+
+      // ! A TLS context an earlier suite left would make every in-process Connection handshake
+      $oldContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : null;
+      TCP_Server_CLI::$context = [];
 
       try {
          // ! Hermetic shared state — the channel registry and the Relay
@@ -175,6 +180,9 @@ return new Test(
             ->assert();
       }
       finally {
+         if ($oldContext !== null) {
+            TCP_Server_CLI::$context = $oldContext;
+         }
          // @ Cleanup
          Channels::$Channels = $ChannelsBefore;
          Relay::$Instance = $InstanceBefore;

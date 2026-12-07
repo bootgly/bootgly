@@ -32,11 +32,26 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Configs as TCPConfigs;
  */
 class Configs extends TCPConfigs
 {
+   // # Session policy defaults
+   //   The one source of these defaults: the constructor below, `Session`'s
+   //   statics, `Session\Policy` and `Upgrade` all read them.
+   /** Default seconds between heartbeat pings sent to an idle peer. */
+   public const int HEARTBEAT_INTERVAL = 30;
+   /** Default maximum size, in bytes, of a single inbound frame (1 MiB). */
+   public const int MAX_FRAME_SIZE = 1048576;
+   /** Default maximum size, in bytes, of a reassembled inbound message (8 MiB). */
+   public const int MAX_MESSAGE_SIZE = 8388608;
+   /** Default seconds an unfinished inbound message may stay held. */
+   public const int MAX_MESSAGE_WALL_TIME = 60;
+
    // * Config
    // # Session policy
    /** Seconds between heartbeat pings sent to an idle peer. */
    public private(set) int $heartbeatInterval;
-   /** Seconds of silence before a session is closed; `null` keeps it off. */
+   /**
+    * Seconds of silence before a session is closed, when `heartbeatInterval`
+    * is `0`; `null` keeps it off.
+    */
    public private(set) null|int $idleTimeout;
    /** Maximum size, in bytes, of a single inbound frame. */
    public private(set) int $maxFrameSize;
@@ -98,11 +113,11 @@ class Configs extends TCPConfigs
       #[SensitiveParameter] null|array $secure = null,
       null|string $user = null,
       null|string $group = null,
-      int $heartbeatInterval = 30,
+      int $heartbeatInterval = self::HEARTBEAT_INTERVAL,
       null|int $idleTimeout = null,
-      int $maxFrameSize = 1048576,
-      int $maxMessageSize = 8388608,
-      int $maxMessageWallTime = 60,
+      int $maxFrameSize = self::MAX_FRAME_SIZE,
+      int $maxMessageSize = self::MAX_MESSAGE_SIZE,
+      int $maxMessageWallTime = self::MAX_MESSAGE_WALL_TIME,
       array $subprotocols = [],
       bool $compression = true,
       array $Guards = [],

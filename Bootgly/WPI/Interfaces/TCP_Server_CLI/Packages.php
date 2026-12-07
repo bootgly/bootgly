@@ -47,6 +47,7 @@ use function stream_socket_shutdown;
 use function strlen;
 use function substr;
 use RuntimeException;
+use SensitiveParameter;
 use Throwable;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
@@ -589,14 +590,18 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
                // ? Forward-progress guard: a Complete decode that consumed
                //   zero bytes can never advance the pipeline offset — the
-               //   worker would relive the same bytes forever. No current
-               //   decoder produces this; treat it as a decoder defect and
-               //   close instead of livelocking (or silently dropping the
-               //   remaining requests).
+               //   worker would relive the same bytes forever. A decode that
+               //   ends the connection owes no progress (the WebSocket
+               //   framer's protocol faults: a Close frame queued with
+               //   `closeAfterWrite`): it falls through to `write()` and the
+               //   close branches below, which end the loop — as at the top
+               //   level. Any other is a decoder defect: close instead of
+               //   livelocking (or silently dropping the remaining requests).
                //   PHPStan cannot infer that `decode()` mutates
-               //   `$this->consumed` through the `$this` argument, so it
-               //   narrows the property to the pre-decode `0` literal.
-               if ($this->consumed <= 0) { // @phpstan-ignore smallerOrEqual.alwaysTrue
+               //   `$this->consumed` and `$this->closeAfterWrite` through the
+               //   `$this` argument, so it narrows both properties to their
+               //   pre-decode values (`0`, `false`).
+               if ($this->consumed <= 0 && $this->closeAfterWrite === false) { // @phpstan-ignore smallerOrEqual.alwaysTrue, booleanAnd.alwaysTrue, identical.alwaysTrue
                   $this->Logger->log(
                      error: 'Pipelined decode completed without consuming bytes — closing connection.' . PHP_EOL
                   );
@@ -752,7 +757,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     *
     * @return bool 
     */
-   public function writing (&$Socket, null|int $length = null, string $buffer = ''): bool
+   public function writing (&$Socket, null|int $length = null, #[SensitiveParameter] string $buffer = ''): bool
    {
       if ($this->Connection->handshaking) {
          // ! EVENT_WRITE is level-triggered for an ordinary TCP socket. Keep
@@ -843,7 +848,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    private function drain (
       &$Socket,
       null|int $length,
-      string &$buffer,
+      #[SensitiveParameter] string &$buffer,
       int $available
    ): bool
    {
@@ -1085,7 +1090,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     *
     * @param resource $Socket
     */
-   protected function transmit (&$Socket, string $buffer, int &$written): null|bool
+   protected function transmit (&$Socket, #[SensitiveParameter] string $buffer, int &$written): null|bool
    {
       $written = 0;
       $length = strlen($buffer);
@@ -1155,7 +1160,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     *
     * @param resource $Socket
     */
-   protected function defer (&$Socket, string $buffer): bool
+   protected function defer (&$Socket, #[SensitiveParameter] string $buffer): bool
    {
       if ($buffer === '') {
          return true;
@@ -1267,7 +1272,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     * @param resource $Socket
     * @param array<int, array<string, mixed>> $uploads
     */
-   protected function queue (&$Socket, string $buffer, array $uploads): bool
+   protected function queue (&$Socket, #[SensitiveParameter] string $buffer, array $uploads): bool
    {
       $bytes = Buffers::weigh(strlen($buffer));
       $uploadBytes = $this->weigh($uploads);
@@ -2236,6 +2241,32 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       //   rejected connection accepts no further input while it drains.
       $this->closeAfterDrain = true;
       $this->unwatch($this->Connection->Socket);
+   }
+   /**
+    * End the connection once its owed output is on the wire, through the
+    * lingering close (`linger()`): at once when the writer owes nothing, after
+    * the terminal drain otherwise. A protocol that ends its own connection —
+    * a WebSocket Session after its Close frame — calls this instead of
+    * `Connection::close()`, whose immediate close would make the kernel answer
+    * the peer's next bytes with a reset that discards the output the peer has
+    * not read yet. While the drain runs, what the peer sends is discarded.
+    */
+   public function finish (): void
+   {
+      // ? Already closed — an abort, or a write that completed a pending close
+      if ($this->Connection->status > Connections::STATUS_ESTABLISHED) {
+         return;
+      }
+
+      // ?: Nothing owed — shut the write side and linger now
+      if ($this->idle) {
+         $this->linger();
+
+         return;
+      }
+
+      // : Owed bytes still queued — the terminal drain lingers
+      $this->closeAfterDrain = true;
    }
    /**
     * Start the lingering close of a connection whose last response is on the
