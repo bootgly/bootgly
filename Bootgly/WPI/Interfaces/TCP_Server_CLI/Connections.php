@@ -128,10 +128,17 @@ class Connections implements WPI\Connections
    public const int STATUS_ESTABLISHED = 2;
    public const int STATUS_CLOSING = 4;
    public const int STATUS_CLOSED = 8;
+   // # Accept
+   //   At most this many connections are accepted per listener readiness:
+   //   enough to drain a burst in a few passes, bounded so a flood cannot
+   //   hold one pass on admissions alone.
+   protected const int ACCEPTS = 64;
    /**
-    * Why a connection was refused: `accept` (the listener's accept failed —
-    * e.g. out of descriptors — or the accepted socket could not be set up),
-    * `peer` (the peer's address could not be read), `blacklist`,
+    * Why a connection was refused: `accept` (the accept of the connection a
+    * listener readiness reported failed, e.g. out of descriptors, or an
+    * accepted socket could not be set up or built; the empty backlog that
+    * ends a drain is no refusal), `peer` (the peer's address could not be
+    * read), `blacklist`,
     * `capacity` (`maxConnections`), `headroom` (the selector's reserve),
     * `ip` (`maxConnectionsPerIP`), `handshakes` (`maxPendingHandshakes`),
     * `loop` (the event backend refused the socket — counted after the
@@ -220,57 +227,49 @@ class Connections implements WPI\Connections
     * (`Select::CAPACITY` minus the headroom), or this peer's per-IP ceiling
     * (`Server::$maxConnectionsPerIP`, opt-in). The global and per-IP ceilings
     * are disabled by a 0 value. Mirrors `Connection::check()` (true = proceed) and is isolated so
-    * it is unit-testable without a live socket. Consulted once per accept —
-    * never on the per-request hot path.
+    * it is unit-testable without a live socket. The boolean view of the
+    * ceilings `classify()` names, kept as public API: the accept path
+    * (`admit()`, the drain's guard in `connect()`) consults `classify()`.
     */
    public static function check (string $ip): bool
    {
-      // ? Global ceiling.
-      if (
-         Server::$maxConnections > 0
-         && count(self::$Connections) >= Server::$maxConnections
-      ) {
-         return false;
-      }
-
-      // ? Selector headroom: a client holds at most one read and one write
-      //   entry, so capping the census keeps the reserve free in both tables
-      //   for the worker's own dependency waits (the listener and a WS relay
-      //   take theirs from it). Clamped so a worker always admits clients.
-      if (count(self::$Connections) >= Select::CAPACITY - min(max(0, Server::$headroom), Select::CAPACITY - 2)) {
-         return false;
-      }
-
-      // ? Per-IP ceiling (opt-in; 0 = unlimited, reverse-proxy-safe default).
-      if (
-         Server::$maxConnectionsPerIP > 0
-         && (self::$ipConnections[$ip] ?? 0) >= Server::$maxConnectionsPerIP
-      ) {
-         return false;
-      }
-
-      return true;
+      // :
+      return self::classify($ip) === null;
    }
    /**
-    * Name the ceiling `check()` refused `$ip` for: `capacity`, `headroom`
-    * or `ip`. Consulted only on that refusal.
+    * Name the ceiling a new connection would be refused for: `capacity`,
+    * `headroom` or, given its peer's `$ip`, `ip`; null when none is reached.
+    * Without an `$ip` only the worker-wide ceilings are consulted.
     */
-   private static function classify (string $ip): string
+   private static function classify (null|string $ip = null): null|string
    {
-      // ?:
+      // ?: Global ceiling.
       if (
          Server::$maxConnections > 0
          && count(self::$Connections) >= Server::$maxConnections
       ) {
          return 'capacity';
       }
-      // ?:
+
+      // ?: Selector headroom: a client holds at most one read and one write
+      //    entry, so capping the census keeps the reserve free in both tables
+      //    for the worker's own dependency waits (the listener and a WS relay
+      //    take theirs from it). Clamped so a worker always admits clients.
       if (count(self::$Connections) >= Select::CAPACITY - min(max(0, Server::$headroom), Select::CAPACITY - 2)) {
          return 'headroom';
       }
 
+      // ?: Per-IP ceiling (opt-in; 0 = unlimited, reverse-proxy-safe default).
+      if (
+         $ip !== null
+         && Server::$maxConnectionsPerIP > 0
+         && (self::$ipConnections[$ip] ?? 0) >= Server::$maxConnectionsPerIP
+      ) {
+         return 'ip';
+      }
+
       // :
-      return 'ip';
+      return null;
    }
 
    // Accept connection from client / Open connection with client / Connect with client
@@ -350,16 +349,95 @@ class Connections implements WPI\Connections
       }
    }
 
+   /**
+    * Accept the connections the listener's readiness reported: the one that
+    * woke the loop, then whatever else waits in the listener's backlog, up
+    * to `ACCEPTS` per readiness.
+    *
+    * The drain stops at the empty backlog, when the worker starts recycling,
+    * before an accept a worker-wide ceiling already reached would refuse
+    * (`capacity`, `headroom`, `handshakes`), and at the first refusal that
+    * is not about its peer alone (`REFUSALS`: any but `peer`, `blacklist`
+    * and `ip`): the rest of the backlog stays queued for a later pass.
+    *
+    * @return bool Whether at least one of them was admitted.
+    */
    public function connect (): bool
+   {
+      // !
+      $admitted = false;
+
+      // @@ Drain the backlog in this pass: one accept per readiness let a
+      //    connection burst wait for the worker's passes, and a pass serves
+      //    every request of every ready connection — seconds under HTTP/2
+      //    multiplexing, where one read carries a whole batch of streams.
+      for ($accepts = 0; $accepts < self::ACCEPTS; $accepts++) {
+         // ? The backlog beyond the reported connection, while it can be admitted
+         if ($accepts > 0) {
+            // ? Recycling: the dispatch limit is spent — the rest of the
+            //   backlog is left to the slot's next worker
+            if (Server::$recycling) {
+               break;
+            }
+            // ? A worker-wide ceiling already reached would refuse the next
+            //   connection: it stays queued until a pass makes room
+            if (
+               self::classify() !== null
+               || (
+                  isSet(Server::$context['ssl'])
+                  && self::$pendingHandshakes >= max(1, Server::$maxPendingHandshakes)
+               )
+            ) {
+               break;
+            }
+         }
+
+         $Socket = $this->accept($accepts === 0);
+         if ($Socket === false) {
+            break;
+         }
+
+         $refusal = $this->admit($Socket);
+         if ($refusal === null) {
+            $admitted = true;
+
+            continue;
+         }
+
+         // ? Refused for a reason beyond its peer — the event loop, a
+         //   connection that could not be built, a worker-wide ceiling (which
+         //   the guard above would catch on the next accept as well): the
+         //   rest would be accepted only to be closed
+         if ($refusal !== 'peer' && $refusal !== 'blacklist' && $refusal !== 'ip') {
+            break;
+         }
+      }
+
+      // :
+      return $admitted;
+   }
+
+   /**
+    * Accept one pending connection from the listener and set it up.
+    *
+    * @param bool $reported Whether the listener's readiness reported it: its
+    *   failure is counted as an `accept` refusal. A later accept of the same
+    *   readiness does not wait, and an empty backlog ends the drain uncounted.
+    *
+    * @return resource|false The accepted socket, or false.
+    */
+   protected function accept (bool $reported)
    {
       $Socket = false;
 
       try {
          /** @var resource|false $Socket */
-         $Socket = @stream_socket_accept($this->Server->Socket, null);
+         $Socket = @stream_socket_accept($this->Server->Socket, $reported ? null : 0);
          if ($Socket === false) {
-            self::$errors['connection']++;
-            self::$refused['accept']++;
+            if ($reported) {
+               self::$errors['connection']++;
+               self::$refused['accept']++;
+            }
 
             return false;
          }
@@ -376,16 +454,36 @@ class Connections implements WPI\Connections
          #stream_set_write_buffer($Socket, 65535);
       }
       catch (Throwable) {
-         if (is_resource($Socket)) {
+         // ? An accepted socket that could not be set up is a refusal; a
+         //   later accept that threw on an empty backlog is not
+         $accepted = is_resource($Socket);
+         if ($accepted) {
             @fclose($Socket);
          }
 
-         self::$errors['connection']++;
-         self::$refused['accept']++;
+         if ($reported || $accepted) {
+            self::$errors['connection']++;
+            self::$refused['accept']++;
+         }
 
          return false;
       }
 
+      // :
+      return $Socket;
+   }
+
+   /**
+    * Admit one accepted socket: identify its peer, check it against the
+    * blacklist and the ceilings, register it and add it to the event loop.
+    *
+    * @param resource $Socket The accepted socket; closed when it is refused.
+    *
+    * @return null|string Null when the connection was admitted; otherwise why
+    *   it was refused (`REFUSALS`), the reason it was counted under.
+    */
+   protected function admit ($Socket): null|string
+   {
       // ! Resolve the kernel-owned peer identity before constructing a
       //   Connection. A reset socket can still be returned by accept() after
       //   getpeername has become unavailable; no partially initialized object
@@ -396,7 +494,7 @@ class Connections implements WPI\Connections
          self::$refused['peer']++;
          @fclose($Socket);
 
-         return false;
+         return 'peer';
       }
 
       [$IP, $port] = Peer::parse($peer);
@@ -405,7 +503,7 @@ class Connections implements WPI\Connections
          self::$refused['peer']++;
          @fclose($Socket);
 
-         return false;
+         return 'peer';
       }
 
       try {
@@ -417,7 +515,7 @@ class Connections implements WPI\Connections
          self::$refused['accept']++;
          @fclose($Socket);
 
-         return false;
+         return 'accept';
       }
 
       // @ Check connection
@@ -425,17 +523,18 @@ class Connections implements WPI\Connections
          self::$errors['connection']++;
          self::$refused['blacklist']++;
          $Connection->close();
-         return false;
+         return 'blacklist';
       }
 
       // ? Concurrency ceilings (audit F-2): shed when the global or this peer's
       //   per-IP limit is reached, bounding FD/memory under a connection flood.
-      //   `check()` is once-per-accept; the per-request hot path is untouched.
-      if ( self::check($Connection->ip) === false ) {
+      //   Consulted once per accept; the per-request hot path is untouched.
+      $refusal = self::classify($Connection->ip);
+      if ($refusal !== null) {
          self::$errors['connection']++;
-         self::$refused[self::classify($Connection->ip)]++;
+         self::$refused[$refusal]++;
          $Connection->close();
-         return false;
+         return $refusal;
       }
 
       // ? Pending TLS ceiling: apply after peer/global admission but before
@@ -449,7 +548,7 @@ class Connections implements WPI\Connections
          self::$errors['connection']++;
          self::$refused['handshakes']++;
          $Connection->close();
-         return false;
+         return 'handshakes';
       }
 
       // @ Set stats
@@ -478,7 +577,7 @@ class Connections implements WPI\Connections
          self::$refused['loop']++;
          $this->close($Socket);
 
-         return false;
+         return 'loop';
       }
 
       // @ Worker recycling: a node whose dispatch is the connection counts
@@ -487,7 +586,8 @@ class Connections implements WPI\Connections
          Server::count();
       }
 
-      return true;
+      // :
+      return null;
    }
 
    /**

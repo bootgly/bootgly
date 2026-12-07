@@ -80,6 +80,10 @@ return new Test(
          return $Pair;
       };
 
+      // ! A TLS context an earlier suite left would make every in-process Connection handshake
+      $oldContext = isset(TCPServer::$context) ? TCPServer::$context : null;
+      TCPServer::$context = [];
+
       try {
          $Collection = new ReflectionClass(Connections::class)->newInstanceWithoutConstructor();
          $Selector = new Select($Collection);
@@ -168,6 +172,9 @@ return new Test(
          );
       }
       finally {
+         if ($oldContext !== null) {
+            TCPServer::$context = $oldContext;
+         }
          foreach ($Sockets as $Socket) {
             if (is_resource($Socket)) {
                fclose($Socket);

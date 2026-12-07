@@ -55,8 +55,10 @@ class Decoder_Framing extends Decoders
       $carryBefore = strlen($Session->carry);
       $Session->carry = '';
 
-      // @ Decode a single frame.
-      $Frame = Frame::decode($data, 0, Session::$maxFrameSize);
+      // @ Decode a single frame. The hook is read into a local first: passed
+      //   straight as a call argument, its read crashed PHP 8.5's tracing JIT.
+      $limit = $Session->frameLimit;
+      $Frame = Frame::decode($data, 0, $limit);
 
       // ? Partial frame — buffer and wait.
       if ($Frame === null) {
@@ -138,7 +140,7 @@ class Decoder_Framing extends Decoders
          // ? Cumulative message-size cap, then the worker budget for a
          //   fragment that stays held — both BEFORE materializing it.
          $length = strlen($Session->reassembly) + strlen($Frame->payload);
-         if ($length > Session::$maxMessageSize) {
+         if ($length > $Session->messageLimit) {
             return $this->fail($Package, $Session, 1009);
          }
          if ($Frame->fin === false && $Session->hold(0, $length) === false) {
@@ -165,7 +167,7 @@ class Decoder_Framing extends Decoders
       }
 
       // ? Cumulative message-size cap.
-      if (strlen($Session->reassembly) > Session::$maxMessageSize) {
+      if (strlen($Session->reassembly) > $Session->messageLimit) {
          return $this->fail($Package, $Session, 1009);
       }
 
@@ -204,7 +206,7 @@ class Decoder_Framing extends Decoders
                return $this->fail($Package, $Session, $payload);
             }
             // ? Defense in depth around the bounded inflater contract.
-            if (strlen($payload) > Session::$maxMessageSize) {
+            if (strlen($payload) > $Session->messageLimit) {
                $Session->reassembly = '';
                $Session->reassemblyOpcode = 0;
                $Session->reassemblyCompressed = false;
@@ -305,8 +307,9 @@ class Decoder_Framing extends Decoders
       $Package->closeAfterWrite = true;
       $Session->disconnect();
 
-      // : Complete so the encoder flushes the close; consumed is irrelevant
-      //   because `closeAfterWrite` short-circuits pipelining.
+      // : Complete so the encoder flushes the close; nothing is consumed: the
+      //   transport ends the read on `closeAfterWrite` — after writing the
+      //   Close, also for a frame decoded behind others of the same read.
       $Package->consumed = 0;
       return States::Complete;
    }

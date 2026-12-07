@@ -237,6 +237,7 @@ use Bootgly\WPI\Endpoints\Servers;
 use Bootgly\WPI\Endpoints\Servers\Decoder;
 use Bootgly\WPI\Endpoints\Servers\Encoder;
 use Bootgly\WPI\Endpoints\Servers\Reporter;
+use Bootgly\WPI\Endpoints\Servers\Resident;
 use Bootgly\WPI\Event;
 use Bootgly\WPI\Events;
 use Bootgly\WPI\Events\Select;
@@ -549,6 +550,14 @@ class TCP_Server_CLI implements Servers
     * it serves on — still accepting — and recycles once the go comes.
     */
    public static bool $gated = false;
+   /**
+    * Whether this worker is draining (`drain()`: a reload, a stop or a
+    * recycle): it accepts no new connection and finishes the ones it serves.
+    * A node refuses new long-lived work while it is set — an HTTP route's
+    * protocol switch answers `503`. Public for the nodes to read; never
+    * assign it.
+    */
+   public static bool $draining = false;
    // # State
    protected int $started = 0;
    protected bool $daemonized = false;
@@ -1221,7 +1230,7 @@ class TCP_Server_CLI implements Servers
       //   pays for them.
       $Pairs = [];
       for ($index = 0; $this->Mode !== Modes::Test && $index < $this->workers; $index++) {
-         $Pairs[$index] = $this->pair();
+         $Pairs[$index] = self::pair();
       }
       $this->Process->fork($this->workers, instance: function (Process $Process, int $index) use ($Pairs): void {
          foreach ($Pairs as $slot => $Pair) {
@@ -2036,7 +2045,7 @@ class TCP_Server_CLI implements Servers
             continue;
          }
 
-         $Pair = $this->pair();
+         $Pair = self::pair();
          // ! Gated: the slot's previous worker still drains its recycle — its
          //   replacement may not recycle before it is gone (`permit()`), so a
          //   slot never holds more than one retiree
@@ -2505,20 +2514,25 @@ class TCP_Server_CLI implements Servers
       @stream_select($Beacons, $Writes, $Excepts, 0, $microseconds);
    }
    /**
-    * Create one beacon pair: close-on-exec where ext-sockets offers
-    * `SOCK_CLOEXEC`, so a process a worker's handler starts (`proc_open()`,
-    * `exec()`) never inherits the worker's end — it would hold the pair open
-    * past the worker. Elsewhere a plain stream pair, whose ends such a
-    * process inherits: PHP has no `fcntl()` to set `FD_CLOEXEC` after.
+    * Create one connected pair of Unix sockets the master builds before the
+    * fork — a worker's beacon, a node's cross-worker bus: close-on-exec where
+    * ext-sockets offers `SOCK_CLOEXEC`, so a process a worker's handler starts
+    * (`proc_open()`, `exec()`) never inherits the worker's ends — it would
+    * hold the pair open past the worker. Elsewhere a plain stream pair, whose
+    * ends such a process inherits: PHP has no `fcntl()` to set `FD_CLOEXEC`
+    * after.
     *
-    * @return array<int,resource>|false [master end, worker end], or false when refused.
+    * @param int $type `STREAM_SOCK_STREAM` (a byte stream: the beacons) or
+    *        `STREAM_SOCK_DGRAM` (datagrams: a node's cross-worker bus).
+    *
+    * @return array<int,resource>|false The two ends, or false when refused.
     */
-   private function pair (): array|false
+   protected static function pair (int $type = STREAM_SOCK_STREAM): array|false
    {
       // @ Close-on-exec
       if (defined('SOCK_CLOEXEC') && function_exists('socket_create_pair')) {
          $Sockets = [];
-         if (@socket_create_pair(AF_UNIX, SOCK_STREAM | constant('SOCK_CLOEXEC'), 0, $Sockets) === false) {
+         if (@socket_create_pair(AF_UNIX, $type | constant('SOCK_CLOEXEC'), 0, $Sockets) === false) {
             return false;
          }
          $Master = socket_export_stream($Sockets[0]);
@@ -2539,7 +2553,7 @@ class TCP_Server_CLI implements Servers
       }
 
       // :
-      return @stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+      return @stream_socket_pair(STREAM_PF_UNIX, $type, STREAM_IPPROTO_IP);
    }
    /**
     * Queue the slot of a worker that died for revive(). Its first deaths
@@ -3807,6 +3821,10 @@ class TCP_Server_CLI implements Servers
 
             exit(0);
          case 'child':
+            // @ Resident protocols leave before the process does — best
+            //   effort: what the socket does not take at once is lost
+            $this->dismiss();
+
             // : A recycle tells the master it retired on purpose
             exit(self::$recycling ? self::RECYCLE : 0);
       }
@@ -3941,6 +3959,12 @@ class TCP_Server_CLI implements Servers
     * again at every drain tick — so idle clients reconnect to a serving
     * worker instead of holding this one. Idempotent: a second SIGQUIT (a
     * reload or a stop racing a recycle) finds the drain running and returns.
+    *
+    * Whatever the reason, the connections a resident protocol holds open (a
+    * WebSocket session: `Resident`) are told to leave — at once, and again at
+    * every drain tick, for one that finished its handshake since — so they
+    * end politely (`1001 Going Away`) instead of holding the drain until
+    * `drainTimeout` cuts them.
     */
    protected function drain (): void
    {
@@ -3954,6 +3978,7 @@ class TCP_Server_CLI implements Servers
       }
 
       $this->Status = Status::Stopping;
+      self::$draining = true;
 
       // @ A recycle (`count()` raised it) says why, once, and tells the master
       if (self::$recycling) {
@@ -3982,6 +4007,9 @@ class TCP_Server_CLI implements Servers
          @fclose($this->Socket);
       }
 
+      // @ Resident protocols leave, whatever the drain's reason
+      $this->dismiss();
+
       // @ A recycle hands back the connections that carry no work
       if (self::$recycling) {
          $this->shed();
@@ -3998,6 +4026,9 @@ class TCP_Server_CLI implements Servers
       //    Breaking the loop returns from work() → stop() → the forked child exits.
       $deadline = time() + self::$drainTimeout;
       $this->repeat(1, function () use ($deadline): void {
+         // @ A resident session established since leaves too
+         $this->dismiss();
+
          // @ A connection whose work ended since is handed back too
          if (self::$recycling) {
             $this->shed();
@@ -4007,6 +4038,32 @@ class TCP_Server_CLI implements Servers
             self::$Event->loop = false; // @phpstan-ignore-line (property on the Select impl)
          }
       });
+   }
+   /**
+    * Tell every resident protocol unit on this worker's connections (a
+    * WebSocket session: `Resident`) to leave: the worker drains or stops. A
+    * unit that throws is reported and the pass goes on.
+    */
+   private function dismiss (): void
+   {
+      // @@
+      foreach (Connections::$Connections as $Connection) {
+         $Unit = $Connection->decoded;
+         if ($Unit instanceof Resident === false) {
+            continue;
+         }
+
+         try {
+            $Unit->retire();
+         }
+         catch (Throwable $Throwable) {
+            Throwables::notify($Throwable, [
+               'interface' => 'WPI',
+               'phase' => 'Retire',
+               'peer' => $Connection->ip,
+            ]);
+         }
+      }
    }
    /**
     * Run a worker-side task every `$interval` seconds, for the rest of the

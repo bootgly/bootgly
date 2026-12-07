@@ -91,6 +91,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Challenge;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Deadline;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Protocol;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw\Body;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw\Header;
@@ -157,7 +158,8 @@ class Response extends Server\Response
     * demanding Handled listener makes this false before routing.
     * Deferred clones retain that decision, preventing their later stash()
     * from bypassing a lifecycle boundary the live encoder cannot serialize
-    * into reusable raw wire.
+    * into reusable raw wire. Every escape from the synchronous path makes it
+    * false too: a clone, `defer()`, an SSE stream and an accepted `upgrade()`.
    */
    public private(set) bool $cacheable = true;
    /**
@@ -172,9 +174,27 @@ class Response extends Server\Response
    // Lets reset() skip the per-request stdClass realloc on routes that
    // never touch scoped resources (static routes: one less alloc/request).
    private bool $scoped;
+   // # Upgrade
+   /**
+    * The protocol this response switches its connection to — the endpoint
+    * `upgrade()` accepted —, or null.
+    *
+    * Set together with the `101` status: a status set afterwards (`code()`,
+    * `__invoke()`, `redirect()`…) cancels the switch, and so do `reset()`
+    * and a clone. The switch itself happens when the response is emitted
+    * (`transfer()`).
+    */
+   public private(set) null|Protocol $Protocol = null;
 
    // * Metadata
    private null|Packages $Package;
+   /**
+    * What the pending protocol negotiated for the switch (`upgrade()`),
+    * handed to it at emission.
+    *
+    * @var array<string,mixed>
+    */
+   private array $handshake = [];
    /**
     * The Request this Response answers.
     *
@@ -362,6 +382,12 @@ class Response extends Server\Response
       $this->Owner = $this;
       $this->Exchange = $Exchange;
 
+      // ! A switch belongs to the response that negotiated it: a copy keeps
+      //   the `101` status but never the protocol, and is answered `503` if
+      //   it is emitted (`transfer()`)
+      $this->Protocol = null;
+      $this->handshake = [];
+
       $this->Header = clone $this->Header;
       $this->Body = clone $this->Body;
 
@@ -435,11 +461,18 @@ class Response extends Server\Response
     * @param array<string> $headers The headers of the response.
     * @param string $body The body of the response.
     *
+    * @throws InvalidArgumentException On an informational status (1xx): only
+    *    `hint()` emits a 103 and only `upgrade()` a 101 — a copy of an
+    *    upgraded Response included.
+    *
     * @return self The Response instance, for chaining 
     */
    public function __invoke (int $code = 200, array $headers = [], string $body = ''): self
    {
-      if ($code !== $this->code) {
+      // ! A 101 is never a status this sets: `code()` throws on any
+      //   informational status (a copy that kept an upgrade's 101 included)
+      //   and cancels a pending switch on any other
+      if ($code !== $this->code || $this->Protocol !== null || $code < 200) {
          $this->code($code);
       }
       if ($headers !== []) {
@@ -538,6 +571,8 @@ class Response extends Server\Response
          $Resources->reset();
       }
 
+      // ! Also drops a switch the previous request left pending: only a
+      //   `101` carries one, and code() cancels it
       if ($this->code !== 200) {
          $this->code(200);
       }
@@ -753,10 +788,22 @@ class Response extends Server\Response
     *
     * @param mixed $body The data that should be appended to the response body.
     *
+    * @throws LogicException When a protocol switch is pending (`upgrade()`):
+    *    the connection leaves HTTP when this response is emitted, so the body
+    *    would never be written.
+    *
     * @return self The Response instance, for chaining
     */
    public function append ($body): self
    {
+      // ? A protocol switch is pending: the connection leaves HTTP when this
+      //   response is emitted, and no body may follow it
+      if ($this->Protocol !== null) {
+         throw new LogicException(
+            'append() after upgrade(): the connection switches protocols when this response is emitted.'
+         );
+      }
+
       $this->initied = true;
 
       $current = is_string($this->content) ? $this->content : '';
@@ -833,10 +880,12 @@ class Response extends Server\Response
     */
    public function hint (string|array $links = []): self
    {
-      // ? No transport bound (detached contexts) or final response already sent
+      // ? No transport bound (detached contexts), final response already
+      //   sent, or a protocol switch pending (`upgrade()`): a 103 never
+      //   precedes a 101
       $Package = $this->Package;
       $Request = $this->Request;
-      if ($Package === null || $Request === null || $this->sent) {
+      if ($Package === null || $Request === null || $this->sent || $this->Protocol !== null) {
          return $this;
       }
       // ? Interim responses are HTTP/1.1+ (RFC 8297)
@@ -1002,11 +1051,11 @@ class Response extends Server\Response
       //   Content-Length/body and HTTP/2 would END_STREAM it; clients keep
       //   waiting for the missing final response either way. 101 is not
       //   even interim-then-final: it hands the connection to another
-      //   protocol, which is owned by dedicated servers (e.g. the WS
-      //   stack), never by this response API.
+      //   protocol, which only `upgrade()` does — it negotiates with the
+      //   protocol and switches when the response is emitted.
       if ($code >= 100 && $code < 200) {
          throw new InvalidArgumentException(
-            "Informational status {$code} cannot be a final response status — use hint() for 103 Early Hints; protocol switches (101) belong to a dedicated protocol server."
+            "Informational status {$code} cannot be a final response status — use hint() for 103 Early Hints and upgrade() for a protocol switch (101)."
          );
       }
 
@@ -1024,6 +1073,11 @@ class Response extends Server\Response
       // * Data
       // @ status
       $this->code = $code;
+      // ? A status set after `upgrade()` cancels the switch
+      if ($this->Protocol !== null) {
+         $this->Protocol = null;
+         $this->handshake = [];
+      }
 
       // * Metadata
       // @ status
@@ -1039,10 +1093,21 @@ class Response extends Server\Response
     * @param mixed|null $body The body of the response.
     * @param mixed ...$options Additional options for the response
     *
+    * @throws LogicException When a protocol switch is pending (`upgrade()`):
+    *    the connection leaves HTTP when this response is emitted, so the body
+    *    would never be written.
+    *
     * @return Response The Response instance, for chaining
     */
    public function send (mixed $body = null, mixed ...$options): self
    {
+      // ? A protocol switch is pending: the connection leaves HTTP when this
+      //   response is emitted, and no body may follow it
+      if ($this->Protocol !== null) {
+         throw new LogicException(
+            'send() after upgrade(): the connection switches protocols when this response is emitted.'
+         );
+      }
       // ?
       if ($this->sent === true) {
          return $this;
@@ -1083,10 +1148,21 @@ class Response extends Server\Response
     *        is handled). An HTTP/2 stream ends only itself, and a `HEAD`
     *        answer sends no file, so both keep the connection.
     *
+    * @throws LogicException When a protocol switch is pending (`upgrade()`):
+    *    the connection leaves HTTP when this response is emitted, so the file
+    *    would never be written.
+    *
     * @return Response The Response instance, for chaining
     */
    public function upload (string $file, int $offset = 0, null|int $length = null, bool $close = true): self
    {
+      // ? A protocol switch is pending: the connection leaves HTTP when this
+      //   response is emitted, and no file may follow it
+      if ($this->Protocol !== null) {
+         throw new LogicException(
+            'upload() after upgrade(): the connection switches protocols when this response is emitted.'
+         );
+      }
       // ?!
       if ( !defined('BOOTGLY_PROJECT') ) {
          throw new Error('HTTP_Server_CLI must be started through a Project. BOOTGLY_PROJECT is not defined.');
@@ -1352,6 +1428,133 @@ class Response extends Server\Response
       return $this;
    }
    /**
+    * Switch this request's connection to another protocol with `101
+    * Switching Protocols` — a WebSocket endpoint (`WS_Server_CLI\Upgrade`),
+    * so the router and the endpoint share one port.
+    *
+    * Nothing is written here. The protocol checks the request (for a
+    * WebSocket: the handshake, the Origin and the identity) and answers:
+    *
+    * - accepted: the status is `101`, and the switch happens when the
+    *   response is emitted — after every middleware and the `Handled` event.
+    *   Only the `Set-Cookie` lines the response's head would carry — queued,
+    *   set as a field, prepared or preset — travel with the `101`;
+    *   a status set afterwards (`code()`, `__invoke()`, `redirect()`…) or a
+    *   replaced response cancels the switch and is sent as it is;
+    * - refused: a normal response with the protocol's status (`400`, `403`,
+    *   `417`, `426`…) and header fields, which the route may still change.
+    *
+    * Refused too, before the protocol is asked: a request on an HTTP/2
+    * stream or with a body (`400`), and a worker that is draining or
+    * recycling (`503`).
+    *
+    * After an accepted upgrade, `hint()` sends nothing, and `defer()`,
+    * `send()`, `append()`, `upload()`, `View->render()` and an SSE stream
+    * throw.
+    *
+    * An accepted upgrade opens the request's lifecycle, as a `clone`,
+    * `defer()` or an SSE stream does: what observes it (the `AccessLog`
+    * middleware, telemetry) settles on the outcome of the switch — `101`,
+    * none when the protocol fails to take the connection, or the `503` a
+    * switch that no longer holds is answered with.
+    *
+    * @param Protocol $Protocol The protocol endpoint to switch to.
+    *
+    * @return self The Response instance, for chaining
+    *
+    * @throws LogicException When this Response is bound to no request, was
+    *    already upgraded, sent, streamed or hinted (a `103` left), already
+    *    handed its answer to deferred work (`defer()` — the deferred work's
+    *    own Response may upgrade), or belongs to another generation than the
+    *    one running.
+    */
+   public function upgrade (Protocol $Protocol): self
+   {
+      // ? A switch needs the transport and the request it answers
+      $Request = $this->Request;
+      if ($this->Package === null || $Request === null) {
+         throw new LogicException(
+            'upgrade() needs a Response bound to a request: upgrade the Response the route received.'
+         );
+      }
+      // ? One switch, and nothing of the response on the wire before it
+      if ($this->Protocol !== null) {
+         throw new LogicException('upgrade() was already called on this Response.');
+      }
+      if ($this->sent || $this->stream || $this->deferred) {
+         throw new LogicException(
+            'upgrade() after the response was sent, streamed or deferred: the connection already answers HTTP.'
+         );
+      }
+      if ($this->hints !== '') {
+         throw new LogicException(
+            'upgrade() after hint(): an interim 103 already left, and a 101 never follows one.'
+         );
+      }
+      // ? Only this request's running generation may switch its connection:
+      //   a stale clone, or a sibling invoked from another Fiber, never does
+      $Exchange = $this->Exchange;
+      if ($Exchange?->check()) {
+         throw new LogicException('upgrade() on a Response whose request already ended.');
+      }
+      $Lease = $Exchange === null ? null : Cancellation::fetch($Exchange);
+      $Current = Fiber::getCurrent();
+      if (
+         $Lease !== null
+         && (
+            $Lease !== $this->Cancellation
+            || $Current === null
+            || Cancellation::fetch($Current) !== $Lease
+         )
+      ) {
+         throw new LogicException(
+            'upgrade() outside the generation that answers this request.'
+         );
+      }
+
+      // ? Refused as normal responses: a draining worker takes no new
+      //   long-lived connection, an HTTP/2 stream cannot switch (RFC 8441 is
+      //   not supported), and the bytes after the head are frames, never a body
+      if (TCP_Server_CLI::$draining || TCP_Server_CLI::$recycling) {
+         return $this->code(503);
+      }
+      if ($Request->stream !== 0) {
+         return $this->code(400);
+      }
+      if ($Request->Body->length > 0 || isSet($Request->headers['transfer-encoding'])) {
+         return $this->code(400);
+      }
+
+      // @ The protocol decides
+      $fields = [];
+      $code = $Protocol->negotiate($Request, $fields);
+      if ($code !== 101) {
+         $this->code($code);
+         foreach ($fields as $name => $value) {
+            if (is_string($value)) {
+               $this->Header->set($name, $value);
+            }
+         }
+
+         return $this;
+      }
+
+      // @ Accepted: the status is set here — `code()` refuses every 1xx
+      $this->code = 101;
+      $this->message = HTTP::RESPONSE_STATUS[101];
+      $this->status = "101 {$this->message}";
+      $this->response = parent::PROTOCOL . " {$this->status}";
+      $this->Protocol = $Protocol;
+      $this->handshake = $fields;
+      // ! The outcome is known only when the response is emitted: give the
+      //   switch a lifecycle to settle, so a synchronous route's observers
+      //   (`AccessLog`) wait for it instead of taking the `101` as final
+      $this->promote();
+
+      // :
+      return $this;
+   }
+   /**
     * Store this response's built wire bytes in the route response cache.
     *
     * Consumes the per-request `cache` TTL stamp (set by the Router dispatcher
@@ -1573,6 +1776,108 @@ class Response extends Server\Response
       // ! Stable composition mirrors both encoders' fetch path and keeps
       //   the scheduling Request's exact variance available to deferred work.
       Cache::store(Cache::compose($Request, $varyLanguage), $buffer, $TTL, $Request->URI);
+   }
+
+   /**
+    * Emit a `101`: hand this response's connection to the protocol
+    * `upgrade()` accepted. Every emitter calls it on a `101`-coded response,
+    * where it would serialize one.
+    *
+    * The switch holds while the upgrade is still pending on this response
+    * (not cancelled, not a copy), the connection is open and not closing,
+    * and the worker is not draining. Then this request's generation ends,
+    * the protocol takes the connection with the `Set-Cookie` lines the
+    * response's head would carry — queued, set as a field, prepared or
+    * preset, each ending in CRLF — (and writes its own head), the exchange
+    * ends with `101`, and the request is dropped. A protocol that throws
+    * while it takes the connection is reported (the `exceptions` channel)
+    * and its connection closed — nothing can be answered once the switch
+    * began, so the call still returns `true` —, and the exchange ends as a
+    * cancellation (`null`). Otherwise no `101` is ever serialized: the
+    * response becomes `503` and the connection closes after it.
+    *
+    * @param Packages $Packages The connection this response answers.
+    * @param null|Exchange $Exchange The request's exchange, if one was admitted.
+    *
+    * @return bool Whether the connection switched: the caller encodes and
+    *    writes nothing more for this request.
+    */
+   public function transfer (Packages $Packages, null|Exchange $Exchange): bool
+   {
+      // !
+      $Protocol = $this->Protocol;
+      $fields = $this->handshake;
+      $this->Protocol = null;
+      $this->handshake = [];
+
+      $Request = $this->Request;
+      $Connection = $Packages->Connection;
+
+      // ? The switch no longer holds: never a 101 without one behind it
+      if (
+         $Protocol === null
+         || $Request === null
+         || is_resource($Connection->Socket) === false
+         || $Connection->status !== Connections::STATUS_ESTABLISHED
+         || $Packages->lingering > 0
+         || $Packages->closeAfterWrite
+         || TCP_Server_CLI::$draining
+      ) {
+         $this->code(503);
+         $this->Header->set('Connection', 'close');
+         $Packages->closeAfterWrite = true;
+
+         return false;
+      }
+
+      // @ This generation ends here: the protocol answers from now on
+      $this->Cancellation?->finish();
+
+      // ! Only the cookies the route set reach the 101 — from every source
+      //   a head serializes (queued lines, fields, prepared, preset), through
+      //   the head's own build: every other field (Server, Date, the
+      //   middlewares' headers) belongs to HTTP responses
+      $extra = '';
+      $this->Header->build();
+      foreach (explode("\r\n", $this->Header->raw) as $line) {
+         if (strncasecmp($line, 'set-cookie:', 11) === 0) {
+            $extra .= "{$line}\r\n";
+         }
+      }
+
+      // @ Hand the connection over. A protocol that throws cannot be answered
+      //   (the switch began): it is reported and the connection closed — the
+      //   worker, and every other connection it holds, goes on
+      $switched = true;
+      try {
+         $Protocol->upgrade($Connection, $Request, $fields, $extra);
+      }
+      catch (Throwable $Throwable) {
+         $switched = false;
+         Throwables::notify($Throwable, [
+            'interface' => 'WPI',
+            'phase' => 'upgrade',
+            'peer' => $Connection->ip,
+         ]);
+         $Connection->close();
+      }
+
+      // @ The exchange ends with what the client got: the switch when the
+      //   protocol took the connection, a cancellation when it threw
+      $Exchange?->finish($switched ? 101 : null);
+
+      // @ The request ends with the switch: its uploads, body and head go,
+      //   and so does the connection's decode template
+      if ($Request->hasFiles) {
+         $Request->clean();
+      }
+      $Request->scrub();
+      $Request->shed();
+      $Packages->Template = null;
+      $Packages->known = '';
+
+      // :
+      return true;
    }
 
    /**
@@ -1853,8 +2158,16 @@ class Response extends Server\Response
                //   catch below, as the synchronous pre-selection save does.
                self::persist($Response);
 
+               // ?: A protocol switch (`upgrade()`): the protocol takes the
+               //   connection and writes its own head. `transfer()` ends this
+               //   generation, hands the connection over, then ends the
+               //   exchange (`101`, or `null` when the protocol threw) —
+               //   nothing is encoded or written here
+               if ($Response->code === 101 && $Response->transfer($Package, $Exchange)) {
+                  $selected = true;
+               }
                // ? Guard: socket may have closed while the Fiber was suspended.
-               if (is_resource($Package->Connection->Socket)) {
+               else if (is_resource($Package->Connection->Socket)) {
                   // @ Connection management (RFC 9112 §9.6): the encoder's
                   //   own block never runs for a deferred response — close
                   //   after this answer, before a pipelined request is read
@@ -1872,31 +2185,35 @@ class Response extends Server\Response
 
                }
 
-               // @ Commit only after serialization/cache preparation succeeds.
-               //   If encode() throws, Catcher below can still select a 500
-               //   whose wire and telemetry status agree. Close the scheduler
-               //   generation before Exchange so its observer never cancels
-               //   the Fiber that just completed normally.
-               $Cancellation->finish();
-               $Exchange?->finish($Response->code);
-               $selected = true;
+               if ($selected === false) {
+                  // @ Commit only after serialization/cache preparation
+                  //   succeeds. If encode() throws, Catcher below can still
+                  //   select a 500 whose wire and telemetry status agree.
+                  //   Close the scheduler generation before Exchange so its
+                  //   observer never cancels the Fiber that just completed
+                  //   normally.
+                  $Cancellation->finish();
+                  $Exchange?->finish($Response->code);
+                  $selected = true;
 
-               if (is_resource($Package->Connection->Socket)) {
-                  // ! Armed only now: a throw before this point may still be
-                  //   answered by a boundary that hands the connection off.
-                  //   The encode may have asked to close too — a closing
-                  //   `upload()` (Raw): a pipelined request held behind
-                  //   this deferral is then dropped, never handled
-                  if ($closing || $Package->closeAfterWrite) {
-                     $Package->closeAfterDrain = true;
-                     $Package->closeAfterWrite = true;
+                  if (is_resource($Package->Connection->Socket)) {
+                     // ! Armed only now: a throw before this point may still
+                     //   be answered by a boundary that hands the connection
+                     //   off. The encode may have asked to close too — a
+                     //   closing `upload()` (Raw), or a switch that no longer
+                     //   held (`transfer()`): a pipelined request held behind
+                     //   this deferral is then dropped, never handled
+                     if ($closing || $Package->closeAfterWrite) {
+                        $Package->closeAfterDrain = true;
+                        $Package->closeAfterWrite = true;
+                     }
+
+                     $Package->writing(
+                        $Package->Connection->Socket,
+                        length: $length,
+                        buffer: $buffer,
+                     );
                   }
-
-                  $Package->writing(
-                     $Package->Connection->Socket,
-                     length: $length,
-                     buffer: $buffer,
-                  );
                }
             }
          }
@@ -2005,6 +2322,13 @@ class Response extends Server\Response
                   // ! The walk's deadline ends with the errored answer's seal
                   //   and save: the encode and the write never park on it
                   $Walk?->stop();
+
+                  // ! The errored path never switches protocols: a `101`
+                  //   left on the chosen answer (the work threw after
+                  //   `upgrade()`) is answered `500`, never serialized
+                  if ($Errored->code === 101) {
+                     $Errored->code(500);
+                  }
 
                   $encoded = is_resource($Package->Connection->Socket) === false;
                   if ($encoded === false) {
@@ -2311,13 +2635,22 @@ class Response extends Server\Response
     *
     * @throws Refusal When the worker memory budget cannot hold the request
     *    snapshot; left unhandled it is answered `503`.
-    * @throws LogicException When this Response is bound to no request (one
+    * @throws LogicException When a protocol switch is pending (`upgrade()`),
+    *    or this Response is bound to no request (one
     *    the application built itself): the work would never run. The
     *    detached stand-in a resource kept past its job answers for, deferred
     *    from birth, defers nothing instead.
     */
    public function defer (Closure $work, int|float $timeout = 0): self
    {
+      // ? A protocol switch is pending: the connection leaves HTTP when this
+      //   response is emitted, and no deferred answer may follow it
+      if ($this->Protocol !== null) {
+         throw new LogicException(
+            'defer() after upgrade(): the connection switches protocols when this response is emitted.'
+         );
+      }
+
       $Package = $this->Package;
 
       // ? No transport: a Response the application built itself, or one used

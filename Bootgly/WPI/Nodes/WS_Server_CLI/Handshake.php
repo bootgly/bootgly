@@ -133,8 +133,21 @@ class Handshake
 
    /**
     * Build the 101 Switching Protocols response.
+    *
+    * @param string $accept The `Sec-WebSocket-Accept` value (`accept()`).
+    * @param string $subprotocol The negotiated subprotocol, or `''` for none.
+    * @param string $extensions The negotiated `Sec-WebSocket-Extensions` value, or `''`.
+    * @param string $extra Header lines the response carries besides its own,
+    *        each ending in CRLF — the `Set-Cookie` lines an `HTTP_Server_CLI`
+    *        route queued before upgrading. Never validated here: the caller
+    *        passes lines it serialized itself.
     */
-   public static function build (string $accept, string $subprotocol = '', string $extensions = ''): string
+   public static function build (
+      string $accept,
+      string $subprotocol = '',
+      string $extensions = '',
+      #[SensitiveParameter] string $extra = ''
+   ): string
    {
       // !
       $response = "HTTP/1.1 101 Switching Protocols\r\n"
@@ -151,7 +164,7 @@ class Handshake
       }
 
       // :
-      return "{$response}\r\n";
+      return "{$response}{$extra}\r\n";
    }
 
    /**
@@ -163,12 +176,21 @@ class Handshake
     * message is compressed and inflated on its own, so a compressed session
     * keeps no zlib context alive between messages.
     *
+    * @param string $offer The client's `Sec-WebSocket-Extensions` value.
+    * @param null|bool $compression Whether the endpoint compresses; `null`
+    *        reads the dedicated server's `$compression`.
+    *
     * @return array<string, mixed>
     */
-   public static function resolve (string $offer): array
+   public static function resolve (string $offer, null|bool $compression = null): array
    {
+      // !
+      if ($compression === null) {
+         $compression = self::$compression;
+      }
+
       // ?
-      if ($offer === '' || self::$compression === false) {
+      if ($offer === '' || $compression === false) {
          return [];
       }
 
@@ -328,9 +350,6 @@ class Handshake
    }
 
    /**
-    * Build a handshake rejection response for a status code.
-    */
-   /**
     * Run the custom upgrade predicate (Events::HandshakeRequested) against the
     * parsed request — e.g. an Origin allowlist or a rate-limit gate. Returns
     * true when no predicate is configured.
@@ -348,6 +367,12 @@ class Handshake
       return (self::$predicate)(new Request($fields)) === true;
    }
 
+   /**
+    * Build a handshake rejection response for a status code.
+    *
+    * @param int $code `426`, `403`, `401` or `404`; any other code answers `400`.
+    * @param string $challenge The `WWW-Authenticate` value a `401` carries, or `''`.
+    */
    public static function deny (int $code, string $challenge = ''): string
    {
       return match ($code) {

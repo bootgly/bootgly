@@ -11,11 +11,9 @@
 namespace Bootgly\WPI\Nodes;
 
 
-use const STREAM_PF_UNIX;
 use const STREAM_SOCK_DGRAM;
 use function fclose;
 use function is_resource;
-use function stream_socket_pair;
 use BackedEnum;
 use Closure;
 use InvalidArgumentException;
@@ -27,7 +25,6 @@ use Bootgly\API\Environments;
 use Bootgly\API\Workables\Server as SAPI;
 use Bootgly\WPI\Event;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
-use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Modules\WS;
 use Bootgly\WPI\Modules\WS\Server;
 use Bootgly\WPI\Nodes\WS_Server_CLI\Decoders;
@@ -81,6 +78,10 @@ class WS_Server_CLI extends TCP_Server_CLI implements WS, Server
          : 'ws';
       // @ Configure Logger
       $this->Logger = new Logger(channel: 'WS.Server.CLI', global: true);
+
+      // ! A new server starts with no upgrade predicate (the slot is static);
+      //   `on(HandshakeRequested)` sets it, in any order with `configure()`
+      Handshake::$predicate = null;
 
       // . Decoders, Encoders
       self::$Decoder = new Decoder_;
@@ -149,8 +150,6 @@ class WS_Server_CLI extends TCP_Server_CLI implements WS, Server
       Handshake::$subprotocols = $Config->subprotocols;
       Handshake::$compression = $Config->compression;
       Handshake::$Guards = $Config->Guards;
-      // @ Clear any prior custom upgrade predicate; on(HandshakeRequested) re-sets it.
-      Handshake::$predicate = null;
       // @ HTTP fallback for plain (non-upgrade) requests — e.g. the client page
       Handshake::$fallback = $Config->Fallback;
       // @ Connection-exhaustion caps
@@ -231,8 +230,10 @@ class WS_Server_CLI extends TCP_Server_CLI implements WS, Server
 
    /**
     * Pre-fork setup: build the cross-worker broadcast bus — one datagram
-    * socketpair per worker, created on the master before fork so every worker
-    * inherits all ends. A single worker needs no bus.
+    * socketpair per worker (close-on-exec where the platform allows),
+    * created on the master before fork so every worker inherits all ends. A
+    * single worker needs no bus; one the master cannot build is none at all,
+    * said once: broadcasts then reach each worker's own members only.
     */
    protected function booting (): void
    {
@@ -241,14 +242,22 @@ class WS_Server_CLI extends TCP_Server_CLI implements WS, Server
          return;
       }
 
-      // @
+      // @@
       for ($worker = 0; $worker < $this->workers; $worker++) {
-         $pair = @stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_DGRAM, 0);
-         if ($pair === false) {
+         $Pair = self::pair(STREAM_SOCK_DGRAM);
+         if ($Pair === false) {
+            foreach ($this->buses as $Built) {
+               foreach ($Built as $End) {
+                  fclose($End);
+               }
+            }
             $this->buses = [];
+            $this->Logger->log(
+               warning: '@\;The cross-worker broadcast bus could not be created: broadcasts reach only the members on the sender\'s own worker.@\;'
+            );
             break;
          }
-         $this->buses[$worker] = $pair;
+         $this->buses[$worker] = $Pair;
       }
    }
 
@@ -259,47 +268,21 @@ class WS_Server_CLI extends TCP_Server_CLI implements WS, Server
     */
    protected function wire (int $index): void
    {
-      // ?
-      if ($this->buses === []) {
-         return;
-      }
-
       // @
-      Relay::$Instance = new Relay($this->buses, $index, $this->workers);
-      self::$Event->add(
-         Relay::$Instance->Socket,
-         self::$Event::EVENT_READ,
-         Relay::$Instance
-      );
+      Relay::wire($this->buses, $index, $this->workers);
    }
 
    /**
-    * A recycling worker's drain closes every open WebSocket session with
-    * `1001 Going Away`, so its clients reconnect to a serving worker instead
-    * of holding this one. The slot's cross-worker mailbox is left to the
+    * A recycling worker's drain leaves the slot's cross-worker mailbox to the
     * replacement already serving the slot: read here, a broadcast meant for
-    * the slot would reach this worker's emptied rooms instead.
+    * the slot would reach this worker's emptied rooms instead. Its sessions
+    * are closed with `1001 Going Away` by the transport, on every drain and
+    * stop (`Session::retire()`).
     */
    protected function shed (): void
    {
       // @ The slot's mailbox belongs to its replacement now
-      $Relay = Relay::$Instance;
-      if ($Relay !== null) {
-         self::$Event->del($Relay->Socket, self::$Event::EVENT_READ);
-         Relay::$Instance = null;
-      }
-
-      // @@ Every established session; one still in its handshake is left
-      foreach (Connections::$Connections as $Connection) {
-         $Session = $Connection->decoded;
-         if (
-            $Session instanceof Session
-            && $Session->established
-            && $Session->disconnected === false
-         ) {
-            $Session->close(1001, 'Going Away');
-         }
-      }
+      Relay::detach();
    }
 
    /**
@@ -309,6 +292,30 @@ class WS_Server_CLI extends TCP_Server_CLI implements WS, Server
    protected function unload (): void
    {
       // @
+      $this->disband();
+
+      parent::unload();
+   }
+
+   /**
+    * Release the cross-worker bus on the master's orderly stop: its workers
+    * are gone, and a master that lives on (Test mode) must not keep it.
+    */
+   protected function conclude (): void
+   {
+      // @ The bus of the stopped workers
+      $this->disband();
+
+      parent::conclude();
+   }
+
+   /**
+    * Close every end of the cross-worker bus: the workers are gone (a stop),
+    * or this image is about to be replaced (a reload).
+    */
+   private function disband (): void
+   {
+      // @@
       foreach ($this->buses as $Pair) {
          foreach ($Pair as $End) {
             if (is_resource($End)) {
@@ -317,8 +324,6 @@ class WS_Server_CLI extends TCP_Server_CLI implements WS, Server
          }
       }
       $this->buses = [];
-
-      parent::unload();
    }
 
    public static function boot (Environments $Environment): void

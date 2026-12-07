@@ -67,7 +67,9 @@ class Encoder_Testing extends Encoders
 
       // ! Request header fields are lowercase-normalized by the decoder.
       $fields = $Request->headers;
-      if (isSet($fields['cookie']) || isSet($fields['authorization'])) {
+      // ? An upgrade request is answered by its route (a protocol switch),
+      //   never by stored wire
+      if (isSet($fields['cookie']) || isSet($fields['authorization']) || isSet($fields['upgrade'])) {
          return null;
       }
 
@@ -650,6 +652,11 @@ class Encoder_Testing extends Encoders
             $Request->shed();
          }
 
+         return '';
+      }
+
+      // ?: A protocol switch (mirror of `Encoder_`)
+      if ($Response->code === 101 && $Response->transfer($Packages, $Exchange)) {
          return '';
       }
 

@@ -190,5 +190,12 @@ return new Suite(
       // # 1.4.4: a chunked body completed in the read that carried its head
       //   is decoded inline and never charged; one that outlives it is
       '1.106-chunked_body_charged_across_reads',
+      // # 1.4.9: a route switches its connection to another protocol —
+      //   upgrade() decides, the emission (transfer()) switches or answers
+      //   503 and closes
+      '1.107-response_upgrade_contract',
+      // # 1.4.9: both encoders and the deferred job loop emit the switch —
+      //   the protocol's head alone, never a 101 without it
+      '1.108-upgrade_emission',
    ]
 );

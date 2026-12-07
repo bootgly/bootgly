@@ -90,5 +90,7 @@ return new Suite(
       '1.43-lingering-close',
       // # 1.4.x: a failed TLS write closes the connection at once instead of spinning until the write deadline (TCP-79)
       '1.44-dead-tls-write',
+      // # 1.4.x: one listener readiness drains the accept backlog up to a budget, so a busy worker does not starve a connection burst (TCP-83)
+      '1.45-accept-burst',
    ]
 );

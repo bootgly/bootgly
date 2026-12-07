@@ -52,6 +52,10 @@ return new Test(
       $Sessions = [];
       $previousIdle = TCP_Server_CLI::$connectionIdleTimeout;
 
+      // ! A TLS context an earlier suite left would make every in-process Connection handshake
+      $oldContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : null;
+      TCP_Server_CLI::$context = [];
+
       try {
          TCP_Server_CLI::$connectionIdleTimeout = 0;
          $Decoder = new Decoder_Framing;
@@ -257,6 +261,9 @@ return new Test(
          $Evidence['error'] = $Throwable::class . ': ' . $Throwable->getMessage();
       }
       finally {
+         if ($oldContext !== null) {
+            TCP_Server_CLI::$context = $oldContext;
+         }
          foreach ($Sessions as $Session) {
             $Session->disconnect();
          }

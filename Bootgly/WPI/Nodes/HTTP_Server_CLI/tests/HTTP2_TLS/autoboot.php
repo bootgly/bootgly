@@ -18,6 +18,7 @@ use ReflectionObject;
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Tests\Suite;
 use Bootgly\API\Endpoints\Server\Modes;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_;
@@ -32,6 +33,10 @@ return new Suite(
    // * Config
    autoBoot: function (Suite|null $Suite = null): true {
       Display::show(Display::NONE);
+
+      // ! The TLS context configure() leaves on this master process: restored in
+      //   the teardown, or every in-process Connection of a later suite handshakes
+      $savedContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : [];
 
       // ! Test-only security budgets inherited by the forked worker. Restore
       //   the master statics during teardown so neighboring suites keep the
@@ -124,6 +129,7 @@ return new Suite(
          $HTTP_Server_CLI->Process->stopping = true;
          $HTTP_Server_CLI->Process->Children->terminate();
          $HTTP_Server_CLI->Process->State->clean();
+         TCP_Server_CLI::$context = $savedContext;
 
          HTTP_Server_CLI::$handshakeTimeout = $savedHandshakeTimeout;
          HTTP_Server_CLI::$maxPendingHandshakes = $savedMaxPendingHandshakes;
