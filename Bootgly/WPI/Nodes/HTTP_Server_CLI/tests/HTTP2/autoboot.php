@@ -201,6 +201,27 @@ return new Suite(
                return $Response->send('restored');
             }
 
+            // @ Content-Length alone (7.5): prepare, set, append and queue
+            //   supply it, no Transfer-Encoding — the h2 branch skips own()
+            //   only when no framing header was sourced, so a lone
+            //   Content-Length must still be owned
+            if ($Request->URI === '/framing-length') {
+               $Response(
+                  code: 200,
+                  headers: [
+                     'content-length' => '999',
+                     'X-Framing-Control' => 'preserved',
+                  ],
+                  body: 'abc',
+               );
+
+               $Response->Header->set('Content-Length', '123');
+               $Response->Header->append('content-length', '7');
+               $Response->Header->queue('CONTENT-LENGTH', '77');
+
+               return $Response;
+            }
+
             // @ Worker buffer pressure (7.6): `/pressure/<n>` attaches the
             //   teardown owner to its stream, then reserves all but 8 KiB of
             //   the worker's Buffers budget — room for request heads, not for

@@ -90,10 +90,16 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    use Redactable;
 
 
-   // @ Maximum serialized DATA retained by one decoder callback. This bounds
-   //   the event-local duplicate created while disk-backed tails are framed,
-   //   even when a peer advertises the RFC maximum flow-control windows.
-   protected const int DATA_BATCH = 1024 * 1024;
+   /**
+    * Maximum serialized DATA (frame headers included) one callback builds.
+    * It bounds the event-local duplicate created while disk-backed tails are
+    * framed, even when a peer advertises the RFC maximum flow-control windows.
+    *
+    * `Encoder_HTTP2::frame()`'s one-frame lane is `drain()`'s single-frame
+    * case: it takes a body only while that body, as one DATA frame (9 octets
+    * of header plus the body), fits this batch.
+    */
+   public const int DATA_BATCH = 1024 * 1024;
    // @ Large file segments reopen at most once per 4 KiB of useful credit.
    //   Small files retain byte-granular flow-control behavior, while a peer
    //   cannot turn every one-byte WINDOW_UPDATE on a huge file into a full
@@ -1510,7 +1516,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
     * segments are read lazily per batch — never materialized whole.
     *
     * Called by `pump()` (window credit arrived) and by
-    * `Encoder_HTTP2::frame()` (first drain, DATA rides with HEADERS).
+    * `Encoder_HTTP2::frame()` (first drain, DATA rides with HEADERS) for
+    * every response its one-frame lane does not take — that lane is this
+    * method's single-frame case, written out.
     *
     * @param null|int $budget Maximum serialized bytes for this call. `null`
     *                         selects the hard per-callback DATA batch.
@@ -1999,13 +2007,19 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       }
       $retained += $this->HPACKBuffers->retained;
 
+      // @@ Both stream tokens read in place: no array built per stream
       foreach ($this->Streams as $Stream) {
-         foreach ([$Stream->HeadBuffers, $Stream->Buffers] as $Buffers) {
-            if ($Buffers->retained > PHP_INT_MAX - $retained) {
-               return PHP_INT_MAX;
-            }
-            $retained += $Buffers->retained;
+         $bytes = $Stream->HeadBuffers->retained;
+         if ($bytes > PHP_INT_MAX - $retained) {
+            return PHP_INT_MAX;
          }
+         $retained += $bytes;
+
+         $bytes = $Stream->Buffers->retained;
+         if ($bytes > PHP_INT_MAX - $retained) {
+            return PHP_INT_MAX;
+         }
+         $retained += $bytes;
       }
 
       return $retained;

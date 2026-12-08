@@ -66,6 +66,16 @@ final class Encoder_HTTP2
    /**
     * Serialize a routed Response into HTTP/2 frames for `$Request->stream`.
     *
+    * On a stream that is not sustained (SSE), a buffered body that fits the
+    * connection and stream send windows, the peer frame size and one
+    * `Decoder_HTTP2::DATA_BATCH` leaves with its HEADERS in one pass: one
+    * DATA frame with END_STREAM. This one-frame lane
+    * is `Decoder_HTTP2::drain()`'s single-frame case — the same octets, the
+    * same window debits — without parking the body in the stream's backlog.
+    * Its buffer reservation is still taken first, so a response refused
+    * under pressure resets only its own stream. Any other body parks in the
+    * backlog and drains under flow control.
+    *
     * @param array<int, array<string, mixed>> $files Upload queue diverted from `$Package->uploading`.
     * @param int<0, max>|null $length
     * @param-out int<0, max> $length
@@ -152,7 +162,8 @@ final class Encoder_HTTP2
       // @ DATA — bounded by the connection + stream send windows.
       if ($body !== '' || $chunks !== []) {
          // ! Each held string at its allocator footprint
-         $retained = Buffers::weigh(strlen($body));
+         $bytes = strlen($body);
+         $retained = Buffers::weigh($bytes);
          foreach ($chunks as $chunk) {
             if (is_string($chunk['data'] ?? null)) {
                $retained += Buffers::weigh(strlen($chunk['data']));
@@ -179,24 +190,42 @@ final class Encoder_HTTP2
             return $raw;
          }
 
-         $Stream->backlog = $body;
-         $Stream->chunks = $chunks;
-         $Stream->chunk = 0;
-         // ! Start the flow-control clock at the moment bytes are parked.
-         //   drain() advances it on every real consumption; without this
-         //   stamp it would still read 0 here and the stall deadline would
-         //   treat a brand-new backlog as infinitely old.
-         $Stream->drained = time();
+         // ? One-frame lane — drain()'s single-frame case: a raw body within
+         //   both send windows, the peer frame size and one DATA batch
+         //   (header included) is one DATA frame with END_STREAM. The
+         //   reservation above stays until Stream::close() below releases it.
+         if (
+            $chunks === []
+            && $Stream->sustained === false
+            && $bytes <= $H2->window
+            && $bytes <= $Stream->window
+            && $bytes <= $limit
+            && $bytes <= Decoder_HTTP2::DATA_BATCH - 9
+         ) {
+            $H2->window -= $bytes;
+            $Stream->window -= $bytes;
+            $frames .= Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $stream, $body);
+         }
+         else {
+            $Stream->backlog = $body;
+            $Stream->chunks = $chunks;
+            $Stream->chunk = 0;
+            // ! Start the flow-control clock at the moment bytes are parked.
+            //   drain() advances it on every real consumption; without this
+            //   stamp it would still read 0 here and the stall deadline would
+            //   treat a brand-new backlog as infinitely old.
+            $Stream->drained = time();
 
-         [$data, $done] = $H2->drain($Stream, $stream);
-         $frames .= $data;
+            [$data, $done] = $H2->drain($Stream, $stream);
+            $frames .= $data;
 
-         if ($done === false) {
-            $Stream->responded = true;
+            if ($done === false) {
+               $Stream->responded = true;
 
-            $raw = "{$outbox}{$frames}";
-            $length = strlen($raw);
-            return $raw;
+               $raw = "{$outbox}{$frames}";
+               $length = strlen($raw);
+               return $raw;
+            }
          }
       }
 
