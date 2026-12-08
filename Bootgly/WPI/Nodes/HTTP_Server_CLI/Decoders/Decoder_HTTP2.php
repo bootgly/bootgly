@@ -105,10 +105,12 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    //   cannot turn every one-byte WINDOW_UPDATE on a huge file into a full
    //   open/stat/seek/read/close cycle.
    protected const int FILE_QUANTUM = 4096;
-   // @ Decoded heads retain semantic strings, an associative field map and,
-   //   after dispatch, a synthesized raw-header representation. The logical
-   //   reservation deliberately overprices those bytes plus PHP container
-   //   overhead; it is a stable security budget, not an RSS estimator.
+   // @ Decoded heads retain semantic strings and an associative field map;
+   //   no raw-header block is kept (`Header->raw` is `''` on HTTP/2). The
+   //   factor stays 2 — fail-closed: `$Request->raw` still builds a copy of
+   //   the field lines whenever a handler reads it. The logical reservation
+   //   deliberately overprices those bytes plus PHP container overhead; it is
+   //   a stable security budget, not an RSS estimator.
    protected const int HEAD_LIST_FACTOR = 2;
    protected const int HEAD_FIELD_BYTES = 384;
    protected const int HEAD_BASE_BYTES = 1024;
@@ -1118,7 +1120,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          if (strspn($name, self::FIELD_NAME) !== strlen($name)) {
             return $this->reset($stream, Errors::Protocol);
          }
-         // ? Decoded values must not carry invalid CTLs into Header->raw
+         // ? Decoded values must not carry invalid CTLs into the field map
+         //   (nor into the field lines `$Request->raw` builds from it)
          if (strpbrk($value, self::FIELD_VALUE_CTLS) !== false) {
             return $this->reset($stream, Errors::Protocol);
          }

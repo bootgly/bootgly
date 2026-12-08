@@ -33,5 +33,8 @@ return new Suite(
       //   never-decoded Request reads an empty head instead of throwing
       '1.14-raw_carries_body',
       '1.15-fresh_head_defaults',
+      // # 1.4.13: an HTTP/2 head keeps its field lines through clone, build
+      //   and append; append() refuses a field no decoder would accept
+      '1.16-h2_head_edits',
    ]
 );

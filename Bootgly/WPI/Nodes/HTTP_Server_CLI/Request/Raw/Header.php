@@ -15,8 +15,10 @@ use function explode;
 use function implode;
 use function is_array;
 use function is_string;
+use function strcspn;
 use function strlen;
 use function strpos;
+use function strspn;
 use function strtolower;
 use function substr;
 use function trim;
@@ -41,7 +43,22 @@ class Header
 
 
    // * Config
-   // ... inherited
+   /**
+    * RFC 9110 §5.6.2 tchar set, lowercase — the alphabet of a field name
+    * once it is lowercased (RFC 9110 §5.1), checked with `strspn()`.
+    */
+   private const string TCHAR =
+      "!#$%&'*+-.^_`|~"
+      . '0123456789'
+      . 'abcdefghijklmnopqrstuvwxyz';
+   /**
+    * Raw C0 controls plus DEL — never valid in a field value (RFC 9110 §5.5);
+    * HTAB is excluded, as both request decoders exclude it.
+    */
+   private const string CTL =
+      "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0A\x0B\x0C\x0D\x0E\x0F"
+      . "\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F"
+      . "\x7F";
 
    // * Data
    // ! `final`: `Request::assume()` resets this via `unset()` on every reused
@@ -66,13 +83,17 @@ class Header
    //   readonly would pin the first request's head forever. External
    //   immutability is preserved by the asymmetric visibility.
    /**
-    * The raw header block — masked whole in a debug dump: it carries the
-    * credential fields too.
+    * The raw header block, as received — masked whole in a debug dump: it
+    * carries the credential fields too. An HTTP/2 head has none (HPACK
+    * carries no raw block): `''`.
     */
    #[Secret]
    public protected(set) string $raw = '';
 
    // * Metadata
+   /**
+    * The length of `raw` in bytes — `0` on HTTP/2, which keeps no raw block.
+    */
    public protected(set) null|int|false $length = 0;
    protected bool $built = false;
 
@@ -228,12 +249,23 @@ class Header
    }
 
    /**
-    * Append a field to the Request Header
+    * Append a field to the Request Header, unless one of that name is
+    * already there: `get()` and the Request's `headers` see it.
     *
-    * @param string $name Field name
+    * A field neither request decoder would accept is refused: a name that
+    * is not an RFC 9110 token, or a value carrying a control character
+    * other than HTAB (CR and LF included) — so an appended field can never
+    * add a line of its own to the Request's `raw`.
+    *
+    * The raw header block (`raw`) is left as it was, so the Request's `raw`
+    * shows the appended field on HTTP/2 only — HTTP/2 keeps no raw block and
+    * builds the Request's `raw` from the current fields.
+    *
+    * @param string $name Field name (any letter case)
     * @param string $value Field value
     *
-    * @return bool 
+    * @return bool Whether the field was appended: `false` when one of that
+    *   name is already there, or when the name or the value is invalid.
     */
    public function append (string $name, string $value): bool
    {
@@ -242,6 +274,15 @@ class Header
       }
 
       $key = strtolower($name);
+
+      // ? Not a field either decoder would accept
+      if (
+         $key === ''
+         || strspn($key, self::TCHAR) !== strlen($key)
+         || strcspn($value, self::CTL) !== strlen($value)
+      ) {
+         return false;
+      }
 
       if ( isSet($this->fields[$key]) ) {
          return false;
@@ -263,10 +304,12 @@ class Header
     * The parsed cookies are kept — and what a deferred snapshot was charged
     * for them with it — unless the field removed is `Cookie` itself: then
     * they are dropped, while their charge stays on the snapshot until it is
-    * cleaned (a later parse is charged on top). The raw
-    * header block is left as it was, and so is every value the Request
-    * already parsed from the field (its Bearer `token`, its Basic
-    * credentials).
+    * cleaned (a later parse is charged on top). The raw header block
+    * (`raw`) is left as it was, and so is every value the Request already
+    * parsed from the field (its Bearer `token`, its Basic credentials): the
+    * Request's `raw` still shows the field on HTTP/1, while on HTTP/2 —
+    * which keeps no raw block and builds the Request's `raw` from the
+    * current fields — it is absent.
     *
     * @param string $name Field name (any letter case)
     *
@@ -312,12 +355,21 @@ class Header
    }
 
    /**
-    * Build fields from the Request Header
+    * Build the field map from the raw header block (`raw`).
     *
-    * @return bool 
+    * A head with no raw block that is already built — an HTTP/2 head, whose
+    * fields were adopted — keeps its field map: there is nothing to parse it
+    * from.
+    *
+    * @return bool
     */
    public function build (): bool
    {
+      // ? No raw block to parse (an HTTP/2 head): keep the field map built
+      if ($this->raw === '' && $this->built) {
+         return true;
+      }
+
       $fields = [];
 
       foreach (explode("\r\n", $this->raw) as $field) {
