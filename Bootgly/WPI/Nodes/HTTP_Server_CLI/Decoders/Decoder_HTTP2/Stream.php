@@ -19,6 +19,7 @@ use function strlen;
 use Throwable;
 
 use Bootgly\WPI\Endpoints\Servers\Disconnecting;
+use Bootgly\WPI\Endpoints\Servers\Lifetime;
 use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers\Shares;
@@ -37,7 +38,7 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers\Shares;
  * starts at its default takes the typed-property fast path from its first
  * write. Only the object slots and the readonly `$id` start uninitialized.
  */
-final class Stream
+final class Stream implements Lifetime
 {
    // * Data
    // # Request head (from the HEADERS block pseudo-headers)
@@ -96,7 +97,12 @@ final class Stream
    // @ Long-lived local stream (e.g. SSE) — `drain()`/`pump()` never emit
    //   END_STREAM nor release the stream while set
    public bool $sustained = false;
-   private bool $closed = false;
+   /**
+    * Whether close() ran. It turns true once, before close() calls
+    * `Ownership::close()`, and never back: a stream nobody attached to gets
+    * no `Ownership` tombstone, and a late attach reads this flag instead.
+    */
+   public private(set) bool $closed = false;
    // @ Teardown owner of a sustained stream (e.g. the SSE resource) —
    //   notified exactly once by close(), on every release path (RST_STREAM,
    //   GOAWAY, connection teardown, graceful end)
@@ -133,6 +139,10 @@ final class Stream
 
       // ! Commit before callbacks: re-entrant close is a no-op and owners
       //   attached from a teardown callback observe closure immediately.
+      //   Also before Ownership::close(), which reads it (Lifetime): a
+      //   stream nobody attached to gets no tombstone only because the flag
+      //   already says it closed — a late attach reads it instead. Set
+      //   after, every stream would write the tombstone again.
       $this->closed = true;
 
       // ! Capture and clear the primary owner before invoking registry

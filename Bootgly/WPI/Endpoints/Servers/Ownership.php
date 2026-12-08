@@ -34,6 +34,12 @@ final class Ownership
     * while `close()` runs for every HTTP/2 stream and every connection, so the
     * common scope must not pay for bookkeeping it never uses.
     *
+    * A `Lifetime` scope (an HTTP/2 stream) that closes with no entry gets no
+    * entry at all: its own `closed` flag is its tombstone, and a late
+    * `attach()` writes the entry from it. Any other scope (a connection) and
+    * any scope that ever had an entry — every owner of it detached included —
+    * keeps the terminal tombstone `close()` writes.
+    *
     * @var null|WeakMap<object,array{
     *    closed:bool,
     *    Owners:null|SplObjectStorage<Disconnecting,true>,
@@ -50,6 +56,18 @@ final class Ownership
    {
       self::$Scopes ??= new WeakMap;
       $State = self::$Scopes[$Scope] ?? null;
+
+      // ! A Lifetime scope that closed with no entry was left without a
+      //   tombstone by close(): its own flag stands for it. Take the
+      //   tombstone from it now, so the branch below records this owner as
+      //   notified (and stores the entry) before disconnect() runs.
+      if ($State === null && $Scope instanceof Lifetime && $Scope->closed) {
+         $State = [
+            'closed' => true,
+            'Owners' => null,
+            'Notified' => null,
+         ];
+      }
 
       if (($State['closed'] ?? false) === true) {
          // ! Record terminal notification before invoking extension code.
@@ -156,16 +174,24 @@ final class Ownership
       self::$Scopes ??= new WeakMap;
       $State = self::$Scopes[$Scope] ?? null;
 
+      // ? A Lifetime scope with no entry — the common HTTP/2 stream, nothing
+      //   ever attached — already states its closure: no tombstone, and a
+      //   late attach() takes it from the flag. Strictly no entry: a scope
+      //   whose owners all detached keeps the tombstone written below.
+      if ($State === null && $Scope instanceof Lifetime && $Scope->closed) {
+         return;
+      }
+
       if (($State['closed'] ?? false) === true) {
          return;
       }
 
       $Owners = $State['Owners'] ?? null;
 
-      // ? Nothing ever attached — the common case for every HTTP/2 stream and
-      //   every connection. Only the terminal tombstone is required, so a late
-      //   attach still observes closure; both collections stay unallocated and
-      //   attach() creates the Notified map on demand.
+      // ? Nothing ever attached — the common case for every connection. Only
+      //   the terminal tombstone is required, so a late attach still observes
+      //   closure; both collections stay unallocated and attach() creates the
+      //   Notified map on demand.
       if ($Owners === null) {
          self::$Scopes[$Scope] = [
             'closed' => true,

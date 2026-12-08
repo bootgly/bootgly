@@ -17,8 +17,9 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2\Stream;
  * connection teardown, graceful end and the SSE resource — and any of them can
  * fire after another already did. Every collaborator the method touches is
  * separately idempotent (`Buffers::release()` early-returns at zero,
- * `Bodies::release()` saturates, `Ownership::close()` keeps a terminal
- * tombstone, and the primary owner is captured and cleared before any
+ * `Bodies::release()` saturates, `Ownership::close()` is terminal — a
+ * tombstone, or for a stream nobody attached to its own `closed` flag
+ * (`Lifetime`) — and the primary owner is captured and cleared before any
  * callback), so a plain second close on an untouched stream converges no matter
  * what — which is exactly why the guard's absence is invisible to 1.31 and to
  * every wire-level suite.
