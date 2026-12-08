@@ -559,6 +559,7 @@ return new Lint(
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Decoders/Decoder_HTTP2/Stream.php', reason: $writable, symbol: 'Stream::$deadline'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Decoders/Decoder_HTTP2/Stream.php', reason: $writable, symbol: 'Stream::$drained'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Decoders/Decoder_HTTP2/Stream.php', reason: $writable, symbol: 'Stream::$ended'),
+      new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Decoders/Decoder_HTTP2/Stream.php', reason: 'Metadata written by Decoder_HTTP2::admit(): Stream lives in Decoder_HTTP2/ and may not depend on Decoder_HTTP2.php, so no asymmetric visibility can admit that writer', symbol: 'Stream::$head'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Decoders/Decoder_HTTP2/Stream.php', reason: $writable, symbol: 'Stream::$length'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Decoders/Decoder_HTTP2/Stream.php', reason: $writable, symbol: 'Stream::$pending'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Decoders/Decoder_HTTP2/Stream.php', reason: $writable, symbol: 'Stream::$responded'),

@@ -48,8 +48,8 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
  * - an 8-octet response (one DATA frame) and a 20,000-octet one (two DATA
  *   frames), each sent whole: the ledger is back at its base;
  * - a 50,000-octet response sends 40,000 (three frames) and parks 10,000:
- *   the stream's tail token holds exactly `Buffers::weigh(10000)`, the
- *   ledger exactly that plus the open stream's head above its base, then is
+ *   the stream's one token holds exactly its head (`Stream::$head`) plus
+ *   `Buffers::weigh(10000)`, the ledger exactly that above its base, then is
  *   back at the base once a WINDOW_UPDATE drains the tail (one frame);
  * - a parked response the client resets (RST_STREAM, which draws no frame
  *   back): back at its base;
@@ -239,26 +239,28 @@ return new Test(
          // @ Parked tail, then drained by a WINDOW_UPDATE
          $sent = $Exchange($Open(7, '/parked'));
          $parked = $Ledger();
-         // ! The parked stream's own tokens: its outbound tail and its head
+         // ! The parked stream's one token: its head plus its outbound tail
          $Decoder = $Connection->decoded;
          $Stream = $Decoder instanceof Decoder_HTTP2 ? ($Decoder->Streams[7] ?? null) : null;
-         $tail = $Stream?->Buffers->retained;
-         $head = $Stream?->HeadBuffers->retained ?? 0;
+         $head = $Stream?->head ?? 0;
+         $token = $Stream?->Buffers->retained;
          $Stream = null;
          $drained = $Exchange(Frame::pack(HTTP2::FRAME_WINDOW_UPDATE, 0, 7, pack('N', 10000)));
          $afterDrain = $Ledger();
 
-         yield new Assertion(description: 'a parked stream holds exactly its tail weight plus its head above the base, released once drained')
+         yield new Assertion(description: 'a parked stream holds on its one token exactly its head plus its tail weight above the base, released once drained')
             ->expect([
                'sent' => $sent,
-               'tail' => $tail,
+               'head' => $head > 0,
+               'token' => $token,
                'parked' => [$parked[0] - $base[0], $parked[1] - $base[1]],
                'drained' => $drained,
                'after_drain' => $afterDrain,
             ])
             ->to->be([
                'sent' => ['data' => [7 => 40000], 'frames' => [7 => 3], 'ended' => [], 'other' => [7 => $headers], 'kept' => 0],
-               'tail' => Buffers::weigh(10000),
+               'head' => true,
+               'token' => Buffers::weigh(10000) + $head,
                'parked' => [Buffers::weigh(10000) + $head, Buffers::weigh(10000) + $head],
                'drained' => ['data' => [7 => 10000], 'frames' => [7 => 1], 'ended' => [7], 'other' => [], 'kept' => 0],
                'after_drain' => $base,

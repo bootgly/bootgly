@@ -158,7 +158,10 @@ final class Buffers
             return false;
          }
 
-         if ($growth > $this->limit($limit) - self::$held[$share]) {
+         // ? `Shares::Transport` (value 0) is capped by the whole budget,
+         //   which the line above already tests: its share never exceeds
+         //   the total (`held[s] <= total`), so only another share is checked
+         if ($share !== 0 && $growth > $this->limit($limit) - self::$held[$share]) {
             return false;
          }
       }

@@ -9,6 +9,9 @@
  */
 
 
+use Random\Engine\Mt19937;
+use Random\Randomizer;
+
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
@@ -26,7 +29,9 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers\Shares;
  * Inbound at most half, Resident at most a quarter, so Transport always keeps
  * a quarter. `weigh()` never prices a page-sized string a class below what it
  * spends, `reset()` opens a new generation, and `start()` fits the budget
- * under `memory_limit`.
+ * under `memory_limit`. No share ever holds more than the total (h), which is
+ * why `reserve()` tests Transport — capped by the whole budget — against the
+ * total alone.
  */
 return new Test(
    description: 'H-HSC-3: worker ledger shares, footprint weigh, epoch and memory_limit fit',
@@ -330,6 +335,89 @@ return new Test(
             description: '(g) start() calls Buffers::fit() once, after loading() and before booting()'
          )
             ->expect($order, Op::Identical, ['loading', 'fit', 'booting'])
+            ->assert();
+
+         // # (h) No share ever holds more than the total — the invariant that
+         //   lets `reserve()` skip the share cap for Transport, whose cap is
+         //   the budget the total is already tested against. A seeded mix of
+         //   growing, shrinking and refused reserves, releases, budget cuts
+         //   below what is live and `reset()` epoch bumps; every reserve's
+         //   answer is held against the rule with BOTH caps tested for every
+         //   share.
+         foreach ($Tokens as $Token) {
+            $Token->release();
+         }
+         $Stamp = new ReflectionProperty(Buffers::class, 'stamp');
+         $Mixed = [];
+         foreach ([Shares::Transport, Shares::Inbound, Shares::Resident] as $Share) {
+            $Mixed[] = $Tokens[] = new Buffers($Share);
+            $Mixed[] = $Tokens[] = new Buffers($Share);
+         }
+         $budgets = [8_388_608, 4_194_304, 1_048_576, 65_536, 0];
+         $violations = [];
+         $disagreements = [];
+         $refused = [0, 0, 0];
+         // ! A private seeded engine: the worker's global RNG is left alone
+         $Random = new Randomizer(new Mt19937(1717));
+         for ($step = 0; $step < 3_000; $step++) {
+            $roll = $Random->getInt(0, 99);
+            $Token = $Mixed[$Random->getInt(0, count($Mixed) - 1)];
+
+            if ($roll < 70) {
+               // @ Reserve: the reference answer, read before the call
+               $bytes = $Random->getInt(0, 3) === 0
+                  ? $Random->getInt(0, 4_000)
+                  : $Random->getInt(0, 3_000_000);
+               $limit = max(0, TCP_Server_CLI::$maxWorkerPendingBytes);
+               $current = $Stamp->getValue($Token) === $Epoch->getValue() ? $Token->retained : 0;
+               $growth = $bytes - $current;
+               $cap = match ($Token->Share) {
+                  Shares::Transport => $limit,
+                  Shares::Inbound => intdiv($limit, 2),
+                  Shares::Resident => intdiv($limit, 4),
+               };
+               $expected = $growth <= 0 || (
+                  $growth <= $limit - $Total->getValue()
+                  && $growth <= $cap - $Held->getValue()[$Token->Share->value]
+               );
+               $answer = $Token->reserve($bytes);
+               if ($answer !== $expected) {
+                  $disagreements[] = [$step, $Token->Share->name, $bytes, $answer];
+               }
+               if ($answer === false) {
+                  $refused[$Token->Share->value]++;
+               }
+            }
+            else if ($roll < 88) {
+               $Token->release();
+            }
+            else if ($roll < 98) {
+               TCP_Server_CLI::$maxWorkerPendingBytes = $budgets[$Random->getInt(0, count($budgets) - 1)];
+            }
+            else {
+               Buffers::reset();
+            }
+
+            $total = $Total->getValue();
+            foreach ($Held->getValue() as $share => $held) {
+               if ($held > $total || $held < 0) {
+                  $violations[] = [$step, $share, $held, $total];
+               }
+            }
+         }
+
+         yield new Assertion(
+            description: '(h) held[s] <= total after every mixed op, and every reserve answers as both caps rule'
+         )
+            ->expect(
+               [
+                  $violations,
+                  $disagreements,
+                  $refused[0] > 0 && $refused[1] > 0 && $refused[2] > 0,
+               ],
+               Op::Identical,
+               [[], [], true]
+            )
             ->assert();
       }
       finally {

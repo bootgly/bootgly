@@ -35,8 +35,10 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 /**
  * The exact bytes an HTTP/2 request head reserves while its stream is open.
  *
- * `Decoder_HTTP2::resolve()` charges every admitted head to its stream's
- * `HeadBuffers` token before the stream adopts it: the decoded list priced
+ * `Decoder_HTTP2::resolve()` charges every admitted head to its stream's one
+ * `Buffers` token before the stream adopts it, and records that price in
+ * `Stream::$head` (the token holds nothing else until a response tail is
+ * parked): the decoded list priced
  * at `2 × Σ(name + value + 32)` plus `1024 + 384` per field (`price()`) — a
  * stable security budget, not an RSS estimate. A refactor of `resolve()` or
  * of the decoder must not move that number. Pinned over a real connection on
@@ -57,7 +59,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
  * back.
  */
 return new Test(
-   description: 'HTTP/2 resolve(): a request head reserves its exact price on the stream head token',
+   description: 'HTTP/2 resolve(): a request head reserves its exact price on the stream token',
    test: new Assertions(Case: function (): Generator {
       // ! Statics this case writes — directly or through the encoder
       $OldDecoder = TCP_Server_CLI::$Decoder;
@@ -164,19 +166,19 @@ return new Test(
          $HPACKReserved = -1;
          if ($Decoder instanceof Decoder_HTTP2) {
             foreach ($Decoder->Streams as $stream => $Stream) {
-               $heads[$stream] = $Stream->HeadBuffers->retained;
+               $heads[$stream] = [$Stream->head, $Stream->Buffers->retained];
             }
             $HPACKReserved = $Decoder->HPACKBuffers->retained;
          }
 
          yield new Assertion(
-            description: 'each open stream holds the exact price of its decoded head, whatever its wire form'
+            description: 'each open stream records and holds the exact price of its decoded head, whatever its wire form'
          )
             ->expect($heads, Op::Identical, [
-               1 => 2_908,
-               3 => 5_786,
-               5 => 6_432,
-               7 => 2_908,
+               1 => [2_908, 2_908],
+               3 => [5_786, 5_786],
+               5 => [6_432, 6_432],
+               7 => [2_908, 2_908],
             ])
             ->assert();
 

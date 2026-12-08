@@ -45,15 +45,15 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
  *
  * - (a) every property of a directly constructed stream: the constructor
  *   inputs where they land (`id`, `window`, `supply`, `Bodies`, `deadline`),
- *   every other one at its start value, and two distinct, empty Transport
- *   `Buffers` tokens of the current ledger generation (`HeadBuffers` and
- *   `Buffers`); the deadline defaults to 0; no declared property is left
- *   uninitialized;
+ *   every other one at its start value — `head` 0 — and one empty Transport
+ *   `Buffers` token of the current ledger generation, its own; the deadline
+ *   defaults to 0; no declared property is left uninitialized;
  * - (b) the stream `resolve()` opens for a HEADERS without END_STREAM, over a
  *   real connection on a socket pair: the peer's SETTINGS_INITIAL_WINDOW_SIZE
  *   as its send window, the decoder's own as its receive window, the
  *   decoder's `Bodies`, a deadline `maxRequestWallTime` ahead, the decoded
- *   head adopted and every other field still at its start value;
+ *   head adopted, its admitted price in `head` and held by its one token,
+ *   and every other field still at its start value;
  * - (c) `id` is readonly: neither code outside the class nor the class's own
  *   scope can write it a second time.
  */
@@ -79,15 +79,14 @@ return new Test(
             'fields' => $Stream->fields,
             'body' => $Stream->body,
             'Bodies' => $Stream->Bodies === $Bodies,
-            'HeadBuffers' => $Token($Stream->HeadBuffers),
             'id' => $Stream->id,
+            'head' => $Stream->head,
             'deadline' => $Stream->deadline,
             'window' => $Stream->window,
             'supply' => $Stream->supply,
             'pending' => $Stream->pending,
             'backlog' => $Stream->backlog,
             'Buffers' => $Token($Stream->Buffers),
-            'distinct' => $Stream->Buffers !== $Stream->HeadBuffers,
             'drained' => $Stream->drained,
             'chunks' => $Stream->chunks,
             'chunk' => $Stream->chunk,
@@ -117,14 +116,13 @@ return new Test(
       $Defaulted = new Stream(9, 1, 1, $Bodies);
 
       yield new Assertion(
-         description: '(a) a constructed stream holds its inputs, every start value and two distinct empty Transport tokens'
+         description: '(a) a constructed stream holds its inputs, every start value and one empty Transport token of its own'
       )
          ->expect([
             'shape' => $Shape($Direct, $Bodies),
             'uninitialized' => $Uninitialized($Direct),
             'default_deadline' => $Defaulted->deadline,
-            'own_tokens' => $Defaulted->HeadBuffers !== $Direct->HeadBuffers
-               && $Defaulted->Buffers !== $Direct->Buffers,
+            'own_token' => $Defaulted->Buffers !== $Direct->Buffers,
          ], Op::Identical, [
             'shape' => [
                'method' => '',
@@ -134,15 +132,14 @@ return new Test(
                'fields' => [],
                'body' => '',
                'Bodies' => true,
-               'HeadBuffers' => $Transport,
                'id' => 7,
+               'head' => 0,
                'deadline' => 33,
                'window' => 1_111,
                'supply' => 2_222,
                'pending' => 0,
                'backlog' => '',
                'Buffers' => $Transport,
-               'distinct' => true,
                'drained' => 0,
                'chunks' => [],
                'chunk' => 0,
@@ -155,7 +152,7 @@ return new Test(
             ],
             'uninitialized' => [],
             'default_deadline' => 0,
-            'own_tokens' => true,
+            'own_token' => true,
          ])
          ->assert();
 
@@ -265,8 +262,10 @@ return new Test(
             // ! The deadline is a clock reading: pin its window, not its value
             $resolved['deadline'] = $Opened->deadline >= $before + 300 * 1_000_000_000
                && $Opened->deadline <= $after + 300 * 1_000_000_000;
-            // ! The head reservation is pinned exactly by its own spec (1.110)
-            $resolved['HeadBuffers']['retained'] = $Opened->HeadBuffers->retained > 0;
+            // ! The head price is pinned exactly by its own spec (1.110): here
+            //   it is recorded and is all the one token holds before a response
+            $resolved['head'] = $Opened->head > 0;
+            $resolved['Buffers']['retained'] = $Opened->Buffers->retained === $Opened->head;
             $resolved['local'] = $Opened->supply === $Decoder->Local->window;
          }
 
@@ -286,15 +285,14 @@ return new Test(
                ],
                'body' => '',
                'Bodies' => true,
-               'HeadBuffers' => ['share' => Shares::Transport, 'retained' => true, 'current' => true],
                'id' => 1,
+               'head' => true,
                'deadline' => true,
                'window' => 12_345,
                'supply' => $Decoder instanceof Decoder_HTTP2 ? $Decoder->Local->window : -1,
                'pending' => 0,
                'backlog' => '',
-               'Buffers' => $Transport,
-               'distinct' => true,
+               'Buffers' => ['share' => Shares::Transport, 'retained' => true, 'current' => true],
                'drained' => 0,
                'chunks' => [],
                'chunk' => 0,
@@ -313,7 +311,7 @@ return new Test(
          $Connection = null;
 
          yield new Assertion(
-            description: '(b) closing the connection returns the stream reservations to the ledger'
+            description: '(b) closing the connection returns the stream reservation to the ledger'
          )
             ->expect(TCP_Server_CLI::$pendingBytes - $entered, Op::Identical, 0)
             ->assert();
