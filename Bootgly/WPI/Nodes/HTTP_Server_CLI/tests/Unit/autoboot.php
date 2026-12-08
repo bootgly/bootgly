@@ -232,5 +232,8 @@ return new Suite(
       // # 1.4.12: an HTTP/2 stream holds one ledger token — its head price
       //   plus its outbound tail — through resolve, park, drain and close
       '1.119-http2_stream_one_ledger_token',
+      // # 1.4.12: every spelling of the root (a query string, an empty
+      //   query, extra slashes) reaches the root route, path '/'
+      '1.125-router_root_spellings',
    ]
 );
