@@ -225,6 +225,10 @@ return new Suite(
       //   a window or the frame size parks it (the batch bound: HTTP2 7.4);
       //   sustained and refused streams keep their state
       '1.117-http2_one_frame_lane',
+      // # 1.4.12: a fresh Request, Header and Body hold their exact start
+      //   values with no constructor write; a Header no decoder defined
+      //   reads raw "" and length 0
+      '1.118-request_fresh_state',
       // # 1.4.12: every spelling of the root (a query string, an empty
       //   query, extra slashes) reaches the root route, path '/'
       '1.125-router_root_spellings',
