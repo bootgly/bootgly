@@ -62,10 +62,10 @@ class Header
     * credential fields too.
     */
    #[Secret]
-   public protected(set) string $raw;
+   public protected(set) string $raw = '';
 
    // * Metadata
-   public protected(set) null|int|false $length;
+   public protected(set) null|int|false $length = 0;
    protected bool $built;
 
 
@@ -326,7 +326,7 @@ class Header
    {
       $fields = [];
 
-      foreach (explode("\r\n", $this->raw ?? '') as $field) {
+      foreach (explode("\r\n", $this->raw) as $field) {
          if ($field === '') {
             continue;
          }

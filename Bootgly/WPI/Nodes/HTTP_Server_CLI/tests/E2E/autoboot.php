@@ -432,6 +432,8 @@ return new Suite(
          '4.20-request_compliance-early_reject_lingering',
          '1.20.13-request_as_response-content-streaming-chunked_edges',
          '4.21-request_compliance-reject_behind_close_drain',
+         // Request->raw read before input carries the body (1.4.11 — appended last)
+         '1.04.1-request_as_response-raw-body',
       ],
       'Response/' => [
          '1.1-respond_with_a_simple_hello_world',

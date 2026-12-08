@@ -29,5 +29,9 @@ return new Suite(
       '1.12-basic_trace_redaction',
       // # 1.4.0: Exchange::finish() keeps the 1.3 Response forms beside the status code
       '1.13-exchange_finish_forms',
+      // # 1.4.11: Request->raw carries the body before input is read; a
+      //   never-decoded Request reads an empty head instead of throwing
+      '1.14-raw_carries_body',
+      '1.15-fresh_head_defaults',
    ]
 );
