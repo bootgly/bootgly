@@ -29,6 +29,8 @@ return new Suite(
       '2.7-hpack_huffman_oracle',
       '2.8-hpack_integers',
       '2.9-hpack_dynamic_table',
-      '2.10-hpack_never_indexed'
+      '2.10-hpack_never_indexed',
+      // # 1.5.0: the header-list octets the decode reports (HPACK::$total)
+      '2.11-hpack_list_total'
    ]
 );

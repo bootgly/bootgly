@@ -998,6 +998,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       if ($fields === null) {
          return $this->fail($Package, Errors::Compression, 'header block decode failed');
       }
+      // ! The list's octets, summed by the decode itself (for `price()`)
+      $list = $this->HPACK->total;
 
       // ? Self-dependent priority on the HEADERS is a stream error (§5.3.1)
       if ($this->circular) {
@@ -1211,7 +1213,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       // ! Persistent decoded heads share both the per-connection transport
       //   ceiling and the worker-wide Buffers authority. Charge BEFORE the
       //   Stream adopts the map so pressure cannot create untracked owners.
-      $head = $this->price($fields);
+      $head = $this->price($list, count($fields));
       if ($head === null) {
          return $this->fail(
             $Package,
@@ -2046,24 +2048,15 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    /**
     * Price a decoded list plus persistent string/map/raw container overhead.
     *
-    * @param array<int, array{0: string, 1: string}> $fields
+    * @param int $list The list's octets, Σ(name + value + 32) — `HPACK::$total`.
+    * @param int $count Its field count.
     */
-   protected function price (array $fields): null|int
+   protected function price (int $list, int $count): null|int
    {
-      $list = 0;
-      foreach ($fields as [$name, $value]) {
-         $entry = strlen($name) + strlen($value) + 32;
-         if ($entry > PHP_INT_MAX - $list) {
-            return null;
-         }
-         $list += $entry;
-      }
-
       if ($list > intdiv(PHP_INT_MAX, self::HEAD_LIST_FACTOR)) {
          return null;
       }
       $semantic = $list * self::HEAD_LIST_FACTOR;
-      $count = count($fields);
       if (
          $count > intdiv(
             PHP_INT_MAX - self::HEAD_BASE_BYTES,

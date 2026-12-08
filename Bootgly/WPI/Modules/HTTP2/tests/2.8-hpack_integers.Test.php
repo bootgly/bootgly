@@ -84,7 +84,9 @@ return new Test(
 
       // @ Indexed fields (7-bit prefix) across the single/multi-octet boundary
       $indexed = [
-         // # Single octet: 62 (newest) and 126 (largest below the 127 mask)
+         // # Single octet: 61 (the last static entry, beside a full dynamic
+         //   table), 62 (newest) and 126 (largest below the 127 mask)
+         ["\xbd", 61, ['www-authenticate', '']],
          ["\xbe", 62, ['h193', 'v193']],
          ["\xfe", 126, ['h129', 'v129']],
          // # Two octets: 127 = mask + 0, 128, 254
