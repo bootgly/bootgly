@@ -756,7 +756,8 @@ return new Test(
          $HPACKLimit = 4096;
          $HPACKCapacity = 2 * $HPACKLimit
             + intdiv($HPACKLimit, 32) * 384
-            + 1024;
+            + 1024
+            + 512;
          TCP_Server_CLI::$maxPendingBytes = $HPACKCapacity
             + $fragmentCharge
             + $fragmentBytes

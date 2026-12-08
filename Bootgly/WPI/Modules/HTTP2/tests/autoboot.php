@@ -33,6 +33,8 @@ return new Suite(
       // # 1.5.0: the header-list octets the decode reports (HPACK::$total)
       '2.11-hpack_list_total',
       // # 1.5.0: the byte-wide Huffman table, its emit column copied once per process
-      '2.12-hpack_huffman_table'
+      '2.12-hpack_huffman_table',
+      // # 1.5.0: a repeated Huffman `:path` without indexing answered from a one-slot memo
+      '2.13-hpack_path_memo'
    ]
 );

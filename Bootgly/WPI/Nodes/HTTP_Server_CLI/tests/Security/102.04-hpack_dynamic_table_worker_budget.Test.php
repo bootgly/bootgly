@@ -77,7 +77,7 @@ if (! class_exists('HTTPServerCLIM1HPACKConnection', false)) {
 $Probe = new class {
    public string $error = '';
    public int $workerAllowance = 7680;
-   public int $capacityCharge = 58368;
+   public int $capacityCharge = 58880;
    public int $entriesPerTable = 128;
    public int $bytesPerTable = 4096;
    public int $baseline = -1;

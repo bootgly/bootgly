@@ -119,6 +119,11 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    protected const int HPACK_LIST_FACTOR = 2;
    protected const int HPACK_ENTRY_BYTES = 384;
    protected const int HPACK_BASE_BYTES = 1024;
+   // @ HPACK's one-slot `:path` memo retains two more strings for the
+   //   connection's life: at most 126 Huffman octets and the 201 characters
+   //   they decode to (5-bit shortest code) — 160 + 256 bytes in PHP's
+   //   allocator bins.
+   protected const int HPACK_MEMO_BYTES = 512;
    protected const int NANOSECOND = 1_000_000_000;
 
    // @ Connection-specific fields forbidden in HTTP/2 requests (RFC 9113 §8.2.2)
@@ -1974,7 +1979,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       return $this->permit($Stream->HeadBuffers, $bytes);
    }
 
-   /** Conservatively price one connection's advertised HPACK table capacity. */
+   /** Conservatively price one connection's advertised HPACK table capacity and its `:path` memo. */
    protected static function estimate (int $limit): int
    {
       $table = max(0, $limit);
@@ -1985,13 +1990,14 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $entries = intdiv($table, 32);
       if (
          $entries > intdiv(
-            PHP_INT_MAX - self::HPACK_BASE_BYTES,
+            PHP_INT_MAX - self::HPACK_BASE_BYTES - self::HPACK_MEMO_BYTES,
             self::HPACK_ENTRY_BYTES
          )
       ) {
          return PHP_INT_MAX;
       }
       $containers = self::HPACK_BASE_BYTES
+         + self::HPACK_MEMO_BYTES
          + $entries * self::HPACK_ENTRY_BYTES;
       if ($strings > PHP_INT_MAX - $containers) {
          return PHP_INT_MAX;

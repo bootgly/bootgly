@@ -16,6 +16,7 @@ use function count;
 use function ord;
 use function strlen;
 use function substr;
+use function substr_compare;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
@@ -35,7 +36,13 @@ use Bootgly\WPI\Modules\HTTP2\HPACK\Huffman;
  *
  * One instance per connection carries the request-decoding dynamic table.
  * Its entries are decoded header fields — `Authorization`, `Cookie` and
- * `Set-Cookie` values among them — so a debug dump masks the table.
+ * `Set-Cookie` values among them — so a debug dump masks the table. It also
+ * keeps the last `:path` it decoded from a Huffman literal without indexing
+ * (a path may carry a token), masked the same way. A repeat of that literal
+ * skips its decode, so a party that shares the connection (an intermediary
+ * multiplexing users) can time whether its `:path` equals the previous one —
+ * confirm a whole guessed value, never search it. An encoder sends a
+ * sensitive path never-indexed (RFC 7541 §7.1.3), which the memo never keeps.
  */
 class HPACK
 {
@@ -207,6 +214,12 @@ class HPACK
    protected int $size;
    // # Absolute insertion counter (newest entry id)
    protected int $inserted;
+   // # One-slot `:path` memo: the Huffman octets of the last `:path` literal
+   //   without indexing and their decoded value
+   #[Secret]
+   protected string $coded;
+   #[Secret]
+   protected string $plain;
 
 
    public function __construct (int $limit = 4096)
@@ -222,6 +235,8 @@ class HPACK
       $this->maximum = $limit;
       $this->size = 0;
       $this->inserted = 0;
+      $this->coded = '';
+      $this->plain = '';
    }
 
    /**
@@ -229,8 +244,9 @@ class HPACK
     *
     * Integers that fit their prefix — every index and length of an
     * ordinary request — are read inline; a table entry is returned as the
-    * very pair the table holds, never copied. The list total is left in
-    * `$total`.
+    * very pair the table holds, never copied. A `:path` literal without
+    * indexing whose Huffman octets repeat the memoized ones is answered
+    * from a one-slot memo (`recall()`). The list total is left in `$total`.
     *
     * @param string $block Concatenated HEADERS(+CONTINUATION) fragments.
     * @param int $max Decoded header-list octet cap (name + value + 32 each).
@@ -303,7 +319,11 @@ class HPACK
             if ($name === null) {
                return null;
             }
-            $value = self::extract($block, $length, $offset);
+            // @ A `:path` without indexing goes through the memo; never a
+            //   never-indexed field (0x10-0x1f) nor one the table keeps
+            $value = $byte < 0x10 && $name === ':path'
+               ? $this->recall($block, $length, $offset)
+               : self::extract($block, $length, $offset);
             if ($value === null) {
                return null;
             }
@@ -464,6 +484,60 @@ class HPACK
 
       // :
       return $value;
+   }
+
+   /**
+    * Decode a `:path` literal without indexing like `extract()`, through the
+    * one-slot memo: Huffman octets that repeat the memoized ones return the
+    * memoized value without decoding; any other Huffman literal under 127
+    * octets is decoded and replaces the memo. Raw and longer literals go to
+    * `extract()` and leave the memo as it is.
+    *
+    * A hit skips the Huffman decode, so its cost tells whether the octets
+    * equal the previous `:path`'s: whole-value equality only, and only for
+    * the last path decoded without indexing on this connection. A
+    * never-indexed `:path` (0x10-0x1f) never reaches this method.
+    *
+    * @return null|string `null` on truncation or invalid Huffman coding.
+    */
+   protected function recall (string $block, int $length, int &$offset): null|string
+   {
+      // ? Truncated length octet
+      if ($offset >= $length) {
+         return null;
+      }
+
+      // ?: Raw, or a length past the 7-bit prefix: no memo
+      $first = ord($block[$offset]);
+      if ($first < 0x80 || $first === 0xff) {
+         return self::extract($block, $length, $offset);
+      }
+
+      // ? Truncated payload
+      $size = $first & 0x7f;
+      $start = $offset + 1;
+      if ($start + $size > $length) {
+         return null;
+      }
+
+      // ?: The memoized octets again
+      if ($size === strlen($this->coded) && substr_compare($block, $this->coded, $start, $size) === 0) {
+         $offset = $start + $size;
+         return $this->plain;
+      }
+
+      // @ Decode and memoize
+      $coded = substr($block, $start, $size);
+      $plain = Huffman::decode($coded);
+      if ($plain === null) {
+         return null;
+      }
+      $offset = $start + $size;
+      $this->coded = $coded;
+      $this->plain = $plain;
+
+      // :
+      return $plain;
    }
 
    /**
