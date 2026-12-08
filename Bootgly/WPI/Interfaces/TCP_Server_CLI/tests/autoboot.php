@@ -108,5 +108,6 @@ return new Suite(
       '1.57-gathered-dead-connection',
       '1.58-gathered-encoder-length',
       '1.59-gathered-unwound-read',
+      '1.60-gathered-doomed-write',
    ]
 );

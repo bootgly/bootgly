@@ -93,6 +93,14 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    private const int GATHER = 65_536;
    private const int GATHER_NS = 1_000_000;
+   /**
+    * `Buffers::weigh(GATHER)`: the most the held bytes and a response
+    * joining them can weigh, since the gather never passes `GATHER` and the
+    * weight grows with the length. While both pending caps have this much
+    * room, every response the gather may hold fits them, and none is
+    * weighed. A spec pins the value.
+    */
+   private const int GATHER_WEIGHT = 72_316;
 
    // * Data
    // ? Lazy: constructed on first read only. The transport hot path logs
@@ -801,6 +809,10 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     * connection closes first. A response that would take the gather past
     * `GATHER` bytes, or past `GATHER_NS` nanoseconds since its first byte
     * was held, is written at once, behind what is held (see `writing()`).
+    * So is one that a write making no progress could not leave pending —
+    * past `TCP_Server_CLI::$maxPendingBytes` or the worker budget, as
+    * `defer()` admits it: its refusal closes the connection at once, and the
+    * read stops before it decodes the requests after it.
     *
     * @param resource $Socket
     * @param int<0,max>|null $length The bytes of the encoded response to
@@ -849,17 +861,40 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                || (int) hrtime(true) - $this->gatheredNS < self::GATHER_NS
             )
          ) {
-            if ($this->gathered === '') {
-               $this->gatheredNS = (int) hrtime(true);
+            // ! Only bytes a stalled peer could still leave pending join: a
+            //   response the caps would refuse is written now, and its
+            //   refusal closes the connection before the read decodes on.
+            //   Both caps with room for a whole gather admit it at once.
+            if (
+               Server::$maxPendingBytes >= self::GATHER_WEIGHT
+               && Server::$maxWorkerPendingBytes - Server::$pendingBytes >= self::GATHER_WEIGHT
+            ) {
+               $admitted = true;
             }
-            $this->gathered .= $buffer;
-            // ! Always-on, per response: the `expire()` activity signal, and
-            //   the mark of an answered connection (`writes === 0` is the
-            //   HTTP/2 prior-knowledge sniff and the shed filter).
-            $this->Connection->writes++;
+            else {
+               // ! What `defer()` would reserve for the held bytes and this
+               //   response if a write of them made no progress: with nothing
+               //   owed and the carry moved into this read's input, nothing
+               //   else is measured, and nothing is reserved yet
+               $wanted = Buffers::weigh(strlen($this->gathered) + $available);
+               $admitted = $wanted <= max(0, Server::$maxPendingBytes)
+                  && $wanted <= $this->Buffers->available;
+            }
 
-            // :
-            return true;
+            // ?
+            if ($admitted) {
+               if ($this->gathered === '') {
+                  $this->gatheredNS = (int) hrtime(true);
+               }
+               $this->gathered .= $buffer;
+               // ! Always-on, per response: the `expire()` activity signal,
+               //   and the mark of an answered connection (`writes === 0` is
+               //   the HTTP/2 prior-knowledge sniff and the shed filter).
+               $this->Connection->writes++;
+
+               // :
+               return true;
+            }
          }
       }
 

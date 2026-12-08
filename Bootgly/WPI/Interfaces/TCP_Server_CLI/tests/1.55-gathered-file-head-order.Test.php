@@ -175,7 +175,7 @@ return new Test(
          // # A file response the ordered writer refuses to admit
          $ceiling = TCPServer::$maxPendingBytes;
          try {
-            TCPServer::$maxPendingBytes = 1;
+            TCPServer::$maxPendingBytes = Buffers::weigh(2);
             $Connection = $Bench->connect('REQ1REQ2REQ3');
             $Socket = $Connection->Socket;
             Responder::$Hooks[2] = static function (Packages $Package) use ($record): string {
