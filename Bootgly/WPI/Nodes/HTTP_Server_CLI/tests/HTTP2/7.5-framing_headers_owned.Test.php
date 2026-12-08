@@ -37,6 +37,10 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\tests\HTTP2\Client;
  *   (`x-framing-preset: live`).
  * - Stream 9 removes the presets (`/framing-restore`): it and stream 11 are
  *   served without them (no `x-framing-preset`).
+ * - Streams 13 (GET) and 15 (HEAD): `/framing-length` supplies
+ *   Content-Length alone (prepare, set, append, queue; no Transfer-Encoding)
+ *   — the one shape where only the Content-Length framing bit is set, which
+ *   the encoder must still own.
  * - No frame on any stream after its END_STREAM — none an exchange skipped,
  *   none in the 0.3 s after the last one: no DATA after the HEAD response.
  */
@@ -133,6 +137,8 @@ return new Test(
       $preset = $Exchange($Client, 7, 'GET', '/framing-preset');
       $restore = $Exchange($Client, 9, 'GET', '/framing-restore');
       $after = $Exchange($Client, 11, 'GET', '/framing-after');
+      $length = $Exchange($Client, 13, 'GET', '/framing-length');
+      $lengthHead = $Exchange($Client, 15, 'HEAD', '/framing-length');
 
       // @@ Then anything still in flight on a stream, until 0.3 s of silence
       while (($frame = $Client->frame(0.3)) !== null) {
@@ -219,6 +225,32 @@ return new Test(
                'body' => $echo,
                'data' => 1,
                'end' => 'DATA'
+            ]
+         ])
+         ->assert();
+
+      yield new Assertion(
+         description: 'Content-Length alone (no Transfer-Encoding sourced), GET and HEAD /framing-length → one content-length: 3, no transfer-encoding; DATA END_STREAM on the GET, END_STREAM on the HEAD\'s HEADERS',
+      )
+         ->expect([$length, $lengthHead])
+         ->to->be([
+            [
+               'content-length' => ['3'],
+               'transfer-encoding' => [],
+               'control' => ['preserved'],
+               'preset' => [],
+               'body' => 'abc',
+               'data' => 1,
+               'end' => 'DATA'
+            ],
+            [
+               'content-length' => ['3'],
+               'transfer-encoding' => [],
+               'control' => ['preserved'],
+               'preset' => [],
+               'body' => '',
+               'data' => 0,
+               'end' => 'HEADERS'
             ]
          ])
          ->assert();

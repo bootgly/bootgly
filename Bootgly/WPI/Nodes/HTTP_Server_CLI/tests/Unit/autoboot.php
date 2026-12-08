@@ -220,6 +220,11 @@ return new Suite(
       // # 1.5.0: a stream that ends with its HEADERS never moves the
       //   request-deadline timer an incomplete stream armed
       '1.116-http2_bodyless_streams_keep_deadline_timer',
+      // # 1.5.0: a body within both send windows and the peer frame size is
+      //   one unparked DATA frame that debits both windows; one octet past
+      //   a window or the frame size parks it (the batch bound: HTTP2 7.4);
+      //   sustained and refused streams keep their state
+      '1.117-http2_one_frame_lane',
       // # 1.4.12: every spelling of the root (a query string, an empty
       //   query, extra slashes) reaches the root route, path '/'
       '1.125-router_root_spellings',
