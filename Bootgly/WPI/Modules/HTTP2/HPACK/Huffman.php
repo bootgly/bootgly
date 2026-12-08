@@ -11,19 +11,20 @@
 namespace Bootgly\WPI\Modules\HTTP2\HPACK;
 
 
-use function chr;
 use function ord;
 use function strlen;
+
+use Bootgly\WPI\Modules\HTTP2\HPACK\Huffman\Table;
 
 
 /**
  * HPACK Huffman decoder (RFC 7541 §5.2 + Appendix B).
  *
  * `CODES`/`LENGTHS` are transcribed from RFC 7541 Appendix B (symbols 0..255
- * plus EOS at index 256). Decoding walks a nibble-indexed state table built
- * once per process from those constants: 2 lookups per input byte, no
- * per-bit branching. Encoding is intentionally absent — Bootgly emits
- * HPACK string literals in raw form (context-free, cacheable blocks).
+ * plus EOS at index 256). Decoding walks `Huffman\Table`, generated from
+ * those constants: one transition per input octet, no per-bit branching.
+ * Encoding is intentionally absent — Bootgly emits HPACK string literals in
+ * raw form (context-free, cacheable blocks).
  */
 final class Huffman
 {
@@ -79,13 +80,9 @@ final class Huffman
    ];
 
    // * Metadata
-   // # Nibble state machine (built once per process from CODES/LENGTHS)
-   /** @var array<int, int> next state per (state * 16 + nibble); -1 = invalid */
-   private static array $next = [];
-   /** @var array<int, string> symbols emitted per (state * 16 + nibble) */
+   // # Emit table, separated once per process from the opcache-immutable `Table::EMIT`
+   /** @var array<int, string> */
    private static array $emit = [];
-   /** @var array<int, bool> valid end-of-input states (all-ones path, depth < 8) */
-   private static array $accept = [];
 
 
    /**
@@ -95,32 +92,25 @@ final class Huffman
     */
    public static function decode (string $input): null|string
    {
-      // ?!
-      if (self::$next === []) {
-         self::build();
+      // ?! The emit column, copied once per process: the JIT reads the copy
+      //    faster than opcache's immutable `Table::EMIT`. The self-assignment
+      //    is what separates it — never a no-op to remove.
+      $emit = self::$emit;
+      if ($emit === []) {
+         $emit = Table::EMIT;
+         $emit[0] = $emit[0];
+         self::$emit = $emit;
       }
 
       // !
-      $next = self::$next;
-      $emit = self::$emit;
+      $next = Table::NEXT;
       $state = 0;
       $output = '';
 
-      // @@ Two nibble transitions per input byte
+      // @@ One transition per input octet
       $size = strlen($input);
       for ($offset = 0; $offset < $size; $offset++) {
-         $byte = ord($input[$offset]);
-
-         $key = ($state << 4) | ($byte >> 4);
-         $state = $next[$key];
-         if ($state < 0) {
-            return null;
-         }
-         if ($emit[$key] !== '') {
-            $output .= $emit[$key];
-         }
-
-         $key = ($state << 4) | ($byte & 0xf);
+         $key = ($state << 8) | ord($input[$offset]);
          $state = $next[$key];
          if ($state < 0) {
             return null;
@@ -131,115 +121,11 @@ final class Huffman
       }
 
       // ? Padding must be a strict EOS prefix (all ones) shorter than 8 bits
-      if (self::$accept[$state] === false) {
+      if (Table::ACCEPT[$state] === false) {
          return null;
       }
 
       // :
       return $output;
-   }
-
-   /**
-    * Build the nibble-indexed decode table from `CODES`/`LENGTHS`.
-    *
-    * States are the internal nodes of the canonical Huffman trie; each
-    * transition consumes 4 bits, emitting decoded symbols whenever a leaf
-    * is crossed. Reaching the EOS leaf poisons the transition (-1).
-    */
-   private static function build (): void
-   {
-      // ! Trie: parallel child arrays; 0 is the root, -1 is "unset".
-      $zero = [-1];
-      $one = [-1];
-      $symbol = [-1];
-      $nodes = 1;
-
-      // @@ Insert the 257 codes (MSB first)
-      foreach (self::CODES as $sym => $code) {
-         $length = self::LENGTHS[$sym];
-         $node = 0;
-
-         for ($bit = $length - 1; $bit >= 0; $bit--) {
-            $side = ($code >> $bit) & 1;
-
-            if ($bit === 0) {
-               // @ Leaf
-               if ($side === 0) {
-                  $zero[$node] = -($sym + 2);
-               }
-               else {
-                  $one[$node] = -($sym + 2);
-               }
-               break;
-            }
-
-            // @ Descend / create internal node (leaves encoded as -(sym+2))
-            $child = ($side === 0) ? $zero[$node] : $one[$node];
-            if ($child === -1) {
-               $child = $nodes++;
-               $zero[$child] = -1;
-               $one[$child] = -1;
-               if ($side === 0) {
-                  $zero[$node] = $child;
-               }
-               else {
-                  $one[$node] = $child;
-               }
-            }
-            $node = $child;
-         }
-      }
-
-      // ! Accepting states: nodes on the all-ones path from the root, depth < 8
-      $accept = [];
-      for ($node = 0; $node < $nodes; $node++) {
-         $accept[$node] = false;
-      }
-      $accept[0] = true;
-      $node = 0;
-      for ($depth = 1; $depth < 8; $depth++) {
-         $node = $one[$node];
-         if ($node < 0) {
-            break;
-         }
-         $accept[$node] = true;
-      }
-
-      // @@ Flatten: for each (state, nibble) walk 4 bits through the trie
-      $next = [];
-      $emit = [];
-      for ($state = 0; $state < $nodes; $state++) {
-         for ($nibble = 0; $nibble < 16; $nibble++) {
-            $node = $state;
-            $output = '';
-            $failed = false;
-
-            for ($bit = 3; $bit >= 0; $bit--) {
-               $side = ($nibble >> $bit) & 1;
-               $node = ($side === 0) ? $zero[$node] : $one[$node];
-
-               if ($node <= -2) {
-                  // @ Leaf crossed: emit symbol, restart at the root
-                  $sym = -$node - 2;
-                  if ($sym === 256) {
-                     // ? EOS inside data is a decoding error
-                     $failed = true;
-                     break;
-                  }
-                  // @ A byte: leaves hold symbols 0..256 and EOS left above (`& 0xFF` is a no-op)
-                  $output .= chr($sym & 0xFF);
-                  $node = 0;
-               }
-            }
-
-            $key = ($state << 4) | $nibble;
-            $next[$key] = $failed ? -1 : $node;
-            $emit[$key] = $output;
-         }
-      }
-
-      self::$next = $next;
-      self::$emit = $emit;
-      self::$accept = $accept;
    }
 }
