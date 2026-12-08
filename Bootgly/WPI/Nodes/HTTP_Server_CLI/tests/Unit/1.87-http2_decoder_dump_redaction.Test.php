@@ -19,6 +19,7 @@ use function debug_zval_dump;
 use function implode;
 use function ob_get_clean;
 use function ob_start;
+use function ord;
 use function print_r;
 use function sort;
 use function str_contains;
@@ -36,6 +37,7 @@ use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Modules\HTTP2\Frame;
 use Bootgly\WPI\Modules\HTTP2\HPACK;
+use Bootgly\WPI\Modules\HTTP2\HPACK\Huffman;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
 
 
@@ -44,18 +46,20 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
  * yet: the partial frame it carries between reads and the header block
  * fragments it accumulates until CONTINUATION ends them — the `Authorization`
  * and `Cookie` of a request among them. Its HPACK codec keeps every field a
- * client indexed in its dynamic table. A debug dump of the decoder or of its
+ * client indexed in its dynamic table, and the last `:path` its one-slot memo
+ * decoded (a path may carry a token). A debug dump of the decoder or of its
  * HPACK codec shows none of them, while the frames the decoder queued and the
  * codec's limit still show — and the dump never changes what either holds.
  */
 return new Test(
-   description: 'HTTP/2 decoder: debug dumps mask the carried request bytes, the header block fragments and the HPACK dynamic table',
+   description: 'HTTP/2 decoder: debug dumps mask the carried request bytes, the header block fragments, the HPACK dynamic table and its `:path` memo',
    test: function () {
       // ! SYNTH credentials — never real ones
       $indexed = 'SYNTH-HTTP2-DECODER-INDEXED-BEARER-1.87';
       $remembered = 'SYNTH-HTTP2-DECODER-INDEXED-COOKIE-1.87';
       $fragment = 'SYNTH-HTTP2-DECODER-FRAGMENT-COOKIE-1.87';
       $carried = 'SYNTH-HTTP2-DECODER-CARRIED-BEARER-1.87';
+      $memoized = 'SYNTH-HTTP2-DECODER-MEMO-PATH-TOKEN-1.87';
       $allow = 'GET, VISIBLE-ALLOW-1.87';
       $path = '/visible-path-1.87';
       $Dumper = new Dumper('plain');
@@ -87,8 +91,33 @@ return new Test(
       //   names `authorization` = 23 and `cookie` = 32): the codec decodes the
       //   block and keeps both fields in its dynamic table
       $Indexed = static fn (int $index, string $value): string => chr(0x40 | $index) . chr(strlen($value)) . $value;
+      // ! ...and its memo keeps the Huffman `:path` the same block sent
+      //   without indexing (static name 4), as nghttp2 sends one
+      $Huffman = static function (string $plain): string {
+         $coded = '';
+         $buffer = 0;
+         $bits = 0;
+         for ($index = 0, $size = strlen($plain); $index < $size; $index++) {
+            $symbol = ord($plain[$index]);
+            $buffer = ($buffer << Huffman::LENGTHS[$symbol]) | Huffman::CODES[$symbol];
+            $bits += Huffman::LENGTHS[$symbol];
+            while ($bits >= 8) {
+               $bits -= 8;
+               $coded .= chr(($buffer >> $bits) & 0xff);
+            }
+            $buffer &= (1 << $bits) - 1;
+         }
+         if ($bits > 0) {
+            $coded .= chr((($buffer << (8 - $bits)) | ((1 << (8 - $bits)) - 1)) & 0xff);
+         }
+
+         return $coded;
+      };
+      $coded = $Huffman("/reset?token={$memoized}");
       $decoded = $Decoder->HPACK->decode(
-         $Indexed(23, "Bearer {$indexed}") . $Indexed(32, "sid={$remembered}"),
+         $Indexed(23, "Bearer {$indexed}")
+            . $Indexed(32, "sid={$remembered}")
+            . "\x04" . chr(0x80 | strlen($coded)) . $coded,
          PHP_INT_MAX
       );
       // ! A canned answer queued for a refused stream: the frames still show
@@ -117,25 +146,32 @@ return new Test(
       // ! The protected state, read as the decoder and its codec hold it
       $Fragments = Closure::bind(static fn (Decoder_HTTP2 $Decoder): string => $Decoder->fragments, null, Decoder_HTTP2::class);
       $Table = Closure::bind(static fn (HPACK $HPACK): array => $HPACK->dynamic, null, HPACK::class);
+      $Memo = Closure::bind(static fn (HPACK $HPACK): array => [$HPACK->coded, $HPACK->plain], null, HPACK::class);
       $carry = $Decoder->buffer;
       $outbox = $Decoder->outbox;
       $fragments = $Fragments($Decoder);
       $table = $Table($Decoder->HPACK);
+      $memo = $Memo($Decoder->HPACK);
 
       // ? Every credential is live before any dump — never a vacuous pass
       yield assert(
-         assertion: $decoded === [['authorization', "Bearer {$indexed}"], ['cookie', "sid={$remembered}"]]
+         assertion: $decoded === [
+               ['authorization', "Bearer {$indexed}"],
+               ['cookie', "sid={$remembered}"],
+               [':path', "/reset?token={$memoized}"]
+            ]
             && count($table) === 2
+            && $memo === [$coded, "/reset?token={$memoized}"]
             && str_contains($fragments, "sid={$fragment}") === true
             && str_contains($carry, "Bearer {$carried}") === true
             && str_contains($outbox, $allow) === true,
-         description: 'The decoder holds every credential live: in its dynamic table, its fragments and its carried partial frame'
+         description: 'The decoder holds every credential live: in its dynamic table, its `:path` memo, its fragments and its carried partial frame'
       );
 
       // ! The holders, what each must mask and what each must still show
       $Holders = [
-         'Decoder_HTTP2' => [$Decoder, [$indexed, $remembered, $fragment, $carried], [$allow]],
-         'HTTP2\HPACK' => [$Decoder->HPACK, [$indexed, $remembered], ["{$Decoder->HPACK->limit}"]],
+         'Decoder_HTTP2' => [$Decoder, [$indexed, $remembered, $memoized, $fragment, $carried], [$allow]],
+         'HTTP2\HPACK' => [$Decoder->HPACK, [$indexed, $remembered, $memoized], ["{$Decoder->HPACK->limit}"]],
       ];
 
       // @@ Every holder through every channel
@@ -161,7 +197,7 @@ return new Test(
       $absent = implode(', ', $missing);
       yield assert(
          assertion: $leaks === [] && $missing === [],
-         description: "No carried request byte, header block fragment nor indexed field reaches var_dump, print_r, debug_zval_dump or Dumper, while the queued frames and the codec limit show (leaked: [{$leaked}], missing: [{$absent}])"
+         description: "No carried request byte, header block fragment, indexed field nor memoized `:path` reaches var_dump, print_r, debug_zval_dump or Dumper, while the queued frames and the codec limit show (leaked: [{$leaked}], missing: [{$absent}])"
       );
 
       // @ Dumping never writes
@@ -169,15 +205,16 @@ return new Test(
          assertion: $Decoder->buffer === $carry
             && $Decoder->outbox === $outbox
             && $Fragments($Decoder) === $fragments
-            && $Table($Decoder->HPACK) === $table,
-         description: 'The live carry, fragments, queued frames and dynamic table are untouched by the dumps'
+            && $Table($Decoder->HPACK) === $table
+            && $Memo($Decoder->HPACK) === $memo,
+         description: 'The live carry, fragments, queued frames, dynamic table and `:path` memo are untouched by the dumps'
       );
 
       // @ The one way: the trait's __debugInfo, #[Secret] on the stored properties only
       $Trait = new ReflectionMethod(Redactable::class, '__debugInfo');
       $expected = [
          'Decoder_HTTP2' => ['buffer', 'fragments'],
-         'HTTP2\HPACK' => ['dynamic'],
+         'HTTP2\HPACK' => ['coded', 'dynamic', 'plain'],
       ];
       $deviations = [];
       foreach ($Holders as $holder => [$Holder]) {

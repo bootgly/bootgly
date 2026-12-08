@@ -51,8 +51,10 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
  *   static-table indexes `HPACK::encode()` picks: the same 2,908 — the
  *   price follows the decoded list, never its wire form.
  *
- * The ledger moves by exactly those heads plus the connection's HPACK table
- * reservation, and closing the connection gives every byte back.
+ * The ledger moves by exactly those heads plus the connection's HPACK
+ * reservation — 2 × 4,096 + 1024 + 128 × 384 for the advertised table and 512
+ * for its `:path` memo = 58,880 — and closing the connection gives every byte
+ * back.
  */
 return new Test(
    description: 'HTTP/2 resolve(): a request head reserves its exact price on the stream head token',
@@ -176,6 +178,12 @@ return new Test(
                5 => 6_432,
                7 => 2_908,
             ])
+            ->assert();
+
+         yield new Assertion(
+            description: 'the connection reserves its HPACK price: the advertised 4,096-octet table (2 × 4,096 + 1024 + 128 × 384) and its `:path` memo (512) = 58,880'
+         )
+            ->expect($HPACKReserved, Op::Identical, 58_880)
             ->assert();
 
          yield new Assertion(

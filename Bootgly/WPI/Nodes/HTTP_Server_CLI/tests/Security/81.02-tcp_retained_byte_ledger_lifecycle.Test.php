@@ -774,7 +774,8 @@ return new Test(
          $HPACKLimit = $OutboxDecoderA->HPACK->limit;
          $HPACKCapacity = 2 * $HPACKLimit
             + intdiv($HPACKLimit, 32) * 384
-            + 1024;
+            + 1024
+            + 512;
          $request = Frame::pack(
             HTTP2::FRAME_HEADERS,
             HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM,

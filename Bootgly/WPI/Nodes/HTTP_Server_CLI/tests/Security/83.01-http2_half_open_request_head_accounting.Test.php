@@ -40,7 +40,8 @@ $headWorkerCap = 256 * 1024;
 $HPACKLimit = 4096;
 $HPACKCapacity = 2 * $HPACKLimit
    + intdiv($HPACKLimit, 32) * 384
-   + 1024;
+   + 1024
+   + 512;
 $workerCap = $headWorkerCap + $connectionCount * $HPACKCapacity;
 $heapFloor = 8 * 1024 * 1024;
 $probe = [
