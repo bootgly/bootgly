@@ -184,11 +184,15 @@ if (! class_exists('HHSC3OutputPackage', false)) {
  * (i) HTTP/2 stream tails (backlog + in-memory chunks), the encoder's parked
  *     body and pad chunks, and every decoder receive hold (short preface,
  *     header fragments, partial frame, feed()) are charged at weigh() of each
- *     string.
+ *     string. On an admitted stream the tail joins its head price on the
+ *     stream's one token (head + weigh(body), `measure()` included), the
+ *     per-connection cap judges the tail's growth alone, and a tail it
+ *     refuses resets the stream with its head returned.
  * (j) Legit: under the DECLARED default per-connection cap, two 1,153,434-byte
  *     responses parked on two streams one HTTP/2 connection really opened
  *     (granting no send window) are both admitted — footprint charging must
- *     not refuse what a raw-length ledger admitted.
+ *     not refuse what a raw-length ledger admitted. Each stream token holds
+ *     its decoded head beside the parked tail.
  *
  * The legit-load rows prove the same fixtures still admit, park and drain
  * ordinary traffic. Every probe runs in this runner process against the
@@ -953,9 +957,57 @@ return new Test(
                $Check('i', 'a body whose footprint passes the per-connection cap is reset, though its length fits', isset($H2->Streams[5]) === false
                   && $Capped->Buffers->retained === 0
                   && TCPServer::$pendingBytes === $before);
+
+               // @ An ADMITTED stream: its head price (`admit()`, as resolve()
+               //   charges a decoded head) rides on the same token as its
+               //   tail, and the encoder's reservation keeps it
+               $Admit = new ReflectionMethod(Decoder_HTTP2::class, 'admit');
+               $head = 4_096;
+               $Admitted = $Park(7);
+               $admitted = $Admit->invoke($H2, $Admitted, $head);
+               $before = TCPServer::$pendingBytes;
+               $Encode(7, str_repeat('h', 100_000), false);
+               $evidence['i admitted'] = [
+                  'admitted' => $admitted,
+                  'head' => $Admitted->head,
+                  'retained' => $Admitted->Buffers->retained,
+                  'measure' => $Admitted->measure(),
+                  'delta' => TCPServer::$pendingBytes - $before,
+               ];
+               $Check('i', 'an admitted stream parks its tail beside its head on one token: head + weigh(body), measure() included', $admitted === true
+                  && isset($H2->Streams[7])
+                  && $Admitted->head === $head
+                  && $Admitted->Buffers->retained === $head + Buffers::weigh(100_000)
+                  && $Admitted->measure() === $Admitted->Buffers->retained
+                  && TCPServer::$pendingBytes - $before === Buffers::weigh(100_000));
+
+               // @ The per-connection cap still judges only the tail's growth:
+               //   one octet short of it resets the admitted stream and
+               //   returns its head with it
+               $Short = $Park(9);
+               $admitted = $Admit->invoke($H2, $Short, $head);
+               $used = (int) (new ReflectionMethod(Decoder_HTTP2::class, 'weigh'))->invoke($H2);
+               $before = TCPServer::$pendingBytes;
+               TCPServer::$maxPendingBytes = $used + Buffers::weigh(100_000) - 1;
+               $Encode(9, str_repeat('v', 100_000), false);
+               TCPServer::$maxPendingBytes = 4 * 1024 * 1024;
+               $evidence['i admitted cap'] = [
+                  'admitted' => $admitted,
+                  'parked' => isset($H2->Streams[9]),
+                  'head' => $Short->head,
+                  'retained' => $Short->Buffers->retained,
+                  'delta' => TCPServer::$pendingBytes - $before,
+               ];
+               $Check('i', 'an admitted stream whose tail passes the per-connection cap is reset, its head returned with it', $admitted === true
+                  && isset($H2->Streams[9]) === false
+                  && $Short->head === 0
+                  && $Short->Buffers->retained === 0
+                  && TCPServer::$pendingBytes === $before - $head);
                $H2->disconnect();
                $Check('legit', 'the parked tails are released with their connection', $Stream->Buffers->retained === 0
                   && $Upload->Buffers->retained === 0
+                  && $Admitted->Buffers->retained === 0
+                  && $Admitted->head === 0
                   && TCPServer::$pendingBytes === $base);
 
                // @ Decoder_HTTP2: a preface shorter than 24 bytes is held at weigh()
@@ -1148,6 +1200,7 @@ return new Test(
                   'streams' => array_keys($H2->Streams),
                   'charged' => [$one['charged'], $two['charged']],
                   'retained' => [$One?->Buffers->retained, $Two?->Buffers->retained],
+                  'heads' => [$One?->head, $Two?->head],
                   'census' => $census,
                   'calm' => $calm,
                ];
@@ -1169,9 +1222,14 @@ return new Test(
                   && $census['one']['goaways'] + $census['two']['goaways'] + $census['transport']['goaways'] === 0
                   && in_array(HTTP2::FRAME_HEADERS, $census['one']['types'], true)
                   && in_array(HTTP2::FRAME_HEADERS, $census['two']['types'], true));
-               $Check('i', 'the two parked tails are charged at weigh(1,153,434) each, never at their length', $weight !== $size
-                  && $One?->Buffers->retained === $weight
-                  && $Two?->Buffers->retained === $weight
+               // ? Each stream token holds its admitted head beside its tail
+               $Check('i', 'the two parked tails are charged at weigh(1,153,434) each, never at their length, beside each admitted head on its stream token', $weight !== $size
+                  && $One !== null
+                  && $Two !== null
+                  && $One->head > 0
+                  && $Two->head > 0
+                  && $One->Buffers->retained === $One->head + $weight
+                  && $Two->Buffers->retained === $Two->head + $weight
                   && $one['charged'] + $two['charged'] === 2 * $weight);
 
                // @ The connection gives every tail back

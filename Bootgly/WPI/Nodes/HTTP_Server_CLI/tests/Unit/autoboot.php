@@ -199,8 +199,8 @@ return new Suite(
       '1.108-upgrade_emission',
       // # 1.5.0: an HTTP/2 Stream starts in one exact state and its id is
       //   written once; a request head reserves its exact price on the
-      //   stream's head token; every request-head check keeps its exact
-      //   outcome and order
+      //   stream's token; every request-head check keeps its exact outcome
+      //   and order
       '1.109-http2_stream_initial_state',
       '1.110-http2_head_price',
       '1.111-http2_field_validation_outcomes',
@@ -229,5 +229,8 @@ return new Suite(
       //   values with no constructor write; a Header no decoder defined
       //   reads raw "" and length 0
       '1.118-request_fresh_state',
+      // # 1.4.12: an HTTP/2 stream holds one ledger token — its head price
+      //   plus its outbound tail — through resolve, park, drain and close
+      '1.119-http2_stream_one_ledger_token',
    ]
 );

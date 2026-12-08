@@ -1975,11 +1975,23 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    }
 
    /**
-    * Admit one decoded head under the connection and worker authorities.
+    * Admit one decoded head under the connection and worker authorities, on
+    * the stream's one token: its price joins the token and stays recorded in
+    * `Stream::$head`, so every later resize of the token (`measure()`) keeps
+    * it until `Stream::close()` returns both.
     */
    protected function admit (Stream $Stream, int $bytes): bool
    {
-      return $this->permit($Stream->HeadBuffers, $bytes);
+      // ?
+      if ($this->permit($Stream->Buffers, $bytes) === false) {
+         return false;
+      }
+
+      // @
+      $Stream->head = $bytes;
+
+      // :
+      return true;
    }
 
    /** Conservatively price one connection's advertised HPACK table capacity and its `:path` memo. */
@@ -2018,14 +2030,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       }
       $retained += $this->HPACKBuffers->retained;
 
-      // @@ Both stream tokens read in place: no array built per stream
+      // @@ Each stream's one token (head + tail) read in place: no array
+      //   built per stream
       foreach ($this->Streams as $Stream) {
-         $bytes = $Stream->HeadBuffers->retained;
-         if ($bytes > PHP_INT_MAX - $retained) {
-            return PHP_INT_MAX;
-         }
-         $retained += $bytes;
-
          $bytes = $Stream->Buffers->retained;
          if ($bytes > PHP_INT_MAX - $retained) {
             return PHP_INT_MAX;

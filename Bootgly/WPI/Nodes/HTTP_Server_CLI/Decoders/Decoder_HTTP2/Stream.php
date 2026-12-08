@@ -11,6 +11,7 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
 
 
+use const PHP_INT_MAX;
 use function fclose;
 use function is_resource;
 use function is_string;
@@ -49,13 +50,14 @@ final class Stream
    // # Request body (DATA frames accumulate here until END_STREAM)
    public string $body = '';
    public Bodies $Bodies;
-   // @ Worker-wide reservation for the persistent decoded request head.
-   //   Kept separate from outbound Buffers because response encoders resize
-   //   that token absolutely as flow-controlled tails grow and drain.
-   public Buffers $HeadBuffers;
 
    // * Metadata
    public readonly int $id;
+   // @ Price of the persistent decoded request head, admitted by the decoder
+   //   on `$Buffers` before the stream adopts the head. It stays part of
+   //   that one token until close(): every resize of the token states it
+   //   through measure() (head + outbound tail).
+   public int $head = 0;
    // @ Absolute monotonic deadline for receiving END_STREAM. Zero means the
    //   remote side already ended while the opening HEADERS was resolved.
    public int $deadline = 0;
@@ -71,7 +73,8 @@ final class Stream
    public int $pending = 0;
    // @ Outbound DATA blocked by an exhausted window, waiting for credit.
    public string $backlog = '';
-   // @ Worker-wide reservation for this stream's in-memory outbound tail.
+   // @ Worker-wide reservation for this stream: its decoded head (`$head`)
+   //   plus its in-memory outbound tail — one token, sized by measure().
    public Buffers $Buffers;
    // @ Flow-control progress clock: stamped when backlog bytes are actually
    //   CONSUMED by drain() and when a write first parks bytes into an empty
@@ -111,15 +114,14 @@ final class Stream
       // * Data
       // ! Every other property starts at its declared default
       $this->Bodies = $Bodies;
-      // ! The share passed explicitly: the enum default would be evaluated
-      //   again on every construction
-      $this->HeadBuffers = new Buffers(Shares::Transport);
 
       // * Metadata
       $this->id = $id;
       $this->deadline = $deadline;
       $this->window = $window;
       $this->supply = $supply;
+      // ! The share passed explicitly: the enum default would be evaluated
+      //   again on every construction
       $this->Buffers = new Buffers(Shares::Transport);
    }
 
@@ -142,16 +144,15 @@ final class Stream
       //   owner callback can re-enter and attach more work.
       Ownership::close($this);
 
-      // @ Release actual request-head owners before their logical budget.
-      //   Clearing matters when a sustained-stream resource still references
-      //   this object after decoder removal.
+      // @ Drop the request-head owners. Clearing matters when a
+      //   sustained-stream resource still references this object after
+      //   decoder removal; their budget is returned with the tail below.
       $this->method = '';
       $this->target = '';
       $this->scheme = '';
       $this->authority = '';
       $this->fields = [];
       $this->deadline = 0;
-      $this->HeadBuffers->release();
 
       // @ Body accounting is stream-owned and idempotent: every normal,
       //   reset, denial, GOAWAY, and transport teardown already converges
@@ -169,6 +170,11 @@ final class Stream
       $this->chunks = [];
       $this->chunk = 0;
       $this->backlog = '';
+      // @ One release returns head and tail together, after every owner of
+      //   either is gone. `head` is zeroed first: a resize after close (an
+      //   SSE write, a drain reconcile) measures 0 and can never re-charge
+      //   the head of a closed stream.
+      $this->head = 0;
       $this->Buffers->release();
 
       // # Notify the owning unit exactly once (disconnect() is idempotent)
@@ -182,11 +188,13 @@ final class Stream
    }
 
    /**
-    * Measure the stream's persistent in-memory outbound tail, at the
-    * allocator footprint of each held string (`Buffers::weigh()`).
+    * Measure what the stream's one token (`$Buffers`) holds: the admitted
+    * request-head price (`$head`) plus the persistent in-memory outbound
+    * tail, each held string at its allocator footprint (`Buffers::weigh()`).
     *
     * File ranges remain disk-backed and are intentionally excluded. Only
-    * unread raw backlog and in-memory pad segments are charged.
+    * unread raw backlog and in-memory pad segments are charged. A total past
+    * `PHP_INT_MAX` saturates there, so it never fits a budget.
     */
    public function measure (): int
    {
@@ -203,6 +211,11 @@ final class Stream
          $bytes += Buffers::weigh(strlen($segment['data']));
       }
 
-      return $bytes;
+      // ? Head + tail past what an int holds: saturate
+      if ($bytes > PHP_INT_MAX - $this->head) {
+         return PHP_INT_MAX;
+      }
+
+      return $this->head + $bytes;
    }
 }

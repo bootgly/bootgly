@@ -129,8 +129,9 @@ return new Test(
             }
             if (($route === 'refused' || $route === 'admitted') && $Decoder instanceof Decoder_HTTP2) {
                $held = $Decoder->Buffers->retained + $Decoder->HPACKBuffers->retained;
+               // ! One token per open stream: its head plus its tail
                foreach ($Decoder->Streams as $Open) {
-                  $held += $Open->HeadBuffers->retained + $Open->Buffers->retained;
+                  $held += $Open->Buffers->retained;
                }
 
                TCP_Server_CLI::$maxPendingBytes = $held + Buffers::weigh($size) - ($route === 'refused' ? 1 : 0);

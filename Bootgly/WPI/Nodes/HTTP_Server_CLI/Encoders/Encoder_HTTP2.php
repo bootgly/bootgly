@@ -11,6 +11,7 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders;
 
 
+use const PHP_INT_MAX;
 use function explode;
 use function fclose;
 use function fopen;
@@ -170,9 +171,14 @@ final class Encoder_HTTP2
             }
          }
 
-         // ? Reserve before the Stream adopts the body/pad owners. On
-         //   connection or worker pressure only this newly-growing stream is
-         //   reset; existing owners keep their ordered wire intact.
+         // ? Reserve before the Stream adopts the body/pad owners, on the
+         //   stream's one token beside its admitted head (`Stream::$head`,
+         //   saturated past PHP_INT_MAX). On connection or worker pressure
+         //   only this newly-growing stream is reset; existing owners keep
+         //   their ordered wire intact.
+         $retained = $retained > PHP_INT_MAX - $Stream->head
+            ? PHP_INT_MAX
+            : $Stream->head + $retained;
          if ($H2->permit($Stream->Buffers, $retained) === false) {
             $Stream->close();
             unset($H2->Streams[$stream]);

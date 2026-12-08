@@ -708,7 +708,9 @@ return new Test(
                   continue;
                }
                $tagged++;
-               $head += $Stream->HeadBuffers->retained;
+               // ! The stream's one token: an incomplete request has no
+               //   response tail, so it holds the admitted head alone
+               $head += $Stream->Buffers->retained;
                $body += strlen($Stream->body);
             }
          }

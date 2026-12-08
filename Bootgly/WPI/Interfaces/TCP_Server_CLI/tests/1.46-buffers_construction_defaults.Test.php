@@ -23,7 +23,7 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers\Shares;
  * otherwise, and stamped with the ledger generation it was built in.
  *
  * Every retention owner builds its token with `new Buffers` — an HTTP/2
- * stream builds two per request — so the defaults are the contract: no Share
+ * stream builds one per request — so the defaults are the contract: no Share
  * argument means `Shares::Transport`, and the token's generation stamp is
  * the ledger's `epoch` at construction, also after `Buffers::reset()` opened
  * a newer one. A token built before a reset keeps its old stamp until its

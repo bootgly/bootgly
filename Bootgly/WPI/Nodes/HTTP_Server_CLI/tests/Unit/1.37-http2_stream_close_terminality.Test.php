@@ -171,8 +171,9 @@ return new Test(
 
       $reservedD = $BodiesD->reserve(9, 0);
       $StreamD->body = 'BODY-NINE';
-      $StreamD->Buffers->reserve(4);
-      $StreamD->HeadBuffers->reserve(16);
+      // ! One token: an admitted head of 16 plus a 4-byte tail
+      $StreamD->head = 16;
+      $StreamD->Buffers->reserve(20);
 
       $Collected = fopen('php://memory', 'rb+');
       $StreamD->chunks = [['handler' => $Collected, 'data' => null]];
@@ -194,7 +195,7 @@ return new Test(
          'reserved' => $reservedD,
          'body_released' => $BodiesD->retained,
          'buffers' => $StreamD->Buffers->retained,
-         'head_buffers' => $StreamD->HeadBuffers->retained,
+         'head_price' => $StreamD->head,
       ];
 
       if (is_resource($Collected)) {
@@ -241,7 +242,7 @@ return new Test(
                'reserved' => true,
                'body_released' => 0,
                'buffers' => 0,
-               'head_buffers' => 0,
+               'head_price' => 0,
             ],
             'ledger' => 0,
          ])

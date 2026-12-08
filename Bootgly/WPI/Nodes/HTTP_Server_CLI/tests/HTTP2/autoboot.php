@@ -281,8 +281,9 @@ return new Suite(
                $H2 = $Package?->decoded;
                if ($H2 instanceof Decoder_HTTP2) {
                   $held = $H2->Buffers->retained + $H2->HPACKBuffers->retained;
+                  // ! One token per stream: its head plus its tail
                   foreach ($H2->Streams as $Stream) {
-                     $held += $Stream->HeadBuffers->retained + $Stream->Buffers->retained;
+                     $held += $Stream->Buffers->retained;
                   }
 
                   $connectionCap ??= TCP_Server_CLI::$maxPendingBytes;
