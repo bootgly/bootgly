@@ -203,5 +203,8 @@ return new Suite(
       // # 1.4.10: the 100 Continue interim response queues behind a
       //   response still draining, never ahead of it
       '1.114-expect_continue_ordered_writer',
+      // # 1.4.12: every spelling of the root (a query string, an empty
+      //   query, extra slashes) reaches the root route, path '/'
+      '1.125-router_root_spellings',
    ]
 );

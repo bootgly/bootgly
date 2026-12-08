@@ -476,12 +476,15 @@ class Router
       $Response = $WPI->Response;
 
       // ! One URL property-hook read per request — the hook memoizes _URL,
-      //   but each read still pays the hook frame.
+      //   but each read still pays the hook frame. The bare `/` skips it.
+      // ! The root is decided from the normalized path, never the raw
+      //   target: `/?a=1`, `/?` and `//` are the root too (URL drops the
+      //   query and the trailing slashes), and its path is always '/'.
       $URL = $URI === '/' ? '' : $Request->URL;
-      $Route->path = $URI === '/' ? '/' : $URL;
+      $Route->path = $URL === '' ? '/' : $URL;
 
       // 1. Static route lookup — O(1)
-      if ($URI === '/') {
+      if ($URL === '') {
          $Dispatcher = $this->RootCache[$method] ?? null;
          if ($Dispatcher === null) {
             $Dispatcher = $this->RootCache[''] ?? null;

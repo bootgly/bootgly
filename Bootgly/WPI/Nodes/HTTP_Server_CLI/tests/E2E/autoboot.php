@@ -611,6 +611,8 @@ return new Suite(
          '8.1-route_list-cold_worker',
          // Cold Router (the server rewinds it before each run of the handler)
          '8.2-cold_router-rewind',
+         // The site root with a query string reaches the root route
+         '1.4-route_root-query_string',
       ],
       'Router/Middleware/' => [
          // CORS
