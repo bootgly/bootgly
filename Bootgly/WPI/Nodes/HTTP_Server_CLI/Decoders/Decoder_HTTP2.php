@@ -1296,8 +1296,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
 
       $fields = $Stream->fields;
 
-      // @ Test-harness dispatch: mirror `Frame::parse()`'s header hook
-      if (SAPI::$Environment === Environments::Test && isSet($fields['x-bootgly-test'])) {
+      // @ Test-harness dispatch: mirror `Frame::parse()`'s header hook (the
+      //   field test first: it skips the class-constant fetch on live traffic)
+      if (isSet($fields['x-bootgly-test']) && SAPI::$Environment === Environments::Test) {
          $value = $fields['x-bootgly-test'];
          SAPI::$testIndexHeader = (is_array($value) === false && ctype_digit($value)) ? (int) $value : null;
          unset($fields['x-bootgly-test']);
@@ -1314,8 +1315,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          stream: $Stream->id
       );
       // ? A JSON body that could not be decoded within the bodies share of
-      //   the worker budget is refused before any handler decodes it
-      if ($Request->check() === false) {
+      //   the worker budget is refused before any handler decodes it — a
+      //   stream without a body has nothing to price (`check()` passes an
+      //   empty body: it is no valid JSON)
+      if ($Stream->body !== '' && $Request->check() === false) {
          $this->deny($Stream->id, 413);
          return false;
       }

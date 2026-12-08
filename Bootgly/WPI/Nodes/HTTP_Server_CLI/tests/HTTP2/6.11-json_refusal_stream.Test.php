@@ -23,7 +23,9 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\tests\HTTP2\Client;
  * of the worker budget is refused by `Decoder_HTTP2::dispatch()` with an h2
  * `:status 413` on its own stream — never by the HTTP/1.1 encoder refusal,
  * whose raw `HTTP/1.1 413` bytes would corrupt the h2 connection. The
- * connection survives: a later stream on it is routed normally.
+ * connection survives: a later stream on it is routed normally, and so is a
+ * JSON request with an empty body (`dispatch()` prices only a stream that
+ * carries a body; an empty one is no valid JSON, which passes).
  */
 return new Test(
    description: 'It should refuse an oversized JSON body with :status 413 on its stream only',
@@ -226,6 +228,49 @@ return new Test(
       )
          ->expect([$Headers['stream'] ?? 0, $map[':status'] ?? '', $Data['payload'] ?? ''])
          ->to->be([3, '200', "method=POST;uri=/json;protocol=HTTP/2;body={$small}"])
+         ->assert();
+
+      // @ Stream C (5): a JSON request with an empty body (END_STREAM on its
+      //   HEADERS) is routed — there is nothing to price
+      $write(Frame::pack(
+         HTTP2::FRAME_HEADERS,
+         HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM,
+         5,
+         HPACK::encode([
+            [':method', 'POST'],
+            [':scheme', 'http'],
+            [':path', '/json'],
+            [':authority', 'localhost:8085'],
+            ['content-type', 'application/json'],
+            ['content-length', '0']
+         ])
+      ));
+
+      $Headers = null;
+      $Data = null;
+      $deadline = microtime(true) + 5.0;
+      while ($Data === null && microtime(true) < $deadline) {
+         $frame = $Client->frame($deadline - microtime(true));
+         if ($frame === null) {
+            break;
+         }
+         if ($frame['type'] === HTTP2::FRAME_GOAWAY) {
+            $goaways++;
+         }
+         else if ($frame['type'] === HTTP2::FRAME_HEADERS && $frame['stream'] === 5) {
+            $Headers = $frame;
+         }
+         else if ($frame['type'] === HTTP2::FRAME_DATA && $frame['stream'] === 5) {
+            $Data = $frame;
+         }
+      }
+      $map = $Headers === null ? [] : $decode($Headers);
+
+      yield new Assertion(
+         description: 'Stream C → an empty JSON body is routed: :status 200, body ""',
+      )
+         ->expect([$Headers['stream'] ?? 0, $map[':status'] ?? '', $Data['payload'] ?? null])
+         ->to->be([5, '200', 'method=POST;uri=/json;protocol=HTTP/2;body='])
          ->assert();
 
       // @ The connection was never torn down: no GOAWAY, PING answered

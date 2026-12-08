@@ -564,8 +564,8 @@ class Request
    }
    /**
     * Set by the `files` setter when at least one uploaded file part lands in
-    * `$_files`. Reset by `clean()` and by `reset()` / `__clone()` / the
-    * constructor. Lets the Encoder gate `$Request->clean()` to a single
+    * `$_files`. Reset by `clean()` and by `reset()` / `__clone()`; `false`
+    * on a fresh Request. Lets the Encoder gate `$Request->clean()` to a single
     * boolean check per request — most requests carry no uploads and pay zero.
     */
    public bool $hasFiles = false;
@@ -736,7 +736,7 @@ class Request
    /**
     * The Request arrival Unix timestamp.
     */
-   public protected(set) int $time;
+   public protected(set) int $time = 0;
    public static int $multiparts = 0;
    /**
     * Authenticated principal exposed by router authentication guards.
@@ -795,20 +795,13 @@ class Request
 
    public function __construct ()
    {
+      // ! Every other slot is declared with its default — the HTTP/2 decoder
+      //   builds one Request per stream, and a write that repeats a declared
+      //   default costs a typed-property store each.
       $this->Header = new Header;
       $this->Body = new Body;
-
-      // * Config
-      $this->base = '';
       // TODO pre-defined filters
       // $this->Filter->sanitize(...) | $this->Filter->validate(...)
-
-      // * Data
-      // ... dynamically
-      $this->Bodies = null;
-      $this->_fields = [];
-      $this->_files = [];
-      $this->hasFiles = false;
 
       // * Metadata
       $this->time = time();
@@ -941,7 +934,7 @@ class Request
 
       // @ The head and the URI (HTTP/1 only)
       if ($this->stream === 0) {
-         $bytes += Frame::weigh($this->Header->raw ?? '', $this->Header->fields)
+         $bytes += Frame::weigh($this->Header->raw, $this->Header->fields)
             + Buffers::weigh(strlen($this->URI));
       }
 

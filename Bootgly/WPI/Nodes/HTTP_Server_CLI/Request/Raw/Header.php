@@ -27,6 +27,14 @@ use Bootgly\WPI\Modules\HTTP;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Header\Cookies;
 
 
+/**
+ * The header of a server Request: its raw block and its field map.
+ *
+ * Every slot is declared with its default and there is no constructor: a
+ * fresh Header reads as a cleared one (`clear()`) that was never built —
+ * `raw === ''`, `length === 0` — and costs no property write (the HTTP/2
+ * decoder builds one per stream).
+ */
 class Header
 {
    use Redactable;
@@ -52,7 +60,7 @@ class Header
     * @var array<string, string|array<int,string>>
     */
    #[Secret(HTTP::SECRET_HEADERS)]
-   protected array $fields;
+   protected array $fields = [];
    // ! `protected(set)` (not readonly): the per-connection Request reuse
    //   (`Request::assume()`) re-populates these on every served request —
    //   readonly would pin the first request's head forever. External
@@ -62,27 +70,13 @@ class Header
     * credential fields too.
     */
    #[Secret]
-   public protected(set) string $raw;
+   public protected(set) string $raw = '';
 
    // * Metadata
-   public protected(set) null|int|false $length;
-   protected bool $built;
+   public protected(set) null|int|false $length = 0;
+   protected bool $built = false;
 
 
-   public function __construct ()
-   {
-      // * Config
-      // ... inherited
-
-      // * Data
-      // fields
-      $this->fields = [];
-
-      // * Metadata
-      // built
-      $this->built = false;
-      #$this->length = strlen($raw);
-   }
    /**
     * A copy (a cloned or captured Request) parses its own cookies: the lazily
     * created `Cookies` reads the Header it was bound to, and that is still the
@@ -326,7 +320,7 @@ class Header
    {
       $fields = [];
 
-      foreach (explode("\r\n", $this->raw ?? '') as $field) {
+      foreach (explode("\r\n", $this->raw) as $field) {
          if ($field === '') {
             continue;
          }
