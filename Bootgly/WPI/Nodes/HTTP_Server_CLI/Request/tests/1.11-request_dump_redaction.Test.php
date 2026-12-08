@@ -28,6 +28,8 @@ use Bootgly\ABI\Debugging\Data\Vars\Dumper;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Authentications\Basic;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Frame;
@@ -43,6 +45,11 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Header\Cookies;
  * A debug dump of the Request, of its Header, of a Frame, of its Cookies or
  * of a Basic credential shows none of them, while every other field still shows — and
  * the dump never changes a live value.
+ *
+ * An HTTP/2 head, as `Decoder_HTTP2` leaves it (`Request::adopt()`), keeps
+ * no raw block: its Request and Header dump the masked field map and an
+ * empty `raw`, and `Request->raw` — built from the fields when it is read —
+ * never reaches a dump.
  */
 return new Test(
    description: 'Request: debug dumps mask the credential header fields, the raw head, the cookies, the Basic password and the Bearer token',
@@ -99,8 +106,33 @@ return new Test(
       $Frame->headerRaw = "Authorization: Basic {$basic}\r\nX-Api-Key: {$key}\r\nAccept: text/html";
       $Frame->fields = ['authorization' => "Basic {$basic}", 'x-api-key' => $key, 'accept' => 'text/html'];
 
+      // ! An HTTP/2 head, as `Decoder_HTTP2` leaves it (`Request::adopt()`)
+      $ConnectionReflection = new ReflectionClass(Connection::class);
+      $Connection = $ConnectionReflection->newInstanceWithoutConstructor();
+      $Connection->ip = '127.0.0.1';
+      $Connection->port = 51234;
+      $Connection->encrypted = false;
+      $ConnectionReflection->getProperty('timers')->setValue($Connection, []);
+      $Package = new class extends Packages {
+         public function __construct () {}
+      };
+      $Package->Connection = $Connection;
+      $Stream = new Request;
+      $Stream->adopt($Package, 'GET', '/h2', [
+         'authorization' => "Basic {$basic}",
+         'proxy-authorization' => "Basic {$proxy}",
+         'cookie' => ["PHPSID={$session}", 'theme=dark'],
+         'x-api-key' => $key,
+         'accept' => 'text/html'
+      ], '', 1);
+      $parsed = $parsed
+         && $Stream->username === 'visible-user'
+         && $Stream->Cookies->get('PHPSID') === $session;
+
       // ! The holders, what each must mask and what each must still show
       $Holders = [
+         'Request (HTTP/2)' => [$Stream, [$password, $basic, $proxy, $session, $key], ['visible-user', 'text/html', 'HTTP/2']],
+         'Request\Raw\Header (HTTP/2)' => [$Stream->Header, [$basic, $proxy, $session, $key], ['text/html']],
          'Request' => [$Request, [$password, $basic, $proxy, $session, $token, $key], ['visible-user', 'text/html']],
          'Request\Raw\Header' => [$Request->Header, [$basic, $proxy, $session, $key], ['text/html']],
          'Request\Frame' => [$Frame, [$basic, $key], ['text/html', 'GET']],
@@ -143,7 +175,10 @@ return new Test(
             && $Request->Cookies->get('PHPSID') === $session
             && $Basic->password === $password
             && $Frame->fields['x-api-key'] === $key
-            && str_contains($Frame->headerRaw, $key) === true,
+            && str_contains($Frame->headerRaw, $key) === true
+            && $Stream->password === $password
+            && $Stream->Header->get('X-Api-Key') === $key
+            && str_contains($Stream->raw, "proxy-authorization: Basic {$proxy}\r\n") === true,
          description: 'The live password, token, header fields, raw head, frame and cookies are untouched by the dumps'
       );
 

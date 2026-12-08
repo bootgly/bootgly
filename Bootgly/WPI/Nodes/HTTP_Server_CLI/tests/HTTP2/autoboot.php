@@ -19,6 +19,7 @@ use function fclose;
 use function fopen;
 use function ftruncate;
 use function is_file;
+use function json_encode;
 use function min;
 use function sprintf;
 use function str_repeat;
@@ -468,6 +469,28 @@ return new Suite(
                return $Response->send("armed:{$class}");
             }
 
+            // @ `$Request->raw` and the head it is built from (8.5), read
+            //   before the body (`input`): `/raw-removed` first drops a field,
+            //   as a middleware would; `/raw-capture` reads a deferred
+            //   snapshot of the request instead
+            if (str_starts_with($Request->URI, '/raw-')) {
+               if ($Request->URI === '/raw-removed') {
+                  $Request->Header->remove('x-drop');
+               }
+               $Read = $Request->URI === '/raw-capture' ? $Request->capture() : $Request;
+               $report = json_encode([
+                  'raw' => $Read->raw,
+                  'unread' => $Read->Body->input === null,
+                  'header' => $Read->Header->raw,
+                  'length' => $Read->Header->length,
+               ]);
+               if ($Read !== $Request) {
+                  $Read->clean();
+               }
+
+               return $Response->send((string) $report);
+            }
+
             return $Response->send("method={$Request->method};uri={$Request->URI};protocol={$Request->protocol};body={$Request->input}");
          }
       );
@@ -556,6 +579,9 @@ return new Suite(
       //   responses of the same read
       '8.2-gathered_streams_wire_order',
       '8.3-early_hints_in_batch',
-      '8.4-goaway_after_answered'
+      '8.4-goaway_after_answered',
+      // # 1.4.13: an HTTP/2 head keeps no raw block — `Header->raw` is `''`
+      //   and `Request->raw` is built from the current fields on read
+      '8.5-request_raw_head'
    ]
 );
