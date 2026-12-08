@@ -571,6 +571,15 @@ class Request
    public bool $hasFiles = false;
 
    // * Metadata
+   /**
+    * The request line, the header block (`Header->raw`) and the body bytes
+    * (`Body->raw`) — the same whether or not `input` was read.
+    *
+    * Not the bytes on the wire, so never forward it as a request: a chunked
+    * body is held de-chunked under its `Transfer-Encoding: chunked` head, a
+    * multipart body streamed to files is absent, and an HTTP/2 head is
+    * rebuilt from its decoded fields.
+    */
    public string $raw {
       get {
          $raw = <<<RAW
@@ -580,7 +589,7 @@ class Request
          $raw .= "\r\n";
          $raw .= $this->Header->raw;
          $raw .= "\r\n";
-         $raw .= $this->Body->input;
+         $raw .= $this->Body->raw;
 
          return $raw;
       }
