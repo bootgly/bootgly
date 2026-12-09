@@ -16,11 +16,15 @@ use Bootgly\WPI\Endpoints\Servers\Ownership;
  * `Connection::close()`. The overwhelmingly common scope therefore closes with
  * no owner ever attached, and must not pay for owner bookkeeping it never used.
  *
- * The tombstone entry ITSELF is load-bearing and is deliberately still written:
- * a late `attach()` on a closed scope has to observe closure and notify its
- * owner immediately, otherwise deferred work whose transport died during the
- * handler is stored against a dead scope and never cancelled — the leak class
- * this machinery exists to prevent. Only the collections are made lazy.
+ * For a scope that does not state its own closure — a connection, and the
+ * plain object every leg here uses — the tombstone entry ITSELF is
+ * load-bearing and is deliberately still written: a late `attach()` on a
+ * closed scope has to observe closure and notify its owner immediately,
+ * otherwise deferred work whose transport died during the handler is stored
+ * against a dead scope and never cancelled — the leak class this machinery
+ * exists to prevent. Only the collections are made lazy. (An HTTP/2 stream
+ * is a `Lifetime` scope: its own `closed` flag stands for the tombstone while
+ * nothing attached — Unit 1.120.)
  *
  * The second and third assertions exist because the obvious lean tombstone
  * (`['closed' => true]` alone) is a FATAL bug: `attach()`'s closed branch does

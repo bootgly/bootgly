@@ -61,8 +61,15 @@ final class Buffers
    ];
 
    // * Config
-   /** The share of the worker budget this owner draws on. */
-   public private(set) Shares $Share;
+   /**
+    * The share of the worker budget this owner draws on.
+    *
+    * Starts at Transport, its declared default, and the constructor writes
+    * only another share. Like `$stamp`, it declares a default because a typed
+    * property that starts uninitialized sends the write that initializes it
+    * through PHP's generic property handler.
+    */
+   public private(set) Shares $Share = Shares::Transport;
 
    // * Metadata
    /** Authoritative total; the Server property is its public diagnostic. */
@@ -99,14 +106,24 @@ final class Buffers
          return $retained + max(0, $room);
       }
    }
-   /** Ledger generation `$retained` was reserved in. */
-   private int $stamp;
+   /**
+    * Ledger generation `$retained` was reserved in — set to the current
+    * `epoch` by the constructor.
+    */
+   private int $stamp = 0;
 
 
+   /**
+    * A hot caller passes its share explicitly: an enum default parameter is
+    * evaluated again on every call that omits it.
+    */
    public function __construct (Shares $Share = Shares::Transport)
    {
       // * Config
-      $this->Share = $Share;
+      // ? Transport is the declared default: only another share is written
+      if ($Share !== Shares::Transport) {
+         $this->Share = $Share;
+      }
 
       // * Metadata
       $this->stamp = self::$epoch;
@@ -141,7 +158,10 @@ final class Buffers
             return false;
          }
 
-         if ($growth > $this->limit($limit) - self::$held[$share]) {
+         // ? `Shares::Transport` (value 0) is capped by the whole budget,
+         //   which the line above already tests: its share never exceeds
+         //   the total (`held[s] <= total`), so only another share is checked
+         if ($share !== 0 && $growth > $this->limit($limit) - self::$held[$share]) {
             return false;
          }
       }

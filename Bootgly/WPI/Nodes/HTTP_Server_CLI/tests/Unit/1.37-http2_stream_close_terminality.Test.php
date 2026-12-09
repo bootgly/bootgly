@@ -17,8 +17,9 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2\Stream;
  * connection teardown, graceful end and the SSE resource — and any of them can
  * fire after another already did. Every collaborator the method touches is
  * separately idempotent (`Buffers::release()` early-returns at zero,
- * `Bodies::release()` saturates, `Ownership::close()` keeps a terminal
- * tombstone, and the primary owner is captured and cleared before any
+ * `Bodies::release()` saturates, `Ownership::close()` is terminal — a
+ * tombstone, or for a stream nobody attached to its own `closed` flag
+ * (`Lifetime`) — and the primary owner is captured and cleared before any
  * callback), so a plain second close on an untouched stream converges no matter
  * what — which is exactly why the guard's absence is invisible to 1.31 and to
  * every wire-level suite.
@@ -171,8 +172,9 @@ return new Test(
 
       $reservedD = $BodiesD->reserve(9, 0);
       $StreamD->body = 'BODY-NINE';
-      $StreamD->Buffers->reserve(4);
-      $StreamD->HeadBuffers->reserve(16);
+      // ! One token: an admitted head of 16 plus a 4-byte tail
+      $StreamD->head = 16;
+      $StreamD->Buffers->reserve(20);
 
       $Collected = fopen('php://memory', 'rb+');
       $StreamD->chunks = [['handler' => $Collected, 'data' => null]];
@@ -194,7 +196,7 @@ return new Test(
          'reserved' => $reservedD,
          'body_released' => $BodiesD->retained,
          'buffers' => $StreamD->Buffers->retained,
-         'head_buffers' => $StreamD->HeadBuffers->retained,
+         'head_price' => $StreamD->head,
       ];
 
       if (is_resource($Collected)) {
@@ -241,7 +243,7 @@ return new Test(
                'reserved' => true,
                'body_released' => 0,
                'buffers' => 0,
-               'head_buffers' => 0,
+               'head_price' => 0,
             ],
             'ledger' => 0,
          ])

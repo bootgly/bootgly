@@ -197,12 +197,44 @@ return new Suite(
       // # 1.4.9: both encoders and the deferred job loop emit the switch —
       //   the protocol's head alone, never a 101 without it
       '1.108-upgrade_emission',
+      // # 1.5.0: an HTTP/2 Stream starts in one exact state and its id is
+      //   written once; a request head reserves its exact price on the
+      //   stream's token; every request-head check keeps its exact outcome
+      //   and order
+      '1.109-http2_stream_initial_state',
+      '1.110-http2_head_price',
+      '1.111-http2_field_validation_outcomes',
+      // # 1.5.0: the worker byte ledger returns to its base after every
+      //   HTTP/2 response — one frame, several, parked, reset or torn down
+      '1.112-http2_response_ledger_restored',
       // # 1.4.10: a short write whose unsent suffix is refused records the
       //   truncation, so no teardown write (HTTP/2 GOAWAY) follows the cut
       '1.113-refused_suffix_records_truncation',
       // # 1.4.10: the 100 Continue interim response queues behind a
       //   response still draining, never ahead of it
       '1.114-expect_continue_ordered_writer',
+      // # 1.5.0: a connection answered in a pipelined read stays HTTP/1.1 —
+      //   its held response counts, and the HTTP/2 preface behind it is
+      //   refused as an HTTP/1.1 request line
+      '1.115-pipelined_prior_knowledge_after_response',
+      // # 1.5.0: a stream that ends with its HEADERS never moves the
+      //   request-deadline timer an incomplete stream armed
+      '1.116-http2_bodyless_streams_keep_deadline_timer',
+      // # 1.5.0: a body within both send windows and the peer frame size is
+      //   one unparked DATA frame that debits both windows; one octet past
+      //   a window or the frame size parks it (the batch bound: HTTP2 7.4);
+      //   sustained and refused streams keep their state
+      '1.117-http2_one_frame_lane',
+      // # 1.4.13: a fresh Request, Header and Body hold their exact start
+      //   values with no constructor write; a Header no decoder defined
+      //   reads raw "" and length 0
+      '1.118-request_fresh_state',
+      // # 1.4.13: an HTTP/2 stream holds one ledger token — its head price
+      //   plus its outbound tail — through resolve, park, drain and close
+      '1.119-http2_stream_one_ledger_token',
+      // # 1.4.13: an HTTP/2 stream nobody attached to closes without an
+      //   Ownership tombstone; a late owner is still notified exactly once
+      '1.120-http2_stream_lifetime_tombstone',
       // # 1.4.12: every spelling of the root (a query string, an empty
       //   query, extra slashes) reaches the root route, path '/'
       '1.125-router_root_spellings',

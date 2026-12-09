@@ -90,19 +90,27 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    use Redactable;
 
 
-   // @ Maximum serialized DATA retained by one decoder callback. This bounds
-   //   the event-local duplicate created while disk-backed tails are framed,
-   //   even when a peer advertises the RFC maximum flow-control windows.
-   protected const int DATA_BATCH = 1024 * 1024;
+   /**
+    * Maximum serialized DATA (frame headers included) one callback builds.
+    * It bounds the event-local duplicate created while disk-backed tails are
+    * framed, even when a peer advertises the RFC maximum flow-control windows.
+    *
+    * `Encoder_HTTP2::frame()`'s one-frame lane is `drain()`'s single-frame
+    * case: it takes a body only while that body, as one DATA frame (9 octets
+    * of header plus the body), fits this batch.
+    */
+   public const int DATA_BATCH = 1024 * 1024;
    // @ Large file segments reopen at most once per 4 KiB of useful credit.
    //   Small files retain byte-granular flow-control behavior, while a peer
    //   cannot turn every one-byte WINDOW_UPDATE on a huge file into a full
    //   open/stat/seek/read/close cycle.
    protected const int FILE_QUANTUM = 4096;
-   // @ Decoded heads retain semantic strings, an associative field map and,
-   //   after dispatch, a synthesized raw-header representation. The logical
-   //   reservation deliberately overprices those bytes plus PHP container
-   //   overhead; it is a stable security budget, not an RSS estimator.
+   // @ Decoded heads retain semantic strings and an associative field map;
+   //   no raw-header block is kept (`Header->raw` is `''` on HTTP/2). The
+   //   factor stays 2 — fail-closed: `$Request->raw` still builds a copy of
+   //   the field lines whenever a handler reads it. The logical reservation
+   //   deliberately overprices those bytes plus PHP container overhead; it is
+   //   a stable security budget, not an RSS estimator.
    protected const int HEAD_LIST_FACTOR = 2;
    protected const int HEAD_FIELD_BYTES = 384;
    protected const int HEAD_BASE_BYTES = 1024;
@@ -113,6 +121,11 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    protected const int HPACK_LIST_FACTOR = 2;
    protected const int HPACK_ENTRY_BYTES = 384;
    protected const int HPACK_BASE_BYTES = 1024;
+   // @ HPACK's one-slot `:path` memo retains two more strings for the
+   //   connection's life: at most 126 Huffman octets and the 201 characters
+   //   they decode to (5-bit shortest code) — 160 + 256 bytes in PHP's
+   //   allocator bins.
+   protected const int HPACK_MEMO_BYTES = 512;
    protected const int NANOSECOND = 1_000_000_000;
 
    // @ Connection-specific fields forbidden in HTTP/2 requests (RFC 9113 §8.2.2)
@@ -992,6 +1005,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       if ($fields === null) {
          return $this->fail($Package, Errors::Compression, 'header block decode failed');
       }
+      // ! The list's octets, summed by the decode itself (for `price()`)
+      $list = $this->HPACK->total;
 
       // ? Self-dependent priority on the HEADERS is a stream error (§5.3.1)
       if ($this->circular) {
@@ -1105,7 +1120,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          if (strspn($name, self::FIELD_NAME) !== strlen($name)) {
             return $this->reset($stream, Errors::Protocol);
          }
-         // ? Decoded values must not carry invalid CTLs into Header->raw
+         // ? Decoded values must not carry invalid CTLs into the field map
+         //   (nor into the field lines `$Request->raw` builds from it)
          if (strpbrk($value, self::FIELD_VALUE_CTLS) !== false) {
             return $this->reset($stream, Errors::Protocol);
          }
@@ -1205,7 +1221,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       // ! Persistent decoded heads share both the per-connection transport
       //   ceiling and the worker-wide Buffers authority. Charge BEFORE the
       //   Stream adopts the map so pressure cannot create untracked owners.
-      $head = $this->price($fields);
+      $head = $this->price($list, count($fields));
       if ($head === null) {
          return $this->fail(
             $Package,
@@ -1248,13 +1264,16 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $Stream->length = $size;
       $this->Streams[$stream] = $Stream;
       $this->opened++;
-      $this->watch();
+      // ? Only an incomplete stream can move the nearest request deadline:
+      //   one that ended with its HEADERS is built with deadline 0, never armed
+      if ($deadline > 0) {
+         $this->watch();
+      }
 
       // ?: END_STREAM on HEADERS — bodyless request, dispatch now
       if ($this->ending) {
+         // ! Its deadline is already 0: marking it ended moves no timer
          $Stream->ended = true;
-         $Stream->deadline = 0;
-         $this->watch();
          if ($this->dispatch($Package, $Stream)) {
             return States::Complete;
          }
@@ -1280,8 +1299,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
 
       $fields = $Stream->fields;
 
-      // @ Test-harness dispatch: mirror `Frame::parse()`'s header hook
-      if (SAPI::$Environment === Environments::Test && isSet($fields['x-bootgly-test'])) {
+      // @ Test-harness dispatch: mirror `Frame::parse()`'s header hook (the
+      //   field test first: it skips the class-constant fetch on live traffic)
+      if (isSet($fields['x-bootgly-test']) && SAPI::$Environment === Environments::Test) {
          $value = $fields['x-bootgly-test'];
          SAPI::$testIndexHeader = (is_array($value) === false && ctype_digit($value)) ? (int) $value : null;
          unset($fields['x-bootgly-test']);
@@ -1298,8 +1318,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          stream: $Stream->id
       );
       // ? A JSON body that could not be decoded within the bodies share of
-      //   the worker budget is refused before any handler decodes it
-      if ($Request->check() === false) {
+      //   the worker budget is refused before any handler decodes it — a
+      //   stream without a body has nothing to price (`check()` passes an
+      //   empty body: it is no valid JSON)
+      if ($Stream->body !== '' && $Request->check() === false) {
          $this->deny($Stream->id, 413);
          return false;
       }
@@ -1507,7 +1529,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
     * segments are read lazily per batch — never materialized whole.
     *
     * Called by `pump()` (window credit arrived) and by
-    * `Encoder_HTTP2::frame()` (first drain, DATA rides with HEADERS).
+    * `Encoder_HTTP2::frame()` (first drain, DATA rides with HEADERS) for
+    * every response its one-frame lane does not take — that lane is this
+    * method's single-frame case, written out.
     *
     * @param null|int $budget Maximum serialized bytes for this call. `null`
     *                         selects the hard per-callback DATA batch.
@@ -1954,14 +1978,26 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    }
 
    /**
-    * Admit one decoded head under the connection and worker authorities.
+    * Admit one decoded head under the connection and worker authorities, on
+    * the stream's one token: its price joins the token and stays recorded in
+    * `Stream::$head`, so every later resize of the token (`measure()`) keeps
+    * it until `Stream::close()` returns both.
     */
    protected function admit (Stream $Stream, int $bytes): bool
    {
-      return $this->permit($Stream->HeadBuffers, $bytes);
+      // ?
+      if ($this->permit($Stream->Buffers, $bytes) === false) {
+         return false;
+      }
+
+      // @
+      $Stream->head = $bytes;
+
+      // :
+      return true;
    }
 
-   /** Conservatively price one connection's advertised HPACK table capacity. */
+   /** Conservatively price one connection's advertised HPACK table capacity and its `:path` memo. */
    protected static function estimate (int $limit): int
    {
       $table = max(0, $limit);
@@ -1972,13 +2008,14 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $entries = intdiv($table, 32);
       if (
          $entries > intdiv(
-            PHP_INT_MAX - self::HPACK_BASE_BYTES,
+            PHP_INT_MAX - self::HPACK_BASE_BYTES - self::HPACK_MEMO_BYTES,
             self::HPACK_ENTRY_BYTES
          )
       ) {
          return PHP_INT_MAX;
       }
       $containers = self::HPACK_BASE_BYTES
+         + self::HPACK_MEMO_BYTES
          + $entries * self::HPACK_ENTRY_BYTES;
       if ($strings > PHP_INT_MAX - $containers) {
          return PHP_INT_MAX;
@@ -1996,13 +2033,14 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       }
       $retained += $this->HPACKBuffers->retained;
 
+      // @@ Each stream's one token (head + tail) read in place: no array
+      //   built per stream
       foreach ($this->Streams as $Stream) {
-         foreach ([$Stream->HeadBuffers, $Stream->Buffers] as $Buffers) {
-            if ($Buffers->retained > PHP_INT_MAX - $retained) {
-               return PHP_INT_MAX;
-            }
-            $retained += $Buffers->retained;
+         $bytes = $Stream->Buffers->retained;
+         if ($bytes > PHP_INT_MAX - $retained) {
+            return PHP_INT_MAX;
          }
+         $retained += $bytes;
       }
 
       return $retained;
@@ -2029,24 +2067,15 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    /**
     * Price a decoded list plus persistent string/map/raw container overhead.
     *
-    * @param array<int, array{0: string, 1: string}> $fields
+    * @param int $list The list's octets, Σ(name + value + 32) — `HPACK::$total`.
+    * @param int $count Its field count.
     */
-   protected function price (array $fields): null|int
+   protected function price (int $list, int $count): null|int
    {
-      $list = 0;
-      foreach ($fields as [$name, $value]) {
-         $entry = strlen($name) + strlen($value) + 32;
-         if ($entry > PHP_INT_MAX - $list) {
-            return null;
-         }
-         $list += $entry;
-      }
-
       if ($list > intdiv(PHP_INT_MAX, self::HEAD_LIST_FACTOR)) {
          return null;
       }
       $semantic = $list * self::HEAD_LIST_FACTOR;
-      $count = count($fields);
       if (
          $count > intdiv(
             PHP_INT_MAX - self::HEAD_BASE_BYTES,

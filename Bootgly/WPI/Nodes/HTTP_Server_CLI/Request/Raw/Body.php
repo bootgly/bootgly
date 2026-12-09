@@ -16,40 +16,29 @@ use function preg_match;
 use function trim;
 
 
+/**
+ * The decoded body of a server Request.
+ *
+ * Every slot is declared with its default and there is no constructor: a
+ * fresh Body costs no property write (the HTTP/2 decoder builds one per
+ * stream), and `reset()` restores exactly that state.
+ */
 class Body
 {
    // * Config
    // ...
 
    // * Data
-   public string $raw;
-   public string|null $input;
+   public string $raw = '';
+   public string|null $input = null;
 
    // * Metadata
-   public int|null $length;
-   public int|null $position;
-   public int|null $downloaded;
-   public bool $waiting;
-   public bool $streaming;
+   public int|null $length = null;
+   public int|null $position = null;
+   public int|null $downloaded = null;
+   public bool $waiting = false;
+   public bool $streaming = false;
 
-
-   public function __construct ()
-   {
-      // * Config
-      // ... inherited
-
-      // * Data
-      $this->raw = '';
-      $this->input = null;
-
-      // * Metadata
-      $this->length = null;
-      $this->position = null;
-      $this->downloaded = null;
-      // ---
-      $this->waiting = false;
-      $this->streaming = false;
-   }
 
    /**
     * Assume the decoded body of a cached template Body.
@@ -74,7 +63,7 @@ class Body
    }
 
    /**
-    * Reset every member to its constructor default.
+    * Reset every member to its declared default.
     *
     * Used by `Request::reset()` on the per-connection cache-miss path: a
     * body-less `Request::decode()` writes only `position`, so without this

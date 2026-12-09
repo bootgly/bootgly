@@ -11,6 +11,7 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
 
 
+use const PHP_INT_MAX;
 use function fclose;
 use function is_resource;
 use function is_string;
@@ -18,8 +19,10 @@ use function strlen;
 use Throwable;
 
 use Bootgly\WPI\Endpoints\Servers\Disconnecting;
+use Bootgly\WPI\Endpoints\Servers\Lifetime;
 use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers\Shares;
 
 
 /**
@@ -28,69 +31,82 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
  * Holds the decoded request head (pseudo-header targets + regular fields)
  * and accumulates the request body until END_STREAM, when the stream is
  * dispatched as a Bootgly Request.
+ *
+ * Built once per request, so every property that can take a default declares
+ * it: a typed property that starts uninitialized sends the write that
+ * initializes it through PHP's generic property handler, while one that
+ * starts at its default takes the typed-property fast path from its first
+ * write. Only the object slots and the readonly `$id` start uninitialized.
  */
-class Stream
+final class Stream implements Lifetime
 {
    // * Data
    // # Request head (from the HEADERS block pseudo-headers)
-   public string $method;
-   public string $target;
-   public string $scheme;
-   public string $authority;
+   public string $method = '';
+   public string $target = '';
+   public string $scheme = '';
+   public string $authority = '';
    /** @var array<string, string|array<int, string>> lowercased regular fields */
-   public array $fields;
+   public array $fields = [];
    // # Request body (DATA frames accumulate here until END_STREAM)
-   public string $body;
+   public string $body = '';
    public Bodies $Bodies;
-   // @ Worker-wide reservation for the persistent decoded request head.
-   //   Kept separate from outbound Buffers because response encoders resize
-   //   that token absolutely as flow-controlled tails grow and drain.
-   public Buffers $HeadBuffers;
 
    // * Metadata
    public readonly int $id;
+   // @ Price of the persistent decoded request head, admitted by the decoder
+   //   on `$Buffers` before the stream adopts the head. It stays part of
+   //   that one token until close(): every resize of the token states it
+   //   through measure() (head + outbound tail).
+   public int $head = 0;
    // @ Absolute monotonic deadline for receiving END_STREAM. Zero means the
    //   remote side already ended while the opening HEADERS was resolved.
-   public int $deadline;
+   public int $deadline = 0;
    // # Flow control
    // @ Outbound (send) window — decremented by DATA we send, raised by
    //   WINDOW_UPDATE / SETTINGS_INITIAL_WINDOW_SIZE deltas from the peer.
-   public int $window;
+   public int $window = 0;
    // @ Inbound (receive) window we granted the peer — decremented by every
    //   DATA payload, credited back by the WINDOW_UPDATEs we emit; a peer
    //   driving it negative gets RST_STREAM(FLOW_CONTROL_ERROR).
-   public int $supply;
+   public int $supply = 0;
    // @ Inbound octets pending replenishment (since the last stream WINDOW_UPDATE).
-   public int $pending;
+   public int $pending = 0;
    // @ Outbound DATA blocked by an exhausted window, waiting for credit.
-   public string $backlog;
-   // @ Worker-wide reservation for this stream's in-memory outbound tail.
+   public string $backlog = '';
+   // @ Worker-wide reservation for this stream: its decoded head (`$head`)
+   //   plus its in-memory outbound tail — one token, sized by measure().
    public Buffers $Buffers;
    // @ Flow-control progress clock: stamped when backlog bytes are actually
    //   CONSUMED by drain() and when a write first parks bytes into an empty
    //   backlog. A non-empty backlog whose clock stops advancing is a real
    //   stall — net-size sampling alone cannot tell progress from
    //   replenishment (SSE stall deadline reads this).
-   public int $drained;
+   public int $drained = 0;
    /** @var array<int, array<string, mixed>> Outbound file/pad segments. */
-   public array $chunks;
+   public array $chunks = [];
    // @ Current outbound file/pad segment index.
-   public int $chunk;
+   public int $chunk = 0;
    // # State
    // @ Declared `content-length` (mismatch at END_STREAM is a stream error)
-   public null|int $length;
+   public null|int $length = null;
    // @ Remote side closed (END_STREAM received)
-   public bool $ended;
+   public bool $ended = false;
    // @ Local side responded (response frames fully emitted)
-   public bool $responded;
+   public bool $responded = false;
    // @ Long-lived local stream (e.g. SSE) — `drain()`/`pump()` never emit
    //   END_STREAM nor release the stream while set
-   public bool $sustained;
-   private bool $closed;
+   public bool $sustained = false;
+   /**
+    * Whether close() ran. It turns true once, before close() calls
+    * `Ownership::close()`, and never back: a stream nobody attached to gets
+    * no `Ownership` tombstone, and a late attach reads this flag instead.
+    */
+   public private(set) bool $closed = false;
    // @ Teardown owner of a sustained stream (e.g. the SSE resource) —
    //   notified exactly once by close(), on every release path (RST_STREAM,
    //   GOAWAY, connection teardown, graceful end)
-   public null|Disconnecting $Owner;
+   public null|Disconnecting $Owner = null;
 
 
    public function __construct (
@@ -102,32 +118,17 @@ class Stream
    )
    {
       // * Data
-      $this->method = '';
-      $this->target = '';
-      $this->scheme = '';
-      $this->authority = '';
-      $this->fields = [];
-      $this->body = '';
+      // ! Every other property starts at its declared default
       $this->Bodies = $Bodies;
-      $this->HeadBuffers = new Buffers;
 
       // * Metadata
       $this->id = $id;
       $this->deadline = $deadline;
       $this->window = $window;
       $this->supply = $supply;
-      $this->pending = 0;
-      $this->backlog = '';
-      $this->Buffers = new Buffers;
-      $this->drained = 0;
-      $this->chunks = [];
-      $this->chunk = 0;
-      $this->length = null;
-      $this->ended = false;
-      $this->responded = false;
-      $this->sustained = false;
-      $this->closed = false;
-      $this->Owner = null;
+      // ! The share passed explicitly: the enum default would be evaluated
+      //   again on every construction
+      $this->Buffers = new Buffers(Shares::Transport);
    }
 
    public function close (): void
@@ -138,6 +139,10 @@ class Stream
 
       // ! Commit before callbacks: re-entrant close is a no-op and owners
       //   attached from a teardown callback observe closure immediately.
+      //   Also before Ownership::close(), which reads it (Lifetime): a
+      //   stream nobody attached to gets no tombstone only because the flag
+      //   already says it closed — a late attach reads it instead. Set
+      //   after, every stream would write the tombstone again.
       $this->closed = true;
 
       // ! Capture and clear the primary owner before invoking registry
@@ -149,16 +154,15 @@ class Stream
       //   owner callback can re-enter and attach more work.
       Ownership::close($this);
 
-      // @ Release actual request-head owners before their logical budget.
-      //   Clearing matters when a sustained-stream resource still references
-      //   this object after decoder removal.
+      // @ Drop the request-head owners. Clearing matters when a
+      //   sustained-stream resource still references this object after
+      //   decoder removal; their budget is returned with the tail below.
       $this->method = '';
       $this->target = '';
       $this->scheme = '';
       $this->authority = '';
       $this->fields = [];
       $this->deadline = 0;
-      $this->HeadBuffers->release();
 
       // @ Body accounting is stream-owned and idempotent: every normal,
       //   reset, denial, GOAWAY, and transport teardown already converges
@@ -176,6 +180,11 @@ class Stream
       $this->chunks = [];
       $this->chunk = 0;
       $this->backlog = '';
+      // @ One release returns head and tail together, after every owner of
+      //   either is gone. `head` is zeroed first: a resize after close (an
+      //   SSE write, a drain reconcile) measures 0 and can never re-charge
+      //   the head of a closed stream.
+      $this->head = 0;
       $this->Buffers->release();
 
       // # Notify the owning unit exactly once (disconnect() is idempotent)
@@ -189,11 +198,13 @@ class Stream
    }
 
    /**
-    * Measure the stream's persistent in-memory outbound tail, at the
-    * allocator footprint of each held string (`Buffers::weigh()`).
+    * Measure what the stream's one token (`$Buffers`) holds: the admitted
+    * request-head price (`$head`) plus the persistent in-memory outbound
+    * tail, each held string at its allocator footprint (`Buffers::weigh()`).
     *
     * File ranges remain disk-backed and are intentionally excluded. Only
-    * unread raw backlog and in-memory pad segments are charged.
+    * unread raw backlog and in-memory pad segments are charged. A total past
+    * `PHP_INT_MAX` saturates there, so it never fits a budget.
     */
    public function measure (): int
    {
@@ -210,6 +221,11 @@ class Stream
          $bytes += Buffers::weigh(strlen($segment['data']));
       }
 
-      return $bytes;
+      // ? Head + tail past what an int holds: saturate
+      if ($bytes > PHP_INT_MAX - $this->head) {
+         return PHP_INT_MAX;
+      }
+
+      return $this->head + $bytes;
    }
 }

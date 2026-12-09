@@ -40,7 +40,8 @@ $headWorkerCap = 256 * 1024;
 $HPACKLimit = 4096;
 $HPACKCapacity = 2 * $HPACKLimit
    + intdiv($HPACKLimit, 32) * 384
-   + 1024;
+   + 1024
+   + 512;
 $workerCap = $headWorkerCap + $connectionCount * $HPACKCapacity;
 $heapFloor = 8 * 1024 * 1024;
 $probe = [
@@ -686,8 +687,10 @@ return new Test(
                $connectionStreams++;
                $taggedStreams++;
                $bodyBytes += strlen($Stream->body);
-               $streamLedger += $Stream->Buffers->retained;
-               $headLedger += $Stream->HeadBuffers->retained;
+               // ! One token per stream: its admitted head (`head`) plus
+               //   its outbound tail — split back into the two ledgers
+               $streamLedger += $Stream->Buffers->retained - $Stream->head;
+               $headLedger += $Stream->head;
 
                $listBytes = strlen(':method') + strlen($Stream->method) + 32
                   + strlen(':scheme') + strlen($Stream->scheme) + 32

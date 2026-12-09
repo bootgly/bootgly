@@ -20,6 +20,11 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCPPackages;
  * read event would ever revisit the unserved requests, so stopping after the
  * stashed response silently drops them. Follow-up responses must append to
  * `pendingBuffer` in order and drain on the next write event.
+ *
+ * A fresh writer gathers the responses of a pipelined read and writes them
+ * at its end, so the stall hits that one write (A); a writer that still owes
+ * an earlier response gathers nothing, and the pipeline goes on behind the
+ * deferred write (B).
  */
 
 if (! class_exists('U110Stream', false)) {
@@ -155,29 +160,10 @@ return new Test(
          stream_wrapper_register($scheme, U110Stream::class);
       }
 
-      // ! Three zero-writes: response 1 stalls (fast lane + state machine),
-      //   then response 2's resume-append attempt stalls once more — both
-      //   responses are queued when reading() returns.
-      U110Stream::reset('REQ1REQ2', 3);
-      U110Encoder::$responses = 0;
-      $Socket = fopen($scheme . '://probe', 'w+');
-      if (! is_resource($Socket)) {
-         yield new Assertion(description: 'U110 probe stream opens')
-            ->expect(false)
-            ->to->be(true)
-            ->assert();
-         return;
-      }
-
       $OldDecoder = TCPServer::$Decoder;
       $OldEncoder = TCPServer::$Encoder;
       $OldEvent = isset(TCPServer::$Event) ? TCPServer::$Event : null;
 
-      $Decoder = new U110Decoder;
-      $Connection = new U110Connection($Socket);
-      $Package = new class($Connection) extends TCPPackages {};
-
-      TCPServer::$Decoder = $Decoder;
       TCPServer::$Encoder = new U110Encoder;
       // ! This pipeline test needs deterministic zero writes from a
       //   non-selectable user-space stream. Preserve writable registration
@@ -193,15 +179,69 @@ return new Test(
          };
       }
 
+      /**
+       * Read `REQ1REQ2` in one read behind `$zeros` refused writes — after
+       * writing `$owed` first, when given — then resume once.
+       *
+       * @return array{decoded: array<int,string>, pending: string, stalled: string, written: string, left: string, closed: bool}
+       */
+      $drive = static function (int $zeros, string $owed) use ($scheme): array {
+         U110Stream::reset('REQ1REQ2', $zeros);
+         U110Encoder::$responses = 0;
+         $Socket = fopen("{$scheme}://probe", 'w+');
+         if (! is_resource($Socket)) {
+            throw new RuntimeException('U110 probe stream failed to open.');
+         }
+
+         $Decoder = new U110Decoder;
+         TCPServer::$Decoder = $Decoder;
+         $Connection = new U110Connection($Socket);
+         $Package = new class($Connection) extends TCPPackages {};
+
+         try {
+            // ? A response an earlier read left stalled: the writer owes it
+            if ($owed !== '') {
+               $Package->writing($Socket, strlen($owed), $owed);
+            }
+
+            $Package->reading($Socket);
+
+            $decoded = $Decoder->decoded;
+            $pending = $Package->pendingBuffer;
+            $stalled = U110Stream::$written;
+
+            // @ Event loop signals writable: resume drains the queue in order.
+            $Package->writing($Socket);
+         }
+         finally {
+            if (is_resource($Socket)) {
+               @fclose($Socket);
+            }
+         }
+
+         // :
+         return [
+            'decoded' => $decoded,
+            'pending' => $pending,
+            'stalled' => $stalled,
+            'written' => U110Stream::$written,
+            'left' => $Package->pendingBuffer,
+            'closed' => $Connection->closed,
+         ];
+      };
+
       try {
-         $Package->reading($Socket);
-
-         $decoded = $Decoder->decoded;
-         $pending = $Package->pendingBuffer;
-         $writtenWhileStalled = U110Stream::$written;
-
-         // @ Event loop signals writable: resume drains the queue in order.
-         $Package->writing($Socket);
+         // # A — a fresh writer: the read's responses are gathered and leave in
+         //   one write at its end. Two zero writes stall that write (fast lane
+         //   + state machine) — both responses are queued when reading()
+         //   returns.
+         $A = $drive(2, '');
+         // # B — the writer still owes a response an earlier read left stalled
+         //   (`R0`): nothing is gathered, each response appends to
+         //   `pendingBuffer` behind the deferred write — and the pipeline goes
+         //   on. Four zero writes: `R0` stalls (fast lane + state machine),
+         //   then each response's resume-append attempt stalls once more.
+         $B = $drive(4, 'R0');
       }
       finally {
          TCPServer::$Decoder = $OldDecoder;
@@ -209,31 +249,48 @@ return new Test(
          if ($OldEvent !== null) {
             TCPServer::$Event = $OldEvent;
          }
-
-         if (is_resource($Socket)) {
-            @fclose($Socket);
-         }
       }
 
       yield new Assertion(
-         description: 'Both pipelined requests are decoded despite the stalled first response',
+         description: 'A: both pipelined requests are decoded despite the stalled write',
       )
-         ->expect($decoded)
+         ->expect($A['decoded'])
          ->to->be(['REQ1REQ2', 'REQ2'])
          ->assert();
 
       yield new Assertion(
-         description: 'Both responses are queued in order while the socket stalls',
+         description: 'A: both responses are queued in order while the socket stalls',
       )
-         ->expect([$pending, $writtenWhileStalled])
+         ->expect([$A['pending'], $A['stalled']])
          ->to->be(['R1R2', ''])
          ->assert();
 
       yield new Assertion(
-         description: 'The write-ready resume drains the queued responses in order',
+         description: 'A: the write-ready resume drains the queued responses in order',
       )
-         ->expect([U110Stream::$written, $Package->pendingBuffer, $Connection->closed])
+         ->expect([$A['written'], $A['left'], $A['closed']])
          ->to->be(['R1R2', '', false])
+         ->assert();
+
+      yield new Assertion(
+         description: 'B: both pipelined requests are decoded behind the deferred write',
+      )
+         ->expect($B['decoded'])
+         ->to->be(['REQ1REQ2', 'REQ2'])
+         ->assert();
+
+      yield new Assertion(
+         description: 'B: both responses are queued in order behind the owed one while the socket stalls',
+      )
+         ->expect([$B['pending'], $B['stalled']])
+         ->to->be(['R0R1R2', ''])
+         ->assert();
+
+      yield new Assertion(
+         description: 'B: the write-ready resume drains the owed and the queued responses in order',
+      )
+         ->expect([$B['written'], $B['left'], $B['closed']])
+         ->to->be(['R0R1R2', '', false])
          ->assert();
    })
 );

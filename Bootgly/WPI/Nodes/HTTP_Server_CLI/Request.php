@@ -564,30 +564,58 @@ class Request
    }
    /**
     * Set by the `files` setter when at least one uploaded file part lands in
-    * `$_files`. Reset by `clean()` and by `reset()` / `__clone()` / the
-    * constructor. Lets the Encoder gate `$Request->clean()` to a single
+    * `$_files`. Reset by `clean()` and by `reset()` / `__clone()`; `false`
+    * on a fresh Request. Lets the Encoder gate `$Request->clean()` to a single
     * boolean check per request — most requests carry no uploads and pay zero.
     */
    public bool $hasFiles = false;
 
    // * Metadata
    /**
-    * The request line, the header block (`Header->raw`) and the body bytes
-    * (`Body->raw`) — the same whether or not `input` was read.
+    * The request line, the header block and the body bytes (`Body->raw`) —
+    * the same whether or not `input` was read.
+    *
+    * On HTTP/1 the header block is `Header->raw`, the field lines as
+    * received. An HTTP/2 head has no raw block (`Header->raw` is `''`): its
+    * field lines are built on each read from the current `Header->fields`,
+    * one line per value of a repeated field — so a field removed or appended
+    * since the head was decoded reads as it is now, where HTTP/1 keeps the
+    * block as received.
     *
     * Not the bytes on the wire, so never forward it as a request: a chunked
     * body is held de-chunked under its `Transfer-Encoding: chunked` head, a
     * multipart body streamed to files is absent, and an HTTP/2 head is
-    * rebuilt from its decoded fields.
+    * built from its decoded fields.
     */
    public string $raw {
       get {
+         // ! The header block: as received (HTTP/1), or the field lines of
+         //   the current field map (HTTP/2, which keeps no raw block). The
+         //   protocol, not `stream`, tells them apart: a clone zeroes `stream`
+         //   and keeps the HTTP/2 head
+         if ($this->protocol !== 'HTTP/2') {
+            $head = $this->Header->raw;
+         }
+         else {
+            $head = '';
+            // @@
+            foreach ($this->Header->fields as $name => $value) {
+               if (is_array($value)) {
+                  foreach ($value as $entry) {
+                     $head .= "{$name}: {$entry}\r\n";
+                  }
+                  continue;
+               }
+               $head .= "{$name}: {$value}\r\n";
+            }
+         }
+
          $raw = <<<RAW
          {$this->method} {$this->URI} {$this->protocol}
          RAW;
 
          $raw .= "\r\n";
-         $raw .= $this->Header->raw;
+         $raw .= $head;
          $raw .= "\r\n";
          $raw .= $this->Body->raw;
 
@@ -745,7 +773,7 @@ class Request
    /**
     * The Request arrival Unix timestamp.
     */
-   public protected(set) int $time;
+   public protected(set) int $time = 0;
    public static int $multiparts = 0;
    /**
     * Authenticated principal exposed by router authentication guards.
@@ -804,20 +832,13 @@ class Request
 
    public function __construct ()
    {
+      // ! Every other slot is declared with its default — the HTTP/2 decoder
+      //   builds one Request per stream, and a write that repeats a declared
+      //   default costs a typed-property store each.
       $this->Header = new Header;
       $this->Body = new Body;
-
-      // * Config
-      $this->base = '';
       // TODO pre-defined filters
       // $this->Filter->sanitize(...) | $this->Filter->validate(...)
-
-      // * Data
-      // ... dynamically
-      $this->Bodies = null;
-      $this->_fields = [];
-      $this->_files = [];
-      $this->hasFiles = false;
 
       // * Metadata
       $this->time = time();
@@ -1099,8 +1120,10 @@ class Request
    /**
     * Pin this live Request for an SSE stream that reads it while it runs: an
     * SSE response takes no snapshot, so the encoder keeps the head the
-    * stream's callbacks read (`shed()` is skipped). The connection serves no
-    * other request while the stream runs.
+    * stream's callbacks read through the Request they capture (`shed()` is
+    * skipped). On HTTP/1.1 the stream holds its connection, which serves no
+    * other request while it runs; on HTTP/2 the connection keeps serving its
+    * other streams, each on a Request of its own that never touches this one.
     */
    public function pin (): void
    {
@@ -1473,6 +1496,9 @@ class Request
     * The HTTP/2 decoder (`Decoders\Decoder_HTTP2`) builds one fresh Request
     * per stream — never pooled through `assume()` — and fills every
     * decode-derived member here, mirroring the HTTP/1.1 `decode()` block.
+    * The head has no raw block: the fresh Header keeps `raw === ''` and
+    * `length === 0`, and `$Request->raw` builds its field lines from the
+    * adopted field map when it is read.
     *
     * @param array<string, string|array<int, string>> $fields lowercased field map
     */
@@ -1508,18 +1534,9 @@ class Request
       $this->closeConnection = false;
 
       // # Request Header
-      // raw — synthesized from the decoded fields ($Request->raw compat)
-      $raw = '';
-      foreach ($fields as $name => $value) {
-         if (is_array($value)) {
-            foreach ($value as $entry) {
-               $raw .= "$name: $entry\r\n";
-            }
-            continue;
-         }
-         $raw .= "$name: $value\r\n";
-      }
-      $this->Header->define(raw: $raw);
+      // ! No raw block: HPACK carries none, so `Header->raw` keeps its `''`
+      //   and `Header->length` its `0`; `$Request->raw` builds the field
+      //   lines from the field map when it is read
       // fields — adopt the lowercased map produced by the HTTP/2 decoder
       $this->Header->adopt($fields);
 

@@ -1,18 +1,34 @@
 <?php
+/*
+ * --------------------------------------------------------------------------
+ * Bootgly PHP Framework
+ * Developed by Rodrigo Vieira (@rodrigoslayertech)
+ * Copyright (c) 2023-present Bootgly and contributors
+ * Licensed under MIT
+ * --------------------------------------------------------------------------
+ */
 
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\tests\HTTP2;
 
 
 use const BOOTGLY_ROOT_DIR;
+use function count;
 use function define;
 use function defined;
 use function fclose;
 use function fopen;
 use function ftruncate;
 use function is_file;
+use function json_encode;
+use function min;
+use function sprintf;
 use function str_repeat;
+use function str_starts_with;
+use function strtok;
+use function substr;
 use function unlink;
 use function usleep;
+use Closure;
 use InvalidArgumentException;
 use RuntimeException;
 
@@ -22,11 +38,16 @@ use Bootgly\ABI\Events\Emitter;
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Tests\Suite;
 use Bootgly\API\Endpoints\Server\Modes;
+use Bootgly\WPI\Endpoints\Servers\Disconnecting;
+use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies\Refusal;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_Testing;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Events;
@@ -73,9 +94,32 @@ return new Suite(
       $holdHooks = 0;
       $capSent = 'pending';
       $capHooks = 0;
-      // ! ENC-12 over h2: the Received gate is armed once, by the case that
-      //   needs it (the last one)
+      // ! ENC-12 over h2: the Received gate is armed once, by the first case
+      //   that needs it (6.12; 8.6 and 8.7 re-arm only to pick the encoder)
       $armed = false;
+      // ! Worker buffer pressure (7.6): the reservation `/pressure/<n>`
+      //   takes, held until `/pressure-restore` releases it
+      $Pressure = null;
+      // ! Stream teardown (7.6): one owner `/pressure/<n>` attaches to its
+      //   stream (`Ownership`) — closing the stream notifies it, and it
+      //   counts the notifications; `/streams-report` reads the count and
+      //   starts it again
+      $Teardown = new class implements Disconnecting {
+         public int $calls = 0;
+
+         public function disconnect (): void
+         {
+            $this->calls++;
+         }
+      };
+      // ! Connection buffer pressure (7.7): the per-connection cap
+      //   `/connection-pressure/<n>` lowered, kept until
+      //   `/connection-pressure-restore` puts it back
+      $connectionCap = null;
+      // ! Head hygiene after the response (8.6): the Requests a handler or a
+      //   Received listener kept past their stream, by name, until
+      //   `/hygiene/report` reads them back and lets them go
+      $Retained = [];
       // ! The deferring mode of Authentication over h2: a Bearer lookup
       //   that suspends — longer for alice than for bob, past the 1.5 s
       //   guard bound for `tok-slow`; any other token is refused. The 503
@@ -98,7 +142,7 @@ return new Suite(
       )), deferred: true, timeout: 1.5);
       $HTTP_Server_CLI->on(
          Events::RequestReceived,
-         function ($Request, Response $Response) use (&$hooked, &$holdHooks, &$capSent, &$capHooks, &$armed, $Mode): Response {
+         function ($Request, Response $Response) use (&$hooked, &$holdHooks, &$capSent, &$capHooks, &$armed, &$Pressure, &$connectionCap, &$Retained, $Teardown, $Mode): Response {
             if ($Request->URI === '/auth-mode') {
                return $Mode->process($Request, $Response, static function (Request $Request, Response $Response): Response {
                   $Generation = Cancellation::fetch($Request);
@@ -106,6 +150,162 @@ return new Suite(
 
                   return $Response->send("identity={$Request->identity};snapshot={$snapshot}");
                });
+            }
+
+            // @ Sized bodies for the flow-control and DATA-framing specs
+            //   (7.1-7.4): `/sized/<n>` answers n bytes (capped at 2 MiB)
+            //   whose every 8-byte block spells its own offset in hex — a
+            //   lost, duplicated or reordered DATA byte changes the body
+            if (str_starts_with($Request->URI, '/sized/')) {
+               $size = min((int) substr($Request->URI, 7), 2 * 1024 * 1024);
+               $body = '';
+               for ($offset = 0; $offset < $size; $offset += 8) {
+                  $body .= sprintf('%08x', $offset);
+               }
+
+               return $Response->send(substr($body, 0, $size));
+            }
+
+            // @ Application framing over h2 (7.5): every Header insertion
+            //   source supplies Content-Length and Transfer-Encoding in mixed
+            //   case — the HTTP/2 encoder owns both. The presets are
+            //   worker-persistent: `/framing-restore` removes them. The
+            //   encoder masks the framing presets on the wire, so a
+            //   non-framing one rides beside them (`X-Framing-Preset`) — its
+            //   absence is what shows the removal
+            if ($Request->URI === '/framing') {
+               $Response(
+                  code: 200,
+                  headers: [
+                     'transfer-encoding' => 'chunked',
+                     'content-length' => '999',
+                     'X-Framing-Control' => 'preserved',
+                  ],
+                  body: 'abc',
+               );
+
+               $Response->Header->set('Content-Length', '123');
+               $Response->Header->append('content-length', '7');
+               $Response->Header->queue('CONTENT-LENGTH', '77');
+               $Response->Header->preset('CoNtEnT-LeNgTh', '55');
+
+               $Response->Header->set('Transfer-Encoding', 'identity');
+               $Response->Header->append('transfer-encoding', 'gzip');
+               $Response->Header->queue('TRANSFER-ENCODING', 'compress');
+               $Response->Header->preset('TrAnSfEr-EnCoDiNg', 'deflate');
+
+               $Response->Header->preset('X-Framing-Preset', 'live');
+
+               return $Response;
+            }
+
+            if ($Request->URI === '/framing-restore') {
+               $Response->Header->preset('CoNtEnT-LeNgTh', null);
+               $Response->Header->preset('TrAnSfEr-EnCoDiNg', null);
+               $Response->Header->preset('X-Framing-Preset', null);
+
+               return $Response->send('restored');
+            }
+
+            // @ Content-Length alone (7.5): prepare, set, append and queue
+            //   supply it, no Transfer-Encoding — the h2 branch skips own()
+            //   only when no framing header was sourced, so a lone
+            //   Content-Length must still be owned
+            if ($Request->URI === '/framing-length') {
+               $Response(
+                  code: 200,
+                  headers: [
+                     'content-length' => '999',
+                     'X-Framing-Control' => 'preserved',
+                  ],
+                  body: 'abc',
+               );
+
+               $Response->Header->set('Content-Length', '123');
+               $Response->Header->append('content-length', '7');
+               $Response->Header->queue('CONTENT-LENGTH', '77');
+
+               return $Response;
+            }
+
+            // @ Worker buffer pressure (7.6): `/pressure/<n>` attaches the
+            //   teardown owner to its stream, then reserves all but 8 KiB of
+            //   the worker's Buffers budget — room for request heads, not for
+            //   the n-octet body (n ≤ 16,384) it then answers. Taken in the
+            //   handler, the hold is exact when the encoder reserves that
+            //   body; it lasts until `/pressure-restore`
+            if (str_starts_with($Request->URI, '/pressure/')) {
+               $Package = Closure::bind(fn (): null|Packages => $this->Package, $Response, Response::class)();
+               $H2 = $Package?->decoded;
+               if ($H2 instanceof Decoder_HTTP2 && isSet($H2->Streams[$Request->stream])) {
+                  Ownership::attach($H2->Streams[$Request->stream], $Teardown);
+               }
+
+               $Pressure ??= new Buffers;
+               $Pressure->reserve($Pressure->available - 8192);
+
+               return $Response->send(str_repeat('p', min((int) substr($Request->URI, 10), 16384)));
+            }
+
+            if ($Request->URI === '/pressure-restore') {
+               $Pressure?->release();
+               $Pressure = null;
+
+               return $Response->send('restored');
+            }
+
+            // @ Stream census (7.6): `/streams-report` answers how many
+            //   streams its connection holds (`Decoder_HTTP2::$Streams`, its
+            //   own included) and how many stream teardowns notified the
+            //   `/pressure/<n>` owner since the last report — the count
+            //   starts again from 0
+            if ($Request->URI === '/streams-report') {
+               $Package = Closure::bind(fn (): null|Packages => $this->Package, $Response, Response::class)();
+               $H2 = $Package?->decoded;
+               $streams = $H2 instanceof Decoder_HTTP2 ? count($H2->Streams) : 0;
+               $teardowns = $Teardown->calls;
+               $Teardown->calls = 0;
+
+               return $Response->send("streams={$streams};teardowns={$teardowns}");
+            }
+
+            // @ Connection buffer pressure (7.7): `/connection-pressure/<n>`
+            //   lowers the per-connection cap (`TCP_Server_CLI::$maxPendingBytes`)
+            //   to what this connection holds plus the weight of the n-octet
+            //   body (n ≤ 16,384) it then answers, less one octet: room one
+            //   octet short of that body; the worker budget keeps its room.
+            //   What the connection holds is summed here ledger by ledger —
+            //   its receive carry, its HPACK table, each stream's head and
+            //   tail — never through `Decoder_HTTP2::weigh()`, the measure
+            //   `permit()` applies: the body is refused only while that
+            //   measure reaches this sum, so one that leaves out a non-empty
+            //   ledger admits it. The cap stays lowered until
+            //   `/connection-pressure-restore`
+            if (str_starts_with($Request->URI, '/connection-pressure/')) {
+               $size = min((int) substr($Request->URI, 21), 16384);
+               $Package = Closure::bind(fn (): null|Packages => $this->Package, $Response, Response::class)();
+               $H2 = $Package?->decoded;
+               if ($H2 instanceof Decoder_HTTP2) {
+                  $held = $H2->Buffers->retained + $H2->HPACKBuffers->retained;
+                  // ! One token per stream: its head plus its tail
+                  foreach ($H2->Streams as $Stream) {
+                     $held += $Stream->Buffers->retained;
+                  }
+
+                  $connectionCap ??= TCP_Server_CLI::$maxPendingBytes;
+                  TCP_Server_CLI::$maxPendingBytes = $held + Buffers::weigh($size) - 1;
+               }
+
+               return $Response->send(str_repeat('c', $size));
+            }
+
+            if ($Request->URI === '/connection-pressure-restore') {
+               if ($connectionCap !== null) {
+                  TCP_Server_CLI::$maxPendingBytes = $connectionCap;
+                  $connectionCap = null;
+               }
+
+               return $Response->send('restored');
             }
 
             if ($Request->URI === '/h2-s4-large') {
@@ -249,10 +449,20 @@ return new Suite(
                   $armed = true;
                   Emitter::$Instance->listen(
                      Request\Events::Received,
-                     static function (Emission $Emission): void {
+                     static function (Emission $Emission) use (&$Retained): void {
                         $Received = $Emission->payload[0] ?? null;
                         if ($Received instanceof Request === false) {
                            return;
+                        }
+
+                        // @ 8.6: keep the Request the gate refuses past its
+                        //   stream, its credentials and cookies parsed first
+                        if (str_starts_with($Received->URI, '/hygiene/refused')) {
+                           $Received->identity = "{$Received->username}:{$Received->token}";
+                           $Received->claims = ['sub' => 'refused'];
+                           $Retained['refused'] = $Received;
+                           $cookies = count($Received->cookies);
+                           throw new RuntimeException("HTTP2 8.6: the Received gate refused the stream ({$cookies} cookies)");
                         }
 
                         if ($Received->URI === '/received-refuse') {
@@ -272,6 +482,99 @@ return new Suite(
                $class = $Encoder::class;
 
                return $Response->send("armed:{$class}");
+            }
+
+            // @ Head hygiene after the response (8.6): `/hygiene/retain/<name>`
+            //   parses the credentials, cookies and query of its Request, keeps
+            //   it past its stream and answers what it read; `/hygiene/report`
+            //   — on another connection — answers what each kept Request reads
+            //   now, then lets them go
+            if (str_starts_with($Request->URI, '/hygiene/retain/')) {
+               $name = strtok(substr($Request->URI, 16), '?');
+               $Request->identity = "id-{$name}";
+               $Request->claims = ['sub' => $name];
+               $Retained[$name] = $Request;
+
+               return $Response->send((string) json_encode([
+                  'username' => $Request->username,
+                  'token' => $Request->token,
+                  'cookies' => $Request->cookies,
+                  'query' => $Request->query
+               ]));
+            }
+
+            if ($Request->URI === '/hygiene/report') {
+               $Report = [];
+               foreach ($Retained as $name => $Kept) {
+                  $Report[$name] = [
+                     'authorization' => $Kept->Header->get('authorization'),
+                     'raw' => $Kept->raw,
+                     'fields' => $Kept->Header->fields,
+                     'cookies' => $Kept->cookies,
+                     'URI' => $Kept->URI,
+                     'query' => $Kept->query,
+                     'token' => $Kept->token,
+                     'username' => $Kept->username,
+                     'password' => $Kept->password,
+                     'identity' => $Kept->identity,
+                     'claims' => $Kept->claims
+                  ];
+               }
+               $Retained = [];
+
+               return $Response->send((string) json_encode($Report));
+            }
+
+            // @ Deferred interleave (8.7): the work parks, so the streams after
+            //   this one are answered first, then answers what the live
+            //   Request it captured reads now and what its own snapshot reads
+            if (str_starts_with($Request->URI, '/hygiene/deferred')) {
+               return $Response->defer(static function (Response $Response, Request $Snapshot) use ($Request): void {
+                  Routes::park($Response, 0.3);
+
+                  $Response->send((string) json_encode([
+                     'live' => [
+                        'URI' => $Request->URI,
+                        'method' => $Request->method,
+                        'stream' => $Request->stream,
+                        'fields' => $Request->fields,
+                        'header' => $Request->Header->fields,
+                        'authorization' => $Request->Header->get('authorization'),
+                        'token' => $Request->token,
+                        'cookies' => $Request->cookies,
+                        'query' => $Request->query
+                     ],
+                     'snapshot' => [
+                        'URI' => $Snapshot->URI,
+                        'stream' => $Snapshot->stream,
+                        'fields' => $Snapshot->fields,
+                        'tag' => $Snapshot->Header->get('x-tag'),
+                        'token' => $Snapshot->token
+                     ]
+                  ]));
+               });
+            }
+
+            // @ `$Request->raw` and the head it is built from (8.5), read
+            //   before the body (`input`): `/raw-removed` first drops a field,
+            //   as a middleware would; `/raw-capture` reads a deferred
+            //   snapshot of the request instead
+            if (str_starts_with($Request->URI, '/raw-')) {
+               if ($Request->URI === '/raw-removed') {
+                  $Request->Header->remove('x-drop');
+               }
+               $Read = $Request->URI === '/raw-capture' ? $Request->capture() : $Request;
+               $report = json_encode([
+                  'raw' => $Read->raw,
+                  'unread' => $Read->Body->input === null,
+                  'header' => $Read->Header->raw,
+                  'length' => $Read->Header->length,
+               ]);
+               if ($Read !== $Request) {
+                  $Read->clean();
+               }
+
+               return $Response->send((string) $report);
             }
 
             return $Response->send("method={$Request->method};uri={$Request->URI};protocol={$Request->protocol};body={$Request->input}");
@@ -340,6 +643,36 @@ return new Suite(
       //   identities, each resolved on its own snapshot while the other waits;
       //   a refused token (401) and a lookup past the bound (503) answer on
       //   their own streams, their siblings unaffected
-      '6.13-authentication_mode_streams'
+      '6.13-authentication_mode_streams',
+      // # 1.5.0: send-side flow control and DATA framing — connection and
+      //   stream windows debited exactly (boundary, negative windows), DATA
+      //   split at the peer frame size and the per-callback batch; the
+      //   encoder alone owns content-length/transfer-encoding over h2; and a
+      //   small body refused its buffer reservation under worker or
+      //   connection pressure resets its own stream only
+      '7.1-connection_window_debit',
+      '7.2-window_boundary',
+      '7.3-negative_stream_window',
+      '7.4-data_framing',
+      '7.5-framing_headers_owned',
+      '7.6-pressure_refusal_stream',
+      '7.7-connection_pressure_refusal_stream',
+      // # 1.5.0: an undecodable header block (bad Huffman, bad integer, unknown
+      //   index) is a connection error: GOAWAY(COMPRESSION_ERROR), then close
+      '8.1-hpack_compression_errors',
+      // # 1.5.0: the wire order of one read — control frames, an interim 103
+      //   and a connection error's GOAWAY keep their place among the stream
+      //   responses of the same read
+      '8.2-gathered_streams_wire_order',
+      '8.3-early_hints_in_batch',
+      '8.4-goaway_after_answered',
+      // # 1.4.13: an HTTP/2 head keeps no raw block — `Header->raw` is `''`
+      //   and `Request->raw` is built from the current fields on read
+      '8.5-request_raw_head',
+      // # 1.4.13: an answered stream's Request keeps no head — a Request kept
+      //   past its stream reads no credentials, cookies, fields or URI, and
+      //   a deferral's captured live Request reads none of a later stream's
+      '8.6-retained_request_head',
+      '8.7-deferred_interleave_head'
    ]
 );

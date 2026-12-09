@@ -148,5 +148,8 @@ return new Suite(
       '2.3-pending_handshake_ceiling',
       '2.4-fragmented_client_hello',
       '3.1-malformed_tls_registry_recovery',
+      // # 1.5.0: 16 streams read from one TLS write → whole responses, in
+      //   stream order, also when they span more than one TLS record
+      '3.2-read_batch_tls',
    ]
 );

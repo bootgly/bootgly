@@ -19,6 +19,10 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCPPackages;
  * relives the same bytes forever (livelock); with it, the transport treats
  * the zero-consumed complete as a decoder defect and closes the connection
  * after exactly one extra decode call and no extra response.
+ *
+ * The first response is gathered (the read carries more than one request):
+ * it leaves through the close's release, as in production, where the
+ * connection is its own Package.
  */
 
 if (! class_exists('U111Stream', false)) {
@@ -75,6 +79,9 @@ if (! class_exists('U111Connection', false)) {
    class U111Connection extends Connection
    {
       public bool $closed = false;
+      // ! The Package under test — a separate object here, the connection
+      //   itself in production
+      public null|TCPPackages $Package = null;
 
       /** @param resource $Socket */
       public function __construct (mixed &$Socket)
@@ -95,6 +102,15 @@ if (! class_exists('U111Connection', false)) {
 
       public function close (): true
       {
+         // @ As the real close(): the transport releases its owners first —
+         //   the responses a pipelined read still holds leave in one
+         //   best-effort write
+         if ($this->Package !== null) {
+            $Package = $this->Package;
+            $this->Package = null;
+            (fn () => $this->release())->call($Package);
+         }
+
          $this->closed = true;
          $this->status = Connections::STATUS_CLOSED;
 
@@ -177,6 +193,7 @@ return new Test(
       $Decoder = new U111Decoder;
       $Connection = new U111Connection($Socket);
       $Package = new class($Connection) extends TCPPackages {};
+      $Connection->Package = $Package;
 
       TCPServer::$Decoder = $Decoder;
       TCPServer::$Encoder = new U111Encoder;

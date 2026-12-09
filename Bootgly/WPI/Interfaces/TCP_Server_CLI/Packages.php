@@ -81,6 +81,26 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    private const int LINGER_BUDGET = 65_536;
    private const int LINGER_DEADLINE = 2;
+   /**
+    * Gathered write: the responses one read carries for several pipelined
+    * requests are held while the ordered writer is idle and leave in one
+    * write. A response joins the gather only within `GATHER` bytes and
+    * while less than `GATHER_NS` nanoseconds have passed since the first
+    * one was held — checked as each response joins: no timer flushes a
+    * gather, so a held response also waits for the encode of the response
+    * that crosses the bound. A response larger than `GATHER` never joins:
+    * the held ones leave in a write of their own in front of it.
+    */
+   private const int GATHER = 65_536;
+   private const int GATHER_NS = 1_000_000;
+   /**
+    * `Buffers::weigh(GATHER)`: the most the held bytes and a response
+    * joining them can weigh, since the gather never passes `GATHER` and the
+    * weight grows with the length. While both pending caps have this much
+    * room, every response the gather may hold fits them, and none is
+    * weighed. A spec pins the value.
+    */
+   private const int GATHER_WEIGHT = 72_316;
 
    // * Data
    // ? Lazy: constructed on first read only. The transport hot path logs
@@ -140,6 +160,17 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    //   true at the moment a write deferred; the actual close happens once
    //   `$pendingBuffer` fully drains.
    public bool $closeAfterDrain = false;
+   //   Gathered write: armed by `reading()` for a read that carries more
+   //   than one request — while armed, `write()` holds each plain response
+   //   in `$gathered` (stamped at its first byte by `$gatheredNS`) instead of
+   //   sending it, and the next `writing()` sends it in front of its own
+   //   bytes. Invariant: the gather is only appended to while the ordered
+   //   writer is idle, and it is empty whenever control returns to the
+   //   reactor — the end of the read writes it.
+   private bool $gathering = false;
+   #[Secret]
+   private string $gathered = '';
+   private int $gatheredNS = 0;
    //   Lingering close (RFC 9112 §9.6): the bytes left to discard from the
    //   peer once the last response is out. Closing while the peer still
    //   sends — a head-decided rejection (413, 414, 400) with the body still
@@ -157,7 +188,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    //   early close (peer EOF, spent budget) leaves no timer behind.
    private int $lingerTimer = 0;
    private null|Scheduler $LingerEvent = null;
-   //   No output owed: nothing queued, uploading or awaiting a write event.
+   //   No output owed: nothing queued, uploading, awaiting a write event or
+   //   gathered.
    private bool $idle {
       get => $this->pendingBuffer === ''
          && $this->uploading === []
@@ -165,7 +197,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          && $this->stagedUploading === []
          && $this->directUploadRemaining === 0
          && ! $this->uploadAwaiting
-         && ! $this->writeRegistered;
+         && ! $this->writeRegistered
+         && $this->gathered === '';
    }
    //   Absolute reservation for this Package's persistent in-memory transport
    //   bytes. Independent protocol owners use their own token against the
@@ -335,6 +368,14 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          }
 
          return $negotiation !== false;
+      }
+
+      // ? Stale gather: a read a caller unwound with a Throwable left its
+      //   responses held — they leave before anything else. (The reactor
+      //   never does: a Throwable out of a read ends the worker.)
+      $this->gathering = false;
+      if ($this->gathered !== '' && $this->flush($Socket) === false) {
+         return false;
       }
 
       // ? Lingering close: the rejection is out (or still draining), so the
@@ -510,6 +551,13 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
 
       if ($state === States::Complete) {
+         // ! Gathered write: a read that carries more than one request holds
+         //   the responses `write()` encodes for it and writes them at once,
+         //   at the end of the read — or in front of any other write. A read
+         //   of one request writes its response at once, as it always did.
+         $pipelined = $Decoder !== null && $this->consumed > 0 && $this->consumed < $inputLength;
+         $this->gathering = $pipelined;
+
          // ? A failed first write already aborted, released and closed this
          //   Package. A successful terminal drain can also close here, or
          //   start lingering (the write side is shut: nothing more can be
@@ -570,6 +618,21 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                $decoded = $Decoder->decode($this, $remaining, $remainingLength);
 
                if ($decoded !== States::Complete) {
+                  // ? The held responses enter the ordered writer before the
+                  //   tail is fed or retained — a tail over its cap closes
+                  //   the connection, and they must not depend on that
+                  //   close's raw write. A write that ended the connection
+                  //   leaves nothing to feed nor retain.
+                  if (
+                     $this->gathered !== ''
+                     && (
+                        $this->flush($Socket) === false
+                        || $this->Connection->status > Connections::STATUS_ESTABLISHED // @phpstan-ignore greater.alwaysFalse (flush() → linger() may close)
+                     )
+                  ) {
+                     return true;
+                  }
+
                   if ($decoded === States::Incomplete) {
                      if (
                         $Decoder instanceof Feeding
@@ -639,6 +702,15 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                }
 
                $offset += $this->consumed;
+            }
+         }
+
+         // @ End of the read: what is still held leaves in one write. A
+         //   failed one already aborted and closed the connection.
+         if ($pipelined) {
+            $this->gathering = false;
+            if ($this->gathered !== '') {
+               $this->flush($Socket);
             }
          }
       }
@@ -725,12 +797,30 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    }
    // ---
    /**
-    * Write data to the client
+    * Encode the response to the request just decoded and write it to the
+    * client, through `writing()`.
     *
-    * @param resource $Socket 
-    * @param int<0,max>|null $length 
+    * While `reading()` gathers a read that carries several pipelined
+    * requests, the response may be held instead: when it is written whole,
+    * the ordered writer owes nothing, no close is due and the connection is
+    * established, its bytes join the gather and `true` is returned with
+    * nothing written yet. The gather leaves in front of the next
+    * `writing()` — at the latest when the read ends, or when the
+    * connection closes first. A response that would take the gather past
+    * `GATHER` bytes, or past `GATHER_NS` nanoseconds since its first byte
+    * was held, is written at once, behind what is held (see `writing()`).
+    * So is one that a write making no progress could not leave pending —
+    * past `TCP_Server_CLI::$maxPendingBytes` or the worker budget, as
+    * `defer()` admits it: its refusal closes the connection at once, and the
+    * read stops before it decodes the requests after it.
     *
-    * @return bool 
+    * @param resource $Socket
+    * @param int<0,max>|null $length The bytes of the encoded response to
+    *        write, as the encoder reports them; `null` for all of it.
+    *
+    * @return bool `false` when the write failed and the connection was
+    *         closed; `true` when the response was written, handed to the
+    *         ordered writer or held by the gather.
     */
    public function write (&$Socket, null|int $length = null): bool
    {
@@ -744,18 +834,98 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $buffer = (SAPI::$Handler)(...$this->callbacks);
       }
 
+      // ? Gathered write: a whole response of a pipelined read is held while
+      //   the ordered writer owes nothing and no close is due, within the
+      //   gather's byte and age bounds.
+      if ($this->gathering) {
+         $available = strlen($buffer);
+
+         if (
+            $available !== 0
+            && ($length === null || $length === $available)
+            && ! $this->closeAfterWrite
+            && ! $this->closeAfterDrain
+            && ! $this->rejected
+            && $this->lingering === 0
+            && $this->Connection->status === Connections::STATUS_ESTABLISHED
+            && $this->pendingBuffer === ''
+            && $this->uploading === []
+            && $this->pendingResponses === []
+            && $this->stagedUploading === []
+            && $this->directUploadRemaining === 0
+            && ! $this->uploadAwaiting
+            && ! $this->writeRegistered
+            && strlen($this->gathered) + $available <= self::GATHER
+            && (
+               $this->gathered === ''
+               || (int) hrtime(true) - $this->gatheredNS < self::GATHER_NS
+            )
+         ) {
+            // ! Only bytes a stalled peer could still leave pending join: a
+            //   response the caps would refuse is written now, and its
+            //   refusal closes the connection before the read decodes on.
+            //   Both caps with room for a whole gather admit it at once.
+            if (
+               Server::$maxPendingBytes >= self::GATHER_WEIGHT
+               && Server::$maxWorkerPendingBytes - Server::$pendingBytes >= self::GATHER_WEIGHT
+            ) {
+               $admitted = true;
+            }
+            else {
+               // ! What `defer()` would reserve for the held bytes and this
+               //   response if a write of them made no progress: with nothing
+               //   owed and the carry moved into this read's input, nothing
+               //   else is measured, and nothing is reserved yet
+               $wanted = Buffers::weigh(strlen($this->gathered) + $available);
+               $admitted = $wanted <= max(0, Server::$maxPendingBytes)
+                  && $wanted <= $this->Buffers->available;
+            }
+
+            // ?
+            if ($admitted) {
+               if ($this->gathered === '') {
+                  $this->gatheredNS = (int) hrtime(true);
+               }
+               $this->gathered .= $buffer;
+               // ! Always-on, per response: the `expire()` activity signal,
+               //   and the mark of an answered connection (`writes === 0` is
+               //   the HTTP/2 prior-knowledge sniff and the shed filter).
+               $this->Connection->writes++;
+
+               // :
+               return true;
+            }
+         }
+      }
+
       // : Positional — named arguments dispatch zend_handle_named_arg() per
       //   call, and this is the per-request write boundary.
       return $this->writing($Socket, $length, $buffer);
    }
    /**
-    * Write a response buffer to the client socket in loop
+    * Write a response buffer to the client socket through the ordered
+    * writer: at once when it owes nothing, behind what it owes otherwise —
+    * a deferred suffix, a file body, queued responses — and an empty
+    * `$buffer` resumes what it owes (the write-ready callback).
     *
-    * @param resource $Socket 
-    * @param int<0,max>|null $length 
-    * @param string $buffer 
+    * What a gathered read holds (see `write()`) leaves first, in front of
+    * `$buffer` and in the same write; `$length` still counts the bytes of
+    * `$buffer` alone. Two cases write the held bytes apart: an empty
+    * `$buffer` writes them alone, as owed output, and a `$buffer` larger
+    * than the gather's bound follows them in a write of its own, uncopied.
+    * The ordered writer's admission of `$buffer` — the reservation of a
+    * file response, a `$length` past its bytes — runs first: a refusal
+    * aborts the connection with the held bytes still gathered, so
+    * `release()` sends them.
     *
-    * @return bool 
+    * @param resource $Socket
+    * @param int<0,max>|null $length The bytes of `$buffer` to write; `null`
+    *        for all of it.
+    * @param string $buffer
+    *
+    * @return bool `false` when the write failed and the connection was
+    *         closed; `true` when the bytes were written or handed to the
+    *         ordered writer.
     */
    public function writing (&$Socket, null|int $length = null, #[SensitiveParameter] string $buffer = ''): bool
    {
@@ -768,6 +938,70 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $this->reset($Socket);
 
          return $this->Connection->handshake() !== false;
+      }
+
+      // @ A held gather leaves first, in front of this buffer, in one send.
+      //   It is released before that send, so a short write defers — and
+      //   charges — only the unsent suffix, once.
+      if ($this->gathered !== '') {
+         // ? Nothing of its own (a resume, an encode that deferred): the
+         //   gather is owed output, and the ordered writer's terminal drain
+         //   still runs — reset, the pending close, `resume()`.
+         if ($buffer === '' && ($length === null || $length === 0)) {
+            $gather = $this->gathered;
+            $this->gathered = '';
+
+            return $this->drain($Socket, null, $gather, strlen($gather));
+         }
+
+         $available = strlen($buffer);
+
+         // ? The ordered writer's admission runs before the gather joins
+         //   this buffer: a refusal — a file response's reservation, a
+         //   `$length` past its bytes — aborts with the held responses still
+         //   owned by the gather, and `release()` sends them, as on a close.
+         if (
+            ($length !== null && $length > $available)
+            || (
+               ($this->uploading !== [] || $this->stagedUploading !== [])
+               && $this->reserve($this->measure()) === false
+            )
+         ) {
+            return $this->abort($Socket);
+         }
+
+         // ? A buffer past the gather's bound is not copied to join it: the
+         //   held responses leave in a write of their own first — the writer
+         //   owes nothing while a gather is held — and only an unsent part
+         //   of them joins.
+         if ($available > self::GATHER) {
+            $gather = $this->gathered;
+            try {
+               $sent = @fwrite($Socket, $gather); // @phpstan-ignore-line
+            }
+            catch (Throwable) {
+               $sent = false;
+            }
+
+            if ($sent === false) {
+               $this->gathered = '';
+
+               return $this->abort($Socket);
+            }
+
+            $this->account($sent);
+            $this->gathered = $sent === strlen($gather) ? '' : substr($gather, $sent);
+         }
+
+         if ($this->gathered !== '') {
+            $gather = $this->gathered;
+            $this->gathered = '';
+
+            if ($length !== null) {
+               $length += strlen($gather);
+            }
+            $buffer = "{$gather}{$buffer}";
+         }
       }
 
       $available = strlen($buffer);
@@ -837,6 +1071,23 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
       // :
       return $this->drain($Socket, $length, $buffer, $available);
+   }
+   /**
+    * Write the responses a gathered read holds, in one send, as a buffer of
+    * their own: through the fast lane while the ordered writer owes nothing
+    * — as the last response of a read always left — and behind what it owes
+    * otherwise. An empty buffer would resume the ordered writer instead
+    * (`writing()`), which only an output owner the writer drained needs.
+    *
+    * @param resource $Socket
+    */
+   private function flush (&$Socket): bool
+   {
+      $gather = $this->gathered;
+      $this->gathered = '';
+
+      // :
+      return $this->writing($Socket, null, $gather);
    }
    /**
     * Run the ordered writer for backpressure, uploads and response queues.
@@ -1537,6 +1788,33 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          catch (Throwable) {}
       }
 
+      // ? Responses still gathered by a read the connection closes in (a
+      //   decoder that closes it, the zero-progress guard, a `transfer()`
+      //   that throws). A held gather implies an idle writer — nothing owed,
+      //   no TLS record half sent — so one best-effort write sends it, and a
+      //   short one leaves the wire mid-response.
+      $this->gathering = false;
+      if ($this->gathered !== '') {
+         $gather = $this->gathered;
+         $this->gathered = '';
+
+         $Socket = $this->Connection->Socket;
+         $sent = 0;
+         if (is_resource($Socket)) {
+            try {
+               $sent = (int) @fwrite($Socket, $gather);
+            }
+            catch (Throwable) {
+               $sent = 0;
+            }
+         }
+
+         $this->account($sent);
+         if ($sent < strlen($gather)) {
+            $this->truncated = true;
+         }
+      }
+
       // ? Record abandoned output before discarding it, so teardown paths
       //   that still run after this release (`Connection::close()` invokes
       //   Disconnecting decoders later) can refuse to write on a wire that
@@ -2098,6 +2376,11 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    public function upload (&$Socket, &$Handler, int $rate, int $length): int
    {
+      // ? Responses still gathered precede the upload on the wire
+      if ($this->gathered !== '' && $this->flush($Socket) === false) {
+         return 0;
+      }
+
       if ($this->directUploadRemaining > 0) {
          $this->abort($Socket);
          return 0;
@@ -2299,6 +2582,14 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       //   lingering): nothing left to shut down — a second deadline timer
       //   would outlive the connection.
       if ($Connection->status > Connections::STATUS_ESTABLISHED || $this->lingering > 0) {
+         return;
+      }
+      // ? Responses still gathered: they are owed output — the close waits
+      //   for them, and the terminal drain lingers.
+      if ($this->gathered !== '') {
+         $this->closeAfterDrain = true;
+         $this->flush($Socket);
+
          return;
       }
       // ? No event loop to linger on, or a peer whose FIN was read — it

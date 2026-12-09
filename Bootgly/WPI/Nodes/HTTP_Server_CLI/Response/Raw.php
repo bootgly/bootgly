@@ -131,8 +131,12 @@ trait Raw
          //   application-supplied CL/TE variant before HPACK serialization;
          //   Encoder_HTTP2 derives one content-length from DATA bytes and
          //   connection-specific Transfer-Encoding never exists in HTTP/2.
-         $Header->own('Content-Length');
-         $Header->own('Transfer-Encoding');
+         //   No framing header sourced at all (the ordinary case): both
+         //   own() calls would fast-return — skip them, as HTTP/1 does.
+         if ($Header->framing !== 0) {
+            $Header->own('Content-Length');
+            $Header->own('Transfer-Encoding');
+         }
 
          // @ Upload queue: HTTP/2 materializes file parts into DATA payload —
          //   the raw `uploading[]` file pump would bypass framing.

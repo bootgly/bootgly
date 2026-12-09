@@ -199,9 +199,12 @@ return new Test(
       TCPServer::$Event = $Event;
 
       /**
+       * Read `$input` behind `$zeros` refused writes — after writing `$owed`
+       * first, when given.
+       *
        * @return array{0: resource, 1: U129Connection, 2: TCPPackages}
        */
-      $drive = static function (string $input, int $zeros) use ($scheme, $Event): array {
+      $drive = static function (string $input, int $zeros, string $owed = '') use ($scheme, $Event): array {
          U129Stream::reset($input, $zeros);
          U129Encoder::$responses = 0;
          $Event->removed = [];
@@ -214,6 +217,11 @@ return new Test(
          $Connection = new U129Connection($Socket);
          $Package = new class($Connection) extends TCPPackages {};
 
+         // ? A response an earlier read left stalled: the writer owes it
+         if ($owed !== '') {
+            $Package->writing($Socket, strlen($owed), $owed);
+         }
+
          $Package->reading($Socket);
 
          return [$Socket, $Connection, $Package];
@@ -221,10 +229,12 @@ return new Test(
 
       try {
          // # Case A — reject while the socket refuses bytes (owed tail deferred).
-         //   Three zero writes: R1 stalls in the fast lane, again in the state
-         //   machine (tail owned by pendingBuffer), and the routed reject write
-         //   itself defers once — everything must drain on the write event.
-         [$SocketA, $ConnectionA, $PackageA] = $drive('REQ1BAD!', 3);
+         //   R1 is gathered (the read carries two requests) and the routed
+         //   reject write takes it in front of the error. Two zero writes:
+         //   that joined write stalls in the fast lane, again in the state
+         //   machine (tail owned by pendingBuffer) — everything must drain on
+         //   the write event.
+         [$SocketA, $ConnectionA, $PackageA] = $drive('REQ1BAD!', 2);
 
          $observedA = json_encode([
             'wire' => U129Stream::$written,
@@ -286,9 +296,9 @@ return new Test(
             ->assert();
 
          // # Case B — reject with room on the socket while the tail is owed.
-         //   Two zero writes: R1 defers, then the socket accepts bytes again —
-         //   at HEAD the raw fwrite splices the 400 ahead of the owed R1.
-         [, $ConnectionB, $PackageB] = $drive('REQ1BAD!', 2);
+         //   No zero write: R1 is owed by the gather when the reject writes —
+         //   a raw fwrite would splice the 400 ahead of the owed R1.
+         [, $ConnectionB, $PackageB] = $drive('REQ1BAD!', 0);
 
          $observedB = json_encode([
             'wire' => U129Stream::$written,
@@ -305,6 +315,34 @@ return new Test(
             ])
             ->to->be([
                "R1{$raw}",
+               '',
+               true,
+            ])
+            ->assert();
+
+         // # Case B2 — reject with room on the socket while an earlier
+         //   response is owed in `pendingBuffer` (a writer that owes output
+         //   gathers nothing). Three zero writes: R0 stalls (fast lane + state
+         //   machine), then R1's append attempt stalls once more; the socket
+         //   has room again when the reject writes — a raw fwrite would splice
+         //   the 400 ahead of the owed R0R1.
+         [, $ConnectionB2, $PackageB2] = $drive('REQ1BAD!', 3, 'R0');
+
+         $observedB2 = json_encode([
+            'wire' => U129Stream::$written,
+            'closed' => $ConnectionB2->closed,
+         ]);
+
+         yield new Assertion(
+            description: "B2: with socket room the error still lands behind the owed tail, never ahead of it (observed: {$observedB2})",
+         )
+            ->expect([
+               U129Stream::$written,
+               $PackageB2->pendingBuffer,
+               $ConnectionB2->closed,
+            ])
+            ->to->be([
+               "R0R1{$raw}",
                '',
                true,
             ])
