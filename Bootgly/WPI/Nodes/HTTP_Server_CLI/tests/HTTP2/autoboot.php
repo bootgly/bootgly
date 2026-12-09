@@ -24,6 +24,7 @@ use function min;
 use function sprintf;
 use function str_repeat;
 use function str_starts_with;
+use function strtok;
 use function substr;
 use function unlink;
 use function usleep;
@@ -93,8 +94,8 @@ return new Suite(
       $holdHooks = 0;
       $capSent = 'pending';
       $capHooks = 0;
-      // ! ENC-12 over h2: the Received gate is armed once, by the case that
-      //   needs it (the last one)
+      // ! ENC-12 over h2: the Received gate is armed once, by the first case
+      //   that needs it (6.12; 8.6 and 8.7 re-arm only to pick the encoder)
       $armed = false;
       // ! Worker buffer pressure (7.6): the reservation `/pressure/<n>`
       //   takes, held until `/pressure-restore` releases it
@@ -115,6 +116,10 @@ return new Suite(
       //   `/connection-pressure/<n>` lowered, kept until
       //   `/connection-pressure-restore` puts it back
       $connectionCap = null;
+      // ! Head hygiene after the response (8.6): the Requests a handler or a
+      //   Received listener kept past their stream, by name, until
+      //   `/hygiene/report` reads them back and lets them go
+      $Retained = [];
       // ! The deferring mode of Authentication over h2: a Bearer lookup
       //   that suspends — longer for alice than for bob, past the 1.5 s
       //   guard bound for `tok-slow`; any other token is refused. The 503
@@ -137,7 +142,7 @@ return new Suite(
       )), deferred: true, timeout: 1.5);
       $HTTP_Server_CLI->on(
          Events::RequestReceived,
-         function ($Request, Response $Response) use (&$hooked, &$holdHooks, &$capSent, &$capHooks, &$armed, &$Pressure, &$connectionCap, $Teardown, $Mode): Response {
+         function ($Request, Response $Response) use (&$hooked, &$holdHooks, &$capSent, &$capHooks, &$armed, &$Pressure, &$connectionCap, &$Retained, $Teardown, $Mode): Response {
             if ($Request->URI === '/auth-mode') {
                return $Mode->process($Request, $Response, static function (Request $Request, Response $Response): Response {
                   $Generation = Cancellation::fetch($Request);
@@ -444,10 +449,20 @@ return new Suite(
                   $armed = true;
                   Emitter::$Instance->listen(
                      Request\Events::Received,
-                     static function (Emission $Emission): void {
+                     static function (Emission $Emission) use (&$Retained): void {
                         $Received = $Emission->payload[0] ?? null;
                         if ($Received instanceof Request === false) {
                            return;
+                        }
+
+                        // @ 8.6: keep the Request the gate refuses past its
+                        //   stream, its credentials and cookies parsed first
+                        if (str_starts_with($Received->URI, '/hygiene/refused')) {
+                           $Received->identity = "{$Received->username}:{$Received->token}";
+                           $Received->claims = ['sub' => 'refused'];
+                           $Retained['refused'] = $Received;
+                           $cookies = count($Received->cookies);
+                           throw new RuntimeException("HTTP2 8.6: the Received gate refused the stream ({$cookies} cookies)");
                         }
 
                         if ($Received->URI === '/received-refuse') {
@@ -467,6 +482,77 @@ return new Suite(
                $class = $Encoder::class;
 
                return $Response->send("armed:{$class}");
+            }
+
+            // @ Head hygiene after the response (8.6): `/hygiene/retain/<name>`
+            //   parses the credentials, cookies and query of its Request, keeps
+            //   it past its stream and answers what it read; `/hygiene/report`
+            //   — on another connection — answers what each kept Request reads
+            //   now, then lets them go
+            if (str_starts_with($Request->URI, '/hygiene/retain/')) {
+               $name = strtok(substr($Request->URI, 16), '?');
+               $Request->identity = "id-{$name}";
+               $Request->claims = ['sub' => $name];
+               $Retained[$name] = $Request;
+
+               return $Response->send((string) json_encode([
+                  'username' => $Request->username,
+                  'token' => $Request->token,
+                  'cookies' => $Request->cookies,
+                  'query' => $Request->query
+               ]));
+            }
+
+            if ($Request->URI === '/hygiene/report') {
+               $Report = [];
+               foreach ($Retained as $name => $Kept) {
+                  $Report[$name] = [
+                     'authorization' => $Kept->Header->get('authorization'),
+                     'raw' => $Kept->raw,
+                     'fields' => $Kept->Header->fields,
+                     'cookies' => $Kept->cookies,
+                     'URI' => $Kept->URI,
+                     'query' => $Kept->query,
+                     'token' => $Kept->token,
+                     'username' => $Kept->username,
+                     'password' => $Kept->password,
+                     'identity' => $Kept->identity,
+                     'claims' => $Kept->claims
+                  ];
+               }
+               $Retained = [];
+
+               return $Response->send((string) json_encode($Report));
+            }
+
+            // @ Deferred interleave (8.7): the work parks, so the streams after
+            //   this one are answered first, then answers what the live
+            //   Request it captured reads now and what its own snapshot reads
+            if (str_starts_with($Request->URI, '/hygiene/deferred')) {
+               return $Response->defer(static function (Response $Response, Request $Snapshot) use ($Request): void {
+                  Routes::park($Response, 0.3);
+
+                  $Response->send((string) json_encode([
+                     'live' => [
+                        'URI' => $Request->URI,
+                        'method' => $Request->method,
+                        'stream' => $Request->stream,
+                        'fields' => $Request->fields,
+                        'header' => $Request->Header->fields,
+                        'authorization' => $Request->Header->get('authorization'),
+                        'token' => $Request->token,
+                        'cookies' => $Request->cookies,
+                        'query' => $Request->query
+                     ],
+                     'snapshot' => [
+                        'URI' => $Snapshot->URI,
+                        'stream' => $Snapshot->stream,
+                        'fields' => $Snapshot->fields,
+                        'tag' => $Snapshot->Header->get('x-tag'),
+                        'token' => $Snapshot->token
+                     ]
+                  ]));
+               });
             }
 
             // @ `$Request->raw` and the head it is built from (8.5), read
@@ -582,6 +668,11 @@ return new Suite(
       '8.4-goaway_after_answered',
       // # 1.4.13: an HTTP/2 head keeps no raw block — `Header->raw` is `''`
       //   and `Request->raw` is built from the current fields on read
-      '8.5-request_raw_head'
+      '8.5-request_raw_head',
+      // # 1.4.13: an answered stream's Request keeps no head — a Request kept
+      //   past its stream reads no credentials, cookies, fields or URI, and
+      //   a deferral's captured live Request reads none of a later stream's
+      '8.6-retained_request_head',
+      '8.7-deferred_interleave_head'
    ]
 );

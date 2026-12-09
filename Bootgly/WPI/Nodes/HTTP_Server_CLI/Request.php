@@ -1120,8 +1120,10 @@ class Request
    /**
     * Pin this live Request for an SSE stream that reads it while it runs: an
     * SSE response takes no snapshot, so the encoder keeps the head the
-    * stream's callbacks read (`shed()` is skipped). The connection serves no
-    * other request while the stream runs.
+    * stream's callbacks read through the Request they capture (`shed()` is
+    * skipped). On HTTP/1.1 the stream holds its connection, which serves no
+    * other request while it runs; on HTTP/2 the connection keeps serving its
+    * other streams, each on a Request of its own that never touches this one.
     */
    public function pin (): void
    {
