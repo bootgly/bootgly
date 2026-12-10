@@ -13,6 +13,7 @@ namespace Bootgly\ACI\Queues;
 
 use Bootgly\ABI\Events\Emitter;
 use Bootgly\ACI\Queues\Driver;
+use Bootgly\ACI\Queues\Drivers\Sync;
 use Bootgly\ACI\Queues\Events;
 use Bootgly\ACI\Queues\Job;
 
@@ -54,11 +55,27 @@ class Queue
     */
    public function enqueue (Job $Job): bool
    {
+      $Emitter = Emitter::$Instance;
+
+      // ?: Sync runs synchronously inside Driver::enqueue(): stamp availability
+      //    and emit Dispatch first so listeners observe the same timestamp and
+      //    Dispatch -> Processed/Failed order as async drivers.
+      if ($this->Driver instanceof Sync) {
+         if ($Job->available <= 0) {
+            $Job->postpone($this->Driver->Config->Clock->time);
+         }
+
+         $Emitter->check(Events::Dispatch) && $Emitter->emit(Events::Dispatch, $this->name, $Job);
+
+         return $this->Driver->enqueue($this->name, $Job);
+      }
+
       $enqueued = $this->Driver->enqueue($this->name, $Job);
 
-      // @ Event — guarded so a no-listener enqueue stays zero-allocation
-      $Emitter = Emitter::$Instance;
-      $Emitter->check(Events::Dispatch) && $Emitter->emit(Events::Dispatch, $this->name, $Job);
+      // @ Event — guarded so a failed enqueue never announces a job that was not stored
+      if ($enqueued) {
+         $Emitter->check(Events::Dispatch) && $Emitter->emit(Events::Dispatch, $this->name, $Job);
+      }
 
       // :
       return $enqueued;

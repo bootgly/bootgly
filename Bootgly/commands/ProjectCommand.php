@@ -71,7 +71,6 @@ use function posix_getpid;
 use function posix_getuid;
 use function posix_kill;
 use function posix_strerror;
-use function preg_match;
 use function preg_replace;
 use function putenv;
 use function realpath;
@@ -92,6 +91,7 @@ use Throwable;
 
 use const Bootgly\CLI;
 use Bootgly\ACI\Logs\Data\Record;
+use Bootgly\ACI\Process;
 use Bootgly\ACI\Process\Inits;
 use Bootgly\ACI\Process\Service;
 use Bootgly\ACI\Process\State;
@@ -556,7 +556,7 @@ class ProjectCommand extends Command
          // ? Gone or changed hands between the scan and now — a master that
          //   exited by itself IS stopped; only one still alive slipped away
          if ($this->authenticate($projectName, $instance, $masterPID) === false) {
-            if (posix_kill($masterPID, 0) === false && posix_get_last_error() !== 1) {
+            if (Process::check($masterPID) === false) {
                $stopped++;
             }
             else {
@@ -655,13 +655,7 @@ class ProjectCommand extends Command
          while (microtime(true) < $deadline) {
             $survivors = array_values(array_filter(
                $survivors,
-               static function (int $PID): bool {
-                  if (posix_kill($PID, 0)) {
-                     return true;
-                  }
-                  // ? EPERM still proves liveness (foreign-owned process)
-                  return posix_get_last_error() === 1;
-               }
+               static fn (int $PID): bool => Process::check($PID)
             ));
             if ($survivors === []) {
                break;
@@ -2510,15 +2504,9 @@ class ProjectCommand extends Command
             continue;
          }
 
-         // ? A zombie answers a signal-0 probe but runs nothing — gone
-         $stat = @file_get_contents("/proc/{$master}/stat", false, null, 0, 256);
-         if (is_string($stat) && preg_match('/\) (\S)/', $stat, $state) === 1 && $state[1] === 'Z') {
-            continue;
-         }
-
-         // ? Alive — ours yet refused by identity, or another account's
-         //   (EPERM). A signal-0 probe delivers nothing; ESRCH means gone.
-         if (posix_kill($master, 0) || posix_get_last_error() === 1) {
+         // ? Alive — ours yet refused by identity, or another account's (EPERM);
+         //   zombies and absent PIDs return false.
+         if (Process::check($master)) {
             $unreachable[] = $instance;
          }
       }

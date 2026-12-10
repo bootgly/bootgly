@@ -26,5 +26,10 @@ return new Suite(
       '1.2-timer-status',
       // # 1.0.x (BG-H7-4, BG-H7-9, EVENTS-3): tick() cancels, contains and reports
       '1.3-timer-dispatch',
+      // # 1.5.0: portable worker loop over ABI Selector
+      '2.1-watcher-readiness',
+      '2.2-watcher-timers',
+      '2.3-watcher-signals',
+      '2.4-watcher-fibers',
    ]
 );

@@ -19,16 +19,17 @@ use function fclose;
 use function file_get_contents;
 use function flock;
 use function fopen;
+use function function_exists;
 use function fwrite;
 use function getmypid;
 use function is_dir;
 use function is_file;
 use function mkdir;
-use function posix_get_last_error;
-use function posix_kill;
 use function preg_match;
 use function time;
 use function unlink;
+
+use Bootgly\ACI\Process;
 
 
 /**
@@ -148,30 +149,14 @@ class Lock
       }
 
       $pid = (int) $matches[1];
-      if ($this->probe($pid)) {
+      // ? Fail closed when neither ext-posix nor /proc is usable to prove the holder is gone
+      if ($pid > 0 && function_exists('posix_kill') === false && @is_dir('/proc') === false) {
+         return false;
+      }
+      if (Process::check($pid)) {
          return false;
       }
 
       return unlink($this->file);
-   }
-
-   /**
-    * Probe if a lock writer process is still alive.
-    */
-   private function probe (int $pid): bool
-   {
-      if ($pid <= 0) {
-         return false;
-      }
-
-      if (is_dir("/proc/{$pid}")) {
-         return true;
-      }
-
-      if (posix_kill($pid, 0)) {
-         return true;
-      }
-
-      return posix_get_last_error() === 1;
    }
 }

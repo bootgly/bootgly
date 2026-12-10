@@ -41,5 +41,10 @@ return new Suite(
       '1.21-storage-environment',
       '1.22-storage-entrypoint',
       '1.23-storage-owners',
+      // # 1.5.0: consolidated process lifecycle (check, demote, daemonize/announce) and Supervisor
+      '1.24-process-check',
+      '1.25-process-demote',
+      '1.26-process-daemonize',
+      '1.27-supervisor-lifecycle',
    ]
 );

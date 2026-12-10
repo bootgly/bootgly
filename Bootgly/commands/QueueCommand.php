@@ -13,31 +13,48 @@ namespace Bootgly\commands;
 
 use const BOOTGLY_PROJECT;
 use const BOOTGLY_WORKING_DIR;
+use const FILTER_VALIDATE_INT;
 use const PHP_EOL;
-use const SIGINT;
-use const SIGTERM;
+use const STDERR;
 use function defined;
+use function filter_var;
 use function function_exists;
+use function fwrite;
 use function getcwd;
 use function is_array;
+use function is_bool;
 use function is_dir;
 use function is_file;
-use function pcntl_signal;
-use function pcntl_signal_dispatch;
+use function is_finite;
+use function is_numeric;
+use function is_resource;
+use function is_string;
+use function mb_scrub;
+use function memory_get_usage;
 use function scandir;
-use function usleep;
+use InvalidArgumentException;
+use Throwable;
 
 use const Bootgly\CLI;
+use Bootgly\ABI\Code\__String\Bytes;
+use Bootgly\ABI\Code\__String\Controls;
+use Bootgly\ABI\Data\URI;
+use Bootgly\ABI\Debugging\Data\Throwables;
+use Bootgly\ACI\Events\Watcher;
+use Bootgly\ACI\Process\Supervisor;
+use Bootgly\ACI\Process\Supervisor\Restarts;
 use Bootgly\ACI\Queues;
 use Bootgly\ACI\Queues\Config;
+use Bootgly\ACI\Queues\Drivers;
 use Bootgly\ACI\Queues\Worker;
 use Bootgly\CLI\Command;
+use Bootgly\CLI\UI\Components\Alert;
 
 
 /**
  * Queue worker.
  *
- * - `bootgly queue run [queue]` — drain a queue (default `default`) until SIGTERM/SIGINT.
+ * - `bootgly queue run [queue]` — run supervised queue worker(s) (default `default`) until SIGTERM/SIGINT.
  * - `bootgly queue list`        — print known queues and their ready counts.
  *
  * Configuration is optional via `<project>/queues.php`, which returns a config
@@ -51,11 +68,18 @@ class QueueCommand extends Command
    public string $name = 'queue';
    public string $description = 'Run queue workers';
 
-   // * Metadata
-   /**
-    * Worker run flag, cleared by the SIGTERM/SIGINT handler.
-    */
-   private bool $running = true;
+   /** @var array<string,array<string>> */
+   public array $options = [
+      // Global options
+      'Increase the verbosity of the command' => ['-v', '-vv', '-vvv'],
+      'Show help information' => ['--help', '-h'],
+      // Local options
+      'Number of supervised worker processes (run, default: 1)' => ['--workers=N'],
+      'Memory ceiling per worker before clean recycle, e.g. 128M, 512MB, 1G (run)' => ['--memory=SIZE'],
+      'Stop cleanly once the queue has no due job (run)' => ['--stop-when-empty'],
+      'Graceful drain timeout in seconds before SIGKILL (run, default: 30)' => ['--drain=SECONDS'],
+      'Idle poll interval in seconds (run, default: 0.1)' => ['--sleep=SECONDS'],
+   ];
 
 
    /**
@@ -70,18 +94,39 @@ class QueueCommand extends Command
 
       $action = $arguments[0] ?? null;
 
-      // ? Worker loop
+      // ? Worker loop (supervised)
       if ($action === 'run') {
-         $Queues = $this->boot();
+         if ($this->admit(['workers', 'memory', 'stop-when-empty', 'drain', 'sleep'], $options) === false) {
+            return false;
+         }
+
+         $settings = $this->parse($options);
+         if ($settings === null) {
+            return false;
+         }
+
+         $Config = $this->boot();
          $name = $arguments[1] ?? 'default';
 
          // :
-         return $this->work($Queues, $name);
+         return $this->work(
+            $Config,
+            $name,
+            $settings['workers'],
+            $settings['memory'],
+            $settings['stopWhenEmpty'],
+            $settings['drain'],
+            $settings['sleep']
+         );
       }
 
       // ? List queues and their ready counts
       if ($action === 'list') {
-         $Queues = $this->boot();
+         if ($this->admit([], $options) === false) {
+            return false;
+         }
+
+         $Queues = new Queues($this->boot());
 
          $path = $Queues->Config->path;
          $names = is_dir($path) === true ? $this->scan($path) : [];
@@ -103,19 +148,121 @@ class QueueCommand extends Command
       }
 
       // : Usage
-      $Output->render('@.;@#green:Usage:@; bootgly queue @#cyan:run@; [queue] | @#cyan:list@;@.;' . PHP_EOL);
+      $Output->render('@.;@#green:Usage:@; bootgly queue @#cyan:run@; [queue] [--workers=N] [--memory=SIZE] [--stop-when-empty] [--drain=SECONDS] [--sleep=SECONDS] | @#cyan:list@;@.;' . PHP_EOL);
 
       return true;
    }
 
    /**
-    * Build the queue manager from the first `queues.php` found.
+    * Parse and validate `queue run` options.
+    *
+    * @param array<string,bool|int|string> $options
+    *
+    * @return null|array{workers:int,memory:int,stopWhenEmpty:bool,drain:float,sleep:float}
+    */
+   private function parse (array $options): null|array
+   {
+      // # --workers=N
+      $workers = 1;
+      if (isset($options['workers'])) {
+         $raw = $options['workers'];
+         $parsed = is_bool($raw) ? false : filter_var((string) $raw, FILTER_VALIDATE_INT);
+         if ($parsed === false || $parsed < 1) {
+            $this->fail('Option @#cyan:--workers@; must be a positive integer.');
+
+            return null;
+         }
+         $workers = $parsed;
+      }
+
+      // # --memory=SIZE
+      $memory = 0;
+      if (isset($options['memory'])) {
+         $raw = $options['memory'];
+         if (is_bool($raw)) {
+            $this->fail('Option @#cyan:--memory@; requires a size value (e.g. @#cyan:128M@;).');
+
+            return null;
+         }
+
+         try {
+            $memory = Bytes::parse((string) $raw);
+         }
+         catch (InvalidArgumentException) {
+            $this->fail('Option @#cyan:--memory@; must be a valid byte size (e.g. @#cyan:128M@;, @#cyan:512MB@;, @#cyan:1G@;).');
+
+            return null;
+         }
+      }
+
+      // # --stop-when-empty
+      $stopWhenEmpty = false;
+      if (isset($options['stop-when-empty'])) {
+         if ($options['stop-when-empty'] !== true) {
+            $this->fail('Option @#cyan:--stop-when-empty@; takes no value.');
+
+            return null;
+         }
+         $stopWhenEmpty = true;
+      }
+
+      // # --drain=SECONDS
+      $drain = 30.0;
+      if (isset($options['drain'])) {
+         $raw = $options['drain'];
+         if (
+            is_bool($raw)
+            || is_numeric($raw) === false
+            || is_finite((float) $raw) === false
+            || (float) $raw < 0.0
+            || (float) $raw > Watcher::HORIZON
+         ) {
+            $this->fail('Option @#cyan:--drain@; must be zero or a positive number of seconds up to the horizon.');
+
+            return null;
+         }
+         $drain = (float) $raw;
+      }
+
+      // # --sleep=SECONDS
+      $sleep = 0.1;
+      if (isset($options['sleep'])) {
+         $raw = $options['sleep'];
+         if (
+            is_bool($raw)
+            || is_numeric($raw) === false
+            || is_finite((float) $raw) === false
+            || (float) $raw <= 0.0
+            || (float) $raw > Watcher::HORIZON
+         ) {
+            $this->fail('Option @#cyan:--sleep@; must be a positive number of seconds up to the horizon.');
+
+            return null;
+         }
+         $sleep = (float) $raw;
+      }
+
+      // :
+      return [
+         'workers' => $workers,
+         'memory' => $memory,
+         'stopWhenEmpty' => $stopWhenEmpty,
+         'drain' => $drain,
+         'sleep' => $sleep,
+      ];
+   }
+
+   /**
+    * Build the queue configuration from the first `queues.php` found.
     *
     * Looks in the booted project directory, then the current working directory
     * (so a worker started inside a project loads that project's config and
     * handlers), then the Bootgly working directory. Falls back to defaults.
+    *
+    * Returns `Config` rather than an open `Queue`/`Driver` so supervised
+    * workers each build their own backend connection after `pcntl_fork()`.
     */
-   private function boot (): Queues
+   private function boot (): Config
    {
       // ! Candidate base directories, in priority order
       $bases = [];
@@ -139,79 +286,149 @@ class QueueCommand extends Command
 
          // ?: A prepared Config value
          if ($config instanceof Config) {
-            return new Queues($config);
+            return $config;
          }
          // ?: A plain config array
          if (is_array($config) === true) {
             /** @var array<string,mixed> $config */
-            return new Queues($config);
+            return new Config($config);
          }
 
          break;
       }
 
       // : No usable config file — run with defaults (file driver, storage/queues)
-      return new Queues();
+      return new Config();
    }
 
    /**
-    * Drain a queue until SIGTERM/SIGINT, retrying or burying failed jobs.
+    * Host one or more queue workers under `ACI\Process\Supervisor` (falling
+    * back to an in-process worker only when `pcntl_fork()` is unavailable).
     */
-   private function work (Queues $Queues, string $name): bool
+   private function work (
+      Config $Config,
+      string $name,
+      int $workers,
+      int $memory,
+      bool $stopWhenEmpty,
+      float $drain,
+      float $sleep
+   ): bool
    {
       $Output = CLI->Terminal->Output;
 
-      $Queue = $Queues->fetch($name);
-      $Worker = new Worker($Queue, $Queues->Config);
+      // ? Validate driver registration before forking so misconfigured queues.php fails loudly
+      if ((new Drivers($Config))->check($Config->driver) === false) {
+         $driver = $this->clean($Config->driver);
+         $this->fail("Queue driver \"{$driver}\" is not registered.");
 
-      // ! Graceful shutdown: clear the run flag on SIGTERM/SIGINT
-      $this->running = true;
-      if (function_exists('pcntl_signal')) {
-         $stop = function () { $this->running = false; };
-
-         pcntl_signal(SIGTERM, $stop);
-         pcntl_signal(SIGINT, $stop);
+         return false;
       }
 
-      $Output->render("@#green:Queue worker started@; @#Black:({$name} — Ctrl+C to stop)@;" . PHP_EOL);
+      // ? Warn loudly when the requested memory ceiling is already at or below boot baseline
+      $baseline = memory_get_usage(true);
+      if ($memory > 0 && $memory <= $baseline) {
+         $given = Bytes::format($memory);
+         $used = Bytes::format($baseline);
+         $Output->render(
+            "@#yellow:Warning:@; --memory ({$given}) is not above the {$used} boot baseline; memory recycling is disabled." . PHP_EOL
+         );
+         $memory = 0;
+      }
 
-      // ! Recover stale claims left by a previous crash
-      $Queue->recover();
+      $canFork = function_exists('pcntl_fork')
+         && function_exists('pcntl_waitpid')
+         && function_exists('posix_kill');
 
-      // @ Drain when busy; idle-sleep + periodic reaper when empty
-      $idle = 0;
-      while ($this->check()) {
-         // ?: A job was handled — keep draining at full speed
-         if ($Worker->tick() === true) {
-            $idle = 0;
-            continue;
+      // ? Multi-worker supervision requires pcntl/posix
+      if ($canFork === false && $workers > 1) {
+         $this->fail('pcntl and posix extensions are required to run multiple workers.');
+
+         return false;
+      }
+
+      $label = $workers === 1 ? '1 worker' : "{$workers} workers";
+      $cleanName = $this->clean($name);
+      $Output->render("@#green:Queue worker started@; @#Black:({$cleanName}, {$label} — Ctrl+C to stop)@;" . PHP_EOL);
+
+      $previousReporters = Throwables::$reporters;
+      Throwables::$reporters[] = static function (Throwable $Throwable, array $context): void {
+         if (defined('STDERR') && is_resource(STDERR)) {
+            $rawOrigin = is_string($context['origin'] ?? null) ? $context['origin'] : 'queue.worker';
+            $origin = Controls::escape(mb_scrub($rawOrigin, 'UTF-8'));
+            $message = Controls::escape(mb_scrub(URI::redact($Throwable->getMessage()), 'UTF-8'));
+            @fwrite(STDERR, "[{$origin}] {$message}" . PHP_EOL);
          }
+      };
 
-         // ! Idle: run the reaper occasionally, then sleep briefly
-         if (++$idle % 100 === 0) {
-            $Queue->recover();
+      try {
+         if ($canFork) {
+            $Supervisor = new Supervisor(
+               workers: $workers,
+               Restarts: Restarts::Failure,
+               drain: $drain
+            );
+
+            $ok = $Supervisor->run(static function (int $slot) use ($Config, $name, $sleep, $memory, $stopWhenEmpty): int {
+               // ! Build fresh manager/driver inside each child so no socket is shared across fork
+               $Queues = new Queues($Config);
+               $Queue = $Queues->fetch($name);
+               $Worker = new Worker($Queue, $Queues->Config);
+
+               // ? Surface post-fork child baseline exceeding --memory instead of failing silently
+               $childBaseline = memory_get_usage(true);
+               if ($memory > 0 && $memory <= $childBaseline && defined('STDERR') && is_resource(STDERR)) {
+                  $given = Bytes::format($memory);
+                  $used = Bytes::format($childBaseline);
+                  @fwrite(
+                     STDERR,
+                     "[queue.worker#{$slot}] Warning: --memory ({$given}) is not above child baseline ({$used}); memory recycling disabled." . PHP_EOL
+                  );
+               }
+
+               return $Worker->run(
+                  sleep: $sleep,
+                  memory: $memory,
+                  stopWhenEmpty: $stopWhenEmpty
+               );
+            });
          }
+         else {
+            // # Fallback when pcntl_fork is unavailable: single in-process worker on Watcher
+            if ($memory > 0) {
+               $Output->render('@#yellow:Warning:@; pcntl is unavailable; memory recycle requires supervision.' . PHP_EOL);
+            }
 
-         usleep(100_000); // 100 ms
+            $Queues = new Queues($Config);
+            $Queue = $Queues->fetch($name);
+            $Worker = new Worker($Queue, $Queues->Config);
+            $Worker->run(
+               sleep: $sleep,
+               memory: 0,
+               stopWhenEmpty: $stopWhenEmpty
+            );
+            $ok = true;
+         }
+      }
+      finally {
+         Throwables::$reporters = $previousReporters;
       }
 
       $Output->render(PHP_EOL . '@#yellow:Queue worker stopped.@;' . PHP_EOL);
 
       // :
-      return true;
+      return $ok;
    }
 
    /**
-    * Dispatch pending signals and report whether the worker should keep running.
+    * Render a failure alert message.
     */
-   private function check (): bool
+   private function fail (string $message): void
    {
-      if (function_exists('pcntl_signal_dispatch')) {
-         pcntl_signal_dispatch();
-      }
-
-      // :
-      return $this->running;
+      $Alert = new Alert(CLI->Terminal->Output);
+      $Alert->Type::Failure->set();
+      $Alert->message = $message;
+      $Alert->render();
    }
 
    /**

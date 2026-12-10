@@ -18,6 +18,7 @@ use Bootgly\ACI\Queues\Config;
 use Bootgly\ACI\Queues\Driver;
 use Bootgly\ACI\Queues\Drivers\File;
 use Bootgly\ACI\Queues\Drivers\Redis;
+use Bootgly\ACI\Queues\Drivers\Sync;
 
 
 /**
@@ -57,6 +58,7 @@ class Drivers extends Registry
       $this->map = [
          'file' => File::class,
          'redis' => Redis::class,
+         'sync' => Sync::class,
       ];
    }
 
@@ -71,6 +73,22 @@ class Drivers extends Registry
       $this->map[$name] = $driver;
 
       return $this;
+   }
+
+   /**
+    * Check whether a driver name (or the configured default) is registered
+    * without instantiating it.
+    *
+    * @param string $name Driver name; empty checks the configured driver.
+    */
+   public function check (string $name = ''): bool
+   {
+      if ($name === '') {
+         $name = $this->Config->driver;
+      }
+
+      // :
+      return isset($this->items[$name]) || isset($this->map[$name]);
    }
 
    /**

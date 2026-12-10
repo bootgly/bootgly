@@ -15,18 +15,18 @@ use const BOOTGLY_PROJECT;
 use const BOOTGLY_WORKING_DIR;
 use const PHP_EOL;
 use const SIGINT;
+use const SIGQUIT;
 use const SIGTERM;
 use function date;
 use function defined;
 use function function_exists;
 use function is_file;
-use function pcntl_signal;
-use function pcntl_signal_dispatch;
-use function sleep;
+use function max;
 use function time;
 use Closure;
 
 use const Bootgly\CLI;
+use Bootgly\ACI\Events\Watcher;
 use Bootgly\ACI\Schedule;
 use Bootgly\CLI\Command;
 
@@ -34,7 +34,7 @@ use Bootgly\CLI\Command;
 /**
  * Cron-style job scheduler worker.
  *
- * - `bootgly schedule run`  — start the minute-aligned worker loop.
+ * - `bootgly schedule run`  — start the minute-aligned worker loop on `ACI\Events\Watcher`.
  * - `bootgly schedule list` — print registered jobs and their next run.
  *
  * Jobs are declared in `<project>/schedule.php`, which returns a
@@ -47,12 +47,6 @@ class ScheduleCommand extends Command
 
    public string $name = 'schedule';
    public string $description = 'Run cron-style scheduled jobs';
-
-   // * Metadata
-   /**
-    * Worker run flag, cleared by the SIGTERM/SIGINT handler.
-    */
-   private bool $running = true;
 
 
    public function run (array $arguments = [], array $options = []): bool
@@ -135,56 +129,54 @@ class ScheduleCommand extends Command
    }
 
    /**
-    * Run the minute-aligned worker loop until SIGTERM/SIGINT.
+    * Run the minute-aligned worker loop on `ACI\Events\Watcher` until SIGTERM/SIGINT/SIGQUIT.
     */
    private function work (Schedule $Schedule): bool
    {
       $Output = CLI->Terminal->Output;
+      $Loop = new Watcher();
 
-      // ! Graceful shutdown: clear the run flag on SIGTERM/SIGINT
-      $this->running = true;
-      if (function_exists('pcntl_signal')) {
-         $stop = function () { $this->running = false; };
+      try {
+         // ! Graceful shutdown: destroy loop immediately on SIGTERM/SIGINT/SIGQUIT
+         if (function_exists('pcntl_signal')) {
+            $stop = static function () use ($Loop): void {
+               $Loop->destroy();
+            };
 
-         pcntl_signal(SIGTERM, $stop);
-         pcntl_signal(SIGINT, $stop);
-      }
-
-      $Output->render('@#green:Schedule worker started.@; @#Black:(Ctrl+C to stop)@;' . PHP_EOL);
-
-      // ! Catch-up missed runs once on boot
-      $Schedule->recover(time());
-
-      // @ One tick per minute, aligned to the wall-clock minute boundary
-      while ($this->check()) {
-         $now = time();
-
-         $Schedule->tick($now);
-
-         // ! check() short-circuits an in-progress sleep on shutdown; PHPStan
-         // ! cannot see the async signal handler clear the flag (TCP_Server_CLI idiom).
-         $next = $now - ($now % 60) + 60;
-         while (time() < $next && $this->check()) { // @phpstan-ignore booleanAnd.rightAlwaysTrue
-            sleep(1);
+            $Loop->trap(SIGTERM, $stop);
+            $Loop->trap(SIGINT, $stop);
+            $Loop->trap(SIGQUIT, $stop);
          }
+
+         $Output->render('@#green:Schedule worker started.@; @#Black:(Ctrl+C to stop)@;' . PHP_EOL);
+
+         // ! Catch-up missed runs once on boot
+         $Schedule->recover((int) $Loop->Clock->now);
+
+         // @ One tick per wall-clock minute boundary (zero sleep() polling)
+         $expected = 0;
+         $step = static function () use ($Schedule, $Loop, &$step, &$expected): void {
+            $now = max($expected, (int) $Loop->Clock->now);
+
+            $Schedule->tick($now);
+            if ($Loop->loop === false) {
+               return;
+            }
+
+            $expected = $now - ($now % 60) + 60;
+            $Loop->defer((float) $expected, $step);
+         };
+
+         $Loop->defer($Loop->Clock->tick, $step);
+         $Loop->loop();
+      }
+      finally {
+         $Loop->destroy();
       }
 
       $Output->render(PHP_EOL . '@#yellow:Schedule worker stopped.@;' . PHP_EOL);
 
       // :
       return true;
-   }
-
-   /**
-    * Dispatch pending signals and report whether the worker should keep running.
-    */
-   private function check (): bool
-   {
-      if (function_exists('pcntl_signal_dispatch')) {
-         pcntl_signal_dispatch();
-      }
-
-      // :
-      return $this->running;
    }
 }

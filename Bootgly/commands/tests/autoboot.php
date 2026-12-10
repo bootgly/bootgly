@@ -101,5 +101,7 @@ return new Suite(
       '12.2-test-command-suite-jit',
       // # kit: bare upgrade/downgrade keep stable kits on stable releases
       '8.13-kit-prerelease',
+      // # 1.5.0: supervised queue CLI controls, ScheduleCommand on Watcher, zero ACI→WPI
+      '13.1-queue-command',
    ]
 );
