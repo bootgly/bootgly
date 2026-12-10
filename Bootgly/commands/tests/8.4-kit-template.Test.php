@@ -126,13 +126,20 @@ return new Test(
             description: 'the template kit lands on the release with the submodule on its pin and projects/ intact'
          );
 
-         // # From there it is a kit on a release like any other
-         [$result, $document] = $Probe($Bind($kit, $canon), ['downgrade'], ['json' => true]);
+         // # From there it is a kit on a release like any other: on the earliest
+         //   stable (v1.0.0), a bare downgrade stops before pre-releases; moving
+         //   up to v2.0.0 and downgrading walks back to v1.0.0
+         [$stop, $stopped] = $Probe($Bind($kit, $canon), ['downgrade'], ['json' => true]);
+         [$up, $upDoc] = $Probe($Bind($kit, $canon), ['upgrade', 'v2.0.0'], ['json' => true, 'yes' => true]);
+         [$result, $document] = $Probe($Bind($kit, $canon), ['downgrade'], ['json' => true, 'yes' => true]);
 
          yield assert(
-            assertion: $result === true && ($document['status'] ?? null) === 'moved'
-               && ($document['current']['source'] ?? null) === 'tag' && $Run($kit, 'rev-parse HEAD') === $commits['v1.0.0-beta.2'],
-            description: 'once on a release, `kit downgrade` walks the template kit back one release'
+            assertion: $stop === true && ($stopped['status'] ?? null) === 'noop'
+               && str_contains($stopped['reason'] ?? '', 'earliest stable release')
+               && $up === true && ($upDoc['current']['source'] ?? null) === 'tag'
+               && $result === true && ($document['status'] ?? null) === 'moved'
+               && ($document['current']['source'] ?? null) === 'tag' && $Run($kit, 'rev-parse HEAD') === $commits['v1.0.0'],
+            description: 'once on a release, `kit downgrade` walks the template kit back one stable release (and stops at the earliest stable)'
          );
 
          // # A template kit whose pin IS the newest release is placed on its tag — worded so

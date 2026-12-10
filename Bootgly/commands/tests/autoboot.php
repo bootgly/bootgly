@@ -99,5 +99,7 @@ return new Suite(
       '10.5-lint-stub-excludes',
       // # test: a Suite with `JIT: false` runs its cases with the JIT off, then restores it
       '12.2-test-command-suite-jit',
+      // # kit: bare upgrade/downgrade keep stable kits on stable releases
+      '8.13-kit-prerelease',
    ]
 );
