@@ -56,8 +56,8 @@ return new Test(
       $savedEnv = SAPI::$Environment;
       $savedHosts = Request::$allowedHosts;
 
-      $Decode = static function (string $wire, bool $tls = false) use ($Package, $Connection): array {
-         $Connection->encrypted = $tls;
+      $Decode = static function (string $wire, bool $TLS = false) use ($Package, $Connection): array {
+         $Connection->encrypted = $TLS;
          $Package->rejected = false;
          $Package->rejection = '';
          $Package->Decoder = null;
@@ -86,7 +86,7 @@ return new Test(
          $noPath = $Decode("GET http://example.test HTTP/1.1\r\nHost: example.test\r\n\r\n");
          $queryNoSlash = $Decode("GET http://example.test?x=1 HTTP/1.1\r\nHost: example.test\r\n\r\n");
          $ipv6 = $Decode("GET http://[::1]:8080/spec HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n");
-         $tlsOk = $Decode("GET https://secure.test/spec HTTP/1.1\r\nHost: other.test\r\n\r\n", tls: true);
+         $tlsOk = $Decode("GET https://secure.test/spec HTTP/1.1\r\nHost: other.test\r\n\r\n", TLS: true);
 
          yield new Assertion(
             description: 'Valid absolute-form targets normalize to origin-form and adopt target authority as host',
@@ -114,8 +114,8 @@ return new Test(
             description: 'Wrong transport scheme, unsupported scheme, userinfo, empty authority, and Host-less HTTP/1.1 reject with 400',
          )
             ->expect([
-               'https_on_plain' => $Decode("GET https://example.test/spec HTTP/1.1\r\nHost: example.test\r\n\r\n", tls: false)['rejection'],
-               'http_on_tls' => $Decode("GET http://example.test/spec HTTP/1.1\r\nHost: example.test\r\n\r\n", tls: true)['rejection'],
+               'https_on_plain' => $Decode("GET https://example.test/spec HTTP/1.1\r\nHost: example.test\r\n\r\n", TLS: false)['rejection'],
+               'http_on_tls' => $Decode("GET http://example.test/spec HTTP/1.1\r\nHost: example.test\r\n\r\n", TLS: true)['rejection'],
                'ftp_scheme' => $Decode("GET ftp://example.test/spec HTTP/1.1\r\nHost: example.test\r\n\r\n")['rejection'],
                'userinfo' => $Decode("GET http://user@example.test/spec HTTP/1.1\r\nHost: example.test\r\n\r\n")['rejection'],
                'empty_authority' => $Decode("GET http:///spec HTTP/1.1\r\nHost: example.test\r\n\r\n")['rejection'],

@@ -112,13 +112,13 @@ return new Test(
 
       // @ Request::$URL no longer uses strtok() (leading '?' is not skipped)
       $Req = new Request;
-      $refURI = new ReflectionProperty(Request::class, 'URI');
-      $refURL = new ReflectionProperty(Request::class, '_URL');
-      $refURI->setValue($Req, '?/admin');
-      $refURL->setValue($Req, null);
+      $RefURI = new ReflectionProperty(Request::class, 'URI');
+      $RefURL = new ReflectionProperty(Request::class, '_URL');
+      $RefURI->setValue($Req, '?/admin');
+      $RefURL->setValue($Req, null);
       $leadingQueryURL = $Req->URL;
-      $refURI->setValue($Req, '/users/42/?page=1');
-      $refURL->setValue($Req, null);
+      $RefURI->setValue($Req, '/users/42/?page=1');
+      $RefURL->setValue($Req, null);
       $normalURL = $Req->URL;
       yield new Assertion(
          description: 'Request::$URL splits on first ? without strtok() autocorrection',
