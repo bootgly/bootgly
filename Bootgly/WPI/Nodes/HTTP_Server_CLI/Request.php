@@ -49,7 +49,6 @@ use function strpos;
 use function strrpos;
 use function strspn;
 use function strstr;
-use function strtok;
 use function strtolower;
 use function strtotime;
 use function strtr;
@@ -253,10 +252,8 @@ class Request
             return $this->_URL;
          }
 
-         $locator = strtok($this->URI, '?');
-         if ($locator === false) {
-            $locator = '';
-         }
+         $query = strpos($this->URI, '?');
+         $locator = $query === false ? $this->URI : substr($this->URI, 0, $query);
 
          $locator = rtrim($locator, '/');
 
@@ -1678,7 +1675,7 @@ class Request
       //   draining on this connection instead of landing inside it. A
       //   connection that closes once drained skips it (RFC 9110 §10.1.1
       //   lets a server omit it): its body is never read.
-      if ($Frame->expectContinue && $Package->closeAfterDrain === false) {
+      if ($Frame->expectContinue && $protocol !== 'HTTP/1.0' && $Package->closeAfterDrain === false) {
          // ? `false`: abort() already closed the connection.
          if ($Package->writing($Package->Connection->Socket, null, "HTTP/1.1 100 Continue\r\n\r\n") === false) {
             $Package->consumed = 0;

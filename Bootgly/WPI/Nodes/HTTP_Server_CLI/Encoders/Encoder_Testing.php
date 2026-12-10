@@ -288,6 +288,11 @@ class Encoder_Testing extends Encoders
          ) {
             Challenge::respond($Request, $Response);
          }
+         // ?: Server-wide `OPTIONS *` (RFC 9112 §3.2.4 / RFC 9110 §9.3.7) — mirrors Encoder_
+         else if ($Request->URI === '*' && $Request->method === 'OPTIONS') {
+            $Response->Header->set('Allow', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
+            $Response->send('');
+         }
          else {
             if ($mediated) {
                $Response->guard();
