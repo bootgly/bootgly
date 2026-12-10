@@ -1166,6 +1166,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       if (strlen($target) > 8192) {
          return $this->deny($stream, 414);
       }
+      // ? RFC 9113 §8.3.1: `:path` must start with `/` or be `*` (OPTIONS only).
+      if ($target[0] !== '/' && ($target !== '*' || $method !== 'OPTIONS')) {
+         return $this->reset($stream, Errors::Protocol);
+      }
       // ? Method policy mirrors the hardened HTTP/1.1 parser: only framework-
       //   supported methods reach routing/middleware. Everything else is
       //   answered at the stream boundary so HTTP/2 cannot bypass HTTP/1.1
@@ -1183,9 +1187,12 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          case 'CONNECT':
             return $this->deny($stream, 501);
          default:
-            return $this->deny($stream, 405, [
-               ['allow', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS']
-            ]);
+            // ? RFC 9110 §9.1 / RFC 9113 §8.3.1: malformed method tokens are a
+            //   stream protocol error; unrecognized valid tokens get 501.
+            if (strspn($method, RequestFrame::TCHAR) !== strlen($method)) {
+               return $this->reset($stream, Errors::Protocol);
+            }
+            return $this->deny($stream, 501);
       }
 
       // @ `:authority` is authoritative for the host (RFC 9113 §8.3.1)

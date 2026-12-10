@@ -19,7 +19,8 @@ use function is_string;
 use function max;
 use function min;
 use function spl_object_id;
-use function strtok;
+use function strpos;
+use function substr;
 use BackedEnum;
 use Closure;
 use Fiber;
@@ -1156,8 +1157,11 @@ class Database extends Resource implements Awaiting, Scheduling
     */
    private function link (Request $Request, array $overrides, string $relation): string
    {
-      $path = strtok($Request->URI, '?');
-      $path = $path === false ? '/' : $path;
+      $query = strpos($Request->URI, '?');
+      $path = $query === false ? $Request->URI : substr($Request->URI, 0, $query);
+      if ($path === '') {
+         $path = '/';
+      }
 
       // ! Mode keys are replaced, foreign query parameters are preserved.
       $queries = $Request->queries;

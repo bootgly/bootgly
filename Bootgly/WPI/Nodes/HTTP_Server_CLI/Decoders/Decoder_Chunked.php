@@ -24,6 +24,7 @@ use function strlen;
 use function strpos;
 use function strspn;
 use function substr;
+use function substr_count;
 use function time;
 use Closure;
 
@@ -413,6 +414,17 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                }
 
                if ($pos === false) {
+                  // ? A bare LF inside an incomplete chunk-size line can never
+                  //   form a valid CRLF-terminated size line — reject immediately.
+                  if (strpos($this->buffer, "\n") !== false) {
+                     $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
+                     $Body->waiting = false;
+                     $this->reset();
+                     $Package->Decoder = null;
+                     $Package->consumed = 0;
+                     return States::Rejected;
+                  }
+
                   $Package->consumed = $size;
                   return States::Incomplete; // Need more data
                }
@@ -474,9 +486,17 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                //   significant digits BEFORE converting, so every accepted
                //   token converts exactly.
                $significant = ltrim($sizeLine, '0');
+               $sigLen = strlen($significant);
 
-               if (strlen($significant) > self::CHUNK_SIZE_DIGITS) {
-                  $Package->reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
+               if ($sigLen > self::CHUNK_SIZE_DIGITS) {
+                  // ? Signed 64-bit integer overflow (> 0x7FFFFFFFFFFFFFFF)
+                  //   answers 400 (matching Content-Length overflow in
+                  //   Frame::parse()); valid huge sizes <= PHP_INT_MAX answer 413.
+                  //   `CHUNK_SIZE_DIGITS` is 15, so here `$sigLen >= 16`.
+                  $overflow = $sigLen > 16 || $significant[0] >= '8';
+                  $Package->reject($overflow
+                     ? "HTTP/1.1 400 Bad Request\r\n\r\n"
+                     : "HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
                   $Body->waiting = false;
                   $this->reset();
                   $Package->Decoder = null;
@@ -541,6 +561,16 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                //   they were CRLF, letting attacker-chosen framing corrupt
                //   body boundaries.
                if (strlen($this->buffer) < 2) {
+                  // ? A single octet after chunk-data that is not `\r` (e.g.
+                  //   bare `\n`) can never form the mandatory CRLF terminator.
+                  if ($this->buffer !== '' && $this->buffer[0] !== "\r") {
+                     $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
+                     $Body->waiting = false;
+                     $this->reset();
+                     $Package->Decoder = null;
+                     $Package->consumed = 0;
+                     return States::Rejected;
+                  }
                   $Package->consumed = $size;
                   return States::Incomplete; // Need the trailing CRLF
                }
@@ -559,21 +589,45 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
 
             case self::READ_TRAILERS:
                $length = strlen($this->buffer);
-               if ($length < 2) {
-                  $Package->consumed = $size;
-                  return States::Incomplete;
-               }
-
-               if ($this->buffer[0] === "\r" && $this->buffer[1] === "\n") {
-                  // @ Empty trailer section: the leading CRLF is its complete
-                  //   terminator. Everything after it belongs to the pipeline.
+               // ? Fast path: empty trailer section terminated by CRLF.
+               //   Everything after it belongs to the pipeline.
+               if ($length >= 2 && $this->buffer[0] === "\r" && $this->buffer[1] === "\n") {
                   $this->buffer = substr($this->buffer, 2);
                }
                else {
+                  // ? Neither an empty trailer terminator nor a trailer field-name
+                  //   can begin with `\n` (bare LF) or `\r` followed by non-`\n`.
+                  if (
+                     ($length >= 1 && $this->buffer[0] === "\n")
+                     || ($length >= 2 && $this->buffer[0] === "\r")
+                  ) {
+                     $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
+                     $Body->waiting = false;
+                     $this->reset();
+                     $Package->Decoder = null;
+                     $Package->consumed = 0;
+                     return States::Rejected;
+                  }
+                  if ($length < 2) {
+                     $Package->consumed = $size;
+                     return States::Incomplete;
+                  }
+
                   $trailerEnd = strpos($this->buffer, "\r\n\r\n");
                   if ($trailerEnd === false) {
                      if ($length > self::TRAILER_LIMIT) {
                         $Package->reject("HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
+                        $Body->waiting = false;
+                        $this->reset();
+                        $Package->Decoder = null;
+                        $Package->consumed = 0;
+                        return States::Rejected;
+                     }
+                     // ? Bare LF inside an unfinished trailer section (e.g.
+                     //   `X-A: b\n\r\n`) can never form valid CRLF-framed
+                     //   trailers — reject immediately instead of waiting.
+                     if (substr_count($this->buffer, "\n") !== substr_count($this->buffer, "\r\n")) {
+                        $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
                         $Body->waiting = false;
                         $this->reset();
                         $Package->Decoder = null;
