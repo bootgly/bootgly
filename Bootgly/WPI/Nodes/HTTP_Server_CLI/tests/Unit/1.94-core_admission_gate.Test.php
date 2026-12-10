@@ -22,6 +22,7 @@ use Bootgly\API\Workables\Server as SAPI;
 use Bootgly\API\Workables\Server\Middlewares;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
+use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Cache;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies\Refusal;
@@ -101,6 +102,7 @@ return new Test(
       $OldMiddlewares = isset(SAPI::$Middlewares) ? SAPI::$Middlewares : null;
       $OldEnvironment = SAPI::$Environment;
       $oldIndex = SAPI::$testIndexHeader;
+      $OldProtocols = HTTP_Server_CLI::$protocols;
       $oldHTTP2 = HTTP_Server_CLI::$enableHTTP2;
       $oldHealth = HTTP_Server_CLI::$health;
       $OldReporters = Throwables::$reporters;
@@ -274,6 +276,7 @@ return new Test(
          TCP_Server_CLI::$connectionIdleTimeout = 0;
          TCP_Server_CLI::$context = [];
          TCP_Server_CLI::$Decoder = new Decoder_;
+         HTTP_Server_CLI::$protocols = Protocols::HTTP1;
          HTTP_Server_CLI::$enableHTTP2 = false;
          SAPI::$Environment = Environments::Test;
          // ! The Router reads the current exchange through WPI, bound to the
@@ -706,6 +709,7 @@ return new Test(
          Emitter::$Instance = $OldEmitter;
          SAPI::$Environment = $OldEnvironment;
          SAPI::$testIndexHeader = $oldIndex;
+         HTTP_Server_CLI::$protocols = $OldProtocols;
          HTTP_Server_CLI::$enableHTTP2 = $oldHTTP2;
          HTTP_Server_CLI::$health = $oldHealth;
          if ($OldHandler !== null) {

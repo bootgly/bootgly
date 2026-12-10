@@ -72,6 +72,7 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers\Table;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages;
 use Bootgly\WPI\Modules\HTTP2;
+use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI as Server;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies\Refusal;
@@ -1577,13 +1578,16 @@ class Request
    public function decode (Packages $Package, string &$buffer, int $size): States
    {
       // ? HTTP/2 cleartext prior knowledge (RFC 9113 §3.3): Decoder_ carries
-      //   short ambiguous first-read prefixes. Once the first request exposes
-      //   the 14-byte signal `PRI * HTTP/2.0`, this commits the connection to
-      //   HTTP/2; Decoder_HTTP2 then validates the full 24-byte preface.
+      //   short ambiguous first-read prefixes. Once the first cleartext request
+      //   exposes the 14-byte signal `PRI * HTTP/2.0`, this commits the
+      //   connection to HTTP/2; Decoder_HTTP2 then validates the full 24-byte
+      //   preface. Over TLS, HTTP/2 is chosen by ALPN alone (RFC 9113 §3.2).
       if (
          $buffer[0] === 'P'
          && $Package->Connection->writes === 0
+         && $Package->Connection->encrypted === false
          && Server::$enableHTTP2
+         && Server::$protocols !== Protocols::HTTP1
          && $size >= 14
          && strncmp($buffer, HTTP2::PREFACE, 14) === 0
       ) {

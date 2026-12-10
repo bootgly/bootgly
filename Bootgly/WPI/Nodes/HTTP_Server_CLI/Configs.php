@@ -17,6 +17,7 @@ use SensitiveParameter;
 
 use Bootgly\ABI\Argument;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Configs as TCPConfigs;
+use Bootgly\WPI\Modules\HTTP\Protocols;
 
 
 /**
@@ -35,7 +36,13 @@ class Configs extends TCPConfigs
    // * Config
    /** Auto-TLS runtime; mutually exclusive with a manual `secure` context. */
    public private(set) null|AutoTLS $AutoTLS;
-   /** HTTP/2 support: `false` serves HTTP/1.x only (no ALPN offer, no h2c preface). */
+   /** Served HTTP protocol mode (`Auto`, `HTTP1`, or `HTTP2`). */
+   public private(set) Protocols $protocols;
+   /**
+    * HTTP/2 support: `false` serves HTTP/1.x only (no ALPN offer, no h2c preface).
+    *
+    * @deprecated 1.5.0 Use `$protocols` (`Protocols::HTTP1`); removed in 2.0.0.
+    */
    public private(set) null|bool $enableHTTP2;
    /** Health endpoint path (e.g. `/health`); `null` keeps it off. */
    public private(set) null|string $health;
@@ -66,6 +73,8 @@ class Configs extends TCPConfigs
    /**
     * @param Argument $Named Guard slot — never pass it; it only rejects positional calls.
     * @param null|array<string,mixed> $secure Secure SSL/TLS Stream Context options.
+    * @param null|Protocols $protocols Served HTTP protocol mode (`Protocols::Auto` by default; `Protocols::HTTP1` for HTTP/1.x-only; `Protocols::HTTP2` for HTTP/2-only).
+    * @param null|bool $enableHTTP2 Deprecated since 1.5.0 (removed in 2.0.0): use `protocols` instead (`false` maps to `Protocols::HTTP1`).
     * @param int $maxRequests Dispatches after which a worker recycles (`0` = never) — see `TCP_Server_CLI\Configs`.
     * @param float $jitter Spread of each worker's limit, a fraction from `0` to `1`.
     * @param int|string $maxMemory Memory ceiling of a worker in bytes, or a size such as `"512M"`; `0` = none.
@@ -74,6 +83,7 @@ class Configs extends TCPConfigs
     * @param null|Access $Access Who may scrape `metrics` — the socket peers and an optional Bearer token; `null` = this host's loopback addresses, no token.
     *
     * @throws InvalidArgumentException When both `secure` and `AutoTLS` are given,
+    *         both `protocols` and `enableHTTP2` are given,
     *         a recycling option is out of range (see `TCP_Server_CLI\Configs`),
     *         `metrics` is not an absolute path without query, fragment,
     *         whitespace, empty segment or trailing slash (or equals `health`), or `Access` is given without `metrics`.
@@ -87,6 +97,7 @@ class Configs extends TCPConfigs
       null|string $user = null,
       null|string $group = null,
       null|AutoTLS $AutoTLS = null,
+      null|Protocols $protocols = null,
       null|bool $enableHTTP2 = null,
       null|string $health = null,
       null|int $maxConnections = null,
@@ -108,6 +119,33 @@ class Configs extends TCPConfigs
 
          throw new InvalidArgumentException(
             "{$Configs} accepts either `secure` or `AutoTLS`, never both."
+         );
+      }
+
+      // ? One protocol selector — `protocols` replaces the deprecated `enableHTTP2`
+      if ($protocols !== null && $enableHTTP2 !== null) {
+         $Configs = static::class;
+
+         throw new InvalidArgumentException(
+            "{$Configs} accepts either `protocols` or the deprecated `enableHTTP2`, never both."
+         );
+      }
+
+      $Protocols = $protocols ?? ($enableHTTP2 === false ? Protocols::HTTP1 : Protocols::Auto);
+
+      // ? HTTP/2-only mode cannot advertise non-`h2` ALPN tokens
+      $alpn = $AutoTLS !== null
+         ? ($AutoTLS->options['alpn_protocols'] ?? null)
+         : ($secure['alpn_protocols'] ?? null);
+      if (
+         $Protocols === Protocols::HTTP2
+         && $alpn !== null
+         && $alpn !== 'h2'
+      ) {
+         $Configs = static::class;
+
+         throw new InvalidArgumentException(
+            "{$Configs} with Protocols::HTTP2 only supports `alpn_protocols` = 'h2'."
          );
       }
 
@@ -148,6 +186,7 @@ class Configs extends TCPConfigs
       // * Config
       $this->AutoTLS = $AutoTLS;
 
+      $this->protocols = $Protocols;
       $this->enableHTTP2 = $enableHTTP2;
       $this->health = $health;
       $this->metrics = $metrics;

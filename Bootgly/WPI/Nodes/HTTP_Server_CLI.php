@@ -166,6 +166,7 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Modules\HTTP;
+use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Modules\HTTP\Server;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Access;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\CertificateSnapshot;
@@ -176,6 +177,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Downloading\Downloads;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2_Only;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_Testing;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Events;
@@ -260,10 +262,16 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    protected string $process = 'Bootgly_HTTP_Server';
    // # HTTP/2
    /**
-    * @var bool Whether HTTP/2 is served at all — gates both the TLS-ALPN
+    * Served HTTP protocol mode adopted from `Configs(protocols:)`.
+    */
+   public static Protocols $protocols = Protocols::Auto;
+   /**
+    * Whether HTTP/2 is served at all — gates both the TLS-ALPN
     * advertisement and the cleartext prior-knowledge preface probe.
     * Driven by `Configs(enableHTTP2:)`; `false` makes the server
     * HTTP/1.x-only.
+    *
+    * @deprecated 1.5.0 Use `HTTP_Server_CLI::$protocols`; removed in 2.0.0.
     */
    public static bool $enableHTTP2 = true;
    // # Health
@@ -525,7 +533,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       $user = $Config->user;
       $group = $Config->group;
       $secure = $Config->AutoTLS ?? $Config->secure;
-      $enableHTTP2 = $Config->enableHTTP2;
+      $protocols = $Config->protocols;
       $health = $Config->health;
 
       // @ Auto-TLS — resolve the typed config into a plain SSL context array.
@@ -679,11 +687,15 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          ];
       }
 
-      // @ HTTP/2 — on by default; `enableHTTP2: false` disables BOTH the
-      //   TLS-ALPN advertisement (RFC 9113 §3.2) and the cleartext
-      //   prior-knowledge preface probe (§3.3), making the server
-      //   HTTP/1.x-only.
-      self::$enableHTTP2 = ($enableHTTP2 !== false);
+      // @ HTTP protocols — Auto (default) serves HTTP/1.x + HTTP/2 (TLS-ALPN
+      //   `h2,http/1.1` + cleartext prior knowledge); HTTP1 serves HTTP/1.x
+      //   only; HTTP2 serves HTTP/2 only (TLS-ALPN `h2` + `Decoder_HTTP2_Only`).
+      self::$protocols = $protocols;
+      self::$enableHTTP2 = ($protocols !== Protocols::HTTP1);
+
+      self::$Decoder = $protocols === Protocols::HTTP2
+         ? new Decoder_HTTP2_Only
+         : new Decoder_;
 
       // @ Health endpoint — opt-in; unconditional assign so statics never
       //   inherit a previous configuration in the same process
@@ -697,8 +709,13 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          : null;
       self::$Census = null;
 
-      if ($secure !== null && self::$enableHTTP2) {
-         $secure['alpn_protocols'] ??= 'h2,http/1.1';
+      if ($secure !== null && $protocols !== Protocols::HTTP1) {
+         if ($protocols === Protocols::HTTP2) {
+            $secure['alpn_protocols'] = 'h2';
+         }
+         else {
+            $secure['alpn_protocols'] ??= 'h2,http/1.1';
+         }
 
          self::$Protocols['h2'] = static function (Connection $Connection): void {
             $Decoder = new Decoder_HTTP2;
@@ -864,7 +881,11 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          );
       }
       // ? HTTP/2 also caps the bodies of one connection
-      if (self::$enableHTTP2 && $body > Decoder_HTTP2::$maxConnectionBodySize) {
+      if (
+         self::$protocols !== Protocols::HTTP1
+         && self::$enableHTTP2
+         && $body > Decoder_HTTP2::$maxConnectionBodySize
+      ) {
          $limit = Decoder_HTTP2::$maxConnectionBodySize;
          $this->Logger->log(
             warning: "A request body of maxBodySize ({$body} bytes) cannot fit the {$limit} bytes one HTTP/2 connection may hold (Decoder_HTTP2::\$maxConnectionBodySize): over HTTP/2 such bodies are refused with 413.@.;"
@@ -3013,8 +3034,13 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       $secure = $AutoTLS->options + $Snapshot->secure();
-      if (self::$enableHTTP2) {
-         $secure['alpn_protocols'] ??= 'h2,http/1.1';
+      if (self::$protocols !== Protocols::HTTP1 && self::$enableHTTP2) {
+         if (self::$protocols === Protocols::HTTP2) {
+            $secure['alpn_protocols'] = 'h2';
+         }
+         else {
+            $secure['alpn_protocols'] ??= 'h2,http/1.1';
+         }
       }
 
       if ($level === 'child' && $desired === null) {

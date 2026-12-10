@@ -24,6 +24,7 @@ use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCPPackages;
+use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Modules\HTTP2\Frame;
 use Bootgly\WPI\Modules\HTTP2\HPACK;
@@ -197,6 +198,7 @@ return new Test(
       $OldEncoder = TCP_Server_CLI::$Encoder;
       $oldContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : null;
       $oldIdle = TCP_Server_CLI::$connectionIdleTimeout;
+      $OldProtocols = HTTP_Server_CLI::$protocols;
       $oldHTTP2 = HTTP_Server_CLI::$enableHTTP2;
       $OldStatics = [];
       $OldSlots = [];
@@ -337,6 +339,7 @@ return new Test(
          TCP_Server_CLI::$context = [];
          TCP_Server_CLI::$connectionIdleTimeout = 0;
          TCP_Server_CLI::$Decoder = new Decoder_;
+         HTTP_Server_CLI::$protocols = Protocols::Auto;
          HTTP_Server_CLI::$enableHTTP2 = true;
          $WPI->Router = new Router;
          // ! The ambient context a deferred segment binds over and restores
@@ -795,6 +798,7 @@ return new Test(
          TCP_Server_CLI::$Decoder = $OldDecoder;
          TCP_Server_CLI::$Encoder = $OldEncoder;
          TCP_Server_CLI::$connectionIdleTimeout = $oldIdle;
+         HTTP_Server_CLI::$protocols = $OldProtocols;
          HTTP_Server_CLI::$enableHTTP2 = $oldHTTP2;
          if ($oldContext !== null) {
             TCP_Server_CLI::$context = $oldContext;

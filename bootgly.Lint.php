@@ -535,6 +535,7 @@ return new Lint(
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $writable, symbol: 'HTTP_Server_CLI::$Response'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $writable, symbol: 'HTTP_Server_CLI::$Router'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $writable, symbol: 'HTTP_Server_CLI::$enableHTTP2'),
+      new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $configured, symbol: 'HTTP_Server_CLI::$protocols'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $writable, symbol: 'HTTP_Server_CLI::$health'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $configured, symbol: 'HTTP_Server_CLI::$metrics'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $wired, symbol: 'HTTP_Server_CLI::$siblings'),

@@ -21,6 +21,7 @@ use Bootgly\API\Workables\Server\Middlewares;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
+use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Modules\HTTP2\Frame;
 use Bootgly\WPI\Modules\HTTP2\HPACK;
@@ -103,6 +104,7 @@ return new Test(
       $oldIndex = SAPI::$testIndexHeader;
       $OldCatcher = Catcher::$Environment;
       $OldReporters = Throwables::$reporters;
+      $OldProtocols = HTTP_Server_CLI::$protocols;
       $oldHTTP2 = HTTP_Server_CLI::$enableHTTP2;
 
       $Sockets = [];
@@ -170,6 +172,7 @@ return new Test(
          //   would make every socket pair start a handshake and close
          TCP_Server_CLI::$context = [];
          TCP_Server_CLI::$Decoder = new Decoder_;
+         HTTP_Server_CLI::$protocols = Protocols::Auto;
          HTTP_Server_CLI::$enableHTTP2 = true;
          SAPI::$Environment = Environments::Test;
          Catcher::$Environment = null;
@@ -762,6 +765,7 @@ return new Test(
          Catcher::$Environment = $OldCatcher;
          SAPI::$Environment = $OldEnvironment;
          SAPI::$testIndexHeader = $oldIndex;
+         HTTP_Server_CLI::$protocols = $OldProtocols;
          HTTP_Server_CLI::$enableHTTP2 = $oldHTTP2;
          if ($OldHandler !== null) {
             SAPI::$Handler = $OldHandler;

@@ -1,6 +1,7 @@
 <?php
 
 use Bootgly\ACI\Logs\Data\Display;
+use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\CertificateSnapshot;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\Challenges;
@@ -131,7 +132,7 @@ if (
       port: $mainPort,
       workers: 1,
       AutoTLS: $AutoTLS,
-      enableHTTP2: false
+      protocols: Protocols::HTTP1
    ));
    if (Challenges::save($token, $authorization, $AutoTLS->challenges) === false) {
       exit(3);

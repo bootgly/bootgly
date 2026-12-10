@@ -44,8 +44,9 @@ return new Project(
             host: '0.0.0.0',
             port: getenv('PORT') ? (int) getenv('PORT') : 8090,
             workers: getenv('WORKERS') ? (int) getenv('WORKERS') : 1
-            // enableHTTP2: true (default) — h2c prior knowledge is served with
-            // zero setup; pass `secure:` to also negotiate h2 over TLS-ALPN.
+            // protocols: Protocols::Auto (default) — h2c prior knowledge is
+            // served alongside HTTP/1.x; pass Protocols::HTTP2 for HTTP/2-only,
+            // or pass `secure:` to also negotiate h2 over TLS-ALPN.
          )
       );
       $HTTP_Server_CLI

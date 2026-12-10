@@ -332,6 +332,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       // ? Connection preface (RFC 9113 §3.4) — also sent over TLS-ALPN
       if ($this->prefaced === false) {
          if ($length < 24) {
+            // ? Fail fast when an initial prefix already diverges from `PRI * HTTP/2.0...`
+            if (strncmp($work, HTTP2::PREFACE, $length) !== 0) {
+               return $this->fail($Package, Errors::Protocol, 'invalid preface');
+            }
             if (
                $this->reserve(
                   Buffers::weigh(strlen($work)) + Buffers::weigh(strlen($this->fragments))

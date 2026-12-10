@@ -259,5 +259,7 @@ return new Suite(
       // # 1.4.14: C-REQ-3 — absolute-form request-target normalization,
       //   transport scheme parity, memo isolation, and allowlist enforcement
       '1.132-absolute_form_request_target',
+      // # 1.5.0: HTTP_Server_CLI\Configs(protocols:) + HTTP/2-only mode + DEC-4
+      '1.133-http_server_protocols_mode',
    ]
 );

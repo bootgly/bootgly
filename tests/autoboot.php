@@ -282,5 +282,9 @@ return new Suites(
       // # 1.4.0: the built-in metrics endpoint, live (TLS, two workers, recycling)
       //   (appended last to keep every suite index above stable)
       'Bootgly/WPI/Nodes/HTTP_Server_CLI/tests/E2E_Metrics/',
+      // # 1.5.0: HTTP/2-only mode (cleartext h2c-only + TLS h2-only)
+      //   (appended last to keep every suite index above stable)
+      'Bootgly/WPI/Nodes/HTTP_Server_CLI/tests/HTTP2_Only/',
+      'Bootgly/WPI/Nodes/HTTP_Server_CLI/tests/HTTP2_TLS_Only/',
    ]
 );

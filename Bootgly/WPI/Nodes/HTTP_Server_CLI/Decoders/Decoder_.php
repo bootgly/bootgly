@@ -24,6 +24,7 @@ use Bootgly\WPI\Endpoints\Servers\Decoder\States;
 use Bootgly\WPI\Endpoints\Servers\Packages;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCP_Packages;
 use Bootgly\WPI\Modules\HTTP2;
+use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI as Server;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
@@ -147,14 +148,17 @@ class Decoder_ extends Decoders
          return States::Complete;
       }
 
-      // ? h2c prior-knowledge neutral sniffing. A one-byte `P` can be a
-      //   segmented POST/PUT/PATCH, so an ambiguous short prefix returns
-      //   Incomplete with nothing consumed — the transport carry retains it
-      //   and the next event reassembles until the protocol can be
-      //   distinguished (`Request::decode()` commits HTTP/2 at >= 14 bytes).
+      // ? h2c prior-knowledge neutral sniffing (RFC 9113 §3.3, cleartext only).
+      //   A one-byte `P` can be a segmented POST/PUT/PATCH, so an ambiguous
+      //   short prefix returns Incomplete with nothing consumed — the
+      //   transport carry retains it and the next event reassembles until the
+      //   protocol can be distinguished (`Request::decode()` commits HTTP/2 at
+      //   >= 14 bytes). Over TLS, HTTP/2 is chosen by ALPN alone (RFC 9113 §3.2).
       if (
          $buffer[0] === 'P'
          && Server::$enableHTTP2
+         && Server::$protocols !== Protocols::HTTP1
+         && $Package->Connection->encrypted === false
          && $Package->Connection->writes === 0
       ) {
          $signal = min($size, 14);
