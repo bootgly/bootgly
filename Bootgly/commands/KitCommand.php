@@ -162,13 +162,13 @@ class KitCommand extends Command
          'arguments'   => []
       ],
       'upgrade' => [
-         'description' => 'Move the kit to a newer release — the newest when none is named',
+         'description' => 'Move the kit to a newer release — the newest stable when none is named',
          'arguments'   => [
             '[release]' => 'The release to move to (e.g. v1.0.0-beta.8)'
          ]
       ],
       'downgrade' => [
-         'description' => 'Move the kit back to an earlier release — the previous one when none is named',
+         'description' => 'Move the kit back to an earlier release — the previous stable when none is named',
          'arguments'   => [
             '[release]' => 'The release to move to (e.g. v1.0.0-beta.6)'
          ]
@@ -2080,34 +2080,88 @@ class KitCommand extends Command
          return ['target' => $target];
       }
 
-      // # The previous release
+      // # The previous release — a stable kit steps back to the previous stable
+      //   release, skipping intermediate pre-releases; a pre-release kit walks
+      //   back one tag at a time.
+      $CurrentSemVer = $current['SemVer'];
       if ($downgrade === true) {
-         if ($current['SemVer'] === null) {
+         if ($CurrentSemVer === null) {
             return ['refusal' => ['The kit is not on a release, so there is no previous one.', 'Name it: @#cyan:bootgly kit downgrade <release>@; (see @#cyan:bootgly kit list@;).']];
          }
+         $hasEarlier = false;
          foreach ($releases as $tag => $release) {
-            if ($release['SemVer']->compare($current['SemVer']) < 0) {
-               return ['target' => ['tag' => $tag, 'SemVer' => $release['SemVer'], 'commit' => $release['commit']]];
+            if ($release['SemVer']->compare($CurrentSemVer) >= 0) {
+               continue;
             }
-         }
+            $hasEarlier = true;
+            if ($CurrentSemVer->stable === true && $release['SemVer']->stable === false) {
+               continue;
+            }
 
-         return ['noop' => "@#cyan:{$standing}@; is the earliest release — nothing to downgrade to."];
+            return ['target' => ['tag' => $tag, 'SemVer' => $release['SemVer'], 'commit' => $release['commit']]];
+         }
+         $earliest = $CurrentSemVer->stable === true && $hasEarlier === true
+            ? 'earliest stable release'
+            : 'earliest release';
+
+         return ['noop' => "@#cyan:{$standing}@; is the {$earliest} — nothing to downgrade to."];
       }
 
-      // # The newest release
-      $tag = (string) array_key_first($releases);
-      $Newest = $releases[$tag];
-      $target = ['tag' => $tag, 'SemVer' => $Newest['SemVer'], 'commit' => $Newest['commit']];
-      if ($current['SemVer'] === null) {
+      // # The newest release — a stable kit (or one on no release) follows the
+      //   stable line; a pre-release kit follows its own line up to stable (and
+      //   any newer stable past it), never jumping onto another version's
+      //   pre-release. Only a pre-release or untagged kit falls back when no
+      //   stable release exists yet.
+      $firstTag = (string) array_key_first($releases);
+      $tag = null;
+      $picked = null;
+      foreach ($releases as $candidate => $release) {
+         $Candidate = $release['SemVer'];
+         if ($Candidate->stable === true) {
+            $tag = $candidate;
+            $picked = $release;
+
+            break;
+         }
+         if (
+            $CurrentSemVer !== null
+            && $CurrentSemVer->stable === false
+            && $Candidate->major === $CurrentSemVer->major
+            && $Candidate->minor === $CurrentSemVer->minor
+            && $Candidate->patch === $CurrentSemVer->patch
+         ) {
+            $tag = $candidate;
+            $picked = $release;
+
+            break;
+         }
+      }
+      if ($tag === null || $picked === null) {
+         if ($CurrentSemVer !== null && $CurrentSemVer->stable === true) {
+            return ['noop' => 'No stable release is known to this kit — nothing to upgrade to.'];
+         }
+         $tag = $firstTag;
+         $picked = $releases[$tag];
+      }
+      $target = ['tag' => $tag, 'SemVer' => $picked['SemVer'], 'commit' => $picked['commit']];
+      if ($CurrentSemVer === null) {
          return ['target' => $target];
       }
-      $order = $Newest['SemVer']->compare($current['SemVer']);
+      $order = $picked['SemVer']->compare($CurrentSemVer);
       if ($order < 0) {
-         return ['noop' => "The kit is on @#cyan:{$standing}@;, newer than every release known — nothing to upgrade to."];
+         $scope = $tag === $firstTag
+            ? 'release'
+            : ($picked['SemVer']->stable === true ? 'stable release' : 'release of its line');
+
+         return ['noop' => "The kit is on @#cyan:{$standing}@;, newer than every {$scope} known — nothing to upgrade to."];
       }
       // ? On the newest already — unless the kit sits past it, or only its pin says so
       if ($order === 0 && $current['distance'] === 0) {
-         return ['noop' => "The kit is already on the newest release, @#cyan:{$tag}@;."];
+         $scope = $tag === $firstTag
+            ? 'newest release'
+            : ($picked['SemVer']->stable === true ? 'newest stable release' : 'newest release of its line');
+
+         return ['noop' => "The kit is already on the {$scope}, @#cyan:{$tag}@;."];
       }
 
       // :
