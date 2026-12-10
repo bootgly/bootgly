@@ -61,9 +61,11 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
  * - a listener that does not throw: the handler answers `200`;
  * - a refused request is shed: its URI and head are gone after the refusal;
  * - the report names the `Received` phase and the path only: the query
- *   string (`?token=secret`) never reaches a reporter — not even from a
- *   request-target that starts with `?`, on HTTP/1 and HTTP/2, at the
- *   Received catch and at the routing catch (`Catcher`);
+ *   string (`?token=secret`) never reaches a reporter — on HTTP/1 and HTTP/2
+ *   valid targets (`/gate?token=secret`, `/x?token=secret`, `/?token=secret`),
+ *   wire `?token=secret` is rejected before `Received`/`Catcher` (RFC 9112
+ *   §3.2 / RFC 9113 §8.3.1), and even a programmatic `Request::$URI` starting
+ *   with `?` still reports empty path `''` at `Catcher::respond()`;
  * - a refused multipart upload (500 and 503) takes its upload with it: the
  *   temp file the decoder wrote to `BOOTGLY_UPLOADS_DIR` is gone, the
  *   cross-worker `Downloads` counter is back to where it was and the
@@ -203,7 +205,11 @@ return new Test(
                $Request = $Emission->payload[0] ?? null;
                if (
                   $Request instanceof Request === false
-                  || (str_starts_with($Request->URI, '/gate') === false && str_starts_with($Request->URI, '?') === false)
+                  || (
+                     str_starts_with($Request->URI, '/gate') === false
+                     && str_starts_with($Request->URI, '/?') === false
+                     && str_starts_with($Request->URI, '?') === false
+                  )
                ) {
                   return;
                }
@@ -291,9 +297,12 @@ return new Test(
                }
             }
 
-            // @ The report context of a refusal and of a routing failure,
-            //   for a request-target that starts with `?` too
+            // @ The report context of a refusal and of a routing failure:
+            //   valid origin-form with query reports path only; wire `?token=secret`
+            //   is rejected by the parser (RFC 9112 §3.2 / RFC 9113 §8.3.1) before
+            //   reaching Received or Catcher.
             $legs = [
+               ['fail', '/?token=secret'],
                ['fail', '?token=secret'],
                ['throw', '/x?token=secret'],
                ['throw', '?token=secret'],
@@ -307,7 +316,7 @@ return new Test(
                $Drain($Client);
                $contexts[$short]["h1 {$leg} {$target}"] = $reports;
             }
-            foreach (['fail', 'throw'] as $leg) {
+            foreach ([['fail', '/?token=secret'], ['fail', '?token=secret'], ['throw', '/x?token=secret'], ['throw', '?token=secret']] as [$leg, $target]) {
                $Prepare($leg);
                [$Server, $Client, $Connection] = $Open();
 
@@ -316,13 +325,22 @@ return new Test(
                   . Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM, 1, HPACK::encode([
                      [':method', 'GET'],
                      [':scheme', 'http'],
-                     [':path', '?token=secret'],
+                     [':path', $target],
                      [':authority', 'localhost'],
                   ])));
                $Read($Connection, $Server);
                $Drain($Client);
-               $contexts[$short]["h2 {$leg} ?token=secret"] = $reports;
+               $contexts[$short]["h2 {$leg} {$target}"] = $reports;
             }
+
+            // @ Defense-in-depth: a Request whose URI starts with `?` passed
+            //   directly to Catcher::respond() still strips the query to `''`.
+            $Prepare('throw');
+            $RawRequest = new Request;
+            new ReflectionProperty(Request::class, 'URI')->setValue($RawRequest, '?token=secret');
+            new ReflectionProperty(Request::class, 'method')->setValue($RawRequest, 'GET');
+            Catcher::respond($RawRequest, new Response, new RuntimeException('U168 raw query URI'));
+            $contexts[$short]['catcher ?token=secret'] = $reports;
          }
          $evidence = json_encode($rows);
          $failed = ['escaped' => null, 'status' => 'HTTP/1.1 500 Internal Server Error', 'reports' => [RuntimeException::class], 'handled' => 0, 'closed' => true, 'shed' => true];
@@ -348,16 +366,20 @@ return new Test(
          ];
          $context = [
             'h1 fail /gate?token=secret' => $Report('Received', '/gate'),
-            'h1 fail ?token=secret' => $Report('Received', ''),
+            'h1 fail /?token=secret' => $Report('Received', '/'),
+            'h1 fail ?token=secret' => [],
             'h1 throw /x?token=secret' => $Report(null, '/x'),
-            'h1 throw ?token=secret' => $Report(null, ''),
-            'h2 fail ?token=secret' => $Report('Received', ''),
-            'h2 throw ?token=secret' => $Report(null, ''),
+            'h1 throw ?token=secret' => [],
+            'h2 fail /?token=secret' => $Report('Received', '/'),
+            'h2 fail ?token=secret' => [],
+            'h2 throw /x?token=secret' => $Report(null, '/x'),
+            'h2 throw ?token=secret' => [],
+            'catcher ?token=secret' => $Report(null, ''),
          ];
 
          yield assert(
             assertion: $contexts === ['Encoder_' => $context, 'Encoder_Testing' => $context],
-            description: "A refusal is reported in the Received phase, and a routing failure by the Catcher, with the path only — the query string never reaches a reporter, not even from a request-target that starts with '?': {$evidence}",
+            description: "A refusal is reported in the Received phase, and a routing failure by the Catcher, with the path only — wire '?token=secret' is rejected before Received/Catcher, and Catcher strips a programmatic '?' URI to '': {$evidence}",
          );
 
          // # Multipart upload — refused with its temp file on disk and its

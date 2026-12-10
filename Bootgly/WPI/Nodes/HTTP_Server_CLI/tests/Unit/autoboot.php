@@ -238,5 +238,26 @@ return new Suite(
       // # 1.4.12: every spelling of the root (a query string, an empty
       //   query, extra slashes) reaches the root route, path '/'
       '1.125-router_root_spellings',
+      // # 1.4.14: C-REQ-1 — HTTP/1.0 requests with Expect: 100-continue
+      //   never emit a 100 Continue interim response, even on memo hit
+      '1.126-http10_expect_no_100_continue',
+      // # 1.4.14: C-REQ-4 — malformed HTTP-version tokens, spaces in target,
+      //   and bare CR answer 400; valid unsupported versions stay 505
+      '1.127-request_line_version_and_bare_cr',
+      // # 1.4.14: C-REQ-7 — Transfer-Encoding list parsing, empty elements,
+      //   400 vs 501 status selection, and obs-fold / TE+CL precedence
+      '1.128-transfer_encoding_list_and_precedence',
+      // # 1.4.14: C-REQ-2 & C-REQ-6 — 16 KiB head cap chooses 414/431/501/400
+      //   regardless of packetization; unknown valid methods answer 501
+      '1.129-head_size_cap_statuses_and_unknown_method',
+      // # 1.4.14: C-DEC-1 & MAL-CHUNK-SIZE-OVERFLOW — Decoder_Chunked rejects
+      //   bare LF immediately with 400 and answers 400 on 64-bit size overflow
+      '1.130-chunked_bare_lf_and_overflow',
+      // # 1.4.14: REQ-1 — request-target octet/form validation and server-wide
+      //   OPTIONS * responder
+      '1.131-request_target_validation_and_options_star',
+      // # 1.4.14: C-REQ-3 — absolute-form request-target normalization,
+      //   transport scheme parity, memo isolation, and allowlist enforcement
+      '1.132-absolute_form_request_target',
    ]
 );

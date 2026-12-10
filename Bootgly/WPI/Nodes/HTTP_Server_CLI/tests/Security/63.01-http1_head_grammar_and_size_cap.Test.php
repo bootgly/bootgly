@@ -269,9 +269,9 @@ return new Test(
       }
 
       $accepted = [];
-      if (($legs['n2_oversized_complete_head'] ?? 0) !== 413) {
+      if (($legs['n2_oversized_complete_head'] ?? 0) !== 431) {
          $accepted[] = 'N2 complete 20,046-byte head → ' . json_encode($legs['n2_oversized_complete_head'] ?? null)
-            . ' (expected 413)';
+            . ' (expected 431)';
       }
       foreach ([
          'n1_colonless_line' => 'a head line with no colon',

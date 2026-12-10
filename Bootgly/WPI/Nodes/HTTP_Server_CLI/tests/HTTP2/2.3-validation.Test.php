@@ -200,7 +200,7 @@ return new Test(
          ->to->be('501')
          ->assert();
 
-      // @ Unknown extension methods mirror HTTP/1.1 policy → 405
+      // @ Unknown extension methods mirror HTTP/1.1 policy → 501 (RFC 9110 §9.1)
       $Client->send(Frame::pack(
          HTTP2::FRAME_HEADERS,
          HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM,
@@ -214,10 +214,10 @@ return new Test(
       ));
       $headers = $Client->expect(HTTP2::FRAME_HEADERS);
       yield new Assertion(
-         description: 'Unknown method over HTTP/2 → canned :status 405',
+         description: 'Unknown method over HTTP/2 → canned :status 501',
       )
          ->expect($status($headers))
-         ->to->be('405')
+         ->to->be('501')
          ->assert();
 
       // @ HPACK-decoded field names remain HTTP tokens — CR is invalid

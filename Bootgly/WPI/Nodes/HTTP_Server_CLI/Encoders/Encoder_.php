@@ -568,6 +568,13 @@ class Encoder_ extends Encoders
          ) {
             Challenge::respond($Request, $Response);
          }
+         // ?: Server-wide `OPTIONS *` (RFC 9112 §3.2.4 / RFC 9110 §9.3.7) —
+         //   answered before middlewares and routing with the server's
+         //   implemented methods and an empty body.
+         else if ($Request->URI === '*' && $Request->method === 'OPTIONS') {
+            $Response->Header->set('Allow', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
+            $Response->send('');
+         }
          else {
             // @ Defensive: Middlewares pipeline may not have been initialized yet
             //   (e.g. when trailing bytes from a previous test connection arrive

@@ -21,6 +21,8 @@ use function strcasecmp;
 use function strcspn;
 use function stripos;
 use function strlen;
+use function strncasecmp;
+use function strncmp;
 use function strpos;
 use function strspn;
 use function strstr;
@@ -68,29 +70,24 @@ final class Frame
 
    // * Config
    /**
-    * RFC 9110 §5.6.2 tchar set — the complete alphabet of a field-name.
-    * Used with `strspn()` so validation stays one C-call per field.
+    * RFC 9110 §5.6.2 tchar set — the complete alphabet of a field-name / token.
+    * Used with `strspn()` so validation stays one C-call per field; shared with
+    * `Decoder_HTTP2` for method-token parity.
     */
-   private const string TCHAR =
+   public const string TCHAR =
       "!#$%&'*+-.^_`|~"
       . '0123456789'
       . 'abcdefghijklmnopqrstuvwxyz'
       . 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
    /**
-    * Raw C0 controls plus DEL — never valid unencoded in a request target or a
-    * field value (audit 2026-07-27 L3). SP and HTAB are excluded: they are
-    * delimiters handled by the line/field split, not smuggled octets.
+    * RFC 3986 / RFC 9112 §3.2 URI alphabet allowed unencoded in a
+    * request-target (unreserved, sub-delims, `:`, `@`, `/`, `?`, `%`, `[`, `]`).
+    * Rejects C0 controls (including HTAB/CR/LF), SP, DEL, `#` (fragment),
+    * `\` (backslash) and all non-ASCII octets (`0x80–0xFF`) in one C `strspn()`.
     */
-   /**
-    * Raw C0 controls plus DEL that are never valid in a request target. HTAB is
-    * included here — unlike a field value, a target has no whitespace
-    * delimiter role, so a tab in it is smuggled, not structural.
-    */
-   private const string TARGET_CTL =
-      "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E\x0F"
-      . "\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F"
-      . "\x7F";
+   private const string TARGET_VALID =
+      "!$&'()*+,-./0123456789:;=?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]_abcdefghijklmnopqrstuvwxyz~%";
 
    private const string CTL =
       "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0A\x0B\x0C\x0D\x0E\x0F"
@@ -250,6 +247,170 @@ final class Frame
    }
 
    /**
+    * Pick the RFC status line for a request head that exceeded the 16 KiB cap.
+    *
+    * Runs exclusively on the two rejection branches (never on valid heads),
+    * keeping the status independent of TCP packet boundaries:
+    *   - method longer than any implemented verb (> 7 bytes): 501 (or 400 if
+    *     not a valid token);
+    *   - unclosed request line within 16 KiB or request-target > 8192 bytes: 414;
+    *   - complete request line within bounds (oversized/excessive headers): 431.
+    */
+   private static function reject (string $buffer, int $size): string
+   {
+      $limit = $size < 16384 ? $size : 16384;
+      $lineEnd = strpos($buffer, "\r\n");
+
+      // ? Request line itself did not close within 16 KiB
+      if ($lineEnd === false || $lineEnd >= $limit) {
+         $space = strpos($buffer, ' ');
+         if ($space === 0) {
+            return "HTTP/1.1 400 Bad Request\r\n\r\n";
+         }
+         // ? No SP yet, or method token longer than longest implemented verb (7 bytes)
+         if ($space === false || $space > 7) {
+            $sampleLen = $space === false ? $limit : $space;
+            if (strspn($buffer, self::TCHAR, 0, $sampleLen) !== $sampleLen) {
+               return "HTTP/1.1 400 Bad Request\r\n\r\n";
+            }
+            return "HTTP/1.1 501 Not Implemented\r\n\r\n";
+         }
+
+         return "HTTP/1.1 414 URI Too Long\r\n\r\n";
+      }
+
+      // @ Request line closed within 16 KiB: inspect method and target lengths
+      $meta = substr($buffer, 0, $lineEnd);
+      $parts = explode(' ', $meta, 3);
+      $method = $parts[0];
+      $URI = $parts[1] ?? '';
+      if ($method === '') {
+         return "HTTP/1.1 400 Bad Request\r\n\r\n";
+      }
+      if (strlen($method) > 7) {
+         if (strspn($method, self::TCHAR) !== strlen($method)) {
+            return "HTTP/1.1 400 Bad Request\r\n\r\n";
+         }
+         return "HTTP/1.1 501 Not Implemented\r\n\r\n";
+      }
+      if (strlen($URI) > 8192) {
+         return "HTTP/1.1 414 URI Too Long\r\n\r\n";
+      }
+
+      return "HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n";
+   }
+
+   /**
+    * Parse a non-exact `Transfer-Encoding` header value as a comma-separated
+    * list (RFC 9110 §5.6.1.2 / RFC 9112 §6.1, §6.3).
+    *
+    * Kept out of `parse()` so the hot path keeps a minimal frame footprint.
+    *
+    * @return int 0 = valid single `chunked`, 400 = malformed/non-final,
+    *             501 = unsupported coding preceding a final `chunked`.
+    */
+   private static function classify (string $value): int
+   {
+      $codings = [];
+      $emptyElements = 0;
+
+      foreach (explode(',', $value) as $element) {
+         $item = trim($element, " \t");
+         if ($item === '') {
+            if (++$emptyElements > 16) {
+               return 400;
+            }
+            continue;
+         }
+         $codings[] = $item;
+      }
+
+      $codingCount = count($codings);
+      // ? Empty list or final coding is not exactly `chunked` (no parameters,
+      //   per RFC 9112 §6.3 item 4 / §7.1) → 400.
+      if (
+         $codingCount === 0
+         || strcasecmp($codings[$codingCount - 1], 'chunked') !== 0
+      ) {
+         return 400;
+      }
+      // ? Single `chunked` after dropping empty list elements (`, chunked`, `chunked,`).
+      if ($codingCount === 1) {
+         return 0;
+      }
+      // ? Multiple codings ending in `chunked`: repeated `chunked` or malformed
+      //   token → 400; otherwise unsupported coding before `chunked` → 501.
+      for ($i = 0; $i < $codingCount - 1; $i++) {
+         $prior = $codings[$i];
+         if (
+            strcasecmp($prior, 'chunked') === 0
+            || strspn($prior, self::TCHAR) !== strlen($prior)
+         ) {
+            return 400;
+         }
+      }
+
+      return 501;
+   }
+
+   /**
+    * Validate (and optionally apply onto `$Frame`) an `absolute-form`
+    * request-target (RFC 9112 §3.2.2).
+    *
+    * Accepts only case-insensitive `http://` (over cleartext) or `https://`
+    * (over TLS), requires a non-empty authority without userinfo that passes
+    * `self::check()`, and normalizes an empty path to `/`.
+    */
+   private static function resolve (Packages $Package, string $URI, null|self $Frame = null): bool
+   {
+      if (strncasecmp($URI, 'http://', 7) === 0) {
+         $schemeLen = 7;
+         $isHttps = false;
+      }
+      else if (strncasecmp($URI, 'https://', 8) === 0) {
+         $schemeLen = 8;
+         $isHttps = true;
+      }
+      else {
+         return false;
+      }
+
+      // ? Transport scheme parity (RFC 9110 §7.4): `https://` only over TLS,
+      //   `http://` only over cleartext.
+      $encrypted = isSet($Package->Connection) && $Package->Connection->encrypted;
+      if ($isHttps !== $encrypted) {
+         return false;
+      }
+
+      // @ Split authority from path/query at the first `/` or `?`
+      $rest = substr($URI, $schemeLen);
+      $split = strcspn($rest, '/?');
+      $authority = substr($rest, 0, $split);
+      if ($authority === '' || self::check($authority) === false) {
+         return false;
+      }
+
+      if ($Frame !== null) {
+         $tail = substr($rest, $split);
+         if ($tail === '') {
+            $normalized = '/';
+         }
+         else if ($tail[0] === '?') {
+            $normalized = "/{$tail}";
+         }
+         else {
+            $normalized = $tail;
+         }
+
+         $Frame->URI = $normalized;
+         $Frame->hostValue = $authority;
+         $Frame->fields['host'] = $authority;
+      }
+
+      return true;
+   }
+
+   /**
     * Parse the request head out of `$buffer`.
     *
     * @return self|null `null` when the head is incomplete (caller waits for
@@ -263,7 +424,7 @@ final class Frame
       $separator_position = strpos($buffer, "\r\n\r\n");
       if ($separator_position === false) {
          if ($size >= 16384) {
-            $Package->reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
+            $Package->reject(self::reject($buffer, $size));
          }
          return null;
       }
@@ -273,7 +434,7 @@ final class Frame
       //   packetization: a complete oversized head delivered in one transport
       //   read skipped it entirely.
       if ($separator_position + 4 > 16384) {
-         $Package->reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
+         $Package->reject(self::reject($buffer, $size));
          return null;
       }
 
@@ -282,8 +443,10 @@ final class Frame
       //   lets a tolerant upstream proxy and Bootgly disagree on line
       //   boundaries (request smuggling) and can fold a pseudo-header into the
       //   request-line `protocol` token. A CRLF-terminated head has exactly as
-      //   many LFs as CRLFs; any surplus LF is bare. Two C-level scans over the
-      //   small head region — negligible on the hot path.
+      //   many LFs as CRLFs; any surplus LF is bare. Bare CRs are already
+      //   rejected downstream at zero extra scan cost: in the request line by
+      //   `TARGET_CTL` / the protocol check / method `TCHAR`, and in header
+      //   lines by `TCHAR` / `CTL` (which contains `\x0D`) / colon check.
       $head_length = $separator_position + 4;
       if (
          substr_count($buffer, "\n", 0, $head_length)
@@ -311,7 +474,21 @@ final class Frame
       //   mandatory-Host guard and the Host allowlist. Hot path is `HTTP/1.1`
       //   → first compare short-circuits, second is skipped.
       if ($protocol !== 'HTTP/1.1' && $protocol !== 'HTTP/1.0') {
-         $Package->reject("HTTP/1.1 505 HTTP Version Not Supported\r\n\r\n");
+         // ? RFC 9112 §2.3: HTTP-version = "HTTP/" DIGIT "." DIGIT (case-sensitive).
+         //   Only a syntactically valid unsupported version gets 505; malformed
+         //   version tokens, extra spaces in request-target, and trailing SP get 400.
+         if (
+            strlen($protocol) === 8
+            && strncmp($protocol, 'HTTP/', 5) === 0
+            && ctype_digit($protocol[5])
+            && $protocol[6] === '.'
+            && ctype_digit($protocol[7])
+         ) {
+            $Package->reject("HTTP/1.1 505 HTTP Version Not Supported\r\n\r\n");
+            return null;
+         }
+
+         $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
          return null;
       }
       switch ($method) {
@@ -328,25 +505,38 @@ final class Frame
             $Package->reject("HTTP/1.1 501 Not Implemented\r\n\r\n");
             return null;
          default:
-            $Package->reject(
-               "HTTP/1.1 405 Method Not Allowed\r\n"
-               . "Allow: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\n\r\n"
-            );
+            // ? RFC 9110 §9.1: malformed method tokens get 400; unrecognized
+            //   valid method tokens get 501 Not Implemented (405 stays the
+            //   router's answer for a known method disallowed on a resource).
+            if (strspn($method, self::TCHAR) !== strlen($method)) {
+               $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
+               return null;
+            }
+            $Package->reject("HTTP/1.1 501 Not Implemented\r\n\r\n");
             return null;
       }
       if (strlen($URI) > 8192) {
          $Package->reject("HTTP/1.1 414 URI Too Long\r\n\r\n");
          return null;
       }
-      // ? No raw C0/DEL in the request target (audit 2026-07-27 L3). The head
-      //   is split on CRLF and the request line on SP, so NUL, VT, bare CR and
-      //   DEL all survive into the target and then into routing, logs and any
-      //   URL the application echoes. A tolerant intermediary may normalize
-      //   them differently than Bootgly does — one `strcspn` over a target
-      //   already bounded to 8 KiB.
-      if (strcspn($URI, self::TARGET_CTL) !== strlen($URI)) {
+      // ? RFC 9112 §3.2 / RFC 3986: request-target octets must stay within the
+      //   URI alphabet (rejects C0/DEL, SP, `#`, `\` and raw non-ASCII bytes
+      //   such as UTF-8 / overlong UTF-8 in one C `strspn()` over <= 8 KiB).
+      if (strspn($URI, self::TARGET_VALID) !== strlen($URI)) {
          $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
          return null;
+      }
+      // ? RFC 9112 §3.2 request-target form: origin-form (`/...`) is the hot
+      //   path (1 byte compare); asterisk-form (`*`) is valid ONLY with OPTIONS;
+      //   absolute-form (`http(s)://...`) is validated here and normalized after
+      //   the header-block memo lookup so origin-form carries zero extra state.
+      if ($URI[0] !== '/') {
+         if ($URI !== '*' || $method !== 'OPTIONS') {
+            if (self::resolve($Package, $URI) === false) {
+               $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
+               return null;
+            }
+         }
       }
 
       $meta_length = strlen($meta_raw);
@@ -416,6 +606,7 @@ final class Frame
       $contentLengthSeen = false;
       $chunked = false;
       $transferEncodingSeen = false;
+      $transferEncodingError = 0;
       $expectContinue = false;
       $contentType = '';
       $hostCount = 0;
@@ -509,14 +700,24 @@ final class Frame
                   return null;
                }
                $transferEncodingSeen = true;
-               $teValue = trim($rawValue, " \t");
-               // Request-side TE MUST be exactly "chunked" — list / variant
-               // forms are smuggling vectors.
-               if (strcasecmp($teValue, 'chunked') !== 0) {
-                  $Package->reject("HTTP/1.1 501 Not Implemented\r\n\r\n");
+               // ? Fast path: exact `chunked` (zero list/explode overhead;
+               //   `$rawValue` is already OWS-trimmed above).
+               if (strcasecmp($rawValue, 'chunked') === 0) {
+                  $chunked = true;
+                  break;
+               }
+               $teStatus = self::classify($rawValue);
+               if ($teStatus === 400) {
+                  $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
                   return null;
                }
-               $chunked = true;
+               if ($teStatus === 0) {
+                  $chunked = true;
+                  break;
+               }
+               // ? Unsupported coding before final `chunked` (`gzip, chunked`):
+               //   defer 501 until after the scan so obs-fold or TE+CL wins 400.
+               $transferEncodingError = 501;
                break;
 
             case 'expect':
@@ -557,6 +758,18 @@ final class Frame
                }
                break;
          }
+      }
+
+      // ? Deferred Transfer-Encoding error (e.g. `gzip, chunked`): evaluated
+      //   only after the full header scan, so a later malformed line (obs-fold)
+      //   or TE+CL conflict always answers 400 and never gets stored in `$scans`.
+      if ($transferEncodingError !== 0) {
+         if ($contentLength !== null) {
+            $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
+            return null;
+         }
+         $Package->reject("HTTP/1.1 501 Not Implemented\r\n\r\n");
+         return null;
       }
 
       // : Memoize only a fully-successful scan (every reject returned above),
@@ -603,6 +816,15 @@ final class Frame
       ) {
          $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
          return null;
+      }
+
+      // ! RFC 9110 §10.1.1 / §15.2: a server MUST NOT send 1xx responses to an
+      //   HTTP/1.0 client and MUST ignore a 100-continue expectation in an
+      //   HTTP/1.0 request. Checked after the header-block memo lookup: `expect`
+      //   is memoizable and the key excludes the request line, so an HTTP/1.1
+      //   request can warm the block before an HTTP/1.0 request replays it.
+      if ($expectContinue && $protocol === 'HTTP/1.0') {
+         $expectContinue = false;
       }
 
       // @ TE+CL conflict (RFC 9112 §6.1 — must be rejected).
@@ -696,6 +918,14 @@ final class Frame
       $Frame->closeConnection = $closeConnection;
       $Frame->separatorPosition = $separator_position;
       $Frame->length = $separator_position + 4 + ($contentLength ?? 0);
+
+      // ? RFC 9112 §3.2.2: for absolute-form, the origin server MUST ignore
+      //   the received Host header and use the authority of the request-target.
+      //   Applied onto `$Frame` after construction so cached `$scans` entries
+      //   are never mutated and `parse()` local SSA types remain monomorphic.
+      if ($URI[0] !== '/' && $URI !== '*') {
+         self::resolve($Package, $URI, $Frame);
+      }
 
       return $Frame;
    }

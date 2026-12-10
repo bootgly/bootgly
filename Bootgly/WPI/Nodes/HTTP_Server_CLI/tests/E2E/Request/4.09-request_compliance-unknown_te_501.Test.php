@@ -7,10 +7,10 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
 
 
 return new Test(
-   description: 'It should reject unknown Transfer-Encoding with 501',
+   description: 'It should reject unknown Transfer-Encoding preceding chunked with 501',
 
    request: function () {
-      return "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\ndata";
+      return "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n";
    },
    response: function (Request $Request, Response $Response): Response {
       return $Response(body: 'Should not reach here');
