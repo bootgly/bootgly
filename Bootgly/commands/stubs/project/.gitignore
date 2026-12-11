@@ -3,3 +3,8 @@
 # Config environment files (secrets) — bound through Config `->bind(key: …)`
 configs/**/.env
 configs/**/.env.*
+# Agent rules and skills mirrored by `bootgly kit boot --agents` / `project <Name> boot`
+/.agents/
+# Machine-local agent overrides
+*.local.md
+*.override.md

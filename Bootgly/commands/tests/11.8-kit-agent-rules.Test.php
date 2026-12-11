@@ -52,9 +52,9 @@ use Bootgly\ACI\Tests\Suite\Test;
  * The agent rules a kit lays down in `projects/` ship from ONE source in the
  * framework: one rule file per section, all listed and imported by the
  * `projects/AGENTS.md` template, every bullet tiered, within a context
- * budget, tracked (never swallowed by an ignore rule), no `CLAUDE.md` among
- * them — and every command, action, flag and class they name exists, none
- * of a platform's: each platform package ships its own build skill.
+ * budget, tracked (never swallowed by an ignore rule), harness- and
+ * model-agnostic — and every command, action, flag and class they name exists,
+ * none of a platform's: each platform package ships its own build skill.
  */
 
 return new Test(
@@ -126,31 +126,37 @@ return new Test(
          description: "the rules stay within 19500 bytes ({$size}) and the entry point within 2000 (" . strlen($entry) . ')'
       );
 
-      // @ No CLAUDE.md among the templates: one would stop Claude Code from
-      //   reading every AGENTS.md at and below it
-      $claude = [];
-      $Entries = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($templates, RecursiveDirectoryIterator::SKIP_DOTS));
-      /** @var \SplFileInfo $Entry */
-      foreach ($Entries as $Entry) {
-         if (in_array($Entry->getFilename(), ['CLAUDE.md', 'CLAUDE.local.md'], true) === true) {
-            $claude[] = $Entry->getPathname();
+      // @ No harness-specific instruction files among the templates or stubs,
+      //   and project.AGENTS.md lives outside stubs/project/ so Projects::generate()
+      //   never copies dangling `@.agents/rules/*` imports onto unbooted projects
+      $harnessFiles = [];
+      foreach ([$templates, BOOTGLY_ROOT_BASE . '/Bootgly/commands/stubs'] as $dir) {
+         $Entries = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir, RecursiveDirectoryIterator::SKIP_DOTS));
+         /** @var \SplFileInfo $Entry */
+         foreach ($Entries as $Entry) {
+            if (in_array($Entry->getFilename(), ['CLAUDE.md', 'CLAUDE.local.md', 'GEMINI.md'], true) === true) {
+               $harnessFiles[] = $Entry->getPathname();
+            }
          }
       }
       yield assert(
-         assertion: $claude === [],
-         description: 'the templates ship no CLAUDE.md, got: ' . json_encode($claude)
+         assertion: $harnessFiles === []
+            && is_file(BOOTGLY_ROOT_BASE . '/Bootgly/commands/stubs/project/AGENTS.md') === false
+            && is_file(BOOTGLY_ROOT_BASE . '/Bootgly/commands/stubs/project.AGENTS.md') === true,
+         description: 'templates and stubs ship no harness-specific files, and project.AGENTS.md lives outside stubs/project/, got: ' . json_encode($harnessFiles)
       );
 
       // @ Tracked: the framework ignores `*.md` and `.agents/`, so the templates
-      //   need their exceptions — answered only by a git that knows the checkout
+      //   and project AGENTS.md stub need their exceptions — answered only by git
       if (function_exists('exec') === true && (is_file(BOOTGLY_ROOT_BASE . '/.git') || is_file(BOOTGLY_ROOT_BASE . '/.git/HEAD'))) {
          $ignored = [];
          $unknown = [];
          $tracked = [
-            'AGENTS.md',
-            ...array_map(static fn (string $section): string => ".agents/rules/{$section}.md", $sections),
+            'Bootgly/commands/templates/projects/AGENTS.md',
+            'Bootgly/commands/stubs/project.AGENTS.md',
+            ...array_map(static fn (string $section): string => "Bootgly/commands/templates/projects/.agents/rules/{$section}.md", $sections),
             ...array_map(
-               static fn (string $file): string => substr($file, strlen($templates) + 1),
+               static fn (string $file): string => 'Bootgly/commands/templates/projects/' . substr($file, strlen($templates) + 1),
                array_map('strval', [...(array) glob("{$templates}/.agents/skills/*/SKILL.md"), ...(array) glob("{$templates}/.agents/skills/*/references/*.md")])
             ),
          ];
@@ -159,7 +165,7 @@ return new Test(
             $status = -1;
             exec(
                'git -C ' . escapeshellarg(BOOTGLY_ROOT_BASE) . ' check-ignore -q '
-                  . escapeshellarg("Bootgly/commands/templates/projects/{$path}") . ' 2>/dev/null',
+                  . escapeshellarg($path) . ' 2>/dev/null',
                $output,
                $status
             );
@@ -172,7 +178,7 @@ return new Test(
          if ($unknown === []) {
             yield assert(
                assertion: $ignored === [],
-               description: 'no rule template is ignored by the framework .gitignore, ignored: ' . json_encode($ignored)
+               description: 'no rule template or project AGENTS.md stub is ignored by the framework .gitignore, ignored: ' . json_encode($ignored)
             );
          }
       }
@@ -275,6 +281,30 @@ return new Test(
             . json_encode(['listed' => $named, 'shipped' => $shipped])
       );
 
+      // @ Project AGENTS.md stub lists and imports every section in order,
+      //   stays within the 2000-byte entry budget, and is model/harness-agnostic
+      $projectStub = (string) file_get_contents(BOOTGLY_ROOT_BASE . '/Bootgly/commands/stubs/project.AGENTS.md');
+      preg_match_all('/^@\.agents\/rules\/([A-Za-z_]+)\.md$/m', $projectStub, $stubImports);
+      $stubUnlisted = [];
+      foreach ($sections as $section) {
+         if (str_contains($projectStub, "- `.agents/rules/{$section}.md`") === false) {
+            $stubUnlisted[] = $section;
+         }
+      }
+      yield assert(
+         assertion: $stubImports[1] === $sections && $stubUnlisted === [] && strlen($projectStub) <= 2000,
+         description: 'stubs/project.AGENTS.md imports and lists each section in order within 2000 bytes (' . strlen($projectStub) . '), got: '
+            . json_encode(['imports' => $stubImports[1], 'unlisted' => $stubUnlisted])
+      );
+
+      // @ Model- and harness-agnostic: no rule, skill or project AGENTS.md stub
+      //   names a specific AI model, vendor or ADE/harness
+      preg_match_all('/\b(?:claude|askuserquestion|codex|openai|gemini|antigravity|cursor|copilot|windsurf|anthropic|opus|sonnet|haiku)\b|\.claude\b/i', "{$entry}\n{$text}\n{$skills}\n{$projectStub}", $vendors);
+      yield assert(
+         assertion: $vendors[0] === [],
+         description: 'the rules, skills and project AGENTS.md stub name no specific model or harness, got: ' . json_encode(array_values(array_unique($vendors[0])))
+      );
+
       // @ The framework knows no platform's internals: its rules and skills name
       //   no platform class and no path into a platform package — each platform
       //   package ships its own `bootgly-build-<platform>` skill for those
@@ -299,7 +329,7 @@ return new Test(
       };
 
       // @@ Every command, verb and action an agent is told to run exists
-      $spans = [1 => $Spans("{$entry}\n{$text}\n{$skills}")];
+      $spans = [1 => $Spans("{$entry}\n{$text}\n{$skills}\n{$projectStub}")];
       $unknown = [];
       $flags = [];
       foreach ($spans[1] as $span) {

@@ -328,11 +328,9 @@ class ProjectsCommand extends Command
             ]
          );
          // ?
-         if ($done === true) {
-            $this->boot($path, $options);
-         }
+         $booted = $done === true ? $this->boot($path, $options) : false;
 
-         return $this->report($done, $path);
+         return $this->report($done, $path, $booted);
       }
 
       // @ From a platform project
@@ -1079,15 +1077,15 @@ class ProjectsCommand extends Command
     *
     * @param array<string, bool|int|string> $options
     */
-   private function boot (string $path, array $options): void
+   private function boot (string $path, array $options): bool
    {
       // ? Opt-out
       if (isSet($options['no-git']) === true) {
-         return;
+         return true;
       }
 
       // @ One implementation: the singular command owns the hook
-      new ProjectCommand()->boot([$path]);
+      return new ProjectCommand()->boot([$path]);
    }
 
    /**
@@ -1120,6 +1118,7 @@ class ProjectsCommand extends Command
       $interface = '';
       $URL = '';
       $target = '';
+      $booted = true;
 
       // ! The running build — an install screen must say WHICH code it is
       //   installing (every `dev-main` install reports the same version, so
@@ -1133,7 +1132,7 @@ class ProjectsCommand extends Command
 
       // ! Branch steps — appended by the Mode handler once the branch is known
       // # From scratch: Path → Interface → Metadata → Confirm → Scaffold
-      $scratch = function (Wizard $Wizard) use (&$path, &$meta, &$interface, &$options): void {
+      $scratch = function (Wizard $Wizard) use (&$path, &$meta, &$interface, &$options, &$booted): void {
          $Wizard->add('Path', function (Wizard $Wizard) use (&$path): string {
             $Textbox = new Textbox($Wizard->Input, $Wizard->Output);
             $Textbox->prompt = 'Project path (e.g. `App` or `App/API`)';
@@ -1254,7 +1253,7 @@ class ProjectsCommand extends Command
             return null;
          }, rows: 13);
 
-         $Wizard->add('Scaffold', function () use (&$path, &$meta, &$interface, &$options): string {
+         $Wizard->add('Scaffold', function () use (&$path, &$meta, &$interface, &$options, &$booted): string {
             $stub = $interface === 'WPI' ? 'WPI' : 'CLI';
             $done = Projects::generate(
                [
@@ -1271,10 +1270,10 @@ class ProjectsCommand extends Command
                throw new Exception('generation failed');
             }
 
-            $this->boot((string) $path, $options);
+            $booted = $this->boot((string) $path, $options);
 
             // :
-            return 'generated';
+            return $booted === true ? 'generated' : 'generated (unbooted)';
          });
       };
 
@@ -1585,12 +1584,13 @@ class ProjectsCommand extends Command
          'Description' => (string) ($meta['description'] ?? ''),
          'Version'     => (string) ($meta['version'] ?? ''),
          'Author'      => (string) ($meta['author'] ?? ''),
-         'Repository'  => is_dir(Projects::CONSUMER_DIR . "{$path}/.git") === true
+         'Repository'  => is_link(Projects::CONSUMER_DIR . "{$path}/.git") === false
+            && is_dir(Projects::CONSUMER_DIR . "{$path}/.git") === true
             ? 'its own, with the scaffold as the first commit'
             : '',
       ]);
 
-      return $this->report(true, (string) $path);
+      return $this->report(true, (string) $path, $booted);
    }
 
    /**
@@ -1821,7 +1821,13 @@ class ProjectsCommand extends Command
             return false;
          }
       }
-      // ! A platform set up on a prepared kit brings its skills — advisory
+      // ! A kit whose resources or `.agents/` setup need bringing up to date
+      //   boots before scaffolding; a newly initialized platform brings its skill
+      else if (new KitCommand()->validate() === false) {
+         if (new KitCommand()->boot([]) === false) {
+            return false;
+         }
+      }
       else if ($initialized !== []) {
          new KitCommand()->boot(['agents' => true]);
       }
@@ -2657,21 +2663,32 @@ class ProjectsCommand extends Command
     *
     * @return bool
     */
-   private function report (bool $done, string $path): bool
+   private function report (bool $done, string $path, bool $booted = true): bool
    {
       $Output = CLI->Terminal->Output;
 
       $Alert = new Alert($Output);
 
       if ($done === true) {
-         $Alert->Type::Success->set();
-         $Alert->message = "Project @#cyan:{$path}@; created!";
-         $Alert->render();
+         if ($booted === true) {
+            $Alert->Type::Success->set();
+            $Alert->message = "Project @#cyan:{$path}@; created!";
+            $Alert->render();
+         }
+         else {
+            $prefix = KitCommand::suggest();
+            $Alert->Type::Attention->set();
+            $Alert->message = "Project @#cyan:{$path}@; created unbooted.";
+            $Alert->render();
+            $Output->render("   Fix the kit above, then run @#cyan:{$prefix}bootgly project {$path} boot@;.@.;");
+         }
          KitCommand::grant(BOOTGLY_WORKING_DIR . "projects/{$path}");
          KitCommand::grant(BOOTGLY_WORKING_DIR . 'projects/Bootgly.projects.php');
 
          $this->remind($path);
          $this->advise([$path]);
+
+         return $booted;
       }
       else {
          $Alert->Type::Failure->set();

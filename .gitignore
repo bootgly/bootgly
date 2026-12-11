@@ -97,6 +97,7 @@ projects/**/configs/**/.env.*
 # Keep the agent rules and skills a kit mirrors into its projects/ (`.agents/`, `*.md` above ignore them)
 !Bootgly/commands/templates/projects/.agents/
 !Bootgly/commands/templates/projects/**/*.md
+!Bootgly/commands/stubs/project.AGENTS.md
 # Ignore IA folders/files
 .agent/*
 .codex

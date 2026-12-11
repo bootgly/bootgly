@@ -6,7 +6,7 @@
   database?), present them instead of picking one; say when a simpler approach exists; stop and ask when
   something is unclear.
 - **SHOULD** — Ask every question (decision, clarification, confirmation, next step) through your
-  agent's question tool if it has one (`AskUserQuestion` in Claude Code), never as prose ending a reply.
+  harness's question tool (when available), never as prose ending a reply.
 - **SHOULD** — Search before inventing, in this order: the CLI scaffolders; the shipped examples in
   `projects/`; the documentation (a page as Markdown at `<page>/overview.md`, e.g.
   https://docs.bootgly.com/guide/database-migrations/overview.md, the index at
@@ -19,8 +19,9 @@
 
 ## Operating the kit
 
-- **SHOULD** — Start your agent in the kit root or in `projects/`: from inside `projects/<Name>/`, most
-  agents stop at the project's own repository and never see these rules.
+- **SHOULD** — Start your agent in the kit root, in `projects/`, or inside a booted `projects/<Name>/`
+  (which carries its own `AGENTS.md` and `.agents/`). If you open a parent folder above the kit,
+  reference `<kit>/AGENTS.md` from that folder's own `AGENTS.md`.
 - **MUST** — The kit is a delivery vehicle: never commit, stage, push or discard anything in its own
   repository or its submodules (the project repositories under `projects/` are yours to work in).
   Read-only git (`status`, `log`, `diff`) is fine anywhere. When a `bootgly kit …` message asks for a git
@@ -31,14 +32,13 @@
   repository, an error) — stop and ask.
 - **MUST** — Update the kit only with `bootgly kit upgrade` or `kit downgrade` — never `git pull`, never
   `git submodule update --remote`.
-- **MUST** — Never edit `projects/Bootgly.projects.php`, `projects/AGENTS.md`, `projects/.agents/rules/`
-  or the `bootgly-*` skills and their `projects/.claude/skills/` links — the tooling rewrites them (the
-  `bootgly-` prefix is reserved); never edit the kit's own `AGENTS.md` — a changed tracked file blocks
-  the next `kit upgrade`.
-- **MUST** — Never create a `CLAUDE.md` in the kit root or in `projects/` (and never run `/init` there):
-  its presence stops Claude Code from reading these `AGENTS.md` files. If a client cannot read `AGENTS.md`
-  natively, a `CLAUDE.md` holding only `@AGENTS.md` is the one exception. A project of yours that wants
-  its own `CLAUDE.md` starts it with `@../AGENTS.md` (one more `../` per nested segment).
+- **MUST** — Never edit `projects/Bootgly.projects.php`, `projects/AGENTS.md`, `.agents/rules/` or the
+  `bootgly-*` skills in `.agents/skills/` (at the kit root, in `projects/` or in `projects/<Name>/.agents/`)
+  — `bootgly kit boot` rewrites them (the `bootgly-` prefix is reserved); never edit the kit's own
+  `AGENTS.md` — a changed tracked file blocks the next `kit upgrade`.
+- **MUST** — Never let a harness-specific, `*.local.md` or `*.override.md` instruction file (nor `/init`)
+  shadow `AGENTS.md` in the kit root, `projects/` or a project: open any such file by instructing the
+  agent to read and follow `AGENTS.md` in that directory first if it is not already in context.
 - **MUST** — Run the kit's own launcher: `bootgly` when the global wrapper is installed, otherwise
   `php ../bootgly` from `projects/` and `php ../../bootgly` from `projects/<Name>/` (one more `../` per
   nested segment). In the `bootgly/bootgly.kit` image: `docker exec -w /bootgly/projects/<Name> <container> bootgly …`.

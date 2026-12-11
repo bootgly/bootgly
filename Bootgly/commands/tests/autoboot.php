@@ -103,5 +103,7 @@ return new Suite(
       '8.13-kit-prerelease',
       // # 1.5.0: supervised queue CLI controls, ScheduleCommand on Watcher, zero ACI→WPI
       '13.1-queue-command',
+      // # kit: project boot requires kit boot ready (host + Docker), physical per-project .agents/
+      '8.14-kit-project-boot-guard',
    ]
 );

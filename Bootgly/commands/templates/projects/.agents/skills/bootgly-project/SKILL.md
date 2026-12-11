@@ -11,11 +11,11 @@ Commands are written `bootgly …`. Without the global wrapper, run `php ../boot
 The rules live in `<kit>/projects/.agents/rules/`; this skill links them as `../../../.agents/rules/<Section>.md`.
 Read them first, above all [Organizational_structures.md](../../../.agents/rules/Organizational_structures.md) and
 [Workflow_pipelines.md](../../../.agents/rules/Workflow_pipelines.md); the flag reference is `<kit>/AGENTS.md`. Work from
-`<kit>/projects/` (or the kit root): started inside `projects/<Name>/`, agents stop at the project repository and miss the
-rules. Never commit in the kit repository. Never edit `Bootgly/`, `Console/`, `Web/`, `projects/Bootgly.projects.php`,
-`projects/AGENTS.md` or `projects/.agents/`. The `bootgly-` prefix in `projects/.agents/skills/` is reserved: `kit boot`
-rewrites or removes each skill it stamped (and its `projects/.claude/skills/` link), and one of the user's under a name
-Bootgly ships keeps that Bootgly skill out — so a skill of the user's own takes another name.
+the kit root, `<kit>/projects/`, or a booted `projects/<Name>/` (`project <Name> boot` requires `kit boot` ready and
+equips the project with `AGENTS.md` and `.agents/`). Never commit in the kit repository. Never edit `Bootgly/`,
+`Console/`, `Web/`, `projects/Bootgly.projects.php`, `projects/AGENTS.md` or `.agents/` (kit, `projects/` or project).
+The `bootgly-` prefix in `.agents/skills/` is reserved: `kit boot` rewrites or removes each skill it stamped, and one of
+the user's under a name Bootgly ships keeps that Bootgly skill out — so a skill of the user's own takes another name.
 
 ## 1. Decide first
 
@@ -49,7 +49,8 @@ projects/Shop/
 ├── router/                   ← WPI only: router.index.php lists route sets → routes/Welcome.routes.php
 ├── schedule.php              ← cron jobs: `project Shop schedule run|list`
 ├── tests/autoboot.php        ← the Suites registry → tests/example/
-└── .gitignore                ← /vendor/ and configs/**/.env
+├── AGENTS.md                 ← project agent guide (yours to extend; `.agents/` is gitignored & kit-managed)
+└── .gitignore                ← /vendor/, /.agents/, *.local.md, *.override.md and configs/**/.env
 ```
 
 Create migrations and seeders with `bootgly project Shop migrate create <name>` and `seed create <name>`
@@ -106,10 +107,9 @@ bootgly projects import https://github.com/acme/shop.git Shop --interfaces=WPI -
 
 ## 5. Adopt a project: `boot`
 
-`bootgly project MyNotes boot` turns a `--from` copy, a shipped example or a `--no-git` project into its own
-git repository, with the current files as the first commit. A nested project inside another project's
-repository (`App/API` inside a booted `App`) joins that repository instead. After `project MyNotes boot`, before
-any git write of your own, `git -C MyNotes rev-parse --show-toplevel` must print the project directory; if not, stop and ask.
+`bootgly project MyNotes boot` verifies `kit boot`, equips `AGENTS.md` and gitignored `.agents/`, and turns a `--from`
+copy, example or `--no-git` project into its own git repo (first commit). Nested projects (`App/API` under a booted
+`App`) join that repo instead. Before any git write, check `git -C MyNotes rev-parse --show-toplevel` matches it.
 
 ## 6. The signature
 

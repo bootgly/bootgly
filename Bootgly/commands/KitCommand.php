@@ -20,12 +20,25 @@ use const JSON_UNESCAPED_SLASHES;
 use const PATH_SEPARATOR;
 use const PHP_BINARY;
 use const PHP_EOL;
+use const T_ARRAY;
+use const T_ATTRIBUTE;
+use const T_COMMENT;
+use const T_CONSTANT_ENCAPSED_STRING;
+use const T_CURLY_OPEN;
+use const T_DOC_COMMENT;
+use const T_DOLLAR_OPEN_CURLY_BRACES;
+use const T_DOUBLE_ARROW;
+use const T_RETURN;
+use const T_WHITESPACE;
+use const TOKEN_PARSE;
 use function array_intersect_key;
 use function array_key_first;
 use function array_keys;
 use function array_map;
 use function array_reverse;
 use function array_slice;
+use function array_unique;
+use function array_values;
 use function basename;
 use function bin2hex;
 use function chown;
@@ -39,20 +52,24 @@ use function explode;
 use function fclose;
 use function file_exists;
 use function file_get_contents;
+use function file_put_contents;
 use function filegroup;
 use function fileowner;
 use function fopen;
+use function fread;
 use function fstat;
 use function fwrite;
 use function getenv;
 use function getmypid;
 use function implode;
 use function in_array;
+use function is_array;
 use function is_dir;
 use function is_executable;
 use function is_file;
 use function is_link;
 use function is_resource;
+use function is_writable;
 use function json_encode;
 use function ksort;
 use function lchgrp;
@@ -76,6 +93,7 @@ use function scandir;
 use function sha1;
 use function sha1_file;
 use function str_contains;
+use function str_ends_with;
 use function str_pad;
 use function str_replace;
 use function str_starts_with;
@@ -84,6 +102,7 @@ use function strtolower;
 use function substr;
 use function symlink;
 use function time;
+use function token_get_all;
 use function trim;
 use function unlink;
 use FilesystemIterator;
@@ -146,6 +165,8 @@ class KitCommand extends Command
    private const string SKILL = '/^bootgly-[a-z0-9-]+$/';
    /** The first line of an agent-rules entry point `boot` owns — anything else in its place is the user's. */
    public const string STAMP = '<!-- Machine-managed by `bootgly kit boot`';
+   /** The marker file placed inside a project's Bootgly-managed `.agents/` mirror. */
+   private const string MARKER = '.bootgly';
 
    // * Config
    public int $group = 0;
@@ -185,7 +206,7 @@ class KitCommand extends Command
       'Machine output — one JSON document (upgrade/downgrade/list)' => ['--json'],
       'Answer every confirmation: running instances, a major crossing, a release predating this command (upgrade/downgrade)' => ['--yes'],
       'Lay down only the resource directories: projects, scripts, storage (boot)' => ['--resources'],
-      'Lay down only the agent rules and skills: projects/AGENTS.md, projects/.agents/ (boot)' => ['--agents'],
+      'Lay down only the agent rules and skills: .agents/, projects/AGENTS.md, projects/.agents/ (boot)' => ['--agents'],
    ];
    // # Kit
    /** The kit root — the launcher's directory. */
@@ -330,12 +351,13 @@ class KitCommand extends Command
     * user's from then on.
     *
     * The one exception is the agent rules — `projects/AGENTS.md`,
-    * `projects/.agents/rules/` and the `bootgly-*` skills (the framework's and
-    * each platform package's) with their `projects/.claude/skills/` links:
-    * Bootgly's, not the kit's, so they are laid down AND refreshed whenever
-    * they differ from the pinned templates — but only while they are
-    * Bootgly's (stamped, see `lay()`). `--resources` lays down only the
-    * directories, `--agents` only the rules and skills; both by default.
+    * `projects/.agents/rules/`, the `bootgly-*` skills (the framework's and
+    * each platform package's), the kit-root `.agents` link to `projects/.agents`,
+    * and the physical `.agents/` mirrors inside booted projects: Bootgly's, not
+    * the kit's, so they are laid down AND refreshed whenever they differ from
+    * the pinned templates — but only while they are Bootgly's (stamped, see
+    * `lay()`). `--resources` lays down only the directories, `--agents` only
+    * the rules and skills; both by default.
     *
     * `projects create` and `import` run this on a fresh kit by themselves.
     *
@@ -374,6 +396,13 @@ class KitCommand extends Command
       // # scripts/ — the framework's template, mirrored into a staging directory
       //   and renamed into place: a copy that fails leaves nothing behind that a
       //   later run's `is_dir` could take for the real thing
+      if ($resources === true && is_link("{$kit}/scripts") === true) {
+         $Alert->Type::Failure->set();
+         $Alert->message = 'A link holds @#cyan:scripts/@; — remove it and boot again.';
+         $Alert->render();
+
+         return false;
+      }
       if ($resources === true && is_dir("{$kit}/scripts") === false) {
          $staging = "{$kit}/.scripts." . getmypid() . '.partial';
          $this->wipe($staging);
@@ -395,20 +424,55 @@ class KitCommand extends Command
          $Alert->render();
       }
 
-      // # storage/ — the layout, created: the framework ships no template, and a
-      //   checkout that has been run carries sessions, pid files and key material
-      //   that belong to it alone. A layout that cannot be completed is removed
-      $created = false;
-      if ($resources === true && is_dir("{$kit}/storage") === false) {
-         $laid = @mkdir("{$kit}/storage", 0755, true);
-         $created = $laid;
-         foreach (self::STORAGE as $inner) {
-            $laid = $laid && @mkdir("{$kit}/storage/{$inner}", 0755, true);
+      // # storage/ — the layout, created (or completed when an empty bind-mount
+      //   or older kit already holds `storage/` without every subdirectory):
+      //   the framework ships no template, and a checkout that has been run
+      //   carries sessions, pid files and key material that belong to it alone.
+      //   Only what this run created is rolled back on failure
+      if ($resources === true) {
+         $storage = "{$kit}/storage";
+         if (is_link($storage) === true || (file_exists($storage) === true && is_dir($storage) === false)) {
+            $Alert->Type::Failure->set();
+            $Alert->message = is_link($storage) === true
+               ? 'A link holds @#cyan:storage/@; — remove it and boot again.'
+               : 'Could not lay down @#cyan:storage/@; in the kit.';
+            $Alert->render();
+
+            return false;
+         }
+
+         $madeRoot = false;
+         $madeInner = [];
+         $laid = true;
+         if (is_dir($storage) === false) {
+            $laid = @mkdir($storage, 0755, true);
+            $madeRoot = $laid;
+         }
+         if ($laid === true) {
+            foreach (self::STORAGE as $inner) {
+               $dir = rtrim("{$storage}/{$inner}", '/');
+               if (is_link($dir) === true || (file_exists($dir) === true && is_dir($dir) === false)) {
+                  $laid = false;
+                  break;
+               }
+               if (is_dir($dir) === false) {
+                  if (@mkdir($dir, 0755, true) === false) {
+                     $laid = false;
+                     break;
+                  }
+                  $madeInner[] = $dir;
+               }
+            }
          }
          // ?
          if ($laid === false) {
-            if ($created === true) {
-               $this->wipe("{$kit}/storage");
+            if ($madeRoot === true) {
+               $this->wipe($storage);
+            }
+            else {
+               foreach (array_reverse($madeInner) as $dir) {
+                  @rmdir($dir);
+               }
             }
             $Alert->Type::Failure->set();
             $Alert->message = 'Could not lay down @#cyan:storage/@; in the kit.';
@@ -417,9 +481,11 @@ class KitCommand extends Command
             return false;
          }
 
-         $Alert->Type::Success->set();
-         $Alert->message = 'Resource dir created: @#cyan:storage/@;';
-         $Alert->render();
+         if ($madeRoot === true || $madeInner !== []) {
+            $Alert->Type::Success->set();
+            $Alert->message = 'Resource dir created: @#cyan:storage/@;';
+            $Alert->render();
+         }
       }
 
       // # projects/ — with the empty registry, LAST: the registry is what marks a
@@ -427,10 +493,26 @@ class KitCommand extends Command
       //   so a boot that fails before it leaves the next run free to repair —
       //   and it is gated on the file it promises, never on the directory alone
       $registry = "{$kit}/projects/Bootgly.projects.php";
+      // ? A symlink at projects/ is never written through
+      if ($resources === true && is_link("{$kit}/projects") === true) {
+         $Alert->Type::Failure->set();
+         $Alert->message = 'A link holds @#cyan:projects/@; — remove it and boot again.';
+         $Alert->render();
+
+         return false;
+      }
       // @ What a crashed boot left in projects/ — a staging directory or a
       //   temporary of `place()` — once it is old enough to be nobody's
       if (is_dir("{$kit}/projects") === true && is_link("{$kit}/projects") === false) {
          $this->sweep("{$kit}/projects");
+      }
+      // ? A symlink at the registry's path is never followed or skipped as valid
+      if ($resources === true && is_link($registry) === true) {
+         $Alert->Type::Failure->set();
+         $Alert->message = 'A link holds @#cyan:projects/Bootgly.projects.php@; — remove it and boot again.';
+         $Alert->render();
+
+         return false;
       }
       if ($resources === true && is_file($registry) === false) {
          // # A registry another boot placed meanwhile counts as laid down
@@ -459,13 +541,22 @@ class KitCommand extends Command
          self::grant($registry);
       }
 
+      // # projects/AGENTS.md + projects/.agents/rules/ — the agent rules, refreshed
+      //   whenever they differ from the pinned framework's templates. Advisory:
+      //   a failure is said, and fails only a run that asked for the rules alone
+      //   (the registry above is already written — a boot that stops here would
+      //   leave a kit that never gets its examples stocked)
+      if ($agents === true && $this->lay($kit, $templates, $Alert) === false && $resources === false) {
+         return false;
+      }
+
       // # projects/bootgly.Lint.php — the style rules `lint check` enforces on
       //   the projects, every rule on. The user's once laid: created only where
       //   nothing holds the name (a link included), never refreshed. Advisory:
-      //   a failure is said and the boot goes on. Laid by `--agents` too: the
-      //   rules it refreshes point at this file, and an upgraded kit gets them
-      //   that way. A platform checkout's projects/ are its examples, linted
-      //   by the platform's own config
+      //   a failure is said and the boot goes on. Placed after `lay()` so a
+      //   first `--agents` run on a fresh clone lays it immediately once
+      //   `projects/` exists. A platform checkout's projects/ are its examples,
+      //   linted by the platform's own config
       $lint = "{$kit}/projects/bootgly.Lint.php";
       $platform = false;
       foreach (['CONSOLE_ROOT_BASE', 'WEB_ROOT_BASE'] as $root) {
@@ -473,7 +564,7 @@ class KitCommand extends Command
             $platform = true;
          }
       }
-      if ($platform === false && is_dir("{$kit}/projects") === true
+      if ($platform === false && is_link("{$kit}/projects") === false && is_dir("{$kit}/projects") === true
          && file_exists($lint) === false && is_link($lint) === false
       ) {
          if (self::place("{$templates}/Bootgly/commands/stubs/bootgly.Lint.php", $lint) === true) {
@@ -486,15 +577,6 @@ class KitCommand extends Command
             $Alert->message = 'Could not create @#cyan:projects/bootgly.Lint.php@; — `bootgly lint check` keeps its defaults.';
          }
          $Alert->render();
-      }
-
-      // # projects/AGENTS.md + projects/.agents/rules/ — the agent rules, refreshed
-      //   whenever they differ from the pinned framework's templates. Advisory:
-      //   a failure is said, and fails only a run that asked for the rules alone
-      //   (the registry above is already written — a boot that stops here would
-      //   leave a kit that never gets its examples stocked)
-      if ($agents === true && $this->lay($kit, $templates, $Alert) === false && $resources === false) {
-         return false;
       }
 
       $Output->render('@#green:OK@;@.;');
@@ -538,8 +620,8 @@ class KitCommand extends Command
       $entry = "{$target}/AGENTS.md";
       $rules = "{$target}/.agents/rules";
 
-      // ? A framework that predates the rules, or a kit with no projects/ yet
-      if (is_file("{$source}/AGENTS.md") === false || is_dir($target) === false) {
+      // ? A framework that predates the rules
+      if (is_file("{$source}/AGENTS.md") === false) {
          return true;
       }
       // ? A platform checkout — its projects/ are its examples, not a kit's
@@ -548,9 +630,27 @@ class KitCommand extends Command
             return true;
          }
       }
+      // ? A link or non-directory at `projects` is never followed or overwritten
+      if (is_link($target) === true || (file_exists($target) === true && is_dir($target) === false)) {
+         $Alert->Type::Attention->set();
+         $Alert->message = 'Agent rules skipped: @#cyan:projects/@; is not a directory.';
+         $Alert->render();
+
+         return true;
+      }
+      // ? A fresh clone running `--agents` before `projects create`: create the
+      //   folder without the registry so first-boot detection stays intact
+      if (is_dir($target) === false && @mkdir($target, 0755, true) === false) {
+         $Alert->Type::Attention->set();
+         $Alert->message = 'Could not create @#cyan:projects/@; for the agent rules.';
+         $Alert->render();
+
+         return false;
+      }
       // ? The user's, not the framework's — left as it is, and said (a skip,
       //   not a failure: a kit may keep its own entry point there)
       if (self::claim($target) === false) {
+         $this->prune($target);
          $owner = match (true) {
             is_link("{$target}/.agents") === true => '.agents',
             file_exists($entry) === true || is_link($entry) === true => 'AGENTS.md',
@@ -604,11 +704,14 @@ class KitCommand extends Command
          }
       }
 
-      // ? Already the templates, file for file — only the Claude links to check
+      // ? Already the templates, file for file — prune legacy links, verify the
+      //   kit-root `.agents` bridge and sync booted projects
       if ($this->sign($sources) === $this->sign($targets)) {
-         $this->link($target, array_keys($skills), $Alert);
+         $this->prune($target);
+         $bridged = $this->link($kit, $Alert);
+         $this->distribute($kit, $source, $skills);
 
-         return true;
+         return $bridged;
       }
 
       // ! One staging directory for the whole run — unguessable, made fresh
@@ -687,8 +790,11 @@ class KitCommand extends Command
       else if ($stocked === true) {
          self::grant($shelf);
       }
-      // @ Claude Code reads skills from .claude/skills/ only
-      $this->link($target, array_keys($skills), $Alert);
+      // @ Prune legacy Bootgly `.claude/skills/` links, bridge `.agents` at
+      //   the kit root and refresh booted projects' physical `.agents/` trees
+      $this->prune($target);
+      $bridged = $this->link($kit, $Alert);
+      $this->distribute($kit, $source, $skills);
 
       foreach ($stale as $name => $removed) {
          $Alert->Type::Attention->set();
@@ -696,6 +802,9 @@ class KitCommand extends Command
             ? "Skill @#cyan:{$name}@; removed: no longer shipped."
             : "Skill @#cyan:{$name}@; could not be removed.";
          $Alert->render();
+      }
+      if ($bridged === false) {
+         return false;
       }
       $Alert->Type::Success->set();
       $Alert->message = 'Agent rules laid down in @#cyan:projects/@;';
@@ -734,71 +843,697 @@ class KitCommand extends Command
    }
 
    /**
-    * Link each skill into `projects/.claude/skills/` — the only place Claude
-    * Code reads project skills from — as `bootgly-*` links to
-    * `../../.agents/skills/<name>`. Best effort: a `.claude/` or
-    * `.claude/skills/` that is a link or a file, a real entry with a skill's
-    * name and a link pointing anywhere else are the user's and left alone; a
-    * link of ours whose skill is gone goes.
+    * Verify that this kit has been booted — its resource directories and its
+    * `.agents/` setup (kit root + `projects/`, with no legacy `.claude/skills`
+    * links from older releases). Framework and platform checkouts are not
+    * consumer kits and always pass.
+    *
+    * Inside a container (`bootgly/bootgly.kit`), only `projects/` and `storage/`
+    * are declared volumes: ephemeral `--rm` runs carry no `scripts/` directory,
+    * so `scripts/` is required only on host checkouts.
+    *
+    * @param null|Alert $Alert Optional alert to report the refusal through.
+    *
+    * @return bool True when the kit is ready for `project <Name> boot`.
+    */
+   public function validate (null|Alert $Alert = null): bool
+   {
+      $kit = rtrim($this->kit, '/') ?: '/';
+      $templates = rtrim($this->templates, '/');
+
+      // ? Framework checkout: not a consumer kit
+      if (realpath($kit) === realpath(BOOTGLY_ROOT_BASE)) {
+         return true;
+      }
+      // ? Platform checkout: its projects/ are its examples, not a consumer kit
+      foreach (['CONSOLE_ROOT_BASE', 'WEB_ROOT_BASE'] as $root) {
+         if (defined($root) === true && realpath((string) constant($root)) === realpath($kit)) {
+            return true;
+         }
+      }
+
+      // # Pillar 1 — Kit resources (registry, storage layout, and scripts/ on host)
+      $registry = "{$kit}/projects/Bootgly.projects.php";
+      $resources = is_link("{$kit}/projects") === false && is_dir("{$kit}/projects") === true
+         && is_link($registry) === false && is_file($registry) === true
+         && is_link("{$kit}/storage") === false && is_dir("{$kit}/storage") === true;
+      if ($resources === true) {
+         foreach (self::STORAGE as $inner) {
+            $dir = rtrim("{$kit}/storage/{$inner}", '/');
+            if (is_link($dir) === true || is_dir($dir) === false) {
+               $resources = false;
+               break;
+            }
+         }
+      }
+      if ($resources === true && $this->check() === false) {
+         $resources = is_link("{$kit}/scripts") === false && is_dir("{$kit}/scripts") === true;
+      }
+      if ($resources === false) {
+         if ($Alert !== null) {
+            $prefix = self::suggest();
+            $Alert->Type::Failure->set();
+            $Alert->message = 'Kit resources are not booted.';
+            $Alert->render();
+            $this->say("   Run @#cyan:{$prefix}bootgly kit boot@; first.");
+         }
+
+         return false;
+      }
+
+      // # Pillar 2 — Agent rules and `.agents/` standardization
+      $source = "{$templates}/Bootgly/commands/templates/projects";
+      if (is_file("{$source}/AGENTS.md") === false) {
+         return true;
+      }
+
+      $target = "{$kit}/projects";
+      // ? Legacy Bootgly links under `projects/.claude/skills/` still pending cleanup
+      $legacy = false;
+      $claude = "{$target}/.claude";
+      $links = "{$claude}/skills";
+      if (is_link($claude) === false && is_dir($links) === true && is_link($links) === false) {
+         foreach ((array) @scandir($links) as $name) {
+            $path = "{$links}/{$name}";
+            if (preg_match(self::SKILL, (string) $name) === 1
+               && is_link($path) === true
+               && @readlink($path) === "../../.agents/skills/{$name}"
+            ) {
+               $legacy = true;
+               break;
+            }
+         }
+      }
+
+      $ready = $legacy === false;
+      if ($ready === true && self::claim($target) === true) {
+         $entry = "{$target}/AGENTS.md";
+         $rules = "{$target}/.agents/rules";
+         $shelf = "{$target}/.agents/skills";
+         $rootLink = "{$kit}/.agents";
+         // ! Accept our active symlink, a user-owned entry at `<kit>/.agents`
+         //   (which `link()` deliberately respects), or a read-only container
+         //   root where `<kit>/.agents` cannot be written by a non-root `--user`
+         $bridged = (is_link($rootLink) === true && @readlink($rootLink) === 'projects/.agents' && is_dir($rootLink) === true)
+            || (is_link($rootLink) === true && @readlink($rootLink) !== 'projects/.agents')
+            || (is_link($rootLink) === false && file_exists($rootLink) === true)
+            || ($this->check() === true && is_writable($kit) === false);
+         $ready = $bridged === true
+            && self::recognize($entry) === true
+            && is_link($rules) === false && is_dir($rules) === true;
+
+         if ($ready === true) {
+            $sources = ['AGENTS.md' => "{$source}/AGENTS.md", '.agents/rules' => "{$source}/.agents/rules"];
+            $targets = ['AGENTS.md' => $entry, '.agents/rules' => $rules];
+            $shelved = is_link($shelf) === false && (is_dir($shelf) === true || file_exists($shelf) === false);
+            if ($shelved === true) {
+               $skills = $this->gather($source, $kit);
+               foreach (array_keys($skills) as $name) {
+                  $place = "{$shelf}/{$name}";
+                  if ((file_exists($place) === true || is_link($place) === true) && self::own($place) === false) {
+                     unset($skills[$name]);
+                  }
+               }
+               foreach ($skills as $name => $from) {
+                  $sources[".agents/skills/{$name}"] = $from;
+               }
+               foreach ((array) @scandir($shelf) as $name) {
+                  if (preg_match(self::SKILL, (string) $name) === 1 && self::own("{$shelf}/{$name}") === true) {
+                     $targets[".agents/skills/{$name}"] = "{$shelf}/{$name}";
+                  }
+               }
+            }
+            $ready = $this->sign($sources) === $this->sign($targets);
+         }
+      }
+
+      if ($ready === false) {
+         if ($Alert !== null) {
+            $prefix = self::suggest();
+            $Alert->Type::Failure->set();
+            $Alert->message = $legacy === true
+               ? 'Kit has legacy @#cyan:projects/.claude@; skill links.'
+               : 'Kit agent rules are not booted.';
+            $Alert->render();
+            $this->say("   Run @#cyan:{$prefix}bootgly kit boot --agents@; first.");
+         }
+
+         return false;
+      }
+
+      // :
+      return true;
+   }
+
+   /**
+    * Equip a booted project directory with a physical `.agents/` mirror
+    * (`rules/` and the stamped `bootgly-*` skills) so harnesses opened directly
+    * inside `projects/<Name>/` — including Docker host bind-mounts — see every
+    * rule and skill inside the project's own workspace boundary.
+    *
+    * Ownership is marked by `.agents/.bootgly`: an existing `.agents/` without
+    * that marker, or any link at `.agents/`, belongs to the project and is left
+    * alone. User-created skills inside `.agents/skills/` are never touched.
+    *
+    * @param string $project Absolute path to the project directory.
+    * @param null|string $source Optional framework templates directory.
+    * @param null|array<string,string> $skills Optional pre-gathered skills map.
+    *
+    * @return bool False when the mirror could not be laid or was skipped.
+    */
+   public function equip (string $project, null|string $source = null, null|array $skills = null): bool
+   {
+      $kit = rtrim($this->kit, '/') ?: '/';
+      $projectsRoot = "{$kit}/projects";
+      $templates = rtrim($this->templates, '/');
+      $source ??= "{$templates}/Bootgly/commands/templates/projects";
+
+      // ? Must lie strictly under `projects/` with zero symlink traversal
+      if (is_file("{$source}/AGENTS.md") === false
+         || self::contain($projectsRoot, $project) === false
+         || is_dir($project) === false
+      ) {
+         return false;
+      }
+
+      $agents = "{$project}/.agents";
+      $marker = "{$agents}/" . self::MARKER;
+      $rules = "{$agents}/rules";
+      $shelf = "{$agents}/skills";
+
+      // ? Never write through a linked `.agents/` or over a user-owned `.agents/`
+      if (is_link($agents) === true || (file_exists($agents) === true && is_dir($agents) === false)) {
+         return false;
+      }
+      if (is_dir($agents) === true && self::recognize($marker) === false) {
+         return false;
+      }
+      if (is_link($rules) === true || (file_exists($rules) === true && is_dir($rules) === false)) {
+         return false;
+      }
+
+      $skills ??= $this->gather($source, $kit);
+      $shelved = is_link($shelf) === false && (is_dir($shelf) === true || file_exists($shelf) === false);
+      if ($shelved === false) {
+         $skills = [];
+      }
+      foreach (array_keys($skills) as $name) {
+         $place = "{$shelf}/{$name}";
+         if ((file_exists($place) === true || is_link($place) === true) && self::own($place) === false) {
+            unset($skills[$name]);
+         }
+      }
+
+      $sources = ['.agents/rules' => "{$source}/.agents/rules"];
+      $targets = ['.agents/rules' => $rules];
+      if ($shelved === true) {
+         foreach ($skills as $name => $from) {
+            $sources[".agents/skills/{$name}"] = $from;
+         }
+         foreach ((array) @scandir($shelf) as $name) {
+            if (preg_match(self::SKILL, (string) $name) === 1 && self::own("{$shelf}/{$name}") === true) {
+               $targets[".agents/skills/{$name}"] = "{$shelf}/{$name}";
+            }
+         }
+      }
+
+      // ? Already up to date
+      if (self::recognize($marker) === true && $this->sign($sources) === $this->sign($targets)) {
+         return true;
+      }
+
+      $this->sweep($project);
+      $staging = "{$project}/.bootgly." . getmypid() . '.' . bin2hex(random_bytes(6));
+      $created = is_dir($agents) === false;
+      $stamp = self::STAMP . ": project mirror. Do not edit. -->\n";
+
+      // @ First-time install: stage the complete `.agents/` tree privately and
+      //   rename it into place atomically — a failure leaves nothing behind at
+      //   `$agents` that could lock out a retry
+      if ($created === true) {
+         $laid = @mkdir($staging, 0700) === true
+            && @mkdir("{$staging}/.agents", 0755) === true
+            && $this->mirror("{$source}/.agents/rules/", "{$staging}/.agents/rules/")
+            && @file_put_contents("{$staging}/.agents/" . self::MARKER, $stamp) === strlen($stamp);
+         $laid = $laid && ($skills === [] || @mkdir("{$staging}/.agents/skills", 0755) === true);
+         foreach ($skills as $name => $from) {
+            $laid = $laid && $this->mirror("{$from}/", "{$staging}/.agents/skills/{$name}/");
+         }
+         clearstatcache(true);
+         $laid = $laid
+            && self::contain($projectsRoot, $project) === true
+            && is_link($agents) === false
+            && file_exists($agents) === false
+            && @rename("{$staging}/.agents", $agents) === true;
+
+         $this->wipe($staging);
+         if ($laid === false) {
+            return false;
+         }
+
+         self::grant($agents);
+
+         return true;
+      }
+
+      // @ Update existing Bootgly-managed `.agents/`: mirror everything into
+      //   staging before touching `$agents`, re-verify no links appeared, then
+      //   swap atomically with full rollback on error
+      $stocked = is_dir($shelf) === false && is_link($shelf) === false && $skills !== [];
+      $madeShelf = false;
+      $laid = @mkdir($staging, 0700) === true
+         && $this->mirror("{$source}/.agents/rules/", "{$staging}/rules/")
+         && @file_put_contents("{$staging}/" . self::MARKER, $stamp) === strlen($stamp);
+      $laid = $laid && ($skills === [] || @mkdir("{$staging}/skills", 0700) === true);
+      foreach ($skills as $name => $from) {
+         $laid = $laid && $this->mirror("{$from}/", "{$staging}/skills/{$name}/");
+      }
+
+      clearstatcache(true);
+      if ($laid === true) {
+         $laid = self::contain($projectsRoot, $project) === true
+            && is_link($agents) === false
+            && is_dir($agents) === true
+            && self::recognize($marker) === true;
+      }
+      if ($laid === true && $stocked === true) {
+         $madeShelf = @lstat($shelf) === false && @mkdir($shelf, 0755) === true;
+         $laid = $madeShelf;
+      }
+      if ($laid === true && $skills !== []) {
+         $laid = is_link($shelf) === false && is_dir($shelf) === true;
+      }
+
+      $swaps = ["{$staging}/rules" => [$rules, "{$staging}/retired"]];
+      foreach (array_keys($skills) as $name) {
+         $swaps["{$staging}/skills/{$name}"] = ["{$shelf}/{$name}", "{$staging}/retired-{$name}"];
+      }
+      $swaps["{$staging}/" . self::MARKER] = [$marker, "{$staging}/retired-marker"];
+      $done = [];
+      foreach ($swaps as $fresh => [$place, $retired]) {
+         $laid = $laid && $this->exchange($fresh, $place, $retired);
+         if ($laid === true) {
+            $done[] = [$place, $retired, "{$fresh}.rolled"];
+         }
+      }
+      if ($laid === false) {
+         foreach (array_reverse($done) as [$place, $retired, $rolled]) {
+            @rename($place, $rolled);
+            if (file_exists($retired) === true || is_link($retired) === true) {
+               @rename($retired, $place);
+            }
+         }
+         if ($madeShelf === true) {
+            @rmdir($shelf);
+         }
+      }
+      clearstatcache(true);
+      if ($laid === true && is_link($agents) === false && is_dir($shelf) === true && is_link($shelf) === false) {
+         foreach ((array) @scandir($shelf) as $name) {
+            if (preg_match(self::SKILL, (string) $name) === 1 && isSet($skills[$name]) === false
+               && self::own("{$shelf}/{$name}") === true) {
+               @rename("{$shelf}/{$name}", "{$staging}/stale-{$name}");
+            }
+         }
+      }
+      $this->wipe($staging);
+      if ($laid === false) {
+         return false;
+      }
+
+      // @ Hand over what root wrote in a container to the host owner of projects/
+      self::grant($rules);
+      self::grant($marker);
+      foreach (array_keys($skills) as $name) {
+         self::grant("{$shelf}/{$name}");
+      }
+      if ($madeShelf === true) {
+         self::grant($shelf);
+      }
+
+      // :
+      return true;
+   }
+
+   /**
+    * Refresh the physical `.agents/` mirror inside every registered project
+    * already equipped by Bootgly (carrying `.agents/.bootgly`). Pre-1.5
+    * projects, `projects import` clones and unbooted shipped examples are left
+    * untouched until adopted via `project <Name> boot`, so their `git status`
+    * is never dirtied with an un-ignored `.agents/`.
+    *
+    * @param string $kit The kit root.
+    * @param string $source The framework's `templates/projects/`.
+    * @param array<string,string> $skills The skills gathered for this kit.
+    */
+   private function distribute (string $kit, string $source, array $skills): void
+   {
+      $projectsRoot = "{$kit}/projects";
+      $registry = "{$projectsRoot}/Bootgly.projects.php";
+      foreach (self::parse($registry) as $path) {
+         $dir = "{$projectsRoot}/{$path}";
+         if (self::contain($projectsRoot, $dir) === false || is_dir($dir) === false) {
+            continue;
+         }
+         if (self::recognize("{$dir}/.agents/" . self::MARKER) === true) {
+            $this->equip($dir, $source, $skills);
+         }
+      }
+   }
+
+   /**
+    * Verify that `$path` resolves strictly inside `$root` with zero symbolic
+    * links at `$root` or on any component from `$root` through `$path`.
+    *
+    * Built-ins only so post-swap `refresh()` can call it safely.
+    *
+    * @param string $root Absolute root directory (e.g. `<kit>/projects`).
+    * @param string $path Candidate absolute path beneath `$root`.
+    *
+    * @return bool
+    */
+   public static function contain (string $root, string $path): bool
+   {
+      $root = rtrim($root, '/');
+      $path = rtrim($path, '/');
+
+      if ($root === '' || $path === '' || is_link($root) === true || is_dir($root) === false) {
+         return false;
+      }
+      if (str_starts_with($path, "{$root}/") === false) {
+         return false;
+      }
+
+      $relative = substr($path, strlen($root) + 1);
+      if ($relative === '' || str_contains($relative, "\0") === true) {
+         return false;
+      }
+
+      $walk = $root;
+      foreach (explode('/', $relative) as $segment) {
+         if ($segment === '' || $segment === '.' || $segment === '..') {
+            return false;
+         }
+         $walk = "{$walk}/{$segment}";
+         if (is_link($walk) === true) {
+            return false;
+         }
+      }
+
+      $realRoot = realpath($root);
+      $realPath = realpath($path);
+
+      // :
+      return $realRoot !== false && $realPath !== false
+         && str_starts_with($realPath, "{$realRoot}/") === true;
+   }
+
+   /**
+    * Read top-level project path keys from `Bootgly.projects.php` without
+    * executing PHP (`token_get_all()` only, built-ins only — safe both when
+    * running as root over a host-mounted `projects/` and during post-swap
+    * `refresh()`). Refuses links, non-regular files and oversized registries.
+    *
+    * @param string $registry Absolute path to `projects/Bootgly.projects.php`.
+    *
+    * @return list<string> Validated relative project paths.
+    */
+   private static function parse (string $registry): array
+   {
+      $limit = 524288;
+      $before = @lstat($registry);
+      if ($before === false || ($before['mode'] & 0170000) !== 0100000 || (int) $before['size'] > $limit) {
+         return [];
+      }
+      $handle = @fopen($registry, 'rb');
+      if ($handle === false) {
+         return [];
+      }
+      $after = @fstat($handle);
+      if ($after === false || ($after['mode'] & 0170000) !== 0100000
+         || $after['dev'] !== $before['dev'] || $after['ino'] !== $before['ino']
+         || (int) $after['size'] > $limit
+      ) {
+         fclose($handle);
+
+         return [];
+      }
+
+      $source = '';
+      while (strlen($source) <= $limit) {
+         $chunk = @fread($handle, 8192);
+         if ($chunk === false) {
+            fclose($handle);
+
+            return [];
+         }
+         if ($chunk === '') {
+            break;
+         }
+         $source .= $chunk;
+      }
+      fclose($handle);
+      if (strlen($source) > $limit) {
+         return [];
+      }
+
+      try {
+         $tokens = @token_get_all($source, TOKEN_PARSE);
+      }
+      catch (Throwable) {
+         return [];
+      }
+
+      // ! Strip trivia so token adjacency reflects syntax directly
+      /** @var list<array{int,string}|string> $significant */
+      $significant = [];
+      foreach ($tokens as $token) {
+         if (is_array($token) === true) {
+            if ($token[0] === T_WHITESPACE || $token[0] === T_COMMENT || $token[0] === T_DOC_COMMENT) {
+               continue;
+            }
+            $significant[] = [$token[0], $token[1]];
+         }
+         else {
+            $significant[] = $token;
+         }
+      }
+
+      $total = count($significant);
+      $start = null;
+      $depth = 0;
+      for ($i = 0; $i < $total; $i++) {
+         $curr = $significant[$i];
+         if (is_array($curr) === false) {
+            if ($curr === '[' || $curr === '(' || $curr === '{') {
+               $depth++;
+            }
+            else if ($curr === ']' || $curr === ')' || $curr === '}') {
+               $depth--;
+            }
+            continue;
+         }
+         if ($curr[0] === T_ATTRIBUTE || $curr[0] === T_CURLY_OPEN || $curr[0] === T_DOLLAR_OPEN_CURLY_BRACES) {
+            $depth++;
+            continue;
+         }
+         if ($depth === 0 && $curr[0] === T_RETURN) {
+            $next = $significant[$i + 1] ?? null;
+            if ($next === '[') {
+               $start = $i + 2;
+            }
+            else if (is_array($next) === true && $next[0] === T_ARRAY && ($significant[$i + 2] ?? null) === '(') {
+               $start = $i + 3;
+            }
+            break;
+         }
+      }
+      if ($start === null) {
+         return [];
+      }
+
+      $keys = [];
+      $arrayDepth = 1;
+      for ($i = $start; $i < $total; $i++) {
+         $curr = $significant[$i];
+         if (is_array($curr) === false) {
+            if ($curr === '[' || $curr === '(' || $curr === '{') {
+               $arrayDepth++;
+            }
+            else if ($curr === ']' || $curr === ')' || $curr === '}') {
+               $arrayDepth--;
+               if ($arrayDepth === 0) {
+                  break;
+               }
+            }
+            continue;
+         }
+         if ($curr[0] === T_ATTRIBUTE || $curr[0] === T_CURLY_OPEN || $curr[0] === T_DOLLAR_OPEN_CURLY_BRACES) {
+            $arrayDepth++;
+            continue;
+         }
+         if ($arrayDepth !== 1 || $curr[0] !== T_CONSTANT_ENCAPSED_STRING) {
+            continue;
+         }
+
+         $prev = $significant[$i - 1] ?? null;
+         $next = $significant[$i + 1] ?? null;
+         if (($prev !== '[' && $prev !== '(' && $prev !== ',')
+            || is_array($next) === false || $next[0] !== T_DOUBLE_ARROW
+         ) {
+            continue;
+         }
+
+         // @ Decode literal PHP string without eval
+         $raw = $curr[1];
+         $quote = $raw[0];
+         $inner = substr($raw, 1, -1);
+         $decoded = '';
+         $length = strlen($inner);
+         for ($j = 0; $j < $length; $j++) {
+            $char = $inner[$j];
+            if ($char === '\\' && $j + 1 < $length) {
+               $escaped = $inner[$j + 1];
+               if ($quote === "'") {
+                  if ($escaped === "'" || $escaped === '\\') {
+                     $decoded .= $escaped;
+                     $j++;
+                     continue;
+                  }
+               }
+               else {
+                  $mapped = match ($escaped) {
+                     '"' => '"',
+                     '\\' => '\\',
+                     '$' => '$',
+                     'n' => "\n",
+                     'r' => "\r",
+                     't' => "\t",
+                     'v' => "\v",
+                     'e' => "\e",
+                     'f' => "\f",
+                     '0' => "\0",
+                     default => null,
+                  };
+                  if ($mapped !== null) {
+                     $decoded .= $mapped;
+                     $j++;
+                     continue;
+                  }
+               }
+            }
+            $decoded .= $char;
+         }
+
+         // ? Path-safety matching Projects::check() (plus control chars and dot segments)
+         if ($decoded !== ''
+            && $decoded[0] !== '/'
+            && str_ends_with($decoded, '/') === false
+            && str_contains($decoded, '..') === false
+            && str_contains($decoded, '\\') === false
+            && str_contains($decoded, "\0") === false
+            && str_contains($decoded, '//') === false
+            && preg_match('/[\x00-\x1F]/', $decoded) !== 1
+            && $decoded !== '.'
+            && str_starts_with($decoded, './') === false
+            && str_ends_with($decoded, '/.') === false
+            && str_contains($decoded, '/./') === false
+         ) {
+            $keys[] = $decoded;
+         }
+      }
+
+      // :
+      return array_values(array_unique($keys));
+   }
+
+   /**
+    * Bridge `.agents` at the kit root as a symlink to `projects/.agents` so
+    * agents opened at `<kit>/` discover `.agents/rules/` and `.agents/skills/`
+    * natively without duplicating files. A user-owned entry or link pointing
+    * elsewhere is left alone and reported.
+    *
+    * @param string $kit The kit root.
+    * @param Alert $Alert The alert a skipped or failed `.agents` is reported through.
+    *
+    * @return bool False when creating the symlink failed on a writable host kit.
+    */
+   private function link (string $kit, Alert $Alert): bool
+   {
+      $link = "{$kit}/.agents";
+      $target = 'projects/.agents';
+
+      if (is_dir("{$kit}/{$target}") === false) {
+         return true;
+      }
+      if (is_link($link) === true) {
+         if (@readlink($link) === $target) {
+            return true;
+         }
+         $Alert->Type::Attention->set();
+         $Alert->message = "Agent root link skipped: @#cyan:.agents@; is not Bootgly's.";
+         $Alert->render();
+
+         return true;
+      }
+      if (file_exists($link) === true) {
+         $Alert->Type::Attention->set();
+         $Alert->message = 'Agent root link skipped: @#cyan:.agents@; already exists.';
+         $Alert->render();
+
+         return true;
+      }
+
+      if (@symlink($target, $link) === true) {
+         return true;
+      }
+
+      // ? Inside a container running as non-root `--user`, `/bootgly` is owned
+      //   by root (read-only) — treat as advisory so `entrypoint.sh` / `--agents`
+      //   does not deadlock when `/bootgly/.agents` cannot be created at runtime
+      if ($this->check() === true && is_writable($kit) === false) {
+         $Alert->Type::Attention->set();
+         $Alert->message = 'Agent root link skipped: @#cyan:.agents@; could not be created (read-only kit root).';
+         $Alert->render();
+
+         return true;
+      }
+
+      $Alert->Type::Attention->set();
+      $Alert->message = 'Could not create @#cyan:.agents@; link at the kit root.';
+      $Alert->render();
+
+      return false;
+   }
+
+   /**
+    * Remove legacy Bootgly skill symlinks under `projects/.claude/skills/`
+    * (`bootgly-* -> ../../.agents/skills/<name>`) left by older releases, and
+    * drop the directories if they become empty. Never walks through a linked
+    * `.claude/` or `.claude/skills/`, and never touches user files or links.
     *
     * @param string $target The kit's `projects/`.
-    * @param array<int,string> $skills The skills laid down.
-    * @param Alert $Alert The alert a skipped `.claude/` is said through.
     */
-   private function link (string $target, array $skills, Alert $Alert): void
+   private function prune (string $target): void
    {
       $claude = "{$target}/.claude";
       $links = "{$claude}/skills";
 
-      // ? The user's .claude/ — never written through, and said (unless it
-      //   already leads Claude Code to .agents/skills/ itself)
-      foreach (['.claude' => $claude, '.claude/skills' => $links] as $relative => $path) {
-         if (is_link($path) === true || (file_exists($path) === true && is_dir($path) === false)) {
-            $through = realpath($links) !== false && realpath($links) === realpath("{$target}/.agents/skills");
-            if ($skills !== [] && $through === false) {
-               $Alert->Type::Attention->set();
-               $Alert->message = "Claude links skipped: @#cyan:projects/{$relative}@; is not a directory.";
-               $Alert->render();
-            }
-
-            return;
-         }
-      }
-      // ? Nothing to link, and nothing linked before
-      if ($skills === [] && is_dir($links) === false) {
-         return;
-      }
-      $made = is_dir($claude) === false;
-      $placed = is_dir($links) === false;
-      if ($placed === true && @mkdir($links, 0755, true) === false) {
+      if (is_link($claude) === true || is_dir($links) === false || is_link($links) === true) {
          return;
       }
 
-      // @@ A link of ours whose skill is gone goes — only one shaped like ours,
-      //    left dangling: a skill still there (the user's) keeps its link
       foreach ((array) @scandir($links) as $name) {
          $path = "{$links}/{$name}";
-         if (preg_match(self::SKILL, (string) $name) === 1 && in_array($name, $skills, true) === false
-            && is_link($path) === true && @readlink($path) === "../../.agents/skills/{$name}" && file_exists($path) === false) {
+         if (preg_match(self::SKILL, (string) $name) === 1
+            && is_link($path) === true
+            && @readlink($path) === "../../.agents/skills/{$name}"
+         ) {
             @unlink($path);
          }
       }
-      // @@ Each skill gets its own — unless that name holds a link or an entry already:
-      //    ours, or the user's (a link pointing elsewhere, a real entry)
-      foreach ($skills as $name) {
-         $path = "{$links}/{$name}";
-         if (is_link($path) === true || file_exists($path) === true) {
-            continue;
-         }
-         @symlink("../../.agents/skills/{$name}", $path);
-      }
-
-      if ($made === true) {
-         self::grant($claude);
-      }
-      else if ($placed === true) {
-         self::grant($links);
-      }
+      @rmdir($links);
+      @rmdir($claude);
    }
 
    /**
@@ -1020,7 +1755,7 @@ class KitCommand extends Command
     *
     * @return bool Whether the file is now in place
     */
-   private static function place (string $source, string $path): bool
+   public static function place (string $source, string $path): bool
    {
       // ! The content, read before anything is created
       $content = @file_get_contents($source);
@@ -1532,9 +2267,10 @@ class KitCommand extends Command
     * launcher re-lays them (`kit boot --agents`, its output discarded — it
     * never reaches the stream or the JSON document); a release that predates
     * the rules takes Bootgly's away — a stamped `AGENTS.md`, `.agents/rules/`,
-    * the stamped skills and the Claude links they leave dangling — and
-    * nothing else. Only built-ins and this class run
-    * here — it is called after the swap — and nothing it does may throw.
+    * the stamped skills and the kit-root `.agents` link (plus any legacy
+    * `.claude/skills/` links left dangling) — and nothing else. Only built-ins
+    * and this class run here — it is called after the swap — and nothing it
+    * does may throw.
     */
    private function refresh (): void
    {
@@ -1608,8 +2344,11 @@ class KitCommand extends Command
             $this->wipe($staging);
             @unlink("{$projects}/AGENTS.md");
             @rmdir($shelf);
-            // @@ … and only the Claude links of ours left dangling by that —
-            //    never through a linked .claude/, never a real entry
+            // @@ … the kit-root `.agents` link pointing at `projects/.agents` …
+            if (is_link("{$kit}/.agents") === true && @readlink("{$kit}/.agents") === 'projects/.agents') {
+               @unlink("{$kit}/.agents");
+            }
+            // @@ … any legacy `.claude/skills/` links of ours left dangling …
             $links = "{$kit}/projects/.claude/skills";
             if (is_link("{$kit}/projects/.claude") === false && is_dir($links) === true && is_link($links) === false) {
                foreach ((array) @scandir($links) as $name) {
@@ -1621,6 +2360,32 @@ class KitCommand extends Command
                }
                @rmdir($links);
                @rmdir("{$kit}/projects/.claude");
+            }
+            // @@ … and Bootgly's `.agents/` mirrors inside registered projects (never their AGENTS.md)
+            $registry = "{$projects}/Bootgly.projects.php";
+            foreach (self::parse($registry) as $name) {
+               $project = "{$projects}/{$name}";
+               $projectAgents = "{$project}/.agents";
+               if (self::contain($projects, $project) === false
+                  || is_link($projectAgents) === true
+                  || self::recognize("{$projectAgents}/" . self::MARKER) === false
+               ) {
+                  continue;
+               }
+               if (is_link("{$projectAgents}/rules") === false) {
+                  $this->wipe("{$projectAgents}/rules");
+               }
+               if (is_dir("{$projectAgents}/skills") === true && is_link("{$projectAgents}/skills") === false) {
+                  foreach ((array) @scandir("{$projectAgents}/skills") as $skill) {
+                     $place = "{$projectAgents}/skills/{$skill}";
+                     if (preg_match(self::SKILL, (string) $skill) === 1 && self::own($place) === true) {
+                        $this->wipe($place);
+                     }
+                  }
+                  @rmdir("{$projectAgents}/skills");
+               }
+               @unlink("{$projectAgents}/" . self::MARKER);
+               @rmdir($projectAgents);
             }
             @rmdir("{$kit}/projects/.agents");
             $this->document['agents'] = 'removed';

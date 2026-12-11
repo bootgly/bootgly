@@ -41,6 +41,7 @@ use function symlink;
 use function time;
 use function touch;
 use function unlink;
+use function var_export;
 use Closure;
 
 use const Bootgly\CLI;
@@ -50,15 +51,16 @@ use Bootgly\CLI\Terminal\Output;
 
 
 /**
- * The agent rules a kit keeps in `projects/`: `kit boot` lays down
- * `AGENTS.md`, `.agents/rules/` and the `bootgly-*` skills (the framework's
- * and each platform package's, linked for Claude Code) and REFRESHES them
- * whenever they differ — but only while they are Bootgly's (stamped): a
- * user's own file or skill in their place is left alone and said, the rest
- * of `.agents/` is never touched, a link is never written through, a swap
- * that fails is rolled back and an interrupted run's staging is swept. After
- * a move the new release's launcher re-lays them, and a release that
- * predates them takes Bootgly's away.
+ * The agent rules a kit keeps in `projects/` (and links at `<kit>/.agents`):
+ * `kit boot` lays down `AGENTS.md`, `.agents/rules/`, the `bootgly-*` skills
+ * (the framework's and each platform package's), the kit-root `.agents` link
+ * and physical `.agents/` mirrors inside booted projects, and REFRESHES them
+ * whenever they differ — while pruning legacy `projects/.claude/skills/` links
+ * — but only while they are Bootgly's (stamped): a user's own file or skill in
+ * their place is left alone and said, the rest of `.agents/` is never touched,
+ * a link is never written through, a swap that fails is rolled back and an
+ * interrupted run's staging is swept. After a move the new release's launcher
+ * re-lays them, and a release that predates them takes Bootgly's away.
  */
 
 return new Test(
@@ -74,6 +76,7 @@ return new Test(
       $Framework = static function (string $root, bool $rules) use ($stamp, $Skill): string {
          mkdir("{$root}/Bootgly/commands/stubs", 0775, true);
          copy(BOOTGLY_ROOT_BASE . '/Bootgly/commands/stubs/Bootgly.projects.php', "{$root}/Bootgly/commands/stubs/Bootgly.projects.php");
+         copy(BOOTGLY_ROOT_BASE . '/Bootgly/commands/stubs/bootgly.Lint.php', "{$root}/Bootgly/commands/stubs/bootgly.Lint.php");
          mkdir("{$root}/scripts", 0775, true);
          file_put_contents("{$root}/scripts/autoboot.php", "<?php return [];\n");
          if ($rules === true) {
@@ -129,13 +132,16 @@ return new Test(
          description: '`kit boot` lays down projects/AGENTS.md and projects/.agents/rules/ from the templates, got: ' . json_encode($output)
       );
 
-      // # The skills too — and a link per skill for Claude Code, which reads .claude/skills/ only
+      // # The skills too — linked at the kit root (<kit>/.agents -> projects/.agents),
+      //   with no projects/.claude/ directory created
       yield assert(
          assertion: file_get_contents("{$kit}/projects/.agents/skills/bootgly-alpha/SKILL.md") === file_get_contents("{$rules}/.agents/skills/bootgly-alpha/SKILL.md")
-            && is_link("{$kit}/projects/.claude/skills/bootgly-alpha") === true
-            && readlink("{$kit}/projects/.claude/skills/bootgly-alpha") === '../../.agents/skills/bootgly-alpha'
-            && is_file("{$kit}/projects/.claude/skills/bootgly-alpha/SKILL.md") === true,
-         description: '`kit boot` lays down the bootgly-* skills and links each into projects/.claude/skills/'
+            && is_link("{$kit}/.agents") === true
+            && readlink("{$kit}/.agents") === 'projects/.agents'
+            && is_file("{$kit}/.agents/rules/Alpha.md") === true
+            && is_file("{$kit}/.agents/skills/bootgly-alpha/SKILL.md") === true
+            && file_exists("{$kit}/projects/.claude") === false && is_link("{$kit}/projects/.claude") === false,
+         description: '`kit boot` lays down the bootgly-* skills, bridges <kit>/.agents -> projects/.agents, and creates no projects/.claude/'
       );
 
       // # Up to date: nothing is written
@@ -177,27 +183,32 @@ return new Test(
          description: 'a refresh never touches the user\'s own files elsewhere in .agents/'
       );
 
-      // # A skill the templates dropped goes (its link too); the user's own
-      //   skills and .claude/skills/ entries stay
+      // # A skill the templates dropped goes; legacy Bootgly symlinks under
+      //   projects/.claude/skills/ are pruned, while user skills and non-Bootgly
+      //   entries stay
       mkdir("{$kit}/projects/.agents/skills/bootgly-old", 0775, true);
       file_put_contents("{$kit}/projects/.agents/skills/bootgly-old/SKILL.md", $Skill('bootgly-old', 'Old.'));
+      mkdir("{$kit}/projects/.claude/skills/own", 0775, true);
       symlink('../../.agents/skills/bootgly-old', "{$kit}/projects/.claude/skills/bootgly-old");
-      // ! Under the reserved prefix but unstamped — the user's, with a link shaped like ours
+      symlink('../../.agents/skills/bootgly-alpha', "{$kit}/projects/.claude/skills/bootgly-alpha");
+      // ! Under the reserved prefix but unstamped — the user's skill stays
       mkdir("{$kit}/projects/.agents/skills/bootgly-older", 0775, true);
       file_put_contents("{$kit}/projects/.agents/skills/bootgly-older/SKILL.md", "mine\n");
-      symlink('../../.agents/skills/bootgly-older', "{$kit}/projects/.claude/skills/bootgly-older");
-      mkdir("{$kit}/projects/.claude/skills/own", 0775, true);
+      mkdir("{$base}/elsewhere", 0775, true);
+      symlink("{$base}/elsewhere", "{$kit}/projects/.claude/skills/bootgly-mine");
       file_put_contents("{$kit}/projects/AGENTS.md", "{$stamp}\n# drift\n");
       [$result] = $Boot($Command);
       yield assert(
          assertion: $result === true && file_exists("{$kit}/projects/.agents/skills/bootgly-old") === false
             && is_link("{$kit}/projects/.claude/skills/bootgly-old") === false
+            && is_link("{$kit}/projects/.claude/skills/bootgly-alpha") === false
             && is_dir("{$kit}/projects/.claude/skills/own") === true
+            && is_link("{$kit}/projects/.claude/skills/bootgly-mine") === true
             && is_dir("{$kit}/projects/.agents/skills/deploy") === true
-            && file_get_contents("{$kit}/projects/.agents/skills/bootgly-older/SKILL.md") === "mine\n"
-            && is_link("{$kit}/projects/.claude/skills/bootgly-older") === true,
-         description: 'a stamped skill no longer in the templates is removed with its link; the user\'s skills stay, an unstamped bootgly-* one and its link too'
+            && file_get_contents("{$kit}/projects/.agents/skills/bootgly-older/SKILL.md") === "mine\n",
+         description: 'a stamped skill no longer in the templates is removed, legacy Bootgly .claude/skills/ links are pruned, and user entries stay'
       );
+      unlink("{$kit}/projects/.claude/skills/bootgly-mine");
 
       // # A skill reworded in the templates — nothing else changed — reaches the kit
       file_put_contents("{$rules}/.agents/skills/bootgly-alpha/SKILL.md", $Skill('bootgly-alpha', 'Alpha, reworded.'));
@@ -208,36 +219,45 @@ return new Test(
          description: 'a reworded template skill reaches the kit on the next boot'
       );
 
-      // # The Claude links: a deleted one comes back on an up-to-date boot; a
-      //   real entry under a skill's name and a link pointing elsewhere are the user's
-      unlink("{$kit}/projects/.claude/skills/bootgly-alpha");
+      // # The kit-root `.agents` bridge: a deleted one comes back on an up-to-date
+      //   boot; a user directory or a link pointing elsewhere is left alone and said
+      unlink("{$kit}/.agents");
       [$result, $output] = $Boot($Command);
       yield assert(
-         assertion: $result === true && is_link("{$kit}/projects/.claude/skills/bootgly-alpha") === true
+         assertion: $result === true && is_link("{$kit}/.agents") === true
+            && readlink("{$kit}/.agents") === 'projects/.agents'
             && str_contains($output, 'Agent rules laid down') === false,
-         description: 'a deleted Claude link is restored by an up-to-date boot, which writes nothing else, got: ' . json_encode($output)
+         description: 'a deleted kit-root .agents link is restored by an up-to-date boot, which writes nothing else, got: ' . json_encode($output)
       );
-      unlink("{$kit}/projects/.claude/skills/bootgly-alpha");
-      file_put_contents("{$kit}/projects/.claude/skills/bootgly-alpha", "mine\n");
-      mkdir("{$base}/elsewhere", 0775, true);
-      symlink("{$base}/elsewhere", "{$kit}/projects/.claude/skills/bootgly-mine");
-      [$result] = $Boot($Command);
+      unlink("{$kit}/.agents");
+      symlink("{$base}/elsewhere", "{$kit}/.agents");
+      [$result, $output] = $Boot($Command);
       yield assert(
-         assertion: $result === true && is_link("{$kit}/projects/.claude/skills/bootgly-alpha") === false
-            && file_get_contents("{$kit}/projects/.claude/skills/bootgly-alpha") === "mine\n"
-            && is_link("{$kit}/projects/.claude/skills/bootgly-mine") === true,
-         description: 'a real entry under a skill\'s name and a bootgly-* link pointing elsewhere are left alone'
+         assertion: $result === true && readlink("{$kit}/.agents") === "{$base}/elsewhere"
+            && str_contains($output, 'Agent root link skipped'),
+         description: 'a user-owned .agents link at the kit root is left alone and said, got: ' . json_encode($output)
       );
-      unlink("{$kit}/projects/.claude/skills/bootgly-alpha");
-      unlink("{$kit}/projects/.claude/skills/bootgly-mine");
-      symlink("{$base}/elsewhere", "{$kit}/projects/.claude/skills/bootgly-alpha");
-      [$result] = $Boot($Command);
+      unlink("{$kit}/.agents");
+      mkdir("{$kit}/.agents", 0775, true);
+      [$result, $output] = $Boot($Command);
       yield assert(
-         assertion: $result === true && readlink("{$kit}/projects/.claude/skills/bootgly-alpha") === "{$base}/elsewhere",
-         description: 'a link of the user\'s under a current skill\'s name is left pointing where they put it'
+         assertion: $result === true && is_link("{$kit}/.agents") === false && is_dir("{$kit}/.agents") === true
+            && str_contains($output, 'Agent root link skipped'),
+         description: 'a real .agents directory at the kit root is left alone and said, got: ' . json_encode($output)
       );
-      unlink("{$kit}/projects/.claude/skills/bootgly-alpha");
+      rmdir("{$kit}/.agents");
       $Boot($Command);
+
+      // # Legacy projects/.claude/ holding only Bootgly links is removed cleanly
+      $legacy = "{$base}/legacy-claude";
+      mkdir("{$legacy}/projects/.claude/skills", 0775, true);
+      symlink('../../.agents/skills/bootgly-alpha', "{$legacy}/projects/.claude/skills/bootgly-alpha");
+      [$result] = $Boot($Bind($legacy, $templates));
+      yield assert(
+         assertion: $result === true && file_exists("{$legacy}/projects/.claude") === false
+            && is_link("{$legacy}/.agents") === true && readlink("{$legacy}/.agents") === 'projects/.agents',
+         description: 'a legacy projects/.claude/ containing only Bootgly skill links is removed whole on boot'
+      );
 
       // # A platform package set up in the kit brings its build skill — the
       //   framework names no platform: any kit-root `<Platform>/` with its
@@ -269,7 +289,8 @@ return new Test(
       yield assert(
          assertion: $result === true
             && file_get_contents("{$kit}/projects/.agents/skills/bootgly-build-acme/SKILL.md") === file_get_contents("{$platform}/bootgly-build-acme/SKILL.md")
-            && readlink("{$kit}/projects/.claude/skills/bootgly-build-acme") === '../../.agents/skills/bootgly-build-acme'
+            && is_file("{$kit}/.agents/skills/bootgly-build-acme/SKILL.md") === true
+            && is_link("{$kit}/projects/.claude/skills/bootgly-build-acme") === false
             && file_exists("{$kit}/projects/.agents/skills/bootgly-deploy") === false
             && file_exists("{$kit}/projects/.agents/skills/bootgly-link-acme") === false
             && file_exists("{$kit}/projects/.agents/skills/bootgly-linked") === false
@@ -278,7 +299,7 @@ return new Test(
             && str_contains($again, 'kept') === false
             && file_get_contents("{$kit}/projects/.agents/skills/bootgly-x-acme/SKILL.md") === file_get_contents("{$rules}/.agents/skills/bootgly-x-acme/SKILL.md")
             && str_contains($again, 'Agent rules laid down') === false,
-         description: 'a platform package\'s stamped bootgly-<action>-<platform> skill is laid down and linked (CRLF too); other names, unstamped and linked ones are ignored, the framework\'s wins; a second boot writes nothing and blocks nothing, got: ' . json_encode($again)
+         description: 'a platform package\'s stamped bootgly-<action>-<platform> skill is laid down (CRLF too, reachable via <kit>/.agents); other names, unstamped and linked ones are ignored, the framework\'s wins; a second boot writes nothing and blocks nothing, got: ' . json_encode($again)
       );
       unlink("{$rules}/.agents/skills/bootgly-linked");
       // @ Two packages whose names differ only in case: neither is the platform
@@ -354,17 +375,17 @@ return new Test(
          description: 'a link under a shipped skill\'s name is kept and said, never replaced nor written through, got: ' . json_encode($output)
       );
 
-      // # A linked .claude/skills/ is the user's: no link is written through it
+      // # A linked .claude/skills/ is the user's: never written or pruned through it
       $claudeShelf = "{$base}/claude-shelf";
       mkdir("{$claudeShelf}/projects/.claude", 0775, true);
       mkdir("{$base}/their-skills", 0775, true);
+      symlink('../../.agents/skills/bootgly-alpha', "{$base}/their-skills/bootgly-alpha");
       symlink("{$base}/their-skills", "{$claudeShelf}/projects/.claude/skills");
       [$result, $output] = $Boot($Bind($claudeShelf, $templates));
       yield assert(
          assertion: $result === true && is_file("{$claudeShelf}/projects/AGENTS.md") === true
-            && is_link("{$base}/their-skills/bootgly-alpha") === false && file_exists("{$base}/their-skills/bootgly-alpha") === false
-            && str_contains($output, 'Claude links skipped'),
-         description: 'no skill link is written through a linked .claude/skills/, and that is said, got: ' . json_encode($output)
+            && is_link("{$base}/their-skills/bootgly-alpha") === true,
+         description: 'a linked .claude/skills/ is never written or pruned through, got: ' . json_encode($output)
       );
 
       // # A linked .agents/skills/ is the user's: nothing is written through it,
@@ -373,15 +394,12 @@ return new Test(
       mkdir("{$agentShelf}/projects/.agents", 0775, true);
       mkdir("{$base}/their-agent-skills", 0775, true);
       symlink("{$base}/their-agent-skills", "{$agentShelf}/projects/.agents/skills");
-      mkdir("{$base}/agent-shelf-claude", 0775, true);
-      symlink("{$base}/agent-shelf-claude", "{$agentShelf}/projects/.claude");
       [$result] = $Boot($Bind($agentShelf, $templates));
       [, $again] = $Boot($Bind($agentShelf, $templates));
       yield assert(
          assertion: $result === true && is_file("{$agentShelf}/projects/.agents/rules/Alpha.md") === true
             && file_exists("{$base}/their-agent-skills/bootgly-alpha") === false
-            && str_contains($again, 'Agent rules laid down') === false && str_contains($again, 'Skills skipped')
-            && str_contains($again, 'Claude links skipped') === false,
+            && str_contains($again, 'Agent rules laid down') === false && str_contains($again, 'Skills skipped'),
          description: 'no skill is written through a linked .agents/skills/, and a second boot writes nothing, got: ' . json_encode($again)
       );
 
@@ -543,27 +561,17 @@ return new Test(
          description: 'an AGENTS.md link is left alone, and what it points at is never written'
       );
 
-      // # A linked .claude/ is the user's: no skill link is written through it
+      // # A linked .claude/ is the user's: never written or pruned through it
       $claudeLinked = "{$base}/claude-linked";
       mkdir("{$claudeLinked}/projects", 0775, true);
-      mkdir("{$base}/their-claude", 0775, true);
+      mkdir("{$base}/their-claude/skills", 0775, true);
+      symlink('../../.agents/skills/bootgly-alpha', "{$base}/their-claude/skills/bootgly-alpha");
       symlink("{$base}/their-claude", "{$claudeLinked}/projects/.claude");
       [$result, $output] = $Boot($Bind($claudeLinked, $templates));
       yield assert(
          assertion: $result === true && is_file("{$claudeLinked}/projects/AGENTS.md") === true
-            && file_exists("{$base}/their-claude/skills") === false && str_contains($output, 'Claude links skipped: projects/.claude is'),
-         description: 'the rules are laid, but no link is written through a linked .claude/ — and that is said, got: ' . json_encode($output)
-      );
-      // @ A .claude/skills/ that already leads to .agents/skills/ serves Claude Code: nothing to say
-      $through = "{$base}/claude-through";
-      mkdir("{$through}/projects/.agents/skills", 0775, true);
-      mkdir("{$through}/projects/.claude", 0775, true);
-      symlink('../.agents/skills', "{$through}/projects/.claude/skills");
-      [$result, $output] = $Boot($Bind($through, $templates));
-      yield assert(
-         assertion: $result === true && is_file("{$through}/projects/.claude/skills/bootgly-alpha/SKILL.md") === true
-            && str_contains($output, 'Claude links skipped') === false,
-         description: 'a .claude/skills/ linked to .agents/skills/ reads every skill and is not reported, got: ' . json_encode($output)
+            && is_link("{$base}/their-claude/skills/bootgly-alpha") === true,
+         description: 'the rules are laid, and a linked .claude/ is never written or pruned through, got: ' . json_encode($output)
       );
       // @ A file in place of .agents/skills/ is said too
       $filed = "{$base}/filed-shelf";
@@ -586,13 +594,62 @@ return new Test(
          description: '`kit boot --resources` lays down the directories only'
       );
       $only = "{$base}/only";
-      mkdir("{$only}/projects", 0775, true);
+      mkdir($only, 0775, true);
       [$result] = $Boot($Bind($only, $templates), ['agents' => true]);
       yield assert(
          assertion: $result === true && is_file("{$only}/projects/AGENTS.md") === true
+            && is_file("{$only}/projects/bootgly.Lint.php") === true
+            && is_link("{$only}/.agents") === true && readlink("{$only}/.agents") === 'projects/.agents'
             && is_dir("{$only}/scripts") === false && is_dir("{$only}/storage") === false
             && is_file("{$only}/projects/Bootgly.projects.php") === false,
-         description: '`kit boot --agents` lays down the rules only'
+         description: '`kit boot --agents` lays down the rules, projects/bootgly.Lint.php and kit-root .agents link on first run (even before projects/ exists)'
+      );
+
+      // # Symlinked projects/ is never written through by `--agents` or full `boot`
+      $linkedProjects = "{$base}/linked-projects";
+      $outsideProjects = "{$base}/outside-projects";
+      mkdir($linkedProjects, 0775, true);
+      mkdir($outsideProjects, 0775, true);
+      symlink($outsideProjects, "{$linkedProjects}/projects");
+      [$agentsOk, $agentsOut] = $Boot($Bind($linkedProjects, $templates), ['agents' => true]);
+      [$fullOk, $fullOut] = $Boot($Bind($linkedProjects, $templates));
+      yield assert(
+         assertion: $agentsOk === true && str_contains($agentsOut, 'Agent rules skipped')
+            && $fullOk === false && str_contains($fullOut, 'A link holds projects/')
+            && file_exists("{$outsideProjects}/AGENTS.md") === false
+            && file_exists("{$outsideProjects}/Bootgly.projects.php") === false
+            && file_exists("{$outsideProjects}/bootgly.Lint.php") === false,
+         description: 'a symlinked projects/ directory is never written through by `kit boot` or `kit boot --agents`, got: ' . json_encode([$agentsOut, $fullOut])
+      );
+
+      // # Unwritable kit root on `--agents` without projects/ fails honestly
+      if (function_exists('posix_geteuid') === false || posix_geteuid() !== 0) {
+         $roKit = "{$base}/ro-kit";
+         mkdir($roKit, 0555, true);
+         try {
+            [$result, $output] = $Boot($Bind($roKit, $templates), ['agents' => true]);
+         }
+         finally {
+            chmod($roKit, 0775);
+         }
+         yield assert(
+            assertion: $result === false && str_contains($output, 'Could not create projects/'),
+            description: '`kit boot --agents` returns false when projects/ cannot be created on a read-only kit root, got: ' . json_encode($output)
+         );
+      }
+
+      // # Pre-existing empty storage/ (Docker bind-mount): missing subdirectories are populated
+      $mountedStorage = "{$base}/mounted-storage";
+      mkdir("{$mountedStorage}/storage", 0775, true);
+      file_put_contents("{$mountedStorage}/storage/keep.txt", "keep\n");
+      [$result] = $Boot($Bind($mountedStorage, $templates));
+      yield assert(
+         assertion: $result === true
+            && is_dir("{$mountedStorage}/storage/cache") === true
+            && is_dir("{$mountedStorage}/storage/queues") === true
+            && is_dir("{$mountedStorage}/storage/schedule") === true
+            && file_get_contents("{$mountedStorage}/storage/keep.txt") === "keep\n",
+         description: '`kit boot` populates missing subdirectories inside a pre-existing storage/ mount without disturbing existing entries'
       );
 
       // # A framework that predates the rules lays nothing
@@ -619,19 +676,19 @@ return new Test(
       };
 
       // @ A release that predates the rules (the kit's own Bootgly/ has no
-      //   templates): the framework's go, the user's own .agents/ files stay
+      //   templates): the framework's go (kit-root .agents link too), the user's
+      //   own .agents/ files stay
       mkdir("{$kit}/Bootgly", 0775, true);
       [$document] = $Capture(static fn (): array => $Refresh($Bind($kit, $old)));
       yield assert(
          assertion: ($document['agents'] ?? null) === 'removed'
+            && is_link("{$kit}/.agents") === false && file_exists("{$kit}/.agents") === false
             && file_exists("{$kit}/projects/AGENTS.md") === false && file_exists("{$kit}/projects/.agents/rules") === false
             && file_exists("{$kit}/projects/.agents/skills/bootgly-alpha") === false
-            && is_link("{$kit}/projects/.claude/skills/bootgly-alpha") === false
             && is_dir("{$kit}/projects/.claude/skills/own") === true
             && file_get_contents("{$kit}/projects/.agents/skills/deploy/SKILL.md") === "mine\n"
-            && file_get_contents("{$kit}/projects/.agents/skills/bootgly-older/SKILL.md") === "mine\n"
-            && is_link("{$kit}/projects/.claude/skills/bootgly-older") === true,
-         description: 'moving to a release without the templates removes Bootgly\'s rules and stamped skills only, got: ' . json_encode($document)
+            && file_get_contents("{$kit}/projects/.agents/skills/bootgly-older/SKILL.md") === "mine\n",
+         description: 'moving to a release without the templates removes Bootgly\'s rules, stamped skills and kit-root .agents link only, got: ' . json_encode($document)
       );
       // @ …and never through a linked .claude/, nor a real entry under a skill's name
       $dotted = "{$base}/dotted";
@@ -662,6 +719,57 @@ return new Test(
          assertion: ($document['agents'] ?? null) === 'removed'
             && file_get_contents("{$real}/projects/.claude/skills/bootgly-notes/SKILL.md") === "mine\n",
          description: 'a downgrade never deletes a real .claude/skills/bootgly-* entry, got: ' . json_encode($document)
+      );
+
+      // @ …and downgrade removes Bootgly's per-project `.agents/` mirrors
+      //   (canonical and lowercase legacy paths), keeping project AGENTS.md and
+      //   user skills, while never executing PHP in Bootgly.projects.php or
+      //   traversing an intermediate symlink
+      $downProj = "{$base}/downgrade-projects";
+      $downOutside = "{$base}/downgrade-outside";
+      $downSentinel = "{$base}/downgrade-pwned";
+      mkdir("{$downProj}/Bootgly", 0775, true);
+      mkdir("{$downProj}/projects/.agents/rules", 0775, true);
+      file_put_contents("{$downProj}/projects/AGENTS.md", "{$stamp}\n");
+      symlink('projects/.agents', "{$downProj}/.agents");
+      // ! Canonical + lowercase legacy registered projects with Bootgly mirrors
+      foreach (['App', 'legacy_app'] as $name) {
+         mkdir("{$downProj}/projects/{$name}/.agents/rules", 0775, true);
+         mkdir("{$downProj}/projects/{$name}/.agents/skills/bootgly-alpha", 0775, true);
+         mkdir("{$downProj}/projects/{$name}/.agents/skills/custom", 0775, true);
+         file_put_contents("{$downProj}/projects/{$name}/AGENTS.md", "# Project {$name}\n");
+         file_put_contents("{$downProj}/projects/{$name}/.agents/.bootgly", "{$stamp}");
+         file_put_contents("{$downProj}/projects/{$name}/.agents/rules/Alpha.md", "alpha\n");
+         file_put_contents("{$downProj}/projects/{$name}/.agents/skills/bootgly-alpha/SKILL.md", $Skill('bootgly-alpha', 'Alpha.'));
+         file_put_contents("{$downProj}/projects/{$name}/.agents/skills/custom/SKILL.md", "mine\n");
+      }
+      // ! Intermediate symlink outside projects/
+      mkdir("{$downOutside}/Victim/.agents/rules", 0775, true);
+      file_put_contents("{$downOutside}/Victim/.agents/.bootgly", "{$stamp}");
+      file_put_contents("{$downOutside}/Victim/.agents/rules/Alpha.md", "keep\n");
+      symlink($downOutside, "{$downProj}/projects/Escape");
+      file_put_contents(
+         "{$downProj}/projects/Bootgly.projects.php",
+         "<?php\nfile_put_contents(" . var_export($downSentinel, true) . ", 'pwned');\nreturn [\n"
+            . "   'App' => ['interfaces' => ['CLI']],\n"
+            . "   'legacy_app' => ['interfaces' => ['CLI']],\n"
+            . "   'Escape/Victim' => ['interfaces' => ['CLI']],\n"
+            . "];\n"
+      );
+      [$document] = $Capture(static fn (): array => $Refresh($Bind($downProj, $old)));
+      yield assert(
+         assertion: ($document['agents'] ?? null) === 'removed'
+            && file_exists($downSentinel) === false
+            && is_link("{$downProj}/.agents") === false
+            && file_exists("{$downProj}/projects/App/.agents/rules") === false
+            && file_exists("{$downProj}/projects/App/.agents/skills/bootgly-alpha") === false
+            && file_exists("{$downProj}/projects/App/.agents/.bootgly") === false
+            && file_get_contents("{$downProj}/projects/App/AGENTS.md") === "# Project App\n"
+            && file_get_contents("{$downProj}/projects/App/.agents/skills/custom/SKILL.md") === "mine\n"
+            && file_exists("{$downProj}/projects/legacy_app/.agents/rules") === false
+            && file_get_contents("{$downProj}/projects/legacy_app/.agents/skills/custom/SKILL.md") === "mine\n"
+            && file_get_contents("{$downOutside}/Victim/.agents/rules/Alpha.md") === "keep\n",
+         description: 'downgrade removes per-project Bootgly .agents/ mirrors (canonical and lowercase) without executing Bootgly.projects.php or traversing symlinks, while preserving project AGENTS.md and user skills, got: ' . json_encode($document)
       );
 
       // @ …never an AGENTS.md without the stamp, whatever it mentions
@@ -851,8 +959,9 @@ return new Test(
       yield assert(
          assertion: $status === 0 && is_file("{$created}/projects/Again/Again.Project.php") === true
             && is_file("{$created}/projects/.agents/skills/bootgly-build-web/SKILL.md") === true
-            && is_link("{$created}/projects/.claude/skills/bootgly-build-web") === true,
-         description: '`projects create --platform=web` on a prepared kit lays that platform\'s build skill, got status ' . $status
+            && is_link("{$created}/.agents") === true && readlink("{$created}/.agents") === 'projects/.agents'
+            && file_exists("{$created}/projects/.claude") === false,
+         description: '`projects create --platform=web` on a prepared kit lays that platform\'s build skill under .agents/ (with kit-root .agents link and no .claude/), got status ' . $status
       );
 
       // # A real move calls it: a fixture kit whose releases predate the rules

@@ -49,7 +49,6 @@ for m in Bootgly Console Web; do       # edits INSIDE each initialized submodule
    [ -f "<kit>/$m/autoboot.php" ] && git -C "<kit>/$m" status --porcelain
 done
 git -C <kit> status --porcelain -- AGENTS.md   # the kit's own AGENTS.md
-cat <kit>/CLAUDE.md <kit>/projects/CLAUDE.md 2>/dev/null
 ```
 
 - Any output from the loop or the `AGENTS.md` line blocks (say whether this change or an earlier one
@@ -57,14 +56,15 @@ cat <kit>/CLAUDE.md <kit>/projects/CLAUDE.md 2>/dev/null
   `Bootgly`, `Console` or `Web` gitlink seen only in `git -C <kit> status` is expected after install
   or `kit upgrade`: not a finding. Skip a platform folder without `autoboot.php` — `git -C` in an
   empty submodule folder reports the kit instead.
-- A `CLAUDE.md` in the kit root or `projects/` holding anything but `@AGENTS.md` — the one exception,
-  for clients that cannot read `AGENTS.md`. A project's own `CLAUDE.md` starts with `@../AGENTS.md`
-  (one more `../` per nested segment).
-- The change edits `projects/Bootgly.projects.php`, `projects/AGENTS.md` or `projects/.agents/`, makes
-  git writes in the kit or a submodule, or updates the kit with `git pull` or
-  `git submodule update --remote`. The `bootgly-` prefix in `projects/.agents/skills/` is reserved for
-  Bootgly's skills: `kit boot` rewrites or removes each one it stamped, and a skill of the user's own
-  under a name Bootgly ships keeps that Bootgly skill out — a user skill under the prefix is a finding.
+- Any harness-specific, `*.local.md` or `*.override.md` instruction file in the kit root, `projects/` or
+  the project that shadows `AGENTS.md` instead of opening by instructing the agent to read and follow
+  `AGENTS.md` in that directory first if it is not already in context.
+- The change edits `projects/Bootgly.projects.php`, `projects/AGENTS.md`, `projects/.agents/` or
+  `projects/<Name>/.agents/`, makes git writes in the kit or a submodule, or updates the kit with
+  `git pull` or `git submodule update --remote`. The `bootgly-` prefix in `.agents/skills/` is
+  reserved for Bootgly's skills: `kit boot` rewrites or removes each one it stamped, and a skill of
+  the user's own under a name Bootgly ships keeps that Bootgly skill out — a user skill under the
+  prefix is a finding.
 - `grep -rnE '^namespace (Bootgly|Console|Web)\b' --include=*.php .` finds a shadowed framework class;
   also look for copied framework internals and a reserved first path segment (Consumer boundary).
 - `composer.json` requires `bootgly/bootgly`, `bootgly/bootgly-console` or `bootgly/bootgly-web`

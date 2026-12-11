@@ -36,16 +36,26 @@ use function array_merge;
 use function array_slice;
 use function array_values;
 use function basename;
+use function bin2hex;
 use function chmod;
+use function clearstatcache;
+use function constant;
 use function count;
+use function defined;
+use function dirname;
 use function escapeshellarg;
+use function explode;
 use function fclose;
+use function file_exists;
 use function file_get_contents;
 use function file_put_contents;
 use function filesize;
 use function flock;
 use function fopen;
+use function fread;
+use function fstat;
 use function function_exists;
+use function fwrite;
 use function getenv;
 use function glob;
 use function implode;
@@ -73,11 +83,14 @@ use function posix_kill;
 use function posix_strerror;
 use function preg_replace;
 use function putenv;
+use function random_bytes;
 use function realpath;
 use function register_shutdown_function;
+use function rename;
 use function rtrim;
 use function shell_exec;
 use function str_contains;
+use function str_ends_with;
 use function str_pad;
 use function str_replace;
 use function str_starts_with;
@@ -85,6 +98,7 @@ use function strlen;
 use function substr;
 use function time;
 use function trim;
+use function unlink;
 use function usleep;
 use InvalidArgumentException;
 use Throwable;
@@ -236,6 +250,9 @@ class ProjectCommand extends Command
       'Account the OS service runs as — the current one by default (startup)' => ['--user=<name>'],
       'Enable and start the OS service right away (startup)' => ['--now'],
    ];
+   // # Project boot seams
+   protected string $base = Projects::CONSUMER_DIR;
+   protected null|KitCommand $Kit = null;
 
 
    /**
@@ -318,9 +335,10 @@ class ProjectCommand extends Command
    // # Subcommands
    /**
     * Boot a project — initialize the resources a project of the user's own
-    * carries. Today that is version control (a git repository of its own,
-    * with the current tree as the initial commit); more responsibilities
-    * will land here as the project lifecycle grows.
+    * carries: its `AGENTS.md` guide, its gitignored physical `.agents/` mirror,
+    * ignore rules for `.agents/` and local overrides, and version control (a
+    * git repository of its own, with the current tree as the initial commit).
+    * Refuses before writing anything if the kit itself is not booted (`kit boot`).
     *
     * `projects create` runs the same hook for every project the user creates from
     * scratch. The shipped platform examples arrive UNBOOTED on purpose — they
@@ -352,8 +370,11 @@ class ProjectCommand extends Command
 
          return false;
       }
-      // ? Only ever a project of this kit
-      if (is_dir(Projects::CONSUMER_DIR . $path) === false) {
+      // ? Only ever a project of this kit — never through a symbolic link
+      $root = rtrim($this->base, '/');
+      $base = "{$root}/";
+      $target = "{$root}/{$path}";
+      if (is_dir($target) === false) {
          $Alert = new Alert($Output);
          $Alert->Type::Failure->set();
          $Alert->message = "Project @#cyan:projects/{$path}@; was not found.";
@@ -361,9 +382,29 @@ class ProjectCommand extends Command
 
          return false;
       }
+      if (KitCommand::contain($root, $target) === false) {
+         $Alert = new Alert($Output);
+         $Alert->Type::Failure->set();
+         $Alert->message = "Project @#cyan:projects/{$path}@; traverses a symbolic link and cannot be booted.";
+         $Alert->render();
+
+         return false;
+      }
+      // ? A symlinked `.git` at this project or any ancestor project would let
+      //   `git init` write repository metadata into an arbitrary target
+      for ($walk = $target; $walk !== $root && str_starts_with($walk, "{$root}/"); $walk = dirname($walk)) {
+         if (is_link("{$walk}/.git") === true) {
+            $Alert = new Alert($Output);
+            $Alert->Type::Failure->set();
+            $Alert->message = "Project @#cyan:projects/{$path}@; has a symbolic link at @#cyan:.git@; and cannot be booted.";
+            $Alert->render();
+
+            return false;
+         }
+      }
       // ? A directory is not a project — booting one would version a folder
       //   nothing can start, and the mistake is invisible (projects/ is ignored)
-      if ((glob(Projects::CONSUMER_DIR . "{$path}/*.Project.php") ?: []) === []) {
+      if ((glob("{$base}{$path}/*.Project.php") ?: []) === []) {
          $Alert = new Alert($Output);
          $Alert->Type::Failure->set();
          $Alert->message = "Directory @#cyan:projects/{$path}@; carries no project signature "
@@ -373,11 +414,298 @@ class ProjectCommand extends Command
          return false;
       }
 
-      // @
-      $this->track(Projects::CONSUMER_DIR, $path, $options);
+      // ? The kit must be booted (resources + `.agents/`) before booting a project
+      $Alert = new Alert($Output);
+      $Kit = $this->Kit ?? new KitCommand;
+      if ($Kit->validate($Alert) === false) {
+         return false;
+      }
+
+      // @ Project agent guide + gitignored physical `.agents/` mirror (consumer kits only)
+      $this->equip($base, $path, $Kit, $Alert);
+
+      // @ Version control — commits `AGENTS.md` and `.gitignore`; `.agents/` stays ignored
+      $this->track($base, $path, $options);
 
       // :
       return true;
+   }
+
+   /**
+    * Equip a project with ignore rules (`/.agents/`, `*.local.md`, `*.override.md`),
+    * a physical `.agents/` mirror synced from the kit, and an initial `AGENTS.md`
+    * guide (only when absent and only after `.agents/` is both ignored and laid).
+    * Skipped in framework/platform checkouts and for nested projects already
+    * governed by a parent project's `.git/`.
+    */
+   private function equip (string $base, string $path, KitCommand $Kit, Alert $Alert): bool
+   {
+      // ? Author context: never write `.agents/` or `AGENTS.md` into the framework's own projects/
+      if (BOOTGLY_ROOT_DIR === BOOTGLY_WORKING_DIR && $base === Projects::CONSUMER_DIR) {
+         return true;
+      }
+      $kit = rtrim(dirname(rtrim($base, '/')), '/');
+      foreach (['CONSOLE_ROOT_BASE', 'WEB_ROOT_BASE'] as $root) {
+         if (defined($root) === true && realpath((string) constant($root)) === realpath($kit)) {
+            return true;
+         }
+      }
+
+      $root = rtrim($base, '/');
+      $target = "{$root}/{$path}";
+      if (KitCommand::contain($root, $target) === false || is_dir($target) === false) {
+         return false;
+      }
+
+      // ? Never proceed when `.git` on this project or an ancestor is a symlink,
+      //   and let nested projects governed by a parent project's `.git/` share it
+      if (is_link("{$target}/.git") === true) {
+         return false;
+      }
+      for ($parent = dirname($target); $parent !== $root && str_starts_with($parent, "{$root}/"); $parent = dirname($parent)) {
+         if (is_link("{$parent}/.git") === true) {
+            return false;
+         }
+         if (is_dir("{$parent}/.git") === true || is_file("{$parent}/.git") === true) {
+            return true;
+         }
+      }
+
+      $tracked = is_dir("{$target}/.git") === true || is_file("{$target}/.git") === true;
+      if ($this->shield($root, $target, $tracked) === false) {
+         $Alert->Type::Attention->set();
+         $Alert->message = "Could not ignore @#cyan:/.agents/@; in @#cyan:projects/{$path}@; — agent mirror skipped.";
+         $Alert->render();
+
+         return false;
+      }
+
+      if ($Kit->equip($target) === false) {
+         $Alert->Type::Attention->set();
+         $Alert->message = "Could not equip @#cyan:projects/{$path}/.agents/@; — agent guide skipped.";
+         $Alert->render();
+
+         return false;
+      }
+
+      // @ Place `AGENTS.md` only after `.agents/` is in place so its `@.agents/rules/*` imports resolve
+      $guide = "{$target}/AGENTS.md";
+      if (file_exists($guide) === false && is_link($guide) === false) {
+         if (KitCommand::place(BOOTGLY_ROOT_DIR . 'Bootgly/commands/stubs/project.AGENTS.md', $guide) === true) {
+            KitCommand::grant($guide);
+         }
+      }
+
+      // :
+      return true;
+   }
+
+   /**
+    * Ensure `/.agents/`, `*.local.md` and `*.override.md` are ignored by git:
+    * in `.gitignore` for an unversioned project (prior to initial commit), or
+    * in `.git/info/exclude` for an already-versioned repository so its tracked
+    * `.gitignore` stays clean. Refuses links, hardlinks (`nlink > 1`) and
+    * unreadable files so existing ignore rules are never truncated or written
+    * through to another path.
+    */
+   private function shield (string $root, string $target, bool $tracked): bool
+   {
+      if (KitCommand::contain($root, $target) === false) {
+         return false;
+      }
+
+      $rules = ['/.agents/', '*.local.md', '*.override.md'];
+      $gitignore = "{$target}/.gitignore";
+
+      $content = self::read($gitignore);
+      if ($content === false) {
+         return false;
+      }
+      $existing = [];
+      if ($content !== null) {
+         foreach (explode("\n", $content) as $line) {
+            $existing[] = trim($line);
+         }
+      }
+      $missing = [];
+      foreach ($rules as $rule) {
+         if (in_array($rule, $existing, true) === false) {
+            $missing[] = $rule;
+         }
+      }
+      if ($missing === []) {
+         return true;
+      }
+
+      if ($tracked === false) {
+         if ($content === null) {
+            if (KitCommand::place(BOOTGLY_ROOT_DIR . 'Bootgly/commands/stubs/project/.gitignore', $gitignore) === false) {
+               return false;
+            }
+            KitCommand::grant($gitignore);
+
+            return true;
+         }
+
+         $prefix = $content === '' || str_ends_with($content, "\n") ? '' : "\n";
+         $block = $prefix . "# Agent rules and local overrides\n" . implode("\n", $missing) . "\n";
+
+         return self::rewrite($gitignore, $content . $block);
+      }
+
+      // @ Already-versioned repo: keep tracked `.gitignore` clean via `.git/info/exclude`
+      $git = "{$target}/.git";
+      $info = "{$git}/info";
+      $exclude = "{$info}/exclude";
+      if (is_link($git) === true || is_dir($git) === false || is_link($info) === true || is_link($exclude) === true) {
+         return false;
+      }
+      if (is_dir($info) === false) {
+         if (file_exists($info) === true || @mkdir($info, 0755, true) === false) {
+            return false;
+         }
+         KitCommand::grant($info);
+      }
+      if (KitCommand::contain($target, $info) === false) {
+         return false;
+      }
+
+      $read = self::read($exclude);
+      if ($read === false) {
+         return false;
+      }
+      $current = $read ?? '';
+      $excluded = [];
+      foreach (explode("\n", $current) as $line) {
+         $excluded[] = trim($line);
+      }
+      $add = [];
+      foreach ($missing as $rule) {
+         if (in_array($rule, $excluded, true) === false) {
+            $add[] = $rule;
+         }
+      }
+      if ($add === []) {
+         return true;
+      }
+      $prefix = $current === '' || str_ends_with($current, "\n") ? '' : "\n";
+
+      return self::rewrite($exclude, $current . $prefix . implode("\n", $add) . "\n");
+   }
+
+   /**
+    * Read a bounded (<= 512 KiB) regular single-link file with `lstat` +
+    * `fopen` + `fstat` dev/ino verification. Returns `null` when the file is
+    * absent, `false` on a link, hardlink (`nlink !== 1`), non-regular entry,
+    * oversized file, read failure or concurrent swap, or the file contents.
+    */
+   private static function read (string $path): null|false|string
+   {
+      $limit = 524288;
+      $before = @lstat($path);
+      if ($before === false) {
+         return null;
+      }
+      if (($before['mode'] & 0170000) !== 0100000 || $before['nlink'] !== 1 || (int) $before['size'] > $limit) {
+         return false;
+      }
+      $handle = @fopen($path, 'rb');
+      if ($handle === false) {
+         return false;
+      }
+      $after = @fstat($handle);
+      if ($after === false || ($after['mode'] & 0170000) !== 0100000 || $after['nlink'] !== 1
+         || $after['dev'] !== $before['dev'] || $after['ino'] !== $before['ino']
+         || (int) $after['size'] > $limit
+      ) {
+         fclose($handle);
+
+         return false;
+      }
+
+      $content = '';
+      while (strlen($content) <= $limit) {
+         $chunk = @fread($handle, 8192);
+         if ($chunk === false) {
+            fclose($handle);
+
+            return false;
+         }
+         if ($chunk === '') {
+            break;
+         }
+         $content .= $chunk;
+      }
+      fclose($handle);
+
+      // :
+      return strlen($content) <= $limit ? $content : false;
+   }
+
+   /**
+    * Atomically write `$content` to a regular single-link file via an
+    * exclusive sibling temporary and `rename()`, never following a symlink or
+    * mutating a hardlinked inode in place.
+    */
+   private static function rewrite (string $path, string $content): bool
+   {
+      $before = @lstat($path);
+      if ($before !== false && (($before['mode'] & 0170000) !== 0100000 || $before['nlink'] !== 1)) {
+         return false;
+      }
+
+      $directory = dirname($path);
+      $name = basename($path);
+      $temporary = "{$directory}/.{$name}." . bin2hex(random_bytes(8)) . '.tmp';
+      $handle = @fopen($temporary, 'x');
+      if ($handle === false) {
+         return false;
+      }
+      $written = @fwrite($handle, $content) === strlen($content);
+      $created = @fstat($handle);
+      fclose($handle);
+      if ($written === false || $created === false) {
+         @unlink($temporary);
+
+         return false;
+      }
+
+      // ? Re-check destination before swap: never replace a link or newly hardlinked file
+      clearstatcache(true, $path);
+      $now = @lstat($path);
+      if ($before !== false) {
+         if ($now === false || ($now['mode'] & 0170000) !== 0100000 || $now['nlink'] !== 1
+            || $now['dev'] !== $before['dev'] || $now['ino'] !== $before['ino']
+         ) {
+            @unlink($temporary);
+
+            return false;
+         }
+      }
+      else if ($now !== false) {
+         @unlink($temporary);
+
+         return false;
+      }
+
+      $swapped = @rename($temporary, $path);
+      if (is_link($temporary) === true || file_exists($temporary) === true) {
+         @unlink($temporary);
+      }
+      if ($swapped === false) {
+         return false;
+      }
+
+      $entry = @lstat($path);
+      $verified = $entry !== false
+         && ($entry['mode'] & 0170000) === 0100000 && $entry['nlink'] === 1
+         && $entry['dev'] === $created['dev'] && $entry['ino'] === $created['ino'];
+      if ($verified === true) {
+         KitCommand::grant($path);
+      }
+
+      // :
+      return $verified;
    }
 
    /**
@@ -2122,14 +2450,37 @@ class ProjectCommand extends Command
       }
 
       // ! Paths — every shell line quotes them; comparisons normalize slashes
-      $target = "{$base}{$path}";
+      $root = rtrim($base, '/');
+      $target = "{$root}/{$path}";
       $dir = escapeshellarg($target);
 
-      // ? An existing project repository below the projects base already
-      //   governs this directory — a nested project belongs to its parent's
-      //   repository. The kit repository ABOVE the base proves nothing: the
-      //   kit is always a repository, which is exactly why a bare
-      //   "inside a repo?" check would never init anything.
+      // ? An existing project repository at or above this directory (below the
+      //   projects base) already governs it — checked natively before invoking
+      //   git so root in Docker over a UID-1000 mount never misses an existing
+      //   `.git/` due to git's `safe.directory` ownership check. A symlinked
+      //   `.git` is refused outright so `git init` never writes through it.
+      for ($walk = $target; $walk !== $root && str_starts_with($walk, "{$root}/"); $walk = dirname($walk)) {
+         if (is_link("{$walk}/.git") === true) {
+            $Output->render(
+               "@#yellow:Note:@; symbolic link at @#cyan:.git@; in @#cyan:projects/{$path}@; — refusing to initialize git.@.;"
+            );
+
+            return;
+         }
+         if (is_dir("{$walk}/.git") === true || is_file("{$walk}/.git") === true) {
+            $owner = substr($walk, strlen($root) + 1);
+            $Output->render(
+               $owner === $path
+                  ? "@#yellow:Note:@; git repository already exists in @#cyan:projects/{$path}@; — nothing to initialize.@.;"
+                  : "@#yellow:Note:@; @#cyan:projects/{$path}@; is versioned by @#cyan:projects/{$owner}@; — nothing to initialize.@.;"
+            );
+
+            return;
+         }
+      }
+
+      // ? Fallback check via git for non-standard repository layouts below the
+      //   projects base (the kit repository ABOVE the base proves nothing)
       $toplevel = trim((string) shell_exec("git -C {$dir} rev-parse --show-toplevel 2>/dev/null"));
       if ($toplevel !== '') {
          $projects = str_replace('\\', '/', (string) realpath($base));
@@ -2139,65 +2490,81 @@ class ProjectCommand extends Command
             //   print nothing and exit 0 after declining to do anything
             $owner = str_replace(str_replace('\\', '/', (string) realpath($base)) . '/', '', $governor);
 
-            CLI->Terminal->Output->render(
-               "@#yellow:Note:@; @#cyan:projects/{$path}@; is versioned by "
-               . "@#cyan:projects/{$owner}@; — nothing to initialize.@.;"
+            $Output->render(
+               $owner === $path
+                  ? "@#yellow:Note:@; git repository already exists in @#cyan:projects/{$path}@; — nothing to initialize.@.;"
+                  : "@#yellow:Note:@; @#cyan:projects/{$path}@; is versioned by @#cyan:projects/{$owner}@; — nothing to initialize.@.;"
             );
 
             return;
          }
       }
 
-      // @ Init — `init.defaultBranch` is the user's to set
+      // @ Init — `init.defaultBranch` is the user's to set (re-verify `.git` is not a link)
+      clearstatcache(true, "{$target}/.git");
+      if (is_link("{$target}/.git") === true) {
+         $Output->render(
+            "@#yellow:Note:@; symbolic link at @#cyan:.git@; in @#cyan:projects/{$path}@; — refusing to initialize git.@.;"
+         );
+
+         return;
+      }
       shell_exec("git -C {$dir} init --quiet 2>/dev/null");
       // ?
-      if (is_dir("{$target}/.git") === false) {
+      clearstatcache(true, "{$target}/.git");
+      if (is_link("{$target}/.git") === true || is_dir("{$target}/.git") === false) {
          $Output->render("@#yellow:Note:@; could not initialize a git repository in @#cyan:projects/{$path}@;.@.;");
 
          return;
       }
 
-      // @ Stage — an anchored pathspec inside a directory this command just
-      //   minted in full: nothing user-authored can exist in it yet
-      shell_exec("git -C {$dir} add . 2>/dev/null");
+      try {
+         // @ Stage — an anchored pathspec inside a directory this command just
+         //   minted in full: nothing user-authored can exist in it yet
+         shell_exec("git -C {$dir} add . 2>/dev/null");
 
-      // ? Identity — never fabricated: only one the user set, in git's config
-      //   or handed down by the environment (the kit image ships one in
-      //   `GIT_AUTHOR_*`/`GIT_COMMITTER_*`), every half of it — name and email,
-      //   author and committer. What git would auto-detect for a missing half
-      //   (a hostname, `EMAIL`, the OS account's name) is not the user's word,
-      //   so it does not author
-      $configured = static fn (string $key): string => trim((string) shell_exec("git -C {$dir} config {$key} 2>/dev/null"));
-      $name = $configured('user.name');
-      $email = $configured('user.email');
-      $explicit = (trim((string) getenv('GIT_AUTHOR_NAME')) !== '' || $name !== '')
-         && (trim((string) getenv('GIT_AUTHOR_EMAIL')) !== '' || $email !== '')
-         && (trim((string) getenv('GIT_COMMITTER_NAME')) !== '' || $name !== '')
-         && (trim((string) getenv('GIT_COMMITTER_EMAIL')) !== '' || $email !== '');
-      if ($explicit === false) {
-         $Output->render(
-            '@#yellow:Note:@; git identity unset — repository initialized, initial commit skipped. '
-            . 'Set @#cyan:git config user.name/user.email@; and commit.@.;'
-         );
+         // ? Identity — never fabricated: only one the user set, in git's config
+         //   or handed down by the environment (the kit image ships one in
+         //   `GIT_AUTHOR_*`/`GIT_COMMITTER_*`), every half of it — name and email,
+         //   author and committer. What git would auto-detect for a missing half
+         //   (a hostname, `EMAIL`, the OS account's name) is not the user's word,
+         //   so it does not author
+         $configured = static fn (string $key): string => trim((string) shell_exec("git -C {$dir} config {$key} 2>/dev/null"));
+         $name = $configured('user.name');
+         $email = $configured('user.email');
+         $explicit = (trim((string) getenv('GIT_AUTHOR_NAME')) !== '' || $name !== '')
+            && (trim((string) getenv('GIT_AUTHOR_EMAIL')) !== '' || $email !== '')
+            && (trim((string) getenv('GIT_COMMITTER_NAME')) !== '' || $name !== '')
+            && (trim((string) getenv('GIT_COMMITTER_EMAIL')) !== '' || $email !== '');
+         if ($explicit === false) {
+            $Output->render(
+               '@#yellow:Note:@; git identity unset — repository initialized, initial commit skipped. '
+               . 'Set @#cyan:git config user.name/user.email@; and commit.@.;'
+            );
 
-         return;
+            return;
+         }
+
+         // @ Commit — machine-authored, so it ships unsigned: a configured
+         //   signing key would park the CLI behind a pinentry prompt
+         $message = escapeshellarg("chore: create {$path} project scaffold");
+         $committed = trim((string) shell_exec(
+            "git -C {$dir} -c commit.gpgsign=false commit --quiet -m {$message} 2>/dev/null && echo committed"
+         ));
+         // ?
+         if ($committed !== 'committed') {
+            $Output->render("@#yellow:Note:@; repository initialized, but the initial commit failed in @#cyan:projects/{$path}@;.@.;");
+
+            return;
+         }
+
+         // :
+         $Output->render("@#green:Initialized@; a git repository in @#cyan:projects/{$path}@;.@.;");
       }
-
-      // @ Commit — machine-authored, so it ships unsigned: a configured
-      //   signing key would park the CLI behind a pinentry prompt
-      $message = escapeshellarg("chore: create {$path} project scaffold");
-      $committed = trim((string) shell_exec(
-         "git -C {$dir} -c commit.gpgsign=false commit --quiet -m {$message} 2>/dev/null && echo committed"
-      ));
-      // ?
-      if ($committed !== 'committed') {
-         $Output->render("@#yellow:Note:@; repository initialized, but the initial commit failed in @#cyan:projects/{$path}@;.@.;");
-
-         return;
+      finally {
+         // @ Hand `.git/` over to the host user when `project <Name> boot` runs as root in Docker
+         KitCommand::grant("{$target}/.git");
       }
-
-      // :
-      $Output->render("@#green:Initialized@; a git repository in @#cyan:projects/{$path}@;.@.;");
    }
 
    /**
