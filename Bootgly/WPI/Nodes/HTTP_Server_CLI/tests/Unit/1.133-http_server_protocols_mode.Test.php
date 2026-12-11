@@ -21,6 +21,7 @@ use Bootgly\API\Workables\Server\Middlewares;
 use Bootgly\WPI\Endpoints\Servers\Decoder\States;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCPPackages;
 use Bootgly\WPI\Modules\HTTP\Protocols;
@@ -54,6 +55,9 @@ return new Test(
       $OldDecoder = TCP_Server_CLI::$Decoder;
       $OldEncoder = TCP_Server_CLI::$Encoder;
       $OldEvent = isSet(TCP_Server_CLI::$Event) ? TCP_Server_CLI::$Event : null;
+      $SweepProp = new ReflectionProperty(Connections::class, 'sweep');
+      $oldSweep = $SweepProp->getValue();
+      $oldConnections = Connections::$Connections;
       $OldProtocols = TCP_Server_CLI::$Protocols;
       $OldHTTPProtocols = HTTP_Server_CLI::$protocols;
       $oldHTTP2 = HTTP_Server_CLI::$enableHTTP2;
@@ -188,7 +192,9 @@ return new Test(
          TCP_Server_CLI::$connectionIdleTimeout = 0;
          TCP_Server_CLI::$context = [];
          TCP_Server_CLI::$Encoder = new Encoder_Testing;
-         TCP_Server_CLI::$Event = (new ReflectionClass(Select::class))->newInstanceWithoutConstructor();
+         $ConnectionsStore = new Connections($Server);
+         TCP_Server_CLI::$Event = new Select($ConnectionsStore);
+         $SweepProp->setValue(null, 0);
          HTTP_Server_CLI::$Response = new Response;
          HTTP_Server_CLI::$Router = new Router;
          SAPI::$Middlewares = new Middlewares;
@@ -546,6 +552,8 @@ return new Test(
          if ($OldEvent !== null) {
             TCP_Server_CLI::$Event = $OldEvent;
          }
+         $SweepProp->setValue(null, $oldSweep);
+         Connections::$Connections = $oldConnections;
          TCP_Server_CLI::$connectionIdleTimeout = $oldIdle;
          if ($oldContext !== null) {
             TCP_Server_CLI::$context = $oldContext;

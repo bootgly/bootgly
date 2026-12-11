@@ -21,5 +21,6 @@ return new Suite(
       '1.5-contexts',
       '1.6-catalogs_noncanonical',
       '1.7-negotiate_exclusions',
+      '1.8-locales_bounds',
    ]
 );

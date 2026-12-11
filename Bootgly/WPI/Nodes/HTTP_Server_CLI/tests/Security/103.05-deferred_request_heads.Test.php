@@ -52,9 +52,9 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
  * A deferral parks on a socket pair until the `/w` route writes to it:
  *
  * - D1 snapshot charge: `maxWorkerPendingBytes` 16 MiB (an 8 MiB Inbound
- *   share). 60 keep-alive peers each send one 16,376-byte head — Host plus one
- *   Cookie line of 1,938 short pairs — to a route whose deferred work parses
- *   `$Snapshot->cookies` before it parks. Every capture moves the Inbound
+ *   share). 100 keep-alive peers each send one 16,376-byte head — Host plus one
+ *   Cookie line of 256 padded pairs (`Cookies::MAX_COOKIES`) — to a route whose
+ *   deferred work parses `$Snapshot->cookies` before it parks. Every capture
  *   ledger by exactly `Request::weigh()` of its request (read through
  *   reflection on the decoded request); a parked snapshot then holds that plus
  *   its parsed jar (`Buffers::tally()`); exactly as many park as fit the share
@@ -1175,26 +1175,27 @@ $Count = static function (string $head): int {
 };
 
 /**
- * Build one GET head to `$target` of Host plus one Cookie line of short
- * `c<n>=1` pairs, as many as fit just under the head byte limit.
+ * Build one GET head to `$target` of Host plus one Cookie line of 256 pairs
+ * (`Cookies::MAX_COOKIES`), padded right up to the head byte limit.
  *
  * @return array{0:string,1:int} The head and its pair count.
  */
 $Jar = static function (string $target) use ($limit): array {
    // !
    $prefix = "GET {$target} HTTP/1.1\r\nHost: localhost\r\nCookie: ";
-   $length = strlen($prefix) + 4;
+   $room = ($limit - 4) - strlen($prefix) - 4;
+   $count = 256;
    $pairs = [];
 
    // @@
-   for ($index = 0; ; $index++) {
-      $pair = "c{$index}=1";
-      $added = strlen($pair) + ($pairs === [] ? 0 : 2);
-      if ($length + $added > $limit - 4) {
-         break;
-      }
-      $pairs[] = $pair;
-      $length += $added;
+   for ($index = 0; $index < $count; $index++) {
+      $pairs[] = "c{$index}=";
+   }
+   $used = strlen(implode('; ', $pairs));
+   $pad = max(1, intdiv($room - $used, $count));
+   $extra = max(0, ($room - $used) - $pad * $count);
+   foreach ($pairs as $index => $pair) {
+      $pairs[$index] = $pair . str_repeat('v', $pad + ($index < $extra ? 1 : 0));
    }
    $jar = implode('; ', $pairs);
 
@@ -1584,8 +1585,8 @@ return new Test(
       static fn (): string => $Run('D1', static function (array $server) use ($Fetch, $Measure, $Settle, $Send, $Gather, $Label, $Count, $Jar): array {
          // !
          $port = (int) $server['port'];
-         $peers = 60;
-         // ! One Cookie line of short pairs, just under the head byte limit
+         $peers = 100;
+         // ! One Cookie line of 256 padded pairs, just under the head byte limit
          [$head, $jars] = $Jar('/d');
          $base = $Measure($port) ?? [];
 
@@ -2573,10 +2574,10 @@ return new Test(
             return [
                '/m answered 200 throughout' => $Liveness($evidence),
                'the worker budget is 16 MiB' => $evidence['budget'] === $budget,
-               'shape: one Cookie line of 1,500+ pairs just under the limit' => $evidence['shape'][0] === 2
+               'shape: one Cookie line of 256 pairs just under the limit' => $evidence['shape'][0] === 2
                   && $evidence['shape'][1] > $limit - 16
                   && $evidence['shape'][1] <= $limit - 4
-                  && $evidence['shape'][2] > 1_500,
+                  && $evidence['shape'][2] === 256,
                'one capture price, read through Request::weigh()' => count($prices) === 1 && $price > 0,
                'every capture moved the Inbound ledger by exactly weigh()' => $evidence['charges'] === [$price => $evidence['captured']]
                   && $evidence['captured'] >= $parks,

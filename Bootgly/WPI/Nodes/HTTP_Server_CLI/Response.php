@@ -270,6 +270,13 @@ class Response extends Server\Response
    private const int POOL_LIMIT = 256;
    /** Lazy: only a deferral that outlived its budget ever logs. */
    private static null|Logger $Logger = null;
+   /**
+    * Reference alias to `Connections::$pressured`, bound once per worker
+    * process so deferred keep-alive throttling pays zero `Closure::bind()`
+    * calls after warmup.
+    */
+   private static bool $pressured = false;
+   private static bool $pressureBound = false;
 
    // / HTTP
    public Header $Header;
@@ -1587,6 +1594,7 @@ class Response extends Server\Response
          || $Request->method !== 'GET'
          || $Request->protocol !== 'HTTP/1.1'
          || $Request->closeConnection
+         || self::throttle()
          || $this->code !== 200
          || $this->stream || $this->chunked || $this->encoded
       ) {
@@ -2053,9 +2061,9 @@ class Response extends Server\Response
     * (RFC 9112 §9.6).
     *
     * The deferred twin of the encoder's connection-management block, which a
-    * deferred response never reaches. Called only for a request that asked
-    * to close over HTTP/1.x, before its answer is encoded: an HTTP/1.1 answer
-    * says `Connection: close`, as the synchronous path does. The transport
+    * deferred response never reaches. Called for a request that asked to close
+    * over HTTP/1.x — or under worker connection-table pressure — before its
+    * answer is encoded: an HTTP/1.1 answer says `Connection: close`, as the synchronous path does. The transport
     * close itself is armed only once that answer is committed to the wire —
     * see `loop()`: `closeAfterWrite` stops `reading()` before a pipelined
     * request when the answer is written while the request that asked is
@@ -2069,6 +2077,24 @@ class Response extends Server\Response
       if ($Response->Request?->protocol === 'HTTP/1.1') {
          $Response->Header->set('Connection', 'close');
       }
+   }
+
+   /** Report whether the worker is under connection-table pressure. */
+   private static function throttle (): bool
+   {
+      if (self::$pressureBound === false) {
+         self::$pressureBound = true;
+         $Ref = Closure::bind(
+            static function & (): bool {
+               return Connections::$pressured;
+            },
+            null,
+            Connections::class
+         );
+         self::$pressured = &$Ref();
+      }
+
+      return self::$pressured;
    }
 
    /**
@@ -2168,18 +2194,22 @@ class Response extends Server\Response
                }
                // ? Guard: socket may have closed while the Fiber was suspended.
                else if (is_resource($Package->Connection->Socket)) {
-                  // @ Connection management (RFC 9112 §9.6): the encoder's
-                  //   own block never runs for a deferred response — close
-                  //   after this answer, before a pipelined request is read
+                  // @ Connection management (RFC 9112 §9.6, adaptive close under
+                  //   worker pressure H-HSC-16): the encoder's own block never
+                  //   runs for a deferred response — close after this answer,
+                  //   before a pipelined request is read.
                   $Snapshot = $Response->Request;
-                  $closing = $Snapshot !== null && $Snapshot->closeConnection && $Snapshot->stream === 0;
+                  $pressured = $Snapshot !== null && $Snapshot->stream === 0 && self::throttle();
+                  $closing = $Snapshot !== null
+                     && $Snapshot->stream === 0
+                     && ($Snapshot->closeConnection || $pressured);
                   if ($closing) {
                      self::close($Response);
                   }
 
                   $buffer = $Response->encode($Package, $length);
 
-                  if ($Response->cache !== 0) {
+                  if ($Response->cache !== 0 && $pressured === false) {
                      $Response->stash($buffer);
                   }
 
@@ -2193,10 +2223,15 @@ class Response extends Server\Response
                   //   observer never cancels the Fiber that just completed
                   //   normally.
                   $Cancellation->finish();
-                  $Exchange?->finish($Response->code);
+                  $Exchange?->finish($Cancellation->cancelled ? null : $Response->code);
                   $selected = true;
 
-                  if (is_resource($Package->Connection->Socket)) {
+                  if (
+                     is_resource($Package->Connection->Socket)
+                     && $Package->rejected === false
+                     && $Package->lingering === 0
+                     && $Package->Connection->status <= Connections::STATUS_ESTABLISHED
+                  ) {
                      // ! Armed only now: a throw before this point may still
                      //   be answered by a boundary that hands the connection
                      //   off. The encode may have asked to close too — a
@@ -2334,7 +2369,9 @@ class Response extends Server\Response
                   if ($encoded === false) {
                      // @ Connection management, as the success path above
                      $Snapshot = $Response->Request;
-                     $closing = $Snapshot !== null && $Snapshot->closeConnection && $Snapshot->stream === 0;
+                     $closing = $Snapshot !== null
+                        && $Snapshot->stream === 0
+                        && ($Snapshot->closeConnection || self::throttle());
                      if ($closing) {
                         self::close($Errored);
                      }
@@ -2353,9 +2390,14 @@ class Response extends Server\Response
                   if ($encoded) {
                      $selected = true;
                      $Cancellation->finish();
-                     $Exchange?->finish($Errored->code);
+                     $Exchange?->finish($Cancellation->cancelled ? null : $Errored->code);
 
-                     if (is_resource($Package->Connection->Socket)) {
+                     if (
+                        is_resource($Package->Connection->Socket)
+                        && $Package->rejected === false
+                        && $Package->lingering === 0
+                        && $Package->Connection->status <= Connections::STATUS_ESTABLISHED
+                     ) {
                         // ! As the success path: the encode may have asked
                         //   to close too (a closing `upload()`)
                         if ($closing || $Package->closeAfterWrite) {
@@ -2743,6 +2785,8 @@ class Response extends Server\Response
       $movedFiles = [];
       $claimed = false;
       $PreviousLease = null;
+      $detachedParent = false;
+      $DetachedStream = null;
       $State = new class {
          // * Data
          public bool $terminal = false;
@@ -2909,6 +2953,26 @@ class Response extends Server\Response
             $budget,
             $Deadline,
          ];
+         // @ On HTTP/2 nested handoffs, temporarily detach the parent
+         //   generation from `$Package->Connection` and `$Stream` before
+         //   running the child inline (re-attaching both on rollback), so
+         //   synchronous child completion neither leaves `$Parent` disarming
+         //   `Decoder_HTTP2::guard()` nor triggers premature `$Parent->cancel()`
+         //   via `$Stream->close()` ahead of `Exchange::finish(200)`.
+         if (
+            $Parent !== null
+            && $Request !== null
+            && $Request->stream !== 0
+            && $Parent->check() === false
+         ) {
+            Ownership::detach($Package->Connection, $Parent);
+            $H2 = $Package->decoded;
+            if ($H2 instanceof Decoder_HTTP2 && isSet($H2->Streams[$Request->stream])) {
+               $DetachedStream = $H2->Streams[$Request->stream];
+               Ownership::detach($DetachedStream, $Parent);
+            }
+            $detachedParent = true;
+         }
          $Response->bind();
          try {
             $suspendedValue = $fresh
@@ -2921,7 +2985,14 @@ class Response extends Server\Response
 
          if ($Fiber->isSuspended() && $suspendedValue !== Scheduler::DETACH) {
             if ($Cancellation->check()) { // @phpstan-ignore if.alwaysFalse
-               $Exchange?->finish(null);
+               $Response->Request?->clean();
+               if ($Cancellation->cancelled) {
+                  $Exchange?->finish(null);
+                  $Parent?->cancel();
+               }
+               else {
+                  $Parent?->finish();
+               }
 
                return $this;
             }
@@ -3058,16 +3129,30 @@ class Response extends Server\Response
             }
          });
          if ($Exchange !== null) {
-            $Exchange->observe(static function () use ($Cancellation): void {
+            $Exchange->observe(static function (
+               Exchange $Finished,
+               null|int $code,
+            ) use ($Cancellation): void {
                if ($Cancellation->check() === false) { // @phpstan-ignore identical.alwaysTrue
-                  $Cancellation->cancel();
+                  if ($code !== null && Cancellation::fetch($Finished) !== $Cancellation) {
+                     $Cancellation->finish();
+                  }
+                  else {
+                     $Cancellation->cancel();
+                  }
                }
             });
          }
 
-         // ! Finish the running parent generation before publishing the child
-         //   lease. Its loop sees a normal handoff and emits no stale wire.
-         $Parent?->finish();
+         // ! Settle the running parent generation before publishing the child
+         //   lease. Propagate child cancellation so aborted HTTP/2 streams still
+         //   mark the parent cancelled while normal completions finish cleanly.
+         if ($Cancellation->cancelled) {
+            $Parent?->cancel();
+         }
+         else {
+            $Parent?->finish();
+         }
          $this->Cancellation = $Cancellation;
 
          return $this;
@@ -3114,6 +3199,16 @@ class Response extends Server\Response
             $uploads = false;
          }
          $Cancellation?->cancel();
+         if (
+            $detachedParent
+            && $Parent !== null
+            && $Parent->check() === false
+         ) {
+            Ownership::attach($Package->Connection, $Parent);
+            if ($DetachedStream !== null && $Parent->check() === false) {
+               Ownership::attach($DetachedStream, $Parent);
+            }
+         }
          if (
             $claimed
             && $Exchange?->check() === false

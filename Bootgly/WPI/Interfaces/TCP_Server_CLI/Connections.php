@@ -13,10 +13,14 @@ namespace Bootgly\WPI\Interfaces\TCP_Server_CLI;
 #use const PHP_EOL;
 
 
+use const PHP_INT_MAX;
 use function array_fill_keys;
+use function array_key_first;
 use function count;
 use function explode;
 use function fclose;
+use function hrtime;
+use function intdiv;
 use function is_resource;
 use function max;
 use function min;
@@ -29,6 +33,7 @@ use function stream_socket_accept;
 use function stream_socket_get_name;
 use function substr;
 use function time;
+use Closure;
 use Throwable;
 
 use const Bootgly\CLI;
@@ -38,6 +43,7 @@ use Bootgly\ACI\Logs\Logger;
 use Bootgly\WPI;
 use Bootgly\WPI\Connections\Packages;
 use Bootgly\WPI\Connections\Peer;
+use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI as Server;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
@@ -122,6 +128,33 @@ class Connections implements WPI\Connections
    private static null|Repeating $Sweeper = null;
    // The sweep's own timer on that loop; 0 while the worker's ticker runs it
    private static int $sweep = 0;
+   // @ Pressure & reclamation (H-HSC-16)
+   //   Latched true when live connections reach 75% of the worker ceiling;
+   //   clears only once occupancy drops to <= 50% AND the listener backlog
+   //   is drained (`$saturated === false`). `$saturatedRecently` decays
+   //   `$saturated` after one quiet sweep second so an exact-ACCEPTS burst
+   //   cannot lock pressured mode indefinitely.
+   private static bool $pressured = false;
+   private static bool $saturated = false;
+   private static bool $saturatedRecently = false;
+   /** @var array<int,Connection> Lingering connections, by object id (O(1) Tier 1 reclaim). */
+   private static array $Lingering = [];
+   /** @var array<int,Connection> Connections with an armed HTTP head-read deadline, by object id. */
+   private static array $Carrying = [];
+   //   Wall second of the last reclaim scan that found no eligible victim
+   //   (or no Tier 2 stalled victim in `$Connections`): avoids O(N^2) rescans
+   //   per accept when every live slot is protected or only Tier 3 idles exist.
+   private static int $reclaimExhaustedAt = 0;
+   private static int $stalledExhaustedAt = 0;
+   //   Candidate cached across `connect()`'s ceiling guard and `admit()`'s
+   //   `reclaim()` so blacklisted/per-IP bursts and ceiling admissions never
+   //   run duplicate full-table scans (H-HSC-16).
+   private static null|Connection $Selected = null;
+   //   Maximum candidates inspected once a Tier 2 stalled victim is found
+   //   (connections are insertion-ordered, so oldest sockets sit at the front).
+   private const int RECLAIM_SCAN = 128;
+   /** @var null|Closure(Connection, int, int, int): int */
+   private static null|Closure $ReclaimProbe = null;
    // @ Status
    public const int STATUS_INITIAL = 0;
    public const int STATUS_CONNECTING = 1;
@@ -133,6 +166,10 @@ class Connections implements WPI\Connections
    //   enough to drain a burst in a few passes, bounded so a flood cannot
    //   hold one pass on admissions alone.
    protected const int ACCEPTS = 64;
+   //   Minimum age (seconds) a non-lingering connection must reach before
+   //   `reclaim()` may evict it at the worker ceiling — spares newly accepted
+   //   connections and unit-test burst/collector assertions.
+   private const int RECLAIM_MIN_AGE = 2;
    /**
     * Why a connection was refused: `accept` (the accept of the connection a
     * listener readiness reported failed, e.g. out of descriptors, or an
@@ -170,6 +207,15 @@ class Connections implements WPI\Connections
       self::$Supervised = [];
       self::$Sweeper = null;
       self::$sweep = 0;
+      // @ Pressure & reclamation
+      self::$pressured = false;
+      self::$saturated = false;
+      self::$saturatedRecently = false;
+      self::$Lingering = [];
+      self::$Carrying = [];
+      self::$reclaimExhaustedAt = 0;
+      self::$stalledExhaustedAt = 0;
+      self::$Selected = null;
       // @ Limiter
       self::$blacklist = [];   // Connections blacklist defined by limit methods
       self::$ipConnections = []; // Live admitted-connection count per peer IP
@@ -237,6 +283,242 @@ class Connections implements WPI\Connections
       return self::classify($ip) === null;
    }
    /**
+    * Effective live-connection ceiling of this worker (`maxConnections` when
+    * lower than the selector headroom reserve).
+    */
+   private static function limit (): int
+   {
+      $headroom = Select::CAPACITY - min(max(0, Server::$headroom), Select::CAPACITY - 2);
+      if (Server::$maxConnections > 0 && Server::$maxConnections < $headroom) {
+         return Server::$maxConnections;
+      }
+
+      // :
+      return $headroom;
+   }
+   /**
+    * Recompute connection-table pressure hysteresis (H-HSC-16).
+    *
+    * Enters pressured mode at >= 75% of the worker ceiling (when the ceiling
+    * is at least 16, leaving tiny synthetic test ceilings untouched) and exits
+    * only once live occupancy falls to <= 50% with an empty listener backlog.
+    */
+   private static function evaluate (): void
+   {
+      // !
+      $ceiling = self::limit();
+      $live = count(self::$Connections);
+
+      // ?
+      if (self::$pressured === false) {
+         if ($ceiling >= 16 && $live >= intdiv($ceiling * 3, 4)) {
+            self::$pressured = true;
+         }
+      }
+      else if ($ceiling < 16 || ($live <= intdiv($ceiling, 2) && self::$saturated === false)) {
+         self::$pressured = false;
+      }
+   }
+   /**
+    * Ensure the worker's once-per-second sweep timer is armed on a `Repeating`
+    * loop even when `connectionIdleTimeout === 0`.
+    */
+   private static function arm (): void
+   {
+      $Loop = Server::$Event ?? null;
+      if ($Loop instanceof Repeating && self::$Sweeper !== $Loop) {
+         self::$Supervised = [];
+         self::$Carrying = [];
+         self::$sweep = $Loop->repeat(1.0, self::sweep(...));
+         self::$Sweeper = $Loop;
+      }
+   }
+   /**
+    * Track a connection in the O(1) lingering set or the head-read carry set.
+    * Carrying connections arm the 1 s sweep even when `connectionIdleTimeout === 0`.
+    */
+   private static function enroll (Connection $Connection, bool $linger = false): void // @phpstan-ignore method.unused (invoked via Closure::bind from Packages and Decoder_)
+   {
+      $id = spl_object_id($Connection);
+      if ($linger) {
+         self::$Lingering[$id] = $Connection;
+         return;
+      }
+
+      self::arm();
+      self::$Carrying[$id] = $Connection;
+   }
+   /**
+    * Remove a connection from the lingering or carry-head tracking set.
+    */
+   private static function drop (Connection $Connection, bool $linger = false): void // @phpstan-ignore method.unused (invoked via Closure::bind from Packages)
+   {
+      $id = spl_object_id($Connection);
+      if ($linger) {
+         unset(self::$Lingering[$id]);
+         return;
+      }
+
+      unset(self::$Carrying[$id]);
+   }
+   /**
+    * Non-destructively select one eligible connection slot for reclamation
+    * when the worker has reached its `capacity` or `headroom` ceiling (H-HSC-16).
+    *
+    * Selection priority:
+    * 1. O(1) lingering connection (`$Lingering` — already answered, closing);
+    * 2. Oldest stalled connection aged >= 2 s (probing `$Carrying` slow-headers
+    *    first, then stalled writes anchored on progress-refreshed `$pendingSince`,
+    *    stateless silent sockets, or silent stalled body/trailer uploads);
+    * 3. Oldest idle answered stateless keep-alive connection aged >= 2 s with
+    *    no queued/active transfers.
+    *
+    * Because selection is non-destructive, `connect()` can check availability
+    * before `accept(false)` without ever evicting a live peer on an empty
+    * backlog or blacklisted/per-IP-refused arrival; `reclaim()` performs the
+    * actual close inside `admit()` only after peer/policy checks pass.
+    */
+   private static function select (): null|Connection
+   {
+      // ? Tier 1 (O(1)): already-answered lingering socket — peek without closing.
+      while (self::$Lingering !== []) {
+         $key = array_key_first(self::$Lingering);
+         $Candidate = self::$Lingering[$key];
+         if ($Candidate->status <= self::STATUS_ESTABLISHED && $Candidate->lingering > 0) {
+            return $Candidate;
+         }
+
+         unset(self::$Lingering[$key]);
+      }
+
+      // ? Negative per-second cache: avoid O(N^2) table rescans when every
+      //   live connection in this second is protected.
+      $now = time();
+      if (self::$reclaimExhaustedAt === $now) {
+         return null;
+      }
+
+      self::$ReclaimProbe ??= (Closure::bind(
+         static fn (): Closure => Connection::probe(),
+         null,
+         Connection::class
+      ))();
+      $Probe = self::$ReclaimProbe;
+      $nowNS = (int) hrtime(true);
+
+      $Stalled = null;
+      $stalledAt = PHP_INT_MAX;
+      $carryScanned = 0;
+
+      // ? Tier 2(a) fast-path: inspect carrying slow-header sockets first so
+      //   Slowloris peers are chosen immediately even behind hundreds of older
+      //   idle keep-alive connections (insertion-ordered, capped at RECLAIM_SCAN).
+      foreach (self::$Carrying as $id => $Candidate) {
+         if ($Candidate->status > self::STATUS_ESTABLISHED) {
+            unset(self::$Carrying[$id]);
+            continue;
+         }
+         if ($Candidate->handshaking || Ownership::check($Candidate)) {
+            continue;
+         }
+         $score = ($Probe)($Candidate, $now, $nowNS, self::RECLAIM_MIN_AGE);
+         if ($score < 0) {
+            $anchor = -$score - 1;
+            if ($anchor < $stalledAt) {
+               $stalledAt = $anchor;
+               $Stalled = $Candidate;
+            }
+         }
+         if (++$carryScanned >= self::RECLAIM_SCAN) {
+            break;
+         }
+      }
+      if ($Stalled !== null) {
+         return $Stalled;
+      }
+
+      $Idle = null;
+      $idleUsed = PHP_INT_MAX;
+      $scanned = 0;
+      $noStalledInTable = self::$stalledExhaustedAt === $now;
+
+      // @@ Insertion order puts oldest connections at the front; stop at
+      //    `RECLAIM_SCAN` once a Tier 2 stalled victim is found (or once a
+      //    prior full pass in `$now` already confirmed zero Tier 2 stalled
+      //    sockets remain and a Tier 3 idle candidate was selected by oldest
+      //    `$used` across the scanned window).
+      foreach (self::$Connections as $Candidate) {
+         if ($Candidate->status > self::STATUS_ESTABLISHED) {
+            continue;
+         }
+         if ($Candidate->lingering > 0) {
+            return $Candidate;
+         }
+         if ($Candidate->handshaking || Ownership::check($Candidate)) {
+            continue;
+         }
+
+         $score = ($Probe)($Candidate, $now, $nowNS, self::RECLAIM_MIN_AGE);
+         if ($score < 0) {
+            $anchor = -$score - 1;
+            if ($anchor < $stalledAt) {
+               $stalledAt = $anchor;
+               $Stalled = $Candidate;
+            }
+         }
+         else if ($score > 0) {
+            $anchor = $score - 1;
+            if ($anchor < $idleUsed) {
+               $idleUsed = $anchor;
+               $Idle = $Candidate;
+            }
+         }
+
+         if (
+            ++$scanned >= self::RECLAIM_SCAN
+            && ($Stalled !== null || ($noStalledInTable && $Idle !== null))
+         ) {
+            break;
+         }
+      }
+
+      if ($Stalled === null) {
+         self::$stalledExhaustedAt = $now;
+      }
+
+      // ?: Evict stalled attackers before idle keep-alive peers.
+      $Victim = $Stalled ?? $Idle;
+      if ($Victim !== null) {
+         return $Victim;
+      }
+
+      self::$reclaimExhaustedAt = $now;
+
+      // :
+      return null;
+   }
+   /**
+    * Reclaim one eligible connection slot when the worker has reached its
+    * `capacity` or `headroom` ceiling (H-HSC-16).
+    */
+   private static function reclaim (): bool
+   {
+      $Victim = self::$Selected;
+      self::$Selected = null;
+      if ($Victim === null || $Victim->status > self::STATUS_ESTABLISHED) {
+         $Victim = self::select();
+      }
+      if ($Victim === null) {
+         return false;
+      }
+
+      unset(self::$Lingering[spl_object_id($Victim)]);
+      $Victim->close();
+
+      // :
+      return true;
+   }
+   /**
     * Name the ceiling a new connection would be refused for: `capacity`,
     * `headroom` or, given its peer's `$ip`, `ip`; null when none is reached.
     * Without an `$ip` only the worker-wide ceilings are consulted.
@@ -275,8 +557,9 @@ class Connections implements WPI\Connections
    // Accept connection from client / Open connection with client / Connect with client
    /**
     * Put a connection under the worker's supervision sweep: once a second,
-    * `sweep()` runs `Connection::inspect()` on every connection whose
-    * periodic check is due.
+    * `sweep()` invokes `Connection::inspect()` on every supervised connection
+    * to sync activity, poll decoder/header deadlines, and run its periodic
+    * check when due.
     *
     * @return bool False when the worker's loop offers no recurring timers —
     *              the connection is not supervised here.
@@ -291,12 +574,7 @@ class Connections implements WPI\Connections
 
       // ? A loop nobody sweeps yet — one driven without the worker's ticker —
       //   gets a timer of its own, armed once
-      if (self::$Sweeper !== $Loop) {
-         // ! Connections supervised on another loop are not this one's
-         self::$Supervised = [];
-         self::$sweep = $Loop->repeat(1.0, self::sweep(...));
-         self::$Sweeper = $Loop;
-      }
+      self::arm();
 
       self::$Supervised[spl_object_id($Connection)] = $Connection;
 
@@ -304,14 +582,22 @@ class Connections implements WPI\Connections
       return true;
    }
    /**
-    * Take a connection off the worker's supervision sweep.
+    * Take a connection off the worker's supervision sweep (and lingering/carry
+    * sets when closing).
     */
    public static function release (Connection $Connection): void
    {
-      unset(self::$Supervised[spl_object_id($Connection)]);
+      $id = spl_object_id($Connection);
+      unset(self::$Supervised[$id]);
+      if ($Connection->status > self::STATUS_ESTABLISHED) {
+         unset(self::$Lingering[$id], self::$Carrying[$id]);
+      }
    }
    /**
-    * Run the periodic check of every supervised connection that is due.
+    * Run the once-per-second worker supervision sweep: decay backlog
+    * saturation, enforce protocol-armed header deadlines on carrying sockets,
+    * sync read/write activity, and invoke each supervised connection's periodic
+    * check when due.
     *
     * Called once a second by whoever keeps that cadence on the worker's
     * loop: the worker's own ticker — which thereby owns the sweep, so no
@@ -325,17 +611,54 @@ class Connections implements WPI\Connections
       $Loop = Server::$Event ?? null;
       if ($Loop instanceof Repeating && self::$Sweeper !== $Loop) {
          self::$Supervised = [];
-         self::$Sweeper = $Loop;
+         self::$Carrying = [];
          self::$sweep = 0;
+         self::$Sweeper = $Loop;
+      }
+
+      // @ Invalidate the per-second negative reclaim cache and decay listener
+      //   backlog saturation after one quiet second so an exact-ACCEPTS burst
+      //   never latches pressured mode indefinitely.
+      self::$reclaimExhaustedAt = 0;
+      self::$stalledExhaustedAt = 0;
+      if (self::$saturated) {
+         if (self::$saturatedRecently) {
+            self::$saturatedRecently = false;
+         }
+         else {
+            self::$saturated = false;
+            self::evaluate();
+         }
       }
 
       $now = time();
 
+      // @@ Carrying connections with an armed header-read deadline are checked
+      //    even when `connectionIdleTimeout === 0` (not in `$Supervised`).
+      foreach (self::$Carrying as $id => $Connection) {
+         if ($Connection->status > self::STATUS_ESTABLISHED) {
+            unset(self::$Carrying[$id]);
+            continue;
+         }
+         if (isSet(self::$Supervised[$id]) && $Connection->due !== 0) {
+            continue;
+         }
+
+         try {
+            $Connection->inspect($now);
+         }
+         catch (Throwable $Throwable) {
+            Throwables::notify($Throwable, ['origin' => 'loop.repeat', 'id' => self::$sweep]);
+         }
+      }
+
       // @@ A check may close its connection, or another one: the walk is over
-      //    the set as it stood, and a released connection reads `due` 0
+      //    the set as it stood, and a released connection reads `due` 0.
+      //    `inspect()` handles header-read deadlines, body-decoder expiration,
+      //    read/write activity sync between ticks, and the periodic check.
       foreach (self::$Supervised as $Connection) {
          // ?
-         if ($Connection->due === 0 || $now < $Connection->due) {
+         if ($Connection->due === 0) {
             continue;
          }
 
@@ -344,6 +667,26 @@ class Connections implements WPI\Connections
          }
          catch (Throwable $Throwable) {
             // @ Reported; one failing check must not starve the others
+            Throwables::notify($Throwable, ['origin' => 'loop.repeat', 'id' => self::$sweep]);
+         }
+      }
+
+      // @@ Unsupervised admitted connections (e.g. `connectionIdleTimeout === 0`
+      //    or `> Select::HORIZON`) still run `inspect()` once a second so body
+      //    decoder deadlines (`Decoder_Chunked::expire()`) and read/write
+      //    activity sync stay active.
+      foreach (self::$Connections as $Connection) {
+         if ($Connection->due !== 0 || $Connection->status > self::STATUS_ESTABLISHED) {
+            continue;
+         }
+         if (isSet(self::$Carrying[spl_object_id($Connection)])) {
+            continue;
+         }
+
+         try {
+            $Connection->inspect($now);
+         }
+         catch (Throwable $Throwable) {
             Throwables::notify($Throwable, ['origin' => 'loop.repeat', 'id' => self::$sweep]);
          }
       }
@@ -366,51 +709,86 @@ class Connections implements WPI\Connections
    {
       // !
       $admitted = false;
+      $accepts = 0;
+      self::$Selected = null;
 
       // @@ Drain the backlog in this pass: one accept per readiness let a
       //    connection burst wait for the worker's passes, and a pass serves
       //    every request of every ready connection — seconds under HTTP/2
       //    multiplexing, where one read carries a whole batch of streams.
-      for ($accepts = 0; $accepts < self::ACCEPTS; $accepts++) {
-         // ? The backlog beyond the reported connection, while it can be admitted
-         if ($accepts > 0) {
-            // ? Recycling: the dispatch limit is spent — the rest of the
-            //   backlog is left to the slot's next worker
-            if (Server::$recycling) {
-               break;
-            }
-            // ? A worker-wide ceiling already reached would refuse the next
-            //   connection: it stays queued until a pass makes room
-            if (
-               self::classify() !== null
-               || (
+      try {
+         for (; $accepts < static::ACCEPTS; $accepts++) {
+            // ? The backlog beyond the reported connection, while it can be admitted
+            if ($accepts > 0) {
+               // ? Recycling: the dispatch limit is spent — the rest of the
+               //   backlog is left to the slot's next worker
+               if (Server::$recycling) {
+                  break;
+               }
+               // ? A worker-wide ceiling already reached would refuse the next
+               //   connection: check non-destructively via `select()` whether an
+               //   eligible slot can be reclaimed, caching the candidate across
+               //   peer-specific refusals (`blacklist`/`ip`/`peer`) and handing it
+               //   to `admit()`/`reclaim()` to avoid duplicate scans (H-HSC-16).
+               if (
                   isSet(Server::$context['ssl'])
                   && self::$pendingHandshakes >= max(1, Server::$maxPendingHandshakes)
-               )
-            ) {
+               ) {
+                  break;
+               }
+               if (self::classify() !== null) {
+                  if (self::$Selected !== null && self::$Selected->status > self::STATUS_ESTABLISHED) {
+                     self::$Selected = null;
+                  }
+                  self::$Selected ??= self::select();
+                  if (self::$Selected === null) {
+                     break;
+                  }
+               }
+            }
+
+            $Socket = $this->accept($accepts === 0);
+            if ($Socket === false) {
+               // @ Kernel listen backlog drained (only when an empty non-blocking
+               //   accept ended the drain, never on a reported accept failure):
+               //   clear backlog saturation and re-evaluate pressure hysteresis.
+               if ($accepts > 0 && self::$saturated) {
+                  self::$saturated = false;
+                  self::$saturatedRecently = false;
+                  self::evaluate();
+               }
+               break;
+            }
+
+            $refusal = $this->admit($Socket);
+            if ($refusal === null) {
+               $admitted = true;
+
+               continue;
+            }
+
+            // ? Refused for a reason beyond its peer — the event loop, a
+            //   connection that could not be built, a worker-wide ceiling (which
+            //   the guard above would catch on the next accept as well): the
+            //   rest would be accepted only to be closed
+            if ($refusal !== 'peer' && $refusal !== 'blacklist' && $refusal !== 'ip') {
                break;
             }
          }
+      }
+      catch (Throwable $Throwable) {
+         self::$Selected = null;
+         throw $Throwable;
+      }
 
-         $Socket = $this->accept($accepts === 0);
-         if ($Socket === false) {
-            break;
-         }
+      self::$Selected = null;
 
-         $refusal = $this->admit($Socket);
-         if ($refusal === null) {
-            $admitted = true;
-
-            continue;
-         }
-
-         // ? Refused for a reason beyond its peer — the event loop, a
-         //   connection that could not be built, a worker-wide ceiling (which
-         //   the guard above would catch on the next accept as well): the
-         //   rest would be accepted only to be closed
-         if ($refusal !== 'peer' && $refusal !== 'blacklist' && $refusal !== 'ip') {
-            break;
-         }
+      // @ Only latch backlog saturation when at least one peer was admitted so
+      //   blacklisted or per-IP-capped floods cannot pin pressured mode at low
+      //   occupancy (H-HSC-16).
+      if ($admitted && $accepts >= static::ACCEPTS) {
+         self::$saturated = true;
+         self::$saturatedRecently = true;
       }
 
       // :
@@ -475,7 +853,9 @@ class Connections implements WPI\Connections
 
    /**
     * Admit one accepted socket: identify its peer, check it against the
-    * blacklist and the ceilings, register it and add it to the event loop.
+    * blacklist and the ceilings (reclaiming an eligible slot at worker
+    * capacity/headroom when the peer itself would be admitted), register it,
+    * add it to the event loop, and refresh pressure hysteresis.
     *
     * @param resource $Socket The accepted socket; closed when it is refused.
     *
@@ -528,8 +908,27 @@ class Connections implements WPI\Connections
 
       // ? Concurrency ceilings (audit F-2): shed when the global or this peer's
       //   per-IP limit is reached, bounding FD/memory under a connection flood.
-      //   Consulted once per accept; the per-request hot path is untouched.
+      //   When the worker ceiling is full, reclaim an eligible slot ONLY when
+      //   this peer is not already blocked by `maxConnectionsPerIP` or
+      //   `maxPendingHandshakes` (a refused peer must never evict a live slot).
       $refusal = self::classify($Connection->ip);
+      if ($refusal === 'capacity' || $refusal === 'headroom') {
+         if (
+            Server::$maxConnectionsPerIP > 0
+            && (self::$ipConnections[$Connection->ip] ?? 0) >= Server::$maxConnectionsPerIP
+         ) {
+            $refusal = 'ip';
+         }
+         else if (
+            $Connection->handshaking
+            && self::$pendingHandshakes >= max(1, Server::$maxPendingHandshakes)
+         ) {
+            $refusal = 'handshakes';
+         }
+         else if (self::reclaim()) {
+            $refusal = self::classify($Connection->ip);
+         }
+      }
       if ($refusal !== null) {
          self::$errors['connection']++;
          self::$refused[$refusal]++;
@@ -579,6 +978,12 @@ class Connections implements WPI\Connections
 
          return 'loop';
       }
+
+      // @ Refresh pressure hysteresis and ensure the 1 s sweep is armed (even
+      //   when `connectionIdleTimeout === 0`) only after the socket joins the
+      //   event loop so a loop-refused accept never latches pressured mode.
+      self::evaluate();
+      self::arm();
 
       // @ Worker recycling: a node whose dispatch is the connection counts
       //   each admitted one here (HTTP counts its requests instead)
