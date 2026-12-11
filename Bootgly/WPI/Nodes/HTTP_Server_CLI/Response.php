@@ -132,6 +132,12 @@ class Response extends Server\Response
    use Redactable;
 
 
+   /**
+    * Maximum deferred HTTP/1.x response body eligible for adaptive
+    * `Connection: close` under worker pressure (H-HSC-32; mirrors `Encoder_`).
+    */
+   private const int ADAPTIVE_CLOSE_MAX_BYTES = 3_072;
+
    // * Config
    /**
     * Default budget, in seconds, a deferred response may stay parked on the
@@ -2199,7 +2205,12 @@ class Response extends Server\Response
                   //   runs for a deferred response — close after this answer,
                   //   before a pipelined request is read.
                   $Snapshot = $Response->Request;
-                  $pressured = $Snapshot !== null && $Snapshot->stream === 0 && self::throttle();
+                  $pressured = $Snapshot !== null
+                     && $Snapshot->stream === 0
+                     && self::throttle()
+                     && $Response->stream === false
+                     && $Response->chunked === false
+                     && strlen($Response->Body->raw) < self::ADAPTIVE_CLOSE_MAX_BYTES;
                   $closing = $Snapshot !== null
                      && $Snapshot->stream === 0
                      && ($Snapshot->closeConnection || $pressured);
@@ -2369,9 +2380,15 @@ class Response extends Server\Response
                   if ($encoded === false) {
                      // @ Connection management, as the success path above
                      $Snapshot = $Response->Request;
+                     $pressured = $Snapshot !== null
+                        && $Snapshot->stream === 0
+                        && self::throttle()
+                        && $Errored->stream === false
+                        && $Errored->chunked === false
+                        && strlen($Errored->Body->raw) < self::ADAPTIVE_CLOSE_MAX_BYTES;
                      $closing = $Snapshot !== null
                         && $Snapshot->stream === 0
-                        && ($Snapshot->closeConnection || self::throttle());
+                        && ($Snapshot->closeConnection || $pressured);
                      if ($closing) {
                         self::close($Errored);
                      }

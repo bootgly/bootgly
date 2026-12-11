@@ -41,7 +41,6 @@ use function microtime;
 use function min;
 use function restore_error_handler;
 use function set_error_handler;
-use function stream_socket_enable_crypto;
 use function stream_socket_get_name;
 use function stream_socket_shutdown;
 use function strlen;
@@ -59,6 +58,7 @@ use Bootgly\API\Workables\Server as SAPI;
 use Bootgly\WPI;
 use Bootgly\WPI\Endpoints\Servers\Decoder;
 use Bootgly\WPI\Endpoints\Servers\Decoder\States;
+use Bootgly\WPI\Endpoints\Servers\Disconnecting;
 use Bootgly\WPI\Endpoints\Servers\Feeding;
 use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Endpoints\Servers\Packages as Server_Packages;
@@ -84,6 +84,18 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    private const int LINGER_BUDGET = 65_536;
    private const int LINGER_DEADLINE = 2;
+   /**
+    * Cumulative socket-write threshold (4 KiB) above which teardown and
+    * lingering consult kernel `SO_MEMINFO['wmem_queued']` so unread `SO_SNDBUF`
+    * bytes cannot become `FIN_WAIT_1`/`LAST_ACK`/`CLOSING` orphans (H-HSC-32).
+    * Active slow-WAN downloads that drain `>= WRITE_PROGRESS_QUANTUM` (16 KiB)
+    * during the 2 s linger window stay graceful when unpressured; stalled
+    * unpressured timeouts stay graceful up to `MAX_GRACEFUL_LINGER_TIMEOUTS`
+    * per `LINGER_TIMEOUT_WINDOW` s.
+    */
+   private const int LARGE_WRITE_THRESHOLD = 4_096;
+   private const int LINGER_TIMEOUT_WINDOW = 60;
+   private const int MAX_GRACEFUL_LINGER_TIMEOUTS = 4;
    /**
     * Gathered write: the responses one read carries for several pipelined
     * requests are held while the ordered writer is idle and leave in one
@@ -251,6 +263,23 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    //   early close (peer EOF, spent budget) leaves no timer behind.
    private int $lingerTimer = 0;
    private null|Scheduler $LingerEvent = null;
+   //   Monotonic start of the current lingering phase (0 when not lingering),
+   //   initial kernel `wmem_queued` snapshot at linger entry (-1 if unknown),
+   //   and cumulative socket-write latch (H-HSC-32): once a connection writes
+   //   >= `LARGE_WRITE_THRESHOLD` bytes cumulatively (single write, sequential
+   //   writes, pipelined burst, HTTP/2 stream, or file upload), `$largeWrite`
+   //   latches true so close/EOF/linger inspect kernel `SO_MEMINFO['wmem_queued']`
+   //   (costing 0 syscalls for connections that never write 4 KiB total).
+   /** @phpstan-ignore property.onlyWritten (read via Closure::bind from Connections) */
+   private int $lingeringSinceNS = 0;
+   private int $lingerQueued = -1;
+   private bool $largeWrite = false;
+   private int $writtenTotal = 0;
+   //   Worker-wide tumbling window of large-write linger timeouts without peer
+   //   EOF: protects unpressured slow WAN downloads while bounding sub-pressure
+   //   explicit `Connection: close` slow-read floods to `MAX_GRACEFUL_LINGER_TIMEOUTS`.
+   private static int $lingerTimeoutsWindow = 0;
+   private static int $lingerTimeouts = 0;
    //   No output owed: nothing queued, uploading, awaiting a write event or
    //   gathered.
    private bool $idle {
@@ -334,10 +363,20 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    //   widening `Connections`'s public API surface.
    /** @var null|Closure(): bool */
    private static null|Closure $Ceiling = null;
-   /** @var null|Closure(Connection, bool): void */
+   /** @var null|Closure(Connection, bool, bool): void */
    private static null|Closure $Enroll = null;
    /** @var null|Closure(Connection, bool): void */
    private static null|Closure $Drop = null;
+   /** @var null|Closure(Connection): true */
+   private static null|Closure $Sever = null;
+   /** @var null|Closure(Connection): true */
+   private static null|Closure $Spare = null;
+   /** @var null|Closure(Connection): void */
+   private static null|Closure $Detach = null;
+   /** @var null|Closure(Connection, bool): int */
+   private static null|Closure $Gauge = null;
+   /** @var null|Closure(): bool */
+   private static null|Closure $Throttle = null;
 
 
    public Connection $Connection;
@@ -543,13 +582,41 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       //   the requests pipelined behind it).
       if ($buffer === '' && $input === '') {
          // ? A half-closed peer still reads: owed output drains, then the
-         //   connection closes — never cut short by the peer's FIN.
-         if ($this->idle === false && @feof($Socket)) {
-            $this->peerClosed = true;
-            $this->closeAfterDrain = true;
-            $this->unwatch($Socket);
+         //   connection closes — never cut short by the peer's FIN. On non-
+         //   `Disconnecting` decoders (plain HTTP/1.x, `Decoder_Streaming` SSE,
+         //   `Decoder_Holding` deferred — keeping `Decoder_HTTP2` TLS encrypted
+         //   until `Decoder_HTTP2::disconnect()` emits `GOAWAY`), consult
+         //   `SO_MEMINFO` after `>= 4 KiB` written: a drained client (`< 4 KiB`)
+         //   closes in 0 ms via `spare()` without a duplicate syscall, while an
+         //   unread half-closer (`>= 4 KiB`) lingers without `EVENT_READ` instead
+         //   of leaving `LAST_ACK` orphans (H-HSC-32).
+         if (@feof($Socket)) {
+            if ($this->idle === false) {
+               $this->peerClosed = true;
+               $this->closeAfterDrain = true;
+               $this->unwatch($Socket);
 
-            return true;
+               return true;
+            }
+            if (
+               $this->largeWrite
+               && ($this->Decoder instanceof Disconnecting) === false
+            ) {
+               $queued = self::gauge($this->Connection, $this->Connection->encrypted);
+               if ($queued >= self::LARGE_WRITE_THRESHOLD) {
+                  $this->peerClosed = true;
+                  $this->unwatch($Socket);
+                  $this->linger();
+
+                  return true;
+               }
+               if ($queued >= 0) {
+                  Connections::$errors['read']++;
+                  self::spare($this->Connection);
+
+                  return true;
+               }
+            }
          }
 
          $failed = $this->fail($Socket, 'read');
@@ -1220,6 +1287,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                return $this->abort($Socket);
             }
 
+            if ($sent > 0 && $this->largeWrite === false && ($this->writtenTotal += $sent) >= self::LARGE_WRITE_THRESHOLD) {
+               $this->largeWrite = true;
+            }
             $this->account($sent);
             if ($sent === strlen($gather)) {
                $this->gathered = '';
@@ -1272,6 +1342,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          if ($sent === $available) {
             // ! Always-on: `expire()` activity signal (idle reaping).
             $this->Connection->writes++;
+            if ($this->largeWrite === false && ($this->writtenTotal += $sent) >= self::LARGE_WRITE_THRESHOLD) {
+               $this->largeWrite = true;
+            }
             if (Connections::$stats) {
                Connections::$writes++;
                Connections::$written += $sent;
@@ -1290,6 +1363,11 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             return $this->abort($Socket);
          }
          if ($sent > 0) {
+            // ! Latch `$largeWrite` BEFORE `defer()`/`abort()` so pending-budget
+            //   refusal after a multi-hundred-KiB short write never loses the latch (H-HSC-32).
+            if ($this->largeWrite === false && ($this->writtenTotal += $sent) >= self::LARGE_WRITE_THRESHOLD) {
+               $this->largeWrite = true;
+            }
             // ? Short write: the unsent suffix moves to EVENT_WRITE ownership.
             //   A refused suffix never reaches `pendingBuffer`, so release()
             //   cannot see that the wire stops inside this buffer.
@@ -1653,6 +1731,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
 
       $written = $sent;
+      if ($sent > 0 && $this->largeWrite === false && ($this->writtenTotal += $sent) >= self::LARGE_WRITE_THRESHOLD) {
+         $this->largeWrite = true;
+      }
       if ($sent < $length) {
          $wasPending = $this->pendingSince > 0;
          // ? A refused suffix never reaches `pendingBuffer`: record the cut
@@ -2033,6 +2114,15 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    protected function abort (&$Socket): false
    {
+      $abortive = $this->largeWrite
+         || $this->pendingBuffer !== ''
+         || ($this->writtenTotal + strlen($this->gathered)) >= self::LARGE_WRITE_THRESHOLD;
+      if ($abortive) {
+         // ? Skip flushing gathered bytes onto a socket that is about to `RST`.
+         $this->gathered = '';
+         $this->gathering = false;
+         $this->gatheredCount = 0;
+      }
       $this->release();
       $this->uploading = [];
       $this->stagedUploading = [];
@@ -2043,7 +2133,12 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $this->closeAfterDrain = false;
       $this->outputFailed = true;
       $this->reset($Socket);
-      $this->Connection->close();
+      if ($abortive) {
+         self::sever($this->Connection);
+      }
+      else {
+         $this->Connection->close();
+      }
 
       return false;
    }
@@ -2055,8 +2150,10 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $this->disarm();
 
       // ! End the lingering: its deadline timer has no connection left to close.
-      $wasLingering = $this->lingering > 0;
+      $wasLingering = $this->lingering > 0 || $this->lingeringSinceNS !== 0;
       $this->lingering = 0;
+      $this->lingeringSinceNS = 0;
+      $this->lingerQueued = -1;
       if ($wasLingering && isSet($this->Connection)) { // @phpstan-ignore isset.initializedProperty
          self::drop($this->Connection, true);
       }
@@ -2143,6 +2240,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $this->carryDeadline = 0;
       $this->ReclaimableDecoder = null;
       $this->reclaimIdle = false;
+      $this->largeWrite = false;
+      $this->writtenTotal = 0;
       $this->carried = false;
       $this->Buffers->release();
    }
@@ -2902,49 +3001,99 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
          return;
       }
-      // ? No event loop to linger on, a peer whose FIN was read, or a worker
-      //   already at its connection ceiling: send TLS `close_notify` (when
-      //   encrypted) and close at once so closing peers do not hold slots at
-      //   100% occupancy. Below the ceiling, keep full RFC 9112 §9.6 lingering
-      //   and register in `Connections::$Lingering` for O(1) Tier-1 reclaim.
-      if (isSet(Server::$Event) === false || $this->peerClosed || self::exceed()) {
-         if ($Connection->encrypted && is_resource($Socket)) {
-            try {
-               @stream_socket_enable_crypto($Socket, false);
-            }
-            catch (Throwable) {}
+      // ? Disarm any head-read deadline in `$Carrying` without clearing `$carry`
+      //   itself (`1.104-hold_release_on_lingering` pins that held carry bytes
+      //   stay undecoded on a lingering connection).
+      if ($this->carryStarted !== 0 || $this->carryDeadline !== 0) {
+         $this->carryStarted = 0;
+         $this->carryDeadline = 0;
+         self::drop($Connection, false);
+      }
+      // ? No event loop to linger on: send TLS `close_notify` (when encrypted)
+      //   and close gracefully (synthetic/unit-test non-loop fallback).
+      if (isSet(Server::$Event) === false) {
+         self::detach($Connection);
+         self::spare($Connection);
+
+         return;
+      }
+
+      // @ Inspect kernel `SO_SNDBUF` (`SO_MEMINFO['wmem_queued']`, H-HSC-32)
+      //   only when this connection has written `>= 4 KiB` cumulatively.
+      //   Detaching TLS first is safe because both branches below shut down the
+      //   write side immediately (and `Connection::close()` sets `$truncated`
+      //   when `$detached` is true so `Decoder_HTTP2::disconnect()` never writes
+      //   plaintext onto a detached stream).
+      $queued = -1;
+      $unacked = false;
+      if ($this->largeWrite) {
+         $queued = self::gauge($Connection, $Connection->encrypted);
+         $unacked = $queued >= self::LARGE_WRITE_THRESHOLD;
+      }
+
+      // ? No material unacked bytes in `SO_SNDBUF` and peer already sent FIN or
+      //   worker is at ceiling: close at once without occupying a linger slot.
+      if ($unacked === false && ($this->peerClosed || self::exceed())) {
+         self::detach($Connection);
+         if ($queued >= 0) {
+            self::spare($Connection);
          }
-         $Connection->close();
+         else {
+            $Connection->close();
+         }
 
          return;
       }
 
       // @ Bounded in bytes and in time: a slow sender cannot hold the slot.
       $this->lingering = self::LINGER_BUDGET;
-      self::enroll($Connection, true);
+      $this->lingeringSinceNS = (int) hrtime(true);
+      $this->lingerQueued = $queued;
+      self::enroll($Connection, true, $unacked);
       // ! Nothing more is written: pending work attached to the connection (a
-      //   parked deferral) ends now, as on a close — not when the peer leaves.
+      //   parked deferral) and independent Disconnecting protocol sessions
+      //   (WS Session, HTTP/1.1 SSE — excluding `Decoder_HTTP2`, which shares
+      //   `$this->Decoder` and must not write onto a detached TLS stream) end
+      //   now, as on a close — not when the peer leaves.
       try {
          Ownership::close($Connection);
       }
       catch (Throwable) {}
-      try {
-         if ($Connection->encrypted) {
-            // @ `close_notify`; the stream reads raw bytes from here on.
-            @stream_socket_enable_crypto($Socket, false);
+      $Decoded = $this->decoded;
+      if ($Decoded instanceof Disconnecting && $Decoded !== $this->Decoder) {
+         $this->decoded = null;
+         try {
+            $Decoded->disconnect();
          }
+         catch (Throwable) {}
+      }
+      // ? A teardown hook above may have closed the connection re-entrantly.
+      if ($Connection->status > Connections::STATUS_ESTABLISHED) {
+         return;
+      }
+      try {
+         // @ `close_notify`; the stream reads raw bytes from here on (no-op if
+         //   `gauge()` already detached it above).
+         self::detach($Connection);
          if (@stream_socket_shutdown($Socket, STREAM_SHUT_WR) === false) {
             throw new RuntimeException('Write side shutdown failed.');
          }
 
          $Event = Server::$Event;
-         // ! A close queued behind owed output dropped the read watcher
-         //   while it drained (`reject()`); idempotent otherwise.
-         $Event->add($Socket, $Event::EVENT_READ, $Connection);
+         // ! A half-closed peer is already at EOF, so adding `EVENT_READ` would
+         //   level-trigger continuously; keep only the deadline timer (`retire()`).
+         if ($this->peerClosed) {
+            $this->unwatch($Socket);
+         }
+         else {
+            // ! A close queued behind owed output dropped the read watcher
+            //   while it drained (`reject()`); idempotent otherwise.
+            $Event->add($Socket, $Event::EVENT_READ, $Connection);
+         }
          $this->lingerTimer = $Event->defer(
             (int) hrtime(true) + self::LINGER_DEADLINE * 1_000_000_000,
             static function () use ($Connection): void {
-               $Connection->close();
+               self::retire($Connection);
             }
          );
          $this->LingerEvent = $Event;
@@ -2995,15 +3144,46 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
          return true;
       }
-      // ? Peer EOF or a dead socket — the lingering is over.
-      if ($buffer === false || ($buffer === '' && feof($Socket))) {
+      // ? Peer read error — stop lingering; `Connection::close()` purges any
+      //   remaining unacked `SO_SNDBUF` bytes via `SO_LINGER {1, 0}` (`RST`).
+      if ($buffer === false) {
+         $this->lingering = 0;
+         $this->Connection->close();
+
+         return true;
+      }
+      // ? Peer EOF (`SHUT_WR` or full close): if `>= 4 KiB` are still unacked
+      //   in kernel `SO_SNDBUF` (confirmed via `SO_MEMINFO`), keep the socket
+      //   bounded in `$SlowLingering` (unwatching `EVENT_READ`) until `retire()`
+      //   or `reclaim()` so a peer sending `SHUT_WR` immediately after
+      //   `Connection: close` cannot create unbounded `TCP_CLOSING` (`0x0B`)
+      //   orphans (H-HSC-32). When `SO_MEMINFO` is absent (`$queued < 0`), close
+      //   immediately so drained non-Linux clients never wait 2 s.
+      if ($buffer === '' && feof($Socket)) {
+         if ($this->largeWrite) {
+            $queued = self::gauge($this->Connection, false);
+            if ($queued >= self::LARGE_WRITE_THRESHOLD) {
+               $this->peerClosed = true;
+               $this->unwatch($Socket);
+
+               return true;
+            }
+            if ($queued >= 0) {
+               $this->lingering = 0;
+               self::spare($this->Connection);
+
+               return true;
+            }
+         }
+
          $this->lingering = 0;
          $this->Connection->close();
 
          return true;
       }
 
-      // ? Budget spent — stop reading on the peer's behalf.
+      // ? Budget spent — stop reading on the peer's behalf; `Connection::close()`
+      //   automatically `RST`s if `>= 4 KiB` remain unacked in `SO_SNDBUF`.
       if ($this->lingering > 0) {
          $this->lingering -= strlen($buffer);
          if ($this->lingering <= 0) {
@@ -3028,17 +3208,17 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       return (self::$Ceiling)();
    }
    /** Register a connection in `Connections`'s lingering or carry-head tracking sets. */
-   private static function enroll (Connection $Connection, bool $linger): void
+   private static function enroll (Connection $Connection, bool $linger, bool $slow = false): void
    {
       self::$Enroll ??= Closure::bind(
-         static function (Connection $Connection, bool $linger): void {
-            Connections::enroll($Connection, $linger);
+         static function (Connection $Connection, bool $linger, bool $slow): void {
+            Connections::enroll($Connection, $linger, $slow);
          },
          null,
          Connections::class
       );
 
-      (self::$Enroll)($Connection, $linger);
+      (self::$Enroll)($Connection, $linger, $slow);
    }
    /** Remove a connection from `Connections`'s lingering or carry-head tracking sets. */
    private static function drop (Connection $Connection, bool $linger): void
@@ -3052,5 +3232,161 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       );
 
       (self::$Drop)($Connection, $linger);
+   }
+   /** End a lingering close whose peer did not send EOF within `LINGER_DEADLINE` (H-HSC-32). */
+   private static function retire (Connection $Connection): void
+   {
+      if ($Connection->status > Connections::STATUS_ESTABLISHED) {
+         return;
+      }
+
+      // ! Clear (and cancel if invoked directly before expiry) the timer slot
+      //   so a renewal never leaks an orphaned timer handle on the selector.
+      if ($Connection->lingerTimer !== 0 && $Connection->LingerEvent !== null) {
+         try {
+            $Connection->LingerEvent->cancel($Connection->lingerTimer);
+         }
+         catch (Throwable) {}
+      }
+      $Connection->lingerTimer = 0;
+      $Connection->LingerEvent = null;
+
+      if ($Connection->largeWrite === false) {
+         $Connection->close();
+
+         return;
+      }
+
+      // ? Check exact unacked kernel `SO_SNDBUF` bytes (TLS already detached in
+      //   `linger()`): when drained (`< 4 KiB`) or kernel inspection is unavailable
+      //   (non-Linux / no `ext-sockets`, `$queued < 0`), close gracefully without
+      //   charging the stalled-timeout cap or sending an abortive `RST`.
+      $queued = self::gauge($Connection, false);
+      if ($queued < self::LARGE_WRITE_THRESHOLD) {
+         self::spare($Connection);
+
+         return;
+      }
+
+      // ? Hard wall-time cap (`Server::$maxWriteWallTime`, bounded to `[2, 3600]` s)
+      //   for continuously trickling lingers: once exceeded while `>= 4 KiB` stay
+      //   unacked, abort directly (`RST`, 0 orphans) rather than spending a graceful
+      //   stalled-timeout slot.
+      $nowNS = (int) hrtime(true);
+      $wallSeconds = min(max(self::LINGER_DEADLINE, Server::$maxWriteWallTime), 3_600);
+      $maxWallNS = $wallSeconds * 1_000_000_000;
+      $elapsedNS = $Connection->lingeringSinceNS > 0
+         ? ($nowNS - $Connection->lingeringSinceNS)
+         : 0;
+      if ($elapsedNS >= $maxWallNS) {
+         self::sever($Connection);
+
+         return;
+      }
+
+      // ? Unpressured slow-WAN peer making genuine TCP drain progress (`>= 16 KiB`
+      //   since the previous slice): keep the FD tracked in userspace (`$SlowLingering`,
+      //   preserving original `$lingeringSinceNS` so Tier 1b can reclaim immediately
+      //   under pressure/ceiling) and re-arm `lingerTimer` — never call `spare()`
+      //   while `>= 4 KiB` remain unacked (which would hand an untracked `FIN_WAIT_1`
+      //   orphan to the kernel).
+      if (
+         $Connection->lingerQueued >= 0
+         && ($Connection->lingerQueued - $queued) >= self::WRITE_PROGRESS_QUANTUM
+         && self::throttle() === false
+         && isSet(Server::$Event)
+      ) {
+         $Connection->lingerQueued = $queued;
+         $Connection->used = time();
+         $Event = Server::$Event;
+         try {
+            $Connection->lingerTimer = $Event->defer(
+               $nowNS + self::LINGER_DEADLINE * 1_000_000_000,
+               static function () use ($Connection): void {
+                  self::retire($Connection);
+               }
+            );
+            $Connection->LingerEvent = $Event;
+         }
+         catch (Throwable) {
+            self::sever($Connection);
+         }
+
+         return;
+      }
+
+      $now = time();
+      if ($now - self::$lingerTimeoutsWindow >= self::LINGER_TIMEOUT_WINDOW) {
+         self::$lingerTimeoutsWindow = $now;
+         self::$lingerTimeouts = 0;
+      }
+      self::$lingerTimeouts++;
+
+      if (
+         self::throttle() === false
+         && self::$lingerTimeouts <= self::MAX_GRACEFUL_LINGER_TIMEOUTS
+      ) {
+         self::spare($Connection);
+      }
+      else {
+         self::sever($Connection);
+      }
+   }
+   /** Abortively close `$Connection` via `Connection::sever()` (`SO_LINGER {1, 0}`). */
+   private static function sever (Connection $Connection): void
+   {
+      self::$Sever ??= Closure::bind(
+         static fn (Connection $Connection): true => $Connection->sever(),
+         null,
+         Connection::class
+      );
+
+      (self::$Sever)($Connection);
+   }
+   /** Gracefully close `$Connection` via `Connection::spare()` (`FIN`). */
+   private static function spare (Connection $Connection): void
+   {
+      self::$Spare ??= Closure::bind(
+         static fn (Connection $Connection): true => $Connection->spare(),
+         null,
+         Connection::class
+      );
+
+      (self::$Spare)($Connection);
+   }
+   /** Detach TLS crypto on `$Connection` once via `Connection::detach()`. */
+   private static function detach (Connection $Connection): void
+   {
+      self::$Detach ??= Closure::bind(
+         static function (Connection $Connection): void {
+            $Connection->detach();
+         },
+         null,
+         Connection::class
+      );
+
+      (self::$Detach)($Connection);
+   }
+   /** Query kernel `SO_MEMINFO['wmem_queued']` via `Connection::gauge()`. */
+   private static function gauge (Connection $Connection, bool $detachTLS): int
+   {
+      self::$Gauge ??= Closure::bind(
+         static fn (Connection $Connection, bool $detachTLS): int => Connection::gauge($Connection, $detachTLS),
+         null,
+         Connection::class
+      );
+
+      return (self::$Gauge)($Connection, $detachTLS);
+   }
+   /** Whether `Connections` currently has worker connection pressure latched. */
+   private static function throttle (): bool
+   {
+      self::$Throttle ??= Closure::bind(
+         static fn (): bool => Connections::$pressured,
+         null,
+         Connections::class
+      );
+
+      return (self::$Throttle)();
    }
 }

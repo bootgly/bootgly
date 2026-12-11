@@ -273,5 +273,9 @@ return new Suite(
       // # 1.4.16: H-HSC-18 — Decoder_HTTP2 handshake/zero-stream idle deadlines,
       //   Tier 2(d) reclaimability, and idle control/CONTINUATION flood caps
       '1.137-http2_handshake_and_idle_hardening',
+      // # 1.4.17: H-HSC-32 — Slow-read FIN_WAIT_1/LAST_ACK orphan mitigation:
+      //   large-write adaptive close suppression, burst/half-close lingering,
+      //   and SO_LINGER RST on plain TCP and active TLS streams
+      '1.138-slow_read_orphan_mitigation',
    ]
 );
