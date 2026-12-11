@@ -16,6 +16,9 @@
   pins one release and the documentation describes the latest: when they disagree, the pinned source wins.
 - **RECOMMEND** — Split multi-step work into steps you can verify one by one (config → migration →
   model → routes → tests); a step is done when its checks pass.
+- **SHOULD** — Whenever a plan exists, create a tracking artifact (or a dedicated tracking file when
+  the harness has no artifacts) split into Phases, keep it updated as work advances, and mark a
+  Phase `✅` only after it is done and verified.
 
 ## Operating the kit
 
