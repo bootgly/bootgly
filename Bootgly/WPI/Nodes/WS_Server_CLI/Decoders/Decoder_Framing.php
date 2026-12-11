@@ -72,6 +72,10 @@ class Decoder_Framing extends Decoders
    //   so pipelined frames decode in O(n) without `substr($input, $offset)`.
    private static int $pipelineOffset = 0;
    private static bool $bound = false;
+   //   Wall second captured once on the opening frame of each transport read so
+   //   non-blocking pipelined frames 1..N reuse it without calling `time()` per
+   //   frame (assuming synchronous handlers complete within one read turn).
+   private static int $readNow = 0;
    /** @var null|Closure(TCP_Packages, Decoder): void */
    private static null|Closure $MarkOffset = null;
    /**
@@ -118,19 +122,20 @@ class Decoder_Framing extends Decoders
          $Package->consumed = $size - self::$pipelineOffset;
          return States::Incomplete;
       }
-      $now = time();
-
       // @ Zero-copy cursor on pipelined re-entry (`$startOffset > 0`): frame 0
-      //   already emptied `$Session->carry`, so frames 1..N decode straight
-      //   out of `$buffer` without O(n²) `substr()` tail copies (H-WS-8).
+      //   already emptied `$Session->carry` and stamped `self::$readNow`, so
+      //   frames 1..N decode straight out of `$buffer` without `substr()` or
+      //   per-frame `time()` calls (H-WS-8).
       $startOffset = self::$pipelineOffset;
       if ($startOffset > 0) {
+         $now = self::$readNow ?: (self::$readNow = time());
          $carryBefore = 0;
          $data = $buffer;
          $dataLength = $size;
          $offset = $startOffset;
       }
       else {
+         $now = self::$readNow = time();
          // @ Prepend carried partial-frame bytes from a previous read.
          $carryBefore = strlen($Session->carry);
          $data = $carryBefore === 0 ? $buffer : "{$Session->carry}{$buffer}";
@@ -143,6 +148,42 @@ class Decoder_Framing extends Decoders
       //   its read crashed PHP 8.5's tracing JIT.
       $limit = $Session->frameLimit;
 
+      // ? Single-frame non-empty FIN data fast path (common echo/API traffic):
+      //   skips `$pongs` array setup, reassembly write+clear, `WeakMap` lookup,
+      //   and `UTF8::validate()` framing loop (direct C PCRE `//u` check is
+      //   exact for complete unfragmented UTF-8 messages).
+      $Frame = Frame::decode($data, $offset, $limit);
+      if (
+         $Frame !== null
+         && $Frame->error === 0
+         && $Frame->fin
+         && $Frame->masked
+         && ($Frame->rsv1 | $Frame->rsv2 | $Frame->rsv3) === 0
+         && ($Frame->opcode === WS::OPCODE_TEXT || $Frame->opcode === WS::OPCODE_BINARY)
+         && $Session->reassemblyOpcode === 0
+         && $Frame->payload !== ''
+      ) {
+         $payload = $Frame->payload;
+         if (strlen($payload) > $Session->messageLimit) {
+            return $this->fail($Package, $Session, 1009);
+         }
+         if ($Frame->opcode === WS::OPCODE_TEXT && preg_match('//u', $payload) !== 1) {
+            return $this->fail($Package, $Session, 1007);
+         }
+         $Session->lastActivity = $now;
+         $Session->Message = new Message($Frame->opcode, $payload);
+         if ($Session->Buffers->retained !== 0 || $Session->deadline !== 0) {
+            $Session->hold(0, 0);
+         }
+
+         $nextOffset = $offset + $Frame->consumed;
+         if ($startOffset === 0 && $nextOffset < $dataLength) {
+            self::mark($Package, $this);
+         }
+         $Package->consumed = $nextOffset - $startOffset - $carryBefore;
+         return States::Complete;
+      }
+
       // @ Control/fragment offset loop: consumes consecutive PING/PONG frames
       //   and non-FIN data fragments inside one `decode()` call so a 64 KiB
       //   burst never triggers O(n²) tail copies in `Packages::reading()`.
@@ -151,9 +192,15 @@ class Decoder_Framing extends Decoders
       $coalescedPong = null;
       $processed = false;
       $active = false;
+      $first = true;
 
       while ($offset < $dataLength) {
-         $Frame = Frame::decode($data, $offset, $limit);
+         if ($first) {
+            $first = false;
+         }
+         else {
+            $Frame = Frame::decode($data, $offset, $limit);
+         }
 
          // ? Partial frame — flush any PONGs from earlier frames in this read,
          //   then carry the remaining suffix and wait. Never refresh liveness
