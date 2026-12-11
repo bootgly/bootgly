@@ -28,6 +28,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Holding;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\SSE;
@@ -38,11 +39,12 @@ use Bootgly\WPI\Nodes\WS_Server_CLI\Session as WSSession;
 
 
 /**
- * H-HSC-32 — Slow-read `FIN_WAIT_1`/`LAST_ACK`/`TCP_CLOSING` kernel socket-buffer
- * orphan mitigation (kernel-exact `SO_MEMINFO['wmem_queued']` + centralized close guard):
- * (A) Positive orphan control + adaptive `Connection: close` suppression on
- *     `>= 3 KiB` / chunked / streamed responses (`Encoder_` and deferred
- *     `Response::loop()` success + small/large error paths);
+ * H-HSC-32 / H-HSC-33 — Slow-read `FIN_WAIT_1`/`LAST_ACK`/`TCP_CLOSING` kernel
+ * socket-buffer orphan mitigation + pressured buffered adaptive close:
+ * (A) Positive orphan control + adaptive `Connection: close` on buffered HTTP/1.x
+ *     responses & `HEAD` on streamed routes when `SO_MEMINFO` is available
+ *     (falling back to `< 3 KiB` when unavailable), live `/proc/net/tcp` 0-orphan
+ *     end-to-end check, and chunked/streamed `GET` suppression;
  * (B) Cumulative `4 KiB` `$largeWrite` latch blocking sequential stuffing,
  *     `15 KiB` & partial-drain-to-`< 16 KiB` bypasses, `$writtenTotal + $gathered`
  *     cumulative bypass, `Packages::upload()`, and fast-lane `defer() === false`;
@@ -50,9 +52,10 @@ use Bootgly\WPI\Nodes\WS_Server_CLI\Session as WSSession;
  *     (`LAST_ACK`), post-linger `SHUT_WR` (`TCP_CLOSING`), `discard()` drain/budget
  *     (zero `$SlowLingering` leak), progress-based `retire()` (`>= 16 KiB` drained
  *     spares slow-WAN; stalled capped at 4/60s), and ceiling `linger()`;
- * (D) Separate O(1) `$Lingering`/`$SlowLingering` (250 ms grace + 50% overflow),
- *     centralized `Connection::close()` across `inspect()`/`expire()`/`reclaim()`/`retain()`,
- *     `SSE::close()` and `HTTP_Server_CLI::shed()` preserving in-flight 32 KiB writes;
+ * (D) Separate O(1) `$Lingering`/`$SlowLingering` (250 ms grace, 50 ms WAN-RTT
+ *     overflow floor at 50–85%, immediate > 85%), centralized `Connection::close()`
+ *     across `inspect()`/`expire()`/`reclaim()`/`retain()`, `SSE::close()` and
+ *     `HTTP_Server_CLI::shed()` preserving in-flight 32 KiB writes;
  * (E) Active TLSv1.2/1.3 small-`SO_RCVBUF` `linger()->retire()` RST (0 orphans),
  *     drained TLS immediate close, HTTP/2 TLS zero plaintext `$outbox`/`GOAWAY` leak,
  *     and `Connection::wipe()` reset;
@@ -120,6 +123,10 @@ return new Test(
       $savedSaturatedRecently = $getStatic(Connections::class, 'saturatedRecently');
       $savedConnPressured = $getStatic(Connections::class, 'pressured');
       $savedEncPressured = $getStatic(Encoder_::class, 'pressured');
+      $savedEncMeminfo = $getStatic(Encoder_::class, 'meminfo');
+      $savedEncBound = $getStatic(Encoder_::class, 'bound');
+      $savedResMeminfo = $getStatic(Response::class, 'meminfo');
+      $savedResBound = $getStatic(Response::class, 'pressureBound');
 
       $Listener = null;
       $Sockets = [];
@@ -266,22 +273,31 @@ return new Test(
             ->expect($controlPassed)
             ->to->be(true)->assert();
 
-         // # (A1–A6) Adaptive Connection: close suppression on >= 3 KiB / cached / chunked / streamed
+         // # (A1–A6) Adaptive Connection: close on buffered & HEAD routes (H-HSC-33)
+         //   with SO_MEMINFO fallback (< 3 KiB) and live 0-orphan slow-read verification
          $Router = new Router;
          $smallBoundary = str_repeat('a', 3_071);
          $largeBoundary = str_repeat('b', 4_000);
+         $rangePayload = str_repeat('R', 8_192);
          $bigPayload = str_repeat('A', 20_000);
+         $slowReadPayload = str_repeat('M', 307_200);
          $bigErrorPayload = str_repeat('E', 5_000);
          $cacheRuns = 0;
-         SAPI::$Handler = static function (Request $Request, Response $Response) use ($Router, $smallBoundary, $largeBoundary, $bigPayload, $bigErrorPayload, &$cacheRuns) {
+         SAPI::$Handler = static function (Request $Request, Response $Response) use ($Router, $smallBoundary, $largeBoundary, $rangePayload, $bigPayload, $slowReadPayload, $bigErrorPayload, &$cacheRuns) {
             yield $Router->route('/small', static function (Request $Req, Response $Res) use ($smallBoundary) {
                return $Res->Plaintext->send($smallBoundary);
             }, 'GET');
             yield $Router->route('/boundary-4k', static function (Request $Req, Response $Res) use ($largeBoundary) {
                return $Res->Plaintext->send($largeBoundary);
             }, 'GET');
+            yield $Router->route('/range-8k', static function (Request $Req, Response $Res) use ($rangePayload) {
+               return $Res->Plaintext->send($rangePayload);
+            }, 'GET');
             yield $Router->route('/large', static function (Request $Req, Response $Res) use ($bigPayload) {
                return $Res->Plaintext->send($bigPayload);
+            }, 'GET');
+            yield $Router->route('/slow-300k', static function (Request $Req, Response $Res) use ($slowReadPayload) {
+               return $Res->Plaintext->send($slowReadPayload);
             }, 'GET');
             yield $Router->route('/cached-large', static function (Request $Req, Response $Res) use ($bigPayload, &$cacheRuns) {
                $cacheRuns++;
@@ -296,7 +312,7 @@ return new Test(
             yield $Router->route('/streamed', static function (Request $Req, Response $Res) {
                $Res->stream = true;
                return $Res->send('stream-head');
-            }, 'GET');
+            }, ['GET', 'HEAD']);
             yield $Router->route('/deferred-small', static function (Request $Req, Response $Res) {
                return $Res->defer(static function (Response $D): void {
                   $D(code: 200, body: 'deferred-ok');
@@ -337,7 +353,8 @@ return new Test(
          $ConnA1->close();
          fclose($cA1);
 
-         // (A2) 4,000 B (>= 3 KiB boundary, < old 16 KiB) & cached 20 KiB route under pressure -> adaptive close suppressed
+         // (A2) 4,000 B & cached 20 KiB buffered routes under pressure -> adaptive Connection: close fires (H-HSC-33)
+         //      while chunked/streamed remain suppressed (A3) and H-HSC-32 $SlowLingering+SO_MEMINFO prevents orphans
          [$cA2, , $ConnA2] = $pair();
          $setStatic(Encoder_::class, 'pressured', true);
          $setStatic(Connections::class, 'pressured', true);
@@ -345,15 +362,15 @@ return new Test(
          HTTP_Server_CLI::$Decoder->decode($ConnA2, $reqBound, strlen($reqBound));
          $len = null;
          $wireBound = Encoder_::encode($ConnA2, $len);
-         $boundSuppressed = $getStatic(Encoder_::class, 'pressured') === true
-            && str_contains($wireBound, "Connection: close\r\n") === false
-            && $ConnA2->closeAfterWrite === false
+         $boundCloses = $getStatic(Encoder_::class, 'pressured') === true
+            && str_contains($wireBound, "Connection: close\r\n") === true
+            && $ConnA2->closeAfterWrite === true
             && strlen($wireBound) > 4_000;
          $ConnA2->close();
          fclose($cA2);
 
          // Warm /cached-large unpressured, then request under pressure:
-         // replay() bypasses cache under pressure, handler serves 20 KiB without Connection: close
+         // replay() bypasses cache under pressure, handler serves 20 KiB with Connection: close
          Cache::flush();
          $cacheRuns = 0;
          [$cA2c1, , $ConnA2c1] = $pair();
@@ -380,22 +397,134 @@ return new Test(
          $ConnA2c2->close();
          fclose($cA2c2);
 
-         yield new Assertion(description: 'A2: adaptive Connection: close is suppressed on 4,000 B (>= 3 KiB) and cached >= 3 KiB routes under pressure')
+         // Non-SO_MEMINFO fallback (R1-H1): when $meminfo === false, >= 3 KiB buffered suppresses adaptive close
+         [$cA2nf, , $ConnA2nf] = $pair();
+         $setStatic(Encoder_::class, 'pressured', true);
+         $setStatic(Connections::class, 'pressured', true);
+         $prevEncMem = $getStatic(Encoder_::class, 'meminfo');
+         $setStatic(Encoder_::class, 'meminfo', false);
+         HTTP_Server_CLI::$Request = new Request;
+         HTTP_Server_CLI::$Request->decode($ConnA2nf, $reqBound, strlen($reqBound));
+         HTTP_Server_CLI::$Response = new Response;
+         $len = null;
+         $wireNoMem = Encoder_::encode($ConnA2nf, $len);
+         $noMemSuppressed = $getStatic(Encoder_::class, 'pressured') === true
+            && strlen($wireNoMem) > 4_000
+            && str_contains($wireNoMem, "Connection: close\r\n") === false
+            && $ConnA2nf->closeAfterWrite === false;
+         $setStatic(Encoder_::class, 'meminfo', $prevEncMem);
+         $ConnA2nf->close();
+         fclose($cA2nf);
+
+         // HEAD on streamed route under pressure (R1-M4): sends headers only -> adaptive close fires
+         [$cA2hd, , $ConnA2hd] = $pair();
+         $setStatic(Encoder_::class, 'pressured', true);
+         $setStatic(Connections::class, 'pressured', true);
+         $reqHeadStream = "HEAD /streamed HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+         HTTP_Server_CLI::$Request = new Request;
+         HTTP_Server_CLI::$Request->decode($ConnA2hd, $reqHeadStream, strlen($reqHeadStream));
+         HTTP_Server_CLI::$Response = new Response;
+         $len = null;
+         $wireHeadStream = Encoder_::encode($ConnA2hd, $len);
+         $headStreamCloses = $getStatic(Encoder_::class, 'pressured') === true
+            && str_starts_with($wireHeadStream, 'HTTP/1.1 200')
+            && HTTP_Server_CLI::$Response->cacheable === false
+            && str_contains($wireHeadStream, 'stream-head') === false
+            && str_contains($wireHeadStream, "Connection: close\r\n") === true
+            && $ConnA2hd->closeAfterWrite === true;
+         $ConnA2hd->close();
+         fclose($cA2hd);
+
+         // End-to-end pressured slow-read on 8 KiB & 300 KiB buffered routes via reading() -> linger()/retire() -> 0 orphans (R1-H4, R2-M2)
+         $RetireMethod = new ReflectionMethod(TCPPackages::class, 'retire');
+         $prevEncoder = TCP_Server_CLI::$Encoder;
+         TCP_Server_CLI::$Encoder = new Encoder_;
+         $setStatic(Encoder_::class, 'pressured', true);
+         $setStatic(Connections::class, 'pressured', true);
+
+         [$cA2r8, $sA2r8, $ConnA2r8] = $pair(smallRcvBuf: true);
+         fwrite($cA2r8, "GET /range-8k HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+         $waitReadable($sA2r8);
+         $ConnA2r8->reading($sA2r8);
+         $e2e8kArmed = $getProp($ConnA2r8, TCPPackages::class, 'largeWrite') === true
+            && (
+               (
+                  $ConnA2r8->lingering > 0
+                  && (
+                     defined('SO_MEMINFO') === false
+                     || isSet($getStatic(Connections::class, 'SlowLingering')[spl_object_id($ConnA2r8)])
+                  )
+               )
+               || $ConnA2r8->closeAfterDrain === true
+            );
+         if ($ConnA2r8->lingering > 0) {
+            $RetireMethod->invoke(null, $ConnA2r8);
+         }
+         else if ($ConnA2r8->status <= Connections::STATUS_ESTABLISHED) {
+            $ConnA2r8->close();
+         }
+         usleep(30_000);
+         $e2e8kZeroOrphans = $e2e8kArmed
+            && $ConnA2r8->status === Connections::STATUS_CLOSED
+            && $getStatic(Connections::class, 'SlowLingering') === []
+            && $countOrphans($port) === 0;
+         fclose($cA2r8);
+
+         [$cA2r300, $sA2r300, $ConnA2r300] = $pair(smallRcvBuf: true);
+         $setStatic(Encoder_::class, 'pressured', true);
+         $setStatic(Connections::class, 'pressured', true);
+         fwrite($cA2r300, "GET /slow-300k HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+         $waitReadable($sA2r300);
+         $ConnA2r300->reading($sA2r300);
+         $e2e300kArmed = $getProp($ConnA2r300, TCPPackages::class, 'largeWrite') === true
+            && (
+               (
+                  $ConnA2r300->lingering > 0
+                  && (
+                     defined('SO_MEMINFO') === false
+                     || isSet($getStatic(Connections::class, 'SlowLingering')[spl_object_id($ConnA2r300)])
+                  )
+               )
+               || $ConnA2r300->closeAfterDrain === true
+            );
+         if ($ConnA2r300->lingering > 0) {
+            $RetireMethod->invoke(null, $ConnA2r300);
+         }
+         else if ($ConnA2r300->status <= Connections::STATUS_ESTABLISHED) {
+            $ConnA2r300->close();
+         }
+         usleep(30_000);
+         $e2e300kZeroOrphans = $e2e300kArmed
+            && $ConnA2r300->status === Connections::STATUS_CLOSED
+            && $getStatic(Connections::class, 'SlowLingering') === []
+            && $countOrphans($port) === 0;
+         fclose($cA2r300);
+         TCP_Server_CLI::$Encoder = $prevEncoder;
+
+         yield new Assertion(description: 'A2: adaptive close fires on buffered/cached/HEAD routes (H-HSC-33), suppresses on non-SO_MEMINFO fallback, and leaves 0 Linux orphans on pressured 8 KiB / 300 KiB slow-reads')
             ->expect([
-               'boundary_4k_suppressed' => $boundSuppressed,
+               'boundary_4k_closes' => $boundCloses,
                'cache_populated' => Cache::$entries !== [],
                'cache_bypassed_under_pressure' => $cacheRuns === 2,
                'cache_wire_large' => strlen($wireCacheWarm) > 20_000 && strlen($wireCachePressured) > 20_000,
-               'cache_no_close_header' => str_contains($wireCachePressured, "Connection: close\r\n") === false,
-               'cache_no_close_flag' => $ConnA2c2->closeAfterWrite === false,
+               'cache_close_header' => str_contains($wireCachePressured, "Connection: close\r\n") === true,
+               'cache_close_flag' => $ConnA2c2->closeAfterWrite === true,
+               'non_meminfo_suppressed' => $noMemSuppressed,
+               'head_stream_closes' => $headStreamCloses,
+               'e2e_8k_zero_orphans' => $e2e8kZeroOrphans,
+               'e2e_300k_zero_orphans' => $e2e300kZeroOrphans,
             ])
             ->to->be([
-               'boundary_4k_suppressed' => true,
+               'boundary_4k_closes' => true,
                'cache_populated' => true,
                'cache_bypassed_under_pressure' => true,
                'cache_wire_large' => true,
-               'cache_no_close_header' => true,
-               'cache_no_close_flag' => true,
+               'cache_close_header' => true,
+               'cache_close_flag' => true,
+               'non_meminfo_suppressed' => true,
+               'head_stream_closes' => true,
+               'e2e_8k_zero_orphans' => true,
+               'e2e_300k_zero_orphans' => true,
             ])->assert();
 
          // (A3) Chunked and streamed responses under pressure -> adaptive close suppressed
@@ -446,7 +575,7 @@ return new Test(
             ->expect($explicitCloseHonored)
             ->to->be(true)->assert();
 
-         // (A5–A6) Deferred Response::loop(): small success & error close; large success & error stay alive
+         // (A5–A6) Deferred Response::loop(): buffered success & error replies close under pressure (with non-SO_MEMINFO fallback)
          $DefMiddlewares = new Middlewares;
          $DefMiddlewares->prepend(new class implements Recovering {
             public function process (object $Request, object $Response, Closure $Next): object
@@ -487,7 +616,7 @@ return new Test(
          Encoder_::encode($ConnA5l, $len);
          $waitReadable($cA5l);
          $outDefLarge = (string) fread($cA5l, 4096);
-         $largeDefNotClosing = $ConnA5l->closeAfterDrain === false && $ConnA5l->lingering === 0;
+         $largeDefClosing = $ConnA5l->closeAfterDrain === true || $ConnA5l->lingering > 0 || $ConnA5l->status > Connections::STATUS_ESTABLISHED;
          $ConnA5l->close();
          fclose($cA5l);
 
@@ -516,22 +645,64 @@ return new Test(
          Encoder_::encode($ConnA6l, $len);
          $waitReadable($cA6l);
          $outDefErrL = (string) fread($cA6l, 4096);
-         $largeDefErrNotClosing = $ConnA6l->closeAfterDrain === false && $ConnA6l->lingering === 0;
+         $largeDefErrClosing = $ConnA6l->closeAfterDrain === true || $ConnA6l->lingering > 0 || $ConnA6l->status > Connections::STATUS_ESTABLISHED;
          $ConnA6l->close();
          fclose($cA6l);
 
-         yield new Assertion(description: 'A5-A6: deferred Response::loop() closes small success & error replies under pressure and suppresses close on >= 3 KiB success & error')
+         // Non-SO_MEMINFO fallback on deferred large success & error replies (R1-H1)
+         $prevResMem = $getStatic(Response::class, 'meminfo');
+         $setStatic(Response::class, 'meminfo', false);
+         [$cA5nf, , $ConnA5nf] = $pair();
+         $setStatic(Encoder_::class, 'pressured', true);
+         $setStatic(Connections::class, 'pressured', true);
+         HTTP_Server_CLI::$Request = new Request;
+         HTTP_Server_CLI::$Request->decode($ConnA5nf, $reqDefLarge, strlen($reqDefLarge));
+         HTTP_Server_CLI::$Response = new Response;
+         $len = null;
+         Encoder_::encode($ConnA5nf, $len);
+         $waitReadable($cA5nf);
+         $outDefLargeNoMem = (string) fread($cA5nf, 4096);
+         $defLargeNoMemKept = $getStatic(Connections::class, 'pressured') === true
+            && str_contains($outDefLargeNoMem, 'AAAA')
+            && stripos($outDefLargeNoMem, "Connection: close\r\n") === false
+            && $ConnA5nf->closeAfterDrain === false;
+         $ConnA5nf->close();
+         fclose($cA5nf);
+
+         [$cA6nf, , $ConnA6nf] = $pair();
+         $setStatic(Encoder_::class, 'pressured', true);
+         $setStatic(Connections::class, 'pressured', true);
+         HTTP_Server_CLI::$Request = new Request;
+         HTTP_Server_CLI::$Request->decode($ConnA6nf, $reqDefErrL, strlen($reqDefErrL));
+         HTTP_Server_CLI::$Response = new Response;
+         $len = null;
+         Encoder_::encode($ConnA6nf, $len);
+         $waitReadable($cA6nf);
+         $outDefErrNoMem = (string) fread($cA6nf, 4096);
+         $defErrNoMemKept = $getStatic(Connections::class, 'pressured') === true
+            && str_contains($outDefErrNoMem, 'EEEE')
+            && stripos($outDefErrNoMem, "Connection: close\r\n") === false
+            && $ConnA6nf->closeAfterDrain === false;
+         $ConnA6nf->close();
+         fclose($cA6nf);
+         $setStatic(Response::class, 'meminfo', $prevResMem);
+
+         yield new Assertion(description: 'A5-A6: deferred Response::loop() closes small and large buffered success & error replies under pressure (H-HSC-33) and suppresses large when SO_MEMINFO is absent')
             ->expect([
                'small_closes' => str_contains($outDefSmall, 'deferred-ok') && stripos($outDefSmall, "Connection: close\r\n") !== false,
-               'large_keeps_alive' => str_contains($outDefLarge, 'AAAA') && stripos($outDefLarge, "Connection: close\r\n") === false && $largeDefNotClosing,
+               'large_closes' => str_contains($outDefLarge, 'AAAA') && stripos($outDefLarge, "Connection: close\r\n") !== false && $largeDefClosing,
                'error_small_closes' => str_contains($outDefErrS, '500') && stripos($outDefErrS, "Connection: close\r\n") !== false,
-               'error_large_keeps_alive' => str_contains($outDefErrL, '500') && str_contains($outDefErrL, 'EEEE') && stripos($outDefErrL, "Connection: close\r\n") === false && $largeDefErrNotClosing,
+               'error_large_closes' => str_contains($outDefErrL, '500') && str_contains($outDefErrL, 'EEEE') && stripos($outDefErrL, "Connection: close\r\n") !== false && $largeDefErrClosing,
+               'non_meminfo_large_kept' => $defLargeNoMemKept,
+               'non_meminfo_error_kept' => $defErrNoMemKept,
             ])
             ->to->be([
                'small_closes' => true,
-               'large_keeps_alive' => true,
+               'large_closes' => true,
                'error_small_closes' => true,
-               'error_large_keeps_alive' => true,
+               'error_large_closes' => true,
+               'non_meminfo_large_kept' => true,
+               'non_meminfo_error_kept' => true,
             ])->assert();
 
          SAPI::$Middlewares = new Middlewares;
@@ -1132,13 +1303,13 @@ return new Test(
             ->expect($smallClosedAtCeiling && $largeKeptAtCeiling && $getStatic(Connections::class, 'SlowLingering') === [])
             ->to->be(true)->assert();
 
-         // # (D) Split $Lingering/$SlowLingering (250ms grace + 50% overflow), centralized close(), SSE::close(), HTTP_Server_CLI::shed()
+         // # (D) Split $Lingering/$SlowLingering (<= 50% 250ms, 50-85% 50ms WAN-RTT floor, > 85% / $saturated immediate), centralized close(), SSE::close(), HTTP_Server_CLI::shed()
          $SelectVictim = new ReflectionMethod(Connections::class, 'select');
          $Reclaim = new ReflectionMethod(Connections::class, 'reclaim');
          $Retain = new ReflectionMethod(TCPPackages::class, 'retain');
 
          // (D1) Small linger beats 130 (> RECLAIM_SCAN=128) fresh slow lingers + $reclaimExhaustedAt;
-         //      stale head entries do not trip 50% $slowOverflow; 250ms grace & > 50% overflow (R1-H4, R2-M2, R3-L2)
+         //      stale head entries do not trip occupancy thresholds; 3-tier grace curve (250ms / 50ms / 0ms)
          $Enroll = new ReflectionMethod(Connections::class, 'enroll');
          [$cD1l1, $sD1l1, $ConnD1l1] = $pair(smallRcvBuf: true);
          [$cD1l2, $sD1l2, $ConnD1l2] = $pair(smallRcvBuf: true);
@@ -1214,10 +1385,29 @@ return new Test(
          $aged250ZeroOrphans = $ConnD1l1->status === Connections::STATUS_CLOSED && $countOrphans($port) === 0;
          fclose($cD1l1);
 
-         // 50% $SlowLingering overflow: drop remaining 3 pads (130..132) so 1 fresh slow linger > 50% of 1 live conn -> reclaimed immediately at age 0ms (R2-M2)
-         for ($idx = 130; $idx < 133; $idx++) {
+         // 50–85% $SlowLingering WAN-RTT grace floor (50 ms) vs > 85% immediate 0 ms eviction (R1-M3):
+         // Keep 1 live pad (130) + $ConnD1l2 + 1 extra slow linger = 2 slow / 3 live (66.7%):
+         // spared at < 50 ms, reclaimed at >= 50 ms; then drop pad -> 1 / 1 (100% > 85%) -> immediate at 0 ms.
+         for ($idx = 131; $idx < 133; $idx++) {
             $d1StubConns[$idx]->close();
          }
+         [$cD1l3, $sD1l3, $ConnD1l3] = $pair(smallRcvBuf: true);
+         $ConnD1l2->writing($sD1l2, buffer: str_repeat('O', 307_200));
+         $Linger->invoke($ConnD1l2);
+         $ConnD1l3->writing($sD1l3, buffer: str_repeat('P', 307_200));
+         $Linger->invoke($ConnD1l3); // 2 slow / 3 live = 66.7% (in 50–85% band)
+         $setProp($ConnD1l2, TCPPackages::class, 'lingeringSinceNS', (int) hrtime(true));
+         $setStatic(Connections::class, 'reclaimExhaustedAt', time());
+         $wanBandSparedFresh = $SelectVictim->invoke(null) === null;
+         $setProp($ConnD1l2, TCPPackages::class, 'lingeringSinceNS', (int) hrtime(true) - 60_000_000);
+         $wanBandPicked60ms = $SelectVictim->invoke(null) === $ConnD1l2;
+         $Reclaim->invoke(null);
+         usleep(30_000);
+         $wanBandZeroOrphans = $ConnD1l2->status === Connections::STATUS_CLOSED && $countOrphans($port) === 0;
+         fclose($cD1l2);
+
+         // Drop final pad (130) -> $ConnD1l3 is 1 of 1 live conns (100% > 85%) -> reclaimed immediately at age 0 ms
+         $d1StubConns[130]->close();
          foreach ($d1Unix as $up) {
             if (is_resource($up[0])) {
                @fclose($up[0]);
@@ -1226,16 +1416,15 @@ return new Test(
                @fclose($up[1]);
             }
          }
-         $ConnD1l2->writing($sD1l2, buffer: str_repeat('O', 307_200));
-         $Linger->invoke($ConnD1l2); // 1 of 1 live conns -> count(SlowLingering)=1 > intdiv(1, 2)=0
+         $setProp($ConnD1l3, TCPPackages::class, 'lingeringSinceNS', (int) hrtime(true));
          $setStatic(Connections::class, 'reclaimExhaustedAt', time());
-         $pickedOverflow = $SelectVictim->invoke(null) === $ConnD1l2;
+         $pickedOverflow = $SelectVictim->invoke(null) === $ConnD1l3;
          $Reclaim->invoke(null);
          usleep(40_000);
-         $overflowZeroOrphans = $ConnD1l2->status === Connections::STATUS_CLOSED && $countOrphans($port) === 0;
-         fclose($cD1l2);
+         $overflowZeroOrphans = $ConnD1l3->status === Connections::STATUS_CLOSED && $countOrphans($port) === 0;
+         fclose($cD1l3);
 
-         yield new Assertion(description: 'D1: split $Lingering/$SlowLingering picks small over 131 slow lingers, prunes stale before 50% check, spares < 250ms, reclaims >= 250ms & > 50% overflow (0 orphans)')
+         yield new Assertion(description: 'D1: split $Lingering/$SlowLingering picks small over 131 slow lingers, prunes stale before occupancy check, spares < 250ms (<=50%), enforces 50ms WAN-RTT floor (50–85%), and reclaims > 85% immediately (0 orphans)')
             ->expect([
                'picked_small_over_slow' => $pickedSmallOverSlow,
                'small_graceful' => $smallGraceful,
@@ -1243,6 +1432,9 @@ return new Test(
                'stale_overflow_spared' => $staleOverflowSpared,
                'picked_aged_250ms' => $pickedAged250,
                'aged_zero_orphans' => $aged250ZeroOrphans,
+               'wan_band_spared_fresh' => $wanBandSparedFresh,
+               'wan_band_picked_60ms' => $wanBandPicked60ms,
+               'wan_band_zero_orphans' => $wanBandZeroOrphans,
                'picked_overflow' => $pickedOverflow,
                'overflow_zero_orphans' => $overflowZeroOrphans,
             ])
@@ -1253,6 +1445,9 @@ return new Test(
                'stale_overflow_spared' => true,
                'picked_aged_250ms' => true,
                'aged_zero_orphans' => true,
+               'wan_band_spared_fresh' => true,
+               'wan_band_picked_60ms' => true,
+               'wan_band_zero_orphans' => true,
                'picked_overflow' => true,
                'overflow_zero_orphans' => true,
             ])->assert();
@@ -1697,7 +1892,7 @@ return new Test(
                'wipe_ok' => true,
             ])->assert();
 
-         // # (F) Strict SemVer PATCH BC: every new symbol across all 7 touched classes is private
+         // # (F) Strict SemVer PATCH BC: every new symbol across all 10 touched classes is private
          $checks = [
             [Connection::class, 'constant', 'ORPHAN_THRESHOLD'],
             [Connection::class, 'method', 'sever'],
@@ -1719,6 +1914,7 @@ return new Test(
             [Connections::class, 'property', 'LingerProbe'],
             [Connections::class, 'property', 'Wipe'],
             [Connections::class, 'constant', 'SLOW_LINGER_GRACE_NS'],
+            [Connections::class, 'constant', 'SLOW_LINGER_OVERFLOW_GRACE_NS'],
             [TCPPackages::class, 'method', 'retire'],
             [TCPPackages::class, 'method', 'sever'],
             [TCPPackages::class, 'method', 'spare'],
@@ -1739,8 +1935,21 @@ return new Test(
             [TCPPackages::class, 'constant', 'LARGE_WRITE_THRESHOLD'],
             [TCPPackages::class, 'constant', 'LINGER_TIMEOUT_WINDOW'],
             [TCPPackages::class, 'constant', 'MAX_GRACEFUL_LINGER_TIMEOUTS'],
+            [TCPPackages::class, 'property', 'pipelining'],
+            [TCPPackages::class, 'method', 'ingest'],
+            [TCPPackages::class, 'method', 'settle'],
+            [TCPPackages::class, 'method', 'relay'],
+            [Encoder_::class, 'property', 'meminfo'],
             [Encoder_::class, 'constant', 'ADAPTIVE_CLOSE_MAX_BYTES'],
+            [Response::class, 'property', 'meminfo'],
             [Response::class, 'constant', 'ADAPTIVE_CLOSE_MAX_BYTES'],
+            [Decoder_HTTP2::class, 'property', 'incompleteCount'],
+            [Decoder_HTTP2::class, 'property', 'pipelining'],
+            [Decoder_HTTP2::class, 'property', 'checkedAuthority'],
+            [Decoder_HTTP2::class, 'method', 'stage'],
+            [Decoder_HTTP2::class, 'method', 'unwind'],
+            [Encoder_HTTP2::class, 'property', 'Finish'],
+            [Decoder_Framing::class, 'property', 'readNow'],
             [HTTP_Server_CLI::class, 'property', 'Settle'],
             [SSE::class, 'property', 'Settle'],
             [SSE::class, 'method', 'settle'],
@@ -1758,7 +1967,7 @@ return new Test(
             }
          }
 
-         yield new Assertion(description: 'F: strict SemVer PATCH BC — every new H-HSC-32 symbol is private across all 7 touched classes')
+         yield new Assertion(description: 'F: strict SemVer PATCH BC — every new H-HSC-32/33 and v1.4.18 symbol is private across all 10 touched classes')
             ->expect($allPrivate)
             ->to->be(true)->assert();
       }
@@ -1783,6 +1992,10 @@ return new Test(
          Timer::del();
          Cache::flush();
          $setStatic(Encoder_::class, 'pressured', $savedEncPressured);
+         $setStatic(Encoder_::class, 'meminfo', $savedEncMeminfo);
+         $setStatic(Encoder_::class, 'bound', $savedEncBound);
+         $setStatic(Response::class, 'meminfo', $savedResMeminfo);
+         $setStatic(Response::class, 'pressureBound', $savedResBound);
          $setStatic(Connections::class, 'pressured', $savedConnPressured);
          $setStatic(Connections::class, 'reclaimExhaustedAt', 0);
          $setStatic(Connections::class, 'stalledExhaustedAt', $savedStalledExhausted);

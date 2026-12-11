@@ -11,7 +11,9 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders;
 
 
+use function defined;
 use function explode;
+use function function_exists;
 use function implode;
 use function is_array;
 use function ltrim;
@@ -55,14 +57,6 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Telemetry\Admissions;
 
 class Encoder_ extends Encoders
 {
-   /**
-    * Maximum HTTP/1.x response body eligible for adaptive `Connection: close`
-    * under worker pressure (H-HSC-32; 3 KiB leaves 1 KiB headroom for headers
-    * below the 4 KiB kernel orphan threshold). Larger/streamed/chunked replies
-    * stay bounded by the FD ceiling instead of multiplying `FIN_WAIT_1` orphans.
-    */
-   private const int ADAPTIVE_CLOSE_MAX_BYTES = 3_072;
-
    // * Metadata
    // # Replay handoff — per-request, reset by encode(); written by the
    //   admission core so the worker-lifetime closure captures nothing.
@@ -115,6 +109,11 @@ class Encoder_ extends Encoders
    //   the per-request hot path reads an inline static bool with zero calls.
    private static bool $pressured = false;
    private static bool $bound = false;
+   // # Whether kernel `SO_MEMINFO` + `SO_LINGER` inspection is available on this
+   //   host (Linux + `ext-sockets`). When absent, adaptive `Connection: close`
+   //   falls back to `ADAPTIVE_CLOSE_MAX_BYTES` to keep `H-HSC-32` orphan-free.
+   private static bool $meminfo = false;
+   private const int ADAPTIVE_CLOSE_MAX_BYTES = 3_072;
    // # Response fields the encoder owns or regenerates per response. When a
    //   mutated replay restores the cached representation, these must come from
    //   THIS response, never from the stored head.
@@ -294,10 +293,16 @@ class Encoder_ extends Encoders
       self::$adopted = true;
    }
 
-   /** Alias `Connections::$pressured` by reference once per worker process. */
+   /** Alias `Connections::$pressured` and probe kernel `SO_MEMINFO` once per worker. */
    private static function bind (): void
    {
       self::$bound = true;
+      self::$meminfo = defined('SOL_SOCKET')
+         && defined('SO_MEMINFO')
+         && defined('SO_LINGER')
+         && function_exists('socket_import_stream')
+         && function_exists('socket_get_option')
+         && function_exists('socket_set_option');
       $Ref = Closure::bind(
          static function & (): bool {
             return Connections::$pressured;
@@ -1173,19 +1178,20 @@ class Encoder_ extends Encoders
          return '';
       }
 
-      // @ Adaptive connection close under worker pressure (H-HSC-16 / H-HSC-32):
+      // @ Adaptive connection close under worker pressure (H-HSC-16 / H-HSC-33):
       //   armed only after `Handled` deferrals, SSE handoffs, and successful 101
-      //   upgrades have exited, and suppressed on large/streamed/chunked responses
-      //   (`>= 3 KiB` body; `replay()` already skips cache hits when pressured)
-      //   so slow-readers stay bounded by the FD ceiling and are evicted via
-      //   abortive `RST` instead of multiplying `FIN_WAIT_1` orphans. Short-circuits
-      //   on `self::$pressured` so unpressured hot paths pay zero extra property
-      //   reads or `strlen()`. Covers HTTP/1.1 & HTTP/1.0 keep-alive.
-      $pressured = self::$pressured
-         && $Request->stream === 0
-         && $Response->stream === false
+      //   upgrades have exited. On Linux with kernel `SO_MEMINFO` + `SO_LINGER`
+      //   (`self::$meminfo`), covers all buffered non-streamed/non-chunked HTTP/1.x
+      //   responses (plus `HEAD` on `upload()` routes) so keep-alive floods on
+      //   `>= 3 KiB` assets (`range-bomb`) cannot pin worker slots while `H-HSC-32`
+      //   prevents kernel orphans. Without `SO_MEMINFO` (non-Linux / no `ext-sockets`),
+      //   keeps the `ADAPTIVE_CLOSE_MAX_BYTES` (3 KiB) cap so `SO_SNDBUF` orphans
+      //   stay bounded by userspace FDs.
+      $pressured = $Request->stream === 0
+         && self::$pressured
+         && ($Response->stream === false || $Request->method === 'HEAD')
          && $Response->chunked === false
-         && strlen($Response->Body->raw) < self::ADAPTIVE_CLOSE_MAX_BYTES;
+         && (self::$meminfo || $Request->method === 'HEAD' || strlen($Response->Body->raw) < self::ADAPTIVE_CLOSE_MAX_BYTES);
       if ($pressured) {
          if ($Request->protocol === 'HTTP/1.1') {
             $Response->Header->set('Connection', 'close');

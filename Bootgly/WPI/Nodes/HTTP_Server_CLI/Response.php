@@ -25,6 +25,7 @@ use function explode;
 use function fclose;
 use function fopen;
 use function fstat;
+use function function_exists;
 use function gmdate;
 use function gzcompress;
 use function gzdeflate;
@@ -131,12 +132,6 @@ class Response extends Server\Response
    use Raw;
    use Redactable;
 
-
-   /**
-    * Maximum deferred HTTP/1.x response body eligible for adaptive
-    * `Connection: close` under worker pressure (H-HSC-32; mirrors `Encoder_`).
-    */
-   private const int ADAPTIVE_CLOSE_MAX_BYTES = 3_072;
 
    // * Config
    /**
@@ -283,6 +278,13 @@ class Response extends Server\Response
     */
    private static bool $pressured = false;
    private static bool $pressureBound = false;
+   /**
+    * Whether kernel `SO_MEMINFO` + `SO_LINGER` inspection is available on this
+    * host; when absent, deferred adaptive `Connection: close` retains the
+    * `ADAPTIVE_CLOSE_MAX_BYTES` (3 KiB) cap (H-HSC-32 / H-HSC-33).
+    */
+   private static bool $meminfo = false;
+   private const int ADAPTIVE_CLOSE_MAX_BYTES = 3_072;
 
    // / HTTP
    public Header $Header;
@@ -2090,6 +2092,12 @@ class Response extends Server\Response
    {
       if (self::$pressureBound === false) {
          self::$pressureBound = true;
+         self::$meminfo = defined('SOL_SOCKET')
+            && defined('SO_MEMINFO')
+            && defined('SO_LINGER')
+            && function_exists('socket_import_stream')
+            && function_exists('socket_get_option')
+            && function_exists('socket_set_option');
          $Ref = Closure::bind(
             static function & (): bool {
                return Connections::$pressured;
@@ -2208,9 +2216,9 @@ class Response extends Server\Response
                   $pressured = $Snapshot !== null
                      && $Snapshot->stream === 0
                      && self::throttle()
-                     && $Response->stream === false
+                     && ($Response->stream === false || $Snapshot->method === 'HEAD')
                      && $Response->chunked === false
-                     && strlen($Response->Body->raw) < self::ADAPTIVE_CLOSE_MAX_BYTES;
+                     && (self::$meminfo || $Snapshot->method === 'HEAD' || strlen($Response->Body->raw) < self::ADAPTIVE_CLOSE_MAX_BYTES);
                   $closing = $Snapshot !== null
                      && $Snapshot->stream === 0
                      && ($Snapshot->closeConnection || $pressured);
@@ -2383,9 +2391,9 @@ class Response extends Server\Response
                      $pressured = $Snapshot !== null
                         && $Snapshot->stream === 0
                         && self::throttle()
-                        && $Errored->stream === false
+                        && ($Errored->stream === false || $Snapshot->method === 'HEAD')
                         && $Errored->chunked === false
-                        && strlen($Errored->Body->raw) < self::ADAPTIVE_CLOSE_MAX_BYTES;
+                        && (self::$meminfo || $Snapshot->method === 'HEAD' || strlen($Errored->Body->raw) < self::ADAPTIVE_CLOSE_MAX_BYTES);
                      $closing = $Snapshot !== null
                         && $Snapshot->stream === 0
                         && ($Snapshot->closeConnection || $pressured);

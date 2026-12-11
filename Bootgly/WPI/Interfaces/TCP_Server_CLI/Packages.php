@@ -211,6 +211,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    //   reference aliasing without widening public API or calling closures per req.
    private int $owedResponses = 0;
    private static int $pipelineDepth = 0;
+   //   Plain non-reference guard tracking whether an outer `relay()` pipeline
+   //   loop is active (avoids `IS_REFERENCE` derefs per non-pipelined read).
+   private static bool $pipelining = false;
    //   Zero-copy pipeline cursor for offset-aware decoders (`Decoder_Framing`,
    //   H-WS-8): eliminates O(n²) `substr($input, $offset)` tail copies across
    //   pipelined frames while keeping the public `Decoder::decode()` signature
@@ -681,25 +684,40 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       //   write whatever was fread and skip pipelining.
       $state = States::Complete;
       $this->rejected = false;
-      $savedDepth = self::$pipelineDepth;
-      if ($savedDepth !== 0) {
+
+      // ? Nested re-entrant `reading()` while an outer pipeline owns the static
+      //   cursors (rare — direct test or re-entrant callback): isolate and restore.
+      if (self::$pipelining) {
+         $savedPipelining = self::$pipelining;
+         $savedDepth = self::$pipelineDepth;
+         $savedOffset = self::$pipelineOffset;
+         $savedOffsetDecoder = $this->OffsetDecoder;
+         self::$pipelining = false;
          self::$pipelineDepth = 0;
-      }
-      $savedOffset = self::$pipelineOffset;
-      if ($savedOffset !== 0) {
          self::$pipelineOffset = 0;
+         $this->OffsetDecoder = null;
+         try {
+            $result = $this->ingest($Socket, $input, $inputLength);
+         }
+         catch (Throwable $Throwable) {
+            self::$pipelining = $savedPipelining;
+            self::$pipelineDepth = $savedDepth;
+            self::$pipelineOffset = $savedOffset;
+            $this->OffsetDecoder = $savedOffsetDecoder;
+            $this->gathering = false;
+            throw $Throwable;
+         }
+         self::$pipelining = $savedPipelining;
+         self::$pipelineDepth = $savedDepth;
+         self::$pipelineOffset = $savedOffset;
+         $this->OffsetDecoder = $savedOffsetDecoder;
+
+         return $result;
       }
-      $savedOffsetDecoder = $this->OffsetDecoder;
-      if ($savedOffsetDecoder !== null) {
+      if ($this->OffsetDecoder !== null) { // @phpstan-ignore notIdentical.alwaysFalse (OffsetDecoder set via Closure::bind from offset-aware decoders)
          $this->OffsetDecoder = null;
       }
-      // ! Use `try/catch` + explicit restores rather than `finally`:
-      //   PHP 8.5's tracing JIT aborts trace compilation on `FAST_CALL`
-      //   inside loops with early `return`s (~2.5% regression on
-      //   pipelined16 and ws-pipeline), whereas `catch` adds zero
-      //   opcodes on the non-throwing path and covers both top-level
-      //   decode/write and the pipeline loop.
-      try {
+
       // @ `$this->consumed` is always written by every `decode()` outcome
       //   (Complete/Incomplete/Rejected); no pre-reset needed.
       if (Server::$Decoder) { // @ Decode Application Data if exists
@@ -734,228 +752,109 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             $this->reclaimIdle = false;
          }
 
-         // ! Gathered write: a read that carries more than one request holds
-         //   the responses `write()` encodes for it and writes them at once,
-         //   at the end of the read — or in front of any other write. A read
-         //   of one request writes its response at once, as it always did.
-         $pipelined = $Decoder !== null && $this->consumed > 0 && $this->consumed < $inputLength;
-         $this->gathering = $pipelined;
+         // ? Multi-request read: hand off gathered writes, pipeline loop, and
+         //   exception-safe cursor cleanup to `relay()` so single-request reads
+         //   stay straight-line with zero `try/catch` or cursor churn.
+         if ($Decoder !== null && $this->consumed > 0 && $this->consumed < $inputLength) {
+            return $this->relay($Socket, $input, $inputLength);
+         }
+         if ($this->OffsetDecoder !== null) { // @phpstan-ignore notIdentical.alwaysFalse
+            $this->OffsetDecoder = null;
+         }
 
-         // ? A failed first write already aborted, released and closed this
-         //   Package. A successful terminal drain can also close here, or
-         //   start lingering (the write side is shut: nothing more can be
-         //   answered). Stop before a pipelined incomplete tail can reacquire
-         //   retained-byte ownership on the dead connection. An encoder that
-         //   refused the request (`reject()`) closes it too: nothing
-         //   pipelined runs.
+         // ? Single-request read: write at once.
          if (
             $this->write($Socket) === false // @phpstan-ignore deadCode.unreachable
             || $this->Connection->status > Connections::STATUS_ESTABLISHED
             || $this->lingering > 0 // @phpstan-ignore greater.alwaysFalse (write() → drain() may linger())
             || $this->rejected // @phpstan-ignore booleanOr.rightAlwaysFalse (write() → encode() may reject())
          ) {
-            if ($savedDepth !== 0) {
-               self::$pipelineDepth = $savedDepth;
-            }
-            if ($savedOffset !== 0) {
-               self::$pipelineOffset = $savedOffset;
-            }
-            $this->OffsetDecoder = $savedOffsetDecoder;
             return true;
          }
 
-         // @ Recommendation #3: write deferred to event loop. A deferred
-         //   write must NOT stop pipelining: the peer may have already sent
-         //   every pipelined request in this read, so no future read event
-         //   would ever revisit the tail — stopping silently drops it.
-         //   Follow-up responses append to `pendingBuffer` in order via
-         //   `writing()` resume mode, bounded by `$maxPendingBytes` + the
-         //   stall deadline (the same semantics framed protocols — Feeding,
-         //   HTTP/2 — always required to avoid deadlocking their peers).
-         //   Only a close intent stops here, deferred to `closeAfterDrain`
-         //   so the queued bytes drain first.
-         if ($this->pendingBuffer !== '' && $this->closeAfterWrite) {
-            if ($savedDepth !== 0) {
-               self::$pipelineDepth = $savedDepth;
-            }
-            if ($savedOffset !== 0) {
-               self::$pipelineOffset = $savedOffset;
-            }
-            $this->OffsetDecoder = $savedOffsetDecoder;
-            $this->closeAfterDrain = true;
-            $this->closeAfterWrite = false;
-            return true;
-         }
-
-         // @ Close connection if signaled (Connection: close, HTTP/1.0, etc.)
-         //   — lingering: the peer may still be sending, and a plain close
-         //   would reset the response bytes it has not received yet.
          if ($this->closeAfterWrite) {
-            if ($savedDepth !== 0) {
-               self::$pipelineDepth = $savedDepth;
-            }
-            if ($savedOffset !== 0) {
-               self::$pipelineOffset = $savedOffset;
-            }
-            $this->OffsetDecoder = $savedOffsetDecoder;
             $this->closeAfterWrite = false;
-            $this->linger();
-            return true;
+            if ($this->pendingBuffer !== '') {
+               $this->closeAfterDrain = true;
+            }
+            else {
+               $this->linger();
+            }
          }
 
-         // @ Pipeline: process remaining requests in the same buffer
-         $consumed = $this->consumed;
-         if (Server::$Decoder && $consumed > 0 && $consumed < $inputLength) {
-            $offset = $consumed;
-            self::$pipelineDepth = 1;
+         return true;
+      }
 
-            while ($offset < $inputLength) {
-               $Decoder = $this->Decoder ?? Server::$Decoder;
-               $remainingLength = $inputLength - $offset;
-
-               // ! Pipelined sub-request isolation is the decoder's own
-               //   contract now (`reset()`/`assume()` per dispatch) — the
-               //   transport no longer maintains `changed`/`input` here.
-               $this->consumed = 0;
-               $this->rejected = false;
-
-               if ($this->OffsetDecoder === $Decoder) { // @phpstan-ignore identical.alwaysFalse (OffsetDecoder set via Closure::bind from offset-aware decoders)
-                  self::$pipelineOffset = $offset;
-                  $decoded = $Decoder->decode($this, $input, $inputLength);
-                  self::$pipelineOffset = 0;
-               }
-               else {
-                  $remaining = substr($input, $offset);
-                  $decoded = $Decoder->decode($this, $remaining, $remainingLength);
-               }
-
-               if ($decoded !== States::Complete) {
-                  // ? The held responses enter the ordered writer before the
-                  //   tail is fed or retained — a tail over its cap closes
-                  //   the connection, and they must not depend on that
-                  //   close's raw write. A write that ended the connection
-                  //   leaves nothing to feed nor retain.
-                  if (
-                     $this->gathered !== ''
-                     && (
-                        $this->flush($Socket) === false
-                        || $this->Connection->status > Connections::STATUS_ESTABLISHED // @phpstan-ignore greater.alwaysFalse (flush() → linger() may close)
-                     )
-                  ) {
-                     self::$pipelineDepth = $savedDepth;
-                     self::$pipelineOffset = $savedOffset;
-                     $this->OffsetDecoder = $savedOffsetDecoder;
-                     return true;
-                  }
-
-                  if ($decoded === States::Incomplete) {
-                     if ($this->Decoder !== null && $this->carryStarted !== 0) { // @phpstan-ignore booleanAnd.alwaysFalse, notIdentical.alwaysFalse (decode() may arm carryStarted)
-                        $this->carryStarted = 0;
-                        $this->carryDeadline = 0;
-                        self::drop($this->Connection, false);
-                     }
-                     if (
-                        $Decoder instanceof Feeding
-                        && $this->consumed < $remainingLength
-                     ) {
-                        $Decoder->feed(substr($input, $offset + $this->consumed));
-                        $this->consumed = $remainingLength;
-                     }
-
-                     // @ Retain the undecoded tail (from the event offset)
-                     //   for the next event's reassembly — no-op when the
-                     //   decoder consumed or absorbed everything. Rejected
-                     //   decodes never retain: the connection is closing.
-                     $this->retain($input, $offset + $this->consumed, $inputLength);
-                  }
-                  break; // Incomplete or rejected — stop pipelining
-               }
-
-               if ($this->ReclaimableDecoder !== null && $this->Decoder !== $this->ReclaimableDecoder) {
-                  $this->ReclaimableDecoder = null;
-                  $this->reclaimIdle = false;
-               }
-
-               // ? Forward-progress guard: a Complete decode that consumed
-               //   zero bytes can never advance the pipeline offset — the
-               //   worker would relive the same bytes forever. A decode that
-               //   ends the connection owes no progress (the WebSocket
-               //   framer's protocol faults: a Close frame queued with
-               //   `closeAfterWrite`): it falls through to `write()` and the
-               //   close branches below, which end the loop — as at the top
-               //   level. Any other is a decoder defect: close instead of
-               //   livelocking (or silently dropping the remaining requests).
-               //   PHPStan cannot infer that `decode()` mutates
-               //   `$this->consumed` and `$this->closeAfterWrite` through the
-               //   `$this` argument, so it narrows both properties to their
-               //   pre-decode values (`0`, `false`).
-               if ($this->consumed <= 0 && $this->closeAfterWrite === false) { // @phpstan-ignore smallerOrEqual.alwaysTrue, booleanAnd.alwaysTrue, identical.alwaysTrue
-                  self::$pipelineDepth = $savedDepth;
-                  self::$pipelineOffset = $savedOffset;
-                  $this->OffsetDecoder = $savedOffsetDecoder;
-                  $this->Logger->log(
-                     error: 'Pipelined decode completed without consuming bytes — closing connection.' . PHP_EOL
-                  );
-                  $this->Connection->close();
-                  return true;
-               }
-
-               // ? `write()` propagates `writing() === false` on abort. A
-               //   successful terminal drain can also close here, or start
-               //   lingering. Any of them stops decoding for the dead
-               //   connection.
-               if ( // @phpstan-ignore deadCode.unreachable
-                  $this->write($Socket) === false
-                  || $this->Connection->status > Connections::STATUS_ESTABLISHED
-                  || $this->lingering > 0
-                  || $this->rejected
-               ) {
-                  self::$pipelineDepth = $savedDepth;
-                  self::$pipelineOffset = $savedOffset;
-                  $this->OffsetDecoder = $savedOffsetDecoder;
-                  return true;
-               }
-
-               // @ Pipeline write deferred — keep pipelining: follow-up
-               //   responses append to `pendingBuffer` in order (see the
-               //   top-level twin). Only a close intent stops the loop,
-               //   deferred to `closeAfterDrain` so queued bytes drain first.
-               if ($this->pendingBuffer !== '' && $this->closeAfterWrite) {
-                  self::$pipelineDepth = $savedDepth;
-                  self::$pipelineOffset = $savedOffset;
-                  $this->OffsetDecoder = $savedOffsetDecoder;
-                  $this->closeAfterDrain = true;
-                  $this->closeAfterWrite = false;
-                  return true;
-               }
-
-               if ($this->closeAfterWrite) {
-                  self::$pipelineDepth = $savedDepth;
-                  self::$pipelineOffset = $savedOffset;
-                  $this->OffsetDecoder = $savedOffsetDecoder;
-                  $this->closeAfterWrite = false;
-                  $this->linger();
-                  return true;
-               }
-
-               self::$pipelineDepth++;
-               $offset += $this->consumed;
-            }
-            self::$pipelineDepth = $savedDepth;
-            self::$pipelineOffset = $savedOffset;
-         }
-         $this->OffsetDecoder = $savedOffsetDecoder;
-
-         // @ End of the read: what is still held leaves in one write. A
-         //   failed one already aborted and closed the connection.
-         if ($pipelined) {
-            $this->gathering = false;
-            if ($this->gathered !== '') {
-               $this->flush($Socket);
-            }
+      return $this->settle($input, $inputLength, $Decoder, $state);
+   }
+   /**
+    * Run the top-level decode + dispatch sequence for a nested re-entrant
+    * `reading()` invocation after its caller saved and cleared pipeline cursors.
+    *
+    * @param resource $Socket
+    */
+   private function ingest (&$Socket, string &$input, int $inputLength): bool
+   {
+      $state = States::Complete;
+      if (Server::$Decoder) {
+         $Decoder = $this->Decoder ?? Server::$Decoder;
+         $state = $Decoder->decode($this, $input, $inputLength);
+      }
+      else {
+         $Decoder = null;
+         $this->changed = ($this->input !== $input);
+         if ($this->cache === false || $this->changed === true) {
+            $this->input = $input;
          }
       }
-      else if ($state === States::Incomplete) {
+
+      if ($state === States::Complete) {
+         if ($this->carryStarted !== 0) {
+            $this->carryStarted = 0;
+            $this->carryDeadline = 0;
+            self::drop($this->Connection, false);
+         }
+         if ($this->ReclaimableDecoder !== null && $this->Decoder !== $this->ReclaimableDecoder) {
+            $this->ReclaimableDecoder = null;
+            $this->reclaimIdle = false;
+         }
+         if ($Decoder !== null && $this->consumed > 0 && $this->consumed < $inputLength) {
+            return $this->relay($Socket, $input, $inputLength);
+         }
+         if ($this->OffsetDecoder !== null) { // @phpstan-ignore notIdentical.alwaysFalse
+            $this->OffsetDecoder = null;
+         }
+         if (
+            $this->write($Socket) === false // @phpstan-ignore deadCode.unreachable
+            || $this->Connection->status > Connections::STATUS_ESTABLISHED
+            || $this->lingering > 0 // @phpstan-ignore greater.alwaysFalse
+            || $this->rejected // @phpstan-ignore booleanOr.rightAlwaysFalse
+         ) {
+            return true;
+         }
+         if ($this->closeAfterWrite) {
+            $this->closeAfterWrite = false;
+            if ($this->pendingBuffer !== '') {
+               $this->closeAfterDrain = true;
+            }
+            else {
+               $this->linger();
+            }
+         }
+         return true;
+      }
+
+      return $this->settle($input, $inputLength, $Decoder, $state);
+   }
+   /**
+    * Handle an `Incomplete` or `Rejected` top-level decode outcome.
+    */
+   private function settle (string &$input, int $inputLength, null|Decoder $Decoder, States $state): bool
+   {
+      if ($this->OffsetDecoder !== null) { // @phpstan-ignore notIdentical.alwaysFalse
+         $this->OffsetDecoder = null;
+      }
+      if ($state === States::Incomplete) {
          // ? A stateful protocol/body decoder took over on Incomplete (e.g.
          //   h2c switch): drop any prior HTTP/1.1 head-read deadline/carry set.
          if ($this->Decoder !== null && $this->carryStarted !== 0) {
@@ -978,20 +877,13 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $this->retain($input, $this->consumed, $inputLength);
       }
       // @ Consume test handler on reject (decoder rejected, encoder never ran)
-      // ?! The explicit enum check is kept for readability — after the
-      //   Complete/Incomplete branches only Rejected remains.
-      else if ($state === States::Rejected) { // @phpstan-ignore identical.alwaysTrue
+      else if ($state === States::Rejected) {
          if ($this->carryStarted !== 0 || $this->carryDeadline !== 0) {
             $this->carryStarted = 0;
             $this->carryDeadline = 0;
             self::drop($this->Connection, false);
          }
          if (isset(SAPI::$Suite)) {
-            // @ Index-based dispatch installs the handler per-request from
-            //   the `X-Bootgly-Test` header — there is no FIFO slot to pop.
-            //   We only shift for legacy/no-header priming requests, but
-            //   never unconditionally: if the harness is active and the
-            //   request was indexed (currentTestIndex set), skip.
             if (SAPI::$currentTestIndex === null) {
                $base = array_key_first(SAPI::$Tests);
                if ($base !== null) {
@@ -1001,23 +893,174 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          }
       }
 
+      return true;
+   }
+   /**
+    * Drive a multi-request pipelined read: hold responses via gathered writes,
+    * iterate remaining frames in `$input`, flush the gather, and clear cursors
+    * cleanly on any normal or throwing exit.
+    *
+    * @param resource $Socket
+    */
+   private function relay (&$Socket, string &$input, int $inputLength): bool
+   {
+      $this->gathering = true;
+      self::$pipelining = true;
+
+      try {
+         // ? A failed first write already aborted, released and closed this
+         //   Package. A successful terminal drain can also close here, or
+         //   start lingering. Stop before a pipelined incomplete tail can
+         //   reacquire retained-byte ownership on the dead connection.
+         if (
+            $this->write($Socket) === false // @phpstan-ignore deadCode.unreachable
+            || $this->Connection->status > Connections::STATUS_ESTABLISHED
+            || $this->lingering > 0 // @phpstan-ignore greater.alwaysFalse
+            || $this->rejected // @phpstan-ignore booleanOr.rightAlwaysFalse
+         ) {
+            self::$pipelining = false;
+            $this->OffsetDecoder = null;
+            return true;
+         }
+
+         // @ Recommendation #3: write deferred to event loop. A deferred
+         //   write must NOT stop pipelining; only a close intent stops here.
+         if ($this->closeAfterWrite) {
+            self::$pipelining = false;
+            $this->OffsetDecoder = null;
+            $this->closeAfterWrite = false;
+            if ($this->pendingBuffer !== '') {
+               $this->closeAfterDrain = true;
+            }
+            else {
+               $this->linger();
+            }
+            return true;
+         }
+
+         // @ Pipeline: process remaining requests in the same buffer
+         $offset = $this->consumed;
+         if (Server::$Decoder && $offset > 0 && $offset < $inputLength) {
+            self::$pipelineDepth = 1;
+
+            while ($offset < $inputLength) {
+               $Decoder = $this->Decoder ?? Server::$Decoder;
+               $remainingLength = $inputLength - $offset;
+
+               $this->consumed = 0;
+               $this->rejected = false;
+
+               if ($this->OffsetDecoder === $Decoder) { // @phpstan-ignore identical.alwaysFalse (OffsetDecoder set via Closure::bind from offset-aware decoders)
+                  self::$pipelineOffset = $offset;
+                  $decoded = $Decoder->decode($this, $input, $inputLength);
+                  self::$pipelineOffset = 0;
+               }
+               else {
+                  $remaining = substr($input, $offset);
+                  $decoded = $Decoder->decode($this, $remaining, $remainingLength);
+               }
+
+               if ($decoded !== States::Complete) {
+                  if (
+                     $this->gathered !== ''
+                     && (
+                        $this->flush($Socket) === false
+                        || $this->Connection->status > Connections::STATUS_ESTABLISHED // @phpstan-ignore greater.alwaysFalse
+                     )
+                  ) {
+                     self::$pipelining = false;
+                     self::$pipelineDepth = 0;
+                     self::$pipelineOffset = 0;
+                     $this->OffsetDecoder = null;
+                     return true;
+                  }
+
+                  if ($decoded === States::Incomplete) {
+                     if ($this->Decoder !== null && $this->carryStarted !== 0) { // @phpstan-ignore booleanAnd.alwaysFalse, notIdentical.alwaysFalse
+                        $this->carryStarted = 0;
+                        $this->carryDeadline = 0;
+                        self::drop($this->Connection, false);
+                     }
+                     if (
+                        $Decoder instanceof Feeding
+                        && $this->consumed < $remainingLength
+                     ) {
+                        $Decoder->feed(substr($input, $offset + $this->consumed));
+                        $this->consumed = $remainingLength;
+                     }
+
+                     $this->retain($input, $offset + $this->consumed, $inputLength);
+                  }
+                  break;
+               }
+
+               if ($this->ReclaimableDecoder !== null && $this->Decoder !== $this->ReclaimableDecoder) {
+                  $this->ReclaimableDecoder = null;
+                  $this->reclaimIdle = false;
+               }
+
+               if ($this->consumed <= 0 && $this->closeAfterWrite === false) { // @phpstan-ignore smallerOrEqual.alwaysTrue, booleanAnd.alwaysTrue, identical.alwaysTrue
+                  self::$pipelining = false;
+                  self::$pipelineDepth = 0;
+                  self::$pipelineOffset = 0;
+                  $this->OffsetDecoder = null;
+                  $this->Logger->log(
+                     error: 'Pipelined decode completed without consuming bytes — closing connection.' . PHP_EOL
+                  );
+                  $this->Connection->close();
+                  return true;
+               }
+
+               if ( // @phpstan-ignore deadCode.unreachable
+                  $this->write($Socket) === false
+                  || $this->Connection->status > Connections::STATUS_ESTABLISHED
+                  || $this->lingering > 0
+                  || $this->rejected
+               ) {
+                  self::$pipelining = false;
+                  self::$pipelineDepth = 0;
+                  self::$pipelineOffset = 0;
+                  $this->OffsetDecoder = null;
+                  return true;
+               }
+
+               if ($this->closeAfterWrite) {
+                  self::$pipelining = false;
+                  self::$pipelineDepth = 0;
+                  self::$pipelineOffset = 0;
+                  $this->OffsetDecoder = null;
+                  $this->closeAfterWrite = false;
+                  if ($this->pendingBuffer !== '') {
+                     $this->closeAfterDrain = true;
+                  }
+                  else {
+                     $this->linger();
+                  }
+                  return true;
+               }
+
+               self::$pipelineDepth++;
+               $offset += $this->consumed;
+            }
+            self::$pipelineDepth = 0;
+            self::$pipelineOffset = 0;
+         }
+         self::$pipelining = false;
+         $this->OffsetDecoder = null;
+
+         // @ End of the read: what is still held leaves in one write.
+         $this->gathering = false;
+         if ($this->gathered !== '') {
+            $this->flush($Socket);
+         }
       }
       catch (Throwable $Throwable) {
-         self::$pipelineDepth = $savedDepth;
-         self::$pipelineOffset = $savedOffset;
-         $this->OffsetDecoder = $savedOffsetDecoder;
+         self::$pipelining = false;
+         self::$pipelineDepth = 0;
+         self::$pipelineOffset = 0;
+         $this->OffsetDecoder = null;
          $this->gathering = false;
          throw $Throwable;
-      }
-
-      if ($savedDepth !== 0) {
-         self::$pipelineDepth = $savedDepth;
-      }
-      if ($savedOffset !== 0) {
-         self::$pipelineOffset = $savedOffset;
-      }
-      if ($this->OffsetDecoder !== $savedOffsetDecoder) {
-         $this->OffsetDecoder = $savedOffsetDecoder;
       }
 
       return true;
@@ -2238,6 +2281,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
       $this->carryStarted = 0;
       $this->carryDeadline = 0;
+      $this->OffsetDecoder = null;
       $this->ReclaimableDecoder = null;
       $this->reclaimIdle = false;
       $this->largeWrite = false;
