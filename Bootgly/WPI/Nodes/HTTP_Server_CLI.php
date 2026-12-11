@@ -266,6 +266,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     * HTTP/1.x-only.
     */
    public static bool $enableHTTP2 = true;
+   /** @var null|Closure(Decoder_HTTP2, Connection): void */
+   private static null|Closure $AttachHTTP2 = null;
    // # Health
    /**
     * @var null|string Built-in health-check endpoint path (K8s
@@ -704,6 +706,14 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $Decoder = new Decoder_HTTP2;
             $Connection->Decoder = $Decoder;
             $Connection->decoded = $Decoder;
+            self::$AttachHTTP2 ??= Closure::bind(
+               static function (Decoder_HTTP2 $Decoder, Connection $Connection): void {
+                  $Decoder->attach($Connection);
+               },
+               null,
+               Decoder_HTTP2::class
+            );
+            (self::$AttachHTTP2)($Decoder, $Connection);
          };
       }
       else {

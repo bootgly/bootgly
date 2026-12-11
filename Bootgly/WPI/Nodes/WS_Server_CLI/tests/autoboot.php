@@ -63,6 +63,10 @@ return new Suite(
       '8.18-handshake_predicate_order',
       // # The retire pass and the HTTP node's upgrade teardown
       '8.19-retire_pass_teardown',
+      // # 1.4.16: H-WS-7 — control/fragment offset loop, RFC 6455 §5.5.3 PONG coalescing, PING flood 1008
+      '8.20-ping_flood_and_coalescing',
+      // # 1.4.16: H-WS-8 — 0-byte fragment deadline/cap, unsolicited PONG cap, zero-copy offset pipeline
+      '8.21-zero_byte_and_pong_hardening',
       // # Keep last: the suite leaves no upgrade registry, relay or drain state behind
       '8.17-upgrade_state_clean'
    ]

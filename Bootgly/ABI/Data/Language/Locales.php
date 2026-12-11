@@ -11,6 +11,7 @@
 namespace Bootgly\ABI\Data\Language;
 
 
+use function count;
 use function explode;
 use function implode;
 use function preg_match;
@@ -22,6 +23,7 @@ use function strrpos;
 use function strtolower;
 use function strtoupper;
 use function substr;
+use function substr_count;
 use function trim;
 use function ucfirst;
 
@@ -33,6 +35,15 @@ use function ucfirst;
  */
 class Locales
 {
+   // * Config
+   // @ Maximum BCP 47 subtags accepted per locale tag (`H-LANG-1`: prevents
+   //   quadratic `O(k²)` string allocation in `chain()` and unbounded regex
+   //   loops in `normalize()` on crafted 16 KiB `Accept-Language` headers).
+   private const int MAX_SUBTAGS = 16;
+   // @ Maximum normalized byte length: `MAX_SUBTAGS` × 8 chars + (MAX_SUBTAGS - 1) hyphens.
+   private const int MAX_LENGTH = 143;
+
+
    /**
     * Normalize a locale tag to canonical form.
     *
@@ -45,20 +56,23 @@ class Locales
    public static function normalize (string $locale): string
    {
       // ! Strip POSIX codeset / modifier (`pt_BR.UTF-8@euro` → `pt_BR`)
-      $locale = substr($locale, 0, strcspn($locale, '.@'));
-      $locale = trim(str_replace('_', '-', $locale));
+      $cut = strcspn($locale, '.@');
+      $locale = trim($cut === strlen($locale) ? $locale : substr($locale, 0, $cut));
 
-      // ? Empty or POSIX pseudo-locales carry no language
-      if ($locale === '') {
+      // ? Empty, oversized, or POSIX pseudo-locales carry no language
+      if ($locale === '' || strlen($locale) > self::MAX_LENGTH) {
          return '';
       }
-      $lowercased = strtolower($locale);
+      $lowercased = strtolower(str_replace('_', '-', $locale));
       if ($lowercased === 'c' || $lowercased === 'posix') {
          return '';
       }
 
-      // @ Validate and case-normalize each subtag
-      $subtags = explode('-', $lowercased);
+      // @ Validate and case-normalize each subtag (bounded at MAX_SUBTAGS)
+      $subtags = explode('-', $lowercased, self::MAX_SUBTAGS + 1);
+      if (count($subtags) > self::MAX_SUBTAGS) {
+         return '';
+      }
       foreach ($subtags as $index => $subtag) {
          // ? Subtags are 1-8 alphanumeric characters; the first is alphabetic
          $pattern = $index === 0 ? '/\A[a-z]{1,8}\z/' : '/\A[a-z0-9]{1,8}\z/';
@@ -88,6 +102,15 @@ class Locales
     */
    public static function chain (string $locale): array
    {
+      // ? Bound length and subtag depth even when called directly without normalize()
+      if (
+         $locale === ''
+         || strlen($locale) > self::MAX_LENGTH
+         || substr_count($locale, '-') >= self::MAX_SUBTAGS
+      ) {
+         return [];
+      }
+
       // !
       $chain = [];
 

@@ -13,6 +13,7 @@ namespace Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 
 use function fclose;
 use function hrtime;
+use function is_callable;
 use function max;
 use function stream_get_meta_data;
 use function stream_set_blocking;
@@ -61,7 +62,7 @@ class Connection extends Packages
    // @ Stats
    #public int $reads;
    public int $writes;
-   // Last `writes` value observed by `expire()` (activity detection)
+   // Last `writes` value observed by `expire()` / `inspect()` (activity detection)
    protected int $expiredWrites;
    // @ Supervision
    /**
@@ -73,6 +74,15 @@ class Connection extends Packages
    private int $cadence = 0;
    // The check a protocol installed in place of the idle expiration
    private null|Closure $Watcher = null;
+   // Cached private bridges (no public or protected API/property widening).
+   /** @var null|Closure(): void */
+   private static null|Closure $Evaluate = null;
+   /** @var null|Closure(self): void */
+   private static null|Closure $StampStart = null;
+   /** @var null|Closure(self, int): bool */
+   private static null|Closure $InspectPackage = null;
+   /** @var null|Closure(self, int, int, int): int */
+   private static null|Closure $ReclaimProbe = null;
 
 
    /**
@@ -212,6 +222,20 @@ class Connection extends Packages
          $this->handshaking = false;
          $this->encrypted = true;
          $this->status = Connections::STATUS_ESTABLISHED;
+         // @ Reset connection age upon TLS handshake completion so a slow
+         //   handshake cannot be evicted immediately by Tier 2(c) before the
+         //   peer's first application request arrives (H-HSC-16).
+         $now = time();
+         $this->started = $now;
+         $this->used = $now;
+         self::$StampStart ??= Closure::bind(
+            static function (Packages $Connection): void {
+               $Connection->startedNS = (int) hrtime(true);
+            },
+            null,
+            Packages::class
+         );
+         (self::$StampStart)($this);
 
          if ($this->handshakeTimer > 0) {
             Server::$Event->cancel($this->handshakeTimer);
@@ -302,15 +326,90 @@ class Connection extends Packages
       return true;
    }
    /**
-    * Run this connection's periodic check when it is due — the worker's
-    * supervision sweep calls it, once a second.
+    * Run this connection's periodic check when it is due, sync read/write
+    * activity between ticks, poll body-decoder deadlines, and enforce any
+    * protocol-armed header-read deadline — called once a second by
+    * `Connections::sweep()`.
     *
     * @param int $now The current wall second.
     */
    public function inspect (int $now): void
    {
-      // ?
-      if ($this->due === 0 || $now < $this->due) {
+      // ? Already closing/closed — nothing left to inspect.
+      if ($this->status > Connections::STATUS_ESTABLISHED) {
+         return;
+      }
+
+      // @ Sync read activity and check protocol-armed HTTP/1.1 header-read
+      //   deadline via private Packages scope (keeps Connection's protected
+      //   property surface unchanged for subclasses).
+      self::$InspectPackage ??= Closure::bind(
+         static function (Packages $Connection, int $now): bool {
+            if ($Connection->readBytes - $Connection->expiredReadBytes >= Packages::READ_PROGRESS_QUANTUM) {
+               $Connection->expiredReadBytes = $Connection->readBytes;
+               $Connection->expiredReads = $Connection->readCount;
+               $Connection->readAt = $now;
+               $Connection->readAtNS = (int) hrtime(true);
+            }
+            else if ($Connection->Decoder === null && $Connection->expiredReads !== $Connection->readCount) {
+               $Connection->expiredReads = $Connection->readCount;
+               $Connection->readAt = $now;
+               $Connection->readAtNS = (int) hrtime(true);
+            }
+
+            return $Connection->carryDeadline !== 0
+               && $Connection->Decoder === null
+               && $Connection->lingering === 0
+               && $Connection->closeAfterDrain === false
+               && $now >= $Connection->carryDeadline;
+         },
+         null,
+         Packages::class
+      );
+      $headerExpired = (self::$InspectPackage)($this, $now);
+
+      // ? Poll stateful body-decoder expiration on silent peers (e.g. chunked
+      //   body / trailer deadlines when the peer stops sending bytes).
+      if ($this->Decoder !== null) {
+         $expire = [$this->Decoder, 'expire'];
+         if (is_callable($expire) && $expire()) {
+            $this->close();
+
+            return;
+         }
+      }
+
+      // ? Protocol-armed header-read deadline (HTTP/1.1 slow-header / CRLF
+      //   drips): enforced even when `connectionIdleTimeout === 0`, while
+      //   never firing on raw TCP, custom decoders, or draining/lingering closes.
+      if ($headerExpired) {
+         $this->close();
+
+         return;
+      }
+
+      // ? Unsupervised connection (`connectionIdleTimeout === 0`): still sync
+      //   write activity so Tier 3 reclaim and diagnostics observe fresh writes.
+      if ($this->due === 0) {
+         if ($this->Watcher === null && $this->expiredWrites !== $this->writes) {
+            $this->expiredWrites = $this->writes;
+            $this->used = $now;
+         }
+
+         return;
+      }
+
+      if ($now < $this->due) {
+         // @ TCP-92: keep `$used` and `$due` in step with write activity
+         //   between periodic checks so an idle keep-alive connection expires
+         //   after 1× `connectionIdleTimeout` instead of 2×. Only runs for
+         //   default idle supervision (`$Watcher === null`).
+         if ($this->Watcher === null && $this->expiredWrites !== $this->writes) {
+            $this->expiredWrites = $this->writes;
+            $this->used = $now;
+            $this->due = $now + $this->cadence;
+         }
+
          return;
       }
 
@@ -543,6 +642,14 @@ class Connection extends Packages
       if ( isSet(Connections::$Connections[$this->id]) ) {
          unset(Connections::$Connections[$this->id]);
          Connections::$closed++;
+         self::$Evaluate ??= Closure::bind(
+            static function (): void {
+               Connections::evaluate();
+            },
+            null,
+            Connections::class
+         );
+         (self::$Evaluate)();
 
          if ($this->handshaking && Connections::$pendingHandshakes > 0) {
             Connections::$pendingHandshakes--;
@@ -556,6 +663,148 @@ class Connection extends Packages
       }
 
       return true;
+   }
+
+   /**
+    * Return the cached `Packages`-scoped reclaim classifier closure so
+    * `Connections::select()` invokes it directly (one frame per candidate)
+    * without importing its later sibling `Packages`.
+    *
+    * Closure returns:
+    *   `0`   — spare
+    *   `< 0` — Tier 2 (stalled), anchor = `-$score - 1`
+    *   `> 0` — Tier 3 (idle keep-alive), anchor = `$score - 1`
+    *
+    * @return Closure(self, int, int, int): int
+    */
+   private static function probe (): Closure // @phpstan-ignore method.unused (fetched once via Closure::bind from Connections)
+   {
+      return self::$ReclaimProbe ??= Closure::bind(
+         static function (Connection $Candidate, int $now, int $nowNS, int $minAge): int {
+            // ? Tier 2(a): stateless incomplete HTTP head (slow-headers / CRLF drip)
+            if (
+               $Candidate->Decoder === null
+               && $Candidate->carryStarted > 0
+               && ($now - $Candidate->carryStarted) >= $minAge
+            ) {
+               return -1 - $Candidate->carryStarted;
+            }
+            // ? Tier 2(b): persistently stalled outbound write (slow-read),
+            //   anchored on `$pendingSince` (refreshed only per WRITE_PROGRESS_QUANTUM
+            //   so active multi-second downloads are spared while 1 B/s trickles evict).
+            //   Monotonic `$pendingSinceNS` prevents wall-second quantization from
+            //   cutting the grace window short at ~1.01 s.
+            if ($Candidate->pendingBuffer !== '' && $Candidate->pendingSince > 0) {
+               $age = $now - $Candidate->pendingSince;
+               if (
+                  $age > $minAge
+                  || (
+                     $age === $minAge
+                     && (
+                        $Candidate->pendingSinceNS === 0
+                        || ($nowNS - $Candidate->pendingSinceNS) >= $minAge * 1_000_000_000
+                     )
+                  )
+               ) {
+                  return -1 - $Candidate->pendingSince;
+               }
+            }
+            // ? Tier 2(c): stateless silent socket that never received an answer
+            //   and holds no active/queued outbound transfers or recent reads;
+            //   monotonic `$startedNS` guards against integer `time()` rollover
+            //   prematurely evicting fresh sockets at ~1.1 s (H-HSC-16).
+            if (
+               $Candidate->Decoder === null
+               && $Candidate->writes === 0
+               && $Candidate->pendingBuffer === ''
+               && $Candidate->uploading === []
+               && $Candidate->stagedUploading === []
+               && $Candidate->pendingResponses === []
+               && $Candidate->directUploadRemaining === 0
+               && $Candidate->downloading === []
+               && $Candidate->writeRegistered === false
+               && $Candidate->expiredReads === $Candidate->readCount
+            ) {
+               $anchor = max(0, $Candidate->started, $Candidate->readAt);
+               $age = $now - $anchor;
+               if (
+                  $age > $minAge
+                  || (
+                     $age === $minAge
+                     && (
+                        $Candidate->startedNS === 0
+                        || $anchor !== $Candidate->started
+                        || ($nowNS - $Candidate->startedNS) >= $minAge * 1_000_000_000
+                     )
+                  )
+               ) {
+                  return -1 - $anchor;
+               }
+            }
+            // ? Tier 2(d) / Tier 3 stateful decoder reclamation (exact object
+            //   identity `$ReclaimableDecoder`, strictly outbound-idle so active
+            //   draining HTTP/2 or pipelined HTTP/1.1 downloads are never evicted):
+            //   - `$reclaimIdle === true`: settled, answered idle HTTP/2 keep-alive
+            //     (`opened === 0`) → Tier 3 (`+$readAt + 1`, never preempts Tier 2).
+            //   - `$reclaimIdle === false`: stalled HTTP/1.1 body/trailer, unsettled
+            //     or zero-stream HTTP/2, or stalled incomplete HTTP/2 body → Tier 2(d)
+            //     (`-1 - $readAt`) when inbound progress stays below `READ_PROGRESS_QUANTUM`.
+            if (
+               $Candidate->Decoder !== null
+               && $Candidate->Decoder === $Candidate->ReclaimableDecoder
+               && $Candidate->pendingBuffer === ''
+               && $Candidate->uploading === []
+               && $Candidate->stagedUploading === []
+               && $Candidate->pendingResponses === []
+               && $Candidate->directUploadRemaining === 0
+               && $Candidate->writeRegistered === false
+            ) {
+               $readAt = $Candidate->readAt > 0 ? $Candidate->readAt : max(0, $Candidate->started);
+               $age = $now - $readAt;
+               $aged = $age > $minAge
+                  || (
+                     $age === $minAge
+                     && (
+                        $Candidate->readAtNS === 0
+                        || $Candidate->readAt <= 0
+                        || ($nowNS - $Candidate->readAtNS) >= $minAge * 1_000_000_000
+                     )
+                  );
+               if ($aged) {
+                  if ($Candidate->reclaimIdle) {
+                     return $readAt + 1;
+                  }
+                  if (($Candidate->readBytes - $Candidate->expiredReadBytes) < Packages::READ_PROGRESS_QUANTUM) {
+                     return -1 - $readAt;
+                  }
+               }
+            }
+            // ? Tier 3: idle answered stateless keep-alive with no active or
+            //   queued transfers and no unobserved writes since last sweep.
+            if (
+               $Candidate->Decoder === null
+               && $Candidate->writes > 0
+               && isSet($Candidate->expiredWrites)
+               && $Candidate->expiredWrites === $Candidate->writes
+               && $Candidate->carry === ''
+               && $Candidate->pendingBuffer === ''
+               && $Candidate->uploading === []
+               && $Candidate->stagedUploading === []
+               && $Candidate->pendingResponses === []
+               && $Candidate->directUploadRemaining === 0
+               && $Candidate->downloading === []
+               && $Candidate->writeRegistered === false
+               && ($now - $Candidate->used) >= $minAge
+            ) {
+               return $Candidate->used + 1;
+            }
+
+            // :
+            return 0;
+         },
+         null,
+         Packages::class
+      );
    }
 
    public function __destruct ()

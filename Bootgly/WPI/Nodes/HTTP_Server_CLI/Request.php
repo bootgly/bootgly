@@ -12,7 +12,7 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI;
 
 
 use const JSON_THROW_ON_ERROR;
-use const PREG_SET_ORDER;
+use const PREG_OFFSET_CAPTURE;
 use function array_keys;
 use function array_map;
 use function array_slice;
@@ -25,6 +25,7 @@ use function date;
 use function explode;
 use function fclose;
 use function fopen;
+use function hrtime;
 use function intdiv;
 use function is_array;
 use function is_file;
@@ -59,6 +60,7 @@ use function trim;
 use function uasort;
 use function unlink;
 use function usort;
+use Closure;
 use JsonException;
 use Throwable;
 
@@ -66,6 +68,7 @@ use const Bootgly\WPI;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\Resources\Storage\Driver;
+use Bootgly\WPI\Endpoints\Servers\Decoder;
 use Bootgly\WPI\Endpoints\Servers\Decoder\States;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers\Table;
@@ -127,6 +130,12 @@ class Request
       '\u0035' => '5', '\u0036' => '6', '\u0037' => '7', '\u0038' => '8', '\u0039' => '9',
       '\u002d' => '-', '\u002D' => '-',
    ];
+   /**
+    * Maximum number of entries scanned from an `Accept*` content-negotiation
+    * header (H-HSC-17, CVE-2020-27223). Bounds regex scanning and sorting work
+    * on attacker-crafted multi-hundred-entry quality-value headers.
+    */
+   private const int MAX_NEGOTIATE = 64;
 
    // * Config
    /** @var int Maximum file size in bytes for multipart/form-data downloads (default: 500MB) */
@@ -825,6 +834,8 @@ class Request
    #[Secret]
    private string $authToken = '';
    private bool $authTokenParsed = false;
+   /** @var null|Closure(Packages, Decoder): void */
+   private static null|Closure $MarkBody = null;
 
 
    public function __construct ()
@@ -1577,14 +1588,15 @@ class Request
    public function decode (Packages $Package, string &$buffer, int $size): States
    {
       // ? HTTP/2 cleartext prior knowledge (RFC 9113 §3.3): Decoder_ carries
-      //   short ambiguous first-read prefixes. Once the first request exposes
-      //   the 14-byte signal `PRI * HTTP/2.0`, this commits the connection to
-      //   HTTP/2; Decoder_HTTP2 then validates the full 24-byte preface.
+      //   short ambiguous first-read prefixes under the HTTP/1.1 head-read
+      //   deadline until all 24 preface octets arrive. Once 24 bytes are
+      //   present and start with `PRI * HTTP/2.0`, this commits the connection
+      //   to HTTP/2 so Decoder_HTTP2 validates the full 24-byte preface.
       if (
          $buffer[0] === 'P'
          && $Package->Connection->writes === 0
          && Server::$enableHTTP2
-         && $size >= 14
+         && $size >= 24
          && strncmp($buffer, HTTP2::PREFACE, 14) === 0
       ) {
          $Decoder = new Decoder_HTTP2;
@@ -1762,6 +1774,7 @@ class Request
                   }
 
                   $Package->Decoder = $Decoder;
+                  self::mark($Package, $Decoder);
                }
             }
             else {
@@ -1790,6 +1803,7 @@ class Request
                      return States::Rejected;
                   }
                   $Package->Decoder = $Waiting;
+                  self::mark($Package, $Waiting);
                }
             }
          }
@@ -1883,6 +1897,7 @@ class Request
          // @ Decoder_Chunked implements Feeding, so TCP_Server_CLI pipelines
          //   every later byte into it exactly once.
          $Package->Decoder = $Chunked;
+         self::mark($Package, $Chunked);
       }
 
       return States::Complete;
@@ -2192,12 +2207,14 @@ class Request
             //   quality lands in $match[2] like the other headers — with the
             //   old capturing subtag, `pt-BR` got quality (float) '-BR' = 0.0
             //   and sorted last (or was dropped by the q=0 filter below).
-            // ! Full RFC 4647 language-range grammar: `*` wildcard and any
-            //   number of alphanumeric subtags (`zh-Hant-TW`, `es-419`,
-            //   `de-Latn-DE-1996-x-private`) — narrower parsing would split
-            //   or drop information before Language::negotiate().
+            // ! RFC 4647 language-range grammar: `*` wildcard and up to 16
+            //   captured alphanumeric subtags (matching `Locales::MAX_SUBTAGS`);
+            //   any `> 16`-subtag tail is still consumed non-capturing so the
+            //   trailing `;q=...` never detaches into phantom tokens, and tags
+            //   with an excess `-subtag` suffix are skipped rather than silently
+            //   truncated into shorter prefixes (H-LANG-1).
             $header = $this->Header->get('Accept-Language');
-            $pattern = '/(\*|[a-z]{1,8}(?:-[a-z0-9]{1,8})*)\s*(?:;\s*q\s*=\s*(\d*(?:\.\d+)?))?/i';
+            $pattern = '/(?|(\*)|([a-z]{1,8}(?:-[a-z0-9]{1,8}){0,15}+)(?:-[a-z0-9]{1,8})*+)\s*(?:;\s*q\s*=\s*(\d*(?:\.\d+)?))?/i';
 
             // ! Per-parse reset — a headerless (or all-accepting) request
             //   must not inherit the previous parse's refusals; a snapshot
@@ -2227,19 +2244,30 @@ class Request
          return [];
       }
 
-      // @ Validate RegEx
-      preg_match_all(
-         $pattern,
-         $header,
-         $matches,
-         PREG_SET_ORDER
-      );
-
+      // @ Scan bounded entries (H-HSC-17, CVE-2020-27223)
       $results = [];
       $refused = [];
-      foreach ($matches as $match) {
-         $item = $match[1];
-         $quality = (float) ($match[2] ?? 1.0);
+      $offset = 0;
+      $length = strlen($header);
+      $parsed = 0;
+      while ($parsed < self::MAX_NEGOTIATE && $offset < $length) {
+         if (preg_match($pattern, $header, $match, PREG_OFFSET_CAPTURE, $offset) !== 1) {
+            break;
+         }
+
+         $offset = $match[0][1] + strlen($match[0][0]);
+         $parsed++;
+         $item = $match[1][0];
+         // ? Drop > 16-subtag language ranges instead of truncating them into
+         //   a shorter prefix (avoids broadening `;q=0` exclusions).
+         if (
+            $with === self::ACCEPTS_LANGUAGES
+            && $item !== '*'
+            && ($header[$match[1][1] + strlen($item)] ?? '') === '-'
+         ) {
+            continue;
+         }
+         $quality = (float) ($match[2][0] ?? 1.0);
 
          // ? RFC 9110: q=0 means "not acceptable" — refused items are kept
          //   apart instead of silently dropped, so language negotiation can
@@ -2619,5 +2647,23 @@ class Request
          $this->_files = [];
          $this->hasFiles = false;
       }
+   }
+
+   /** Mark an installed HTTP/1.1 body decoder eligible for Tier 2(d) reclaim. */
+   private static function mark (Packages $Package, Decoder $Decoder): void
+   {
+      self::$MarkBody ??= Closure::bind(
+         static function (Packages $Package, Decoder $Decoder): void {
+            $Package->ReclaimableDecoder = $Decoder;
+            $Package->reclaimIdle = false;
+            $Package->readAt = time();
+            $Package->readAtNS = (int) hrtime(true);
+            $Package->expiredReadBytes = $Package->readBytes;
+            $Package->expiredReads = $Package->readCount;
+         },
+         null,
+         Packages::class
+      );
+      (self::$MarkBody)($Package, $Decoder);
    }
 }

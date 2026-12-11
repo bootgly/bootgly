@@ -128,6 +128,14 @@ class SSE extends Resource implements Disconnecting
    // # HTTP/2
    private null|Decoder_HTTP2 $H2 = null;
    private null|Stream $Stream = null;
+   /** @var null|Closure(Decoder_HTTP2, bool, bool, int): void */
+   private static null|Closure $ParkHTTP2 = null;
+   /** @var null|Closure(Decoder_HTTP2, int): int */
+   private static null|Closure $TakeHTTP2 = null;
+   /** @var null|Closure(Decoder_HTTP2): bool */
+   private static null|Closure $CurbHTTP2 = null;
+   /** @var null|Closure(Decoder_HTTP2, string): void */
+   private static null|Closure $CancelHTTP2 = null;
    private int $stream = 0;
    // # Supervisor
    private int $timer = 0;
@@ -396,20 +404,41 @@ class SSE extends Resource implements Disconnecting
             // # HEADERS with END_STREAM, no content-length (`null` size)
             $Stream->responded = true;
             $block = Encoder_HTTP2::compress(200, $Header->raw, null);
-            $head = $H2->outbox
-               . Encoder_HTTP2::pack($this->stream, $block, $H2->Remote->frame, HTTP2::FLAG_END_STREAM);
+            $outbox = $H2->outbox;
             $H2->outbox = '';
+            $head = Encoder_HTTP2::pack($this->stream, $block, $H2->Remote->frame, HTTP2::FLAG_END_STREAM);
 
-            // @ Release BEFORE the write (re-entrant close safety — see the
-            //   graceful-close path)
-            $Stream->close();
+            // @ Release BEFORE Stream::close() (re-entrant close safety) and
+            //   stage completed HEADERS in `$H2->outbox` ahead of `park(true)`
+            //   so a synchronous `writing() -> drain() -> resume() -> guard()`
+            //   never evaluates pre-`park()` state while `park() -> guard() ->
+            //   fail()` still emits HEADERS atomically before `GOAWAY`.
             unset($H2->Streams[$this->stream]);
             $H2->opened--;
+            $Stream->close();
+            if (self::check($Connection)) {
+               $H2->outbox = "{$outbox}{$head}{$H2->outbox}";
+               self::park($H2, true);
+               if (self::check($Connection) && $H2->outbox !== '') {
+                  $raw = $H2->outbox;
+                  $H2->outbox = '';
+                  $Connection->writing($Connection->Socket, strlen($raw), $raw);
+               }
+               else {
+                  $H2->outbox = '';
+               }
+            }
          }
          else {
             $head = "HTTP/1.1 200 OK\r\n{$Header->raw}\r\n\r\n";
+            if (
+               $Connection->rejected === false
+               && $Connection->status <= Connections::STATUS_ESTABLISHED
+               && $Connection->lingering === 0
+            ) {
+               $Connection->writing($Connection->Socket, strlen($head), $head);
+            }
          }
-         $Connection->writing($Connection->Socket, strlen($head), $head);
 
          // @ Release the Response from the encode pipeline. The request-
          //   processing lifecycle ended when this final head was selected; it
@@ -766,23 +795,37 @@ class SSE extends Resource implements Disconnecting
             //    stall deadline in supervise() bounds that in time.
             if ($Stream->backlog !== '') {
                $this->draining = true;
+               self::park($H2, false, false);
                $this->notify();
                return;
             }
 
-            $frames = $H2->outbox
-               . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $this->stream, '');
+            $outbox = $H2->outbox;
             $H2->outbox = '';
+            $frames = Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $this->stream, '');
 
-            // @ Release BEFORE the write — writing() can close the
-            //   connection synchronously (decoder teardown clears the
-            //   whole stream map and zeroes `opened`); releasing after
-            //   would then double-decrement the count
-            $Stream->close();
+            // @ Release BEFORE Stream::close() — close() can tear down the
+            //   connection synchronously; stage terminal DATA(END_STREAM) in
+            //   `$H2->outbox` ahead of `park(true)` so a synchronous
+            //   `writing() -> drain() -> resume() -> guard()` never evaluates
+            //   pre-`park()` state while `park() -> guard() -> fail()` still
+            //   emits the final SSE frame atomically before `GOAWAY`.
             unset($H2->Streams[$this->stream]);
             $H2->opened--;
-
-            $Connection->writing($Connection->Socket, strlen($frames), $frames);
+            $sent = self::take($H2, $this->stream);
+            $Stream->close();
+            if (self::check($Connection)) {
+               $H2->outbox = "{$outbox}{$frames}{$H2->outbox}";
+               self::park($H2, true, false, $sent);
+               if (self::check($Connection) && $H2->outbox !== '') {
+                  $raw = $H2->outbox;
+                  $H2->outbox = '';
+                  $Connection->writing($Connection->Socket, strlen($raw), $raw);
+               }
+               else {
+                  $H2->outbox = '';
+               }
+            }
          }
 
          $this->disconnect();
@@ -792,7 +835,12 @@ class SSE extends Resource implements Disconnecting
       // # HTTP/1.1 — terminal chunk, then close the dedicated connection
       $this->disconnect();
 
-      if ($Connection !== null && $Connection->status <= Connections::STATUS_ESTABLISHED) {
+      if (
+         $Connection !== null
+         && $Connection->rejected === false
+         && $Connection->status <= Connections::STATUS_ESTABLISHED
+         && $Connection->lingering === 0
+      ) {
          $Connection->writing($Connection->Socket, 5, "0\r\n\r\n");
 
          // ?: Let a stalled tail drain before closing the socket
@@ -951,20 +999,123 @@ class SSE extends Resource implements Disconnecting
          return;
       }
 
-      $frames = $H2->outbox . Frame::pack(
+      $frame = Frame::pack(
          HTTP2::FRAME_RST_STREAM, 0, $this->stream, pack('N', Errors::Cancel->value)
       );
-      $H2->outbox = '';
 
-      // @ Release BEFORE the write — writing() can close the connection
-      //   synchronously (decoder teardown clears the whole stream map and
-      //   zeroes `opened`); releasing after would double-decrement the
-      //   count. close() notifies this unit (Owner) exactly once.
-      $Stream->close();
+      // @ Release BEFORE Stream::close() and the write — close() or writing()
+      //   can close the connection synchronously (decoder teardown clears the
+      //   whole stream map and zeroes `opened`); releasing after would
+      //   double-decrement the count. close() notifies this unit (Owner) once.
       unset($H2->Streams[$this->stream]);
       $H2->opened--;
+      self::take($H2, $this->stream);
+      $Stream->close();
+      self::park($H2, false, true);
+      if (self::curb($H2) === false) {
+         return;
+      }
+      self::cancel($H2, $frame);
+   }
 
-      $Connection->writing($Connection->Socket, strlen($frames), $frames);
+   /**
+    * Notify `Decoder_HTTP2` after an SSE stream closes or enters window-starved
+    * draining so zero-stream or stalled connections re-arm reclaimability (H-HSC-18 / H-HSC-24).
+    */
+   private static function park (Decoder_HTTP2 $H2, bool $completed = false, bool $aborted = false, int $drained = 0): void
+   {
+      self::$ParkHTTP2 ??= Closure::bind(
+         static function (Decoder_HTTP2 $H2, bool $completed, bool $aborted, int $drained): void {
+            $H2->park($completed, 0, $aborted, false, false, 1, $drained);
+         },
+         null,
+         Decoder_HTTP2::class
+      );
+      (self::$ParkHTTP2)($H2, $completed, $aborted, $drained);
+   }
+
+   /**
+    * Pop per-stream decoder accounting ahead of `Stream::close()` so re-entrant
+    * `$Close` hooks cannot misattribute or drop `$streamSent` across sibling streams.
+    */
+   private static function take (Decoder_HTTP2 $H2, int $stream): int
+   {
+      self::$TakeHTTP2 ??= Closure::bind(
+         static function (Decoder_HTTP2 $H2, int $stream): int {
+            $sent = $H2->streamSent[$stream] ?? 0;
+            unset(
+               $H2->streamSent[$stream],
+               $H2->outputDeadlines[$stream],
+               $H2->backlogOffsets[$stream],
+               $H2->streamDrainProgress[$stream]
+            );
+
+            return $sent;
+         },
+         null,
+         Decoder_HTTP2::class
+      );
+
+      return (self::$TakeHTTP2)($H2, $stream);
+   }
+
+   /**
+    * Charge the per-connection response-budget refusal cap in `Decoder_HTTP2`
+    * when SSE aborts under buffer pressure (`SSE::write()` `permit() === false`,
+    * H-HSC-31).
+    */
+   private static function curb (Decoder_HTTP2 $H2): bool
+   {
+      self::$CurbHTTP2 ??= Closure::bind(
+         static fn (Decoder_HTTP2 $H2): bool => $H2->curb(),
+         null,
+         Decoder_HTTP2::class
+      );
+
+      return (self::$CurbHTTP2)($H2);
+   }
+
+   /**
+    * Flush a stream-abort `RST_STREAM` through `Decoder_HTTP2` so zero-stream
+    * idle deadlines (`guard()`) and `$controlWrote` stay enforced (H-HSC-18).
+    */
+   private static function cancel (Decoder_HTTP2 $H2, string $frame): void
+   {
+      self::$CancelHTTP2 ??= Closure::bind(
+         static function (Decoder_HTTP2 $H2, string $frame): void {
+            $Package = $H2->Package;
+            if (
+               $Package === null
+               || $Package->rejected
+               || $Package->Connection->status > Connections::STATUS_ESTABLISHED
+               || $Package->lingering > 0
+            ) {
+               return;
+            }
+
+            $H2->outbox .= $frame;
+            if ($H2->settled && $H2->lapse() && ($H2->outbox !== '' || $H2->controlWrote)) {
+               if ($H2->guard($Package) !== null) {
+                  return;
+               }
+            }
+            if ($H2->flush($Package) === false || Decoder_HTTP2::check($Package) === false) {
+               return;
+            }
+            $H2->watch();
+         },
+         null,
+         Decoder_HTTP2::class
+      );
+      (self::$CancelHTTP2)($H2, $frame);
+   }
+
+   /** Whether the transport Connection is still open, unrejected, and not lingering. */
+   private static function check (Connection $Connection): bool
+   {
+      return $Connection->rejected === false
+         && $Connection->status <= Connections::STATUS_ESTABLISHED
+         && $Connection->lingering === 0;
    }
 
    /**
@@ -974,7 +1125,12 @@ class SSE extends Resource implements Disconnecting
    {
       // ? Transport gone
       $Connection = $this->Connection;
-      if ($Connection === null || $Connection->status > Connections::STATUS_ESTABLISHED) {
+      if (
+         $Connection === null
+         || $Connection->rejected
+         || $Connection->status > Connections::STATUS_ESTABLISHED
+         || $Connection->lingering > 0
+      ) {
          $this->disconnect();
          return false;
       }
@@ -1019,6 +1175,29 @@ class SSE extends Resource implements Disconnecting
          $vacant = $Stream->backlog === '';
 
          $Stream->backlog .= $payload;
+         $this->wrote = time();
+         // ? Keep SSE events parked on `$Stream->backlog` while TCP is already
+         //   backpressured (`H-HSC-28`): overflow resets only this SSE stream
+         //   via `$this->abort()` instead of overflowing `$Connection->pendingBuffer`
+         //   and killing sibling multiplexed HTTP/2 streams.
+         if (
+            $Connection->pendingBuffer !== ''
+            || $Connection->pendingResponses !== []
+            || $Connection->writeRegistered
+         ) {
+            if ($vacant && $Stream->backlog !== '') {
+               $Stream->drained = time();
+            }
+            if ($H2->outbox !== '') {
+               $buffer = $H2->outbox;
+               $H2->outbox = '';
+
+               return $Connection->writing($Connection->Socket, strlen($buffer), $buffer);
+            }
+
+            return true;
+         }
+
          [$frames, ] = $H2->drain($Stream, $this->stream);
 
          $buffer = "{$H2->outbox}{$frames}";
@@ -1028,7 +1207,9 @@ class SSE extends Resource implements Disconnecting
             $Stream->drained = time();
          }
 
-         $this->wrote = time();
+         if ($buffer === '') {
+            return true;
+         }
 
          // :
          return $Connection->writing($Connection->Socket, strlen($buffer), $buffer);

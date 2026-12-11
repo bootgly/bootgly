@@ -11,12 +11,14 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders;
 
 
+use function count;
 use function ctype_xdigit;
 use function explode;
 use function hexdec;
 use function intdiv;
 use function ltrim;
 use function max;
+use function min;
 use function preg_match;
 use function rtrim;
 use function strcspn;
@@ -47,7 +49,12 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
    //   (set once in init()), never refreshed per packet — a slow-drip body
    //   cannot extend it.
    private const int BODY_DEADLINE = 30;
+   private const int TRAILER_DEADLINE = 5;
    private const int CHUNK_LINE_LIMIT = 8192;
+   private const int CHUNK_EXTENSION_LIMIT = 8192;
+   private const int MAX_CHUNKS = 4096;
+   private const int TINY_CHUNK_THRESHOLD = 256;
+   private const int TINY_CHUNK_MIN_AVERAGE = 16;
    /**
     * Octets never valid inside a chunk extension (all C0 plus DEL). HTAB is NOT
     * in the set: RFC 9112 admits it as BWS around the `;`/`=` delimiters and as
@@ -81,6 +88,7 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
     */
    private const int CHUNK_SIZE_DIGITS = 15;
    private const int TRAILER_LIMIT = 16384;
+   private const int MAX_TRAILERS = 64;
 
    // # States
    private const int READ_SIZE = 0;
@@ -109,9 +117,13 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
    public protected(set) Bodies $Bodies;
    // Absolute decode start time (set once in init(); NOT refreshed per packet).
    private int $decoded = 0;
+   private int $trailerStarted = 0;
    private int $state = self::READ_SIZE;
    private int $chunkSize = 0;
    private int $chunkRead = 0;
+   private int $chunkCount = 0;
+   private int $tinyChunks = 0;
+   private int $extensionBytes = 0;
    private int $totalSize = 0;
    //   Whether this decoder draws on the worker budget: set by `charge()` once
    //   it stays installed past the read that carried the request head. Until
@@ -240,9 +252,13 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
       $this->buffer = '';
       $this->body = '';
       $this->decoded = time();
+      $this->trailerStarted = 0;
       $this->state = self::READ_SIZE;
       $this->chunkSize = 0;
       $this->chunkRead = 0;
+      $this->chunkCount = 0;
+      $this->tinyChunks = 0;
+      $this->extensionBytes = 0;
       $this->totalSize = 0;
    }
 
@@ -332,15 +348,21 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
    }
 
    /**
-    * Has the absolute decode deadline been reached? (audit F-6)
+    * Has the absolute body or trailer decode deadline been reached? (audit F-6,
+    * H-HSC-14)
     *
-    * Anchored to `$decoded` (set once in `init()`), so it is a hard cap from the
-    * start of the chunked body. Unlike a per-packet sliding window, a slow drip
-    * cannot push the deadline back.
+    * Anchored to `$decoded` (`BODY_DEADLINE` = 30 s, set once in `init()`) and
+    * `$trailerStarted` (`TRAILER_DEADLINE` = 5 s, set once on the terminal zero
+    * chunk), so slow drips cannot push either deadline back. Also polled once a
+    * second by `Connection::inspect()` so silent peers time out without sending
+    * another byte.
     */
    public function expire (): bool
    {
-      return (time() - $this->decoded) >= self::BODY_DEADLINE;
+      $now = time();
+
+      return ($now - $this->decoded) >= self::BODY_DEADLINE
+         || ($this->trailerStarted !== 0 && ($now - $this->trailerStarted) >= self::TRAILER_DEADLINE);
    }
 
    public function decode (Packages $Package, string $buffer, int $size): States
@@ -392,13 +414,17 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
          return States::Rejected;
       }
 
-      // @ Process chunks
+      // @ Process chunks using an integer cursor so per-chunk parsing stays
+      //   O(n) instead of copying the trailing buffer on every chunk.
+      $offset = 0;
+      $bufLen = strlen($this->buffer);
+
       while (true) {
          switch ($this->state) {
             case self::READ_SIZE:
                // @ Find the chunk size line (\r\n terminated)
-               $pos = strpos($this->buffer, "\r\n");
-               $lineLength = $pos === false ? strlen($this->buffer) : $pos;
+               $pos = strpos($this->buffer, "\r\n", $offset);
+               $lineLength = $pos === false ? $bufLen - $offset : $pos - $offset;
 
                // ? Chunk-size and extension metadata is not decoded body data,
                //   so enforce an independent cap before parsing the size. The
@@ -416,7 +442,7 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                if ($pos === false) {
                   // ? A bare LF inside an incomplete chunk-size line can never
                   //   form a valid CRLF-terminated size line — reject immediately.
-                  if (strpos($this->buffer, "\n") !== false) {
+                  if (strpos($this->buffer, "\n", $offset) !== false) {
                      $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
                      $Body->waiting = false;
                      $this->reset();
@@ -425,16 +451,28 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                      return States::Rejected;
                   }
 
+                  if ($offset > 0) {
+                     $this->buffer = $offset >= $bufLen ? '' : substr($this->buffer, $offset);
+                  }
                   $Package->consumed = $size;
                   return States::Incomplete; // Need more data
                }
 
-               $sizeLine = substr($this->buffer, 0, $pos);
-               $this->buffer = substr($this->buffer, $pos + 2);
+               $sizeLine = substr($this->buffer, $offset, $pos - $offset);
+               $offset = $pos + 2;
 
                // @ Strip chunk extensions (RFC 9112 §7.1.1)
                $semiPos = strpos($sizeLine, ';');
                if ($semiPos !== false) {
+                  // ! BWS may also precede the FIRST `;`, which puts it on the
+                  //   size side of the split — `1 ;foo=bar` is conformant, and
+                  //   leaving it attached made `ctype_xdigit()` reject the size.
+                  //   Only TRAILING BWS is removed, so `5 garbage` still fails.
+                  //   Measure it before charging so pre-semicolon BWS counts
+                  //   toward `CHUNK_EXTENSION_LIMIT`.
+                  $trimmedSize = rtrim(substr($sizeLine, 0, $semiPos), self::BWS);
+                  $preBws = $semiPos - strlen($trimmedSize);
+
                   // ? RFC 9112 §7.1.1 chunk-ext is `*( ";" token [ "=" ( token
                   //   / quoted-string ) ] )`. The extension region used to be
                   //   discarded unparsed, so a NUL or vertical tab rode along
@@ -444,9 +482,24 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                   //   parses `1;foo="unterminated` differently from a decoder
                   //   that discards it disagrees about where the body ends.
                   $extension = substr($sizeLine, $semiPos);
+                  $extensionLength = strlen($extension);
+                  $charged = $extensionLength + $preBws;
+
+                  // ? Bound cumulative chunk-extension metadata (including
+                  //   pre-semicolon BWS) across the entire request before
+                  //   grammar validation (preserves the single-line 8 KiB cap).
+                  if ($charged > self::CHUNK_EXTENSION_LIMIT - $this->extensionBytes) {
+                     $Package->reject("HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
+                     $Body->waiting = false;
+                     $this->reset();
+                     $Package->Decoder = null;
+                     $Package->consumed = 0;
+                     return States::Rejected;
+                  }
+                  $this->extensionBytes += $charged;
 
                   if (
-                     strcspn($extension, self::EXTENSION_CTL) !== strlen($extension)
+                     strcspn($extension, self::EXTENSION_CTL) !== $extensionLength
                      || self::check($extension) === false
                   ) {
                      $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
@@ -457,11 +510,7 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                      return States::Rejected;
                   }
 
-                  // ! BWS may also precede the FIRST `;`, which puts it on the
-                  //   size side of the split — `1 ;foo=bar` is conformant, and
-                  //   leaving it attached made `ctype_xdigit()` reject the size.
-                  //   Only TRAILING BWS is removed, so `5 garbage` still fails.
-                  $sizeLine = rtrim(substr($sizeLine, 0, $semiPos), self::BWS);
+                  $sizeLine = $trimmedSize;
                }
 
                // ! RFC 9112 §7.1 — chunk-size = 1*HEXDIG (no signs, no
@@ -488,6 +537,22 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                $significant = ltrim($sizeLine, '0');
                $sigLen = strlen($significant);
 
+               // ? Charge excess leading `'0'` padding against the cumulative
+               //   chunk-line metadata budget (keeping one `'0'` free for the
+               //   terminal zero chunk).
+               $leadingZeros = strlen($sizeLine) - ($sigLen === 0 ? 1 : $sigLen);
+               if ($leadingZeros > 0) {
+                  if ($leadingZeros > self::CHUNK_EXTENSION_LIMIT - $this->extensionBytes) {
+                     $Package->reject("HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
+                     $Body->waiting = false;
+                     $this->reset();
+                     $Package->Decoder = null;
+                     $Package->consumed = 0;
+                     return States::Rejected;
+                  }
+                  $this->extensionBytes += $leadingZeros;
+               }
+
                if ($sigLen > self::CHUNK_SIZE_DIGITS) {
                   // ? Signed 64-bit integer overflow (> 0x7FFFFFFFFFFFFFFF)
                   //   answers 400 (matching Content-Length overflow in
@@ -510,6 +575,7 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                   // @ A zero chunk starts the terminal section; completion
                   //   still requires the optional trailers and final CRLF.
                   $this->state = self::READ_TRAILERS;
+                  $this->trailerStarted = time();
                   break;
                }
 
@@ -530,6 +596,36 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                   return States::Rejected;
                }
 
+               // ? Bound per-chunk framing amplification (tiny-chunk floods and
+               //   excessive chunk counts). Leaky-bucket tiny-chunk tracking
+               //   lets legitimate record+delimiter streams (e.g. NDJSON
+               //   `[64 B]["\n"]`) pass while catching tiny-chunk floods even
+               //   after a leading large chunk; above `MAX_CHUNKS`, require an
+               //   average of >= 1 KiB/chunk and cap total chunks at 65,536.
+               $this->chunkCount++;
+               $maxChunks = min(65_536, max(self::MAX_CHUNKS, intdiv(max(0, Server\Request::$maxBodySize), 4096)));
+               if ($chunkSize < self::TINY_CHUNK_MIN_AVERAGE) {
+                  $this->tinyChunks++;
+               }
+               else if ($chunkSize >= 64 && $this->tinyChunks > 0) {
+                  $this->tinyChunks--;
+               }
+               if (
+                  $this->chunkCount > $maxChunks
+                  || $this->tinyChunks > self::TINY_CHUNK_THRESHOLD
+                  || (
+                     $this->chunkCount > self::MAX_CHUNKS
+                     && ($this->totalSize + $chunkSize) < $this->chunkCount * 1024
+                  )
+               ) {
+                  $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
+                  $Body->waiting = false;
+                  $this->reset();
+                  $Package->Decoder = null;
+                  $Package->consumed = 0;
+                  return States::Rejected;
+               }
+
                $this->chunkSize = $chunkSize;
                $this->chunkRead = 0;
                $this->state = self::READ_DATA;
@@ -537,20 +633,26 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
 
             case self::READ_DATA:
                $remaining = $this->chunkSize - $this->chunkRead;
-               $available = strlen($this->buffer);
+               $available = $bufLen - $offset;
 
                if ($available === 0) {
+                  if ($offset > 0) {
+                     $this->buffer = '';
+                  }
                   $Package->consumed = $size;
                   return States::Incomplete; // Need more data
                }
 
                $toRead = ($available < $remaining) ? $available : $remaining;
-               $this->body .= substr($this->buffer, 0, $toRead);
-               $this->buffer = substr($this->buffer, $toRead);
+               $this->body .= substr($this->buffer, $offset, $toRead);
+               $offset += $toRead;
                $this->chunkRead += $toRead;
                $this->totalSize += $toRead;
 
                if ($this->chunkRead < $this->chunkSize) {
+                  if ($offset > 0) {
+                     $this->buffer = $offset >= $bufLen ? '' : substr($this->buffer, $offset);
+                  }
                   $Package->consumed = $size;
                   return States::Incomplete; // Need more data for this chunk
                }
@@ -560,10 +662,11 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                //   previous code blindly skipped 2 bytes without asserting
                //   they were CRLF, letting attacker-chosen framing corrupt
                //   body boundaries.
-               if (strlen($this->buffer) < 2) {
+               $available = $bufLen - $offset;
+               if ($available < 2) {
                   // ? A single octet after chunk-data that is not `\r` (e.g.
                   //   bare `\n`) can never form the mandatory CRLF terminator.
-                  if ($this->buffer !== '' && $this->buffer[0] !== "\r") {
+                  if ($available === 1 && $this->buffer[$offset] !== "\r") {
                      $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
                      $Body->waiting = false;
                      $this->reset();
@@ -571,10 +674,13 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                      $Package->consumed = 0;
                      return States::Rejected;
                   }
+                  if ($offset > 0) {
+                     $this->buffer = $offset >= $bufLen ? '' : substr($this->buffer, $offset);
+                  }
                   $Package->consumed = $size;
                   return States::Incomplete; // Need the trailing CRLF
                }
-               if ($this->buffer[0] !== "\r" || $this->buffer[1] !== "\n") {
+               if ($this->buffer[$offset] !== "\r" || $this->buffer[$offset + 1] !== "\n") {
                   $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
                   $Body->waiting = false;
                   $this->reset();
@@ -582,24 +688,24 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                   $Package->consumed = 0;
                   return States::Rejected;
                }
-               $this->buffer = substr($this->buffer, 2);
+               $offset += 2;
 
                $this->state = self::READ_SIZE;
                break;
 
             case self::READ_TRAILERS:
-               $length = strlen($this->buffer);
+               $length = $bufLen - $offset;
                // ? Fast path: empty trailer section terminated by CRLF.
                //   Everything after it belongs to the pipeline.
-               if ($length >= 2 && $this->buffer[0] === "\r" && $this->buffer[1] === "\n") {
-                  $this->buffer = substr($this->buffer, 2);
+               if ($length >= 2 && $this->buffer[$offset] === "\r" && $this->buffer[$offset + 1] === "\n") {
+                  $offset += 2;
                }
                else {
                   // ? Neither an empty trailer terminator nor a trailer field-name
                   //   can begin with `\n` (bare LF) or `\r` followed by non-`\n`.
                   if (
-                     ($length >= 1 && $this->buffer[0] === "\n")
-                     || ($length >= 2 && $this->buffer[0] === "\r")
+                     ($length >= 1 && $this->buffer[$offset] === "\n")
+                     || ($length >= 2 && $this->buffer[$offset] === "\r")
                   ) {
                      $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
                      $Body->waiting = false;
@@ -609,13 +715,19 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                      return States::Rejected;
                   }
                   if ($length < 2) {
+                     if ($offset > 0) {
+                        $this->buffer = $offset >= $bufLen ? '' : substr($this->buffer, $offset);
+                     }
                      $Package->consumed = $size;
                      return States::Incomplete;
                   }
 
-                  $trailerEnd = strpos($this->buffer, "\r\n\r\n");
+                  $trailerEnd = strpos($this->buffer, "\r\n\r\n", $offset);
                   if ($trailerEnd === false) {
-                     if ($length > self::TRAILER_LIMIT) {
+                     if (
+                        $length > self::TRAILER_LIMIT
+                        || substr_count($this->buffer, "\r\n", $offset) > self::MAX_TRAILERS
+                     ) {
                         $Package->reject("HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
                         $Body->waiting = false;
                         $this->reset();
@@ -626,7 +738,7 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                      // ? Bare LF inside an unfinished trailer section (e.g.
                      //   `X-A: b\n\r\n`) can never form valid CRLF-framed
                      //   trailers — reject immediately instead of waiting.
-                     if (substr_count($this->buffer, "\n") !== substr_count($this->buffer, "\r\n")) {
+                     if (substr_count($this->buffer, "\n", $offset) !== substr_count($this->buffer, "\r\n", $offset)) {
                         $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
                         $Body->waiting = false;
                         $this->reset();
@@ -635,11 +747,15 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                         return States::Rejected;
                      }
 
+                     if ($offset > 0) {
+                        $this->buffer = $offset >= $bufLen ? '' : substr($this->buffer, $offset);
+                     }
                      $Package->consumed = $size;
                      return States::Incomplete;
                   }
 
-                  if ($trailerEnd > self::TRAILER_LIMIT) {
+                  $trailerLength = $trailerEnd - $offset;
+                  if ($trailerLength > self::TRAILER_LIMIT) {
                      $Package->reject("HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
                      $Body->waiting = false;
                      $this->reset();
@@ -648,8 +764,17 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                      return States::Rejected;
                   }
 
-                  $trailers = substr($this->buffer, 0, $trailerEnd);
-                  foreach (explode("\r\n", $trailers) as $line) {
+                  $trailers = substr($this->buffer, $offset, $trailerLength);
+                  $lines = explode("\r\n", $trailers);
+                  if (count($lines) > self::MAX_TRAILERS) {
+                     $Package->reject("HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
+                     $Body->waiting = false;
+                     $this->reset();
+                     $Package->Decoder = null;
+                     $Package->consumed = 0;
+                     return States::Rejected;
+                  }
+                  foreach ($lines as $line) {
                      // @ RFC 9110 field-line syntax. Requiring a token field
                      //   name prevents a request line from being accepted as
                      //   a trailer when the final empty line is missing.
@@ -666,15 +791,13 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
                      }
                   }
 
-                  $this->buffer = substr($this->buffer, $trailerEnd + 4);
+                  $offset = $trailerEnd + 4;
                }
 
                // @ Convert the raw parser cursor into a current-call cursor.
                //   Parsed bytes carried from previous reads are excluded;
-               //   bytes after the terminal section stay in `$this->buffer`
-               //   until the cursor is captured, then the TCP pipeline owns
-               //   the untouched suffix from its original input.
-               $wireConsumed = $carried + $size - strlen($this->buffer);
+               //   bytes after `$offset` remain untouched for the TCP pipeline.
+               $wireConsumed = $carried + $size - ($bufLen - $offset);
                $consumed = $wireConsumed > $carried
                   ? $wireConsumed - $carried
                   : 0;

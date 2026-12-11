@@ -23,6 +23,7 @@ use function strncmp;
 use function strpos;
 use function strtolower;
 use function substr;
+use Closure;
 use Generator;
 use Throwable;
 
@@ -33,6 +34,7 @@ use Bootgly\API\Workables\Server as SAPI;
 use Bootgly\API\Workables\Server\Middlewares;
 use Bootgly\WPI\Endpoints\Servers\Packages;
 use Bootgly\WPI\Events\Cancellation;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCPPackages;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI as Server;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\Challenges;
@@ -101,6 +103,10 @@ class Encoder_ extends Encoders
    // # Whether the worker cache was invalidated for the current mediated
    //   configuration. Kept across requests so a stable stack pays one flush.
    private static bool $guarded = false;
+   // # Reference alias to `Connections::$pressured`, bound once per worker so
+   //   the per-request hot path reads an inline static bool with zero calls.
+   private static bool $pressured = false;
+   private static bool $bound = false;
    // # Response fields the encoder owns or regenerates per response. When a
    //   mutated replay restores the cached representation, these must come from
    //   THIS response, never from the stored head.
@@ -280,6 +286,20 @@ class Encoder_ extends Encoders
       self::$adopted = true;
    }
 
+   /** Alias `Connections::$pressured` by reference once per worker process. */
+   private static function bind (): void
+   {
+      self::$bound = true;
+      $Ref = Closure::bind(
+         static function & (): bool {
+            return Connections::$pressured;
+         },
+         null,
+         Connections::class
+      );
+      self::$pressured = &$Ref();
+   }
+
    /**
     * Fetch cacheable HTTP/1.1 wire after admission middleware has run.
     */
@@ -289,6 +309,7 @@ class Encoder_ extends Encoders
          Cache::$entries === []
          || isSet(Cache::$URIs[$Request->URI]) === false
          || $Request->closeConnection
+         || self::$pressured
          || $Request->protocol !== 'HTTP/1.1'
          || $Request->URI === Server::$health
          || (Server::$metrics !== null && Exposition::match($Request->URI))
@@ -330,6 +351,9 @@ class Encoder_ extends Encoders
    public static function encode (Packages $Packages, null|int &$length): string
    {
       /** @var TCPPackages $Packages */
+      if (self::$bound === false) {
+         self::bind();
+      }
       // @ Get callbacks
       $Request  = Server::$Request;
       $Response = &Server::$Response;
@@ -485,6 +509,15 @@ class Encoder_ extends Encoders
             $H2 = $Packages->decoded;
             if ($Request->stream !== 0 && $H2 instanceof Decoder_HTTP2) {
                $H2->deny($Request->stream, $refused ? 503 : 500);
+               if (
+                  $Packages->rejected
+                  || $Packages->Connection->status > Connections::STATUS_ESTABLISHED
+                  || $Packages->lingering > 0
+               ) {
+                  $length = 0;
+
+                  return '';
+               }
                $raw = $H2->outbox;
                $H2->outbox = '';
                $length = strlen($raw);
@@ -1132,6 +1165,20 @@ class Encoder_ extends Encoders
          return '';
       }
 
+      // @ Adaptive connection close under worker pressure (H-HSC-16): armed
+      //   only after `Handled` deferrals, SSE handoffs, and successful 101
+      //   upgrades have exited, so live upgrades/streams are never aborted
+      //   and cancelled upgrades (`101 -> 403/500`) still close cleanly.
+      //   Covers both HTTP/1.1 and HTTP/1.0 keep-alive (`stream === 0`).
+      $pressured = self::$pressured && $Request->stream === 0;
+      if ($pressured) {
+         if ($Request->protocol === 'HTTP/1.1') {
+            $Response->Header->set('Connection', 'close');
+         }
+
+         $Packages->closeAfterWrite = true;
+      }
+
       // @ End of the synchronous request cycle: every consumer allowed to read
       //   the body has run (handler, middlewares, `Handled` listeners), and
       //   nothing below reads it — replay compares Response state, `encode()`
@@ -1164,7 +1211,8 @@ class Encoder_ extends Encoders
          // ?: Nothing touched the admitted response after $Next — the stored
          //   bytes ARE this response, so return them without re-encoding.
          if (
-            $Response->Body->raw === self::$admittedBody
+            $pressured === false
+            && $Response->Body->raw === self::$admittedBody
             && $Header->fields === self::$admittedFields
             && $Header->prepared === self::$admittedPrepared
             && $Header->queued === self::$admittedQueued
@@ -1207,8 +1255,9 @@ class Encoder_ extends Encoders
          // @ Encode HTTP Response
          $buffer = $Response->encode($Packages, $length);
 
-         // ? Route response cache opt-in — store the built wire bytes
-         if ($Response->cache !== 0) {
+         // ? Route response cache opt-in — store the built wire bytes (never
+         //   stash a response carrying a pressure-injected `Connection: close`)
+         if ($Response->cache !== 0 && $pressured === false) {
             // ! Any mediated lifecycle is per-request by policy. Raw final wire
             //   cannot retain source/precedence ownership for Received listeners,
             //   generic middleware or Handled output, so only an unmediated

@@ -28,6 +28,7 @@ use Bootgly\API\Workables\Server as SAPI;
 use Bootgly\API\Workables\Server\Middlewares;
 use Bootgly\WPI\Endpoints\Servers\Packages;
 use Bootgly\WPI\Events\Cancellation;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCPPackages;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI as Server;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\Challenges;
@@ -201,6 +202,15 @@ class Encoder_Testing extends Encoders
             $H2 = $Packages->decoded;
             if ($Request->stream !== 0 && $H2 instanceof Decoder_HTTP2) {
                $H2->deny($Request->stream, $refused ? 503 : 500);
+               if (
+                  $Packages->rejected
+                  || $Packages->Connection->status > Connections::STATUS_ESTABLISHED
+                  || $Packages->lingering > 0
+               ) {
+                  $length = 0;
+
+                  return '';
+               }
                $raw = $H2->outbox;
                $H2->outbox = '';
                $length = strlen($raw);

@@ -14,14 +14,22 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders;
 use function array_key_first;
 use function array_key_last;
 use function count;
-use function min;
+use function intdiv;
+use function preg_match;
+use function stripos;
 use function strncmp;
 use function strpos;
 use function strtolower;
 use function substr;
+use function substr_count;
+use function time;
+use Closure;
+use WeakMap;
 
 use Bootgly\WPI\Endpoints\Servers\Decoder\States;
 use Bootgly\WPI\Endpoints\Servers\Packages;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCP_Packages;
 use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI as Server;
@@ -37,6 +45,20 @@ class Decoder_ extends Decoders
     * well below it, and a long one would sit in worker memory unledgered.
     */
    public const int MEMOIZED = 32;
+   /**
+    * Maximum HTTP/1.1 pipelined requests admitted in one transport read or
+    * while earlier responses remain undrained in `$pendingBuffer` (H-HSC-15,
+    * CVE-2026-54273). Enforced here rather than in `TCP_Server_CLI\Packages`
+    * so raw TCP and custom binary framers are never affected.
+    */
+   private const int MAX_PIPELINE = 64;
+   /**
+    * Maximum leading empty CRLF lines ignored prior to a request-line
+    * (RFC 9112 §2.2) and absolute wall-second deadline for receiving a
+    * complete HTTP/1.1 request head (H-HSC-16).
+    */
+   private const int MAX_LEADING_CRLF = 8;
+   private const int HEADER_READ_TIMEOUT = 5;
    /**
     * Request field names a memo may retain.
     *
@@ -100,33 +122,205 @@ class Decoder_ extends Decoders
       'x-requested-with' => true,
    ];
 
+   // * Metadata
+   /**
+    * Cumulative leading CRLF lines received before a request-line, per
+    * connection Package (guards against slow `\r\n` drips bypassing carry).
+    *
+    * @var null|WeakMap<TCP_Packages, array{start: int, lines: int}>
+    */
+   private null|WeakMap $Padding = null;
+   //   Reference alias to `TCP_Packages::$pipelineDepth`, bound once per worker
+   //   so the per-request hot path reads an inline static int with zero calls.
+   private static int $pipelineDepth = 0;
+   private static bool $bound = false;
+   /** @var null|Closure(TCP_Packages): int */
+   private static null|Closure $Owed = null;
+   /** @var null|Closure(TCP_Packages, int): void */
+   private static null|Closure $ArmDeadline = null;
+   /** @var null|Closure(Connection): void */
+   private static null|Closure $EnrollCarry = null;
+
    public function decode (Packages $Package, string $buffer, int $size): States
    {
       /** @var array<string,Request> $inputs */
       static $inputs = []; // @ L1 cache (stable/hot keys)
       /** @var TCP_Packages $Package */
+      if (self::$bound === false) {
+         self::bind();
+      }
 
-      // ? RFC 7230 section 3.5 robustness: ignore empty line(s) — CRLF —
-      //   received prior to the request-line. Lenient peers emit stray
-      //   CRLFs between pipelined requests; the skipped padding COUNTS AS
-      //   CONSUMED so the transport's pipeline/carry offsets stay exact
-      //   (retaining padding would poison the next request's reassembly).
-      //   Hot path pays one first-byte compare.
+      // ? Backpressured pipeline cap (H-HSC-15): reject BEFORE decoding when
+      //   earlier responses remain undrained and owed responses hit `MAX_PIPELINE`,
+      //   so multipart uploads or handlers never leak temp files/quota.
+      if (
+         ($Package->pendingBuffer !== '' || $Package->pendingResponses !== [])
+         && self::tally($Package) >= self::MAX_PIPELINE
+      ) {
+         $Package->Connection->close();
+         $Package->consumed = 0;
+
+         return States::Rejected;
+      }
+
+      // ? RFC 7230 §3.5 / RFC 9112 §2.2 robustness: ignore leading empty
+      //   CRLF line(s) prior to the request-line, bounded in count and wall
+      //   time so slow `\r\n` drips cannot hold a slot with an empty carry.
       $skipped = 0;
       if ($buffer[0] === "\r") {
          while (substr($buffer, $skipped, 2) === "\r\n") {
             $skipped += 2;
+            if ($skipped > self::MAX_LEADING_CRLF * 2) {
+               if ($this->Padding !== null) {
+                  unset($this->Padding[$Package]);
+               }
+               $Package->reject("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+               $Package->consumed = 0;
+
+               return States::Rejected;
+            }
          }
 
-         // ? Only padding in this event: consume it all and wait.
-         if ($skipped >= $size) {
-            $Package->consumed = $size;
+         // ? Only padding (or padding + a trailing split `\r` of the next CRLF)
+         //   in this event: consume complete `\r\n` pairs, keep any trailing
+         //   `\r` in carry for reassembly, arm the head-read deadline, and
+         //   reject once cumulative lines or wall time exceed their bounds.
+         $trailingCR = $size - $skipped === 1 && $buffer[$skipped] === "\r";
+         if ($skipped >= $size || $trailingCR) {
+            if ($skipped > 0) {
+               $this->Padding ??= new WeakMap;
+               $now = time();
+               $entry = $this->Padding[$Package] ?? ['start' => $now, 'lines' => 0];
+               $entry['lines'] += intdiv($skipped, 2);
+               $this->Padding[$Package] = $entry;
+
+               if (
+                  $entry['lines'] > self::MAX_LEADING_CRLF
+                  || ($now - $entry['start']) >= self::HEADER_READ_TIMEOUT
+               ) {
+                  unset($this->Padding[$Package]);
+                  $Package->reject("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                  $Package->consumed = 0;
+
+                  return States::Rejected;
+               }
+            }
+
+            self::arm($Package);
+            $Package->consumed = $skipped;
+
             return States::Incomplete;
          }
 
          if ($skipped > 0) {
+            if ($this->Padding !== null && isSet($this->Padding[$Package])) {
+               $entry = $this->Padding[$Package];
+               unset($this->Padding[$Package]);
+               if ($entry['lines'] + intdiv($skipped, 2) > self::MAX_LEADING_CRLF) {
+                  $Package->reject("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                  $Package->consumed = 0;
+
+                  return States::Rejected;
+               }
+            }
             $buffer = substr($buffer, $skipped);
             $size -= $skipped;
+         }
+      }
+      else if ($this->Padding !== null && isSet($this->Padding[$Package])) {
+         unset($this->Padding[$Package]);
+      }
+
+      // ? Pipeline flood guards (H-HSC-15, CVE-2026-54273):
+      //   1. Pre-flight on the first pipelined sub-request (`$dispatches === 1`,
+      //      after Request #1 finished synchronously without installing a
+      //      stateful decoder like `Decoder_Holding`): reject a read packing
+      //      >= 64 more bodyless (or single `Content-Length: 0`) heads (>= 65
+      //      total) in O(n). Using `finish()` flushes Request #1's gathered
+      //      response cleanly before closing — never silently dropping an
+      //      already-executed response and never appending an unsolicited extra
+      //      status line behind it.
+      //   2. In-read cap AFTER 64 completed dispatches: an incomplete 65th tail
+      //      is carried after flushing all 64 responses (or rejected 431 once
+      //      >= 16 KiB); a complete 65th head is rejected with 429 behind the
+      //      flushed 64 responses.
+      $dispatches = self::$pipelineDepth;
+      if ($dispatches !== 0) {
+         if (
+            $dispatches === 1
+            && $size >= 1024
+            && substr_count($buffer, "\r\n\r\n") >= self::MAX_PIPELINE
+         ) {
+            $scan = 0;
+            $heads = 0;
+            while ($heads < self::MAX_PIPELINE && $scan < $size) {
+               if ($buffer[$scan] === "\r") {
+                  $pad = 0;
+                  while (substr($buffer, $scan + $pad, 2) === "\r\n") {
+                     $pad += 2;
+                     if ($pad > self::MAX_LEADING_CRLF * 2) {
+                        break 2;
+                     }
+                  }
+                  $scan += $pad;
+                  if ($scan >= $size) {
+                     break;
+                  }
+               }
+               $end = strpos($buffer, "\r\n\r\n", $scan);
+               if ($end === false || $end === $scan) {
+                  break;
+               }
+               $head = substr($buffer, $scan, $end - $scan);
+               if (stripos($head, "\r\ntransfer-encoding:") !== false) {
+                  break;
+               }
+               $clPos = stripos($head, "\r\ncontent-length:");
+               if (
+                  $clPos !== false
+                  && (
+                     stripos($head, "\r\ncontent-length:", $clPos + 17) !== false
+                     || preg_match('/\A\r\ncontent-length:[ \t]*0+[ \t]*(?:\r\n|\z)/i', substr($head, $clPos)) !== 1
+                  )
+               ) {
+                  break;
+               }
+               $heads++;
+               $scan = $end + 4;
+            }
+            if ($heads >= self::MAX_PIPELINE) {
+               if ($Package->pendingBuffer !== '' || $Package->pendingResponses !== []) {
+                  $Package->Connection->close();
+               }
+               else {
+                  // @ Flush Request #1's gathered response cleanly before closing
+                  //   (never silently discard an already-executed response, and
+                  //   never append an unsolicited extra status line to the flood).
+                  $Package->finish();
+               }
+               $Package->consumed = 0;
+
+               return States::Rejected;
+            }
+         }
+         else if ($dispatches >= self::MAX_PIPELINE) {
+            if (strpos($buffer, "\r\n\r\n") === false) {
+               if ($size >= 16_384) {
+                  $Package->reject("HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                  $Package->consumed = 0;
+
+                  return States::Rejected;
+               }
+               self::arm($Package);
+               $Package->consumed = $skipped;
+
+               return States::Incomplete;
+            }
+
+            $Package->reject("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+            $Package->consumed = 0;
+
+            return States::Rejected;
          }
       }
 
@@ -147,18 +341,17 @@ class Decoder_ extends Decoders
          return States::Complete;
       }
 
-      // ? h2c prior-knowledge neutral sniffing. A one-byte `P` can be a
-      //   segmented POST/PUT/PATCH, so an ambiguous short prefix returns
-      //   Incomplete with nothing consumed — the transport carry retains it
-      //   and the next event reassembles until the protocol can be
-      //   distinguished (`Request::decode()` commits HTTP/2 at >= 14 bytes).
+      // ? h2c prior-knowledge neutral sniffing. Carry any valid < 24-byte
+      //   prefix of the HTTP/2 connection preface under `HEADER_READ_TIMEOUT`
+      //   until all 24 octets arrive (so a 14-byte `"PRI * HTTP/2.0"` stall
+      //   cannot enter `Decoder_HTTP2` and escape the head-read deadline).
       if (
          $buffer[0] === 'P'
          && Server::$enableHTTP2
          && $Package->Connection->writes === 0
       ) {
-         $signal = min($size, 14);
-         if (strncmp($buffer, HTTP2::PREFACE, $signal) === 0 && $size < 14) {
+         if ($size < 24 && strncmp($buffer, HTTP2::PREFACE, $size) === 0) {
+            self::arm($Package);
             $Package->consumed = $skipped;
             return States::Incomplete;
          }
@@ -412,6 +605,64 @@ class Decoder_ extends Decoders
          }
       }
 
+      // ? Incomplete HTTP/1.1 head (no body/protocol decoder took over): arm
+      //   the absolute header-read deadline once so slowloris drips time out.
+      if ($state === States::Incomplete && $Package->Decoder === null) {
+         self::arm($Package);
+      }
+
       return $state;
+   }
+
+   /** Alias `TCP_Packages::$pipelineDepth` by reference once per worker process. */
+   private static function bind (): void
+   {
+      self::$bound = true;
+      $Ref = Closure::bind(
+         static function & (): int {
+            return TCP_Packages::$pipelineDepth;
+         },
+         null,
+         TCP_Packages::class
+      );
+      self::$pipelineDepth = &$Ref();
+   }
+   /** Read owed responses still buffered in `$pendingBuffer`/`$pendingResponses`. */
+   private static function tally (TCP_Packages $Package): int
+   {
+      self::$Owed ??= Closure::bind(
+         static fn (TCP_Packages $Package): int => $Package->owedResponses,
+         null,
+         TCP_Packages::class
+      );
+
+      return (self::$Owed)($Package);
+   }
+   /** Arm the absolute HTTP/1.1 header-read deadline once on `$Package`. */
+   private static function arm (TCP_Packages $Package): void
+   {
+      self::$ArmDeadline ??= Closure::bind(
+         static function (TCP_Packages $Package, int $timeout): void {
+            if ($Package->carryStarted === 0) {
+               $now = time();
+               $Package->carryStarted = $now;
+               $Package->carryDeadline = $now + $timeout;
+            }
+         },
+         null,
+         TCP_Packages::class
+      );
+      (self::$ArmDeadline)($Package, self::HEADER_READ_TIMEOUT);
+
+      if (isSet($Package->Connection)) {
+         self::$EnrollCarry ??= Closure::bind(
+            static function (Connection $Connection): void {
+               Connections::enroll($Connection, false);
+            },
+            null,
+            Connections::class
+         );
+         (self::$EnrollCarry)($Package->Connection);
+      }
    }
 }

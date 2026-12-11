@@ -418,9 +418,18 @@ class Session implements Disconnecting, Resident
     */
    public function hold (int $carry, int $reassembly): bool
    {
-      // ? Nothing unfinished remains
+      // ? Nothing unfinished remains: release the ledger and end the deadline
+      //   only when no fragmented message is open (`reassemblyOpcode === 0`).
+      //   A 0-byte fragmented message still owns an open reassembly state and
+      //   must arm `maxMessageWallTime` (H-WS-8).
       if ($carry <= 0 && $reassembly <= 0) {
-         $this->release();
+         if ($this->reassemblyOpcode === 0) {
+            $this->release();
+         }
+         else {
+            $this->Buffers->release();
+            $this->arm();
+         }
 
          return true;
       }

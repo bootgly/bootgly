@@ -11,10 +11,14 @@
 namespace Bootgly\WPI\Nodes\WS_Server_CLI\Decoders;
 
 
+use function time;
+use Closure;
 use SensitiveParameter;
 
 use Bootgly\WPI\Endpoints\Servers\Decoder\States;
 use Bootgly\WPI\Endpoints\Servers\Packages;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCP_Packages;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Frame;
 use Bootgly\WPI\Nodes\WS_Server_CLI\Decoders;
@@ -24,6 +28,18 @@ use Bootgly\WPI\Nodes\WS_Server_CLI\Session;
 
 class Decoder_ extends Decoders
 {
+   /**
+    * Absolute wall-second deadline for receiving a complete WebSocket
+    * HTTP/1.1 upgrade head (mirrors `HTTP_Server_CLI\Decoders\Decoder_`).
+    */
+   private const int HEADER_READ_TIMEOUT = 5;
+
+   // * Metadata
+   /** @var null|Closure(TCP_Packages, int): void */
+   private static null|Closure $ArmDeadline = null;
+   /** @var null|Closure(Connection): void */
+   private static null|Closure $EnrollCarry = null;
+
    /**
     * Decode the HTTP/1.1 upgrade head and answer the handshake.
     *
@@ -41,9 +57,13 @@ class Decoder_ extends Decoders
       $Frame = Frame::parse($Package, $buffer, $size);
       if ($Frame === null) {
          $Package->consumed = 0;
-         return $Package->rejected
-            ? States::Rejected
-            : States::Incomplete;
+         if ($Package->rejected) {
+            return States::Rejected;
+         }
+
+         self::arm($Package);
+
+         return States::Incomplete;
       }
 
       // ? Plain HTTP request (no upgrade token) — serve the configured
@@ -123,5 +143,33 @@ class Decoder_ extends Decoders
 
       // :
       return States::Complete;
+   }
+
+   /** Arm the absolute upgrade head-read deadline once on `$Package`. */
+   private static function arm (TCP_Packages $Package): void
+   {
+      self::$ArmDeadline ??= Closure::bind(
+         static function (TCP_Packages $Package, int $timeout): void {
+            if ($Package->carryStarted === 0) {
+               $now = time();
+               $Package->carryStarted = $now;
+               $Package->carryDeadline = $now + $timeout;
+            }
+         },
+         null,
+         TCP_Packages::class
+      );
+      (self::$ArmDeadline)($Package, self::HEADER_READ_TIMEOUT);
+
+      if (isSet($Package->Connection)) {
+         self::$EnrollCarry ??= Closure::bind(
+            static function (Connection $Connection): void {
+               Connections::enroll($Connection, false);
+            },
+            null,
+            Connections::class
+         );
+         (self::$EnrollCarry)($Package->Connection);
+      }
    }
 }

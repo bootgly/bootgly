@@ -60,12 +60,10 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
  *   `gc_collect_cycles()`) before the first peer and once all 300 are idle.
  *   Measured per idle peer (PHP 8.5, 2026-10-12): HEAD b98692a0 56,018 B,
  *   the fix 4,258 B (the connection itself); threshold 16,384 B.
- * - I3: the same for 100 peers whose 16,376-byte head is Host plus one
- *   Cookie line of 1,938 short pairs, to a route that reads
- *   `$Request->cookies` (HEAD 181,944 B, the fix 4,344 B; threshold
- *   32,768 B), then 100 peers whose target carries 1,000 query vars to a
- *   route that reads `$Request->queries` (HEAD 93,275 B, the fix 3,877 B;
- *   threshold 16,384 B).
+ * - I3: the same for 100 peers whose 16,380-byte head is Host plus one
+ *   Cookie line of 256 pairs (`Cookies::MAX_COOKIES`), to a route that reads
+ *   `$Request->cookies`, then 100 peers whose target carries 1,000 query vars
+ *   to a route that reads `$Request->queries`.
  * - I6: the replay exit. The production `Encoder_` sheds on two synchronous
  *   exits — the generic one (`return $buffer`, which I2 covers) and the
  *   route-cache admission one (`return self::$wire`). A `cache: ['TTL' =>
@@ -1061,18 +1059,20 @@ return new Test(
          // !
          $port = (int) $server['port'];
 
-         // # Cookies: one Cookie line of short pairs, just under the limit
+         // # Cookies: one Cookie line of 256 pairs (`Cookies::MAX_COOKIES`),
+         //   padded right up to the head byte limit
          $prefix = "GET /k HTTP/1.1\r\nHost: localhost\r\nCookie: ";
-         $length = strlen($prefix) + 4;
+         $room = ($limit - 4) - strlen($prefix) - 4;
+         $count = 256;
          $pairs = [];
-         for ($index = 0; ; $index++) {
-            $pair = "c{$index}=1";
-            $added = strlen($pair) + ($pairs === [] ? 0 : 2);
-            if ($length + $added > $limit - 4) {
-               break;
-            }
-            $pairs[] = $pair;
-            $length += $added;
+         for ($index = 0; $index < $count; $index++) {
+            $pairs[] = "c{$index}=";
+         }
+         $used = strlen(implode('; ', $pairs));
+         $pad = max(1, intdiv($room - $used, $count));
+         $extra = max(0, ($room - $used) - $pad * $count);
+         foreach ($pairs as $index => $pair) {
+            $pairs[$index] = $pair . str_repeat('v', $pad + ($index < $extra ? 1 : 0));
          }
          $jar = implode('; ', $pairs);
          $cookie = "{$prefix}{$jar}\r\n\r\n";
@@ -1302,10 +1302,10 @@ return new Test(
             'shape: 100 field lines just under the head byte limit' => $evidence['shape'] === [$cap, $limit - 4],
          ] + $Hold($evidence, $evidence, 300, $thresholds['heads']),
          'I3' => static fn (array $evidence): array => [
-            'shapes: one Cookie line of 1,500+ pairs just under the limit, 1,000 query vars' => $evidence['shapes']['cookie'][0] === 2
+            'shapes: one Cookie line of 256 pairs just under the limit, 1,000 query vars' => $evidence['shapes']['cookie'][0] === 2
                && $evidence['shapes']['cookie'][1] > $limit - 16
                && $evidence['shapes']['cookie'][1] <= $limit - 4
-               && $evidence['shapes']['cookie'][2] > 1_500
+               && $evidence['shapes']['cookie'][2] === 256
                && $evidence['shapes']['query'] === [1, 1_000],
          ]
             + $Prefix('cookies', $Hold($evidence, $evidence['cookies'], 100, $thresholds['cookies']))
