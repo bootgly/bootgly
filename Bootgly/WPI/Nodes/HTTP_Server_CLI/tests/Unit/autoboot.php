@@ -259,5 +259,19 @@ return new Suite(
       // # 1.4.14: C-REQ-3 — absolute-form request-target normalization,
       //   transport scheme parity, memo isolation, and allowlist enforcement
       '1.132-absolute_form_request_target',
+      // # 1.4.16: H-HSC-14 — Decoder_Chunked O(n) cursor, tiny-chunk / chunk-count
+      //   caps, cumulative extension-byte cap, and incremental trailer-count cap
+      '1.133-chunked_flood_caps_and_linear_decode',
+      // # 1.4.16: H-HSC-15 — HTTP/1.1 pipelining depth and write-backpressure cap
+      '1.134-http1_pipeline_flood_cap',
+      // # 1.4.16: TCP-92 & H-HSC-16 — 1x idle sweep, 5s header-read timeout,
+      //   adaptive Connection: close under pressure, and safe slot reclamation
+      '1.135-connection_pressure_and_reclaim',
+      // # 1.4.16: H-HSC-17 — Cookies::build() 256-pair cap (linear scan) and
+      //   Request::negotiate() 64-entry cap across all Accept* headers
+      '1.136-cookies_and_negotiate_caps',
+      // # 1.4.16: H-HSC-18 — Decoder_HTTP2 handshake/zero-stream idle deadlines,
+      //   Tier 2(d) reclaimability, and idle control/CONTINUATION flood caps
+      '1.137-http2_handshake_and_idle_hardening',
    ]
 );

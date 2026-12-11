@@ -26,11 +26,14 @@ use function strpos;
 use function strtolower;
 use function substr;
 use function time;
+use Closure;
 
 use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Endpoints\Servers\Packages;
 use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCP_Packages;
 use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Modules\HTTP2\Errors;
 use Bootgly\WPI\Modules\HTTP2\Frame;
@@ -62,6 +65,10 @@ final class Encoder_HTTP2
    private static string $cachedHeader = '';
    private static null|int $cachedSize = null;
    private static string $cachedBlock = '';
+   /** @var null|Closure(Decoder_HTTP2, bool, int, bool): void */
+   private static null|Closure $Park = null;
+   /** @var null|Closure(Decoder_HTTP2): bool */
+   private static null|Closure $Curb = null;
 
 
    /**
@@ -161,6 +168,7 @@ final class Encoder_HTTP2
       $frames = self::pack($stream, $block, $limit, $closing);
 
       // @ DATA — bounded by the connection + stream send windows.
+      $sentBytes = 0;
       if ($body !== '' || $chunks !== []) {
          // ! Each held string at its allocator footprint
          $bytes = strlen($body);
@@ -180,9 +188,27 @@ final class Encoder_HTTP2
             ? PHP_INT_MAX
             : $Stream->head + $retained;
          if ($H2->permit($Stream->Buffers, $retained) === false) {
-            $Stream->close();
             unset($H2->Streams[$stream]);
             $H2->opened--;
+            $Stream->close();
+            self::park($H2, false, 0, true);
+            if (
+               $Package instanceof TCP_Packages
+               && (
+                  $Package->rejected
+                  || $Package->Connection->status > Connections::STATUS_ESTABLISHED
+                  || $Package->lingering > 0
+               )
+            ) {
+               $H2->outbox = '';
+               $length = 0;
+               return '';
+            }
+            if (self::curb($H2) === false) {
+               $H2->outbox = '';
+               $length = 0;
+               return '';
+            }
 
             $frames .= Frame::pack(
                HTTP2::FRAME_RST_STREAM,
@@ -196,12 +222,24 @@ final class Encoder_HTTP2
             return $raw;
          }
 
+         // ? When TCP is already backpressured, keep buffered bodies and disk-backed
+         //   file chunks parked on the Stream instead of materializing up to
+         //   DATA_BATCH into `pendingBuffer` (`Packages::drain()` -> `resume()`
+         //   drains them in order once the socket clears, H-HSC-28).
+         $backpressured = $Package instanceof TCP_Packages
+            && (
+               $Package->pendingBuffer !== ''
+               || $Package->pendingResponses !== []
+               || $Package->writeRegistered
+            );
+
          // ? One-frame lane — drain()'s single-frame case: a raw body within
          //   both send windows, the peer frame size and one DATA batch
          //   (header included) is one DATA frame with END_STREAM. The
          //   reservation above stays until Stream::close() below releases it.
          if (
-            $chunks === []
+            $backpressured === false
+            && $chunks === []
             && $Stream->sustained === false
             && $bytes <= $H2->window
             && $bytes <= $Stream->window
@@ -210,6 +248,7 @@ final class Encoder_HTTP2
          ) {
             $H2->window -= $bytes;
             $Stream->window -= $bytes;
+            $sentBytes = $bytes;
             $frames .= Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $stream, $body);
          }
          else {
@@ -222,11 +261,54 @@ final class Encoder_HTTP2
             //   treat a brand-new backlog as infinitely old.
             $Stream->drained = time();
 
+            if ($backpressured) {
+               $Stream->responded = true;
+               // @ Release Connection ownership before park() so this already-
+               //   finished deferred Fiber cannot disarm `guard()`'s idle timeout
+               //   while leaving Stream teardown ownership intact until finish().
+               if ($Cancellation !== null) {
+                  Ownership::detach($Package->Connection, $Cancellation);
+               }
+               self::park($H2, false, 0, false);
+               if (
+                  $Package->rejected
+                  || $Package->Connection->status > Connections::STATUS_ESTABLISHED
+                  || $Package->lingering > 0
+               ) {
+                  $H2->outbox = '';
+                  $length = 0;
+                  return '';
+               }
+
+               $raw = "{$outbox}{$frames}";
+               $length = strlen($raw);
+               return $raw;
+            }
+
             [$data, $done] = $H2->drain($Stream, $stream);
             $frames .= $data;
 
             if ($done === false) {
                $Stream->responded = true;
+               // @ Release Connection ownership before park() so a zero-window
+               //   deferred route cannot bypass `guard()`'s idle deadline; keep
+               //   Stream ownership so `fail() -> Stream::close()` still cancels.
+               if ($Cancellation !== null && $Package instanceof TCP_Packages) {
+                  Ownership::detach($Package->Connection, $Cancellation);
+               }
+               self::park($H2, false, 0, false);
+               if (
+                  $Package instanceof TCP_Packages
+                  && (
+                     $Package->rejected
+                     || $Package->Connection->status > Connections::STATUS_ESTABLISHED
+                     || $Package->lingering > 0
+                  )
+               ) {
+                  $H2->outbox = '';
+                  $length = 0;
+                  return '';
+               }
 
                $raw = "{$outbox}{$frames}";
                $length = strlen($raw);
@@ -236,22 +318,77 @@ final class Encoder_HTTP2
       }
 
       // @ Fully responded — normal stream release must not masquerade as
-      //   transport cancellation. Keep the generation active until the caller
-      //   completes cache preparation and commits its selected Response;
-      //   failure/reset branches above deliberately retain teardown ownership.
+      //   transport cancellation. Detach both Stream and Connection ownership
+      //   ahead of `park(true)` so `guard()` does not see this already-finished
+      //   deferred Fiber as an active owner while sibling Fibers stay protected.
       if ($Cancellation !== null) {
          Ownership::detach($Stream, $Cancellation);
+         if ($Package instanceof TCP_Packages) {
+            Ownership::detach($Package->Connection, $Cancellation);
+         }
       }
 
-      // @ Fully responded — release the stream
+      // @ Fully responded — release the stream before close() (re-entrant safety)
+      //   and stage completed wire in `$H2->outbox` ahead of `park(true)` so if
+      //   `park()` triggers `guard() -> fail()`, `fail()` emits the completed
+      //   response atomically before `GOAWAY` (RFC 9113 §6.8).
+      if (isSet($H2->Streams[$stream])) {
+         unset($H2->Streams[$stream]);
+         $H2->opened--;
+      }
       $Stream->close();
-      unset($H2->Streams[$stream]);
-      $H2->opened--;
+      $H2->outbox = "{$outbox}{$frames}{$H2->outbox}";
+      self::park($H2, true, $sentBytes, false);
+      if (
+         $Package instanceof TCP_Packages
+         && (
+            $Package->rejected
+            || $Package->Connection->status > Connections::STATUS_ESTABLISHED
+            || $Package->lingering > 0
+         )
+      ) {
+         $H2->outbox = '';
+         $length = 0;
+         return '';
+      }
 
       // :
-      $raw = "{$outbox}{$frames}";
+      $raw = $H2->outbox;
+      $H2->outbox = '';
       $length = strlen($raw);
       return $raw;
+   }
+
+   /**
+    * Notify `Decoder_HTTP2` after a stream closes or parks on flow control so
+    * zero-stream, incomplete-body, and window-stalled connections arm their
+    * watchdog timers and capacity reclaimability (H-HSC-18, H-HSC-24).
+    */
+   private static function park (Decoder_HTTP2 $H2, bool $completed = false, int $bytes = 0, bool $aborted = false): void
+   {
+      self::$Park ??= Closure::bind(
+         static function (Decoder_HTTP2 $H2, bool $completed, int $bytes, bool $aborted): void {
+            $H2->park($completed, $bytes, $aborted);
+         },
+         null,
+         Decoder_HTTP2::class
+      );
+      (self::$Park)($H2, $completed, $bytes, $aborted);
+   }
+
+   /**
+    * Charge the per-connection response-budget refusal cap in `Decoder_HTTP2`
+    * so zero-window peers cannot amplify `permit() === false` resets (H-HSC-31).
+    */
+   private static function curb (Decoder_HTTP2 $H2): bool
+   {
+      self::$Curb ??= Closure::bind(
+         static fn (Decoder_HTTP2 $H2): bool => $H2->curb(),
+         null,
+         Decoder_HTTP2::class
+      );
+
+      return (self::$Curb)($H2);
    }
 
    /**
