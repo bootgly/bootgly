@@ -11,11 +11,11 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Header;
 
 
-use const PREG_SPLIT_NO_EMPTY;
-use function array_pad;
-use function explode;
 use function is_array;
-use function preg_split;
+use function strlen;
+use function strpos;
+use function strspn;
+use function substr;
 use function trim;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
@@ -32,7 +32,15 @@ final class Cookies
 
 
    // * Config
-   // ...
+   /**
+    * Maximum number of cookie name=value pairs parsed across all `Cookie`
+    * header lines (H-HSC-17, CVE-2025-58186). Bounds CPU and memory work when
+    * an attacker packs thousands of pairs into one request head.
+    */
+   private const int MAX_COOKIES = 256;
+   //   Cumulative bound on scanned non-empty `;`-separated segments across all
+   //   `Cookie` header lines so degenerate `=;=;...` lines cannot spin the loop.
+   private const int MAX_SEGMENTS = 512;
 
    // * Data
    private Header $Header;
@@ -100,51 +108,88 @@ final class Cookies
     */
    private function build (): array
    {
-      // @ Header keys are normalized to lowercase at parse time.
+      // ! Header keys are normalized to lowercase at parse time.
       $fields = $this->Header->fields;
       $rawCookies = $fields['cookie'] ?? null;
 
+      // ?
       if ($rawCookies === null) {
          return [];
       }
 
+      // !
       $cookieLines = is_array($rawCookies) ? $rawCookies : [$rawCookies];
       $cookies = [];
+      $parsed = 0;
+      $scanned = 0;
 
+      // @@
       foreach ($cookieLines as $line) {
          $line = trim((string) $line);
          if ($line === '') {
             continue;
          }
 
-         $segments = preg_split('/;\s*/', $line, flags: PREG_SPLIT_NO_EMPTY);
-         if ($segments === false) {
-            continue;
-         }
-
          $cookie = [];
+         $offset = 0;
+         $length = strlen($line);
 
-         foreach ($segments as $segment) {
-            $segment = trim($segment);
+         // @@ Linear scan: skip consecutive delimiters in C via strspn() and
+         //    bound both valid pairs (`MAX_COOKIES`) and empty-key segments
+         //    (`MAX_SEGMENTS`).
+         while ($offset < $length) {
+            $offset += strspn($line, "; \t", $offset);
+            if ($offset >= $length) {
+               break;
+            }
+
+            $end = strpos($line, ';', $offset);
+            if ($end === false) {
+               $segment = trim(substr($line, $offset));
+               $offset = $length;
+            }
+            else {
+               $segment = trim(substr($line, $offset, $end - $offset));
+               $offset = $end + 1;
+            }
+
             if ($segment === '') {
                continue;
             }
+            if (++$scanned > self::MAX_SEGMENTS) {
+               break;
+            }
 
-            [$key, $value] = array_pad(explode('=', $segment, 2), 2, '');
-            $key = trim($key);
+            $eq = strpos($segment, '=');
+            if ($eq === false) {
+               $key = $segment;
+               $value = '';
+            }
+            else {
+               $key = trim(substr($segment, 0, $eq));
+               $value = trim(substr($segment, $eq + 1));
+            }
 
             if ($key === '') {
                continue;
             }
 
-            $cookie[$key] = trim($value);
+            $cookie[$key] = $value;
+            if (++$parsed >= self::MAX_COOKIES) {
+               break;
+            }
          }
 
          if ($cookie !== []) {
             $cookies[] = $cookie;
          }
+
+         if ($parsed >= self::MAX_COOKIES || $scanned > self::MAX_SEGMENTS) {
+            break;
+         }
       }
 
+      // :
       return $cookies;
    }
 }

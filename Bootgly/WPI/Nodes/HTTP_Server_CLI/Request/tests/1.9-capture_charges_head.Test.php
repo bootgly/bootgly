@@ -77,10 +77,11 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Frame;
  *   (a read once there is room returns them), and a refused languages parse
  *   keeps the refusals parsed before it;
  * - sparse integer keys (`0`..`16`, `63`, `64`) — 1,000 JSON objects (125 KB
- *   decoding into ~8.4 MB), 52 query arrays (988 vars), 40 Cookie lines of
- *   numeric names — begin as lists and end as maps of 128 slots: each
- *   shape's share is what its snapshot keeps (`Buffers\Table`), within twice
- *   that (JSON within 1.2 times), never the table their count suggests.
+ *   decoding into ~8.4 MB), 52 query arrays (988 vars), 13 Cookie lines of
+ *   numeric names (247 pairs, under `Cookies::MAX_COOKIES`) — begin as lists
+ *   and end as maps of 128 slots: each shape's share is what its snapshot
+ *   keeps (`Buffers\Table`), within twice that (JSON within 1.2 times), never
+ *   the table their count suggests.
  */
 return new Test(
    description: 'A deferred snapshot is charged for its head and what is parsed from it',
@@ -730,7 +731,7 @@ return new Test(
          $againEvidence = json_encode(['once' => $once, 'twice' => $twice, 'same' => $same, 'exclusions' => count($exclusions)]);
 
          yield assert(
-            assertion: $once > 0 && $twice === 0 && $same && count($exclusions) === 1500,
+            assertion: $once > 0 && $twice === 0 && $same && count($exclusions) === 64,
             description: "A second read of the languages moves the ledger by nothing: {$againEvidence}",
          );
 
@@ -748,7 +749,7 @@ return new Test(
          $cleanEvidence = json_encode(['cleaned' => $cleaned, 'moved' => $moved, 'cookies' => count($cookies[0] ?? [])]);
 
          yield assert(
-            assertion: $cleaned === 0 && $moved === 0 && count($cookies[0] ?? []) === 400,
+            assertion: $cleaned === 0 && $moved === 0 && count($cookies[0] ?? []) === 256,
             description: "Cookies parsed after clean() move the ledger by nothing: {$cleanEvidence}",
          );
 
@@ -971,7 +972,7 @@ return new Test(
                && $kept === $previous
                && $grown === $growth
                && $growth > 0
-               && $refusals === 1500,
+               && $refusals === 64,
             description: "A refused languages parse keeps the refusals parsed before it, and a read once there is room pays its growth: {$languagesEvidence}",
          );
 
@@ -995,9 +996,10 @@ return new Test(
             }
          }
          $sparse = implode('&', $arrays);
-         // ! 40 Cookie lines of those names: each line parses into one array
+         // ! 13 Cookie lines of those 19 names (247 pairs, under MAX_COOKIES=256):
+         //   each line parses into one 128-slot map
          $crumbs = implode('; ', array_map(static fn (int $index): string => "{$index}={$letters[$index % 26]}", $indexes));
-         $jar = str_repeat("Cookie: {$crumbs}\r\n", 40);
+         $jar = str_repeat("Cookie: {$crumbs}\r\n", 13);
          $Integers = [
             'JSON objects' => [$Post('application/json', "[{$objects}]"), true, $Read, 4],
             'query arrays' => [
@@ -1017,8 +1019,8 @@ return new Test(
          }
          // ? Each shape kept what it was built for — never vacuous: the
          //   JSON objects ~8.27 MB, the query arrays ~433 KB, the cookie
-         //   lines 40 maps of 128 slots
-         $least = ['JSON objects' => 8_000_000, 'query arrays' => 400_000, 'cookie lines' => 320_000];
+         //   lines 13 maps of 128 slots (~105 KB)
+         $least = ['JSON objects' => 8_000_000, 'query arrays' => 400_000, 'cookie lines' => 100_000];
          $failed = array_filter(
             $rows,
             static fn (array $row, string $shape): bool => $Within($row) === false
