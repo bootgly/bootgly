@@ -352,6 +352,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     */
    protected null|string $chartered = null;
    protected string $challengeOwner = '';
+   /** @var null|Closure(Connection): void */
+   private static null|Closure $Settle = null;
 
    public static Request $Request;
    public static Response $Response;
@@ -1673,13 +1675,26 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          return;
       }
 
-      // @@ Close the silent ones
+      // @@ Close the silent ones — connections with bytes still queued in kernel
+      //    `SO_SNDBUF` (in-flight response during graceful reload) linger via
+      //    `finish()`, while drained TCP/TLS sockets close in 0 ms (H-HSC-32).
+      $Settle = self::$Settle ??= Closure::bind(
+         static function (Connection $Connection): void {
+            Connection::settle($Connection);
+         },
+         null,
+         Connection::class
+      );
       foreach ($Sockets as $id => $Socket) {
          if (isSet($Readable[$id])) {
             continue;
          }
 
-         (Connections::$Connections[$id] ?? null)?->close();
+         $Connection = Connections::$Connections[$id] ?? null;
+         if ($Connection === null) {
+            continue;
+         }
+         ($Settle)($Connection);
       }
    }
 

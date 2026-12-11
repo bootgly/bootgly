@@ -137,8 +137,10 @@ class Connections implements WPI\Connections
    private static bool $pressured = false;
    private static bool $saturated = false;
    private static bool $saturatedRecently = false;
-   /** @var array<int,Connection> Lingering connections, by object id (O(1) Tier 1 reclaim). */
+   /** @var array<int,Connection> Small-write lingering connections, by object id (O(1) Tier 1a reclaim). */
    private static array $Lingering = [];
+   /** @var array<int,Connection> Large-write lingering connections, by object id (O(1) oldest-first Tier 1b reclaim). */
+   private static array $SlowLingering = [];
    /** @var array<int,Connection> Connections with an armed HTTP head-read deadline, by object id. */
    private static array $Carrying = [];
    //   Wall second of the last reclaim scan that found no eligible victim
@@ -153,8 +155,17 @@ class Connections implements WPI\Connections
    //   Maximum candidates inspected once a Tier 2 stalled victim is found
    //   (connections are insertion-ordered, so oldest sockets sit at the front).
    private const int RECLAIM_SCAN = 128;
+   //   Grace window (250 ms) a large-write lingering socket receives at 100%
+   //   worker ceiling before Tier 1b reclaims the oldest head: spares fast
+   //   legitimate `Connection: close` clients while preventing 2 s liveness
+   //   lockouts under large-response close floods (H-HSC-32).
+   private const int SLOW_LINGER_GRACE_NS = 250_000_000;
    /** @var null|Closure(Connection, int, int, int): int */
    private static null|Closure $ReclaimProbe = null;
+   /** @var null|Closure(Connection, int, int): int */
+   private static null|Closure $LingerProbe = null;
+   /** @var null|Closure(): void */
+   private static null|Closure $Wipe = null;
    // @ Status
    public const int STATUS_INITIAL = 0;
    public const int STATUS_CONNECTING = 1;
@@ -212,10 +223,19 @@ class Connections implements WPI\Connections
       self::$saturated = false;
       self::$saturatedRecently = false;
       self::$Lingering = [];
+      self::$SlowLingering = [];
       self::$Carrying = [];
       self::$reclaimExhaustedAt = 0;
       self::$stalledExhaustedAt = 0;
       self::$Selected = null;
+      self::$Wipe ??= Closure::bind(
+         static function (): void {
+            Connection::wipe();
+         },
+         null,
+         Connection::class
+      );
+      (self::$Wipe)();
       // @ Limiter
       self::$blacklist = [];   // Connections blacklist defined by limit methods
       self::$ipConnections = []; // Live admitted-connection count per peer IP
@@ -337,11 +357,16 @@ class Connections implements WPI\Connections
     * Track a connection in the O(1) lingering set or the head-read carry set.
     * Carrying connections arm the 1 s sweep even when `connectionIdleTimeout === 0`.
     */
-   private static function enroll (Connection $Connection, bool $linger = false): void // @phpstan-ignore method.unused (invoked via Closure::bind from Packages and Decoder_)
+   private static function enroll (Connection $Connection, bool $linger = false, bool $slow = false): void // @phpstan-ignore method.unused (invoked via Closure::bind from Packages and Decoder_)
    {
       $id = spl_object_id($Connection);
       if ($linger) {
-         self::$Lingering[$id] = $Connection;
+         if ($slow) {
+            self::$SlowLingering[$id] = $Connection;
+         }
+         else {
+            self::$Lingering[$id] = $Connection;
+         }
          return;
       }
 
@@ -355,7 +380,7 @@ class Connections implements WPI\Connections
    {
       $id = spl_object_id($Connection);
       if ($linger) {
-         unset(self::$Lingering[$id]);
+         unset(self::$Lingering[$id], self::$SlowLingering[$id]);
          return;
       }
 
@@ -366,7 +391,10 @@ class Connections implements WPI\Connections
     * when the worker has reached its `capacity` or `headroom` ceiling (H-HSC-16).
     *
     * Selection priority:
-    * 1. O(1) lingering connection (`$Lingering` — already answered, closing);
+    * 1a. O(1) small-write lingering connection (`$Lingering`);
+    * 1b. O(1) oldest-first large-write lingering connection (`$SlowLingering`)
+    *     aged >= 250 ms (`SLOW_LINGER_GRACE_NS`), or immediately when slow
+    *     lingers exceed 50% of live connections (prevents burst blackouts);
     * 2. Oldest stalled connection aged >= 2 s (probing `$Carrying` slow-headers
     *    first, then stalled writes anchored on progress-refreshed `$pendingSince`,
     *    stateless silent sockets, or silent stalled body/trailer uploads);
@@ -380,7 +408,8 @@ class Connections implements WPI\Connections
     */
    private static function select (): null|Connection
    {
-      // ? Tier 1 (O(1)): already-answered lingering socket — peek without closing.
+      // ? Tier 1a (strict O(1)): small-write lingering socket — immediately
+      //   reclaimable ahead of large-write lingers and never starved behind them.
       while (self::$Lingering !== []) {
          $key = array_key_first(self::$Lingering);
          $Candidate = self::$Lingering[$key];
@@ -389,6 +418,34 @@ class Connections implements WPI\Connections
          }
 
          unset(self::$Lingering[$key]);
+      }
+
+      $nowNS = (int) hrtime(true);
+      self::$LingerProbe ??= (Closure::bind(
+         static fn (): Closure => Connection::classify(),
+         null,
+         Connection::class
+      ))();
+      $LingerProbe = self::$LingerProbe;
+
+      // ? Tier 1b (strict O(1), oldest-first): large-write lingering socket aged
+      //   past `SLOW_LINGER_GRACE_NS` (250 ms), or immediately when slow lingers
+      //   occupy > 50% of live slots so bursty `Connection: close`/`SHUT_WR`
+      //   floods cannot create periodic 250 ms blackout waves for probes (H-HSC-32).
+      //   Checked before `$reclaimExhaustedAt` so newly-aged slow lingers wake
+      //   ceiling admission within the same wall second.
+      while (self::$SlowLingering !== []) {
+         $key = array_key_first(self::$SlowLingering);
+         $Candidate = self::$SlowLingering[$key];
+         if ($Candidate->status > self::STATUS_ESTABLISHED || $Candidate->lingering <= 0) {
+            unset(self::$SlowLingering[$key]);
+            continue;
+         }
+         $slowOverflow = count(self::$SlowLingering) > intdiv(max(1, count(self::$Connections)), 2);
+         if ($slowOverflow || ($LingerProbe)($Candidate, $nowNS, self::SLOW_LINGER_GRACE_NS) !== 0) {
+            return $Candidate;
+         }
+         break;
       }
 
       // ? Negative per-second cache: avoid O(N^2) table rescans when every
@@ -404,7 +461,6 @@ class Connections implements WPI\Connections
          Connection::class
       ))();
       $Probe = self::$ReclaimProbe;
-      $nowNS = (int) hrtime(true);
 
       $Stalled = null;
       $stalledAt = PHP_INT_MAX;
@@ -414,7 +470,7 @@ class Connections implements WPI\Connections
       //   Slowloris peers are chosen immediately even behind hundreds of older
       //   idle keep-alive connections (insertion-ordered, capped at RECLAIM_SCAN).
       foreach (self::$Carrying as $id => $Candidate) {
-         if ($Candidate->status > self::STATUS_ESTABLISHED) {
+         if ($Candidate->status > self::STATUS_ESTABLISHED || $Candidate->lingering > 0) {
             unset(self::$Carrying[$id]);
             continue;
          }
@@ -452,7 +508,10 @@ class Connections implements WPI\Connections
             continue;
          }
          if ($Candidate->lingering > 0) {
-            return $Candidate;
+            if (($LingerProbe)($Candidate, $nowNS, self::SLOW_LINGER_GRACE_NS) !== 0) {
+               return $Candidate;
+            }
+            continue;
          }
          if ($Candidate->handshaking || Ownership::check($Candidate)) {
             continue;
@@ -512,7 +571,11 @@ class Connections implements WPI\Connections
          return false;
       }
 
-      unset(self::$Lingering[spl_object_id($Victim)]);
+      $id = spl_object_id($Victim);
+      unset(self::$Lingering[$id], self::$SlowLingering[$id]);
+      // ? `Connection::close()` checks `SO_MEMINFO['wmem_queued']` (H-HSC-32):
+      //   already-drained and small sockets close gracefully (`FIN`), while any
+      //   socket still pinning `>= 4 KiB` in `SO_SNDBUF` aborts via `SO_LINGER {1, 0}` (`RST`).
       $Victim->close();
 
       // :
@@ -590,7 +653,7 @@ class Connections implements WPI\Connections
       $id = spl_object_id($Connection);
       unset(self::$Supervised[$id]);
       if ($Connection->status > self::STATUS_ESTABLISHED) {
-         unset(self::$Lingering[$id], self::$Carrying[$id]);
+         unset(self::$Lingering[$id], self::$SlowLingering[$id], self::$Carrying[$id]);
       }
    }
    /**

@@ -136,6 +136,8 @@ class SSE extends Resource implements Disconnecting
    private static null|Closure $CurbHTTP2 = null;
    /** @var null|Closure(Decoder_HTTP2, string): void */
    private static null|Closure $CancelHTTP2 = null;
+   /** @var null|Closure(Connection): void */
+   private static null|Closure $Settle = null;
    private int $stream = 0;
    // # Supervisor
    private int $timer = 0;
@@ -692,8 +694,14 @@ class SSE extends Resource implements Disconnecting
       }
       // ? Peer closed the socket
       if (@feof($Connection->Socket)) {
+         $http1 = $this->stream === 0;
          $this->disconnect();
-         $Connection->close();
+         if ($http1) {
+            self::settle($Connection);
+         }
+         else {
+            $Connection->close();
+         }
          return;
       }
       // ? HTTP/2 stream reset by the peer
@@ -849,8 +857,24 @@ class SSE extends Resource implements Disconnecting
             return;
          }
 
-         $Connection->close();
+         // @ Linger (`STREAM_SHUT_WR`) only when `>= 4 KiB` remain unacked in
+         //   kernel `SO_SNDBUF`; drained/small streams close synchronously
+         //   without arming a linger timer (H-HSC-32, PATCH BC).
+         self::settle($Connection);
       }
+   }
+
+   /** Close an HTTP/1.1 SSE connection via `Connection::settle()` (linger only if unacked `>= 4 KiB`). */
+   private static function settle (Connection $Connection): void
+   {
+      $Settle = self::$Settle ??= Closure::bind(
+         static function (Connection $Connection): void {
+            Connection::settle($Connection);
+         },
+         null,
+         Connection::class
+      );
+      ($Settle)($Connection);
    }
 
    /**

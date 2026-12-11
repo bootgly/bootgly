@@ -11,13 +11,24 @@
 namespace Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 
 
+use const SO_LINGER;
+use const SO_MEMINFO;
+use const SOL_SOCKET;
+use function defined;
 use function fclose;
+use function function_exists;
 use function hrtime;
+use function is_array;
 use function is_callable;
+use function is_resource;
 use function max;
+use function socket_get_option;
+use function socket_import_stream;
+use function socket_set_option;
 use function stream_get_meta_data;
 use function stream_set_blocking;
 use function stream_socket_enable_crypto;
+use function strlen;
 use function time;
 use Closure;
 use Throwable;
@@ -74,6 +85,17 @@ class Connection extends Packages
    private int $cadence = 0;
    // The check a protocol installed in place of the idle expiration
    private null|Closure $Watcher = null;
+   // Unacknowledged kernel `SO_SNDBUF` byte threshold (4 KiB) above which a
+   // closing socket aborts with `SO_LINGER {1, 0}` (`RST`) instead of leaving a
+   // `FIN_WAIT_1`/`LAST_ACK`/`CLOSING` cgroup socket-buffer orphan (H-HSC-32).
+   private const int ORPHAN_THRESHOLD = 4_096;
+   // Whether the terminal close should force `SO_LINGER {1, 0}` (`RST`) or allow
+   // a graceful `FIN` even when unacked bytes remain (isolated unpressured slow
+   // WAN linger timeout or non-loop fallback; H-HSC-32).
+   private bool $resetOnClose = false;
+   private bool $gracefulOnClose = false;
+   // Whether TLS crypto has already been detached on `$Socket` (`close_notify`).
+   private bool $detached = false;
    // Cached private bridges (no public or protected API/property widening).
    /** @var null|Closure(): void */
    private static null|Closure $Evaluate = null;
@@ -83,6 +105,14 @@ class Connection extends Packages
    private static null|Closure $InspectPackage = null;
    /** @var null|Closure(self, int, int, int): int */
    private static null|Closure $ReclaimProbe = null;
+   /** @var null|Closure(self, int, int): int */
+   private static null|Closure $LingerProbe = null;
+   /** @var null|Closure(self): bool */
+   private static null|Closure $Abortable = null;
+   /** @var null|Closure(): void */
+   private static null|Closure $Wipe = null;
+   /** @var null|Closure(self): void */
+   private static null|Closure $Truncate = null;
 
 
    /**
@@ -443,6 +473,12 @@ class Connection extends Packages
       if ($this->status > Connections::STATUS_ESTABLISHED) {
          return true;
       }
+      // ? Lingering sockets are bounded by `lingerTimer` -> `retire()`,
+      //   `maxWriteWallTime`, and Tier 1a/1b `reclaim()` — never race `retire()`
+      //   with an idle-timeout close when `connectionIdleTimeout <= 2` (H-HSC-32).
+      if ($this->lingering > 0) {
+         return false;
+      }
 
       // ! Per-instance snapshot (was a per-method `static` shared by every
       //   Connection in the worker — one busy connection masked the
@@ -481,8 +517,135 @@ class Connection extends Packages
       return false;
    }
 
+   /**
+    * Close the connection abortively (`SO_LINGER {1, 0}` → TCP `RST`) so
+    * unacknowledged kernel `SO_SNDBUF` bytes are purged immediately instead of
+    * pinned in a `FIN_WAIT_1`/`LAST_ACK`/`CLOSING` orphan (H-HSC-32).
+    */
+   /** @phpstan-ignore method.unused (invoked via Closure::bind from Packages) */
+   private function sever (): true
+   {
+      if ($this->status <= Connections::STATUS_ESTABLISHED) {
+         $this->resetOnClose = true;
+         $this->gracefulOnClose = false;
+      }
+
+      return $this->close();
+   }
+   /**
+    * Close the connection gracefully (`FIN`) even when kernel `SO_SNDBUF` holds
+    * unacknowledged bytes — used only for isolated unpressured slow-WAN linger
+    * timeouts and non-event-loop fallback (H-HSC-32).
+    */
+   /** @phpstan-ignore method.unused (invoked via Closure::bind from Packages) */
+   private function spare (): true
+   {
+      if ($this->status <= Connections::STATUS_ESTABLISHED) {
+         $this->gracefulOnClose = true;
+         $this->resetOnClose = false;
+      }
+
+      return $this->close();
+   }
+   /**
+    * Detach the TLS crypto wrapper on `$Socket` at most once (sends best-effort
+    * `close_notify` and lets `socket_import_stream()` inspect/configure the fd).
+    *
+    * @param mixed $Socket
+    */
+   private function detach (mixed $Socket = null): void
+   {
+      $Stream = $Socket ?? $this->Socket;
+      if ($this->encrypted && $this->detached === false && is_resource($Stream)) {
+         $this->detached = true;
+         try {
+            @stream_socket_enable_crypto($Stream, false);
+         }
+         catch (Throwable) {}
+      }
+   }
+   /**
+    * Query exact unacknowledged kernel `SO_SNDBUF` bytes (`SO_MEMINFO['wmem_queued']`)
+    * on Linux; returns `-1` when unavailable (non-Linux or `ext-sockets` absent)
+    * without detaching TLS first.
+    *
+    * @param mixed $Socket
+    */
+   private static function gauge (self $Connection, bool $detachTLS = false, mixed $Socket = null): int
+   {
+      $Stream = $Socket ?? $Connection->Socket;
+      if (
+         is_resource($Stream) === false
+         || defined('SOL_SOCKET') === false
+         || defined('SO_MEMINFO') === false
+         || function_exists('socket_import_stream') === false
+         || function_exists('socket_get_option') === false
+      ) {
+         return -1;
+      }
+      if ($detachTLS) {
+         $Connection->detach($Stream);
+      }
+      try {
+         $Raw = @socket_import_stream($Stream);
+         if ($Raw === false) {
+            return -1;
+         }
+         $info = @socket_get_option($Raw, SOL_SOCKET, SO_MEMINFO);
+         unset($Raw);
+         if (is_array($info) && isSet($info['wmem_queued'])) {
+            return (int) $info['wmem_queued'];
+         }
+      }
+      catch (Throwable) {}
+
+      return -1;
+   }
+   /**
+    * Close `$Connection` after its final application write: linger when owed
+    * userspace bytes or `>= ORPHAN_THRESHOLD` unacknowledged kernel `SO_SNDBUF`
+    * bytes remain, otherwise close immediately without arming a linger timer
+    * (H-HSC-32).
+    */
+   private static function settle (self $Connection): void // @phpstan-ignore method.unused (invoked via Closure::bind from HTTP_Server_CLI and SSE)
+   {
+      if ($Connection->pendingBuffer !== '') {
+         $Connection->finish();
+
+         return;
+      }
+      if ((self::assess())($Connection) === false) {
+         $Connection->close();
+
+         return;
+      }
+
+      $queued = self::gauge($Connection, $Connection->encrypted);
+      if ($queued >= self::ORPHAN_THRESHOLD) {
+         $Connection->finish();
+
+         return;
+      }
+      if ($queued >= 0) {
+         $Connection->spare();
+
+         return;
+      }
+
+      $Connection->close();
+   }
+
    public function close (): true
    {
+      // ! Capture orphan-risk state BEFORE `release()` clears `$largeWrite`,
+      //   `$pendingBuffer`, and `$gathered` so `close()` can enforce the kernel
+      //   `SO_SNDBUF` orphan guard uniformly across every close caller (H-HSC-32).
+      $maybeQueued = $this->status <= Connections::STATUS_ESTABLISHED
+         && $this->resetOnClose === false
+         && $this->gracefulOnClose === false
+         && (self::assess())($this);
+      $hadPending = $this->pendingBuffer !== '';
+
       // ! A direct backpressured upload may retain its caller-supplied handler
       //   reference between EVENT_WRITE callbacks. Every transport-close path
       //   drops that cursor immediately instead of waiting for cycle collection.
@@ -563,6 +726,20 @@ class Connection extends Packages
          // Registry teardown is subordinate to closing the client descriptor.
       }
 
+      // ? Never let a Disconnecting protocol (e.g. `Decoder_HTTP2::disconnect()`)
+      //   emit unencrypted frames onto a TLS stream whose crypto layer was
+      //   already detached (`linger()` / `reading()` EOF probe; H-HSC-32).
+      if ($this->detached) {
+         self::$Truncate ??= Closure::bind(
+            static function (Packages $Package): void {
+               $Package->truncated = true;
+            },
+            null,
+            Packages::class
+         );
+         (self::$Truncate)($this);
+      }
+
       // @ Stateful decoder cleanup: an incomplete protocol body owns resources
       //   independently from the decoded request/session. Abort it first on
       //   every transport close path, including abrupt peer EOF.
@@ -624,6 +801,48 @@ class Connection extends Packages
       }
       catch (Throwable) {
          // Descriptor closure remains the authoritative teardown boundary.
+      }
+
+      $reset = $this->resetOnClose;
+      $graceful = $this->gracefulOnClose;
+      $this->resetOnClose = false;
+      $this->gracefulOnClose = false;
+      if (is_resource($Socket)) {
+         // ? Centralized orphan guard (H-HSC-32): any unspared close of a socket
+         //   that pushed `>= 4 KiB` or owed deferred/gathered output inspects
+         //   kernel `SO_MEMINFO['wmem_queued']` (on Linux) and arms `SO_LINGER {1, 0}`
+         //   (`RST`) if `>= 4 KiB` remain unacknowledged, while closing already-
+         //   drained sockets gracefully (`FIN`). When `SO_MEMINFO` is absent
+         //   (non-Linux / no `ext-sockets`), fall back to `$hadPending` so
+         //   routine drained/half-closed closes are never truncated by `RST`.
+         if ($reset === false && $graceful === false && $maybeQueued) {
+            $queued = self::gauge($this, $this->encrypted, $Socket);
+            $reset = $queued >= 0
+               ? ($queued >= self::ORPHAN_THRESHOLD)
+               : $hadPending;
+         }
+
+         if (
+            $reset
+            && function_exists('socket_import_stream')
+            && function_exists('socket_set_option')
+            && defined('SOL_SOCKET')
+            && defined('SO_LINGER')
+         ) {
+            try {
+               // ? Active TLS streams reject `socket_import_stream()` until the
+               //   crypto wrapper is detached (`stream_socket_enable_crypto(false)`).
+               $this->detach($Socket);
+               $Raw = @socket_import_stream($Socket);
+               if ($Raw !== false) {
+                  @socket_set_option($Raw, SOL_SOCKET, SO_LINGER, ['l_onoff' => 1, 'l_linger' => 0]);
+                  unset($Raw);
+               }
+            }
+            catch (Throwable) {
+               // Best-effort abortive reset; fclose() still tears down the descriptor.
+            }
+         }
       }
 
       try {
@@ -805,6 +1024,72 @@ class Connection extends Packages
          null,
          Packages::class
       );
+   }
+
+   /**
+    * Build the private lingering-reclaim classifier for `Connections::select()`
+    * (H-HSC-32): returns `0` for a fresh large-write linger still inside
+    * `$graceNS` nanoseconds, `1` for a small-write linger, and `2` for an aged
+    * large-write linger eligible for reclamation.
+    *
+    * @return Closure(self, int, int): int
+    */
+   /** @phpstan-ignore method.unused (invoked via Closure::bind from Connections) */
+   private static function classify (): Closure
+   {
+      return self::$LingerProbe ??= Closure::bind(
+         static function (Packages $Candidate, int $nowNS, int $graceNS): int {
+            if ($Candidate->largeWrite === false) {
+               return 1;
+            }
+            if (
+               $Candidate->lingeringSinceNS === 0
+               || ($nowNS - $Candidate->lingeringSinceNS) >= $graceNS
+            ) {
+               return 2;
+            }
+
+            return 0;
+         },
+         null,
+         Packages::class
+      );
+   }
+
+   /**
+    * Build the private orphan-risk predicate (H-HSC-32): returns `true` when
+    * the connection has written `>= 4 KiB` cumulatively (including gathered
+    * bytes about to flush in `release()`) or still owes deferred output.
+    *
+    * @return Closure(self): bool
+    */
+   private static function assess (): Closure
+   {
+      return self::$Abortable ??= Closure::bind(
+         static fn (Packages $Connection): bool => $Connection->largeWrite
+            || $Connection->pendingBuffer !== ''
+            || ($Connection->writtenTotal + strlen($Connection->gathered)) >= Packages::LARGE_WRITE_THRESHOLD,
+         null,
+         Packages::class
+      );
+   }
+   /**
+    * Reset worker-wide lingering timeout counters on `Packages` when a fresh
+    * `Connections` container boots (H-HSC-32).
+    */
+   /** @phpstan-ignore method.unused (invoked via Closure::bind from Connections) */
+   private static function wipe (): void
+   {
+      self::$Wipe ??= Closure::bind(
+         static function (): void {
+            Packages::$lingerTimeouts = 0;
+            Packages::$lingerTimeoutsWindow = 0;
+         },
+         null,
+         Packages::class
+      );
+
+      (self::$Wipe)();
    }
 
    public function __destruct ()
