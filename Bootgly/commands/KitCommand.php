@@ -1493,7 +1493,7 @@ class KitCommand extends Command
       //   does not deadlock when `/bootgly/.agents` cannot be created at runtime
       if ($this->check() === true && is_writable($kit) === false) {
          $Alert->Type::Attention->set();
-         $Alert->message = 'Agent root link skipped: @#cyan:.agents@; could not be created (read-only kit root).';
+         $Alert->message = 'Agent root link skipped: read-only kit root.';
          $Alert->render();
 
          return true;

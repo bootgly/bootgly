@@ -374,7 +374,7 @@ return new Test(
                && file_get_contents($victim) === "secret\n"
                && file_exists("{$kit}/projects/SymIgnore/.agents") === false
                && file_exists("{$kit}/projects/SymIgnore/AGENTS.md") === false
-               && str_contains($symOut, 'agent mirror skipped'),
+               && str_contains($symOut, 'Agent mirror skipped'),
             description: 'a symlinked .gitignore is never written through and skips equipping .agents/ and AGENTS.md, got: ' . json_encode($symOut)
          );
 
@@ -389,7 +389,7 @@ return new Test(
                && file_get_contents($hardVictim) === "/vendor/\n"
                && file_exists("{$kit}/projects/HardIgnore/.agents") === false
                && file_exists("{$kit}/projects/HardIgnore/AGENTS.md") === false
-               && str_contains($hardOut, 'agent mirror skipped'),
+               && str_contains($hardOut, 'Agent mirror skipped'),
             description: 'a hardlinked .gitignore (nlink > 1) is never overwritten in place and skips equipping .agents/, got: ' . json_encode($hardOut)
          );
 
@@ -446,7 +446,7 @@ return new Test(
                && file_get_contents($hardExcludeVictim) === "keep-hard-exclude\n"
                && file_exists("{$kit}/projects/HardExclude/.agents") === false
                && file_exists("{$kit}/projects/HardExclude/AGENTS.md") === false
-               && str_contains($hardExOut, 'agent mirror skipped'),
+               && str_contains($hardExOut, 'Agent mirror skipped'),
             description: 'a hardlinked .git/info/exclude (nlink > 1) is never overwritten in place and skips equipping .agents/, got: ' . json_encode($hardExOut)
          );
 
@@ -481,7 +481,7 @@ return new Test(
                && file_get_contents("{$kit}/projects/UserAgents/.agents/custom.md") === "user\n"
                && file_exists("{$kit}/projects/UserAgents/.agents/rules") === false
                && file_exists("{$kit}/projects/UserAgents/AGENTS.md") === false
-               && str_contains($uaOut, 'agent guide skipped'),
+               && str_contains($uaOut, 'Agent guide skipped'),
             description: 'a user-owned project .agents/ (no .bootgly marker) is preserved and AGENTS.md is not placed without Bootgly rules, got: ' . json_encode($uaOut)
          );
 

@@ -385,7 +385,7 @@ class ProjectCommand extends Command
       if (KitCommand::contain($root, $target) === false) {
          $Alert = new Alert($Output);
          $Alert->Type::Failure->set();
-         $Alert->message = "Project @#cyan:projects/{$path}@; traverses a symbolic link and cannot be booted.";
+         $Alert->message = "Project @#cyan:projects/{$path}@; traverses a symbolic link.";
          $Alert->render();
 
          return false;
@@ -396,7 +396,7 @@ class ProjectCommand extends Command
          if (is_link("{$walk}/.git") === true) {
             $Alert = new Alert($Output);
             $Alert->Type::Failure->set();
-            $Alert->message = "Project @#cyan:projects/{$path}@; has a symbolic link at @#cyan:.git@; and cannot be booted.";
+            $Alert->message = "Project @#cyan:projects/{$path}@; has a symbolic link at @#cyan:.git@;.";
             $Alert->render();
 
             return false;
@@ -474,7 +474,7 @@ class ProjectCommand extends Command
       $tracked = is_dir("{$target}/.git") === true || is_file("{$target}/.git") === true;
       if ($this->shield($root, $target, $tracked) === false) {
          $Alert->Type::Attention->set();
-         $Alert->message = "Could not ignore @#cyan:/.agents/@; in @#cyan:projects/{$path}@; — agent mirror skipped.";
+         $Alert->message = 'Agent mirror skipped: could not ignore @#cyan:/.agents/@;.';
          $Alert->render();
 
          return false;
@@ -482,7 +482,7 @@ class ProjectCommand extends Command
 
       if ($Kit->equip($target) === false) {
          $Alert->Type::Attention->set();
-         $Alert->message = "Could not equip @#cyan:projects/{$path}/.agents/@; — agent guide skipped.";
+         $Alert->message = 'Agent guide skipped: could not equip @#cyan:.agents/@;.';
          $Alert->render();
 
          return false;
