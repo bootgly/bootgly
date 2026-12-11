@@ -381,14 +381,15 @@ class Decoder_ extends Decoders
       // ! A stored key is memoizable by construction (it is only ever written
       //   below, after this classification), so a repeat needs no scan at all —
       //   the hot keep-alive path pays one string compare.
-      $repeat = ($buffer === $Package->known);
+      $repeat = ($Package->known !== '' && $buffer === $Package->known);
       if ($repeat) {
          /** @var null|Request $Template */
          $Template = $Package->Template;
       }
       else {
          // ! Body bytes present in the blob that WOULD be memoized. This asks the
-         //   retention question directly instead of trusting a declared length.
+         //   retention question directly instead of trusting a declared length,
+         //   and short-circuits pipelined reads before scanning for `?`.
          $separator = strpos($buffer, "\r\n\r\n");
          $sensitive = $separator === false || $separator + 4 < $size;
 
@@ -397,6 +398,7 @@ class Decoder_ extends Decoders
          //   such keys as attacker-mutable churn; the per-connection L0 kept
          //   them, so the raw query sat in worker memory until the next
          //   request replaced it.
+         $line = false;
          if ($sensitive === false) {
             $line = strpos($buffer, "\r\n");
             $query = strpos($buffer, '?');
@@ -406,7 +408,7 @@ class Decoder_ extends Decoders
          // @@ Every field name must be one the memo may retain, and at most
          //    `MEMOIZED` of them. Bounded by the head itself and paid on the
          //    miss path only.
-         $offset = $sensitive ? false : strpos($buffer, "\r\n");
+         $offset = $sensitive ? false : $line;
          $lines = 0;
          while ($offset !== false && $offset < $separator) {
             $offset += 2;

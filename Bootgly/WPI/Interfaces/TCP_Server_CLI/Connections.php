@@ -158,8 +158,11 @@ class Connections implements WPI\Connections
    //   Grace window (250 ms) a large-write lingering socket receives at 100%
    //   worker ceiling before Tier 1b reclaims the oldest head: spares fast
    //   legitimate `Connection: close` clients while preventing 2 s liveness
-   //   lockouts under large-response close floods (H-HSC-32).
+   //   lockouts under large-response close floods (H-HSC-32). Between 50% and
+   //   85% `$SlowLingering` occupancy, `SLOW_LINGER_OVERFLOW_GRACE_NS` (50 ms)
+   //   preserves a WAN-RTT ACK floor before immediate (> 85%) eviction kicks in.
    private const int SLOW_LINGER_GRACE_NS = 250_000_000;
+   private const int SLOW_LINGER_OVERFLOW_GRACE_NS = 50_000_000;
    /** @var null|Closure(Connection, int, int, int): int */
    private static null|Closure $ReclaimProbe = null;
    /** @var null|Closure(Connection, int, int): int */
@@ -392,9 +395,11 @@ class Connections implements WPI\Connections
     *
     * Selection priority:
     * 1a. O(1) small-write lingering connection (`$Lingering`);
-    * 1b. O(1) oldest-first large-write lingering connection (`$SlowLingering`)
-    *     aged >= 250 ms (`SLOW_LINGER_GRACE_NS`), or immediately when slow
-    *     lingers exceed 50% of live connections (prevents burst blackouts);
+    * 1b. O(1) oldest-first large-write lingering connection (`$SlowLingering`):
+    *     aged >= 250 ms (`SLOW_LINGER_GRACE_NS`) at <= 50% occupancy, aged
+    *     >= 50 ms (`SLOW_LINGER_OVERFLOW_GRACE_NS` WAN-RTT floor) between 50%
+    *     and 85% occupancy when unsaturated, or immediately when > 85% or when
+    *     the listener backlog is actively overflowing (`$saturated`);
     * 2. Oldest stalled connection aged >= 2 s (probing `$Carrying` slow-headers
     *    first, then stalled writes anchored on progress-refreshed `$pendingSince`,
     *    stateless silent sockets, or silent stalled body/trailer uploads);
@@ -429,9 +434,10 @@ class Connections implements WPI\Connections
       $LingerProbe = self::$LingerProbe;
 
       // ? Tier 1b (strict O(1), oldest-first): large-write lingering socket aged
-      //   past `SLOW_LINGER_GRACE_NS` (250 ms), or immediately when slow lingers
-      //   occupy > 50% of live slots so bursty `Connection: close`/`SHUT_WR`
-      //   floods cannot create periodic 250 ms blackout waves for probes (H-HSC-32).
+      //   past `SLOW_LINGER_GRACE_NS` (250 ms) at <= 50% occupancy, past
+      //   `SLOW_LINGER_OVERFLOW_GRACE_NS` (50 ms WAN-RTT floor) between 50% and
+      //   85% occupancy, or immediately (> 85%) so bursty `Connection: close` /
+      //   `SHUT_WR` floods cannot create periodic 250 ms blackout waves (H-HSC-32).
       //   Checked before `$reclaimExhaustedAt` so newly-aged slow lingers wake
       //   ceiling admission within the same wall second.
       while (self::$SlowLingering !== []) {
@@ -441,8 +447,18 @@ class Connections implements WPI\Connections
             unset(self::$SlowLingering[$key]);
             continue;
          }
-         $slowOverflow = count(self::$SlowLingering) > intdiv(max(1, count(self::$Connections)), 2);
-         if ($slowOverflow || ($LingerProbe)($Candidate, $nowNS, self::SLOW_LINGER_GRACE_NS) !== 0) {
+         $live = max(1, count(self::$Connections));
+         $slowCount = count(self::$SlowLingering);
+         if (
+            self::$saturated
+            || $slowCount * 100 > $live * 85
+         ) {
+            return $Candidate;
+         }
+         $graceNS = $slowCount > intdiv($live, 2)
+            ? self::SLOW_LINGER_OVERFLOW_GRACE_NS
+            : self::SLOW_LINGER_GRACE_NS;
+         if (($LingerProbe)($Candidate, $nowNS, $graceNS) !== 0) {
             return $Candidate;
          }
          break;
