@@ -55,6 +55,14 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Telemetry\Admissions;
 
 class Encoder_ extends Encoders
 {
+   /**
+    * Maximum HTTP/1.x response body eligible for adaptive `Connection: close`
+    * under worker pressure (H-HSC-32; 3 KiB leaves 1 KiB headroom for headers
+    * below the 4 KiB kernel orphan threshold). Larger/streamed/chunked replies
+    * stay bounded by the FD ceiling instead of multiplying `FIN_WAIT_1` orphans.
+    */
+   private const int ADAPTIVE_CLOSE_MAX_BYTES = 3_072;
+
    // * Metadata
    // # Replay handoff — per-request, reset by encode(); written by the
    //   admission core so the worker-lifetime closure captures nothing.
@@ -1165,12 +1173,19 @@ class Encoder_ extends Encoders
          return '';
       }
 
-      // @ Adaptive connection close under worker pressure (H-HSC-16): armed
-      //   only after `Handled` deferrals, SSE handoffs, and successful 101
-      //   upgrades have exited, so live upgrades/streams are never aborted
-      //   and cancelled upgrades (`101 -> 403/500`) still close cleanly.
-      //   Covers both HTTP/1.1 and HTTP/1.0 keep-alive (`stream === 0`).
-      $pressured = self::$pressured && $Request->stream === 0;
+      // @ Adaptive connection close under worker pressure (H-HSC-16 / H-HSC-32):
+      //   armed only after `Handled` deferrals, SSE handoffs, and successful 101
+      //   upgrades have exited, and suppressed on large/streamed/chunked responses
+      //   (`>= 3 KiB` body; `replay()` already skips cache hits when pressured)
+      //   so slow-readers stay bounded by the FD ceiling and are evicted via
+      //   abortive `RST` instead of multiplying `FIN_WAIT_1` orphans. Short-circuits
+      //   on `self::$pressured` so unpressured hot paths pay zero extra property
+      //   reads or `strlen()`. Covers HTTP/1.1 & HTTP/1.0 keep-alive.
+      $pressured = self::$pressured
+         && $Request->stream === 0
+         && $Response->stream === false
+         && $Response->chunked === false
+         && strlen($Response->Body->raw) < self::ADAPTIVE_CLOSE_MAX_BYTES;
       if ($pressured) {
          if ($Request->protocol === 'HTTP/1.1') {
             $Response->Header->set('Connection', 'close');
