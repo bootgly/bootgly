@@ -611,16 +611,17 @@ return new Test(
             description: '--no-git and nested App/API projects receive no dangling AGENTS.md, while booted App gets AGENTS.md + .agents/ and prepare() heals missing <kit>/.agents'
          );
 
-         // @ C8: when kit boot cannot finish (unwritable kit root without `.agents`),
+         // @ C8: when kit boot cannot finish (drifted rules under read-only `projects/.agents`,
+         //   so advisory `lay()` fails during `prepare()` on both host and container),
          //   `projects create` reports unbooted and exits non-zero instead of claiming Success
          if (function_exists('posix_geteuid') === false || posix_geteuid() !== 0) {
-            unlink("{$subKit}/.agents");
-            chmod($subKit, 0555);
+            file_put_contents("{$subKit}/projects/.agents/rules/Architecture_principles.md", "# drifted\n");
+            chmod("{$subKit}/projects/.agents", 0555);
             try {
                [$unbootedStatus, $unbootedOut] = $RunSub(['projects', 'create', 'Broken', '--yes', '--platform=none', '--interfaces=CLI']);
             }
             finally {
-               chmod($subKit, 0775);
+               chmod("{$subKit}/projects/.agents", 0775);
             }
             yield assert(
                assertion: $unbootedStatus !== 0
