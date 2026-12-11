@@ -223,6 +223,7 @@ return new Lint(
       new Exemption(rule: Rules::Casing, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Router/Middlewares/CORS.php', reason: $parameter, symbol: 'CORS::$next'),
       new Exemption(rule: Rules::Casing, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Router/Middlewares/CSRF.php', reason: $parameter, symbol: 'CSRF::$next'),
       new Exemption(rule: Rules::Casing, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Router/Middlewares/Compression.php', reason: $parameter, symbol: 'Compression::$next'),
+      new Exemption(rule: Rules::Casing, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Router/Middlewares/Decompression.php', reason: $parameter, symbol: 'Decompression::$next'),
       new Exemption(rule: Rules::Casing, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Router/Middlewares/ETag.php', reason: $parameter, symbol: 'ETag::$next'),
       new Exemption(rule: Rules::Casing, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Router/Middlewares/RateLimit.php', reason: $property, symbol: 'RateLimit::$clock'),
       new Exemption(rule: Rules::Casing, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Router/Middlewares/RateLimit.php', reason: $parameter, symbol: 'RateLimit::$ip'),

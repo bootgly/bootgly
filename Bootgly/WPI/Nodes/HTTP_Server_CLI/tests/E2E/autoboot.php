@@ -673,6 +673,9 @@ return new Suite(
          '11.7-middleware-authorization_rbac_e2e',
          '11.8-middleware-authorization_scope_insufficient',
          '11.9-middleware-authorization_scope_anonymous',
+         // Decompression
+         '12.1-middleware-decompression',
+         '12.2-middleware-decompression_errors',
       ],
       'Response/Sequential/' => [
          // Response state reset across sequential requests

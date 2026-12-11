@@ -55,5 +55,8 @@ return new Suite(
       '2.6-rate_limit_window_floor',
       // # 1.4.0: a window above half of Cache::HORIZON is refused at construction
       '2.7-rate_limit_window_horizon',
+      // # 1.5.0: bounded request Content-Encoding decompression
+      '14.1-decompression',
+      '14.2-decompression_security_and_limits',
    ]
 );
