@@ -41,13 +41,29 @@ return new class implements Network
    }
 
    /**
-    * @param array{tag: string, kind: string, summary: string, sections: list<array{string, list<string>}>, post: string, link: string, URL: string, upgrade: string} $content
+    * @param array<string,mixed> $content
     *
     * @return array<string,mixed>
     */
    public function compose (array $content): array
    {
+      if (($content['mode'] ?? 'release') === 'highlight') {
+         $this->limit = 1024;
+         /** @var array<string,string> $copy */
+         $copy = is_array($content['copy'] ?? null) ? $content['copy'] : [];
+         $caption = $this->escape((string) ($copy['telegram'] ?? ''));
+
+         // :
+         return [
+            'chat_id' => $this->chat,
+            'caption' => $caption,
+            'parse_mode' => 'HTML',
+         ];
+      }
+
       // !
+      $this->limit = 4096;
+      /** @var array{tag: string, kind: string, summary: string, sections: list<array{string, list<string>}>, post: string, link: string, URL: string, upgrade: string} $content */
       ['tag' => $tag, 'kind' => $kind, 'summary' => $summary, 'sections' => $sections, 'post' => $post, 'link' => $link, 'URL' => $URL, 'upgrade' => $upgrade] = $content;
 
       // @
@@ -86,11 +102,12 @@ return new class implements Network
     */
    public function measure (array $payload): int
    {
-      // !
-      $text = $payload['text'] ?? '';
+      // ! Telegram counts characters after HTML entity and tag parsing
+      $text = $payload['caption'] ?? $payload['text'] ?? '';
+      $plain = html_entity_decode(strip_tags(is_string($text) ? $text : ''), ENT_QUOTES | ENT_HTML5, 'UTF-8');
 
       // :
-      return mb_strlen(is_string($text) ? $text : '');
+      return mb_strlen($plain, 'UTF-8');
    }
 
    /**
@@ -104,12 +121,32 @@ return new class implements Network
    }
 
    /**
+    * @param null|array{path: string, filename: string, mime: string, bytes: int, sha256: string, alt: string} $media
+    *
     * @return array{string,bool}
     */
-   public function post (string $body, string $repository): array
+   public function post (string $body, string $repository, null|array $media = null): array
    {
       // !
       $secret = (string) getenv('TELEGRAM_BOT_TOKEN');
+
+      // @ Photo highlight via sendPhoto (multipart/form-data)
+      if ($media !== null) {
+         $payload = json_decode($body, true);
+         $payload = is_array($payload) ? $payload : [];
+         $fields = [
+            'chat_id' => is_string($payload['chat_id'] ?? null) ? $payload['chat_id'] : $this->chat,
+            'caption' => is_string($payload['caption'] ?? null) ? $payload['caption'] : '',
+            'parse_mode' => 'HTML',
+            'photo' => new CURLFile($media['path'], $media['mime'], $media['filename']),
+         ];
+         $failure = send('telegram', "https://api.telegram.org/bot{$secret}/sendPhoto", [], $fields,
+            static fn (int $status, array $answer): bool => $status === 200 && ($answer['ok'] ?? false) === true
+         );
+
+         // :
+         return $failure ?? ['posted (photo)', false];
+      }
 
       // @
       $failure = send('telegram', "https://api.telegram.org/bot{$secret}/sendMessage", ['Content-Type: application/json'], $body,
