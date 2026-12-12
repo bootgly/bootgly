@@ -44,7 +44,7 @@ return new Test(
       mkdir($base, 0775, true);
 
       // ! Pinned identity: fixtures must not depend on the machine's git config
-      $G = '-c user.name=Bootgly -c user.email=tests@bootgly.local -c commit.gpgsign=false';
+      $G = '-c user.name=Bootgly -c user.email=tests@bootgly.local -c commit.gpgsign=false -c tag.gpgsign=false';
       $Run = static function (string $directory, string $command): string {
          $output = [];
          exec('git -C ' . escapeshellarg($directory) . " {$command} 2>/dev/null", $output);
@@ -191,7 +191,7 @@ return new Test(
          );
 
          // # describe(--match) — a nearer tag of another shape does not hide the release
-         $Run($repo, "tag nightly HEAD");
+         $Run($repo, "{$G} tag nightly HEAD");
 
          yield assert(
             assertion: $Git->describe() === ['tag' => 'nightly', 'distance' => 0]

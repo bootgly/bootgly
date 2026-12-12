@@ -37,7 +37,7 @@ return new Test(
       $base = sys_get_temp_dir() . '/bootgly-vcs-tags-' . getmypid() . '-' . bin2hex(random_bytes(4));
       mkdir($base, 0775, true);
 
-      $G = '-c user.name=Bootgly -c user.email=tests@bootgly.local -c commit.gpgsign=false';
+      $G = '-c user.name=Bootgly -c user.email=tests@bootgly.local -c commit.gpgsign=false -c tag.gpgsign=false';
       $Run = static function (string $directory, string $command): string {
          $output = [];
          exec('git -C ' . escapeshellarg($directory) . " {$command} 2>/dev/null", $output);
@@ -72,14 +72,14 @@ return new Test(
             $commits[$index] = $Run($repo, 'rev-parse HEAD');
          }
          $Run($repo, "{$G} tag -a v0.9.0 -m 'first cut' {$commits[1]}");
-         $Run($repo, "tag v1.0.0-beta.9 {$commits[2]}");
+         $Run($repo, "{$G} tag v1.0.0-beta.9 {$commits[2]}");
          $Run($repo, "{$G} tag -a v1.0.0-beta.10 -m 'Beta ten' -m 'Second paragraph.' {$commits[3]}");
          $Run($repo, "{$G} tag -a v1.0.0 -m 'Stable' {$commits[4]}");
-         $Run($repo, "tag latest {$commits[4]}");
+         $Run($repo, "{$G} tag latest {$commits[4]}");
          $blob = $Run($repo, 'rev-parse HEAD:f.txt');
-         $Run($repo, "tag v2.0.0 {$blob}");
+         $Run($repo, "{$G} tag v2.0.0 {$blob}");
          // ! Same precedence as `v0.9.0`, another name — the order must stay total
-         $Run($repo, "tag 0.9.0 {$commits[1]}");
+         $Run($repo, "{$G} tag 0.9.0 {$commits[1]}");
 
          $VCS = new VCS($repo);
          $tags = $VCS->Tags->list();
