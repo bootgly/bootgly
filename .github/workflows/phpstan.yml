@@ -10,6 +10,13 @@ on:
       - 'dev'
     paths-ignore:
       - '**/README.md'
+      - 'LICENSE'
+      - '.editorconfig'
+      - '.github/*.md'
+      - '.github/FUNDING.yml'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/workflows/announce.yml'
+      - '.github/workflows/docker.yml'
   # ! No `paths-ignore`: a filtered pull request would leave its required
   #   checks pending forever.
   pull_request:
