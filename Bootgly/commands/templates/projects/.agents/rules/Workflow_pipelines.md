@@ -51,8 +51,9 @@
   container was created with it, and a service needs its unit's `Environment=` line.
 - **MUST** — Never leave a defect you found only in chat or a note: fix it in the change, or record it,
   reproduced, where the project tracks its issues (ask where when it has none) — a documented caveat
-  does not close it. Found a framework bug? Work around it in the project and draft the report for the
-  user to file upstream — never file it yourself.
+  does not close it. Found a framework or host-language/runtime bug, vulnerability or missing feature
+  (e.g., PHP)? Work around it in the project and draft an upstream-ready report (minimal standalone
+  reproducer, runtime version, expected vs observed) for the user — never file it upstream yourself.
 
 ## Secrets and commits
 
