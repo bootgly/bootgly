@@ -12,15 +12,20 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders;
 
 
 use const PHP_INT_MAX;
+use function array_key_first;
+use function count;
 use function explode;
 use function fclose;
 use function fopen;
 use function fstat;
+use function intdiv;
 use function is_array;
 use function is_int;
 use function is_string;
 use function ltrim;
+use function max;
 use function pack;
+use function str_contains;
 use function strlen;
 use function strpos;
 use function strtolower;
@@ -60,11 +65,15 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 final class Encoder_HTTP2
 {
    // * Metadata
-   // # Context-free header-block cache (single slot, per worker)
+   private const int HEADER_CACHE_LIMIT = 128;
+   // # Context-free header-block cache (single-slot fast lane + per-second bounded multi-slot map)
    private static int $cachedCode = 0;
    private static string $cachedHeader = '';
    private static null|int $cachedSize = null;
    private static string $cachedBlock = '';
+   private static int $cachedSecond = 0;
+   /** @var array<string,string> */
+   private static array $cachedBlocks = [];
    /** @var null|Closure(Decoder_HTTP2, bool, int, bool): void */
    private static null|Closure $Park = null;
    /** @var null|Closure(Decoder_HTTP2, Packages, int, string, string): bool */
@@ -77,11 +86,10 @@ final class Encoder_HTTP2
     * Serialize a routed Response into HTTP/2 frames for `$Request->stream`.
     *
     * On a stream that is not sustained (SSE), a buffered body that fits the
-    * connection and stream send windows, the peer frame size and one
-    * `Decoder_HTTP2::DATA_BATCH` leaves with its HEADERS in one pass: one
-    * DATA frame with END_STREAM. This one-frame lane
-    * is `Decoder_HTTP2::drain()`'s single-frame case — the same octets, the
-    * same window debits — without parking the body in the stream's backlog.
+    * connection and stream send windows and one `Decoder_HTTP2::DATA_BATCH`
+    * (framed into 1..N DATA frames sized to the peer frame limit, END_STREAM
+    * on the last) leaves with its HEADERS in one pass without parking in the
+    * stream's backlog — the same octets and window debits as `drain()`.
     * Its buffer reservation is still taken first, so a response refused
     * under pressure resets only its own stream. Any other body parks in the
     * backlog and drains under flow control.
@@ -147,25 +155,47 @@ final class Encoder_HTTP2
       // @ Header block — cache hit when status/header block/length repeat
       $Header = $Response->Header;
       $Header->build();
+      $cacheable = $Header->sensitive === false
+         && strlen($Header->raw) <= 2048
+         && str_contains($Header->raw, "\0") === false;
       if (
-         self::$cachedBlock !== ''
+         $cacheable === true
+         && self::$cachedBlock !== ''
          && self::$cachedCode === $code
          && self::$cachedHeader === $Header->raw
          && self::$cachedSize === $size
       ) {
          $block = self::$cachedBlock;
       }
-      else {
-         $block = self::compress($code, $Header->raw, $size);
+      else if ($cacheable === true) {
+         $now = time();
+         if (self::$cachedSecond !== $now) {
+            self::$cachedSecond = $now;
+            self::$cachedBlocks = [];
+         }
+         $blockKey = "{$code}\0{$size}\0{$Header->raw}";
+         if (isSet(self::$cachedBlocks[$blockKey])) {
+            $block = self::$cachedBlocks[$blockKey];
+         }
+         else {
+            $block = self::compress($code, $Header->raw, $size);
+            if (count(self::$cachedBlocks) >= self::HEADER_CACHE_LIMIT) {
+               unset(self::$cachedBlocks[array_key_first(self::$cachedBlocks)]);
+            }
+            self::$cachedBlocks[$blockKey] = $block;
+         }
 
          self::$cachedCode = $code;
          self::$cachedHeader = $Header->raw;
          self::$cachedSize = $size;
          self::$cachedBlock = $block;
       }
+      else {
+         $block = self::compress($code, $Header->raw, $size);
+      }
 
       // @ HEADERS (+CONTINUATION when the block exceeds the peer frame size)
-      $limit = $H2->Remote->frame;
+      $limit = max(1, $H2->Remote->frame);
       $blockLen = strlen($block);
       $singleHeader = $blockLen <= $limit;
       $streamId = $stream & 0x7fffffff;
@@ -237,30 +267,46 @@ final class Encoder_HTTP2
                || $Package->writeRegistered
             );
 
-         // ? One-frame lane — drain()'s single-frame case: a raw body within
-         //   both send windows, the peer frame size and one DATA batch
-         //   (header included) is one DATA frame with END_STREAM. The
-         //   reservation above stays until Stream::close() below releases it.
+         // ? Direct DATA fast-lane — a raw body fitting both send windows and one
+         //   DATA_BATCH leaves with its HEADERS in one pass (1..N frames with
+         //   END_STREAM on the final frame) without parking in Stream::$backlog.
          if (
             $backpressured === false
             && $chunks === []
             && $Stream->sustained === false
             && $bytes <= $H2->window
             && $bytes <= $Stream->window
-            && $bytes <= $limit
-            && $bytes <= Decoder_HTTP2::DATA_BATCH - 9
+            && $bytes + ((intdiv($bytes - 1, $limit) + 1) * 9) <= Decoder_HTTP2::DATA_BATCH
          ) {
             $H2->window -= $bytes;
             $Stream->window -= $bytes;
             $sentBytes = $bytes;
-            $dataHeader = pack('NCN', ($bytes << 8) | HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $streamId);
             if ($singleHeader) {
                $headersHeader = pack('NCN', ($blockLen << 8) | HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $streamId);
-               $frames = "{$headersHeader}{$block}{$dataHeader}{$body}";
+               $frames = "{$headersHeader}{$block}";
             }
             else {
                $frames = self::pack($stream, $block, $limit, 0);
+            }
+
+            if ($bytes <= $limit) {
+               $dataHeader = pack('NCN', ($bytes << 8) | HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $streamId);
                $frames = "{$frames}{$dataHeader}{$body}";
+            }
+            else {
+               for ($offset = 0; $offset < $bytes; $offset += $limit) {
+                  $chunkLen = $bytes - $offset;
+                  $flags = 0;
+                  if ($chunkLen > $limit) {
+                     $chunkLen = $limit;
+                  }
+                  else {
+                     $flags = HTTP2::FLAG_END_STREAM;
+                  }
+                  $dataHeader = pack('NCN', ($chunkLen << 8) | HTTP2::FRAME_DATA, $flags, $streamId);
+                  $chunk = substr($body, $offset, $chunkLen);
+                  $frames = "{$frames}{$dataHeader}{$chunk}";
+               }
             }
          }
          else {

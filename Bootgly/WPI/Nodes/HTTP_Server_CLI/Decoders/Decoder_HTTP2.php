@@ -100,9 +100,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
     * It bounds the event-local duplicate created while disk-backed tails are
     * framed, even when a peer advertises the RFC maximum flow-control windows.
     *
-    * `Encoder_HTTP2::frame()`'s one-frame lane is `drain()`'s single-frame
-    * case: it takes a body only while that body, as one DATA frame (9 octets
-    * of header plus the body), fits this batch.
+    * `Encoder_HTTP2::frame()`'s direct DATA fast-lane takes a buffered body
+    * only while its framed octets (9 octets of header per peer-sized frame
+    * plus the body) fit this batch alongside both send windows.
     */
    public const int DATA_BATCH = 1024 * 1024;
    // @ Large file segments reopen at most once per 4 KiB of useful credit.
@@ -2386,8 +2386,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
     *
     * Called by `pump()` (window credit arrived) and by
     * `Encoder_HTTP2::frame()` (first drain, DATA rides with HEADERS) for
-    * every response its one-frame lane does not take — that lane is this
-    * method's single-frame case, written out.
+    * every response its direct DATA fast-lane (1..N peer-sized frames
+    * fitting both send windows and `DATA_BATCH`) does not take.
     *
     * @param null|int $budget Maximum serialized bytes for this call. `null`
     *                         selects the hard per-callback DATA batch.

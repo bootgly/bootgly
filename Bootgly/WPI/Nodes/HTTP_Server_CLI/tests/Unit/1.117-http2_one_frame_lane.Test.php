@@ -36,24 +36,25 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 
 
 /**
- * `Encoder_HTTP2::frame()`'s one-frame lane is `Decoder_HTTP2::drain()`'s
- * single-frame case: a response body within the connection send window, the
- * stream send window and the peer frame size leaves as one DATA frame with
- * END_STREAM, debiting both windows by its length, and is never parked — the
- * stream's flow-control clock (`Stream::$drained`, stamped when a body parks)
- * stays 0. One octet past any of those bounds parks the body and drains it
- * under flow control. Driven over a real connection on a socket pair, each
- * exchange records the DATA octets and frames per stream, the streams ended,
- * the type of every other frame, the RST_STREAM codes, the connection window
- * it spent and the stream's own window, clock and presence afterwards (the
- * handler keeps each `Stream`):
+ * `Encoder_HTTP2::frame()`'s direct DATA fast-lane emits a buffered response
+ * body directly with END_STREAM whenever it fits the connection send window,
+ * the stream send window and `Decoder_HTTP2::DATA_BATCH` (1..N DATA frames
+ * sized to the peer frame limit), debiting both windows by its length without
+ * parking — the stream's flow-control clock (`Stream::$drained`, stamped when
+ * a body parks) stays 0. One octet past either window or the batch parks the
+ * body and drains it under flow control. Driven over a real connection on a
+ * socket pair, each exchange records the DATA octets and frames per stream,
+ * the streams ended, the type of every other frame, the RST_STREAM codes, the
+ * connection window it spent and the stream's own window, clock and presence
+ * afterwards (the handler keeps each `Stream`):
  *
  * - stream window 300: a 300-octet body is one frame; 301 sends 300 and
  *   parks one, which a stream WINDOW_UPDATE ends;
  * - connection window set to 200: a 200-octet body is one frame; 201 sends
  *   200 and parks one, which a connection WINDOW_UPDATE ends;
- * - peer frame size 16,384: a 16,384-octet body is one frame; 16,385 is two
- *   (16,384 + 1) and starts the clock;
+ * - peer frame size 16,384 (stream window 40,000): a 16,384-octet body is one
+ *   unparked DATA frame; 16,385 is two unparked DATA frames (16,384 + 1) when
+ *   windows and DATA_BATCH accommodate it;
  * - a sustained stream (as SSE marks it) is never ended by its response: one
  *   DATA frame without END_STREAM, the stream kept;
  * - a connection cap one octet short of an 8-octet body's weight resets that
@@ -67,7 +68,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
  * that its transport kept nothing back (`kept` 0).
  */
 return new Test(
-   description: 'HTTP/2: a body within both send windows and the peer frame size is one unparked DATA frame debiting both windows; one octet past parks; sustained and refused streams keep their state',
+   description: 'HTTP/2: a body within both send windows and DATA_BATCH leaves as 1..N unparked DATA frames debiting both windows; one octet past a window parks; sustained and refused streams keep their state',
    test: new Assertions(Case: function (): Generator {
       // ! Statics this case writes — directly or through the encoder
       $OldDecoder = TCP_Server_CLI::$Decoder;
@@ -352,7 +353,7 @@ return new Test(
          $pastState = $State(13);
          $afterFrame = $Ledger();
 
-         yield new Assertion(description: 'frame size 16,384: a 16,384-octet body is one unparked DATA frame with END_STREAM; 16,385 is two frames (16,384 + 1) through the parked path')
+         yield new Assertion(description: 'frame size 16,384: a 16,384-octet body is one unparked DATA frame with END_STREAM; 16,385 emits two unparked frames (16,384 + 1) when both windows and DATA_BATCH fit')
             ->expect([
                'settings' => $settings,
                'exact' => $exact,
@@ -366,7 +367,7 @@ return new Test(
                'exact' => [...$none, 'data' => [11 => 16384], 'frames' => [11 => 1], 'ended' => [11], 'other' => [11 => $headers], 'kept' => 0, 'spent' => 16384],
                'exact_state' => ['window' => 40000 - 16384, 'parked' => false, 'open' => false],
                'past' => [...$none, 'data' => [13 => 16385], 'frames' => [13 => 2], 'ended' => [13], 'other' => [13 => $headers], 'kept' => 0, 'spent' => 16385],
-               'past_state' => ['window' => 40000 - 16385, 'parked' => true, 'open' => false],
+               'past_state' => ['window' => 40000 - 16385, 'parked' => false, 'open' => false],
                'after' => $base,
             ])
             ->assert();

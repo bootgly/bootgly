@@ -16,6 +16,7 @@ use const T_FUNCTION;
 use function array_fill;
 use function array_intersect;
 use function array_keys;
+use function array_slice;
 use function array_values;
 use function count;
 use function explode;
@@ -34,7 +35,9 @@ use function preg_quote;
 use function rtrim;
 use function serialize;
 use function spl_object_id;
+use function str_contains;
 use function str_ends_with;
+use function str_starts_with;
 use function strlen;
 use function strpos;
 use function substr;
@@ -99,7 +102,7 @@ class Router
     * hot path when no agnostic routes were registered (common case).
     */
    private bool $hasAgnosticStatic = false;
-   /** @var array<string,array<int,array<array{type:string,pattern:string,methods:array<string>,paramNames:array<string>,fixedSegments:array<int,string>,paramIndices:array<int>,duplicateParams:array<string,bool>,dispatcher:Closure}>>> */
+   /** @var array<string,array<int,array<array{type:string,pattern:string,prefix:null|string,prefixLength:int,methods:array<string>,paramNames:array<string>,fixedSegments:array<int,string>,paramIndices:array<int>,duplicateParams:array<string,bool>,dispatcher:Closure}>>> */
    private array $dynamicCache = [];
    /** Fast flag — set true iff any dynamic route was registered. */
    private bool $hasDynamic = false;
@@ -626,6 +629,22 @@ class Router
                      $Route->path = $URL;
                      $Route->Params->set($pv);
                   }
+                  else if ($entry['prefix'] !== null) {
+                     // @ Literal-prefix catch-all fast path (regex parity without PCRE)
+                     $prefix = $entry['prefix'];
+                     $prefixLength = $entry['prefixLength'];
+                     if (strlen($URL) <= $prefixLength || str_starts_with($URL, $prefix) === false) {
+                        continue;
+                     }
+                     $tail = substr($URL, $prefixLength);
+                     if (str_contains($tail, "\n")) {
+                        continue;
+                     }
+
+                     $Route = $this->Route;
+                     $Route->path = $URL;
+                     $Route->Params->set([$entry['paramNames'][0] => $tail]);
+                  }
                   else {
                      // @ Complex route: regex matching
                      if (!preg_match($entry['pattern'], $URL, $matches)) {
@@ -874,6 +893,7 @@ class Router
          //   equality, so any literal — e.g. `/users/:id` — was misclassified
          //   complex and paid preg_match() + $matches per request.)
          $needsRegex = false;
+         $isTrailingCatchAll = false;
 
          foreach ($parts as $index => $part) {
             if (isset($part[0]) && $part[0] === ':') {
@@ -898,6 +918,7 @@ class Router
                   $paramPattern = '.+';
                   $regexParts[] = '(.+)';
                   $needsRegex = true;
+                  $isTrailingCatchAll = true;
                }
                // @ Check for named constraint type: :paramName<int> → expand to regex
                else if (str_ends_with($paramName, '>') && ($anglePos = strpos($paramName, '<')) !== false) {
@@ -992,12 +1013,22 @@ class Router
             }
          }
          $segCountKey = $hasCatchAll ? 0 : count($parts);
+         $prefix = null;
+         $prefixLength = 0;
+         if ($isTrailingCatchAll && $duplicateParams === [] && count($paramNames) === 1) {
+            $prefix = count($parts) === 1
+               ? '/'
+               : '/' . implode('/', array_slice($parts, 0, -1)) . '/';
+            $prefixLength = strlen($prefix);
+         }
 
          $this->rebase();
          $this->trace($trail, $turn, $Intercepted);
          $this->dynamicCache[$firstSegKey][$segCountKey][] = [
             'type' => $isSimple ? 'simple' : 'complex',
             'pattern' => $pattern,
+            'prefix' => $prefix,
+            'prefixLength' => $prefixLength,
             'methods' => $methodsList,
             'paramNames' => $paramNames,
             'fixedSegments' => $fixedSegments,

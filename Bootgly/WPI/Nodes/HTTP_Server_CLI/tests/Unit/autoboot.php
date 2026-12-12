@@ -220,10 +220,10 @@ return new Suite(
       // # 1.5.0: a stream that ends with its HEADERS never moves the
       //   request-deadline timer an incomplete stream armed
       '1.116-http2_bodyless_streams_keep_deadline_timer',
-      // # 1.5.0: a body within both send windows and the peer frame size is
-      //   one unparked DATA frame that debits both windows; one octet past
-      //   a window or the frame size parks it (the batch bound: HTTP2 7.4);
-      //   sustained and refused streams keep their state
+      // # 1.5.0: a body within both send windows and DATA_BATCH leaves as 1..N
+      //   unparked DATA frames debiting both windows; one octet past either
+      //   window parks it (the batch bound: HTTP2 7.4); sustained and refused
+      //   streams keep their state
       '1.117-http2_one_frame_lane',
       // # 1.4.13: a fresh Request, Header and Body hold their exact start
       //   values with no constructor write; a Header no decoder defined
@@ -283,5 +283,7 @@ return new Suite(
       '1.139-hot_path_invariants',
       // # 1.5.0: HTTP_Server_CLI\Configs(protocols:) + HTTP/2-only mode + DEC-4
       '1.133-http_server_protocols_mode',
+      // # 1.5.0: Static-file HTTP hot-path caches (Header C-scan/multi-slot, Router literal prefix, Encoder_HTTP2 blocks)
+      '1.140-static_hot_path_caches',
    ]
 );
