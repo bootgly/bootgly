@@ -53,3 +53,15 @@ opinionated extras on top.
   only when real behaviour exists.
 - **RECOMMEND** — Prefer the simplest, lowest-overhead design at equal clarity; never trade clarity,
   security or a framework contract for speed.
+
+## Modular decomposition
+
+- **SHOULD** — Decompose complex or large features into coherent classes instead of growing monoliths.
+- **SHOULD** — Extract reusable or backend-agnostic parts to a higher-reach module under
+  `projects/<Name>/` (an earlier domain layer or alphabetically earlier sibling), preserving one-way
+  dependencies and alphabetical order.
+- **SHOULD** — Nest entity-specific parts inside `<Entity>/<Part>.php` beside `<Entity>.php`, never
+  depending back on `<Entity>` and keeping alphabetical order among siblings.
+- **RECOMMEND** — Preserve efficiency: avoid unnecessary wrappers, allocations or per-item indirection
+  on hot paths — keep hot-path state and dispatch direct on the orchestrator, using asymmetric
+  visibility or hooks for lightweight reads.

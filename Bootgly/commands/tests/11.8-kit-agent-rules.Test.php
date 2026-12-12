@@ -122,8 +122,8 @@ return new Test(
 
       // @ The context budget: every agent session loads all of it
       yield assert(
-         assertion: $size <= 20000 && strlen($entry) <= 2000,
-         description: "the rules stay within 20000 bytes ({$size}) and the entry point within 2000 (" . strlen($entry) . ')'
+         assertion: $size <= 21000 && strlen($entry) <= 2000,
+         description: "the rules stay within 21000 bytes ({$size}) and the entry point within 2000 (" . strlen($entry) . ')'
       );
 
       // @ No harness-specific instruction files among the templates or stubs,
