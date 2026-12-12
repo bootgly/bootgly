@@ -7,6 +7,10 @@
   something is unclear.
 - **SHOULD** — Ask every question (decision, clarification, confirmation, next step) through your
   harness's question tool (when available), never as prose ending a reply.
+- **MUST** — Inherit exact model and effort on every new session or subsession (subagent, workflow,
+  worker), unless the user asks otherwise or a tool documents a specialized default: pass `inherit`
+  when supported; if an API lacks `inherit` or its defaults/tier aliases map elsewhere, pass the
+  current session's exact model+effort ID (and verify); if unresolvable, ask via the question tool.
 - **SHOULD** — Search before inventing, in this order: the CLI scaffolders; the shipped examples in
   `projects/`; the documentation (a page as Markdown at `<page>/overview.md`, e.g.
   https://docs.bootgly.com/guide/database-migrations/overview.md, the index at
