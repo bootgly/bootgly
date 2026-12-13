@@ -63,6 +63,7 @@ class Connection extends Packages
 
    // * Metadata
    public readonly int $id;
+   public private(set) int $listener = 0;
    public bool $encrypted;
    public bool $handshaking = false;
    public int $handshakeTimer = 0;
@@ -117,8 +118,16 @@ class Connection extends Packages
 
    /**
     * @param resource $Socket
+    * @param int $listener Index of the listening endpoint that accepted this connection (`0` = primary).
+    * @param null|bool $secure Whether this connection starts with a TLS handshake; `null` falls back to `isSet(Server::$context['ssl'])`.
     */
-   public function __construct (&$Socket, string $IP, int $port)
+   public function __construct (
+      &$Socket,
+      string $IP,
+      int $port,
+      int $listener = 0,
+      null|bool $secure = null
+   )
    {
       $this->Socket = $Socket;
       $this->ip = $IP;
@@ -132,8 +141,9 @@ class Connection extends Packages
 
       // * Metadata
       $this->id = (int) $Socket;
+      $this->listener = $listener;
       $this->encrypted = false;
-      $this->handshaking = isSet(Server::$context['ssl']);
+      $this->handshaking = $secure ?? isSet(Server::$context['ssl']);
       $this->handshakeTimer = 0;
       $this->status = $this->handshaking
          ? Connections::STATUS_CONNECTING
@@ -274,13 +284,15 @@ class Connection extends Packages
 
          // @ ALPN: hand the connection to the negotiated application
          //   protocol's installer (e.g. 'h2' → HTTP/2 decoder). Registered
-         //   by nodes via `Server::$Protocols`; TLS-only cost.
-         if (Server::$Protocols !== []) {
+         //   by nodes via `Server::$ListenerProtocols` (per listener) or
+         //   `Server::$Protocols` (server-wide); TLS-only cost.
+         $Protocols = Server::$ListenerProtocols[$this->listener] ?? Server::$Protocols;
+         if ($Protocols !== []) {
             $meta = stream_get_meta_data($this->Socket);
             $protocol = $meta['crypto']['alpn_protocol'] ?? '';
 
-            if ($protocol !== '' && isSet(Server::$Protocols[$protocol])) {
-               (Server::$Protocols[$protocol])($this);
+            if ($protocol !== '' && isSet($Protocols[$protocol])) {
+               ($Protocols[$protocol])($this);
             }
          }
 

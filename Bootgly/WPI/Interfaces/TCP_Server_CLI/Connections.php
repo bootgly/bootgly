@@ -41,6 +41,7 @@ use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ACI\Events\Repeating;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\WPI;
+use Bootgly\WPI\Connections\Acceptor;
 use Bootgly\WPI\Connections\Packages;
 use Bootgly\WPI\Connections\Peer;
 use Bootgly\WPI\Endpoints\Servers\Ownership;
@@ -49,7 +50,7 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI as Server;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 
 
-class Connections implements WPI\Connections
+class Connections implements WPI\Connections, Acceptor
 {
    // * Config
    public Server $Server;
@@ -137,6 +138,12 @@ class Connections implements WPI\Connections
    private static bool $pressured = false;
    private static bool $saturated = false;
    private static bool $saturatedRecently = false;
+   /** @var array<int,true> Listeners whose last accept burst hit its cap. */
+   private static array $saturatedListeners = [];
+   /** @var array<int,true> Listeners that latched saturation in the current sweep second. */
+   private static array $saturatedListenersRecently = [];
+   /** @var int Active listener count on this worker (for Select::CAPACITY headroom reserve). */
+   private static int $listeners = 1;
    /** @var array<int,Connection> Small-write lingering connections, by object id (O(1) Tier 1a reclaim). */
    private static array $Lingering = [];
    /** @var array<int,Connection> Large-write lingering connections, by object id (O(1) oldest-first Tier 1b reclaim). */
@@ -203,6 +210,21 @@ class Connections implements WPI\Connections
 
    public Packages $Packages;
 
+   // @ Active accept-burst listener context (set during `receive()`/`connect()`, reset in `finally`)
+   /** @var mixed Listening stream resource currently being drained (`null` falls back to primary). */
+   private mixed $accepting = null;
+   private int $listener = 0;
+   private null|bool $secure = null;
+   private int $share = 1;
+   private int $remaining = 1;
+   /** @var array<int,mixed> Active ready listener resources for the current multi-listener wave. */
+   private array $waveBatch = [];
+   /** @var null|int Cached ready-TLS listener count for the current wave (`null` = lazy). */
+   private null|int $waveSecure = null;
+   private int $waveRemaining = 0;
+   private int $secureServed = 0;
+   private bool $inConnect = false;
+
 
    public function __construct (Server &$Server)
    {
@@ -225,6 +247,9 @@ class Connections implements WPI\Connections
       self::$pressured = false;
       self::$saturated = false;
       self::$saturatedRecently = false;
+      self::$saturatedListeners = [];
+      self::$saturatedListenersRecently = [];
+      self::$listeners = max(1, count($Server->listening));
       self::$Lingering = [];
       self::$SlowLingering = [];
       self::$Carrying = [];
@@ -311,7 +336,11 @@ class Connections implements WPI\Connections
     */
    private static function limit (): int
    {
-      $headroom = Select::CAPACITY - min(max(0, Server::$headroom), Select::CAPACITY - 2);
+      $extra = max(0, self::$listeners - 1);
+      $reserve = $extra > 0
+         ? max(max(0, Server::$headroom) + $extra, self::$listeners)
+         : max(0, Server::$headroom);
+      $headroom = Select::CAPACITY - min($reserve, Select::CAPACITY - 2);
       if (Server::$maxConnections > 0 && Server::$maxConnections < $headroom) {
          return Server::$maxConnections;
       }
@@ -614,9 +643,14 @@ class Connections implements WPI\Connections
 
       // ?: Selector headroom: a client holds at most one read and one write
       //    entry, so capping the census keeps the reserve free in both tables
-      //    for the worker's own dependency waits (the listener and a WS relay
-      //    take theirs from it). Clamped so a worker always admits clients.
-      if (count(self::$Connections) >= Select::CAPACITY - min(max(0, Server::$headroom), Select::CAPACITY - 2)) {
+      //    for the worker's own dependency waits (extra listeners beyond the
+      //    primary take additional read-table slots from `Select::CAPACITY`).
+      //    Clamped so a worker always admits clients.
+      $extra = max(0, self::$listeners - 1);
+      $reserve = $extra > 0
+         ? max(max(0, Server::$headroom) + $extra, self::$listeners)
+         : max(0, Server::$headroom);
+      if (count(self::$Connections) >= Select::CAPACITY - min($reserve, Select::CAPACITY - 2)) {
          return 'headroom';
       }
 
@@ -700,7 +734,22 @@ class Connections implements WPI\Connections
       //   never latches pressured mode indefinitely.
       self::$reclaimExhaustedAt = 0;
       self::$stalledExhaustedAt = 0;
-      if (self::$saturated) {
+      if (self::$saturatedListeners !== []) {
+         foreach (self::$saturatedListeners as $index => $_) {
+            if (isSet(self::$saturatedListenersRecently[$index])) {
+               unset(self::$saturatedListenersRecently[$index]);
+            }
+            else {
+               unset(self::$saturatedListeners[$index]);
+            }
+         }
+         self::$saturated = (self::$saturatedListeners !== []);
+         self::$saturatedRecently = (self::$saturatedListenersRecently !== []);
+         if (self::$saturated === false) {
+            self::evaluate();
+         }
+      }
+      else if (self::$saturated) {
          if (self::$saturatedRecently) {
             self::$saturatedRecently = false;
          }
@@ -772,9 +821,75 @@ class Connections implements WPI\Connections
    }
 
    /**
+    * Accept pending connections on an explicit ready listening socket.
+    *
+    * Scopes the active listener socket and fair share budget around
+    * `connect()` so `WPI\Connections::connect()` keeps its zero-argument 1.x
+    * signature for subclasses.
+    *
+    * @param mixed $Socket            Ready listening stream resource.
+    * @param int   $share             Number of ready listeners sharing this tick (`>= 1`).
+    * @param int   $remaining         Ready listeners still to be served in this pass,
+    *                                 including this one (`1..$share`).
+    * @param array<int,mixed> $batch  Active ready listener resources in this pass
+    *                                 (passed at pass start for exact ready-TLS budgeting).
+    *
+    * @return bool Whether at least one connection was admitted.
+    */
+   public function receive (mixed $Socket, int $share = 1, int $remaining = 1, array $batch = []): bool
+   {
+      $previousAccepting = $this->accepting;
+      $previousShare = $this->share;
+      $previousRemaining = $this->remaining;
+      $previousWaveBatch = $this->waveBatch;
+      $previousWaveSecure = $this->waveSecure;
+      $previousWaveRemaining = $this->waveRemaining;
+      $previousSecureServed = $this->secureServed;
+      $nested = $previousAccepting !== null;
+      $this->accepting = is_resource($Socket) ? $Socket : null;
+      $this->share = $share > 1 ? $share : 1;
+      $this->remaining = $remaining > 1 ? $remaining : 1;
+      if (
+         $nested
+         || $batch !== []
+         || $this->remaining >= $this->share
+         || ($this->waveRemaining > 0 && $this->remaining >= $this->waveRemaining)
+      ) {
+         $this->secureServed = 0;
+         $this->waveBatch = $batch;
+         $this->waveSecure = null;
+      }
+
+      try {
+         return $this->connect();
+      }
+      finally {
+         $currentRemaining = $this->remaining;
+         $this->accepting = $previousAccepting;
+         $this->share = $previousShare;
+         $this->remaining = $previousRemaining;
+         if ($nested) {
+            $this->waveBatch = $previousWaveBatch;
+            $this->waveSecure = $previousWaveSecure;
+            $this->waveRemaining = $previousWaveRemaining;
+            $this->secureServed = $previousSecureServed;
+         }
+         else if ($currentRemaining <= 1) {
+            $this->waveBatch = [];
+            $this->waveSecure = null;
+            $this->waveRemaining = 0;
+            $this->secureServed = 0;
+         }
+         else {
+            $this->waveRemaining = $currentRemaining;
+         }
+      }
+   }
+   /**
     * Accept the connections the listener's readiness reported: the one that
     * woke the loop, then whatever else waits in the listener's backlog, up
-    * to `ACCEPTS` per readiness.
+    * to `ACCEPTS` per readiness (divided fairly when multiple listeners are
+    * simultaneously ready).
     *
     * The drain stops at the empty backlog, when the worker starts recycling,
     * before an accept a worker-wide ceiling already reached would refuse
@@ -786,17 +901,113 @@ class Connections implements WPI\Connections
     */
    public function connect (): bool
    {
-      // !
+      // ! Resolve the ready listener socket and its per-listener metadata once
+      //   for this accept burst (O(1) integer lookup; zero per-request cost).
+      $Listener = is_resource($this->accepting) ? $this->accepting : $this->Server->Socket;
+      $listenerCount = count($this->Server->listening);
+      if ($listenerCount > 0) {
+         self::$listeners = $listenerCount;
+      }
+      $meta = is_resource($Listener)
+         ? ($this->Server->listening[(int) $Listener] ?? null)
+         : null;
+      $listenerIndex = $meta['index'] ?? 0;
+      $listenerSecure = $meta !== null
+         ? $meta['secure']
+         : isSet(Server::$context['ssl']);
+      $shareBurst = $this->share > 1
+         ? max(1, intdiv(static::ACCEPTS, $this->share))
+         : static::ACCEPTS;
+      $burst = $shareBurst;
+      // ! Save prior burst context so nested `receive()`/`connect()` calls
+      //   never clobber an outer listener burst's `$listener`/`$secure`/`$Selected`
+      //   or wave TLS handshake counters.
+      $nestedConnect = $this->inConnect;
+      $previousWaveBatch = $this->waveBatch;
+      $previousWaveSecure = $this->waveSecure;
+      $previousSecureServed = $this->secureServed;
+      $PreviousSelected = self::$Selected;
+      $previousAccepting = $this->accepting;
+      $previousListener = $this->listener;
+      $previousSecure = $this->secure;
+
       $admitted = false;
       $accepts = 0;
-      self::$Selected = null;
 
       // @@ Drain the backlog in this pass: one accept per readiness let a
       //    connection burst wait for the worker's passes, and a pass serves
       //    every request of every ready connection — seconds under HTTP/2
       //    multiplexing, where one read carries a whole batch of streams.
+      $this->inConnect = true;
       try {
-         for (; $accepts < static::ACCEPTS; $accepts++) {
+         if ($this->share > 1) {
+            $live = count(self::$Connections);
+            $free = max(0, self::limit() - $live);
+            $reclaimable = count(self::$Lingering);
+            if (
+               self::$SlowLingering !== []
+               && (
+                  self::$saturated
+                  || count(self::$SlowLingering) * 100 > max(1, $live) * 85
+               )
+            ) {
+               $reclaimable += count(self::$SlowLingering);
+            }
+            $budget = $free + $reclaimable;
+            // ? Cap every ready listener symmetrically by its share of `$budget`:
+            //   evaluates to `1` when `$budget === 0`, `ceil($budget / $remaining)`
+            //   for `$remaining > 1`, and `min($burst, $budget)` for `$remaining === 1`,
+            //   preventing last-listener priority inversion into Tier 2/3 scans
+            //   (overflow-safe for `PHP_INT_MAX` ceilings).
+            $burst = min(
+               $burst,
+               $budget === 0 ? 1 : intdiv($budget - 1, $this->remaining) + 1
+            );
+
+            if ($listenerSecure && $listenerCount > 1) {
+               if ($this->waveSecure === null) {
+                  $secureCount = 0;
+                  if ($this->waveBatch !== []) {
+                     foreach ($this->waveBatch as $Candidate) {
+                        if (
+                           is_resource($Candidate)
+                           && ($this->Server->listening[(int) $Candidate]['secure'] ?? false) === true
+                        ) {
+                           $secureCount++;
+                        }
+                     }
+                     $this->waveBatch = [];
+                  }
+                  else {
+                     foreach ($this->Server->listening as $info) {
+                        if ($info['secure']) {
+                           $secureCount++;
+                        }
+                     }
+                  }
+                  $this->waveSecure = $secureCount;
+               }
+               $secureCount = $this->waveSecure;
+               if ($secureCount > 1) {
+                  $secureRemaining = min($this->remaining, max(1, $secureCount - $this->secureServed));
+                  $availableHandshakes = max(0, max(1, Server::$maxPendingHandshakes) - self::$pendingHandshakes);
+                  $burst = min(
+                     $burst,
+                     $availableHandshakes === 0
+                        ? 1
+                        : intdiv($availableHandshakes - 1, $secureRemaining) + 1
+                  );
+               }
+               $this->secureServed++;
+            }
+         }
+
+         self::$Selected = null;
+         $this->accepting = $Listener;
+         $this->listener = $listenerIndex;
+         $this->secure = $listenerSecure;
+
+         for (; $accepts < $burst; $accepts++) {
             // ? The backlog beyond the reported connection, while it can be admitted
             if ($accepts > 0) {
                // ? Recycling: the dispatch limit is spent — the rest of the
@@ -810,7 +1021,7 @@ class Connections implements WPI\Connections
                //   peer-specific refusals (`blacklist`/`ip`/`peer`) and handing it
                //   to `admit()`/`reclaim()` to avoid duplicate scans (H-HSC-16).
                if (
-                  isSet(Server::$context['ssl'])
+                  $listenerSecure
                   && self::$pendingHandshakes >= max(1, Server::$maxPendingHandshakes)
                ) {
                   break;
@@ -826,20 +1037,27 @@ class Connections implements WPI\Connections
                }
             }
 
-            $Socket = $this->accept($accepts === 0);
-            if ($Socket === false) {
-               // @ Kernel listen backlog drained (only when an empty non-blocking
-               //   accept ended the drain, never on a reported accept failure):
-               //   clear backlog saturation and re-evaluate pressure hysteresis.
-               if ($accepts > 0 && self::$saturated) {
-                  self::$saturated = false;
-                  self::$saturatedRecently = false;
-                  self::evaluate();
+            $Accepted = $this->accept($accepts === 0);
+            if ($Accepted === false) {
+               // @ Kernel listen backlog drained for THIS listener (only when
+               //   an empty non-blocking accept ended the drain, never on a
+               //   reported accept failure): clear only this listener's latch
+               //   so a quiet sibling never wipes saturation on a flooded one.
+               if ($accepts > 0 && isSet(self::$saturatedListeners[$listenerIndex])) {
+                  unset(
+                     self::$saturatedListeners[$listenerIndex],
+                     self::$saturatedListenersRecently[$listenerIndex]
+                  );
+                  self::$saturated = (self::$saturatedListeners !== []);
+                  self::$saturatedRecently = (self::$saturatedListenersRecently !== []);
+                  if (self::$saturated === false) {
+                     self::evaluate();
+                  }
                }
                break;
             }
 
-            $refusal = $this->admit($Socket);
+            $refusal = $this->admit($Accepted);
             if ($refusal === null) {
                $admitted = true;
 
@@ -855,17 +1073,25 @@ class Connections implements WPI\Connections
             }
          }
       }
-      catch (Throwable $Throwable) {
-         self::$Selected = null;
-         throw $Throwable;
+      finally {
+         $this->inConnect = $nestedConnect;
+         if ($nestedConnect) {
+            $this->waveBatch = $previousWaveBatch;
+            $this->waveSecure = $previousWaveSecure;
+            $this->secureServed = $previousSecureServed;
+         }
+         self::$Selected = $PreviousSelected;
+         $this->accepting = $previousAccepting;
+         $this->listener = $previousListener;
+         $this->secure = $previousSecure;
       }
-
-      self::$Selected = null;
 
       // @ Only latch backlog saturation when at least one peer was admitted so
       //   blacklisted or per-IP-capped floods cannot pin pressured mode at low
       //   occupancy (H-HSC-16).
-      if ($admitted && $accepts >= static::ACCEPTS) {
+      if ($admitted && $accepts >= $shareBurst) {
+         self::$saturatedListeners[$listenerIndex] = true;
+         self::$saturatedListenersRecently[$listenerIndex] = true;
          self::$saturated = true;
          self::$saturatedRecently = true;
       }
@@ -886,10 +1112,11 @@ class Connections implements WPI\Connections
    protected function accept (bool $reported)
    {
       $Socket = false;
+      $Target = is_resource($this->accepting) ? $this->accepting : $this->Server->Socket;
 
       try {
          /** @var resource|false $Socket */
-         $Socket = @stream_socket_accept($this->Server->Socket, $reported ? null : 0);
+         $Socket = @stream_socket_accept($Target, $reported ? null : 0);
          if ($Socket === false) {
             if ($reported) {
                self::$errors['connection']++;
@@ -967,7 +1194,7 @@ class Connections implements WPI\Connections
 
       try {
          // @ Instance only a fully identified connection.
-         $Connection = new Connection($Socket, $IP, $port);
+         $Connection = new Connection($Socket, $IP, $port, listener: $this->listener, secure: $this->secure);
       }
       catch (Throwable) {
          self::$errors['connection']++;

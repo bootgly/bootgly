@@ -1599,7 +1599,7 @@ class Request
          && $Package->Connection->writes === 0
          && $Package->Connection->encrypted === false
          && Server::$enableHTTP2
-         && Server::$protocols !== Protocols::HTTP1
+         && (Server::$modes[$Package->Connection->listener] ?? Server::$protocols) !== Protocols::HTTP1
          && $size >= 24
          && strncmp($buffer, HTTP2::PREFACE, 14) === 0
       ) {

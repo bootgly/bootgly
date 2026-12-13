@@ -58,6 +58,7 @@ use Bootgly\ACI\Events\Repeating;
 use Bootgly\ACI\Events\Scheduler;
 use Bootgly\ACI\Events\Signalling;
 use Bootgly\WPI\Connections;
+use Bootgly\WPI\Connections\Acceptor;
 use Bootgly\WPI\Events;
 
 
@@ -101,6 +102,8 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
    // Client/Server
    /** @var array<int,mixed> */
    private array $connecting = [];
+   /** Round-robin cursor across simultaneously ready listeners (prevents starvation under saturation). */
+   private int $listenerCursor = 0;
    // Package
    /** @var array<int,mixed> */
    private array $reading = [];
@@ -714,6 +717,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       $this->started = microtime(true);
 
       $Connections = $this->Connections;
+      $Acceptor = $Connections instanceof Acceptor ? $Connections : null;
 
       while (true) {
          if (!$this->loop) {
@@ -927,6 +931,9 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
 
          // @ Dispatch (direct call — Fibers are created by handlers when needed)
          if ($read) {
+            $multiListener = count($this->connecting) > 1;
+            $ReadyListeners = [];
+
             foreach ($read as $Socket) {
                $id = (int) $Socket;
 
@@ -964,7 +971,15 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
 
                // @ Select action
                if ( isSet($this->connecting[$id]) ) {
-                  $Connections->connect();
+                  if ($multiListener) {
+                     $ReadyListeners[] = $Socket;
+                  }
+                  else if ($Acceptor !== null) {
+                     $Acceptor->receive($Socket);
+                  }
+                  else {
+                     $Connections->connect();
+                  }
 
                   continue;
                }
@@ -977,6 +992,64 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
                $Package = $this->reading[$id] ?? null;
                if ($Package !== null) {
                   $Package->reading($Socket);
+               }
+            }
+
+            // @ Round-robin ready listeners across ticks so a flooded listener
+            //   cannot starve siblings under worker capacity/handshake pressure,
+            //   and divide the pass's accept budget across simultaneously ready
+            //   listeners. Filter against `$this->connecting` before computing
+            //   `$readyCount` so listeners unregistered during the read pass
+            //   never skew `$share`/`$remaining` or skip `$i === 0`.
+            if ($ReadyListeners !== []) {
+               if (count($ReadyListeners) === 1) {
+                  $Ready = $ReadyListeners[0];
+                  if (isSet($this->connecting[(int) $Ready])) {
+                     if ($Acceptor !== null) {
+                        $Acceptor->receive($Ready);
+                     }
+                     else {
+                        $Connections->connect();
+                     }
+                  }
+               }
+               else {
+                  $ActiveListeners = [];
+                  foreach ($ReadyListeners as $Candidate) {
+                     if (isSet($this->connecting[(int) $Candidate])) {
+                        $ActiveListeners[] = $Candidate;
+                     }
+                  }
+                  $readyCount = count($ActiveListeners);
+                  if ($readyCount === 1) {
+                     if ($Acceptor !== null) {
+                        $Acceptor->receive($ActiveListeners[0]);
+                     }
+                     else {
+                        $Connections->connect();
+                     }
+                  }
+                  else if ($readyCount > 1) {
+                     $start = $this->listenerCursor % $readyCount;
+                     $this->listenerCursor = ($this->listenerCursor + 1) & 0x3FFFFFFF;
+                     for ($i = 0; $i < $readyCount; $i++) {
+                        $Ready = $ActiveListeners[($start + $i) % $readyCount];
+                        if (isSet($this->connecting[(int) $Ready]) === false) {
+                           continue;
+                        }
+                        if ($Acceptor !== null) {
+                           $Acceptor->receive(
+                              $Ready,
+                              $readyCount,
+                              $readyCount - $i,
+                              $i === 0 ? $ActiveListeners : []
+                           );
+                        }
+                        else {
+                           $Connections->connect();
+                        }
+                     }
+                  }
                }
             }
          }

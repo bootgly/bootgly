@@ -13,8 +13,12 @@ use function date;
 use function explode;
 use function file_get_contents;
 use function function_exists;
+use function implode;
 use function is_dir;
+use function rtrim;
 use function sprintf;
+use function str_contains;
+use function str_starts_with;
 use function sys_getloadavg;
 use function time;
 use Closure;
@@ -115,7 +119,21 @@ return new class extends Command
 
          // @ Socket
          // address
-         $address = $Server->socket . ($Server->domain ?? $Server->host) . ':' . $Server->port;
+         if (count($Server->listeners) > 1) {
+            $addresses = [];
+            foreach ($Server->listeners as $index => $spec) {
+               $scheme = rtrim($spec['scheme'], ':/');
+               $host = $index === 0 ? ($Server->domain ?? $spec['host']) : $spec['host'];
+               if (str_contains($host, ':') && str_starts_with($host, '[') === false) {
+                  $host = "[{$host}]";
+               }
+               $addresses[] = "{$scheme}://{$host}:{$spec['port']}";
+            }
+            $address = implode(', ', $addresses);
+         }
+         else {
+            $address = $Server->socket . ($Server->domain ?? $Server->host) . ':' . $Server->port;
+         }
 
          // Event-loop
          $event = (new ReflectionClass($Server::$Event))->getName();

@@ -109,5 +109,9 @@ return new Suite(
       '1.58-gathered-encoder-length',
       '1.59-gathered-unwound-read',
       '1.60-gathered-doomed-write',
+      // # 1.5.0 (multi-listener): several listeners under one master and one worker pool
+      '1.61-multi-listener-configs',
+      '1.62-multi-listener-transport',
+      '1.63-multi-listener-lifecycle',
    ]
 );

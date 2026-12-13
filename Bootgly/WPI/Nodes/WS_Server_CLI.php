@@ -131,6 +131,13 @@ class WS_Server_CLI extends TCP_Server_CLI implements WS, Server
 
       parent::adopt($Config);
 
+      // @ Resolve per-listener WebSocket scheme (`wss` when TLS, `ws` otherwise)
+      foreach ($this->listeners as $index => $spec) {
+         $this->listeners[$index]['scheme'] = ! empty($spec['secure'])
+            ? 'wss'
+            : 'ws';
+      }
+
       if ($Config->host === '0.0.0.0') {
          $this->domain ??= 'localhost';
       }

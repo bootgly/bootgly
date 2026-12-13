@@ -286,5 +286,8 @@ return new Suites(
       //   (appended last to keep every suite index above stable)
       'Bootgly/WPI/Nodes/HTTP_Server_CLI/tests/HTTP2_Only/',
       'Bootgly/WPI/Nodes/HTTP_Server_CLI/tests/HTTP2_TLS_Only/',
+      // # 1.5.0: Multi-listener HTTP_Server_CLI (4 mixed listeners + AutoTLS secondary)
+      //   (appended last to keep every suite index above stable)
+      'Bootgly/WPI/Nodes/HTTP_Server_CLI/tests/E2E_MultiListener/',
    ]
 );

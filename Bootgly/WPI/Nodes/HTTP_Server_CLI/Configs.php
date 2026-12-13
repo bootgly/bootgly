@@ -18,6 +18,7 @@ use SensitiveParameter;
 use Bootgly\ABI\Argument;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Configs as TCPConfigs;
 use Bootgly\WPI\Modules\HTTP\Protocols;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs\Listener;
 
 
 /**
@@ -33,6 +34,9 @@ use Bootgly\WPI\Modules\HTTP\Protocols;
  */
 class Configs extends TCPConfigs
 {
+   /** @var class-string<Listener> Exact Listener Configs class accepted in `$Listeners`. */
+   protected const string LISTENER = Listener::class;
+
    // * Config
    /** Auto-TLS runtime; mutually exclusive with a manual `secure` context. */
    public private(set) null|AutoTLS $AutoTLS;
@@ -81,12 +85,15 @@ class Configs extends TCPConfigs
     * @param bool $collectors Register the transport and loop-lag probes in each worker — see `TCP_Server_CLI\Configs`. Implied by `metrics`.
     * @param null|string $metrics Path of the built-in metrics endpoint (Prometheus text, e.g. `'/metrics'`), answered before the middleware pipeline to the scrapers `Access` allows; `null` keeps it off. Turns `collectors` on.
     * @param null|Access $Access Who may scrape `metrics` — the socket peers and an optional Bearer token; `null` = this host's loopback addresses, no token.
+    * @param array<array-key,mixed> $Listeners Additional HTTP listeners (`HTTP_Server_CLI\Configs\Listener`) served under the same master and worker pool.
     *
     * @throws InvalidArgumentException When both `secure` and `AutoTLS` are given,
     *         both `protocols` and `enableHTTP2` are given,
     *         a recycling option is out of range (see `TCP_Server_CLI\Configs`),
     *         `metrics` is not an absolute path without query, fragment,
-    *         whitespace, empty segment or trailing slash (or equals `health`), or `Access` is given without `metrics`.
+    *         whitespace, empty segment or trailing slash (or equals `health`),
+    *         `Access` is given without `metrics`, or `Listeners` contains an
+    *         invalid entry, conflicting `host:port`, or two distinct `AutoTLS` instances.
     */
    public function __construct (
       Argument $Named = Argument::Undefined,
@@ -110,7 +117,8 @@ class Configs extends TCPConfigs
       int|string $maxMemory = 0,
       bool $collectors = false,
       null|string $metrics = null,
-      null|Access $Access = null
+      null|Access $Access = null,
+      array $Listeners = []
    )
    {
       // ? One TLS source — a manual context and Auto-TLS cannot both own it
@@ -180,8 +188,28 @@ class Configs extends TCPConfigs
          jitter: $jitter,
          maxMemory: $maxMemory,
          // ! The endpoint exposes what the collectors register — one switch
-         collectors: $collectors || $metrics !== null
+         collectors: $collectors || $metrics !== null,
+         Listeners: $Listeners
       );
+
+      // ? At most one distinct AutoTLS runtime per server — the same AutoTLS
+      //   instance may be shared across multiple TLS listeners, while distinct
+      //   instances would require independent ACME helpers and swap state.
+      $ActiveAutoTLS = $AutoTLS;
+      foreach ($this->Listeners as $Listener) {
+         if ($Listener instanceof Listener && $Listener->AutoTLS !== null) {
+            if ($ActiveAutoTLS === null) {
+               $ActiveAutoTLS = $Listener->AutoTLS;
+            }
+            else if ($Listener->AutoTLS !== $ActiveAutoTLS) {
+               $Configs = static::class;
+
+               throw new InvalidArgumentException(
+                  "{$Configs} supports at most one distinct AutoTLS instance across its listeners (reuse the same AutoTLS instance to share one certificate across multiple listeners)."
+               );
+            }
+         }
+      }
 
       // * Config
       $this->AutoTLS = $AutoTLS;

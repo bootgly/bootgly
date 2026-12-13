@@ -720,12 +720,19 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
       // @ `$this->consumed` is always written by every `decode()` outcome
       //   (Complete/Incomplete/Rejected); no pre-reset needed.
-      if (Server::$Decoder) { // @ Decode Application Data if exists
-         $Decoder = $this->Decoder ?? Server::$Decoder;
+      //   Per-listener stateless entry decoders (`Server::$Decoders[$listener]`)
+      //   are resolved here instead of pinning `$this->Decoder`, preserving
+      //   `$Connection->Decoder === null` for H-HSC-16 Tier 2(c)/Tier 3
+      //   reclamation until a stateful decoder takes over.
+      $Decoder = $this->Decoder ?? (
+         Server::$Decoders !== []
+            ? (Server::$Decoders[$this->Connection->listener] ?? Server::$Decoder)
+            : Server::$Decoder
+      );
+      if ($Decoder !== null) { // @ Decode Application Data if exists
          $state = $Decoder->decode($this, $input, $inputLength);
       }
       else {
-         $Decoder = null;
          // @ Raw transport (no framing layer): the SAPI handler consumes
          //   `$this->input` by reference (`callbacks`), so retention and
          //   the repeat compare live HERE. Framed protocols decode the
@@ -796,12 +803,15 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    private function ingest (&$Socket, string &$input, int $inputLength): bool
    {
       $state = States::Complete;
-      if (Server::$Decoder) {
-         $Decoder = $this->Decoder ?? Server::$Decoder;
+      $Decoder = $this->Decoder ?? (
+         Server::$Decoders !== []
+            ? (Server::$Decoders[$this->Connection->listener] ?? Server::$Decoder)
+            : Server::$Decoder
+      );
+      if ($Decoder !== null) {
          $state = $Decoder->decode($this, $input, $inputLength);
       }
       else {
-         $Decoder = null;
          $this->changed = ($this->input !== $input);
          if ($this->cache === false || $this->changed === true) {
             $this->input = $input;
@@ -940,11 +950,22 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
          // @ Pipeline: process remaining requests in the same buffer
          $offset = $this->consumed;
-         if (Server::$Decoder && $offset > 0 && $offset < $inputLength) {
+         if (
+            (Server::$Decoder !== null || Server::$Decoders !== [] || $this->Decoder !== null)
+            && $offset > 0
+            && $offset < $inputLength
+         ) {
             self::$pipelineDepth = 1;
 
             while ($offset < $inputLength) {
-               $Decoder = $this->Decoder ?? Server::$Decoder;
+               $Decoder = $this->Decoder ?? (
+                  Server::$Decoders !== []
+                     ? (Server::$Decoders[$this->Connection->listener] ?? Server::$Decoder)
+                     : Server::$Decoder
+               );
+               if ($Decoder === null) {
+                  break;
+               }
                $remainingLength = $inputLength - $offset;
 
                $this->consumed = 0;

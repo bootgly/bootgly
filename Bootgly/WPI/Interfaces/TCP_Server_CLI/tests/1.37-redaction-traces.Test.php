@@ -117,9 +117,17 @@ return new Test(
       // @ Every frame that receives the context marks it (attributes are not inherited — each frame is pinned)
       $Marks = [
          [Configs::class, '__construct', 'secure'],
+         [Configs\Listener::class, '__construct', 'secure'],
          [HTTP_Server_CLI\Configs::class, '__construct', 'secure'],
+         [HTTP_Server_CLI\Configs\Listener::class, '__construct', 'secure'],
          [WS_Server_CLI\Configs::class, '__construct', 'secure'],
+         [TCP_Server_CLI::class, 'build', 'secure'],
          [TCP_Server_CLI::class, 'swap', 'secure'],
+         [TCP_Server_CLI::class, 'rotate', 'secure'],
+         [TCP_Server_CLI::class, 'replace', 'listeners'],
+         [TCP_Server_CLI::class, 'install', 'secure'],
+         [TCP_Server_CLI::class, 'revert', 'previous'],
+         [TCP_Server_CLI::class, 'revert', 'applied'],
          [TCP_Server_CLI::class, 'seal', 'secure'],
          [TCP_Server_CLI::class, 'persist', 'contents'],
          [TCP_Server_CLI::class, 'probe', 'secure'],
@@ -180,6 +188,14 @@ return new Test(
             'WS_Server_CLI\Configs' => [
                static fn () => new WS_Server_CLI\Configs(host: '127.0.0.1', port: 0, workers: 1, secure: $secure, jitter: 2.0),
                [WS_Server_CLI\Configs::class, Configs::class]
+            ],
+            'TCP_Server_CLI\Configs\Listener' => [
+               static fn () => new Configs\Listener(port: -1, secure: $secure),
+               [Configs\Listener::class]
+            ],
+            'HTTP_Server_CLI\Configs\Listener' => [
+               static fn () => new HTTP_Server_CLI\Configs\Listener(port: -1, secure: $secure),
+               [HTTP_Server_CLI\Configs\Listener::class, Configs\Listener::class]
             ]
          ];
          foreach ($Chains as $chain => [$Construct, $classes]) {

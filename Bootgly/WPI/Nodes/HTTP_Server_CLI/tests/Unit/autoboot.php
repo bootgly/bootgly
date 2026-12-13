@@ -285,5 +285,7 @@ return new Suite(
       '1.133-http_server_protocols_mode',
       // # 1.5.0: Static-file HTTP hot-path caches (Header C-scan/multi-slot, Router literal prefix, Encoder_HTTP2 blocks)
       '1.140-static_hot_path_caches',
+      // # 1.5.0: Multi-listener HTTP adopt(), AutoTLS, booting(), L1 plain/TLS isolation, h2c isolation and Cache scheme key
+      '1.141-multi_listener_http_isolation',
    ]
 );

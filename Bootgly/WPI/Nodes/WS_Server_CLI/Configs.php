@@ -102,8 +102,9 @@ class Configs extends TCPConfigs
     * @param float $jitter Spread of each worker's limit, a fraction from `0` to `1`.
     * @param int|string $maxMemory Memory ceiling of a worker in bytes, or a size such as `"512M"`; `0` = none.
     * @param bool $collectors Register the transport and loop-lag probes in each worker — see `TCP_Server_CLI\Configs`.
+    * @param array<array-key,mixed> $Listeners Additional listeners (`TCP_Server_CLI\Configs\Listener`) served under the same master and worker pool.
     *
-    * @throws InvalidArgumentException When a recycling option is out of range (see `TCP_Server_CLI\Configs`).
+    * @throws InvalidArgumentException When a recycling option is out of range or `Listeners` is invalid (see `TCP_Server_CLI\Configs`).
     */
    public function __construct (
       Argument $Named = Argument::Undefined,
@@ -129,7 +130,8 @@ class Configs extends TCPConfigs
       int $maxRequests = 0,
       float $jitter = 0.1,
       int|string $maxMemory = 0,
-      bool $collectors = false
+      bool $collectors = false,
+      array $Listeners = []
    )
    {
       parent::__construct(
@@ -142,7 +144,8 @@ class Configs extends TCPConfigs
          maxRequests: $maxRequests,
          jitter: $jitter,
          maxMemory: $maxMemory,
-         collectors: $collectors
+         collectors: $collectors,
+         Listeners: $Listeners
       );
 
       // * Config

@@ -145,7 +145,9 @@ class Decoder_ extends Decoders
    public function decode (Packages $Package, string $buffer, int $size): States
    {
       /** @var array<string,Request> $inputs */
-      static $inputs = []; // @ L1 cache (stable/hot keys)
+      static $inputs = [];    // @ L1 cache — cleartext connections (stable/hot keys)
+      /** @var array<string,Request> $encrypted */
+      static $encrypted = []; // @ L1 cache — TLS connections (RFC 9110 §7.4 scheme parity)
       /** @var TCP_Packages $Package */
       if (self::$bound === false) {
          self::bind();
@@ -350,9 +352,9 @@ class Decoder_ extends Decoders
       if (
          $buffer[0] === 'P'
          && Server::$enableHTTP2
-         && Server::$protocols !== Protocols::HTTP1
          && $Package->Connection->encrypted === false
          && $Package->Connection->writes === 0
+         && (Server::$modes[$Package->Connection->listener] ?? Server::$protocols) !== Protocols::HTTP1
       ) {
          if ($size < 24 && strncmp($buffer, HTTP2::PREFACE, $size) === 0) {
             self::arm($Package);
@@ -444,6 +446,11 @@ class Decoder_ extends Decoders
       //   attacker-mutable at packet granularity (any request split into
       //   two packets would churn the LRU) with no benign hit-rate benefit.
       //   An L0 hit needs no classification at all.
+      //   Partition L1 by transport encryption (`$inputs` cleartext,
+      //   `$encrypted` TLS) without static-variable references (which trip
+      //   PHP 8.5 tracing JIT) so plain and TLS listeners in the same worker
+      //   never share absolute-form targets across schemes.
+      $isEncrypted = $Package->Connection->encrypted;
       $cacheable = (
          $sensitive === false
          && $Template === null
@@ -456,7 +463,8 @@ class Decoder_ extends Decoders
          //    request-line query (the store below classifies before writing),
          //    so a hit both proves cacheability and skips the per-request '?'
          //    scan entirely. Only misses pay the classification.
-         if (isSet($inputs[$buffer])) {
+         $hit = $isEncrypted ? isSet($encrypted[$buffer]) : isSet($inputs[$buffer]);
+         if ($hit) {
             $cacheKey = $buffer;
          }
          else {
@@ -476,22 +484,29 @@ class Decoder_ extends Decoders
       }
 
       // ? Check the shared cache
-      if ($cacheKey !== null && isSet($inputs[$cacheKey])) {
-         /** @var Request $Template */
-         $Template = $inputs[$cacheKey];
-         // @ LRU touch on hit (move to tail) — skipped when the key is
-         //   already the most recent (single-hot-key workloads).
-         if (array_key_last($inputs) !== $cacheKey) {
-            unset($inputs[$cacheKey]);
-            $inputs[$cacheKey] = $Template;
+      if ($cacheKey !== null) {
+         if ($isEncrypted) {
+            if (isSet($encrypted[$cacheKey])) {
+               /** @var Request $Template */
+               $Template = $encrypted[$cacheKey];
+               if (array_key_last($encrypted) !== $cacheKey) {
+                  unset($encrypted[$cacheKey]);
+                  $encrypted[$cacheKey] = $Template;
+               }
+               $Package->Template = $Template;
+            }
          }
-
-         // @ Alias the entry into the connection's L0 (pointer write, no
-         //   clone — stored templates are only ever `assume()`-read): the
-         //   next identical repeat short-circuits ahead of the
-         //   classification and lookup above. `$Package->known` already
-         //   holds these bytes (matched, or just churned to them).
-         $Package->Template = $Template;
+         else if (isSet($inputs[$cacheKey])) {
+            /** @var Request $Template */
+            $Template = $inputs[$cacheKey];
+            // @ LRU touch on hit (move to tail) — skipped when the key is
+            //   already the most recent (single-hot-key workloads).
+            if (array_key_last($inputs) !== $cacheKey) {
+               unset($inputs[$cacheKey]);
+               $inputs[$cacheKey] = $Template;
+            }
+            $Package->Template = $Template;
+         }
       }
 
       // ?: Unified hit path — L0 or L1 template adoption.
@@ -586,19 +601,27 @@ class Decoder_ extends Decoders
             //   URL derivation per request. Same bytes, same base — same URL.
             $Request->URL; // @phpstan-ignore expr.resultUnused (hook side effect: memoizes the private _URL)
             $Clone = clone $Request;
-            $inputs[$cacheKey] = $Clone;
+            if ($isEncrypted) {
+               $encrypted[$cacheKey] = $Clone;
+               if (count($encrypted) > 512) {
+                  $oldestKey = array_key_first($encrypted);
+                  unset($encrypted[$oldestKey]);
+               }
+            }
+            else {
+               $inputs[$cacheKey] = $Clone;
+               if (count($inputs) > 512) {
+                  // @ Cache is deliberately bounded (max 513 before eviction), so this
+                  //   eviction path is stable in practice. If capacity grows materially,
+                  //   replace this with a dedicated hash + linked-list LRU.
+                  $oldestKey = array_key_first($inputs);
+                  unset($inputs[$oldestKey]);
+               }
+            }
             // @ Share the clone with the connection's L0 (`known` already
             //   holds these bytes): the next identical repeat adopts it
             //   without touching the shared cache.
             $Package->Template = $Clone;
-
-            if (count($inputs) > 512) {
-               // @ Cache is deliberately bounded (max 513 before eviction), so this
-               //   eviction path is stable in practice. If capacity grows materially,
-               //   replace this with a dedicated hash + linked-list LRU.
-               $oldestKey = array_key_first($inputs);
-               unset($inputs[$oldestKey]);
-            }
          }
          else if ($repeat) {
             // @ L0-only store (query-bearing or reassembled keys the shared

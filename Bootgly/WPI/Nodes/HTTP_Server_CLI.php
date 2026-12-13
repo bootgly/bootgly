@@ -16,6 +16,7 @@ use const BOOTGLY_STORAGE_DIR;
 use const LOCK_SH;
 use const LOCK_UN;
 use const PCNTL_EINTR;
+use const SIG_BLOCK;
 use const SIG_DFL;
 use const SIG_SETMASK;
 use const SIGALRM;
@@ -35,6 +36,8 @@ use const SIGUSR2;
 use const STDERR;
 use const STREAM_IPPROTO_IP;
 use const STREAM_PF_UNIX;
+use const STREAM_SERVER_BIND;
+use const STREAM_SERVER_LISTEN;
 use const STREAM_SOCK_DGRAM;
 use const STREAM_SOCK_STREAM;
 use const WNOHANG;
@@ -138,6 +141,7 @@ use ReflectionNamedType;
 use ReflectionType;
 use ReflectionUnionType;
 use RuntimeException;
+use Stringable;
 use Throwable;
 
 use const Bootgly\ABI\BOOTSTRAP_FILENAME;
@@ -226,6 +230,15 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
    // * Data
    // ...inherited from TCP_Server_CLI
+   // # HTTP/2
+   /**
+    * Per-listener HTTP protocol mode map (`index => Protocols`) when multiple
+    * listeners are configured; empty for single-listener servers so direct
+    * mutations of `HTTP_Server_CLI::$protocols` continue to apply.
+    *
+    * @var array<int,Protocols>
+    */
+   public static array $modes = [];
    // # Protocol upgrades
    /**
     * @var array<class-string, array{wire: Closure(array<int,array<int,resource>>, int, int): void, detach: Closure(): void, limit: int}>
@@ -262,7 +275,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    protected string $process = 'Bootgly_HTTP_Server';
    // # HTTP/2
    /**
-    * Served HTTP protocol mode adopted from `Configs(protocols:)`.
+    * Served HTTP protocol mode adopted from `Configs(protocols:)` for the
+    * primary listener.
     */
    public static Protocols $protocols = Protocols::Auto;
    /**
@@ -310,6 +324,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     * `Configs(AutoTLS: new AutoTLS(...))`; null keeps Auto-TLS off.
     */
    public protected(set) null|AutoTLS $AutoTLS = null;
+   /**
+    * Listener indices managed by `$AutoTLS` (0 = primary, 1+ = extra listeners).
+    *
+    * @var list<int>
+    */
+   protected array $autoTLSListeners = [];
    /**
     * @var resource|null HTTP-01 gate socket — bound on the validation port
     * by the master pre-demote; inherited by the helper child.
@@ -389,6 +409,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
       // . Decoders, Encoders
       self::$Decoder = new Decoder_;
+      self::$Decoders = [];
+      self::$ListenerProtocols = [];
+      self::$modes = [];
 
       switch ($Mode) {
          case Modes::Test:
@@ -531,20 +554,48 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          return;
       }
 
-      // ! Server — the resolution below rewrites `$secure` before the
-      //   transport is ever handed it
-      $port = $Config->port;
+      // ! Server — assemble every listener specification (primary at 0, extras
+      //   at 1..N-1) so Auto-TLS, safe defaults, ALPN and decoders resolve
+      //   consistently across all listeners.
       $user = $Config->user;
       $group = $Config->group;
-      $secure = $Config->AutoTLS ?? $Config->secure;
-      $protocols = $Config->protocols;
       $health = $Config->health;
+      /** @var list<array{host:string,port:int,secure:null|array<string,mixed>,AutoTLS:null|AutoTLS,protocols:Protocols}> $raw */
+      $raw = [
+         [
+            'host' => $Config->host,
+            'port' => $Config->port,
+            'secure' => $Config->secure,
+            'AutoTLS' => $Config->AutoTLS,
+            'protocols' => $Config->protocols
+         ]
+      ];
+      foreach ($Config->Listeners as $Listener) {
+         /** @var HTTP_Server_CLI\Configs\Listener $Listener */
+         $raw[] = [
+            'host' => $Listener->host ?? $Config->host,
+            'port' => $Listener->port,
+            'secure' => $Listener->secure,
+            'AutoTLS' => $Listener->AutoTLS,
+            'protocols' => $Listener->protocols
+         ];
+      }
+
+      $AutoTLS = null;
+      $autoTLSListeners = [];
+      foreach ($raw as $index => $item) {
+         if ($item['AutoTLS'] !== null) {
+            $AutoTLS ??= $item['AutoTLS'];
+            $autoTLSListeners[] = $index;
+         }
+      }
 
       // @ Auto-TLS — resolve the typed config into a plain SSL context array.
       //   Reconfiguration tears the previous Auto-TLS runtime down (helper,
       //   certifier, gate, chartered challenge path — see halt()), but only
       //   AFTER the new configuration proved servable.
-      if ($secure instanceof AutoTLS) {
+      $autoTLSSecure = null;
+      if ($AutoTLS !== null) {
          if (posix_getuid() === 0 && $user === null) {
             throw new RuntimeException(
                'Auto-TLS started as root requires the server `user` option before credential storage is accessed.'
@@ -569,19 +620,21 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             );
          }
 
-         // ? TLS on the HTTP-01 validation port is a contradiction
-         if ($port === $secure->port) {
-            // ? Thrown, not logged: the sinks are not held yet at configure time
-            throw new RuntimeException(
-               "Auto-TLS: the server port ({$port}) cannot be the HTTP-01 validation port — the CA validates over plain HTTP."
-            );
+         // ? Any listener port equal to the HTTP-01 validation port is a contradiction
+         foreach ($raw as $item) {
+            if ($item['port'] === $AutoTLS->port) {
+               // ? Thrown, not logged: the sinks are not held yet at configure time
+               throw new RuntimeException(
+                  "Auto-TLS: the server port ({$item['port']}) cannot be the HTTP-01 validation port — the CA validates over plain HTTP."
+               );
+            }
          }
 
          // ! The NEW configuration must prove servable BEFORE the previous
          //   runtime is torn down — a throwing forge() leaves the old
          //   Auto-TLS untouched (rollback-safe transition)
-         $secure->forge();
-         $Snapshot = $secure->snapshot();
+         $AutoTLS->forge();
+         $Snapshot = $AutoTLS->snapshot();
          if ($Snapshot === null) {
             throw new RuntimeException(
                'Auto-TLS did not produce a fully validated startup credential.'
@@ -592,7 +645,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          // initial rendezvous is deferred until start() irreversibly demotes
          // the master. Workers join it inside their fail-closed wire().
          if (posix_geteuid() !== 0) {
-            if ($secure->Swaps->request($Snapshot) === null) {
+            if ($AutoTLS->Swaps->request($Snapshot) === null) {
                throw new RuntimeException(
                   'Auto-TLS could not persist its initial generation rendezvous.'
                );
@@ -601,7 +654,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
          if ($this->AutoTLS !== null) {
             $CurrentSwaps = $this->AutoTLS->Swaps;
-            $CandidateSwaps = $secure->Swaps;
+            $CandidateSwaps = $AutoTLS->Swaps;
             // ? Same rollback-safe contract as forge() above: a teardown that
             //   cannot prove it retired its auxiliary children leaves the
             //   PREVIOUS runtime in place, so supervise() keeps watching them
@@ -613,7 +666,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                // A different rejected object has no server owner; release only
                // that candidate while retaining the old configuration's lease.
                if ($CurrentSwaps !== $CandidateSwaps) {
-                  $secure->retire();
+                  $AutoTLS->retire();
                }
                throw new RuntimeException(
                   'Auto-TLS could not prove its previous auxiliary children were retired;'
@@ -629,13 +682,14 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $this->checked = 0;
          }
 
-         $this->AutoTLS = $secure;
+         $this->AutoTLS = $AutoTLS;
+         $this->autoTLSListeners = $autoTLSListeners;
 
          // ! Enable responders under an instance-owned lease. Other server
          //   objects keep their own paths; responders search all charters.
          $this->chartered = Challenges::charter(
             $this->challengeOwner,
-            $secure->challenges
+            $AutoTLS->challenges
          );
 
          // ? Publication is not activation. The startup readiness barrier
@@ -647,7 +701,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $this->PendingSnapshot = null;
          $this->pendingAttempt = '';
          $this->swapFallbackQueued = false;
-         $secure = $secure->options + $Snapshot->secure();
+         $autoTLSSecure = $AutoTLS->options + $Snapshot->secure();
       }
       else {
          // ! Reconfiguration is never sticky: a manual array or null fully
@@ -671,35 +725,104 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          }
 
          $this->AutoTLS = null;
+         $this->autoTLSListeners = [];
          $this->applied = '';
          $this->appliedGeneration = '';
          $this->appliedAttempt = '';
          $this->PendingSnapshot = null;
          $this->pendingAttempt = '';
       }
-      /** @var null|array<string,mixed> $secure */
 
-      // ? Safe server defaults: PHP's SSL context inherits verify_peer=true,
-      //   which makes OpenSSL send a CertificateRequest — browsers then prompt
-      //   for a CLIENT certificate (accidental mTLS). A public server must not
-      //   request one unless explicitly configured; user options keep
-      //   precedence, so real mTLS stays one override away.
-      if ($secure !== null) {
-         $secure += [
-            'verify_peer'      => false,
-            'verify_peer_name' => false,
+      // @ Resolve every listener's TLS context (Auto-TLS credential, safe
+      //   server defaults, ALPN offer) and HTTP protocol mode.
+      $resolved = [];
+      $modes = [];
+      $anyHTTP2 = false;
+      $allHTTP2 = true;
+      $anyTLSH2 = false;
+      foreach ($raw as $index => $item) {
+         $listenerSecure = $item['AutoTLS'] !== null ? $autoTLSSecure : $item['secure'];
+         $mode = $item['protocols'];
+         if ($mode !== Protocols::HTTP1) {
+            $anyHTTP2 = true;
+         }
+         if ($mode !== Protocols::HTTP2) {
+            $allHTTP2 = false;
+         }
+
+         // ? Safe server defaults: PHP's SSL context inherits verify_peer=true,
+         //   which makes OpenSSL send a CertificateRequest — browsers then prompt
+         //   for a CLIENT certificate (accidental mTLS). A public server must not
+         //   request one unless explicitly configured; user options keep
+         //   precedence, so real mTLS stays one override away.
+         if ($listenerSecure !== null) {
+            $listenerSecure += [
+               'verify_peer'      => false,
+               'verify_peer_name' => false,
+            ];
+            if ($mode !== Protocols::HTTP1) {
+               if ($mode === Protocols::HTTP2) {
+                  $listenerSecure['alpn_protocols'] = 'h2';
+               }
+               else {
+                  $listenerSecure['alpn_protocols'] ??= 'h2,http/1.1';
+               }
+               $anyTLSH2 = true;
+            }
+            else if (
+               isSet($listenerSecure['alpn_protocols'])
+               && (is_string($listenerSecure['alpn_protocols']) || $listenerSecure['alpn_protocols'] instanceof Stringable)
+            ) {
+               $tokens = [];
+               foreach (explode(',', (string) $listenerSecure['alpn_protocols']) as $token) {
+                  $token = trim($token);
+                  if ($token !== '' && strtolower($token) !== 'h2') {
+                     $tokens[] = $token;
+                  }
+               }
+               $listenerSecure['alpn_protocols'] = $tokens !== []
+                  ? implode(',', $tokens)
+                  : 'http/1.1';
+            }
+         }
+
+         $modes[$index] = $mode;
+         $resolved[$index] = [
+            'host' => $item['host'],
+            'port' => $item['port'],
+            'secure' => $listenerSecure,
+            'scheme' => $listenerSecure !== null ? 'https' : 'http'
          ];
       }
+
+      parent::adopt($Config);
+
+      // ! The resolved per-listener contexts (Auto-TLS credential, safe server
+      //   defaults, ALPN offer) replace the raw ones the transport just adopted.
+      $this->listeners = $resolved;
+      $this->secure = $resolved[0]['secure'];
 
       // @ HTTP protocols — Auto (default) serves HTTP/1.x + HTTP/2 (TLS-ALPN
       //   `h2,http/1.1` + cleartext prior knowledge); HTTP1 serves HTTP/1.x
       //   only; HTTP2 serves HTTP/2 only (TLS-ALPN `h2` + `Decoder_HTTP2_Only`).
-      self::$protocols = $protocols;
-      self::$enableHTTP2 = ($protocols !== Protocols::HTTP1);
+      $multi = count($resolved) > 1;
+      self::$protocols = $modes[0];
+      self::$enableHTTP2 = $anyHTTP2;
+      self::$modes = $multi ? $modes : [];
 
-      self::$Decoder = $protocols === Protocols::HTTP2
+      self::$Decoder = $allHTTP2
          ? new Decoder_HTTP2_Only
          : new Decoder_;
+
+      if ($allHTTP2 === false) {
+         $HTTP2Only = null;
+         foreach ($modes as $index => $mode) {
+            if ($mode === Protocols::HTTP2) {
+               $HTTP2Only ??= new Decoder_HTTP2_Only;
+               self::$Decoders[$index] = $HTTP2Only;
+            }
+         }
+      }
 
       // @ Health endpoint — opt-in; unconditional assign so statics never
       //   inherit a previous configuration in the same process
@@ -713,15 +836,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          : null;
       self::$Census = null;
 
-      if ($secure !== null && $protocols !== Protocols::HTTP1) {
-         if ($protocols === Protocols::HTTP2) {
-            $secure['alpn_protocols'] = 'h2';
-         }
-         else {
-            $secure['alpn_protocols'] ??= 'h2,http/1.1';
-         }
-
-         self::$Protocols['h2'] = static function (Connection $Connection): void {
+      $InstallHTTP2 = $anyTLSH2
+         ? static function (Connection $Connection): void {
             $Decoder = new Decoder_HTTP2;
             $Connection->Decoder = $Decoder;
             $Connection->decoded = $Decoder;
@@ -733,7 +849,11 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                Decoder_HTTP2::class
             );
             (self::$AttachHTTP2)($Decoder, $Connection);
-         };
+         }
+         : null;
+
+      if ($InstallHTTP2 !== null && $resolved[0]['secure'] !== null && $modes[0] !== Protocols::HTTP1) {
+         self::$Protocols['h2'] = $InstallHTTP2;
       }
       else {
          // ? Statics survive re-configuration in the same process — never
@@ -741,11 +861,17 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          unset(self::$Protocols['h2']);
       }
 
-      parent::adopt($Config);
-
-      // ! The resolved context (Auto-TLS credential, safe server defaults,
-      //   ALPN offer) replaces the raw one the transport just adopted.
-      $this->secure = $secure;
+      if ($multi) {
+         foreach ($resolved as $index => $spec) {
+            self::$ListenerProtocols[$index] = (
+               $InstallHTTP2 !== null
+               && $spec['secure'] !== null
+               && $modes[$index] !== Protocols::HTTP1
+            )
+               ? ['h2' => $InstallHTTP2]
+               : [];
+         }
+      }
 
       if ($Config->host === '0.0.0.0') {
          $this->domain ??= 'localhost';
@@ -893,11 +1019,17 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          );
       }
       // ? HTTP/2 also caps the bodies of one connection
-      if (
-         self::$protocols !== Protocols::HTTP1
-         && self::$enableHTTP2
-         && $body > Decoder_HTTP2::$maxConnectionBodySize
-      ) {
+      $http2 = self::$enableHTTP2 && self::$protocols !== Protocols::HTTP1;
+      if (self::$enableHTTP2 && self::$modes !== []) {
+         $http2 = false;
+         foreach (self::$modes as $mode) {
+            if ($mode !== Protocols::HTTP1) {
+               $http2 = true;
+               break;
+            }
+         }
+      }
+      if ($http2 && $body > Decoder_HTTP2::$maxConnectionBodySize) {
          $limit = Decoder_HTTP2::$maxConnectionBodySize;
          $this->Logger->log(
             warning: "A request body of maxBodySize ({$body} bytes) cannot fit the {$limit} bytes one HTTP/2 connection may hold (Decoder_HTTP2::\$maxConnectionBodySize): over HTTP/2 such bodies are refused with 413.@.;"
@@ -1137,6 +1269,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             fclose($this->daemonReady);
             $this->daemonReady = null;
          }
+         $this->forget();
 
          foreach ($this->Listeners as $Listener) {
             fclose($Listener);
@@ -2060,14 +2193,48 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       //   claiming readiness for it was false.
       $error_code = 0;
       $error_message = '';
-      $bindHost = str_contains((string) $this->host, ':')
-         ? "[{$this->host}]"
-         : $this->host;
-      $Gate = @stream_socket_server(
-         "tcp://{$bindHost}:{$AutoTLS->port}",
-         $error_code,
-         $error_message
-      );
+      $endpoints = $this->resolve();
+      $targets = $this->autoTLSListeners !== [] ? $this->autoTLSListeners : [0];
+      $gateHost = $endpoints[$targets[0]]['host'] ?? ($this->host ?? '0.0.0.0');
+      $hasV6 = false;
+      $hasV4Wildcard = false;
+      $hasV6Wildcard = false;
+      foreach ($targets as $listenerIndex) {
+         $candidate = TCP_Server_CLI\Configs::normalize($endpoints[$listenerIndex]['host'] ?? $gateHost);
+         if ($candidate === '::') {
+            $hasV6Wildcard = true;
+            break;
+         }
+         if ($candidate === '0.0.0.0') {
+            $hasV4Wildcard = true;
+         }
+         else if (str_contains($candidate, ':')) {
+            $hasV6 = true;
+         }
+      }
+      if ($hasV6Wildcard || ($hasV4Wildcard && $hasV6)) {
+         $gateHost = '::';
+      }
+      else if ($hasV4Wildcard) {
+         $gateHost = '0.0.0.0';
+      }
+      $gateAddress = self::format($gateHost, $AutoTLS->port);
+      $GateContext = $gateHost === '::'
+         ? stream_context_create(['socket' => ['ipv6_v6only' => false]])
+         : null;
+      $Gate = $GateContext !== null
+         ? @stream_socket_server(
+            "tcp://{$gateAddress}",
+            $error_code,
+            $error_message,
+            STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
+            $GateContext
+         )
+         : @stream_socket_server(
+            "tcp://{$gateAddress}",
+            $error_code,
+            $error_message
+         );
 
       if ($Gate !== false) {
          $this->Gate = $Gate;
@@ -2352,6 +2519,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $Project = BOOTGLY_PROJECT;
          $Project->detached = true;
       }
+      $this->forget();
       fclose($Pair[0]);
       $this->attend($Pair[1], $master);
    }
@@ -2595,7 +2763,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $host = $candidate;
          }
       }
-      $port = $this->port !== null && $this->port !== 443 ? ":{$this->port}" : '';
+      $targetPort = $this->port;
+      if ($this->autoTLSListeners !== []) {
+         $endpoints = $this->resolve();
+         $targetPort = $endpoints[$this->autoTLSListeners[0]]['port'] ?? $this->port;
+      }
+      $port = $targetPort !== null && $targetPort !== 443 ? ":{$targetPort}" : '';
 
       $authority = str_contains($host, ':') ? "[{$host}]" : $host;
 
@@ -2907,6 +3080,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       pcntl_alarm(1);
 
       // The certifier never accepts application traffic.
+      $this->forget();
       foreach ($this->Listeners as $Listener) {
          fclose($Listener);
       }
@@ -2968,6 +3142,28 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          return false;
       }
 
+      // ? Block async swap/reload signals during Monitor mode and restore the
+      //   caller's exact prior mask via SIG_SETMASK (never SIG_UNBLOCK, which
+      //   would clobber ext/pcntl's handler mask and strand pending signals).
+      $previous = [];
+      $masked = function_exists('pcntl_sigprocmask')
+         && pcntl_sigprocmask(SIG_BLOCK, [SIGURG, SIGUSR1, SIGUSR2], $previous);
+
+      try {
+         return $this->transact($AutoTLS);
+      }
+      finally {
+         if ($masked) {
+            pcntl_sigprocmask(SIG_SETMASK, $previous);
+         }
+      }
+   }
+
+   /**
+    * Inner implementation of `exchange()`, run with rotation signals masked.
+    */
+   private function transact (AutoTLS $AutoTLS): bool
+   {
       $desired = $AutoTLS->Swaps->fetch();
       $generation = $desired['generation'] ?? null;
       $Snapshot = $AutoTLS->snapshot($generation);
@@ -3002,6 +3198,10 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             || $Snapshot->keyHash !== $desired['keyHash']
          ));
 
+      // ! Listener indices managed by Auto-TLS (`[0]` when injected directly
+      //   without `configure()`).
+      $targets = $this->autoTLSListeners !== [] ? $this->autoTLSListeners : [0];
+
       // A replacement worker is forked from the master and inherits its
       // still-retained private credential artifact. If the writable store was
       // removed or changed, recover from that exact inherited artifact instead
@@ -3013,27 +3213,43 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $level === 'child'
          && $mismatch
          && $desired !== null
-         && $this->secure !== null
       ) {
-         $success = $this->swap($this->secure, [
-            'certificate' => $desired['certificateHash'],
-            'key' => $desired['keyHash']
-         ]);
-         $acknowledged = $AutoTLS->Swaps->acknowledge(
-            $desired['attempt'],
-            $desired['generation'],
-            posix_getpid(),
-            $success,
-            $desired['certificateHash'],
-            $desired['keyHash'],
-            $success ? '' : 'replacement worker rejected the inherited active artifact'
-         );
-         if ($success && $acknowledged) {
-            $this->appliedGeneration = $desired['generation'];
-            $this->appliedAttempt = $desired['attempt'];
+         $endpoints = $this->resolve();
+         $recoverable = true;
+         foreach ($targets as $listenerIndex) {
+            if (empty($endpoints[$listenerIndex]['secure'])) {
+               $recoverable = false;
+               break;
+            }
          }
+         if ($recoverable) {
+            /** @var array<int,array<string,mixed>> $inheritedUpdates */
+            $inheritedUpdates = [];
+            foreach ($targets as $listenerIndex) {
+               /** @var array<string,mixed> $inherited */
+               $inherited = $endpoints[$listenerIndex]['secure'];
+               $inheritedUpdates[$listenerIndex] = $inherited;
+            }
+            $success = $this->replace($inheritedUpdates, [
+               'certificate' => $desired['certificateHash'],
+               'key' => $desired['keyHash']
+            ]);
+            $acknowledged = $AutoTLS->Swaps->acknowledge(
+               $desired['attempt'],
+               $desired['generation'],
+               posix_getpid(),
+               $success,
+               $desired['certificateHash'],
+               $desired['keyHash'],
+               $success ? '' : 'replacement worker rejected the inherited active artifact'
+            );
+            if ($success && $acknowledged) {
+               $this->appliedGeneration = $desired['generation'];
+               $this->appliedAttempt = $desired['attempt'];
+            }
 
-         return $success && $acknowledged;
+            return $success && $acknowledged;
+         }
       }
 
       if (
@@ -3058,16 +3274,6 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          return false;
       }
 
-      $secure = $AutoTLS->options + $Snapshot->secure();
-      if (self::$protocols !== Protocols::HTTP1 && self::$enableHTTP2) {
-         if (self::$protocols === Protocols::HTTP2) {
-            $secure['alpn_protocols'] = 'h2';
-         }
-         else {
-            $secure['alpn_protocols'] ??= 'h2,http/1.1';
-         }
-      }
-
       if ($level === 'child' && $desired === null) {
          return false;
       }
@@ -3075,7 +3281,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       // # Worker — validate the same bytes again inside swap(), apply, probe
       //   the resulting context and publish an exact-generation acknowledgement.
       if ($level === 'child') {
-         $success = $this->swap($secure, $Snapshot->hash());
+         /** @var array<int,array<string,mixed>> $updates */
+         $updates = [];
+         foreach ($targets as $listenerIndex) {
+            $updates[$listenerIndex] = $this->compose($AutoTLS, $Snapshot, $listenerIndex);
+         }
+         $success = $this->replace($updates, $Snapshot->hash());
          $acknowledged = $AutoTLS->Swaps->acknowledge(
             $desired['attempt'],
             $Snapshot->generation,
@@ -3114,7 +3325,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             return false;
          }
       }
-      if ($this->swap($secure, $Snapshot->hash()) === false) {
+      /** @var array<int,array<string,mixed>> $updates */
+      $updates = [];
+      foreach ($targets as $listenerIndex) {
+         $updates[$listenerIndex] = $this->compose($AutoTLS, $Snapshot, $listenerIndex);
+      }
+      if ($this->replace($updates, $Snapshot->hash()) === false) {
          $this->Logger->log(error: '@\\;Auto-TLS: master rejected the validated swap generation.@\\;');
          return false;
       }
@@ -3137,6 +3353,64 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
       $this->Process->Signals->send(SIGURG, master: false, children: true);
       return true;
+   }
+
+   /**
+    * Build the TLS context for one Auto-TLS listener with safe defaults and its
+    * per-listener ALPN offer.
+    *
+    * @return array<string,mixed>
+    */
+   private function compose (AutoTLS $AutoTLS, CertificateSnapshot $Snapshot, int $listener): array
+   {
+      $secure = $AutoTLS->options + $Snapshot->secure();
+      $secure += [
+         'verify_peer'      => false,
+         'verify_peer_name' => false,
+      ];
+      $mode = self::$modes[$listener] ?? self::$protocols;
+      if ($mode !== Protocols::HTTP1 && self::$enableHTTP2) {
+         if ($mode === Protocols::HTTP2) {
+            $secure['alpn_protocols'] = 'h2';
+         }
+         else {
+            $secure['alpn_protocols'] ??= 'h2,http/1.1';
+         }
+      }
+      else if (
+         $mode === Protocols::HTTP1
+         && isSet($secure['alpn_protocols'])
+         && (is_string($secure['alpn_protocols']) || $secure['alpn_protocols'] instanceof Stringable)
+      ) {
+         $tokens = [];
+         foreach (explode(',', (string) $secure['alpn_protocols']) as $token) {
+            $token = trim($token);
+            if ($token !== '' && strtolower($token) !== 'h2') {
+               $tokens[] = $token;
+            }
+         }
+         $secure['alpn_protocols'] = $tokens !== []
+            ? implode(',', $tokens)
+            : 'http/1.1';
+      }
+
+      // :
+      return $secure;
+   }
+
+   /**
+    * Annotate non-Auto HTTP protocol modes in `advertise()` for multi-listener
+    * banners.
+    */
+   protected function annotate (int $index): string
+   {
+      $mode = self::$modes[$index] ?? self::$protocols;
+
+      return match ($mode) {
+         Protocols::HTTP1 => ' [HTTP/1.1]',
+         Protocols::HTTP2 => ' [HTTP/2]',
+         Protocols::Auto => ''
+      };
    }
 
    /** Check worker acknowledgements without blocking the master loop. */

@@ -15,6 +15,8 @@ use const AF_UNIX;
 use const BOOTGLY_ENVIRONMENT;
 use const LOCK_EX;
 use const LOCK_NB;
+use const MSG_CTRUNC;
+use const MSG_TRUNC;
 use const P_PID;
 use const PCNTL_EPERM;
 use const PHP_BINARY;
@@ -41,8 +43,11 @@ use const SIGUSR1;
 use const SIGUSR2;
 use const SIGWINCH;
 use const SO_KEEPALIVE;
+use const SO_RCVTIMEO;
+use const SO_SNDTIMEO;
 use const SO_TYPE;
 use const SOCK_STREAM;
+use const SOCKET_EINTR;
 use const SOL_SOCKET;
 use const SOL_TCP;
 use const STDERR;
@@ -61,10 +66,14 @@ use const TCP_NODELAY;
 use const WEXITED;
 use const WNOHANG;
 use const WNOWAIT;
+use function array_chunk;
 use function array_diff;
 use function array_filter;
+use function array_is_list;
 use function array_key_exists;
+use function array_key_first;
 use function array_keys;
+use function array_map;
 use function array_merge;
 use function array_pad;
 use function array_slice;
@@ -95,6 +104,7 @@ use function hash;
 use function hrtime;
 use function implode;
 use function in_array;
+use function inet_pton;
 use function ini_get;
 use function ini_parse_quantity;
 use function intdiv;
@@ -103,7 +113,6 @@ use function is_dir;
 use function is_file;
 use function is_int;
 use function is_link;
-use function is_numeric;
 use function is_resource;
 use function is_string;
 use function json_decode;
@@ -119,6 +128,7 @@ use function mkdir;
 use function net_get_interfaces;
 use function openssl_x509_check_private_key;
 use function openssl_x509_fingerprint;
+use function pack;
 use function pcntl_async_signals;
 use function pcntl_exec;
 use function pcntl_fork;
@@ -159,14 +169,20 @@ use function socket_cmsg_space;
 use function socket_create_pair;
 use function socket_export_stream;
 use function socket_get_option;
+use function socket_getsockname;
 use function socket_import_stream;
+use function socket_last_error;
+use function socket_recv;
 use function socket_recvmsg;
+use function socket_send;
 use function socket_sendmsg;
 use function socket_set_option;
 use function str_contains;
+use function str_starts_with;
 use function stream_context_create;
 use function stream_context_get_options;
 use function stream_context_set_options;
+use function stream_get_meta_data;
 use function stream_isatty;
 use function stream_select;
 use function stream_set_blocking;
@@ -184,6 +200,7 @@ use function sys_get_temp_dir;
 use function time;
 use function umask;
 use function unlink;
+use function unpack;
 use function usleep;
 use ArgumentCountError;
 use BackedEnum;
@@ -193,6 +210,7 @@ use LogicException;
 use RuntimeException;
 use SensitiveParameter;
 use Socket;
+use Stringable;
 use Throwable;
 use WeakMap;
 
@@ -277,9 +295,11 @@ class TCP_Server_CLI implements Servers
    private const string RELOAD_HANDOFF_PATH = 'BOOTGLY_RELOAD_HANDOFF_PATH';
    private const string RELOAD_HANDOFF_TOKEN = 'BOOTGLY_RELOAD_HANDOFF_TOKEN';
    private const string RELOAD_HANDOFF_PID = 'BOOTGLY_RELOAD_HANDOFF_PID';
-   // Linux caps one SCM_RIGHTS control message at 253 descriptors. Keep room
-   // for node-owned listeners (for example Auto-TLS' HTTP-01 gate).
-   private const int RELOAD_HANDOFF_MAX_RESOURCES = 240;
+   // Linux caps one SCM_RIGHTS control message at 253 descriptors. Transfer
+   // descriptors in stop-and-wait batches under that ceiling so high-core
+   // multi-listener servers (L × W > 253) reload cleanly, bounded overall.
+   private const int RELOAD_HANDOFF_BATCH_SIZE = 200;
+   private const int RELOAD_HANDOFF_MAX_RESOURCES = 4096;
    // Bound each Monitor turn so continuous logging cannot starve signals,
    // worker supervision, input handling or redraws.
    private const int LOG_DRAIN_FRAMES = 16;
@@ -346,12 +366,28 @@ class TCP_Server_CLI implements Servers
    /** @var array<string,mixed> */
    #[Secret(['passphrase'])]
    protected null|array $secure; // Secure SSL/TLS Stream Context
+   /**
+    * Resolved listener specifications (`0` = primary, followed by any extra
+    * `Configs\Listener` entries).
+    *
+    * @var array<int,array{host:string,port:int,secure:null|array<string,mixed>,scheme:string}>
+    */
+   #[Secret(['passphrase'])]
+   protected array $listeners = [];
    protected null|string $user = null;
    protected null|string $group = null;
 
    // # SAPI
    public static null|string $Application = null;
    public static null|Decoder $Decoder = null;
+   /**
+    * Per-listener entry decoder overrides, keyed by listener index. Installed
+    * once per accepted connection by `Connections::admit()`; absent indices use
+    * `self::$Decoder`.
+    *
+    * @var array<int,Decoder>
+    */
+   public static array $Decoders = [];
    public static null|Encoder $Encoder = null;
    // # Application protocols (TLS-ALPN)
    //   ALPN token → per-connection installer, invoked by
@@ -360,6 +396,15 @@ class TCP_Server_CLI implements Servers
    //   the transport layer never names higher-layer entities.
    /** @var array<string, Closure> */
    public static array $Protocols = [];
+   /**
+    * Per-listener TLS-ALPN protocol installer maps, keyed by listener index.
+    * Absent indices fall back to `self::$Protocols`; an empty map (`[]`)
+    * disables ALPN upgrades on that listener even when other listeners advertise
+    * them.
+    *
+    * @var array<int,array<string,Closure>>
+    */
+   public static array $ListenerProtocols = [];
    // # Backpressure (async write state machine)
    //   Maximum memory one connection-level retention domain may keep, at
    //   allocator footprint (`Buffers::weigh()` of each held string).
@@ -463,8 +508,14 @@ class TCP_Server_CLI implements Servers
    // !
    /** @var resource */
    protected $Socket;
-   /** @var array<int,resource> Master-owned SO_REUSEPORT listener pool. */
+   /** @var array<int,resource> Worker-owned listening sockets, keyed by listener index (`0` = primary). */
+   protected array $Sockets = [];
+   /** @var array<int,array{index:int,secure:bool}> Worker listening socket metadata, keyed by `(int) $Socket`. */
+   public private(set) array $listening = [];
+   /** @var array<int,resource> Master-owned SO_REUSEPORT listener pool (flat across all listeners and workers). */
    protected array $Listeners = [];
+   /** @var array<int,array<int,int>> Listener index => keys in `$Listeners` for each worker slot. */
+   private array $pool = [];
    /** @var array<int,int> Worker index reaped by the SIGCHLD dispatch => hrtime (ns) from which revive() may refork it. */
    private array $casualties = [];
    /**
@@ -566,9 +617,15 @@ class TCP_Server_CLI implements Servers
    /**
     * Per-process credential artifact retained for the active SSL context.
     *
-    * @var null|array{directory:string,files:array<int,string>,handles:array<int,resource>}
+    * @var null|array{directory:string,files:array<int,string>,handles:array<int,resource>,owner:int}
     */
    protected null|array $credential = null;
+   /**
+    * Per-listener sealed credential artifacts retained by this process.
+    *
+    * @var array<int,array{directory:string,files:array<int,string>,handles:array<int,resource>,owner:int}>
+    */
+   protected array $credentials = [];
    /** @var resource|null Launcher readiness channel, daemon child only. */
    protected $daemonReady = null;
    /** Why the startup readiness barrier failed — node-set, shipped to the daemon launcher. */
@@ -715,6 +772,8 @@ class TCP_Server_CLI implements Servers
       switch ($name) {
          case 'Socket':
             return $this->Socket;
+         case 'Sockets':
+            return $this->Sockets;
 
          case 'Commands':
             return $this->Commands;
@@ -847,6 +906,31 @@ class TCP_Server_CLI implements Servers
          $this->workers = $Config->workers;
 
          $this->secure = $Config->secure;
+
+         // @ Resolved listener specifications — primary first, then any extras
+         $scheme = rtrim($this->socket ?? 'tcp', ':/');
+         $listeners = [
+            [
+               'host' => $Config->host,
+               'port' => $Config->port,
+               'secure' => $Config->secure,
+               'scheme' => $scheme
+            ]
+         ];
+         foreach ($Config->Listeners as $Listener) {
+            $listeners[] = [
+               'host' => $Listener->host ?? $Config->host,
+               'port' => $Listener->port,
+               'secure' => $Listener->secure,
+               'scheme' => $scheme
+            ];
+         }
+         $this->listeners = $listeners;
+
+         // @ Reset per-listener protocol/decoder overrides so a later server in
+         //   the same process never inherits an earlier one's maps
+         self::$Decoders = [];
+         self::$ListenerProtocols = [];
 
          $this->user = $Config->user;
          $this->group = $Config->group;
@@ -1142,32 +1226,62 @@ class TCP_Server_CLI implements Servers
       }
 
       // ? On an ordinary launch there is no handoff, so retain the early bind
-      //   probe and its useful permission diagnostic.
+      //   probe across every configured listener and its permission diagnostic.
       if ($this->Listeners === []) {
-         $probeCode = 0;
-         $probeMessage = '';
-         $probeContext = stream_context_create(['socket' => ['so_reuseport' => true, 'ipv6_v6only' => false]]);
-         try {
-            $probeSocket = @stream_socket_server(
-               'tcp://' . ($this->host ?? '0.0.0.0') . ':' . ($this->port ?? 0),
-               $probeCode,
-               $probeMessage,
-               STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
-               $probeContext
-            );
-         }
-         catch (Throwable) {
-            $probeSocket = false;
-         }
-         if ($probeSocket === false) {
-            $message = '@\;Could not bind to ' . ($this->host ?? '0.0.0.0') . ':' . ($this->port ?? 0) . ': ' . $probeMessage;
-            if ($probeCode === 13 || str_contains($probeMessage ?? '', 'Permission denied')) {
-               $message .= '@\;Ports below 1024 require elevated privileges. Try running with `sudo`.@.;';
+         $Probes = [];
+         /** @var array<int,array<int,string>> $boundByPort */
+         $boundByPort = [];
+         foreach ($this->resolve() as $spec) {
+            $probeCode = 0;
+            $probeMessage = '';
+            $probeContext = stream_context_create(['socket' => ['so_reuseport' => true, 'ipv6_v6only' => false]]);
+            $address = self::format($spec['host'], $spec['port']);
+            try {
+               $probeSocket = @stream_socket_server(
+                  "tcp://{$address}",
+                  $probeCode,
+                  $probeMessage,
+                  STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
+                  $probeContext
+               );
             }
-            $this->Logger->log(error: $message);
-            exit(1);
+            catch (Throwable) {
+               $probeSocket = false;
+            }
+            if ($probeSocket === false) {
+               foreach ($Probes as $Opened) {
+                  fclose($Opened);
+               }
+               $message = "@\\;Could not bind to {$address}: {$probeMessage}";
+               if ($probeCode === 13 || str_contains($probeMessage ?? '', 'Permission denied')) {
+                  $message .= '@\;Ports below 1024 require elevated privileges. Try running with `sudo`.@.;';
+               }
+               $this->Logger->log(error: $message);
+               exit(1);
+            }
+            $Probes[] = $probeSocket;
+            // ? Kernel-resolved endpoint collision check: catches hostname/IP
+            //   aliases (`localhost` vs `::1`, `127.1` vs `127.0.0.1`) that
+            //   Linux `SO_REUSEPORT` would otherwise merge or shadow silently.
+            $resolved = self::locate($probeSocket);
+            if ($resolved !== null) {
+               foreach ($boundByPort[$resolved['port']] ?? [] as $existingHost) {
+                  if (Configs::collide($existingHost, $resolved['host'])) {
+                     foreach ($Probes as $Opened) {
+                        fclose($Opened);
+                     }
+                     $this->Logger->log(
+                        error: "@\\;Conflicting listeners resolved to the same bound endpoint ({$resolved['host']}:{$resolved['port']}).@.;"
+                     );
+                     exit(1);
+                  }
+               }
+               $boundByPort[$resolved['port']][] = $resolved['host'];
+            }
          }
-         fclose($probeSocket);
+         foreach ($Probes as $Opened) {
+            fclose($Opened);
+         }
       }
 
       // ! Daemonize BEFORE any worker or auxiliary fork. The child that
@@ -1265,6 +1379,7 @@ class TCP_Server_CLI implements Servers
             fclose($Listener);
          }
          $this->Listeners = [];
+         $this->pool = [];
       }
 
       // @ Set master process title
@@ -1312,6 +1427,7 @@ class TCP_Server_CLI implements Servers
             fclose($Listener);
          }
          $this->Listeners = [];
+         $this->pool = [];
          $this->Process->State->clean();
          if (is_resource($this->daemonReady)) {
             // ! Daemon mode detached the terminal — ship the real reason to
@@ -1367,7 +1483,7 @@ class TCP_Server_CLI implements Servers
     */
    protected function describe (): array
    {
-      return [
+      $state = [
          'master'  => $this->Process->master,
          'workers' => $this->Process->Children->PIDs,
          'retirees' => array_keys($this->Process->Children->retirees),
@@ -1379,6 +1495,21 @@ class TCP_Server_CLI implements Servers
          'tap'     => $this->LogTap === null ? '' : $this->LogTap->path,
          'project' => defined('BOOTGLY_PROJECT') ? BOOTGLY_PROJECT->folder : ''
       ];
+
+      $endpoints = $this->resolve();
+      if (count($endpoints) > 1) {
+         $state['listeners'] = array_map(
+            static fn (array $spec): array => [
+               'host' => $spec['host'],
+               'port' => $spec['port'],
+               'scheme' => rtrim($spec['scheme'], ':/')
+            ],
+            $endpoints
+         );
+      }
+
+      // :
+      return $state;
    }
 
    /**
@@ -1526,6 +1657,7 @@ class TCP_Server_CLI implements Servers
          fclose($this->daemonReady);
          $this->daemonReady = null;
       }
+      $this->forget();
 
       // @ Fork hygiene — drop Timer tasks inherited from the parent: POSIX
       //   clears pending alarms on fork, so inherited tasks can never fire
@@ -1606,12 +1738,8 @@ class TCP_Server_CLI implements Servers
 
       // ! The master probes every listener before forking, but the worker is
       //   the final owner of this selector. Refuse service before node wiring
-      //   or loop entry if its exact inherited descriptor cannot be retained.
-      if (self::$Event->add(
-         $this->Socket,
-         Select::EVENT_CONNECT,
-         true
-      ) === false) {
+      //   or loop entry if any exact inherited descriptor cannot be retained.
+      if ($this->enlist() === false) {
          $this->Logger->log(
             critical: '@\;Worker listener rejected by the event backend; refusing to enter the event loop.@\;'
          );
@@ -1621,7 +1749,9 @@ class TCP_Server_CLI implements Servers
       //   and not resumed since: admitted above, then out of the accept set
       //   until the master resumes it (`resume()`)
       if ($this->Status === Status::Paused) {
-         self::$Event->del($this->Socket, Select::EVENT_CONNECT);
+         foreach ($this->gather() as $Socket) {
+            self::$Event->del($Socket, Select::EVENT_CONNECT);
+         }
       }
 
       // @ Collectors (off: nothing is built)
@@ -1775,36 +1905,238 @@ class TCP_Server_CLI implements Servers
    }
 
    /**
+    * Effective list of listener specifications — primary (`0`) synced to
+    * `$host`/`$port`/`$secure`, followed by any additional listeners.
+    *
+    * @return array<int,array{host:string,port:int,secure:null|array<string,mixed>,scheme:string}>
+    */
+   protected function resolve (): array
+   {
+      $scheme = rtrim($this->socket ?? 'tcp', ':/');
+      if ($this->listeners === []) {
+         return [[
+            'host' => $this->host ?? '0.0.0.0',
+            'port' => $this->port ?? 0,
+            'secure' => $this->secure,
+            'scheme' => $scheme
+         ]];
+      }
+
+      $endpoints = $this->listeners;
+      if (isSet($endpoints[0])) {
+         $primary = $endpoints[0];
+         $endpoints[0] = [
+            'host' => $this->host ?? $primary['host'],
+            'port' => $this->port ?? $primary['port'],
+            'secure' => $this->secure,
+            'scheme' => $primary['scheme'] !== '' ? $primary['scheme'] : $scheme
+         ];
+      }
+
+      // :
+      return $endpoints;
+   }
+
+   /**
+    * Active worker listening sockets (falling back to the primary `$Socket`
+    * when a test or subclass assigned it directly without running `instance()`).
+    *
+    * @return array<int,resource>
+    */
+   private function gather (): array
+   {
+      if ($this->Sockets !== []) {
+         return $this->Sockets;
+      }
+      if (is_resource($this->Socket ?? null)) { // @phpstan-ignore nullCoalesce.property
+         return [0 => $this->Socket];
+      }
+
+      // :
+      return [];
+   }
+
+   /**
+    * Register every worker listening socket on the event loop atomically.
+    * On any refusal, rolls back the sockets registered in this attempt.
+    */
+   private function enlist (): bool
+   {
+      $Sockets = $this->gather();
+      if ($Sockets === []) {
+         return false;
+      }
+
+      $Added = [];
+      foreach ($Sockets as $Socket) {
+         if (self::$Event->add($Socket, self::$Event::EVENT_CONNECT, true) === false) {
+            foreach ($Added as $Registered) {
+               self::$Event->del($Registered, self::$Event::EVENT_CONNECT);
+            }
+
+            return false;
+         }
+         $Added[] = $Socket;
+      }
+
+      // :
+      return true;
+   }
+
+   /**
+    * Build the stream-context array for one listener's optional TLS options.
+    *
+    * @param null|array<string,mixed> $secure
+    *
+    * @return array<string,array<string,mixed>>
+    */
+   private function build (#[SensitiveParameter] null|array $secure): array
+   {
+      $context = [
+         'socket' => [
+            'backlog' => 102400,
+            'so_reuseport' => true,
+            'ipv6_v6only' => false
+         ]
+      ];
+      if (! empty($secure)) {
+         $context['ssl'] = $secure;
+      }
+
+      // :
+      return $context;
+   }
+
+   /**
+    * Format a bind host and port for `stream_socket_server()` (bracketing raw IPv6).
+    */
+   protected static function format (string $host, int $port): string
+   {
+      if (str_contains($host, ':') && str_starts_with($host, '[') === false) {
+         return "[{$host}]:{$port}";
+      }
+
+      // :
+      return "{$host}:{$port}";
+   }
+
+   /**
+    * Optional per-listener suffix shown in `advertise()` (nodes override it to
+    * surface protocol modes such as HTTP/1.1 or HTTP/2).
+    */
+   protected function annotate (int $index): string
+   {
+      return '';
+   }
+
+   /**
     * Create a new instance of the server.
     * 
     * @return resource|false
     */
    public function instance ()
    {
+      $endpoints = $this->resolve();
+      $this->Sockets = [];
+      $this->listening = [];
+
       if ($this->Listeners !== []) {
          $index = max(0, Process::$index - 1);
-         $selected = $this->Listeners[$index % count($this->Listeners)];
-         foreach ($this->Listeners as $Listener) {
-            if ($Listener !== $selected) {
+         $kept = [];
+
+         if ($this->pool !== []) {
+            foreach ($this->pool as $listenerIndex => $keys) {
+               if ($keys === []) {
+                  continue;
+               }
+               $slotKey = $keys[$index % count($keys)];
+               if (isSet($this->Listeners[$slotKey])) {
+                  $this->Sockets[$listenerIndex] = $this->Listeners[$slotKey];
+                  $kept[$slotKey] = true;
+               }
+            }
+         }
+         else {
+            $slotKey = $index % count($this->Listeners);
+            $this->Sockets[0] = $this->Listeners[$slotKey];
+            $kept[$slotKey] = true;
+         }
+
+         foreach ($this->Listeners as $key => $Listener) {
+            if (isSet($kept[$key]) === false) {
                fclose($Listener);
             }
          }
          $this->Listeners = [];
-         $this->Socket = $selected;
+         $this->pool = [];
+
+         if (isSet($this->Sockets[0]) === false) {
+            foreach ($this->Sockets as $Opened) {
+               fclose($Opened);
+            }
+            $this->Sockets = [];
+            $this->Logger->log(
+               critical: '@\;Server not started: primary listener missing from inherited pool.@\;'
+            );
+            exit(1);
+         }
+         $this->Socket = $this->Sockets[0];
       }
-      else if ($this->open() === false) {
-         // ! `open()` already logged the specific cause, but this abort is
-         //   silent to anyone who lowered the display level — and a server
-         //   that refuses to start must always say so.
-         $this->Logger->log(
-            critical: '@\;Server not started: no listener could be bound.@\;'
-         );
-         exit(1);
+      else {
+         $Opened = [];
+         /** @var array<int,array<int,string>> $boundByPort */
+         $boundByPort = [];
+         foreach (array_keys($endpoints) as $listenerIndex) {
+            $Bound = $this->open(assign: true, listener: $listenerIndex);
+            if ($Bound === false) {
+               foreach ($Opened as $Socket) {
+                  fclose($Socket);
+               }
+               $this->Sockets = [];
+               $this->listening = [];
+               // ! `open()` already logged the specific cause, but this abort is
+               //   silent to anyone who lowered the display level — and a server
+               //   that refuses to start must always say so.
+               $this->Logger->log(
+                  critical: '@\;Server not started: no listener could be bound.@\;'
+               );
+               exit(1);
+            }
+            $Opened[] = $Bound;
+            $resolved = self::locate($Bound);
+            if ($resolved !== null) {
+               foreach ($boundByPort[$resolved['port']] ?? [] as $existingHost) {
+                  if (Configs::collide($existingHost, $resolved['host'])) {
+                     foreach ($Opened as $Socket) {
+                        fclose($Socket);
+                     }
+                     $this->Sockets = [];
+                     $this->listening = [];
+                     $this->Logger->log(
+                        critical: "@\\;Server not started: conflicting listeners resolved to {$resolved['host']}:{$resolved['port']}.@\\;"
+                     );
+                     exit(1);
+                  }
+               }
+               $boundByPort[$resolved['port']][] = $resolved['host'];
+            }
+         }
       }
 
-      if ($this->prepare($this->Socket) === false) {
-         $this->Logger->log(error: '@\;Failed to prepare the inherited listener.@\;');
-         exit(1);
+      foreach ($this->Sockets as $listenerIndex => $Socket) {
+         if ($this->prepare($Socket, $listenerIndex) === false) {
+            foreach ($this->Sockets as $Opened) {
+               fclose($Opened);
+            }
+            $this->Sockets = [];
+            $this->listening = [];
+            $this->Logger->log(error: '@\;Failed to prepare the inherited listener.@\;');
+            exit(1);
+         }
+         $this->listening[(int) $Socket] = [
+            'index' => $listenerIndex,
+            'secure' => ! empty($endpoints[$listenerIndex]['secure'] ?? null)
+         ];
       }
 
       // @ Drop privileges if configured
@@ -1815,99 +2147,175 @@ class TCP_Server_CLI implements Servers
       return $this->Socket;
    }
 
-   /** Bind the master-owned SO_REUSEPORT pool used by workers and reload. */
+   /** Bind the master-owned SO_REUSEPORT pool across every configured listener and worker. */
    private function listen (): bool
    {
       $this->Listeners = [];
-      for ($index = 0; $index < max(1, $this->workers); $index++) {
-         $Listener = $this->open(assign: false);
-         if ($Listener === false) {
-            foreach ($this->Listeners as $Bound) {
-               fclose($Bound);
-            }
-            $this->Listeners = [];
+      $this->pool = [];
+      $endpoints = $this->resolve();
+      $workers = max(1, $this->workers);
+      /** @var array<int,array<int,string>> $boundByPort */
+      $boundByPort = [];
 
-            return false;
+      foreach ($endpoints as $listenerIndex => $spec) {
+         $this->pool[$listenerIndex] = [];
+         $bindPort = $spec['port'];
+
+         for ($worker = 0; $worker < $workers; $worker++) {
+            $Listener = $this->open(assign: false, listener: $listenerIndex, port: $bindPort);
+            if ($Listener === false) {
+               foreach ($this->Listeners as $Bound) {
+                  fclose($Bound);
+               }
+               $this->Listeners = [];
+               $this->pool = [];
+
+               return false;
+            }
+            // ? Kernel-resolved endpoint collision check across distinct
+            //   listener indices (catches hostname/IP aliases on SO_REUSEPORT)
+            //   and ephemeral `port: 0` pinning across sibling workers.
+            if ($worker === 0) {
+               $resolved = self::locate($Listener);
+               if ($resolved !== null) {
+                  foreach ($boundByPort[$resolved['port']] ?? [] as $existingHost) {
+                     if (Configs::collide($existingHost, $resolved['host'])) {
+                        fclose($Listener);
+                        foreach ($this->Listeners as $Bound) {
+                           fclose($Bound);
+                        }
+                        $this->Listeners = [];
+                        $this->pool = [];
+                        $this->Logger->log(
+                           error: "@\\;Conflicting listeners resolved to the same bound endpoint ({$resolved['host']}:{$resolved['port']}).@.;"
+                        );
+
+                        return false;
+                     }
+                  }
+                  $boundByPort[$resolved['port']][] = $resolved['host'];
+                  if ($bindPort === 0 && $workers > 1) {
+                     $bindPort = $resolved['port'];
+                  }
+               }
+            }
+            $key = count($this->Listeners);
+            $this->Listeners[$key] = $Listener;
+            $this->pool[$listenerIndex][] = $key;
          }
-         $this->Listeners[] = $Listener;
       }
 
       return true;
    }
 
-   /** @return resource|false */
-   private function open (bool $assign = true)
+   /**
+    * Resolve the normalized kernel-bound endpoint `(host, port)` of a socket.
+    *
+    * @return null|array{host:string,port:int}
+    */
+   private static function locate (mixed $Socket): null|array
    {
-      self::$context = [
-         'socket' => [
-            'backlog' => 102400,
-            'so_reuseport' => true,
-            'ipv6_v6only' => false
-         ]
-      ];
-      if ( ! empty($this->secure) ) {
-         self::$context['ssl'] = $this->secure;
+      if (is_resource($Socket) === false) {
+         return null;
+      }
+      $name = @stream_socket_get_name($Socket, false);
+      if (is_string($name) === false) {
+         return null;
+      }
+      $separator = strrpos($name, ':');
+      if ($separator === false) {
+         return null;
+      }
+      $portText = substr($name, $separator + 1);
+      if (preg_match('/^\d+$/D', $portText) !== 1) {
+         return null;
+      }
+      $host = Configs::normalize(substr($name, 0, $separator));
+      if (@inet_pton($host) === false) {
+         return null;
       }
 
+      return [
+         'host' => $host,
+         'port' => (int) $portText
+      ];
+   }
+
+   /** @return resource|false */
+   private function open (bool $assign = true, int $listener = 0, null|int $port = null)
+   {
+      $endpoints = $this->resolve();
+      if (isSet($endpoints[$listener]) === false) {
+         return false;
+      }
+      $spec = $endpoints[$listener];
+      $bindPort = $port ?? $spec['port'];
+      $context = $this->build($spec['secure']);
+      if ($listener === 0) {
+         self::$context = $context;
+      }
+
+      $address = self::format($spec['host'], $bindPort);
       $errorCode = 0;
       $errorMessage = '';
       try {
          $Listener = @stream_socket_server(
-            'tcp://' . $this->host . ':' . $this->port,
+            "tcp://{$address}",
             $errorCode,
             $errorMessage,
             STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
-            stream_context_create(self::$context)
+            stream_context_create($context)
          );
       }
       catch (Throwable) {
          $Listener = false;
       }
       if ($Listener === false) {
-         $this->Logger->log(error: '@\;Could not create socket: ' . $errorMessage);
+         $this->Logger->log(error: "@\\;Could not create socket on {$address}: {$errorMessage}");
 
          return false;
       }
-      if ($this->prepare($Listener) === false) {
+      if ($this->prepare($Listener, $listener) === false) {
          fclose($Listener);
-         $this->Logger->log(error: '@\;Failed to prepare stream socket!@\;');
+         $this->Logger->log(error: "@\\;Failed to prepare stream socket on {$address}!@\\;");
 
          return false;
       }
       if ($this->admit($Listener) === false) {
          fclose($Listener);
          $this->Logger->log(
-            error: '@\;Listener rejected by the event backend during startup.@\;'
+            error: "@\\;Listener on {$address} rejected by the event backend during startup.@\\;"
          );
 
          return false;
       }
       if ($assign) {
-         $this->Socket = $Listener;
+         $this->Sockets[$listener] = $Listener;
+         if ($listener === 0) {
+            $this->Socket = $Listener;
+         }
+         $this->listening[(int) $Listener] = [
+            'index' => $listener,
+            'secure' => ! empty($spec['secure'])
+         ];
       }
 
       return $Listener;
    }
 
    /** @param resource $Listener */
-   private function prepare ($Listener): bool
+   private function prepare ($Listener, int $listener = 0): bool
    {
-      if (self::$context === []) {
-         self::$context = [
-            'socket' => [
-               'backlog' => 102400,
-               'so_reuseport' => true,
-               'ipv6_v6only' => false
-            ]
-         ];
-         if ( ! empty($this->secure) ) {
-            self::$context['ssl'] = $this->secure;
-         }
+      $endpoints = $this->resolve();
+      $secure = $endpoints[$listener]['secure'] ?? ($listener === 0 ? $this->secure : null);
+      $context = $this->build($secure);
+      if ($listener === 0) {
+         self::$context = $context;
       }
-      if (stream_context_set_options($Listener, self::$context) === false) { // @phpstan-ignore identical.alwaysFalse
+      if (stream_context_set_options($Listener, $context) === false) { // @phpstan-ignore identical.alwaysFalse
          return false;
       }
-      if ( ! empty($this->secure) ) {
+      if ( ! empty($secure) ) {
          stream_socket_enable_crypto($Listener, false);
       }
       if (function_exists('socket_import_stream')) {
@@ -2764,7 +3172,7 @@ class TCP_Server_CLI implements Servers
    }
 
    /**
-    * Advertise the bound endpoint, user friendly: the Local URL always and
+    * Advertise the bound endpoint(s), user friendly: the Local URL always and
     * the Network URL when the bind covers external interfaces. Call it from
     * an `Events::ServerAdvertised` hook to compose the project banner. Muted
     * on the Test runner and on fully muted output.
@@ -2776,22 +3184,47 @@ class TCP_Server_CLI implements Servers
          return;
       }
 
-      // ! Scheme — nodes set `socket` as `http`/`https://`/`ws`...; normalize
-      $scheme = rtrim($this->socket ?? 'tcp', ':/');
-      $host = $this->host ?? '0.0.0.0';
-      $port = $this->port ?? 0;
+      $endpoints = $this->resolve();
+      $network = $this->network;
 
-      // ? Specific bind — a single address line
-      if ($host !== '0.0.0.0' && $host !== '::') {
-         $this->Logger->log(info: "  Listening on @#cyan:{$scheme}://{$host}:{$port}@;@.;");
+      // ? Single listener — keep the established compact layout
+      if (count($endpoints) <= 1) {
+         $scheme = rtrim($this->socket ?? 'tcp', ':/');
+         $host = $this->host ?? '0.0.0.0';
+         $port = $this->port ?? 0;
+
+         if ($host !== '0.0.0.0' && $host !== '::' && $host !== '[::]') {
+            $address = self::format($host, $port);
+            $this->Logger->log(info: "  Listening on @#cyan:{$scheme}://{$address}@;@.;");
+
+            return;
+         }
+
+         $this->Logger->log(info: "  Local:   @#cyan:{$scheme}://localhost:{$port}@;@.;");
+         if ($network !== null) {
+            $this->Logger->log(info: "  Network: @#cyan:{$scheme}://{$network}:{$port}@;@.;");
+         }
 
          return;
       }
 
-      // @ Wildcard bind — Local plus the machine Network address
-      $this->Logger->log(info: "  Local:   @#cyan:{$scheme}://localhost:{$port}@;@.;");
-      if ($this->network !== null) {
-         $this->Logger->log(info: "  Network: @#cyan:{$scheme}://{$this->network}:{$port}@;@.;");
+      // @@ Multiple listeners — list every bound endpoint with its scheme and optional note
+      foreach ($endpoints as $index => $spec) {
+         $scheme = rtrim($spec['scheme'], ':/');
+         $host = $spec['host'];
+         $port = $spec['port'];
+         $note = $this->annotate($index);
+
+         if ($host !== '0.0.0.0' && $host !== '::' && $host !== '[::]') {
+            $address = self::format($host, $port);
+            $this->Logger->log(info: "  Listening on @#cyan:{$scheme}://{$address}@;{$note}@.;");
+            continue;
+         }
+
+         $this->Logger->log(info: "  Local:   @#cyan:{$scheme}://localhost:{$port}@;{$note}@.;");
+         if ($network !== null) {
+            $this->Logger->log(info: "  Network: @#cyan:{$scheme}://{$network}:{$port}@;{$note}@.;");
+         }
       }
    }
 
@@ -3172,7 +3605,7 @@ class TCP_Server_CLI implements Servers
    }
 
    /**
-    * Replace the SSL context options of the live listening socket
+    * Replace the SSL context options of a live listening socket
     * (hot certificate swap).
     *
     * `stream_socket_enable_crypto()` reads the listening socket's context
@@ -3185,8 +3618,63 @@ class TCP_Server_CLI implements Servers
     * @param null|array<string,mixed> $hashes Expected
     *        SHA-256 digests from a fully validated credential generation.
     */
-   public function swap (#[SensitiveParameter] array $secure, null|array $hashes = null): bool
+   public function swap (
+      #[SensitiveParameter] array $secure,
+      null|array $hashes = null
+   ): bool
    {
+      return $this->install(0, $secure, $hashes);
+   }
+
+   /**
+    * Apply a TLS credential update to one listener index while keeping
+    * `swap()`'s public two-argument signature intact for subclasses that
+    * override it (listener `0` delegates through `swap()`).
+    *
+    * @param array<string,mixed> $secure
+    * @param null|array<string,mixed> $hashes
+    */
+   protected function rotate (
+      int $listener,
+      #[SensitiveParameter] array $secure,
+      null|array $hashes = null
+   ): bool
+   {
+      if ($listener === 0) {
+         return $this->swap($secure, $hashes);
+      }
+
+      return $this->install($listener, $secure, $hashes);
+   }
+
+   /**
+    * Atomically rotate TLS credentials across multiple listeners sharing one
+    * certificate generation: seals the generation once, probes every distinct
+    * staged SSL option set, applies the staged contexts to every target socket
+    * with full rollback on any failure, and releases superseded artifacts only
+    * after every target succeeds.
+    *
+    * Single-listener calls delegate through `rotate()` (and `swap()` for
+    * listener `0`); multi-listener atomic rotations (`count($listeners) >= 2`)
+    * run directly through `replace()` so subclasses intercepting multi-listener
+    * swaps should override `replace()`.
+    *
+    * @param array<int,array<string,mixed>> $listeners Listener index => SSL stream-context options.
+    * @param null|array<string,mixed> $hashes Expected SHA-256 digests.
+    */
+   protected function replace (
+      #[SensitiveParameter] array $listeners,
+      null|array $hashes = null
+   ): bool
+   {
+      if ($listeners === []) {
+         return false;
+      }
+      if (count($listeners) === 1) {
+         $index = array_key_first($listeners);
+
+         return $this->rotate($index, $listeners[$index], $hashes);
+      }
       if (
          $hashes !== null
          && (
@@ -3199,63 +3687,399 @@ class TCP_Server_CLI implements Servers
       }
       /** @var null|array{certificate:string,key:null|string} $hashes */
 
+      $firstIndex = array_key_first($listeners);
+      $firstSecure = $listeners[$firstIndex];
+      $sourceCert = $firstSecure['local_cert'] ?? null;
+      $sourceKey = $firstSecure['local_pk'] ?? null;
+      $sourcePassphrase = $firstSecure['passphrase'] ?? null;
+      // ! TLS rotations always supply a string `local_cert` (sealed + probed
+      //   before mutating any master state or bound listening socket). Rejecting
+      //   cert-less/options-only payloads unconditionally prevents stripping
+      //   credentials on unbound masters or marking plain sockets `secure => true`.
+      if (
+         is_string($sourceCert) === false
+         || ($sourceKey !== null && is_string($sourceKey) === false)
+      ) {
+         return false;
+      }
+
+      foreach ($listeners as $index => $secure) {
+         if ($index < 0 || ($this->listeners !== [] && isSet($this->listeners[$index]) === false)) {
+            return false;
+         }
+         if (
+            ($secure['local_cert'] ?? null) !== $sourceCert
+            || ($secure['local_pk'] ?? null) !== $sourceKey
+            || ($secure['passphrase'] ?? null) !== $sourcePassphrase
+         ) {
+            return false;
+         }
+      }
+
+      // ? Bound worker vs unbound master: pre-verify every target socket is a
+      //   live resource BEFORE sealing or probing (fail fast without disk/socket
+      //   work).
+      $bound = $this->Sockets !== [] || is_resource($this->Socket ?? null); // @phpstan-ignore nullCoalesce.property
+      /** @var array<int,resource> $Targets */
+      $Targets = [];
+      if ($bound) {
+         foreach (array_keys($listeners) as $index) {
+            $Target = $this->Sockets[$index] ?? ($index === 0 ? ($this->Socket ?? null) : null); // @phpstan-ignore nullCoalesce.property
+            if (is_resource($Target) === false) {
+               return false;
+            }
+            $Targets[$index] = $Target;
+         }
+      }
+
+      // ! Seal the shared generation ONCE so all target listeners converge on
+      //   the exact same verified bytes (no cross-listener TOCTOU and O(1)
+      //   sealed directory), then probe every distinct per-listener SSL option
+      //   set before mutating any live listening socket.
+      $sealed = $this->seal($firstSecure, $hashes);
+      if ($sealed === null) {
+         return false;
+      }
+      /** @var array<int,array<string,mixed>> $staged */
+      $staged = [];
+      $firstCanonical = $sealed['secure'];
+      ksort($firstCanonical);
+      $probed = [$firstCanonical];
+      foreach ($listeners as $index => $secure) {
+         $secure['local_cert'] = $sealed['secure']['local_cert'];
+         $secure['local_pk'] = $sealed['secure']['local_pk'];
+         $canonical = $secure;
+         ksort($canonical);
+         $alreadyProbed = false;
+         foreach ($probed as $candidate) {
+            if ($candidate === $canonical) {
+               $alreadyProbed = true;
+               break;
+            }
+         }
+         if ($alreadyProbed === false) {
+            if ($this->probe($secure, $sealed['leaf']) === false) {
+               $this->release($sealed['credential']);
+
+               return false;
+            }
+            $probed[] = $canonical;
+         }
+         $staged[$index] = $secure;
+      }
+
+      // @ Phase 1: apply staged SSL options to every bound target socket; roll
+      //   back all already-mutated sockets cleanly on the first refusal.
+      /** @var array<int,array{Socket:resource,previous:array<string,mixed>,applied:array<string,mixed>}> $appliedTargets */
+      $appliedTargets = [];
+      foreach ($Targets as $index => $Target) {
+         $secure = $staged[$index];
+         $previousOptions = stream_context_get_options($Target)['ssl'] ?? [];
+         if (stream_context_set_options($Target, ['ssl' => $secure]) === false) { // @phpstan-ignore identical.alwaysFalse (defensive: the stub pins `true`, the engine may still refuse)
+            $ok = false;
+         }
+         else {
+            $applied = stream_context_get_options($Target)['ssl'] ?? null;
+            $ok = is_array($applied)
+               && ($applied['local_cert'] ?? null) === ($secure['local_cert'] ?? null)
+               && ($applied['local_pk'] ?? null) === ($secure['local_pk'] ?? null);
+         }
+
+         if ($ok === false) {
+            self::revert($Target, $previousOptions, $secure);
+            foreach ($appliedTargets as $Applied) {
+               self::revert($Applied['Socket'], $Applied['previous'], $Applied['applied']);
+            }
+            $this->release($sealed['credential']);
+
+            return false;
+         }
+
+         $appliedTargets[$index] = [
+            'Socket' => $Target,
+            'previous' => $previousOptions,
+            'applied' => $secure
+         ];
+      }
+
+      // @ Phase 2: commit metadata and release superseded artifacts only once
+      //   every target listener has landed on the new generation.
+      /** @var array<string,array{directory:string,files:array<int,string>,handles:array<int,resource>,owner:int}> $previousArtifacts */
+      $previousArtifacts = [];
+      foreach ($staged as $index => $secure) {
+         if (isSet($this->listeners[$index])) {
+            $this->listeners[$index]['secure'] = $secure;
+         }
+         if (isSet($appliedTargets[$index])) {
+            $this->listening[(int) $appliedTargets[$index]['Socket']] = [
+               'index' => $index,
+               'secure' => true
+            ];
+         }
+         if ($index === 0) {
+            $this->secure = $secure;
+            if (isset(self::$context) === false) {
+               self::$context = [];
+            }
+            self::$context['ssl'] = $secure;
+         }
+
+         $previous = $this->credentials[$index] ?? ($index === 0 ? $this->credential : null);
+         if ($previous !== null) {
+            $previousArtifacts[$previous['directory']] = $previous;
+         }
+         $this->credentials[$index] = $sealed['credential'];
+         if ($index === 0) {
+            $this->credential = $sealed['credential'];
+         }
+      }
+
+      // ? Release each distinct superseded directory only when no remaining
+      //   listener still references it.
+      $activeDirectories = [];
+      foreach ($this->credentials as $artifact) {
+         $activeDirectories[$artifact['directory']] = true;
+      }
+      if ($this->credential !== null) {
+         $activeDirectories[$this->credential['directory']] = true;
+      }
+      foreach ($previousArtifacts as $directory => $previous) {
+         if (isSet($activeDirectories[$directory]) === false) {
+            $this->release($previous);
+         }
+      }
+
+      // :
+      return true;
+   }
+
+   /**
+    * Apply a TLS credential update to a single listener index without mutable
+    * cross-call target state.
+    *
+    * @param array<string,mixed> $secure
+    * @param null|array<string,mixed> $hashes
+    */
+   private function install (
+      int $index,
+      #[SensitiveParameter] array $secure,
+      null|array $hashes = null
+   ): bool
+   {
+      if ($index < 0 || ($this->listeners !== [] && isSet($this->listeners[$index]) === false)) {
+         return false;
+      }
+      if (
+         $hashes !== null
+         && (
+            is_string($hashes['certificate'] ?? null) === false
+            || array_key_exists('key', $hashes) === false
+            || (($hashes['key'] ?? null) !== null && is_string($hashes['key']) === false)
+         )
+      ) {
+         return false;
+      }
+      /** @var null|array{certificate:string,key:null|string} $hashes */
+
+      $sourceCert = $secure['local_cert'] ?? null;
+      $sourceKey = $secure['local_pk'] ?? null;
+      if (
+         is_string($sourceCert) === false
+         || ($sourceKey !== null && is_string($sourceKey) === false)
+      ) {
+         return false;
+      }
+
+      // ? Bound worker vs unbound master: fail closed before sealing when a
+      //   bound worker's target socket is missing/closed.
+      $bound = $this->Sockets !== [] || is_resource($this->Socket ?? null); // @phpstan-ignore nullCoalesce.property
+      $Target = $this->Sockets[$index] ?? ($index === 0 ? ($this->Socket ?? null) : null); // @phpstan-ignore nullCoalesce.property
+      if ($bound && is_resource($Target) === false) {
+         return false;
+      }
+
       // ! The validated store path is never installed directly. PHP retains
       //   `local_cert`/`local_pk` as pathnames and opens them again for future
       //   handshakes, so replacing a store file after ACK would otherwise
       //   replace the live identity without another swap. Seal exact bounded
       //   bytes into a private, generation-local artifact and keep its
       //   read-only descriptors alive for the complete local generation.
-      $sealed = null;
-      if (is_string($secure['local_cert'] ?? null)) {
-         $sealed = $this->seal($secure, $hashes);
-         if ($sealed === null) {
-            return false;
-         }
-         $secure = $sealed['secure'];
+      $sealed = $this->seal($secure, $hashes);
+      if ($sealed === null) {
+         return false;
       }
+      $secure = $sealed['secure'];
 
       // ? Master / unbound socket: synchronize only after validating the
       //   exact bytes selected by the generation snapshot above.
-      if (is_resource($this->Socket ?? null) === false) { // @phpstan-ignore nullCoalesce.property
-         $this->secure = $secure;
-         if (isset(self::$context) === false) {
-            self::$context = [];
+      if (is_resource($Target) === false) {
+         if (isSet($this->listeners[$index])) {
+            $this->listeners[$index]['secure'] = $secure;
          }
-         self::$context['ssl'] = $secure;
-         $previous = $this->credential;
-         $this->credential = $sealed['credential'] ?? null;
-         $this->release($previous);
+         if ($index === 0) {
+            $this->secure = $secure;
+            if (isset(self::$context) === false) {
+               self::$context = [];
+            }
+            self::$context['ssl'] = $secure;
+         }
+         $previous = $this->credentials[$index] ?? ($index === 0 ? $this->credential : null);
+         $this->credentials[$index] = $sealed['credential'];
+         if ($index === 0) {
+            $this->credential = $sealed['credential'];
+         }
+         if ($previous !== null) {
+            $referenced = $this->credential !== null && $this->credential['directory'] === $previous['directory'];
+            if ($referenced === false) {
+               foreach ($this->credentials as $artifact) {
+                  if ($artifact['directory'] === $previous['directory']) {
+                     $referenced = true;
+                     break;
+                  }
+               }
+            }
+            if ($referenced === false) {
+               $this->release($previous);
+            }
+         }
 
          return true;
       }
 
       // @ Apply on the live listening socket in ONE call — the stored
       //   configuration only advances when the application landed
-      $previousOptions = stream_context_get_options($this->Socket)['ssl'] ?? [];
-      if (stream_context_set_options($this->Socket, ['ssl' => $secure]) === false) { // @phpstan-ignore identical.alwaysFalse (defensive: the stub pins `true`, the engine may still refuse)
-         $this->release($sealed['credential'] ?? null);
+      $previousOptions = stream_context_get_options($Target)['ssl'] ?? [];
+      if (stream_context_set_options($Target, ['ssl' => $secure]) === false) { // @phpstan-ignore identical.alwaysFalse (defensive: the stub pins `true`, the engine may still refuse)
+         $this->release($sealed['credential']);
          return false;
       }
-      $applied = stream_context_get_options($this->Socket)['ssl'] ?? null;
+      $applied = stream_context_get_options($Target)['ssl'] ?? null;
       if (
          is_array($applied) === false
          || ($applied['local_cert'] ?? null) !== ($secure['local_cert'] ?? null)
          || ($applied['local_pk'] ?? null) !== ($secure['local_pk'] ?? null)
       ) {
-         stream_context_set_options($this->Socket, ['ssl' => $previousOptions]);
-         $this->release($sealed['credential'] ?? null);
+         self::revert($Target, $previousOptions, $secure);
+         $this->release($sealed['credential']);
          return false;
       }
 
       // @ Synchronize the stored configuration
-      $this->secure = $secure;
-      self::$context['ssl'] = $secure;
-      $previous = $this->credential;
-      $this->credential = $sealed['credential'] ?? null;
-      $this->release($previous);
+      if (isSet($this->listeners[$index])) {
+         $this->listeners[$index]['secure'] = $secure;
+      }
+      $this->listening[(int) $Target] = ['index' => $index, 'secure' => true];
+      if ($index === 0) {
+         $this->secure = $secure;
+         self::$context['ssl'] = $secure;
+      }
+      $previous = $this->credentials[$index] ?? ($index === 0 ? $this->credential : null);
+      $this->credentials[$index] = $sealed['credential'];
+      if ($index === 0) {
+         $this->credential = $sealed['credential'];
+      }
+      if ($previous !== null) {
+         $referenced = $this->credential !== null && $this->credential['directory'] === $previous['directory'];
+         if ($referenced === false) {
+            foreach ($this->credentials as $artifact) {
+               if ($artifact['directory'] === $previous['directory']) {
+                  $referenced = true;
+                  break;
+               }
+            }
+         }
+         if ($referenced === false) {
+            $this->release($previous);
+         }
+      }
 
       // :
       return true;
+   }
+
+   /**
+    * Restore a socket's previous SSL stream-context options on failed rotation.
+    *
+    * PHP's `stream_context_set_options()` merges keys rather than replacing the
+    * `ssl` array (`[]` is a no-op), so newly introduced keys absent from
+    * `$previous` are cleared explicitly and combined-PEM contexts get
+    * `local_pk = local_cert` so no unlinked temp key path survives rollback.
+    *
+    * @param resource $Target
+    * @param array<string,mixed> $previous
+    * @param array<string,mixed> $applied
+    */
+   private static function revert (
+      $Target,
+      #[SensitiveParameter] array $previous,
+      #[SensitiveParameter] array $applied
+   ): void
+   {
+      $restore = $previous;
+      $previousCert = $previous['local_cert'] ?? null;
+      if (
+         (is_string($previousCert) || $previousCert instanceof Stringable)
+         && isSet($previous['local_pk']) === false
+      ) {
+         $restore['local_pk'] = (string) $previousCert;
+      }
+      // ! PHP ext/openssl on SERVER sockets checks key existence and coerces
+      //   null to ""/0 for several SSL options (e.g. `cafile => null` -> ""
+      //   breaks handshakes with "failed loading CA names from cafile",
+      //   `crypto_method => null` -> 0 breaks 2-arg enable_crypto,
+      //   `security_level => null` -> 0 downgrades SECLEVEL). Meanwhile
+      //   `verify_peer` and `verify_peer_name` default to `false` on server
+      //   sockets (explicit mTLS sockets already carry `verify_peer => true`
+      //   in `$previous`, preserved by `array_key_exists()` above). Restore
+      //   each newly introduced key strictly to PHP ext/openssl's real server
+      //   default, leaving options with no safe unset sentinel untouched.
+      $defaultCiphers = defined('OPENSSL_DEFAULT_STREAM_CIPHERS')
+         ? (string) constant('OPENSSL_DEFAULT_STREAM_CIPHERS')
+         : 'DEFAULT';
+      foreach ($applied as $key => $_) {
+         if (array_key_exists($key, $restore)) {
+            continue;
+         }
+         match ($key) {
+            'local_cert', 'local_pk', 'passphrase', 'alpn_protocols' => $restore[$key] = '',
+            'ciphers' => $restore[$key] = $defaultCiphers,
+            'SNI_enabled', 'disable_compression', 'single_dh_use' => $restore[$key] = true,
+            'verify_peer', 'verify_peer_name', 'allow_self_signed', 'capture_peer_cert', 'capture_peer_cert_chain', 'capture_session_meta', 'honor_cipher_order', 'no_ticket' => $restore[$key] = false,
+            'capath', 'ecdh_curve', 'peer_name', 'ciphersuites', 'min_proto_version', 'max_proto_version' => $restore[$key] = null,
+            default => null
+         };
+      }
+      if ($restore !== []) {
+         stream_context_set_options($Target, ['ssl' => $restore]);
+      }
+   }
+
+   /**
+    * Detach inherited master credential artifact handles in a forked child
+    * process without deleting the master's live files on disk.
+    */
+   protected function forget (): void
+   {
+      $closed = [];
+      foreach ($this->credentials as $artifact) {
+         if (isSet($closed[$artifact['directory']])) {
+            continue;
+         }
+         $closed[$artifact['directory']] = true;
+         foreach ($artifact['handles'] as $Handle) {
+            is_resource($Handle) && fclose($Handle);
+         }
+      }
+      if (
+         $this->credential !== null
+         && isSet($closed[$this->credential['directory']]) === false
+      ) {
+         foreach ($this->credential['handles'] as $Handle) {
+            is_resource($Handle) && fclose($Handle);
+         }
+      }
+      $this->credentials = [];
+      $this->credential = null;
    }
 
    /**
@@ -3266,7 +4090,8 @@ class TCP_Server_CLI implements Servers
     * @param null|array{certificate:string,key:null|string} $hashes
     * @return null|array{
     *    secure:array<string,mixed>,
-    *    credential:array{directory:string,files:array<int,string>,handles:array<int,resource>}
+    *    leaf:string,
+    *    credential:array{directory:string,files:array<int,string>,handles:array<int,resource>,owner:int}
     * }
     */
    private function seal (#[SensitiveParameter] array $secure, null|array $hashes): null|array
@@ -3312,10 +4137,11 @@ class TCP_Server_CLI implements Servers
          return null;
       }
 
+      $owner = posix_getpid();
       try {
          $this->sweep();
          $directory = rtrim(sys_get_temp_dir(), '/')
-            . '/bootgly-tls-' . posix_getpid() . '-' . bin2hex(random_bytes(16));
+            . '/bootgly-tls-' . $owner . '-' . bin2hex(random_bytes(16));
       }
       catch (Throwable) {
          return null;
@@ -3328,7 +4154,7 @@ class TCP_Server_CLI implements Servers
       $Handles = [];
       $CertificateHandle = $this->persist($files[0], $leaf);
       if (is_resource($CertificateHandle) === false) {
-         $this->release(['directory' => $directory, 'files' => $files, 'handles' => []]);
+         $this->release(['directory' => $directory, 'files' => $files, 'handles' => [], 'owner' => $owner]);
          return null;
       }
       $Handles[] = $CertificateHandle;
@@ -3339,24 +4165,32 @@ class TCP_Server_CLI implements Servers
          $files[] = "{$directory}/private-key.pem";
          $KeyHandle = $this->persist($files[1], $private);
          if (is_resource($KeyHandle) === false) {
-            $this->release(['directory' => $directory, 'files' => $files, 'handles' => $Handles]);
+            $this->release(['directory' => $directory, 'files' => $files, 'handles' => $Handles, 'owner' => $owner]);
             return null;
          }
          $Handles[] = $KeyHandle;
          $sealed['local_pk'] = $files[1];
       }
+      else {
+         // ! Always write `local_pk` explicitly for combined PEMs so swapping
+         //   from split `(local_cert, local_pk)` overwrites any stale `local_pk`
+         //   retained by PHP's merging `stream_context_set_options()`.
+         $sealed['local_pk'] = $files[0];
+      }
 
       if (chmod($directory, 0500) === false || $this->probe($sealed, $leaf) === false) {
-         $this->release(['directory' => $directory, 'files' => $files, 'handles' => $Handles]);
+         $this->release(['directory' => $directory, 'files' => $files, 'handles' => $Handles, 'owner' => $owner]);
          return null;
       }
 
       return [
          'secure' => $sealed,
+         'leaf' => $leaf,
          'credential' => [
             'directory' => $directory,
             'files' => $files,
-            'handles' => $Handles
+            'handles' => $Handles,
+            'owner' => $owner
          ]
       ];
    }
@@ -3466,7 +4300,7 @@ class TCP_Server_CLI implements Servers
    /**
     * Release one superseded per-process credential artifact.
     *
-    * @param null|array{directory:string,files:array<int,string>,handles:array<int,resource>} $credential
+    * @param null|array{directory:string,files:array<int,string>,handles:array<int,resource>,owner?:int} $credential
     */
    private function release (null|array $credential): void
    {
@@ -3475,6 +4309,12 @@ class TCP_Server_CLI implements Servers
       }
       foreach ($credential['handles'] as $Handle) {
          is_resource($Handle) && fclose($Handle);
+      }
+      // ? Only the process that sealed this artifact may unlink its files and
+      //   remove its directory — forked children inherit `$this->credential`/
+      //   `$this->credentials` and must never delete the master's live files.
+      if (($credential['owner'] ?? null) !== posix_getpid()) {
+         return;
       }
       @chmod($credential['directory'], 0700);
       foreach ($credential['files'] as $file) {
@@ -3586,12 +4426,26 @@ class TCP_Server_CLI implements Servers
 
    public function close (): bool
    {
-      try {
-         $closed = @fclose($this->Socket);
+      $Sockets = $this->gather();
+      if ($Sockets === []) {
+         $this->Logger->log(debug: '@\;Failed to close $this->Socket!');
+
+         return false;
       }
-      catch (Throwable) {
-         $closed = false;
+
+      $closed = true;
+      foreach ($Sockets as $Socket) {
+         try {
+            if (@fclose($Socket) === false) {
+               $closed = false;
+            }
+         }
+         catch (Throwable) {
+            $closed = false;
+         }
       }
+      $this->Sockets = [];
+      $this->listening = [];
 
       if ($closed === false) {
          $this->Logger->log(debug: '@\;Failed to close $this->Socket!');
@@ -3617,14 +4471,13 @@ class TCP_Server_CLI implements Servers
          $this->Logger->log(critical: "Resuming {$children} worker(s)... @\\;");
       }
 
-      // ? A worker's listener re-enters its selector. pause() freed that entry,
-      //   and dependency waits may have taken it since: refused, the worker
-      //   would report Running while nobody accepts. It stays Paused and
-      //   retries every second — the waits end within their deadlines, and no
-      //   client arrives while it is paused.
+      // ? A worker's listener(s) re-enter its selector atomically. pause() freed
+      //   those entries, and dependency waits may have taken them since: refused,
+      //   the worker would report Running while one or more listeners accept
+      //   nothing. It rolls back, stays Paused and retries every second.
       if (
          $this->Process->level === 'child'
-         && self::$Event->add($this->Socket, self::$Event::EVENT_CONNECT, true) === false
+         && $this->enlist() === false
       ) {
          $this->Logger->log(critical: 'Worker listener refused by the selector on resume; retrying every second...@\\;');
 
@@ -3642,7 +4495,7 @@ class TCP_Server_CLI implements Servers
                return;
             }
 
-            if (self::$Event->add($this->Socket, self::$Event::EVENT_CONNECT, true)) {
+            if ($this->enlist()) {
                $this->retry = null;
                $this->Status = Status::Running;
 
@@ -3705,11 +4558,14 @@ class TCP_Server_CLI implements Servers
       }
 
       $children = (string) count($this->Process->Children->PIDs);
-      match ($this->Process->level) {
-         'master' => $this->Logger->log(critical: "Pausing {$children} worker(s)... @\\;"),
-         'child' => self::$Event->del($this->Socket, self::$Event::EVENT_CONNECT),
-         default => null
-      };
+      if ($this->Process->level === 'master') {
+         $this->Logger->log(critical: "Pausing {$children} worker(s)... @\\;");
+      }
+      else if ($this->Process->level === 'child') {
+         foreach ($this->gather() as $Socket) {
+            self::$Event->del($Socket, self::$Event::EVENT_CONNECT);
+         }
+      }
 
       $this->Status = Status::Paused;
 
@@ -3784,6 +4640,7 @@ class TCP_Server_CLI implements Servers
                fclose($Listener);
             }
             $this->Listeners = [];
+            $this->pool = [];
 
             // @ Tear down the live-log tap (sessions closed, pathname removed)
             $this->LogTap?->close();
@@ -3999,13 +4856,17 @@ class TCP_Server_CLI implements Servers
          }
       }
 
-      // @ Leave the accept set and close this worker's SO_REUSEPORT descriptor:
-      //   no new connection is routed here; established sockets remain open.
-      //   The master keeps its own copy of the listener for the replacement.
-      if (is_resource($this->Socket)) {
-         self::$Event->del($this->Socket, self::$Event::EVENT_CONNECT);
-         @fclose($this->Socket);
+      // @ Leave the accept set and close all of this worker's SO_REUSEPORT
+      //   descriptors: no new connection is routed here; established sockets
+      //   remain open. The master keeps its own copy for the replacement.
+      foreach ($this->gather() as $Socket) {
+         if (is_resource($Socket)) {
+            self::$Event->del($Socket, self::$Event::EVENT_CONNECT);
+            @fclose($Socket);
+         }
       }
+      $this->Sockets = [];
+      $this->listening = [];
 
       // @ Resident protocols leave, whatever the drain's reason
       $this->dismiss();
@@ -4135,20 +4996,34 @@ class TCP_Server_CLI implements Servers
    {
    }
 
-   /** Validate that a transferred descriptor is a listener on the exact port. */
-   protected function validate (mixed $Listener, int $port): bool
+   /**
+    * Validate that a transferred descriptor is a TCP listener on the expected
+    * port (or any valid ephemeral port when `$port === 0`) and matching IP
+    * literal when `$host` is an explicit IP address.
+    */
+   protected function validate (mixed $Listener, int $port, null|string $host = null): bool
    {
       if (is_resource($Listener) === false) {
          return false;
       }
-      $address = @stream_socket_get_name($Listener, false);
-      $separator = is_string($address) ? strrpos($address, ':') : false;
+      $streamType = stream_get_meta_data($Listener)['stream_type'];
+      if (str_starts_with($streamType, 'tcp_socket') === false) {
+         return false;
+      }
+      $bound = self::locate($Listener);
       if (
-         $separator === false
-         || is_numeric(substr($address, $separator + 1)) === false
-         || (int) substr($address, $separator + 1) !== $port
+         $bound === null
+         || $bound['port'] < 1
+         || $bound['port'] > 65_535
+         || ($port > 0 && $bound['port'] !== $port)
       ) {
          return false;
+      }
+      if ($host !== null) {
+         $expectedHost = Configs::normalize($host);
+         if (@inet_pton($expectedHost) !== false && $bound['host'] !== $expectedHost) {
+            return false;
+         }
       }
       try {
          $Socket = socket_import_stream($Listener);
@@ -4157,6 +5032,11 @@ class TCP_Server_CLI implements Servers
          return false;
       }
       if ($Socket === false) {
+         return false;
+      }
+      $sockAddr = '';
+      $sockPort = 0;
+      if (@socket_getsockname($Socket, $sockAddr, $sockPort) === false || $sockPort !== $bound['port']) {
          return false;
       }
 
@@ -4178,11 +5058,24 @@ class TCP_Server_CLI implements Servers
       // ! `state.lock` is transport-owned and reserved before node hooks are
       //   consulted. A node cannot replace/collide with the instance lock.
       $Resources = ['state.lock' => $Lock];
-      foreach ($this->Listeners as $index => $Listener) {
-         if (is_resource($Listener) === false) {
-            return false;
+      if ($this->pool !== []) {
+         foreach ($this->pool as $listenerIndex => $keys) {
+            foreach ($keys as $workerIndex => $key) {
+               $Listener = $this->Listeners[$key] ?? null;
+               if (is_resource($Listener) === false) {
+                  return false;
+               }
+               $Resources["listener.{$listenerIndex}.{$workerIndex}"] = $Listener;
+            }
          }
-         $Resources["listener.{$index}"] = $Listener;
+      }
+      else {
+         foreach ($this->Listeners as $index => $Listener) {
+            if (is_resource($Listener) === false) {
+               return false;
+            }
+            $Resources["listener.0.{$index}"] = $Listener;
+         }
       }
       foreach ($this->export() as $name => $Resource) {
          if (
@@ -4262,6 +5155,7 @@ class TCP_Server_CLI implements Servers
          fclose($this->daemonReady);
          $this->daemonReady = null;
       }
+      $this->forget();
       foreach ([
          SIGALRM, SIGUSR1, SIGURG, SIGHUP, SIGINT, SIGQUIT, SIGTERM,
          SIGTSTP, SIGCONT, SIGUSR2, SIGCHLD, SIGIOT, SIGIO
@@ -4338,32 +5232,133 @@ class TCP_Server_CLI implements Servers
          @rmdir($directory);
          exit(1);
       }
-      $payload = json_encode([
-         'resources' => array_keys($Resources),
-         // Bound endpoint and demotion identity are immutable across a hot
-         // reload. Changing either requires a full stop/start so the new
-         // privileged bind and ownership transition can be performed.
-         'contract' => [
-            'host' => $this->host,
-            'port' => $this->port,
-            'user' => $this->user,
-            'group' => $this->group,
-            'mode' => $this->Mode->value
-         ]
-      ]);
-      $sent = is_string($payload) ? @socket_sendmsg($Control, [
-         'iov' => [$payload],
-         'control' => [[
-            'level' => SOL_SOCKET,
-            'type' => SCM_RIGHTS,
-            'data' => array_values($Resources)
-         ]]
-      ], 0) : false;
-      $ack = $sent === strlen((string) $payload) ? fread($Client, 2) : false;
+      @socket_set_option($Control, SOL_SOCKET, SO_RCVTIMEO, ['sec' => 5, 'usec' => 0]);
+      @socket_set_option($Control, SOL_SOCKET, SO_SNDTIMEO, ['sec' => 5, 'usec' => 0]);
+
+      // Bound endpoints and demotion identity are immutable across a hot
+      // reload. Changing any listener or identity requires a full stop/start
+      // so the new privileged binds and ownership transition can be performed.
+      $endpoints = $this->resolve();
+      $contract = [
+         'host' => $this->host,
+         'port' => $this->port,
+         'listeners' => array_map(
+            static fn (array $spec): array => [
+               'host' => $spec['host'],
+               'port' => $spec['port']
+            ],
+            $endpoints
+         ),
+         'user' => $this->user,
+         'group' => $this->group,
+         'mode' => $this->Mode->value
+      ];
+
+      // @ Transfer descriptors in stop-and-wait batches under the Linux
+      //   SCM_RIGHTS per-message FD cap (`RELOAD_HANDOFF_BATCH_SIZE`).
+      //   Each batch payload is 4-byte length-prefixed and the `socket_sendmsg`
+      //   head is capped at 32 KiB (safely below Linux's 36,544-byte AF_UNIX
+      //   SOCK_STREAM skb split) with any tail streamed via `socket_send`.
+      $Batches = array_chunk($Resources, self::RELOAD_HANDOFF_BATCH_SIZE, true);
+      $totalBatches = count($Batches);
+      $ok = true;
+      foreach ($Batches as $batchIndex => $Batch) {
+         if (posix_getppid() !== $master) {
+            $ok = false;
+            break;
+         }
+         $envelope = [
+            'batch' => $batchIndex,
+            'batches' => $totalBatches,
+            'resources' => array_keys($Batch)
+         ];
+         if ($batchIndex === 0) {
+            $envelope['contract'] = $contract;
+         }
+         $payload = json_encode($envelope);
+         if (is_string($payload) === false) {
+            $ok = false;
+            break;
+         }
+         $frame = pack('N', strlen($payload)) . $payload;
+         $frameLength = strlen($frame);
+         $headLength = min($frameLength, 32_768);
+         $head = substr($frame, 0, $headLength);
+         $batchDeadline = hrtime(true) + 5_000_000_000;
+
+         $sent = false;
+         do {
+            $sent = @socket_sendmsg($Control, [
+               'iov' => [$head],
+               'control' => [[
+                  'level' => SOL_SOCKET,
+                  'type' => SCM_RIGHTS,
+                  'data' => array_values($Batch)
+               ]]
+            ], 0);
+            if ($sent !== false) {
+               break;
+            }
+            if (socket_last_error($Control) !== SOCKET_EINTR) {
+               break;
+            }
+         } while (hrtime(true) < $batchDeadline);
+
+         if (is_int($sent) === false || $sent < 1) {
+            $ok = false;
+            break;
+         }
+
+         $offset = $sent;
+         while ($offset < $frameLength) {
+            if (hrtime(true) >= $batchDeadline) {
+               $ok = false;
+               break 2;
+            }
+            $remaining = substr($frame, $offset);
+            $written = @socket_send($Control, $remaining, strlen($remaining), 0);
+            if ($written === false) {
+               if (socket_last_error($Control) === SOCKET_EINTR && hrtime(true) < $batchDeadline) {
+                  continue;
+               }
+               $ok = false;
+               break 2;
+            }
+            if ($written === 0) {
+               $ok = false;
+               break 2;
+            }
+            $offset += $written;
+         }
+
+         $expectedAck = ($batchIndex + 1 < $totalBatches) ? 'go' : 'ok';
+         $ack = '';
+         while (strlen($ack) < 2) {
+            if (hrtime(true) >= $batchDeadline) {
+               break;
+            }
+            $chunk = '';
+            $bytes = @socket_recv($Control, $chunk, 2 - strlen($ack), 0);
+            if ($bytes === false) {
+               if (socket_last_error($Control) === SOCKET_EINTR && hrtime(true) < $batchDeadline) {
+                  continue;
+               }
+               break;
+            }
+            if ($bytes === 0 || is_string($chunk) === false || $chunk === '') {
+               break;
+            }
+            $ack .= $chunk;
+         }
+         if ($ack !== $expectedAck) {
+            $ok = false;
+            break;
+         }
+      }
       fclose($Client);
       @unlink($path);
       @rmdir($directory);
-      exit($ack === 'ok' ? 0 : 1);
+      exit($ok ? 0 : 1);
    }
 
    /**
@@ -4416,166 +5411,346 @@ class TCP_Server_CLI implements Servers
          fclose($Client);
          return false;
       }
-      $Message = [
-         'name' => [],
-         'buffer_size' => 16384,
-         'controllen' => socket_cmsg_space(
-            SOL_SOCKET,
-            SCM_RIGHTS,
-            self::RELOAD_HANDOFF_MAX_RESOURCES
-         )
-      ];
-      $received = @socket_recvmsg($Control, $Message, 0);
-      if (is_int($received) === false || $received < 2) {
-         fclose($Client);
-         return false;
-      }
-      $payload = implode('', array_filter(is_array($Message['iov'] ?? null) ? $Message['iov'] : [], is_string(...)));
-      $decoded = json_decode($payload, true);
-      $names = is_array($decoded) ? ($decoded['resources'] ?? null) : null;
-      $contract = is_array($decoded) ? ($decoded['contract'] ?? null) : null;
-      $Descriptors = [];
-      foreach (is_array($Message['control'] ?? null) ? $Message['control'] : [] as $control) {
-         if (
-            is_array($control)
-            && ($control['level'] ?? null) === SOL_SOCKET
-            && ($control['type'] ?? null) === SCM_RIGHTS
-            && is_array($control['data'] ?? null)
-         ) {
-            foreach ($control['data'] as $Descriptor) {
-               // ! The sockets extension maps a received socket fd to a Socket
-               //   object while a non-socket fd (the lock) arrives as a plain
-               //   stream. Normalize to streams for the validations below.
-               if ($Descriptor instanceof Socket) {
-                  $Descriptor = socket_export_stream($Descriptor);
-               }
-               $Descriptors[] = $Descriptor;
-            }
-         }
-      }
-      if (
-         is_array($names) === false
-         || $contract !== [
-            'host' => $this->host,
-            'port' => $this->port,
-            'user' => $this->user,
-            'group' => $this->group,
-            'mode' => $this->Mode->value
-         ]
-         || count($names) !== count($Descriptors)
-         || count($names) < 1
-         || count($names) > self::RELOAD_HANDOFF_MAX_RESOURCES
-      ) {
-         fclose($Client);
-         foreach ($Descriptors as $Descriptor) {
-            is_resource($Descriptor) && fclose($Descriptor);
-         }
-         return false;
-      }
-      $Resources = [];
-      foreach ($names as $index => $name) {
-         if (
-            is_string($name) === false
-            || preg_match('/^[a-z][a-z0-9_.-]{0,63}$/D', $name) !== 1
-            || isset($Resources[$name])
-            || is_resource($Descriptors[$index]) === false
-         ) {
-            fclose($Client);
-            foreach ($Descriptors as $Descriptor) {
-               is_resource($Descriptor) && fclose($Descriptor);
-            }
-            return false;
-         }
-         $Resources[$name] = $Descriptors[$index];
-      }
+      @socket_set_option($Control, SOL_SOCKET, SO_RCVTIMEO, ['sec' => 5, 'usec' => 0]);
+      @socket_set_option($Control, SOL_SOCKET, SO_SNDTIMEO, ['sec' => 5, 'usec' => 0]);
 
-      $Listeners = [];
+      $endpoints = $this->resolve();
+      $expectedContract = [
+         'host' => $this->host,
+         'port' => $this->port,
+         'listeners' => array_map(
+            static fn (array $spec): array => [
+               'host' => $spec['host'],
+               'port' => $spec['port']
+            ],
+            $endpoints
+         ),
+         'user' => $this->user,
+         'group' => $this->group,
+         'mode' => $this->Mode->value
+      ];
+      $maxBatches = intdiv(
+         self::RELOAD_HANDOFF_MAX_RESOURCES + self::RELOAD_HANDOFF_BATCH_SIZE - 1,
+         self::RELOAD_HANDOFF_BATCH_SIZE
+      );
+      /** @var array<string,resource> $Resources */
+      $Resources = [];
+      $totalBatches = null;
+      $batchIndex = 0;
+
+      /**
+       * Close the control channel and every received descriptor on fail-closed abort.
+       *
+       * @param resource $Channel
+       * @param array<int|string,mixed> $Collected
+       * @param array<int|string,mixed> $Extra
+       */
+      $Abort = static function ($Channel, array $Collected, array $Extra = []): false {
+         if (is_resource($Channel)) {
+            fclose($Channel);
+         }
+         foreach ($Collected as $Descriptor) {
+            if (is_resource($Descriptor)) {
+               fclose($Descriptor);
+            }
+         }
+         foreach ($Extra as $Descriptor) {
+            if (is_resource($Descriptor)) {
+               fclose($Descriptor);
+            }
+         }
+
+         return false;
+      };
+
+      // @@ Receive every stop-and-wait SCM_RIGHTS batch
+      do {
+         $batchDeadline = hrtime(true) + 5_000_000_000;
+         $Message = [];
+         $received = false;
+         do {
+            $Message = [
+               'name' => [],
+               'buffer_size' => 65536,
+               'controllen' => socket_cmsg_space(
+                  SOL_SOCKET,
+                  SCM_RIGHTS,
+                  self::RELOAD_HANDOFF_BATCH_SIZE
+               )
+            ];
+            $received = @socket_recvmsg($Control, $Message, 0);
+            if ($received !== false) {
+               break;
+            }
+            if (socket_last_error($Control) !== SOCKET_EINTR) {
+               break;
+            }
+         } while (hrtime(true) < $batchDeadline);
+
+         // ! Always extract received descriptors before any error branch so
+         //   `$Abort()` closes them on truncated or malformed envelopes.
+         $Descriptors = [];
+         foreach (is_array($Message['control'] ?? null) ? $Message['control'] : [] as $control) {
+            if (
+               is_array($control)
+               && ($control['level'] ?? null) === SOL_SOCKET
+               && ($control['type'] ?? null) === SCM_RIGHTS
+               && is_array($control['data'] ?? null)
+            ) {
+               foreach ($control['data'] as $Descriptor) {
+                  // ! The sockets extension maps a received socket fd to a Socket
+                  //   object while a non-socket fd (the lock) arrives as a plain
+                  //   stream. Normalize to streams for the validations below.
+                  if ($Descriptor instanceof Socket) {
+                     $Descriptor = socket_export_stream($Descriptor);
+                  }
+                  $Descriptors[] = $Descriptor;
+               }
+            }
+         }
+
+         if (
+            is_int($received) === false
+            || $received < 1
+            || ((int) ($Message['flags'] ?? 0) & (MSG_TRUNC | MSG_CTRUNC)) !== 0
+         ) {
+            return $Abort($Client, $Resources, $Descriptors);
+         }
+
+         $raw = implode('', array_filter(is_array($Message['iov'] ?? null) ? $Message['iov'] : [], is_string(...)));
+         while (strlen($raw) < 4) {
+            if (hrtime(true) >= $batchDeadline) {
+               return $Abort($Client, $Resources, $Descriptors);
+            }
+            $chunk = '';
+            $bytes = @socket_recv($Control, $chunk, 4 - strlen($raw), 0);
+            if ($bytes === false) {
+               if (socket_last_error($Control) === SOCKET_EINTR && hrtime(true) < $batchDeadline) {
+                  continue;
+               }
+               return $Abort($Client, $Resources, $Descriptors);
+            }
+            if ($bytes === 0 || is_string($chunk) === false || $chunk === '') {
+               return $Abort($Client, $Resources, $Descriptors);
+            }
+            $raw .= $chunk;
+         }
+         $header = unpack('Nlength', substr($raw, 0, 4));
+         $expectedLength = is_array($header) ? (int) ($header['length'] ?? 0) : 0;
+         if ($expectedLength < 2 || $expectedLength > 2_097_152) {
+            return $Abort($Client, $Resources, $Descriptors);
+         }
+         $payload = substr($raw, 4);
+         while (strlen($payload) < $expectedLength) {
+            if (hrtime(true) >= $batchDeadline) {
+               return $Abort($Client, $Resources, $Descriptors);
+            }
+            $chunk = '';
+            $bytes = @socket_recv($Control, $chunk, $expectedLength - strlen($payload), 0);
+            if ($bytes === false) {
+               if (socket_last_error($Control) === SOCKET_EINTR && hrtime(true) < $batchDeadline) {
+                  continue;
+               }
+               return $Abort($Client, $Resources, $Descriptors);
+            }
+            if ($bytes === 0 || is_string($chunk) === false || $chunk === '') {
+               return $Abort($Client, $Resources, $Descriptors);
+            }
+            $payload .= $chunk;
+         }
+         if (strlen($payload) !== $expectedLength) {
+            return $Abort($Client, $Resources, $Descriptors);
+         }
+
+         $decoded = json_decode($payload, true);
+         $names = is_array($decoded) ? ($decoded['resources'] ?? null) : null;
+         $reportedBatch = is_array($decoded) ? ($decoded['batch'] ?? null) : null;
+         $reportedBatches = is_array($decoded) ? ($decoded['batches'] ?? null) : null;
+         $contract = is_array($decoded) ? ($decoded['contract'] ?? null) : null;
+
+         if ($batchIndex === 0) {
+            if (
+               $contract !== $expectedContract
+               || is_int($reportedBatches) === false
+               || $reportedBatches < 1
+               || $reportedBatches > $maxBatches
+            ) {
+               return $Abort($Client, $Resources, $Descriptors);
+            }
+            $totalBatches = $reportedBatches;
+         }
+
+         if (
+            is_array($names) === false
+            || array_is_list($names) === false
+            || $reportedBatch !== $batchIndex
+            || $reportedBatches !== $totalBatches
+            || count($names) !== count($Descriptors)
+            || count($names) < 1
+            || count($names) > self::RELOAD_HANDOFF_BATCH_SIZE
+            || count($Resources) + count($names) > self::RELOAD_HANDOFF_MAX_RESOURCES
+         ) {
+            return $Abort($Client, $Resources, $Descriptors);
+         }
+
+         foreach ($names as $index => $name) {
+            if (
+               is_string($name) === false
+               || preg_match('/^[a-z][a-z0-9_.-]{0,63}$/D', $name) !== 1
+               || isset($Resources[$name])
+               || is_resource($Descriptors[$index]) === false
+            ) {
+               return $Abort($Client, $Resources, $Descriptors);
+            }
+            $Resources[$name] = $Descriptors[$index];
+         }
+
+         $batchIndex++;
+         if ($batchIndex < $totalBatches) {
+            $ackSent = false;
+            do {
+               $ackSent = @socket_send($Control, 'go', 2, 0);
+               if ($ackSent !== false || socket_last_error($Control) !== SOCKET_EINTR) {
+                  break;
+               }
+            } while (hrtime(true) < $batchDeadline);
+            if ($ackSent !== 2) {
+               return $Abort($Client, $Resources);
+            }
+         }
+      } while ($batchIndex < $totalBatches);
+
+      /** @var array<int,array<int,resource>> $Grouped */
+      $Grouped = [];
+      $AllListeners = [];
       foreach ($Resources as $name => $Resource) {
-         if (preg_match('/^listener\.(\d+)$/D', $name, $matches) === 1) {
-            $Listeners[(int) $matches[1]] = $Resource;
+         if (preg_match('/^listener\.(\d+)\.(\d+)$/D', $name, $matches) === 1) {
+            $listenerIndex = (int) $matches[1];
+            $workerIndex = (int) $matches[2];
+            if (isset($Grouped[$listenerIndex][$workerIndex])) {
+               return $Abort($Client, $Resources, $AllListeners);
+            }
+            $Grouped[$listenerIndex][$workerIndex] = $Resource;
+            $AllListeners[] = $Resource;
+            unset($Resources[$name]);
+         }
+         else if (preg_match('/^listener\.(\d+)$/D', $name, $matches) === 1) {
+            $workerIndex = (int) $matches[1];
+            if (isset($Grouped[0][$workerIndex])) {
+               return $Abort($Client, $Resources, $AllListeners);
+            }
+            $Grouped[0][$workerIndex] = $Resource;
+            $AllListeners[] = $Resource;
             unset($Resources[$name]);
          }
       }
       $StateLock = $Resources['state.lock'] ?? null;
       unset($Resources['state.lock']);
       if (is_resource($StateLock) === false) {
-         fclose($Client);
-         foreach ([...$Listeners, ...$Resources] as $Descriptor) {
-            is_resource($Descriptor) && fclose($Descriptor);
-         }
-         return false;
-      }
-      ksort($Listeners);
-      if (
-         $Listeners === []
-         || array_keys($Listeners) !== range(0, count($Listeners) - 1)
-      ) {
-         fclose($Client);
-         foreach ([$StateLock, ...$Listeners, ...$Resources] as $Descriptor) {
-            is_resource($Descriptor) && fclose($Descriptor);
-         }
-         return false;
-      }
-      foreach ($Listeners as $Listener) {
-         if ($this->validate($Listener, $this->port ?? 0) === false) {
-            fclose($Client);
-            foreach ([$StateLock, ...$Listeners, ...$Resources] as $Descriptor) {
-               is_resource($Descriptor) && fclose($Descriptor);
-            }
-            return false;
-         }
-      }
-      // A reload may lower the worker count. Descriptors with no consumer
-      // must be closed before the fork; retaining an unused SO_REUSEPORT
-      // queue in the master would black-hole a share of incoming connections.
-      $needed = max(1, $this->workers);
-      if (count($Listeners) > $needed) {
-         foreach (array_slice($Listeners, $needed) as $Unused) {
-            fclose($Unused);
-         }
-         $Listeners = array_slice($Listeners, 0, $needed);
+         return $Abort($Client, $Resources, $AllListeners);
       }
 
-      self::$context = [
-         'socket' => [
-            'backlog' => 102400,
-            'so_reuseport' => true,
-            'ipv6_v6only' => false
-         ]
-      ];
-      if ( ! empty($this->secure) ) {
-         self::$context['ssl'] = $this->secure;
+      ksort($Grouped);
+      if (
+         $Grouped === []
+         || array_keys($Grouped) !== range(0, count($endpoints) - 1)
+      ) {
+         return $Abort($Client, $Resources, [$StateLock, ...$AllListeners]);
       }
-      foreach ($Listeners as $Listener) {
+
+      // A reload may lower the worker count. Descriptors with no consumer
+      // per listener must be closed before the fork; retaining an unused
+      // SO_REUSEPORT queue in the master would black-hole incoming connections.
+      $needed = max(1, $this->workers);
+      /** @var array<int,resource> $FlatListeners */
+      $FlatListeners = [];
+      /** @var array<int,array<int,int>> $Pool */
+      $Pool = [];
+      /** @var array<int,array<int,string>> $boundByPort */
+      $boundByPort = [];
+
+      foreach ($Grouped as $listenerIndex => $Group) {
+         ksort($Group);
          if (
-            $this->prepare($Listener) === false
-            || $this->admit($Listener) === false
+            $Group === []
+            || array_keys($Group) !== range(0, count($Group) - 1)
          ) {
-            fclose($Client);
-            foreach ([$StateLock, ...$Listeners, ...$Resources] as $Descriptor) {
-               is_resource($Descriptor) && fclose($Descriptor);
+            return $Abort($Client, $Resources, [$StateLock, ...$AllListeners]);
+         }
+         $expectedHost = $endpoints[$listenerIndex]['host'];
+         $expectedPort = $endpoints[$listenerIndex]['port'];
+         $pinnedHost = $expectedHost;
+         $pinnedPort = $expectedPort;
+         $groupBound = null;
+         foreach ($Group as $Listener) {
+            if ($this->validate($Listener, $pinnedPort, $pinnedHost) === false) {
+               return $Abort($Client, $Resources, [$StateLock, ...$AllListeners]);
             }
-            return false;
+            if ($groupBound === null) {
+               $bound = self::locate($Listener);
+               if ($bound === null || $bound['port'] < 1) {
+                  return $Abort($Client, $Resources, [$StateLock, ...$AllListeners]);
+               }
+               $groupBound = $bound;
+               // ? Ephemeral `port: 0` & hostname listeners: pin sibling workers
+               //   to worker 0's exact kernel-assigned IP and port so `$boundByPort`
+               //   is authoritative for every worker in the group.
+               if ($pinnedPort === 0) {
+                  $pinnedPort = $bound['port'];
+               }
+               if (@inet_pton(Configs::normalize($pinnedHost)) === false) {
+                  $pinnedHost = $bound['host'];
+               }
+            }
+         }
+         // ? Cross-listener kernel endpoint collision check on reload (mirrors
+         //   start()/listen()/instance() for reloaded `port: 0` & hostname endpoints).
+         foreach ($boundByPort[$groupBound['port']] ?? [] as $existingHost) {
+            if (Configs::collide($existingHost, $groupBound['host'])) {
+               return $Abort($Client, $Resources, [$StateLock, ...$AllListeners]);
+            }
+         }
+         $boundByPort[$groupBound['port']][] = $groupBound['host'];
+         if (count($Group) > $needed) {
+            foreach (array_slice($Group, $needed) as $Unused) {
+               fclose($Unused);
+            }
+            $Group = array_slice($Group, 0, $needed);
+         }
+
+         $Pool[$listenerIndex] = [];
+         foreach ($Group as $Listener) {
+            if (
+               $this->prepare($Listener, $listenerIndex) === false
+               || $this->admit($Listener) === false
+            ) {
+               return $Abort($Client, $Resources, [$StateLock, ...$AllListeners]);
+            }
+            $key = count($FlatListeners);
+            $FlatListeners[$key] = $Listener;
+            $Pool[$listenerIndex][] = $key;
          }
       }
+
       if ($this->Process->State->adopt($StateLock) === false) {
-         fclose($Client);
-         foreach ([$StateLock, ...$Listeners, ...$Resources] as $Descriptor) {
-            is_resource($Descriptor) && fclose($Descriptor);
-         }
-         return false;
+         return $Abort($Client, $Resources, [$StateLock, ...$FlatListeners]);
       }
       if ($this->import($Resources) === false) {
          $this->Process->State->detach();
-         fclose($Client);
-         foreach ([...$Listeners, ...$Resources] as $Descriptor) {
-            is_resource($Descriptor) && fclose($Descriptor);
-         }
-         return false;
+         return $Abort($Client, $Resources, $FlatListeners);
       }
 
-      $this->Listeners = array_values($Listeners);
-      $acknowledged = fwrite($Client, 'ok') === 2;
+      $this->Listeners = $FlatListeners;
+      $this->pool = $Pool;
+      $ackDeadline = hrtime(true) + 5_000_000_000;
+      $ackSent = false;
+      do {
+         $ackSent = @socket_send($Control, 'ok', 2, 0);
+         if ($ackSent !== false || socket_last_error($Control) !== SOCKET_EINTR) {
+            break;
+         }
+      } while (hrtime(true) < $ackDeadline);
+      $acknowledged = $ackSent === 2;
       fclose($Client);
       if ($acknowledged === false) {
          $this->Process->State->detach();
@@ -4583,6 +5758,7 @@ class TCP_Server_CLI implements Servers
             fclose($Listener);
          }
          $this->Listeners = [];
+         $this->pool = [];
          foreach ($Resources as $Resource) {
             is_resource($Resource) && fclose($Resource);
          }
@@ -4679,6 +5855,7 @@ class TCP_Server_CLI implements Servers
          fclose($Listener);
       }
       $this->Listeners = [];
+      $this->pool = [];
       foreach ($this->Beacons as $End) {
          if (is_resource($End)) {
             fclose($End);
@@ -4744,8 +5921,23 @@ class TCP_Server_CLI implements Servers
          is_resource($Listener) && fclose($Listener);
       }
       $this->Listeners = [];
+      $this->pool = [];
 
-      $this->release($this->credential);
+      $released = [];
+      foreach ($this->credentials as $artifact) {
+         if (isSet($released[$artifact['directory']])) {
+            continue;
+         }
+         $released[$artifact['directory']] = true;
+         $this->release($artifact);
+      }
+      $this->credentials = [];
+      if (
+         $this->credential !== null
+         && isSet($released[$this->credential['directory']]) === false
+      ) {
+         $this->release($this->credential);
+      }
       $this->credential = null;
 
       // @ Reset Opcache?
