@@ -11,6 +11,7 @@
 namespace Bootgly\ABI\Data\DNS\Tests;
 
 
+use const PHP_INT_MAX;
 use function assert;
 use function chr;
 use function count;
@@ -19,6 +20,7 @@ use function intdiv;
 use function memory_get_peak_usage;
 use function memory_get_usage;
 use function memory_reset_peak_usage;
+use function min;
 use function pack;
 use function round;
 use function str_repeat;
@@ -51,10 +53,18 @@ return new Test(
       DNS::decode(pack('nnnnnn', 1, 0x8000, 0, 0xFFFF, 0, 0));
 
       foreach ($counts as $label => $bytes) {
-         memory_reset_peak_usage();
-         $base = memory_get_usage();
-         $Result = DNS::decode($bytes);
-         $peak = memory_get_peak_usage() - $base;
+         // ! The least peak of three decodes: the window measures the whole process, so a
+         //   one-off engine allocation inside it (a tracing-JIT compile when the decoder's
+         //   shared hot counter crosses its threshold there) would count as the decode's.
+         //   An allocation the decode makes from the declared count happens every time.
+         $Result = null;
+         $peak = PHP_INT_MAX;
+         for ($round = 0; $round < 3; $round++) {
+            memory_reset_peak_usage();
+            $base = memory_get_usage();
+            $Result = DNS::decode($bytes);
+            $peak = min($peak, memory_get_peak_usage() - $base);
+         }
 
          yield assert(
             assertion: $Result === Faults::Count && $peak < 65536,
