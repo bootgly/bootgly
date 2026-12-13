@@ -72,6 +72,7 @@ use Generator;
 use ReflectionProperty;
 use RuntimeException;
 use Throwable;
+use WeakMap;
 
 use const Bootgly\WPI;
 use Bootgly\ACI\Tests\Assertion;
@@ -131,7 +132,7 @@ return new Test(
          'Connections', 'Supervised', 'Sweeper', 'sweep', 'Lingering',
          'SlowLingering', 'Carrying', 'Writing', 'Draining', 'drainingMeta',
          'pressured', 'memoryPressured', 'drainingPressured', 'drainingEvictions',
-         'lastDrainProbeNS', 'overflowTimer', 'OverflowLoop',
+         'lastDrainProbeNS', 'overflowTimer', 'overflowToken', 'OverflowLoop',
          'overloaded', 'overloadSeconds', 'lastOverloadNS',
       ];
       foreach ($connProps as $prop) {
@@ -144,6 +145,8 @@ return new Test(
       $OwedProp = new ReflectionProperty(Packages::class, 'owedResponses');
       $GatheredProp = new ReflectionProperty(Packages::class, 'gathered');
       $GatheredCountProp = new ReflectionProperty(Packages::class, 'gatheredCount');
+      $CloseAfterDrainProp = new ReflectionProperty(Packages::class, 'closeAfterDrain');
+      $RelievingProp = new ReflectionProperty(Packages::class, 'relieving');
 
       $PressuredProp = new ReflectionProperty(Connections::class, 'pressured');
       $MemPressuredProp = new ReflectionProperty(Connections::class, 'memoryPressured');
@@ -189,6 +192,27 @@ return new Test(
          },
          null,
          Connections::class
+      );
+      $Untrack = Closure::bind(
+         static function (Connection $Conn, bool $pending): void {
+            Connections::untrack($Conn, $pending);
+         },
+         null,
+         Connections::class
+      );
+      $UnarmOverflow = Closure::bind(
+         static function (): void {
+            Connections::unarm();
+         },
+         null,
+         Connections::class
+      );
+      $WipeRawSockets = Closure::bind(
+         static function (): void {
+            Connection::wipe();
+         },
+         null,
+         Connection::class
       );
       $Examine = (Closure::bind(
          static fn (): Closure => Connection::examine(),
@@ -510,20 +534,57 @@ return new Test(
             $PressuredProp->setValue(null, false);
             $Evaluate();
 
+            // Re-entrant sweep() stale $Draining snapshot guard: severing A removes sibling B from $Draining -> NO orphaned $drainingMeta[B] (Test Proof #7)
+            [$srvSwA] = $TcpPair(clientRcvBuf: 4_096, serverSndBuf: 1_048_576);
+            [$srvSwB] = $TcpPair(clientRcvBuf: 4_096, serverSndBuf: 1_048_576);
+            $ConnSwA = new Connection($srvSwA, '127.0.0.1', 0, secure: false);
+            $ConnSwB = new Connection($srvSwB, '127.0.0.1', 0, secure: false);
+            $Conns[] = $ConnSwA;
+            $Conns[] = $ConnSwB;
+            $ConnSwA->writing($srvSwA, null, str_repeat('A', 307_200));
+            $ConnSwB->writing($srvSwB, null, str_repeat('B', 307_200));
+            $qSwA = $Gauge($ConnSwA);
+            $qSwB = $Gauge($ConnSwB);
+            $SetDrainingMeta($ConnSwA, time() - 35, (int) hrtime(true) - 35_000_000_000, $qSwA, $GetWrittenTotal($ConnSwA));
+            $SetDrainingMeta($ConnSwB, time(), (int) hrtime(true), $qSwB, $GetWrittenTotal($ConnSwB));
+            Ownership::attach($ConnSwA, new class ($ConnSwB, $Untrack) implements Disconnecting {
+               // * Data
+               private Connection $Sibling;
+               private Closure $Untrack;
+               public function __construct (Connection $Sibling, Closure $Untrack)
+               {
+                  $this->Sibling = $Sibling;
+                  $this->Untrack = $Untrack;
+               }
+               public function disconnect (): void
+               {
+                  ($this->Untrack)($this->Sibling, false);
+               }
+            });
+            Connections::sweep();
+            $sweepReentrantNoOrphan = $ConnSwA->status > Connections::STATUS_ESTABLISHED
+               && isSet($DrainingProp->getValue()[spl_object_id($ConnSwB)]) === false
+               && isSet($DrainingMetaProp->getValue()[spl_object_id($ConnSwB)]) === false;
+            $ConnSwB->close();
+            $DrainEvictionsProp->setValue(null, 0);
+            $DrainPressuredProp->setValue(null, false);
+            $PressuredProp->setValue(null, false);
+            $Evaluate();
+
             yield new Assertion(
-               description: 'H-HSC-37: examine() & sweep() enforce atomic baseline, sub-second guard, true drained bytes, wall-time/pressure reaping, and $drainingMeta cleanup',
+               description: 'H-HSC-37: examine() & sweep() enforce atomic baseline, sub-second guard, true drained bytes, wall-time/pressure reaping, re-entrant snapshot guard, and $drainingMeta cleanup',
                fallback: json_encode([
                   $inDraining, $atomicBaselineSpared, $rolloverGuarded,
                   $keepAlive17Evicted, $wanSpared, $trickle4kEvicted,
-                  $sparedUnpressured, $evictedWallTime, $evictedPressured,
+                  $sparedUnpressured, $evictedWallTime, $evictedPressured, $sweepReentrantNoOrphan,
                ])
             )
                ->expect([
                   $inDraining, $atomicBaselineSpared, $rolloverGuarded,
                   $keepAlive17Evicted, $wanSpared, $trickle4kEvicted,
-                  $sparedUnpressured, $evictedWallTime, $evictedPressured,
+                  $sparedUnpressured, $evictedWallTime, $evictedPressured, $sweepReentrantNoOrphan,
                ])
-               ->to->be([true, true, true, true, true, true, true, true, true])
+               ->to->be([true, true, true, true, true, true, true, true, true, true])
                ->assert();
 
             // @@ B3) Inline >256 AND >512 overflow tiers (NO zero-grace RST past 512, 50 ms overflow grace, coalesced 50 ms drain() timer, immediate peer FD cleanup)
@@ -564,11 +625,49 @@ return new Test(
             $DrainPressuredProp->setValue(null, false);
             $PressuredProp->setValue(null, false);
 
-            // Unaged real TCP client at head past 512 ($unacked=518): MUST BE SPARED (no zero-grace RST!) & no false pressure
+            // Unaged real TCP client at head past 512 ($unacked=518): MUST BE SPARED (no zero-grace RST!), no false pressure,
+            // AND arms coalesced 50 ms overflow timer on $unacked > DRAINING_CAP even when $SlowLingering supplies the overflow (Test Proof #4, Correctness #1)
+            $UnarmOverflow();
             $Track($padConns[256], false);
+            $timer1 = $OverflowTimerProp->getValue(null);
+            $Track($padConns[256], false);
+            $timer2 = $OverflowTimerProp->getValue(null);
+            $timerArmedAndCoalesced = $timer1 > 0 && $timer2 === $timer1;
             $over512UnagedSpared = $ConnInline->status === Connections::STATUS_ESTABLISHED
                && $DrainPressuredProp->getValue() === false
                && $PressuredProp->getValue() === false;
+
+            // Above-DRAINING_CAP enrollment-time baselining (Connections.php:733-747):
+            // 1) Already-drained NEW TCP socket is dropped immediately without entering $Draining;
+            // 2) Stalled NEW TCP socket is enrolled with pre-stamped $drainingMeta[$id][1] > 0!
+            [$srvEnFast, $cliEnFast] = $TcpPair();
+            $ConnEnFast = new Connection($srvEnFast, '127.0.0.1', 0, secure: false);
+            $Conns[] = $ConnEnFast;
+            $ConnEnFast->writing($srvEnFast, null, str_repeat('F', 40_000));
+            $drainedFast = 0;
+            while ($drainedFast < 40_000) {
+               $chunk = @fread($cliEnFast, 16_384);
+               if ($chunk === '' || $chunk === false) {
+                  usleep(500);
+                  continue;
+               }
+               $drainedFast += strlen($chunk);
+            }
+            $Untrack($ConnEnFast, false);
+            $Track($ConnEnFast, false);
+            $enrollFastDropped = isSet($DrainingProp->getValue()[spl_object_id($ConnEnFast)]) === false;
+
+            [$srvEnStall] = $TcpPair(clientRcvBuf: 4_096, serverSndBuf: 1_048_576);
+            $ConnEnStall = new Connection($srvEnStall, '127.0.0.1', 0, secure: false);
+            $Conns[] = $ConnEnStall;
+            $ConnEnStall->writing($srvEnStall, null, str_repeat('S', 307_200));
+            $Untrack($ConnEnStall, false);
+            $Track($ConnEnStall, false);
+            $enStallOid = spl_object_id($ConnEnStall);
+            $enrollStallBaselined = isSet($DrainingProp->getValue()[$enStallOid])
+               && ($DrainingMetaProp->getValue()[$enStallOid][1] ?? 0) > 0;
+            $ConnEnFast->close();
+            $ConnEnStall->close();
 
             // Age ConnInline by 60 ms (>= 50 ms DRAINING_OVERFLOW_GRACE_NS, < 250 ms DRAINING_GRACE_NS):
             // 1) Cooldown throttles immediate re-probe; 2) After 10 ms overflow cooldown, 60 ms aged socket IS evicted!
@@ -593,17 +692,56 @@ return new Test(
                && isSet($DrainingMetaProp->getValue()[spl_object_id($ConnInline)]) === false;
             $inlineLatchedPressure = $DrainPressuredProp->getValue() === true && $PressuredProp->getValue() === true;
 
-            // Burst-then-idle coalesced 50 ms overflow drain() timer evicts aged head even with zero further track() calls (R2-D2)
+            // Real timer-driven 50 ms overflow drain() on Select + Event::destroy() sentinel recovery (Test Proof #4, Security #3, Concurrency #2)
+            $UnarmOverflow();
+            $TempOvLoop = new Select($Connections);
+            $savedEvB3 = TCP_Server_CLI::$Event;
+            TCP_Server_CLI::$Event = $TempOvLoop;
             [$srvBurst] = $TcpPair(clientRcvBuf: 4_096, serverSndBuf: 1_048_576);
             $ConnBurst = new Connection($srvBurst, '127.0.0.1', 0, secure: false);
             $Conns[] = $ConnBurst;
             $ConnBurst->writing($srvBurst, null, str_repeat('B', 307_200));
             $qBurst = $Gauge($ConnBurst);
-            $DrainingProp->setValue(null, [spl_object_id($ConnBurst) => $ConnBurst] + $drainingMap2);
-            $DrainingMetaProp->setValue(null, [spl_object_id($ConnBurst) => [time(), (int) hrtime(true) - 60_000_000, $qBurst, $GetWrittenTotal($ConnBurst)]] + $metaMap2);
-            $DrainOverflow();
+            // Keep 1 fresh stalled TCP sibling + 390 $SlowLingering placeholders so $unacked > DRAINING_CAP persists after $ConnBurst is evicted (proves re-arming!)
+            [$srvBurstKeep] = $TcpPair(clientRcvBuf: 4_096, serverSndBuf: 1_048_576);
+            $ConnBurstKeep = new Connection($srvBurstKeep, '127.0.0.1', 0, secure: false);
+            $Conns[] = $ConnBurstKeep;
+            $ConnBurstKeep->writing($srvBurstKeep, null, str_repeat('K', 307_200));
+            $fakeSlowKeep = [];
+            for ($k = 0; $k < 390; $k++) {
+               $fakeSlowKeep[910_000 + $k] = $padConns[$k % 257];
+            }
+            $SlowLingeringProp->setValue(null, $fakeSlowKeep);
+            $DrainingProp->setValue(null, [
+               spl_object_id($ConnBurst) => $ConnBurst,
+               spl_object_id($ConnBurstKeep) => $ConnBurstKeep,
+            ]);
+            $DrainingMetaProp->setValue(null, [
+               spl_object_id($ConnBurst) => [time(), (int) hrtime(true) - 60_000_000, $qBurst, $GetWrittenTotal($ConnBurst)],
+               spl_object_id($ConnBurstKeep) => [time(), (int) hrtime(true) + 5_000_000_000, $Gauge($ConnBurstKeep), $GetWrittenTotal($ConnBurstKeep)],
+            ]);
+            $LastProbeProp->setValue(null, (int) hrtime(true)); // force cooldown so ONLY the 50 ms timer evicts $ConnBurst!
+            $Track($ConnBurstKeep, false);
+            $timerArmedBeforeDestroy = $OverflowTimerProp->getValue(null) > 0;
+            // destroy() + reuse MUST reset $overflowTimer via drop sentinel so re-arming succeeds immediately!
+            $TempOvLoop->destroy();
+            $sentinelClearedOnDestroy = $OverflowTimerProp->getValue(null) === 0;
+            $TempOvLoop->loop = true;
+            $LastProbeProp->setValue(null, (int) hrtime(true));
+            $Track($ConnBurstKeep, false);
+            $timerRearmedAfterDestroy = $OverflowTimerProp->getValue(null) > 0;
+            // Let the real 50 ms timer fire on $TempOvLoop and evict $ConnBurst automatically (stop after 120 ms)
+            $TempOvLoop->defer((int) hrtime(true) + 120_000_000, static function () use ($TempOvLoop): void {
+               $TempOvLoop->loop = false;
+            });
+            $TempOvLoop->loop();
             $burstTimerEvicted = $ConnBurst->status > Connections::STATUS_ESTABLISHED
-               && isSet($DrainingMetaProp->getValue()[spl_object_id($ConnBurst)]) === false;
+               && isSet($DrainingMetaProp->getValue()[spl_object_id($ConnBurst)]) === false
+               && $ConnBurstKeep->status === Connections::STATUS_ESTABLISHED
+               && $OverflowTimerProp->getValue(null) > 0; // re-armed while $Draining !== [] && $unacked > DRAINING_CAP!
+            $ConnBurstKeep->close();
+            $TempOvLoop->destroy();
+            TCP_Server_CLI::$Event = $savedEvB3;
 
             // Close B3 pad connections & peer FDs IMMEDIATELY (Test Proof #11)
             $SlowLingeringProp->setValue(null, []);
@@ -616,9 +754,37 @@ return new Test(
                }
             }
             Connections::sweep();
-            $quietSweepCleared = $DrainPressuredProp->getValue() === false && $PressuredProp->getValue() === false;
+            $quietSweepCleared = $DrainPressuredProp->getValue() === false
+               && $PressuredProp->getValue() === false
+               && $OverflowTimerProp->getValue(null) === 0;
 
-            // @@ B4) TLS keep-alive slow-read using bundled cert + Connection::$RawSockets WeakMap lifecycle (Test Proof #7, R2-D1)
+            // Yield Section B3's non-TLS assertions INDEPENDENTLY before B4's cert check (Test Proof #10)
+            yield new Assertion(
+               description: 'H-HSC-37: inline >512 spares unaged clients, baselines new enrollments above DRAINING_CAP, arms/coalesces/recovers 50 ms overflow timer on real loop, evicts 60 ms stalled & burst-then-idle, and clears on quiet sweep',
+               fallback: json_encode([
+                  $over512UnagedSpared, $timerArmedAndCoalesced,
+                  $enrollFastDropped, $enrollStallBaselined,
+                  $cooldownSpared, $overflow50msEvicted, $inlineLatchedPressure,
+                  $timerArmedBeforeDestroy, $sentinelClearedOnDestroy, $timerRearmedAfterDestroy,
+                  $burstTimerEvicted, $quietSweepCleared,
+               ])
+            )
+               ->expect([
+                  $over512UnagedSpared,
+                  $timerArmedAndCoalesced,
+                  $enrollFastDropped,
+                  $enrollStallBaselined,
+                  $cooldownSpared,
+                  $overflow50msEvicted,
+                  $inlineLatchedPressure,
+                  $timerArmedBeforeDestroy && $sentinelClearedOnDestroy && $timerRearmedAfterDestroy,
+                  $burstTimerEvicted,
+                  $quietSweepCleared,
+               ])
+               ->to->be([true, true, true, true, true, true, true, true, true, true])
+               ->assert();
+
+            // @@ B4) TLS keep-alive slow-read using bundled cert + Connection::$RawSockets WeakMap lifecycle (Test Proof #5 & #7, R2-D1)
             $certFile = BOOTGLY_ROOT_DIR . '@/certificates/localhost.cert.pem';
             $keyFile = BOOTGLY_ROOT_DIR . '@/certificates/localhost.key.pem';
             if (file_exists($certFile) === false || file_exists($keyFile) === false) {
@@ -642,8 +808,9 @@ return new Test(
                $Conns[] = $ConnTls;
 
                $rawMap = $RawSocketsProp->getValue(null);
-               $rawHasTls = $rawMap !== null && isSet($rawMap[$ConnTls]);
-               $rawNoPlain = $rawMap === null || isSet($rawMap[$ConnFast]) === false;
+               $rawIsWeakMap = $rawMap instanceof WeakMap;
+               $rawHasTls = $rawIsWeakMap && isSet($rawMap[$ConnTls]);
+               $rawNoPlain = $rawIsWeakMap === false || isSet($rawMap[$ConnFast]) === false;
 
                $cOk = false;
                $sOk = false;
@@ -675,18 +842,33 @@ return new Test(
                $vt1 = $Examine($ConnTls, $metaTls, $nowT, $nowTNS, 0, 50_000_000);
                $notDetachedAfterExamine = $DetachedProp->getValue($ConnTls) === false;
                $vt2 = $Examine($ConnTls, $metaTls, $nowT + 1, $nowTNS + 100_000_000, 0, 50_000_000);
+
+               // Swapped public $Socket stream MUST NOT alias cached borrowed TLS Socket in gauge() (Test Proof #5)
+               $pSwap = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+               $origTlsSock = $ConnTls->Socket;
+               $ConnTls->Socket = $pSwap[0];
+               $swappedGaugeSafe = $Gauge($ConnTls) === 0; // UNIX socket has 0 wmem_queued, NOT 300 KiB from $srvTls!
+               $ConnTls->Socket = $origTlsSock;
+               @fclose($pSwap[0]);
+               @fclose($pSwap[1]);
+
                $ConnTls->close();
                $rawClearedOnClose = isSet($RawSocketsProp->getValue(null)[$ConnTls]) === false;
 
-               // Unclosed TLS Connection frees its WeakMap entry automatically on __destruct()
+               // Unclosed TLS Connection (NO close() call!) frees its WeakMap entry automatically when loop releases handshake timer & GC runs (Test Proof #5)
+               $TempDropLoop = new Select($Connections);
+               $savedLoopDrop = TCP_Server_CLI::$Event;
+               TCP_Server_CLI::$Event = $TempDropLoop;
                [$srvDrop] = $TcpPair(serverCtx: $sslCtx);
                $ConnDrop = new Connection($srvDrop, '127.0.0.1', 0, secure: true);
                $rawBeforeDrop = count($RawSocketsProp->getValue(null));
-               $ConnDrop->close(); // release self-cycle cleanly, then verify count dropped
-               unset($ConnDrop);
+               $TempDropLoop->destroy();
+               unset($ConnDrop, $TempDropLoop);
                gc_collect_cycles();
                $rawAfterDrop = count($RawSocketsProp->getValue(null));
                $rawDropCleaned = $rawAfterDrop < $rawBeforeDrop;
+               @fclose($srvDrop);
+               TCP_Server_CLI::$Event = $savedLoopDrop;
 
                // Partial TLS __construct() failure when arm() throws MUST NOT leak into $RawSockets (R2-D1)
                $savedLoopForArm = TCP_Server_CLI::$Event;
@@ -711,26 +893,24 @@ return new Test(
                TCP_Server_CLI::$Event = $savedLoopForArm;
                $rawNoLeakOnArmThrow = $armThrew && count($RawSocketsProp->getValue(null)) === $rawBeforeThrow;
 
+               // Connection::wipe() resets $RawSockets to null (Test Proof #5)
+               $WipeRawSockets();
+               $rawWipedNull = $RawSocketsProp->getValue(null) === null;
+
                yield new Assertion(
-                  description: 'H-HSC-37: inline >512 spares unaged clients, evicts 60 ms stalled & burst-then-idle overflow, and TLS WeakMap $RawSockets inspects without detaching and never leaks',
+                  description: 'H-HSC-37: TLS keep-alive slow-read inspects without detaching and WeakMap $RawSockets enforces stream identity, unclosed GC cleanup, arm()-throw safety, and wipe()',
                   fallback: json_encode([
-                     $over512UnagedSpared, $cooldownSpared, $overflow50msEvicted,
-                     $inlineLatchedPressure, $burstTimerEvicted, $quietSweepCleared,
                      $cOk && $sOk, $inDrainingTls, $vt1 === 1 && $vt2 === 2,
-                     $notDetachedAfterExamine, $rawHasTls && $rawNoPlain && $rawClearedOnClose && $rawDropCleaned && $rawNoLeakOnArmThrow,
+                     $notDetachedAfterExamine, $rawIsWeakMap, $rawHasTls, $rawNoPlain,
+                     $swappedGaugeSafe, $rawClearedOnClose, $rawDropCleaned, $rawNoLeakOnArmThrow, $rawWipedNull,
                   ])
                )
                   ->expect([
-                     $over512UnagedSpared,
-                     $cooldownSpared,
-                     $overflow50msEvicted,
-                     $inlineLatchedPressure,
-                     $burstTimerEvicted,
-                     $quietSweepCleared,
                      $cOk && $sOk && $inDrainingTls && $metaTls[2] >= 4_096 && $vt1 === 1 && $vt2 === 2 && $notDetachedAfterExamine,
-                     $rawHasTls && $rawNoPlain && $rawClearedOnClose && $rawDropCleaned && $rawNoLeakOnArmThrow,
+                     $rawIsWeakMap && $rawHasTls && $rawNoPlain && $swappedGaugeSafe,
+                     $rawClearedOnClose && $rawDropCleaned && $rawNoLeakOnArmThrow && $rawWipedNull,
                   ])
-                  ->to->be([true, true, true, true, true, true, true, true])
+                  ->to->be([true, true, true])
                   ->assert();
             }
          }
@@ -840,39 +1020,106 @@ return new Test(
          }
          @fclose($pSq[1]);
 
-         // Re-entrancy fail-closed in defer() (empty-buffer writing()) AND queue() (RESP3 wire-order inversion; Concurrency #3 & #4)
+         // Positive Packages::rescue() paths for defer(), drain() coalescing, AND queue() (Test Proof #3)
+         Buffers::reset();
+         TCP_Server_CLI::$maxWorkerPendingBytes = 250_000;
+         TCP_Server_CLI::$maxPendingBytes = 250_000;
+         $pPos1 = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $pPos2 = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $ConnPosSq1 = new Connection($pPos1[0], '127.0.0.1', 0, secure: false);
+         $ConnPosAct = new Connection($pPos2[0], '127.0.0.1', 0, secure: false);
+         stream_set_blocking($pPos2[0], false);
+         $fillPos = str_repeat('P', 65_536);
+         while (@fwrite($pPos2[0], $fillPos) > 0) {}
+         $Defer($ConnPosSq1, $pPos1[0], str_repeat('S', 180_000));
+         $AgePending($ConnPosSq1, 5);
+         $rescueDeferOk = $Defer($ConnPosAct, $pPos2[0], str_repeat('D', 100_000)) === true
+            && $ConnPosSq1->status > Connections::STATUS_ESTABLISHED;
+         $ConnPosAct->close();
+         @fclose($pPos1[1]);
+         @fclose($pPos2[1]);
+
+         Buffers::reset();
+         $pCo1 = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $pCo2 = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $ConnCoSq = new Connection($pCo1[0], '127.0.0.1', 0, secure: false);
+         $ConnCoAct = new Connection($pCo2[0], '127.0.0.1', 0, secure: false);
+         stream_set_blocking($pCo2[0], false);
+         while (@fwrite($pCo2[0], $fillPos) > 0) {}
+         $Defer($ConnCoSq, $pCo1[0], str_repeat('S', 160_000));
+         $AgePending($ConnCoSq, 5);
+         $Defer($ConnCoAct, $pCo2[0], str_repeat('1', 20_000));
+         $rescueCoalesceOk = $ConnCoAct->writing($pCo2[0], null, str_repeat('2', 100_000)) === true
+            && $ConnCoSq->status > Connections::STATUS_ESTABLISHED;
+         $ConnCoAct->close();
+         @fclose($pCo1[1]);
+         @fclose($pCo2[1]);
+
+         Buffers::reset();
+         $pQu1 = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $pQu2 = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $ConnQuSq = new Connection($pQu1[0], '127.0.0.1', 0, secure: false);
+         $ConnQuAct = new Connection($pQu2[0], '127.0.0.1', 0, secure: false);
+         stream_set_blocking($pQu2[0], false);
+         while (@fwrite($pQu2[0], $fillPos) > 0) {}
+         $Defer($ConnQuSq, $pQu1[0], str_repeat('S', 160_000));
+         $AgePending($ConnQuSq, 5);
+         $Defer($ConnQuAct, $pQu2[0], str_repeat('1', 20_000));
+         $ConnQuAct->pendingResponses[] = ['buffer' => 'Q1|', 'uploads' => []];
+         $rescueQueueOk = $ConnQuAct->writing($pQu2[0], null, str_repeat('2', 100_000)) === true
+            && $ConnQuSq->status > Connections::STATUS_ESTABLISHED;
+         $ConnQuAct->close();
+         @fclose($pQu1[1]);
+         @fclose($pQu2[1]);
+
+         // Re-entrancy IMMEDIATE refusal in defer() (pure writing() ONLY — proves $relieving tripwire blocks wire splice BEFORE abort()!; Concurrency #1, Test Proof #3)
          Buffers::reset();
          TCP_Server_CLI::$maxWorkerPendingBytes = 400_000;
+         TCP_Server_CLI::$maxPendingBytes = 400_000;
          $pA = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
          $pB = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         stream_set_blocking($pB[1], false);
          $ConnA = new Connection($pA[0], '127.0.0.1', 0, secure: false);
          $ConnB = new Connection($pB[0], '127.0.0.1', 0, secure: false);
-         $Defer($ConnA, $pA[0], str_repeat('A', 200_000));
+         $Defer($ConnA, $pA[0], str_repeat('A', 220_000));
          $AgePending($ConnA, 5);
-         Ownership::attach($ConnA, new class ($ConnB, $pB[0]) implements Disconnecting {
+         $deferOwnerRan = false;
+         $reentrantWriteRet = true;
+         Ownership::attach($ConnA, new class ($ConnB, $pB[0], $deferOwnerRan, $reentrantWriteRet) implements Disconnecting {
             // * Data
             private Connection $Target;
             /** @var resource */
             private $Sock;
+            private bool $ran;
+            private bool $ret;
             /** @param resource $Sock */
-            public function __construct (Connection $Target, $Sock)
+            public function __construct (Connection $Target, $Sock, bool &$ran, bool &$ret)
             {
                $this->Target = $Target;
                $this->Sock = $Sock;
+               $this->ran = &$ran;
+               $this->ret = &$ret;
             }
             public function disconnect (): void
             {
-               // Re-entrant empty-buffer writing() + finish() must trip rescue()!
-               $this->Target->writing($this->Sock);
-               $this->Target->finish();
+               $this->ran = true;
+               // Pure writing() (NO finish()!) must be REFUSED immediately (return false, 0 spliced bytes on wire!)
+               $this->ret = $this->Target->writing($this->Sock, null, '<<SPLICED>>');
             }
          });
-         $deferReentrantBlocked = $Defer($ConnB, $pB[0], str_repeat('B', 200_000)) === false;
+         $deferRet = $Defer($ConnB, $pB[0], str_repeat('B', 220_000));
+         $splicedBytes = (string) @fread($pB[1], 64);
+         $deferReentrantBlocked = $deferRet === false
+            && $deferOwnerRan === true
+            && $ConnA->status > Connections::STATUS_ESTABLISHED
+            && $reentrantWriteRet === false
+            && $splicedBytes === ''
+            && $RelievingProp->getValue(null) === [];
          $ConnB->close();
          @fclose($pA[1]);
          @fclose($pB[1]);
 
-         // queue() wire-order re-entrancy guard (Concurrency #3)
+         // queue() AND drain() coalescing wire-order re-entrancy refusal (Concurrency #1 & #3, Test Proof #3)
          Buffers::reset();
          TCP_Server_CLI::$maxWorkerPendingBytes = 250_000;
          TCP_Server_CLI::$maxPendingBytes = 250_000;
@@ -887,27 +1134,82 @@ return new Test(
          $AgePending($ConnQB, 5);
          $Defer($ConnQA, $pQA[0], str_repeat('1', 20_000));
          $ConnQA->pendingResponses[] = ['buffer' => 'RESP1B|', 'uploads' => []];
-         Ownership::attach($ConnQB, new class ($ConnQA, $pQA[0]) implements Disconnecting {
+         $queueOwnerRan = false;
+         $queueInnerRet = true;
+         Ownership::attach($ConnQB, new class ($ConnQA, $pQA[0], $queueOwnerRan, $queueInnerRet) implements Disconnecting {
             // * Data
             private Connection $Target;
             /** @var resource */
             private $Sock;
+            private bool $ran;
+            private bool $ret;
             /** @param resource $Sock */
-            public function __construct (Connection $Target, $Sock)
+            public function __construct (Connection $Target, $Sock, bool &$ran, bool &$ret)
             {
                $this->Target = $Target;
                $this->Sock = $Sock;
+               $this->ran = &$ran;
+               $this->ret = &$ret;
             }
             public function disconnect (): void
             {
-               $this->Target->writing($this->Sock, null, 'RESP3|');
+               $this->ran = true;
+               $this->ret = $this->Target->writing($this->Sock, null, 'RESP3|');
             }
          });
-         $queueReentrantBlocked = $ConnQA->writing($pQA[0], null, 'RESP2|' . str_repeat('2', 100_000)) === false;
+         $queueReentrantBlocked = $ConnQA->writing($pQA[0], null, 'RESP2|' . str_repeat('2', 100_000)) === false
+            && $queueOwnerRan === true
+            && $ConnQB->status > Connections::STATUS_ESTABLISHED
+            && $queueInnerRet === false
+            && $RelievingProp->getValue(null) === [];
          $ConnQA->close();
          $ConnQB->close();
          @fclose($pQA[1]);
          @fclose($pQB[1]);
+
+         // drain() coalescing re-entrancy refusal (Packages.php:1706, Test Proof #3)
+         Buffers::reset();
+         $pCA = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $pCB = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $ConnCA = new Connection($pCA[0], '127.0.0.1', 0, secure: false);
+         $ConnCB = new Connection($pCB[0], '127.0.0.1', 0, secure: false);
+         stream_set_blocking($pCA[0], false);
+         while (@fwrite($pCA[0], $fill) > 0) {}
+         $Defer($ConnCB, $pCB[0], str_repeat('S', 180_000));
+         $AgePending($ConnCB, 5);
+         $Defer($ConnCA, $pCA[0], str_repeat('1', 20_000));
+         $coalOwnerRan = false;
+         $coalInnerRet = true;
+         Ownership::attach($ConnCB, new class ($ConnCA, $pCA[0], $coalOwnerRan, $coalInnerRet) implements Disconnecting {
+            // * Data
+            private Connection $Target;
+            /** @var resource */
+            private $Sock;
+            private bool $ran;
+            private bool $ret;
+            /** @param resource $Sock */
+            public function __construct (Connection $Target, $Sock, bool &$ran, bool &$ret)
+            {
+               $this->Target = $Target;
+               $this->Sock = $Sock;
+               $this->ran = &$ran;
+               $this->ret = &$ret;
+            }
+            public function disconnect (): void
+            {
+               $this->ran = true;
+               $this->ret = $this->Target->writing($this->Sock, null, 'RESP3|');
+            }
+         });
+         $coalesceReentrantBlocked = $ConnCA->writing($pCA[0], null, 'RESP2|' . str_repeat('2', 100_000)) === false
+            && $coalOwnerRan === true
+            && $ConnCB->status > Connections::STATUS_ESTABLISHED
+            && $coalInnerRet === false
+            && $RelievingProp->getValue(null) === [];
+         $ConnCA->close();
+         $ConnCB->close();
+         @fclose($pCA[1]);
+         @fclose($pCB[1]);
          TCP_Server_CLI::$maxWorkerPendingBytes = 64 * 1024 * 1024;
          TCP_Server_CLI::$maxPendingBytes = 16 * 1024 * 1024;
          Buffers::reset();
@@ -968,6 +1270,75 @@ return new Test(
          $FlushPkg($ConnFl, $srvFl);
          $flushOwedExact = $OwedProp->getValue($ConnFl) === 0; // deferred happened inside resume(), NOT flush()'s own 5 gathered responses!
          $ConnFl->close();
+
+         // Packages::writing($Socket, null, '') gathered-only drain $deferred guard (Test Proof #6, Packages.php:1341-1345)
+         [$srvWrG] = $TcpPair();
+         $ConnWrG = new Connection($srvWrG, '127.0.0.1', 0, secure: false);
+         $Conns[] = $ConnWrG;
+         $Defer($ConnWrG, $srvWrG, 'A');
+         $ConnWrG->decoded = new class ($ConnWrG, $srvWrG, $Defer) implements Resuming {
+            // * Data
+            private Connection $Conn;
+            /** @var resource */
+            private $Sock;
+            private Closure $Defer;
+            private bool $once = false;
+            /** @param resource $Sock */
+            public function __construct (Connection $Conn, $Sock, Closure $Defer)
+            {
+               $this->Conn = $Conn;
+               $this->Sock = $Sock;
+               $this->Defer = $Defer;
+            }
+            public function resume (): void
+            {
+               if ($this->once === false) {
+                  $this->once = true;
+                  ($this->Defer)($this->Conn, $this->Sock, 'RESUMED_FROM_WRITING');
+               }
+            }
+         };
+         $GatheredProp->setValue($ConnWrG, 'W1|W2|W3');
+         $GatheredCountProp->setValue($ConnWrG, 3);
+         $ConnWrG->writing($srvWrG, null, '');
+         $writingGatherOwedExact = $OwedProp->getValue($ConnWrG) === 0;
+         $ConnWrG->close();
+
+         // Packages::flush() inlined fast-lane (complete + closeAfterDrain, partial defer + $owedResponses, error abort; Test Proof #6)
+         [$srvFast1, $cliFast1] = $TcpPair();
+         $ConnFast1 = new Connection($srvFast1, '127.0.0.1', 0, secure: false);
+         $Conns[] = $ConnFast1;
+         $GatheredProp->setValue($ConnFast1, 'FAST_OK');
+         $GatheredCountProp->setValue($ConnFast1, 2);
+         $CloseAfterDrainProp->setValue($ConnFast1, true);
+         $fastCompleteOk = $FlushPkg($ConnFast1, $srvFast1) === true
+            && $ConnFast1->writes === 1
+            && $ConnFast1->lingering > 0
+            && (string) @fread($cliFast1, 16) === 'FAST_OK';
+         $ConnFast1->close();
+
+         $pFast2 = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         stream_set_blocking($pFast2[0], false);
+         $ConnFast2 = new Connection($pFast2[0], '127.0.0.1', 0, secure: false);
+         while (@fwrite($pFast2[0], str_repeat('Z', 65_536)) > 0) {}
+         $GatheredProp->setValue($ConnFast2, str_repeat('Q', 12_000));
+         $GatheredCountProp->setValue($ConnFast2, 4);
+         $fastPartialOk = $FlushPkg($ConnFast2, $pFast2[0]) === true
+            && $ConnFast2->pendingBuffer !== ''
+            && $OwedProp->getValue($ConnFast2) === 4;
+         $ConnFast2->close();
+         @fclose($pFast2[1]);
+
+         $pFast3 = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $ConnFast3 = new Connection($pFast3[0], '127.0.0.1', 0, secure: false);
+         @fclose($pFast3[1]);
+         $GatheredProp->setValue($ConnFast3, 'BROKEN');
+         $GatheredCountProp->setValue($ConnFast3, 1);
+         $fastErrOk = $FlushPkg($ConnFast3, $pFast3[0]) === false
+            && $ConnFast3->status > Connections::STATUS_ESTABLISHED;
+         $ConnFast3->close();
+
+         $flushFastLaneOk = $fastCompleteOk && $fastPartialOk && $fastErrOk;
 
          // Negative resume() guard on re-entrant finish() -> linger() during monitor() (Concurrency #5)
          $resumeBlockedOnLinger = true;
@@ -1040,23 +1411,27 @@ return new Test(
             && isSet($DrainingProp->getValue()[spl_object_id($ConnDr)]) === false;
 
          yield new Assertion(
-            description: 'H-HSC-37: $Writing enforces stall(), pressured sweep, >128 FIFO rotation, defer()/queue() re-entrancy guards, resume() linger guard, flush() $owedResponses, and terminal guard',
+            description: 'H-HSC-37: $Writing enforces stall(), pressured sweep, >128 FIFO rotation, positive & re-entrant rescue() (defer/coalesce/queue), flush() fast-lane & $deferred $owedResponses (writing+flush), resume() linger guard, and terminal guard',
             fallback: json_encode([
                $bothWriting, $stallTieSpared, $stallTieEvict, $midDrainKept,
                $w1SparedUnpressured, $w1ReapedPressured,
                $perConnRefused && $innocentsAlive, $fifoRotatedPast128,
-               $deferReentrantBlocked, $queueReentrantBlocked,
-               $drainHandedOff, $flushOwedExact, $resumeBlockedOnLinger, $closedNotInDraining,
+               $rescueDeferOk && $rescueCoalesceOk && $rescueQueueOk,
+               $deferReentrantBlocked, $queueReentrantBlocked, $coalesceReentrantBlocked,
+               $drainHandedOff, $flushOwedExact && $writingGatherOwedExact && $flushFastLaneOk,
+               $resumeBlockedOnLinger, $closedNotInDraining,
             ])
          )
             ->expect([
                $bothWriting, $stallTieSpared, $stallTieEvict, $midDrainKept,
                $w1SparedUnpressured, $w1ReapedPressured,
                $perConnRefused && $innocentsAlive, $fifoRotatedPast128,
-               $deferReentrantBlocked, $queueReentrantBlocked,
-               $drainHandedOff, $flushOwedExact, $resumeBlockedOnLinger, $closedNotInDraining,
+               $rescueDeferOk && $rescueCoalesceOk && $rescueQueueOk,
+               $deferReentrantBlocked, $queueReentrantBlocked, $coalesceReentrantBlocked,
+               $drainHandedOff, $flushOwedExact && $writingGatherOwedExact && $flushFastLaneOk,
+               $resumeBlockedOnLinger, $closedNotInDraining,
             ])
-            ->to->be([true, true, true, true, true, true, true, true, true, true, true, true, true, true])
+            ->to->be([true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true])
             ->assert();
 
          // @@ D) $SlowLingering exact cap === 256: incremental #257 ($Spare drained TCP, 0 evictions, clean FIN)

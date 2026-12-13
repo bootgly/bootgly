@@ -73,10 +73,10 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
  *     splits (`\r\n\r` + `\n`), single-line header fast path, single-slice text-field
  *     caps (`$maxBodySize`, `$maxMultipartFieldSize`, `Bodies` 503, `urlencode()`),
  *     file uploads, 400/413 rejections, and linear 1,050-part flood rejection;
- * (B) `Request::check()` / `input()` / `receive()` static 1-slot JSON verdict
- *     cache, exact fast-skip cutoff boundary, cache-miss 1.16 MB unterminated
- *     `input()` OOM guard (`< 1 MiB` peak), mutation safety, and `scrub()`/`reset()`
- *     clearing;
+ * (B) `Request::check()` / `input()` / `receive()` `WeakMap` JSON verdict
+ *     cache, exact fast-skip cutoff boundary, scope-exit eviction, reused-request
+ *     stale-entry 413 eviction (both `$least` and `walk()`), `assume()`/`scrub()`/`reset()`
+ *     clearing, cache-miss 1.16 MB unterminated `input()` OOM guard (`< 1 MiB` peak);
  * (C) `Decoder_HTTP2` CVE-2019-9518 empty non-`END_STREAM` `DATA` flood cap
  *     (`> 32` → `GOAWAY(ENHANCE_YOUR_CALM)`), `CONTROL_WINDOW` 10 s reset, and
  *     sparing `DATA(END_STREAM)` and non-empty `DATA`.
@@ -493,6 +493,63 @@ return new Test(
          $ReqLargeBad->Body->input = $largeInvalid;
          $largeBadInput = $ReqLargeBad->input();
 
+         // Scope-exit WeakMap release WITHOUT calling scrub()/reset() (Test Proof #9)
+         $countBeforeScope = count($ValidatedProp->getValue(null));
+         $ReqScoped = new Request;
+         $ReqScoped->reset();
+         $ReqScoped->Header->adopt(['content-type' => 'application/json']);
+         $ReqScoped->Body->raw = $largeValid;
+         $ReqScoped->Body->length = strlen($largeValid);
+         $ReqScoped->Body->downloaded = strlen($largeValid);
+         $ReqScoped->check();
+         $countInScope = count($ValidatedProp->getValue(null));
+         unset($ReqScoped);
+         $scopeEvicted = $countInScope === $countBeforeScope + 1
+            && count($ValidatedProp->getValue(null)) === $countBeforeScope;
+
+         // Reused Request holding a cached WeakMap entry MUST drop it on 413 via BOTH $least > $share AND walk() > $share!
+         $ReqReuse413 = new Request;
+         $ReqReuse413->reset();
+         $ReqReuse413->Header->adopt(['content-type' => 'application/json']);
+         $ReqReuse413->Body->raw = $largeValid;
+         $ReqReuse413->Body->length = strlen($largeValid);
+         $ReqReuse413->Body->downloaded = strlen($largeValid);
+         $ReqReuse413->check();
+         $hadCachedBefore413 = isSet($ValidatedProp->getValue(null)[$ReqReuse413]);
+         // Build a > 153 KiB JSON object with first key "0" that passes $least <= $share (~288 KiB <= 750 KiB) and triggers walk() > $share (~1.6 MiB > 750 KiB)
+         $walkParts = '';
+         for ($k = 0; $k < 18_000; $k++) {
+            $walkParts .= '"' . ($k * 1_000) . '":0,';
+         }
+         $walkBomb = '{' . $walkParts . '"z":0}';
+         $oldMaxWork = TCP_Server_CLI::$maxWorkerPendingBytes;
+         TCP_Server_CLI::$maxWorkerPendingBytes = 1_500_000;
+         $ReqReuse413->Body->raw = $walkBomb;
+         $ReqReuse413->Body->length = strlen($walkBomb);
+         $ReqReuse413->Body->downloaded = strlen($walkBomb);
+         $walkBombRefused = $ReqReuse413->check() === false;
+         $walkBombDroppedStale = $hadCachedBefore413
+            && isSet($ValidatedProp->getValue(null)[$ReqReuse413]) === false;
+         TCP_Server_CLI::$maxWorkerPendingBytes = $oldMaxWork;
+         unset($walkParts, $walkBomb, $ReqReuse413);
+
+         // Request::assume() clears WeakMap cache (Correctness #4)
+         $ReqAssume = new Request;
+         $ReqAssume->reset();
+         $ReqAssume->Header->adopt(['content-type' => 'application/json']);
+         $ReqAssume->Body->raw = $largeValid;
+         $ReqAssume->Body->length = strlen($largeValid);
+         $ReqAssume->Body->downloaded = strlen($largeValid);
+         $ReqAssume->check();
+         $inBeforeAssume = isSet($ValidatedProp->getValue(null)[$ReqAssume]);
+         $TemplateReq = new Request;
+         $pAss = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $ConnAss = new Connection($pAss[0], '127.0.0.1', 0, secure: false);
+         $ReqAssume->assume($TemplateReq, $ConnAss);
+         $assumeCleared = $inBeforeAssume && isSet($ValidatedProp->getValue(null)[$ReqAssume]) === false;
+         $ConnAss->close();
+         @fclose($pAss[1]);
+
          // clone Request automatically has no WeakMap cache entry; scrub() and reset() clear it
          $ClonedLarge = clone $ReqLarge;
          $cloneEmpty = isSet($ValidatedProp->getValue(null)[$ClonedLarge]) === false;
@@ -502,8 +559,8 @@ return new Test(
          $resetCleared = isSet($ValidatedProp->getValue(null)[$ReqLargeBad]) === false;
 
          yield new Assertion(
-            description: 'H-HSC-36: WeakMap JSON cache is honored by input(), never pins 413 bombs, un-checked 1.16 MB unterminated input() peaks < 1 MiB, and clone/scrub/reset stay clean',
-            fallback: "untermPeak={$untermPeak} cachedFalse=" . json_encode($cachedFalseHonored) . ' bomb=' . json_encode([$bombRefused, $bombNotPinned])
+            description: 'H-HSC-36: WeakMap JSON cache is honored by input(), auto-evicts on scope exit, drops stale entries on 413 ($least & walk()), un-checked 1.16 MB unterminated input() peaks < 1 MiB, and assume/clone/scrub/reset stay clean',
+            fallback: "untermPeak={$untermPeak} cachedFalse=" . json_encode($cachedFalseHonored) . ' bomb=' . json_encode([$bombRefused, $bombNotPinned, $scopeEvicted, $walkBombRefused, $walkBombDroppedStale, $assumeCleared])
          )
             ->expect([
                $largeCheck,
@@ -513,6 +570,9 @@ return new Test(
                $mutatedBad,
                $mutatedOk,
                $bombRefused && $bombNotPinned,
+               $scopeEvicted,
+               $walkBombRefused && $walkBombDroppedStale,
+               $assumeCleared,
                $cacheMissOomGuarded,
                $largeBadCheck,
                $largeBadCached,
@@ -521,7 +581,7 @@ return new Test(
                $scrubCleared,
                $resetCleared,
             ])
-            ->to->be([true, true, true, true, [], ['ok' => 42], true, true, true, true, [], true, true, true])
+            ->to->be([true, true, true, true, [], ['ok' => 42], true, true, true, true, true, true, true, [], true, true, true])
             ->assert();
 
          // @@ C) Decoder_HTTP2 CVE-2019-9518 empty non-END_STREAM DATA flood cap + CONTROL_WINDOW reset (H-HSC-38)

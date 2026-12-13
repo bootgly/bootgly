@@ -38,7 +38,6 @@ use Throwable;
 
 use const Bootgly\CLI;
 use Bootgly\ABI\Debugging\Data\Throwables;
-use Bootgly\ACI\Events\Cancelling;
 use Bootgly\ACI\Events\Repeating;
 use Bootgly\ACI\Events\Scheduler;
 use Bootgly\ACI\Logs\Logger;
@@ -161,6 +160,8 @@ class Connections implements WPI\Connections, Acceptor
    private static int $lastDrainProbeNS = 0;
    /** Coalesced 50 ms one-shot overflow timer id (`0` when unarmed). */
    private static int $overflowTimer = 0;
+   /** Monotonic generation token pairing `$overflowTimer` with its drop sentinel. */
+   private static int $overflowToken = 0;
    /** Event loop that owns `$overflowTimer`. */
    private static null|Scheduler $OverflowLoop = null;
    private const int OVERLOAD_THRESHOLD_NS = 700_000_000;
@@ -536,6 +537,12 @@ class Connections implements WPI\Connections, Acceptor
       $id = spl_object_id($Connection);
       if ($linger) {
          unset(self::$Draining[$id], self::$drainingMeta[$id]);
+         if (
+            self::$overflowTimer > 0
+            && (self::$Draining === [] || (count(self::$Draining) + count(self::$SlowLingering)) <= self::DRAINING_CAP)
+         ) {
+            self::unarm();
+         }
          if ($slow) {
             self::$SlowLingering[$id] = $Connection;
             // @ Cap concurrent unacked slow-lingering sockets even when
@@ -599,34 +606,83 @@ class Connections implements WPI\Connections, Acceptor
    {
       $timer = self::$overflowTimer;
       $Loop = self::$OverflowLoop;
+      self::$overflowToken++;
       self::$overflowTimer = 0;
       self::$OverflowLoop = null;
-      if ($timer > 0 && $Loop instanceof Cancelling) {
+      if ($timer > 0 && $Loop !== null) {
          try {
             $Loop->cancel($timer);
          }
          catch (Throwable) {}
       }
    }
-   /** Arm one coalesced 50 ms one-shot overflow drain timer while `$Draining` exceeds `DRAINING_CAP` (H-HSC-37). */
+   /** Reset overflow timer state if the loop dropped the deferred callback (e.g. `Event::destroy()`). */
+   private static function clear (int $token): void
+   {
+      if (self::$overflowToken === $token) {
+         self::$overflowTimer = 0;
+         self::$OverflowLoop = null;
+      }
+   }
+   /** Arm one coalesced 50 ms one-shot overflow drain timer while `$Draining` is non-empty and `$unacked > DRAINING_CAP` (H-HSC-37). */
    private static function schedule (int $nowNS): void
    {
       $Loop = Server::$Event ?? null;
-      if ($Loop instanceof Scheduler === false) {
+      if (
+         $Loop instanceof Scheduler === false
+         || (($Loop instanceof Poll || $Loop instanceof Select) && $Loop->loop === false)
+      ) {
+         self::unarm();
+
          return;
       }
       if (self::$overflowTimer > 0 && self::$OverflowLoop === $Loop) {
          return;
       }
       self::unarm();
+      $token = ++self::$overflowToken;
+      $Sentinel = new class ($token, self::clear(...)) {
+         // * Data
+         private int $token;
+         /** @var Closure(int): void */
+         private Closure $OnDrop;
+         private bool $armed = true;
+
+         /** @param Closure(int): void $OnDrop */
+         public function __construct (int $token, Closure $OnDrop)
+         {
+            $this->token = $token;
+            $this->OnDrop = $OnDrop;
+         }
+         public function disarm (): void
+         {
+            $this->armed = false;
+         }
+         public function __destruct ()
+         {
+            if ($this->armed) {
+               ($this->OnDrop)($this->token);
+            }
+         }
+      };
       try {
-         $id = $Loop->defer($nowNS + self::DRAINING_OVERFLOW_GRACE_NS, self::drain(...));
+         $id = $Loop->defer($nowNS + self::DRAINING_OVERFLOW_GRACE_NS, static function () use ($Sentinel): void {
+            $Sentinel->disarm();
+            self::drain();
+         });
       }
       catch (Throwable) {
+         $Sentinel->disarm();
+
          return;
       }
-      self::$overflowTimer = $id;
-      self::$OverflowLoop = $Loop;
+      if ($id > 0) {
+         self::$overflowTimer = $id;
+         self::$OverflowLoop = $Loop;
+      }
+      else {
+         $Sentinel->disarm();
+      }
    }
    /**
     * Probe aged `$Draining` head entries from the coalesced 50 ms overflow
@@ -635,6 +691,7 @@ class Connections implements WPI\Connections, Acceptor
     */
    private static function drain (): void
    {
+      self::$overflowToken++;
       self::$overflowTimer = 0;
       self::$OverflowLoop = null;
       if (self::$Draining === []) {
@@ -660,6 +717,10 @@ class Connections implements WPI\Connections, Acceptor
       $probed = 0;
 
       while (self::$Draining !== [] && $probed < $limit) {
+         $Loop = Server::$Event ?? null;
+         if (($Loop instanceof Poll || $Loop instanceof Select) && $Loop->loop === false) {
+            break;
+         }
          $unacked = count(self::$Draining) + count(self::$SlowLingering);
          if ($unacked <= self::DRAINING_HIGH_WATER) {
             break;
@@ -691,8 +752,14 @@ class Connections implements WPI\Connections, Acceptor
       if (self::$drainingPressured === false && self::$drainingEvictions > 0) {
          self::evaluate();
       }
-      if (count(self::$Draining) > self::DRAINING_CAP) {
+      if (
+         self::$Draining !== []
+         && (count(self::$Draining) + count(self::$SlowLingering)) > self::DRAINING_CAP
+      ) {
          self::schedule((int) hrtime(true));
+      }
+      else if (self::$overflowTimer > 0) {
+         self::unarm();
       }
    }
    /**
@@ -711,6 +778,12 @@ class Connections implements WPI\Connections, Acceptor
       $id = spl_object_id($Connection);
       if ($pending) {
          unset(self::$Draining[$id], self::$drainingMeta[$id]);
+         if (
+            self::$overflowTimer > 0
+            && (self::$Draining === [] || (count(self::$Draining) + count(self::$SlowLingering)) <= self::DRAINING_CAP)
+         ) {
+            self::unarm();
+         }
          self::$Writing[$id] = $Connection;
          if (self::$memoryPressured === false && Server::$maxWorkerPendingBytes > 0) {
             $resident = Buffers::measure(Shares::Resident);
@@ -758,7 +831,7 @@ class Connections implements WPI\Connections, Acceptor
       if ($nowNS === 0) {
          $nowNS = (int) hrtime(true);
       }
-      if (count(self::$Draining) > self::DRAINING_CAP) {
+      if (self::$Draining !== [] && $unacked > self::DRAINING_CAP) {
          self::schedule($nowNS);
       }
       $intervalNS = $unacked > self::DRAINING_CAP
@@ -822,6 +895,12 @@ class Connections implements WPI\Connections, Acceptor
       if (self::$drainingPressured === false && self::$drainingEvictions > 0) {
          self::evaluate();
       }
+      if (
+         self::$overflowTimer > 0
+         && (self::$Draining === [] || (count(self::$Draining) + count(self::$SlowLingering)) <= self::DRAINING_CAP)
+      ) {
+         self::unarm();
+      }
    }
    /**
     * Remove a connection from `$Writing` or `$Draining`.
@@ -836,6 +915,12 @@ class Connections implements WPI\Connections, Acceptor
       }
 
       unset(self::$Draining[$id], self::$drainingMeta[$id]);
+      if (
+         self::$overflowTimer > 0
+         && (self::$Draining === [] || (count(self::$Draining) + count(self::$SlowLingering)) <= self::DRAINING_CAP)
+      ) {
+         self::unarm();
+      }
    }
    /**
     * Evict up to 4 oldest stalled deferred writers (`>= RECLAIM_MIN_AGE` s
@@ -1205,6 +1290,12 @@ class Connections implements WPI\Connections, Acceptor
             self::$Draining[$id],
             self::$drainingMeta[$id]
          );
+         if (
+            self::$overflowTimer > 0
+            && (self::$Draining === [] || (count(self::$Draining) + count(self::$SlowLingering)) <= self::DRAINING_CAP)
+         ) {
+            self::unarm();
+         }
       }
    }
    /**
@@ -1376,6 +1467,12 @@ class Connections implements WPI\Connections, Acceptor
                self::$drainingMeta[$id] = $meta;
             }
          }
+      }
+      if (
+         self::$overflowTimer > 0
+         && (self::$Draining === [] || (count(self::$Draining) + count(self::$SlowLingering)) <= self::DRAINING_CAP)
+      ) {
+         self::unarm();
       }
       self::evaluate();
 

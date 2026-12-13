@@ -1189,6 +1189,15 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    public function write (&$Socket, null|int $length = null): bool
    {
+      if (self::$relieving !== []) {
+         $oid = spl_object_id($this);
+         if (isSet(self::$relieving[$oid])) {
+            self::$relieving[$oid] = true;
+
+            return false;
+         }
+      }
+
       // !
       $Encoder = $this->Encoder ?? Server::$Encoder;
       if ($Encoder) { // @ Encode Application Data if exists
@@ -1310,6 +1319,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
+
+            return false;
          }
       }
 
@@ -1518,6 +1529,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
+
+            return false;
          }
       }
 
@@ -2000,6 +2013,15 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    protected function defer (&$Socket, #[SensitiveParameter] string $buffer): bool
    {
+      if (self::$relieving !== []) {
+         $oid = spl_object_id($this);
+         if (isSet(self::$relieving[$oid])) {
+            self::$relieving[$oid] = true;
+
+            return false;
+         }
+      }
+
       if ($buffer === '') {
          return true;
       }
@@ -2134,6 +2156,15 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    protected function queue (&$Socket, #[SensitiveParameter] string $buffer, array $uploads): bool
    {
+      if (self::$relieving !== []) {
+         $oid = spl_object_id($this);
+         if (isSet(self::$relieving[$oid])) {
+            self::$relieving[$oid] = true;
+
+            return false;
+         }
+      }
+
       $bytes = Buffers::weigh(strlen($buffer));
       $uploadBytes = $this->weigh($uploads);
       $bytes = $uploadBytes > PHP_INT_MAX - $bytes
@@ -2680,6 +2711,15 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    public function uploading ($Socket): int
    {
+      if (self::$relieving !== []) {
+         $oid = spl_object_id($this);
+         if (isSet(self::$relieving[$oid])) {
+            self::$relieving[$oid] = true;
+
+            return 0;
+         }
+      }
+
       $written = 0;
 
       while ($this->uploading !== []) {
@@ -3063,6 +3103,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
+
+            return 0;
          }
       }
 
@@ -3191,6 +3233,15 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
    public function reject (string $raw): void
    {
+      if (self::$relieving !== []) {
+         $oid = spl_object_id($this);
+         if (isSet(self::$relieving[$oid])) {
+            self::$relieving[$oid] = true;
+
+            return;
+         }
+      }
+
       // ! Mark the package as rejected so callers (Decoder_, Request::decode,
       //   Frame::parse) can return `States::Rejected` without a separate
       //   per-decoder boolean flag. Cleared at the start of each `reading()`
@@ -3258,6 +3309,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
+
+            return;
          }
       }
 
@@ -3772,9 +3825,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $mutated = false;
       try {
          $relieved = self::relieve($this->Connection);
-         $mutated = self::$relieving[$oid];
       }
       finally {
+         $mutated = self::$relieving[$oid];
          if ($prev === null) {
             unset(self::$relieving[$oid]);
          }

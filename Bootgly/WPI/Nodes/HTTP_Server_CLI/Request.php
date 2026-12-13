@@ -1522,6 +1522,9 @@ class Request
 
       $this->Session = null;
       $this->sessioned = false;
+      if (self::$ValidatedJson !== null) {
+         unset(self::$ValidatedJson[$this]);
+      }
    }
 
    /**

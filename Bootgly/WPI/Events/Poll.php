@@ -140,9 +140,10 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
    // ! Maximum synchronous client-read dispatch slice before interleaving (15 ms)
    private const int SLICE_NS = 15_000_000;
    // ! FIFO cap on newly admitted sockets given priority readiness probes per wave
-   //   (strictly > Connections::ACCEPTS so a single listener burst never wipes
-   //   already-accepted probes on sibling listeners)
-   private const int FRESH_CAP = 128;
+   //   (strictly > FRESH_BUDGET * Connections::ACCEPTS = 192 so 3 consecutive
+   //   64-connect bursts on a flooded sibling listener cannot FIFO-evict an
+   //   active multi-flight HTTPS/TLS probe before its GET flight completes)
+   private const int FRESH_CAP = 256;
    // ! Priority-dispatch allowance per freshly admitted socket inside a sliced
    //   wave (3 covers TLS ClientHello -> Finished -> first HTTP request mid-wave)
    private const int FRESH_BUDGET = 3;
@@ -3087,19 +3088,17 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          //    64-connection burst on a flooded listener can never evict ready
          //    probes from `$this->fresh` before they run. Each fresh socket keeps
          //    a bounded budget (`FRESH_BUDGET = 3`) so multi-flight HTTPS/TLS
-         //    liveness probes (`ClientHello` -> `Finished` -> `GET`) complete mid-wave.
+         //    liveness probes (`ClientHello` -> `Finished` -> `GET`) complete mid-wave;
+         //    progressing sockets rotate to the tail so they never sit at
+         //    `array_key_first($this->fresh)` ahead of new bursts, and Step 3
+         //    honors `SLICE_NS` so attacker bursts cannot starve Step 4 `accept()`.
+         $step3Start = (int) hrtime(true);
+         $step3Dispatched = 0;
          foreach ($probe as $rawFid => $FreshSocket) {
             if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
                break;
             }
             $fid = (int) $rawFid;
-            $remaining = ($this->fresh[$fid] ?? 1) - 1;
-            if ($remaining <= 0) {
-               unset($this->fresh[$fid]);
-            }
-            else {
-               $this->fresh[$fid] = $remaining;
-            }
             if (
                ($this->reads[$fid] ?? null) !== $FreshSocket
                || ($this->Fibers->awaited !== 0 && isSet($this->Fibers->awaitingReads[$fid]))
@@ -3108,16 +3107,25 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
             }
             /** @var null|Connections\Packages $FreshPackage */
             $FreshPackage = $this->reading[$fid] ?? null;
-            if ($FreshPackage !== null) {
-               $FreshPackage->reading($FreshSocket);
-               if ($wakeupPid !== getmypid()) {
-                  $Kernel->guard();
-               }
-               $FreshPackage = null;
-               if ($wakeupPid !== getmypid()) {
-                  $Kernel->guard();
-               }
-               $pidFresh = true;
+            if ($FreshPackage === null) {
+               continue;
+            }
+            $remaining = ($this->fresh[$fid] ?? 1) - 1;
+            unset($this->fresh[$fid]);
+            if ($remaining > 0) {
+               $this->fresh[$fid] = $remaining;
+            }
+            $FreshPackage->reading($FreshSocket);
+            if ($wakeupPid !== getmypid()) {
+               $Kernel->guard();
+            }
+            $FreshPackage = null;
+            if ($wakeupPid !== getmypid()) {
+               $Kernel->guard();
+            }
+            $pidFresh = true;
+            if ((++$step3Dispatched & 7) === 0 && ((int) hrtime(true) - $step3Start) >= self::SLICE_NS) {
+               break;
             }
          }
          $FreshSocket = null;
