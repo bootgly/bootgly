@@ -176,6 +176,20 @@ final class Buffers
       return true;
    }
 
+   /**
+    * Bytes currently held in the worker ledger for one `$Share`, or across
+    * transient (`Transport` + `Inbound`) shares when `$Share` is `null`.
+    */
+   public static function measure (null|Shares $Share = null): int
+   {
+      if ($Share !== null) {
+         return self::$held[$Share->value];
+      }
+
+      // :
+      return self::$held[Shares::Transport->value] + self::$held[Shares::Inbound->value];
+   }
+
    /** Cap this owner's share of a worker budget of `$budget` bytes. */
    private function limit (int $budget): int
    {

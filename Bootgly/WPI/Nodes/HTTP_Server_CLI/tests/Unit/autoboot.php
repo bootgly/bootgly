@@ -287,5 +287,9 @@ return new Suite(
       '1.140-static_hot_path_caches',
       // # 1.5.0: Multi-listener HTTP adopt(), AutoTLS, booting(), L1 plain/TLS isolation, h2c isolation and Cache scheme key
       '1.141-multi_listener_http_isolation',
+      // # 1.5.0: H-HSC-35/36/37/38 — Resilience hardening: linear multipart cursor, JSON verdict cache/fast-skip,
+      //   HTTP/2 empty-DATA flood cap, stress pressure hysteresis, and kernel SO_SNDBUF / deferred-writer reaping
+      '1.142-resilience_multipart_json_h2_empty_data',
+      '1.143-resilience_slow_read_and_pressure',
    ]
 );

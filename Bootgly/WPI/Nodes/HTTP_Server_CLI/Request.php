@@ -63,6 +63,7 @@ use function usort;
 use Closure;
 use JsonException;
 use Throwable;
+use WeakMap;
 
 use const Bootgly\WPI;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
@@ -488,12 +489,18 @@ class Request
    public string $input {
       get {
          if ($this->Body->input === null) {
-            // @ Materialize the raw input — parsing it into fields is
-            //   `receive()`'s job, which a read of the raw bytes must not pay
-            $this->Body->parse(
-               content: 'raw',
-               type: $this->Header->get('Content-Type')
-            );
+            // @ Materialize the raw input without calling `Body::parse()`'s
+            //   discarded `json_validate()` scan (H-HSC-36) — parsing into
+            //   fields is `receive()`'s job, which a read of raw bytes must not pay.
+            if ($this->Header->get('Content-Type') !== null) {
+               if ($this->Body->downloaded < $this->Body->length) {
+                  $this->Body->waiting = true;
+               }
+               else {
+                  $this->Body->waiting = false;
+                  $this->Body->input = $this->Body->raw;
+               }
+            }
             $this->Body->input ??= $this->Body->raw;
          }
          return $this->Body->input ?? '';
@@ -835,6 +842,16 @@ class Request
    #[Secret]
    private string $authToken = '';
    private bool $authTokenParsed = false;
+   /**
+    * Lazy per-request `json_validate()` verdict cache (`WeakMap<self, array{0: string, 1: bool}>`),
+    * populated ONLY for large (`> fast-skip cutoff`) JSON bodies that pass `check()`.
+    * Keeps `Request` at 37 backed properties (0 B delta on `connections-1m`), releases
+    * automatically when HTTP/2 or deferred `Request` objects leave scope, and never pins
+    * 413-rejected bodies in static worker memory (H-HSC-36).
+    *
+    * @var null|WeakMap<self, array{0: string, 1: bool}>
+    */
+   private static null|WeakMap $ValidatedJson = null;
    /** @var null|Closure(Packages, Decoder): void */
    private static null|Closure $MarkBody = null;
 
@@ -1093,6 +1110,9 @@ class Request
 
       $this->Session = null;
       $this->sessioned = false;
+      if (self::$ValidatedJson !== null) {
+         unset(self::$ValidatedJson[$this]);
+      }
 
       // @ Decode state `decode()` does not rewrite.
       $this->base = '';
@@ -1124,6 +1144,9 @@ class Request
       $this->Body->raw = '';
       $this->Body->input = null;
       $this->_fields = [];
+      if (self::$ValidatedJson !== null) {
+         unset(self::$ValidatedJson[$this]);
+      }
    }
 
    /**
@@ -1164,11 +1187,36 @@ class Request
 
       // !
       $raw = $this->Body->raw;
-      // ? Invalid JSON decodes into nothing (`input()` validates it first)
-      if (json_validate($raw) === false) {
+      $share = intdiv(Server::$maxWorkerPendingBytes, 2);
+
+      // ? Fast-skip for small JSON bodies under a normal worker budget (H-HSC-36):
+      //   PHP's worst-case JSON decode amplification peaks around ~110x per
+      //   input byte (`[[[[...0...]]]]` at depth 510: ~216 B per 2-byte `[]`,
+      //   ~66x sparse integer-key objects, ~54x `[[0],…]`). When
+      //   `200 * strlen($raw) + 2 MiB <= $share` (<= ~153 KiB at the default
+      //   64 MiB budget), any decode is mathematically guaranteed to stay far
+      //   within `$share` (~1.9x margin), sparing both `json_validate()` and PCRE.
+      if ($share >= 4_194_304 && strlen($raw) <= intdiv($share - 2_097_152, 200)) {
          return true;
       }
-      $share = intdiv(Server::$maxWorkerPendingBytes, 2);
+
+      // ? Invalid JSON decodes into nothing (`input()` validates it first);
+      //   cache the verdict per-Request in a lazy WeakMap by exact string
+      //   identity so `input()` never rescans and 413-refused payloads are
+      //   never retained in static memory.
+      $cached = self::$ValidatedJson !== null ? (self::$ValidatedJson[$this] ?? null) : null;
+      if ($cached !== null && $cached[0] === $raw) {
+         $valid = $cached[1];
+      }
+      else {
+         $valid = json_validate($raw);
+      }
+      if ($valid === false) {
+         self::$ValidatedJson ??= new WeakMap;
+         self::$ValidatedJson[$this] = [$raw, false];
+
+         return true;
+      }
 
       // ! The structure: every string emptied to `""` — but a key of up to 20
       //   digits and minus signs (escaped or not), which may be an index
@@ -1186,6 +1234,10 @@ class Request
       );
       // ? PCRE failed: refuse what cannot be priced
       if ($shape === null) {
+         if (self::$ValidatedJson !== null) {
+            unset(self::$ValidatedJson[$this]);
+         }
+
          return false;
       }
       $content = strlen($raw) - strlen($shape);
@@ -1196,6 +1248,9 @@ class Request
          preg_match('/\\{\\s*+"(?:[0-7]|\\\\u003[0-7])"/', $shape) === 0
          && self::price($shape, $content) <= $share
       ) {
+         self::$ValidatedJson ??= new WeakMap;
+         self::$ValidatedJson[$this] = [$raw, true];
+
          return true;
       }
       // ? Over the least the walk prices — a non-empty array and its 8-slot
@@ -1208,11 +1263,26 @@ class Request
       $filled = $containers - $empty;
       $least = max(216 * $filled, 72 * $filled + 16 * substr_count($shape, ','));
       if ($least > $share) {
+         if (self::$ValidatedJson !== null) {
+            unset(self::$ValidatedJson[$this]);
+         }
+
          return false;
       }
 
+      if (self::walk($shape, $content) > $share) {
+         if (self::$ValidatedJson !== null) {
+            unset(self::$ValidatedJson[$this]);
+         }
+
+         return false;
+      }
+
+      self::$ValidatedJson ??= new WeakMap;
+      self::$ValidatedJson[$this] = [$raw, true];
+
       // :
-      return self::walk($shape, $content) <= $share;
+      return true;
    }
 
    /**
@@ -1930,10 +2000,24 @@ class Request
 
       // @ JSON — strict: on parse failure, return []; never reinterpret.
       if ($contentType !== '' && stripos($contentType, 'json') !== false) {
-         // ? Invalid JSON builds nothing: a failing decode would keep what it
-         //   parsed until it unwinds, and `check()` prices valid JSON only
-         if (json_validate($input) === false) {
-            return [];
+         // ? Reuse `check()`'s verdict by exact string identity (`===`), or
+         //   skip `json_validate()` when `$input` is mathematically guaranteed
+         //   within the worker budget share (`json_decode(..., JSON_THROW_ON_ERROR)`
+         //   rejects invalid JSON cleanly with the same `[]` result, H-HSC-36).
+         $cached = self::$ValidatedJson !== null ? (self::$ValidatedJson[$this] ?? null) : null;
+         if ($cached !== null && $cached[0] === $input) {
+            if ($cached[1] === false) {
+               return [];
+            }
+         }
+         else {
+            $share = intdiv(Server::$maxWorkerPendingBytes, 2);
+            if (
+               ($share < 4_194_304 || strlen($input) > intdiv($share - 2_097_152, 200))
+               && json_validate($input) === false
+            ) {
+               return [];
+            }
          }
 
          try {
@@ -2065,18 +2149,20 @@ class Request
     */
    public function receive (null|string $key = null): array|string|null
    {
-      // @ Materialize Body->input from Body->raw (validates JSON / handles CT).
+      // @ Materialize Body->input from Body->raw without running `Body::parse()`'s
+      //   discarded `json_validate()` scan (H-HSC-36).
       //   Side-effect: $this->input property hook stops recursing once
       //   $Body->input is non-null.
-      $content_type = $this->Header->get('Content-Type');
-      $this->Body->parse(
-         content: 'raw',
-         type: $content_type
-      );
-      // ? Guarantee materialization: parse() bails on a missing/unknown
-      //   Content-Type WITHOUT setting input, and `input()` below re-reads
-      //   the `$this->input` hook — which would re-enter receive() forever.
-      //   The raw body is the input for unparsed media types.
+      if ($this->Header->get('Content-Type') !== null) {
+         if ($this->Body->downloaded < $this->Body->length) {
+            $this->Body->waiting = true;
+         }
+         else {
+            $this->Body->waiting = false;
+            $this->Body->input = $this->Body->raw;
+         }
+      }
+      // ? Guarantee materialization: raw body is the input for unparsed media types.
       $this->Body->input ??= $this->Body->raw;
 
       // @ Pure parser: returns parsed body as array (or [] for unknown CT).

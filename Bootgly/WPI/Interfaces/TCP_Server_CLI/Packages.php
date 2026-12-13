@@ -18,6 +18,7 @@ use const STREAM_SHUT_WR;
 use function array_key_exists;
 use function array_key_first;
 use function clearstatcache;
+use function count;
 use function dirname;
 use function disk_free_space;
 use function fclose;
@@ -41,6 +42,7 @@ use function microtime;
 use function min;
 use function restore_error_handler;
 use function set_error_handler;
+use function spl_object_id;
 use function stream_socket_get_name;
 use function stream_socket_shutdown;
 use function strlen;
@@ -94,6 +96,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     * per `LINGER_TIMEOUT_WINDOW` s.
     */
    private const int LARGE_WRITE_THRESHOLD = 4_096;
+   private const int KERNEL_WRITE_TRACK = 32_768;
    private const int LINGER_TIMEOUT_WINDOW = 60;
    private const int MAX_GRACEFUL_LINGER_TIMEOUTS = 4;
    /**
@@ -278,11 +281,25 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    private int $lingerQueued = -1;
    private bool $largeWrite = false;
    private int $writtenTotal = 0;
+   //   Large-write kernel `SO_SNDBUF` tracking (`Connections::$Draining`,
+   //   H-HSC-37): latched once per `>= KERNEL_WRITE_TRACK` (32 KiB) cumulative
+   //   untracked bytes written; probe snapshot lives in `Connections::$drainingMeta`
+   //   so `Connection` stays in the 1,536 B Zend MM bin (0 B delta on `connections-1m`).
+   private bool $drainingTracked = false;
+   private int $drainingMark = 0;
    //   Worker-wide tumbling window of large-write linger timeouts without peer
    //   EOF: protects unpressured slow WAN downloads while bounding sub-pressure
    //   explicit `Connection: close` slow-read floods to `MAX_GRACEFUL_LINGER_TIMEOUTS`.
    private static int $lingerTimeoutsWindow = 0;
    private static int $lingerTimeouts = 0;
+   /**
+    * Active `rescue()` re-entrancy tripwire keyed by `spl_object_id($this)`
+    * (`false` = clean, `true` = mutated re-entrantly during `Connections::relieve()`).
+    * Static so `Packages` adds zero per-connection bytes (H-HSC-37).
+    *
+    * @var array<int, bool>
+    */
+   private static array $relieving = [];
    //   No output owed: nothing queued, uploading, awaiting a write event or
    //   gathered.
    private bool $idle {
@@ -380,6 +397,12 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    private static null|Closure $Gauge = null;
    /** @var null|Closure(): bool */
    private static null|Closure $Throttle = null;
+   /** @var null|Closure(Connection, bool): void */
+   private static null|Closure $Track = null;
+   /** @var null|Closure(Connection, bool): void */
+   private static null|Closure $Untrack = null;
+   /** @var null|Closure(Connection): bool */
+   private static null|Closure $Relieve = null;
 
 
    public Connection $Connection;
@@ -1283,6 +1306,13 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    public function writing (&$Socket, null|int $length = null, #[SensitiveParameter] string $buffer = ''): bool
    {
+      if (self::$relieving !== []) {
+         $oid = spl_object_id($this);
+         if (isSet(self::$relieving[$oid])) {
+            self::$relieving[$oid] = true;
+         }
+      }
+
       if ($this->Connection->handshaking) {
          // ! EVENT_WRITE is level-triggered for an ordinary TCP socket. Keep
          //   it strictly one-shot during negotiation; read readiness remains
@@ -1308,8 +1338,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             $gather = $this->gathered;
             $this->gathered = '';
 
-            $result = $this->drain($Socket, null, $gather, strlen($gather));
-            if ($result && ($this->pendingBuffer !== '' || $this->pendingResponses !== []) && $enqueued > 0) {
+            $deferred = false;
+            $result = $this->drain($Socket, null, $gather, strlen($gather), $deferred);
+            if ($result && $deferred && $enqueued > 0) {
                $this->owedResponses += $enqueued;
             }
 
@@ -1351,8 +1382,11 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                return $this->abort($Socket);
             }
 
-            if ($sent > 0 && $this->largeWrite === false && ($this->writtenTotal += $sent) >= self::LARGE_WRITE_THRESHOLD) {
-               $this->largeWrite = true;
+            if ($sent > 0) {
+               $this->writtenTotal += $sent;
+               if ($this->largeWrite === false && $this->writtenTotal >= self::LARGE_WRITE_THRESHOLD) {
+                  $this->largeWrite = true;
+               }
             }
             $this->account($sent);
             if ($sent === strlen($gather)) {
@@ -1406,7 +1440,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          if ($sent === $available) {
             // ! Always-on: `expire()` activity signal (idle reaping).
             $this->Connection->writes++;
-            if ($this->largeWrite === false && ($this->writtenTotal += $sent) >= self::LARGE_WRITE_THRESHOLD) {
+            $this->writtenTotal += $sent;
+            if ($this->largeWrite === false && $this->writtenTotal >= self::LARGE_WRITE_THRESHOLD) {
                $this->largeWrite = true;
             }
             if (Connections::$stats) {
@@ -1419,6 +1454,12 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                $this->closeAfterDrain = false;
                $this->linger();
             }
+            else if (
+               $this->drainingTracked === false
+               && ($this->writtenTotal - $this->drainingMark) >= self::KERNEL_WRITE_TRACK
+            ) {
+               $this->monitor();
+            }
 
             // :
             return true;
@@ -1429,7 +1470,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          if ($sent > 0) {
             // ! Latch `$largeWrite` BEFORE `defer()`/`abort()` so pending-budget
             //   refusal after a multi-hundred-KiB short write never loses the latch (H-HSC-32).
-            if ($this->largeWrite === false && ($this->writtenTotal += $sent) >= self::LARGE_WRITE_THRESHOLD) {
+            $this->writtenTotal += $sent;
+            if ($this->largeWrite === false && $this->writtenTotal >= self::LARGE_WRITE_THRESHOLD) {
                $this->largeWrite = true;
             }
             // ? Short write: the unsent suffix moves to EVENT_WRITE ownership.
@@ -1453,8 +1495,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       if ($enqueued === 0 && $buffer !== '') {
          $enqueued = 1;
       }
-      $result = $this->drain($Socket, $length, $buffer, $available);
-      if ($result && ($this->pendingBuffer !== '' || $this->pendingResponses !== []) && $enqueued > 0) {
+      $deferred = false;
+      $result = $this->drain($Socket, $length, $buffer, $available, $deferred);
+      if ($result && $deferred && $enqueued > 0) {
          $this->owedResponses += $enqueued;
       }
 
@@ -1471,15 +1514,92 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    private function flush (&$Socket): bool
    {
+      if (self::$relieving !== []) {
+         $oid = spl_object_id($this);
+         if (isSet(self::$relieving[$oid])) {
+            self::$relieving[$oid] = true;
+         }
+      }
+
       $gather = $this->gathered;
       $count = $this->gatheredCount;
       $this->gathered = '';
       $this->gatheredCount = 0;
 
+      if ($this->Connection->handshaking) {
+         $this->reset($Socket);
+
+         return $this->Connection->handshake() !== false;
+      }
+
+      $available = strlen($gather);
+      if (
+         $available !== 0
+         && $this->pendingBuffer === ''
+         && $this->uploading === []
+         && $this->pendingResponses === []
+         && $this->stagedUploading === []
+         && $this->directUploadRemaining === 0
+         && ! $this->uploadAwaiting
+         && ! $this->writeRegistered
+      ) {
+         try {
+            $sent = @fwrite($Socket, $gather, $available); // @phpstan-ignore-line
+         }
+         catch (Throwable) {
+            $sent = false;
+         }
+
+         if ($sent === $available) {
+            $this->Connection->writes++;
+            $this->writtenTotal += $sent;
+            if ($this->largeWrite === false && $this->writtenTotal >= self::LARGE_WRITE_THRESHOLD) {
+               $this->largeWrite = true;
+            }
+            if (Connections::$stats) {
+               Connections::$writes++;
+               Connections::$written += $sent;
+               Connections::$sent += $sent;
+            }
+
+            if ($this->closeAfterDrain) {
+               $this->closeAfterDrain = false;
+               $this->linger();
+            }
+            else if (
+               $this->drainingTracked === false
+               && ($this->writtenTotal - $this->drainingMark) >= self::KERNEL_WRITE_TRACK
+            ) {
+               $this->monitor();
+            }
+
+            return true;
+         }
+         if ($sent === false) {
+            return $this->abort($Socket);
+         }
+         if ($sent > 0) {
+            $this->writtenTotal += $sent;
+            if ($this->largeWrite === false && $this->writtenTotal >= self::LARGE_WRITE_THRESHOLD) {
+               $this->largeWrite = true;
+            }
+            if ($this->defer($Socket, substr($gather, $sent)) === false) {
+               $this->truncated = true;
+
+               return $this->abort($Socket);
+            }
+
+            $this->owedResponses += $count > 0 ? $count : 1;
+            $this->account($sent);
+            return true;
+         }
+      }
+
       // :
-      $result = $this->writing($Socket, null, $gather);
-      if ($result && ($this->pendingBuffer !== '' || $this->pendingResponses !== []) && $count > 1) {
-         $this->owedResponses += $count - 1;
+      $deferred = false;
+      $result = $this->drain($Socket, null, $gather, $available, $deferred);
+      if ($result && $deferred && $count > 0) {
+         $this->owedResponses += $count;
       }
 
       return $result;
@@ -1499,7 +1619,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       &$Socket,
       null|int $length,
       #[SensitiveParameter] string &$buffer,
-      int $available
+      int $available,
+      bool &$deferred = false
    ): bool
    {
 
@@ -1574,12 +1695,24 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             // ! The joined string replaces the pending one in the footprint.
             $bytes = strlen($this->pendingBuffer) - $this->pendingOffset + strlen($buffer);
             $retained = $this->measure();
+            if ($retained === PHP_INT_MAX) {
+               return $this->abort($Socket);
+            }
+            $needed = $retained - Buffers::weigh(strlen($this->pendingBuffer)) + Buffers::weigh($bytes);
+            $reserved = $this->reserve($needed);
             if (
-               $retained === PHP_INT_MAX
-               || $this->reserve(
-                  $retained - Buffers::weigh(strlen($this->pendingBuffer)) + Buffers::weigh($bytes)
-               ) === false
+               $reserved === false
+               && ($needed <= $this->Buffers->retained || $needed <= max(0, Server::$maxPendingBytes))
+               && $this->rescue($Socket)
             ) {
+               $retained = $this->measure();
+               if ($retained === PHP_INT_MAX) {
+                  return $this->abort($Socket);
+               }
+               $needed = $retained - Buffers::weigh(strlen($this->pendingBuffer)) + Buffers::weigh($bytes);
+               $reserved = $this->reserve($needed);
+            }
+            if ($reserved === false) {
                return $this->abort($Socket);
             }
 
@@ -1628,6 +1761,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             $buffer = '';
 
             if ($complete === null) {
+               $deferred = true;
                $this->account($written);
                return true;
             }
@@ -1665,6 +1799,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
             $this->directUploadRemaining -= $read;
             if ($Result['deferred']) {
+               $deferred = true;
                $this->account($written);
                return true;
             }
@@ -1687,6 +1822,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                return false;
             }
             if ($this->pendingBuffer !== '') { // @phpstan-ignore-line (set by uploading())
+               $deferred = true;
                $this->account($written);
                return true;
             }
@@ -1710,6 +1846,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
       // @ Only the terminal drain drops EVENT_WRITE/deadline. File cursor and
       //   response jobs are both empty here (or close=true discarded them).
+      $wasPending = $this->pendingSince !== 0;
       $this->reset($Socket);
       $this->account($written);
 
@@ -1718,11 +1855,31 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $this->uploadClosing = false;
          $this->linger();
       }
-      else if ($this->decoded instanceof Resuming) {
-         // @ A protocol-local tail (HTTP/2 DATA) may have intentionally
-         //   stopped materializing while this writer owned the previous
-         //   bounded slice. Resume only after every transport owner drained.
-         $this->decoded->resume();
+      else {
+         if (
+            $this->drainingTracked === false
+            && (
+               ($wasPending && $this->largeWrite)
+               || ($this->writtenTotal - $this->drainingMark) >= self::KERNEL_WRITE_TRACK
+            )
+         ) {
+            $this->monitor();
+         }
+         if (
+            $this->decoded instanceof Resuming
+            && $this->idle
+            && $this->lingering === 0
+            && $this->closeAfterDrain === false
+            && (
+               isSet($this->Connection) === false // @phpstan-ignore isset.initializedProperty
+               || $this->Connection->status <= Connections::STATUS_ESTABLISHED
+            )
+         ) {
+            // @ A protocol-local tail (HTTP/2 DATA) may have intentionally
+            //   stopped materializing while this writer owned the previous
+            //   bounded slice. Resume only after every transport owner drained.
+            $this->decoded->resume();
+         }
       }
 
       return true;
@@ -1795,8 +1952,11 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
 
       $written = $sent;
-      if ($sent > 0 && $this->largeWrite === false && ($this->writtenTotal += $sent) >= self::LARGE_WRITE_THRESHOLD) {
-         $this->largeWrite = true;
+      if ($sent > 0) {
+         $this->writtenTotal += $sent;
+         if ($this->largeWrite === false && $this->writtenTotal >= self::LARGE_WRITE_THRESHOLD) {
+            $this->largeWrite = true;
+         }
       }
       if ($sent < $length) {
          $wasPending = $this->pendingSince > 0;
@@ -1854,12 +2014,24 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       // ! The joined string replaces the pending one in the footprint.
       $bytes = strlen($pending) + strlen($buffer);
       $retained = $this->measure();
+      if ($retained === PHP_INT_MAX) {
+         return false;
+      }
+      $needed = $retained - Buffers::weigh(strlen($this->pendingBuffer)) + Buffers::weigh($bytes);
+      $reserved = $this->reserve($needed);
       if (
-         $retained === PHP_INT_MAX
-         || $this->reserve(
-            $retained - Buffers::weigh(strlen($this->pendingBuffer)) + Buffers::weigh($bytes)
-         ) === false
+         $reserved === false
+         && ($needed <= $this->Buffers->retained || $needed <= max(0, Server::$maxPendingBytes))
+         && $this->rescue($Socket)
       ) {
+         $retained = $this->measure();
+         if ($retained === PHP_INT_MAX) {
+            return false;
+         }
+         $needed = $retained - Buffers::weigh(strlen($this->pendingBuffer)) + Buffers::weigh($bytes);
+         $reserved = $this->reserve($needed);
+      }
+      if ($reserved === false) {
          return false;
       }
 
@@ -1869,6 +2041,11 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $this->pendingSince = time();
          $this->pendingSinceNS = (int) hrtime(true);
          $this->pendingProgress = 0;
+         $this->drainingTracked = false;
+         $this->drainingMark = $this->writtenTotal;
+         if (isSet($this->Connection)) { // @phpstan-ignore isset.initializedProperty
+            self::track($this->Connection, true);
+         }
       }
       $fresh = $this->writeDeadlineNS === 0;
       if ($fresh) {
@@ -1963,10 +2140,25 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          ? PHP_INT_MAX
          : $bytes + $uploadBytes;
       $retained = $this->measure();
+      if ($bytes > PHP_INT_MAX - $retained) {
+         $this->abort($Socket);
+         return false;
+      }
+      $needed = $retained + $bytes;
+      $reserved = $this->reserve($needed);
       if (
-         $bytes > PHP_INT_MAX - $retained
-         || $this->reserve($retained + $bytes) === false
+         $reserved === false
+         && ($needed <= $this->Buffers->retained || $needed <= max(0, Server::$maxPendingBytes))
+         && $this->rescue($Socket)
       ) {
+         $retained = $this->measure();
+         if ($bytes > PHP_INT_MAX - $retained) {
+            $this->abort($Socket);
+            return false;
+         }
+         $reserved = $this->reserve($retained + $bytes);
+      }
+      if ($reserved === false) {
          $this->abort($Socket);
          return false;
       }
@@ -2211,6 +2403,13 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    protected function release (): void
    {
+      if (self::$relieving !== []) {
+         $oid = spl_object_id($this);
+         if (isSet(self::$relieving[$oid])) {
+            self::$relieving[$oid] = true;
+         }
+      }
+
       $this->disarm();
 
       // ! End the lingering: its deadline timer has no connection left to close.
@@ -2281,12 +2480,22 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $this->directUploadRate = 0;
       $this->directUploadRemaining = 0;
 
+      $wasPending = $this->pendingSince !== 0;
+      $wasDraining = $this->drainingTracked;
       $this->pendingBuffer = '';
       $this->pendingOffset = 0;
       $this->pendingDeadline = 0.0;
       $this->pendingSince = 0;
       $this->pendingSinceNS = 0;
       $this->pendingProgress = 0;
+      $this->drainingTracked = false;
+      $this->drainingMark = 0;
+      if ($wasPending && isSet($this->Connection)) { // @phpstan-ignore isset.initializedProperty
+         self::untrack($this->Connection, true);
+      }
+      if ($wasDraining && isSet($this->Connection)) { // @phpstan-ignore isset.initializedProperty
+         self::untrack($this->Connection, false);
+      }
       $this->writeDeadlineNS = 0;
       $this->owedResponses = 0;
       $this->pendingResponses = [];
@@ -2317,8 +2526,16 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    protected function reset (&$Socket): void
    {
+      if (self::$relieving !== []) {
+         $oid = spl_object_id($this);
+         if (isSet(self::$relieving[$oid])) {
+            self::$relieving[$oid] = true;
+         }
+      }
+
       $this->disarm();
 
+      $wasPending = $this->pendingSince !== 0;
       $this->pendingBuffer = '';
       $this->pendingOffset = 0;
       $this->pendingDeadline = 0.0;
@@ -2327,6 +2544,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $this->pendingProgress = 0;
       $this->writeDeadlineNS = 0;
       $this->owedResponses = 0;
+      if ($wasPending && isSet($this->Connection)) { // @phpstan-ignore isset.initializedProperty
+         self::untrack($this->Connection, true);
+      }
       // @ A queued response or receive carry may remain after a write reset.
       //   Reconcile to the exact persistent footprint instead of zeroing the
       //   token blindly.
@@ -2839,6 +3059,13 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    public function upload (&$Socket, &$Handler, int $rate, int $length): int
    {
+      if (self::$relieving !== []) {
+         $oid = spl_object_id($this);
+         if (isSet(self::$relieving[$oid])) {
+            self::$relieving[$oid] = true;
+         }
+      }
+
       // ? Responses still gathered precede the upload on the wire
       if ($this->gathered !== '' && $this->flush($Socket) === false) {
          return 0;
@@ -2867,6 +3094,15 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $this->directUploadHandler = $Handler;
          $this->directUploadRate = $rate;
          $this->directUploadRemaining = $remaining;
+      }
+      else if (
+         $Result['deferred'] === false
+         && $this->drainingTracked === false
+         && $this->pendingBuffer === ''
+         && $this->lingering === 0
+         && ($this->writtenTotal - $this->drainingMark) >= self::KERNEL_WRITE_TRACK
+      ) {
+         $this->monitor();
       }
 
       return $Result['written'];
@@ -3018,6 +3254,13 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    public function finish (): void
    {
+      if (self::$relieving !== []) {
+         $oid = spl_object_id($this);
+         if (isSet(self::$relieving[$oid])) {
+            self::$relieving[$oid] = true;
+         }
+      }
+
       // ? Already closed — an abort, or a write that completed a pending close
       if ($this->Connection->status > Connections::STATUS_ESTABLISHED) {
          return;
@@ -3111,6 +3354,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
 
       // @ Bounded in bytes and in time: a slow sender cannot hold the slot.
+      $this->drainingTracked = false;
+      $this->drainingMark = $this->writtenTotal;
       $this->lingering = self::LINGER_BUDGET;
       $this->lingeringSinceNS = (int) hrtime(true);
       $this->lingerQueued = $queued;
@@ -3453,5 +3698,120 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       );
 
       return (self::$Throttle)();
+   }
+   /** Register this connection in `Connections::$Draining` after >= 32 KiB untracked writes (H-HSC-37). */
+   private function monitor (): void
+   {
+      if (
+         isSet($this->Connection) === false // @phpstan-ignore isset.initializedProperty
+         || $this->Connection->status > Connections::STATUS_ESTABLISHED
+      ) {
+         return;
+      }
+
+      $this->drainingTracked = true;
+      $this->drainingMark = $this->writtenTotal;
+
+      self::track($this->Connection, false);
+   }
+   /** Register `$Connection` in `Connections::$Writing` or `Connections::$Draining`. */
+   private static function track (Connection $Connection, bool $pending): void
+   {
+      self::$Track ??= Closure::bind(
+         static function (Connection $Connection, bool $pending): void {
+            Connections::track($Connection, $pending);
+         },
+         null,
+         Connections::class
+      );
+
+      (self::$Track)($Connection, $pending);
+   }
+   /** Remove `$Connection` from `Connections::$Writing` or `Connections::$Draining`. */
+   private static function untrack (Connection $Connection, bool $pending): void
+   {
+      self::$Untrack ??= Closure::bind(
+         static function (Connection $Connection, bool $pending): void {
+            Connections::untrack($Connection, $pending);
+         },
+         null,
+         Connections::class
+      );
+
+      (self::$Untrack)($Connection, $pending);
+   }
+   /**
+    * Reclaim worker pending-byte budget via `Connections::relieve()` while
+    * failing closed if any re-entrant victim teardown callback mutated this
+    * writer's state, closed/lingered the connection, or spliced wire order.
+    *
+    * @param mixed $Socket
+    */
+   private function rescue (mixed $Socket): bool
+   {
+      if (isSet($this->Connection) === false) { // @phpstan-ignore isset.initializedProperty
+         return false;
+      }
+
+      $writesBefore = $this->Connection->writes;
+      $pendingBefore = $this->pendingBuffer;
+      $offsetBefore = $this->pendingOffset;
+      $sinceBefore = $this->pendingSince;
+      $sinceNSBefore = $this->pendingSinceNS;
+      $registeredBefore = $this->writeRegistered;
+      $closingBefore = $this->closeAfterDrain;
+      $responsesBefore = count($this->pendingResponses);
+      $uploadingBefore = count($this->uploading);
+      $stagedBefore = count($this->stagedUploading);
+      $directBefore = $this->directUploadRemaining;
+      $owedBefore = $this->owedResponses;
+
+      $oid = spl_object_id($this);
+      $prev = self::$relieving[$oid] ?? null;
+      self::$relieving[$oid] = false;
+      $mutated = false;
+      try {
+         $relieved = self::relieve($this->Connection);
+         $mutated = self::$relieving[$oid];
+      }
+      finally {
+         if ($prev === null) {
+            unset(self::$relieving[$oid]);
+         }
+         else {
+            self::$relieving[$oid] = $prev || $mutated; // @phpstan-ignore booleanOr.rightAlwaysFalse
+         }
+      }
+
+      if ($relieved === false || $mutated) { // @phpstan-ignore booleanOr.rightAlwaysFalse
+         return false;
+      }
+
+      return $this->Connection->status <= Connections::STATUS_ESTABLISHED
+         && $this->lingering === 0
+         && is_resource($Socket)
+         && $this->Connection->writes === $writesBefore
+         && $this->pendingBuffer === $pendingBefore
+         && $this->pendingOffset === $offsetBefore
+         && $this->pendingSince === $sinceBefore
+         && $this->pendingSinceNS === $sinceNSBefore
+         && $this->writeRegistered === $registeredBefore
+         && $this->closeAfterDrain === $closingBefore
+         && count($this->pendingResponses) === $responsesBefore
+         && count($this->uploading) === $uploadingBefore
+         && count($this->stagedUploading) === $stagedBefore
+         && $this->directUploadRemaining === $directBefore
+         && $this->owedResponses === $owedBefore;
+   }
+   /** Evict stalled deferred writers via `Connections::relieve()` when `Buffers::reserve()` fails. */
+   private static function relieve (Connection $Connection): bool
+   {
+      self::$Relieve ??= Closure::bind(
+         static fn (Connection $Connection): bool => Connections::relieve($Connection),
+         null,
+         Connections::class
+      );
+
+      return (self::$Relieve)($Connection);
    }
 }

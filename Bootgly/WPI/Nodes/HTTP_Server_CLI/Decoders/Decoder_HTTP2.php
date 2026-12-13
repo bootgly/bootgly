@@ -159,6 +159,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    // @ Per-header-block CONTINUATION frame count cap (bounds empty 9-byte
    //   CONTINUATION floods whose payload adds zero bytes to `$fragments`).
    private const int MAX_CONTINUATIONS = 64;
+   // @ Fixed wall-second window ceiling (`CONTROL_WINDOW`) for zero-payload
+   //   DATA frames without `END_STREAM` (CVE-2019-9518 empty-frame flood; H-HSC-38).
+   private const int MAX_EMPTY_DATA = 32;
 
    // * Config
    /** @var int Advertised + enforced SETTINGS_MAX_CONCURRENT_STREAMS */
@@ -309,6 +312,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    private bool $drainFailed;
    private int $controlWindow;
    private int $controlCount;
+   private int $emptyWindow;
+   private int $emptyCount;
    private int $continuations;
    // # Zero-copy pipeline cursor aliases (`TCP_Packages::$pipelineOffset` / `$pipelineDepth`, H-HSC-27)
    private static bool $bound = false;
@@ -408,6 +413,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $this->drainFailed = false;
       $this->controlWindow = 0;
       $this->controlCount = 0;
+      $this->emptyWindow = 0;
+      $this->emptyCount = 0;
       $this->continuations = 0;
    }
 
@@ -676,6 +683,19 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                            $this->mark($Package, $now, idle: false);
                         }
                      }
+                  }
+               }
+               else if (($flags & HTTP2::FLAG_END_STREAM) === 0) {
+                  // ? CVE-2019-9518 (H-HSC-38): bound zero-payload DATA frames
+                  //   without END_STREAM inside `CONTROL_WINDOW` (zero extra
+                  //   branches on GET or non-empty DATA).
+                  $now = time();
+                  if ($now - $this->emptyWindow >= self::CONTROL_WINDOW) {
+                     $this->emptyWindow = $now;
+                     $this->emptyCount = 0;
+                  }
+                  if (++$this->emptyCount > self::MAX_EMPTY_DATA) {
+                     return $this->fail($Package, Errors::EnhanceYourCalm, 'too many empty DATA frames');
                   }
                }
 

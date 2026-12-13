@@ -35,5 +35,6 @@ return new Suite(
       '1.16-poll_fiber_lifecycle',
       '1.17-poll_teardown_and_wrappers',
       '1.18-poll_async_signals',
+      '1.19-poll_wave_fairness',
    ]
 );

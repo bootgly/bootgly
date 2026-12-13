@@ -49,6 +49,7 @@ use function strpos;
 use function strspn;
 use function strtolower;
 use function substr;
+use function substr_compare;
 use function substr_count;
 use function time;
 use function trim;
@@ -123,13 +124,9 @@ class Decoder_Downloading extends Decoders implements Disconnecting
     */
    private const string UNRESERVED =
       'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.- ';
-   /** @var array<int,int> */
-   private const array BLOCKS = [
-      8, 16, 24, 32, 40, 48, 56, 64,
-      80, 96, 112, 128, 160, 192, 224, 256,
-      320, 384, 448, 512, 640, 768, 896, 1024,
-      1280, 1536, 1792, 2048, 2560, 3072,
-   ];
+   /** Plain field-name octets `urlencode()` leaves byte-for-byte identical (no space, no `[`). */
+   private const string PLAIN_NAME =
+      'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-';
 
    // * Data
    private string $boundary;
@@ -230,6 +227,9 @@ class Decoder_Downloading extends Decoders implements Disconnecting
       . "\x7F";
    /** `OWS` — optional whitespace around field values and parameter delimiters. */
    private const string OWS = " \t";
+   /** Prefix and forbidden octets for the single-line `Content-Disposition: form-data; name="..."` fast path. */
+   private const string FAST_DISPOSITION_PREFIX = 'Content-Disposition: form-data; name="';
+   private const string FAST_NAME_FORBIDDEN = '"\\' . self::CTL;
 
 
    public function init (string $boundary): void
@@ -333,23 +333,34 @@ class Decoder_Downloading extends Decoders implements Disconnecting
       // ! zend_string is its 24-byte header plus the payload and a NUL, and
       //   the chunk's own bookkeeping rides along — which is what pushes a
       //   request sitting just under a boundary into the next class.
-      $needed = $bytes + 25 + 32;
+      $needed = $bytes + 57;
+
+      // ?: O(1) exact match for `ZEND_MM_BINS` (`self::BLOCKS`) without a loop.
+      if ($needed <= 64) {
+         return 64;
+      }
+      if ($needed <= 128) {
+         return ($needed + 15) & ~15;
+      }
+      if ($needed <= 256) {
+         return ($needed + 31) & ~31;
+      }
+      if ($needed <= 512) {
+         return ($needed + 63) & ~63;
+      }
+      if ($needed <= 1024) {
+         return ($needed + 127) & ~127;
+      }
+      if ($needed <= 2048) {
+         return ($needed + 255) & ~255;
+      }
+      if ($needed <= 3072) {
+         return ($needed + 511) & ~511;
+      }
 
       // ? Above the largest bin the allocator serves whole pages — and a
       //   string needing more than half a 2 MiB chunk takes the whole chunk.
-      if ($needed > self::BLOCKS[29]) {
-         return max((intdiv($needed, 4096) + 1) * 4096, Buffers::weigh($bytes));
-      }
-
-      // @@ Otherwise the smallest size class that fits
-      foreach (self::BLOCKS as $size) {
-         if ($needed <= $size) {
-            return $size;
-         }
-      }
-
-      // :
-      return self::BLOCKS[29];
+      return max((intdiv($needed, 4096) + 1) * 4096, Buffers::weigh($bytes));
    }
 
    /**
@@ -487,17 +498,25 @@ class Decoder_Downloading extends Decoders implements Disconnecting
    private static function locate (
       string $data,
       string $boundary,
-      bool $anchored
+      bool $anchored,
+      int $offset = 0
    ): int|false
    {
-      if ($anchored && str_starts_with($data, $boundary)) {
-         return 0;
+      if (
+         $anchored
+         && (
+            $offset === 0
+               ? str_starts_with($data, $boundary)
+               : substr_compare($data, $boundary, $offset, strlen($boundary)) === 0
+         )
+      ) {
+         return $offset;
       }
 
       // ? Frame has already excluded CR/LF from the boundary value. Searching
       //   the anchored needle once in C skips every inline preamble occurrence
       //   without an attacker-amplifiable PHP loop.
-      $position = strpos($data, "\r\n" . $boundary);
+      $position = strpos($data, "\r\n{$boundary}", $offset);
 
       return $position === false ? false : $position + 2;
    }
@@ -659,6 +678,24 @@ class Decoder_Downloading extends Decoders implements Disconnecting
     */
    private static function parse (string $block): null|array
    {
+      // ? RFC-exact fast path for the single-line `Content-Disposition: form-data; name="..."`
+      //   header block (no escapes, no CTLs/newlines, no extra params, non-empty name).
+      $blockLen = strlen($block);
+      if (
+         $blockLen > 39
+         && $block[$blockLen - 1] === '"'
+         && str_starts_with($block, self::FAST_DISPOSITION_PREFIX)
+      ) {
+         $nameLen = $blockLen - 39;
+         if (strcspn($block, self::FAST_NAME_FORBIDDEN, 38, $nameLen) === $nameLen) {
+            return [
+               'name' => substr($block, 38, $nameLen),
+               'filename' => null,
+               'type' => '',
+            ];
+         }
+      }
+
       // !
       $disposition = null;
       $type = null;
@@ -970,38 +1007,44 @@ class Decoder_Downloading extends Decoders implements Disconnecting
          $data = '';
       }
 
+      // ! Hoist boundary invariants and scan `$data` in-place via an `$offset`
+      //   cursor instead of slicing `$data = substr($data, ...)` per part
+      //   (eliminates O(n^2) buffer copying on multi-part floods, H-HSC-35).
+      $dashBoundary = $this->boundary;
+      $dashBoundaryLen = strlen($dashBoundary);
+      $crlfBoundary = "\r\n{$dashBoundary}";
+      $crlfBoundaryLen = $dashBoundaryLen + 2;
+      $dataLength = strlen($data);
+      $offset = 0;
+
       // @@ Process data through state machine
-      while ($data !== '') {
+      while ($offset < $dataLength) {
          switch ($this->state) {
             case self::STATE_BOUNDARY_START:
-               $boundary = $this->boundary;
-               $boundaryLen = strlen($boundary);
-               $dataLength = strlen($data);
-
                // @ The first boundary may follow a preamble, but only at the
                //   beginning of a multipart line.
                $pos = self::locate(
                   $data,
-                  $boundary,
-                  $this->tailAnchored
+                  $dashBoundary,
+                  $this->tailAnchored,
+                  $offset
                );
                if ($pos === false) {
                   // ! Discard the already-scanned multipart preamble. Only a
                   //   boundary-sized suffix can participate in a boundary
                   //   split across the next transport read.
-                  $tailLength = $boundaryLen + 2;
-                  if ($dataLength > $tailLength) {
+                  $tailLength = $dashBoundaryLen + 2;
+                  if (($dataLength - $offset) > $tailLength) {
                      $this->tailBuffer = substr($data, -$tailLength);
                      $this->tailAnchored = false;
                   }
                   else {
-                     $this->tailBuffer = $data;
+                     $this->tailBuffer = $offset === 0 ? $data : substr($data, $offset);
                   }
-                  $data = null;
-                  break;
+                  break 2;
                }
 
-               $afterBoundary = $pos + $boundaryLen;
+               $afterBoundary = $pos + $dashBoundaryLen;
                $delimiter = self::classify(
                   $data,
                   $afterBoundary,
@@ -1014,8 +1057,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                //   lines; rejection is both cheaper and safer than recovery.
                if ($delimiter === self::DELIMITER_INVALID) {
                   $reject("HTTP/1.1 400 Bad Request\r\n\r\n");
-                  $data = '';
-                  break;
+                  break 2;
                }
                if ($delimiter === self::DELIMITER_INCOMPLETE) {
                   // @ Retain a canonical candidate, never the discarded
@@ -1027,49 +1069,78 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                      $dataLength
                   );
                   $this->tailAnchored = true;
-                  $data = null;
-                  break;
+                  break 2;
                }
                if ($delimiter === self::DELIMITER_CLOSED) {
                   // @ Retain ownership until every declared body byte arrives;
                   //   later bytes are the allowed multipart epilogue.
                   $this->parsed = true;
-                  $data = '';
-                  break;
+                  break 2;
                }
 
                $this->state = self::STATE_PART_HEADER;
                $this->headerBuffer = '';
-
-               $data = substr($data, $delimiter);
+               $offset = $delimiter;
                break;
 
             case self::STATE_PART_HEADER:
-               $this->headerBuffer .= $data;
+               $maxHead = Server\Request::$maxMultipartHeaderSize;
+               // @ Search for end of headers (\r\n\r\n) in-place when starting a
+               //   fresh part header (avoids copying the remaining buffer tail).
+               if ($this->headerBuffer === '') {
+                  $headerEnd = strpos($data, "\r\n\r\n", $offset);
+                  if ($headerEnd === false) {
+                     if (($dataLength - $offset) > $maxHead + 3) {
+                        $reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
+                        break 2;
+                     }
 
-               // @ Search for end of headers (\r\n\r\n)
-               $headerEnd = strpos($this->headerBuffer, "\r\n\r\n");
-               if ($headerEnd === false) {
-                  if (strlen($this->headerBuffer) > Server\Request::$maxMultipartHeaderSize) {
-                     $reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
-                     $data = '';
-                     break;
+                     // @ Need more data
+                     $this->headerBuffer = $offset === 0 ? $data : substr($data, $offset);
+                     break 2;
                   }
 
-                  // @ Need more data
-                  $data = null;
-                  break;
-               }
-               if ($headerEnd > Server\Request::$maxMultipartHeaderSize) {
-                  $reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
-                  $data = '';
-                  break;
-               }
+                  $headerLen = $headerEnd - $offset;
+                  if ($headerLen > $maxHead) {
+                     $reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
+                     break 2;
+                  }
 
-               // @ Extract headers
-               $headersRaw = substr($this->headerBuffer, 0, $headerEnd);
-               $remainder = substr($this->headerBuffer, $headerEnd + 4);
-               $this->headerBuffer = '';
+                  $headersRaw = substr($data, $offset, $headerLen);
+                  $offset = $headerEnd + 4;
+               }
+               else {
+                  $prevLen = strlen($this->headerBuffer);
+                  if ($prevLen > $maxHead + 3) {
+                     $reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
+                     break 2;
+                  }
+
+                  // @ Bounded slice: take at most what can finish a legal header.
+                  $take = min($dataLength - $offset, $maxHead + 4 - $prevLen);
+                  $this->headerBuffer .= ($offset === 0 && $take === $dataLength)
+                     ? $data
+                     : substr($data, $offset, $take);
+
+                  $headerEnd = strpos($this->headerBuffer, "\r\n\r\n");
+                  if ($headerEnd === false) {
+                     if (strlen($this->headerBuffer) > $maxHead + 3) {
+                        $reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
+                        break 2;
+                     }
+
+                     // @ Need more data
+                     break 2;
+                  }
+                  if ($headerEnd > $maxHead) {
+                     $reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
+                     break 2;
+                  }
+
+                  $headersRaw = substr($this->headerBuffer, 0, $headerEnd);
+                  $this->headerBuffer = '';
+                  $offset += ($headerEnd + 4) - $prevLen;
+               }
 
                // @ Parse the part's header block by its grammar (RFC 7578 §4.2)
                $part = self::parse($headersRaw);
@@ -1078,8 +1149,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                //   any temp file exists for it
                if ($part === null) {
                   $reject("HTTP/1.1 400 Bad Request\r\n\r\n");
-                  $data = '';
-                  break;
+                  break 2;
                }
 
                $uploadKey = false;
@@ -1138,8 +1208,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                if ($isFile) {
                   if ($this->filesCount >= Server\Request::$maxMultipartFiles) {
                      $reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
-                     $data = '';
-                     break;
+                     break 2;
                   }
                   $this->filesCount++;
 
@@ -1149,8 +1218,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                      || substr_count($uploadKey, '[') > $this->nesting
                   ) {
                      $reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
-                     $data = '';
-                     break;
+                     break 2;
                   }
 
                   // ? Price the record BEFORE retaining it: the key, the
@@ -1189,8 +1257,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                   $projected = $this->measure() + $growth;
                   if ($this->Bodies->reserve($projected, $projected) === false) {
                      $reject("HTTP/1.1 503 Service Unavailable\r\n\r\n");
-                     $data = '';
-                     break;
+                     break 2;
                   }
 
                   // @ Only after the complete record fits may this request
@@ -1288,8 +1355,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                   }
                   if ($this->charge() === false) {
                      $reject("HTTP/1.1 503 Service Unavailable\r\n\r\n");
-                     $data = '';
-                     break;
+                     break 2;
                   }
 
                   $this->state = self::STATE_PART_BODY_FILE;
@@ -1300,8 +1366,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                else {
                   if ($this->fieldsCount >= Server\Request::$maxMultipartFields) {
                      $reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
-                     $data = '';
-                     break;
+                     break 2;
                   }
                   $this->fieldsCount++;
 
@@ -1313,8 +1378,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                      || substr_count($fieldName, '[') > $this->nesting
                   ) {
                      $reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
-                     $data = '';
-                     break;
+                     break 2;
                   }
 
                   $this->currentFieldName = $fieldName;
@@ -1323,19 +1387,14 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                   $this->state = self::STATE_PART_BODY_FIELD;
                }
 
-               $data = $remainder;
                break;
 
             case self::STATE_PART_BODY_FILE:
-               $boundary = "\r\n" . $this->boundary;
-               $boundaryLen = strlen($boundary);
-               $dataLength = strlen($data);
-
                // @ Search for boundary in data
-               $pos = strpos($data, $boundary);
+               $pos = strpos($data, $crlfBoundary, $offset);
 
                if ($pos !== false) {
-                  $afterBoundary = $pos + $boundaryLen;
+                  $afterBoundary = $pos + $crlfBoundaryLen;
                   $delimiter = self::classify(
                      $data,
                      $afterBoundary,
@@ -1347,14 +1406,13 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                   //   suffix proves that this is a delimiter.
                   if ($delimiter === self::DELIMITER_INVALID) {
                      $reject("HTTP/1.1 400 Bad Request\r\n\r\n");
-                     $data = '';
-                     break;
+                     break 2;
                   }
                   if ($delimiter === self::DELIMITER_INCOMPLETE) {
                      // @ The prefix is certainly file data. Stream it now,
                      //   retain only the candidate, and keep the handle open.
-                     if ($pos > 0) {
-                        $this->write(substr($data, 0, $pos));
+                     if ($pos > $offset) {
+                        $this->write(substr($data, $offset, $pos - $offset));
                      }
                      $this->tailBuffer = self::retain(
                         $data,
@@ -1362,59 +1420,49 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                         $afterBoundary,
                         $dataLength
                      );
-                     $data = null;
-                     break;
+                     break 2;
                   }
 
                   // @ Valid boundary: only now write the final file bytes and
                   //   transfer the current part out of its open state.
-                  if ($pos > 0) {
-                     $this->write(substr($data, 0, $pos));
+                  if ($pos > $offset) {
+                     $this->write(substr($data, $offset, $pos - $offset));
                   }
                   $this->close();
 
                   if ($delimiter === self::DELIMITER_CLOSED) {
                      $this->parsed = true;
-                     $data = '';
-                     break;
+                     break 2;
                   }
 
                   $this->state = self::STATE_PART_HEADER;
                   $this->headerBuffer = '';
-
-                  $data = substr($data, $delimiter);
+                  $offset = $delimiter;
                   break;
                }
 
                // @ Boundary not found: write data except tail buffer to file
                // @ Keep enough bytes for boundary detection across chunks
-               $safeLen = $dataLength - $boundaryLen - 2;
+               $avail = $dataLength - $offset;
+               $safeLen = $avail - $crlfBoundaryLen - 2;
 
                if ($safeLen > 0) {
-                  $safeData = substr($data, 0, $safeLen);
-
-                  $this->write($safeData);
-
-                  $this->tailBuffer = substr($data, $safeLen);
+                  $this->write(substr($data, $offset, $safeLen));
+                  $this->tailBuffer = substr($data, $offset + $safeLen);
                }
                else {
                   // @ Not enough data to write safely, keep all in tail buffer
-                  $this->tailBuffer = $data;
+                  $this->tailBuffer = $offset === 0 ? $data : substr($data, $offset);
                }
 
-               $data = null;
-               break;
+               break 2;
 
             case self::STATE_PART_BODY_FIELD:
-               $boundary = "\r\n" . $this->boundary;
-               $boundaryLen = strlen($boundary);
-               $dataLength = strlen($data);
-
                // @ Search for boundary in data
-               $pos = strpos($data, $boundary);
+               $pos = strpos($data, $crlfBoundary, $offset);
 
                if ($pos !== false) {
-                  $afterBoundary = $pos + $boundaryLen;
+                  $afterBoundary = $pos + $crlfBoundaryLen;
                   $delimiter = self::classify(
                      $data,
                      $afterBoundary,
@@ -1426,18 +1474,16 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                   //   arbitrary suffix must never manufacture the next part.
                   if ($delimiter === self::DELIMITER_INVALID) {
                      $reject("HTTP/1.1 400 Bad Request\r\n\r\n");
-                     $data = '';
-                     break;
+                     break 2;
                   }
                   if ($delimiter === self::DELIMITER_INCOMPLETE) {
                      // @ The prefix is certainly field data. Retain only the
                      //   candidate and remain in this field-body state.
                      if (
-                        $pos > 0
-                        && $appendField(substr($data, 0, $pos)) === false
+                        $pos > $offset
+                        && $appendField(substr($data, $offset, $pos - $offset)) === false
                      ) {
-                        $data = '';
-                        break;
+                        break 2;
                      }
                      $this->tailBuffer = self::retain(
                         $data,
@@ -1445,17 +1491,28 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                         $afterBoundary,
                         $dataLength
                      );
-                     $data = null;
-                     break;
+                     break 2;
                   }
 
-                  // @ Boundary found: accumulate everything before boundary
-                  if (
-                     $pos > 0
-                     && $appendField(substr($data, 0, $pos)) === false
+                  // @ Boundary found: fast-path complete single-slice text fields
+                  //   (`$this->fieldBuffer === ''`) to avoid `$appendField` + triple
+                  //   `measure()`/`reserve()` and `urlencode()` on plain names (H-HSC-35).
+                  $valLen = $pos - $offset;
+                  $singleSlice = $this->fieldBuffer === '';
+                  if ($singleSlice) {
+                     if (
+                        $valLen > Server\Request::$maxMultipartFieldSize
+                        || $this->fieldsSize + $valLen > Server\Request::$maxBodySize
+                     ) {
+                        $reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
+                        break 2;
+                     }
+                  }
+                  else if (
+                     $valLen > 0
+                     && $appendField(substr($data, $offset, $valLen)) === false
                   ) {
-                     $data = '';
-                     break;
+                     break 2;
                   }
 
                   // @ Store field value
@@ -1464,34 +1521,35 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                      // @ Preserve parse_str() field-name shaping without
                      //   URL-encoding the potentially large value itself.
                      $index = count($this->fields);
+                     $nameLen = strlen($fieldName);
+                     $plain = strspn($fieldName, self::PLAIN_NAME) === $nameLen;
+                     if ($plain) {
+                        $keys = self::block($nameLen);
+                        $nodes = 1;
+                        $expanded = $nameLen;
+                     }
+                     else {
+                        $keys = self::weigh($fieldName);
+                        $nodes = 1 + substr_count($fieldName, '[');
+                        $expanded = self::expand($fieldName);
+                     }
 
                      // ? Price this completion BEFORE producing any of it —
                      //   `urlencode()` itself allocates, so its output is
-                     //   bounded at 3x rather than measured. Covers the
-                     //   encoded entry, the value's block, every name
-                     //   component `parse_str()` will decode back, and the
-                     //   nodes it will materialize.
-                     $keys = self::weigh($fieldName);
-                     $nodes = 1 + substr_count($fieldName, '[');
-                     // ! `measure()` already owns the OLD aggregate. Two more
-                     //   strings can coexist with it at the append peak: the
-                     //   temporary encoded entry and the FULL new aggregate
-                     //   destination. Zend may move a uniquely referenced
-                     //   string while extending it, so subtracting the old
-                     //   block assumes an in-place realloc that is not
-                     //   guaranteed.
+                     //   bounded at 3x for non-plain names. Covers the encoded
+                     //   entry, the value's block, every name component
+                     //   `parse_str()` will decode back, and the nodes it makes.
                      $held = strlen($this->fieldsEncoded);
-                     $digits = strlen((string) $index);
-                     $entry = self::expand($fieldName)
-                        + 2
-                        + $digits;
-                     // ! php_url_encode() allocates its 3x worst case first,
-                     //   then shrinks plain-name output. The final aggregate
-                     //   uses `$entry`; its temporary must use the raw 3x cap.
-                     $temporary = (3 * strlen($fieldName)) + 2 + $digits;
+                     $digits = $index < 10
+                        ? 1
+                        : ($index < 100 ? 2 : ($index < 1000 ? 3 : strlen((string) $index)));
+                     $entry = $expanded + 2 + $digits;
+                     $temporary = ($plain ? $nameLen : (3 * $nameLen)) + 2 + $digits;
+                     $finalValLen = $singleSlice ? $valLen : strlen($this->fieldBuffer);
+                     $valBlock = self::block($finalValLen);
                      $growth = self::block($temporary)
                         + self::block($held + $entry)
-                        + self::block(strlen($this->fieldBuffer))
+                        + $valBlock
                         + $keys
                         + ($nodes * self::NODE_OVERHEAD)
                         // ! Appending can replace the packed-array storage.
@@ -1503,22 +1561,21 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                      $projected = $this->measure() + $growth;
                      if ($this->Bodies->reserve($projected, $projected) === false) {
                         $reject("HTTP/1.1 503 Service Unavailable\r\n\r\n");
-                        $data = '';
-                        break;
+                        break 2;
                      }
 
-                     $this->fields[] = $this->fieldBuffer;
-                     $this->fieldsBlocks += self::block(strlen($this->fieldBuffer));
-                     $this->fieldsEncoded .= urlencode($fieldName) . '=' . $index . '&';
+                     if ($singleSlice) {
+                        $this->fields[] = $valLen > 0 ? substr($data, $offset, $valLen) : '';
+                        $this->fieldsSize += $valLen;
+                     }
+                     else {
+                        $this->fields[] = $this->fieldBuffer;
+                     }
+                     $this->fieldsBlocks += $valBlock;
+                     $encodedName = $plain ? $fieldName : urlencode($fieldName);
+                     $this->fieldsEncoded .= "{$encodedName}={$index}&";
                      $this->nodes += $nodes;
                      $this->keysBlocks += $keys;
-
-                     // ! Settle the estimate to what is actually held now.
-                     if ($this->charge() === false) {
-                        $reject("HTTP/1.1 503 Service Unavailable\r\n\r\n");
-                        $data = '';
-                        break;
-                     }
                   }
 
                   $this->fieldBuffer = '';
@@ -1526,53 +1583,40 @@ class Decoder_Downloading extends Decoders implements Disconnecting
 
                   if ($delimiter === self::DELIMITER_CLOSED) {
                      $this->parsed = true;
-                     $data = '';
-                     break;
+                     break 2;
                   }
 
                   $this->state = self::STATE_PART_HEADER;
                   $this->headerBuffer = '';
-
-                  $data = substr($data, $delimiter);
+                  $offset = $delimiter;
                   break;
                }
 
                // @ Boundary not found: accumulate data except tail buffer
-               $safeLen = $dataLength - $boundaryLen - 2;
+               $avail = $dataLength - $offset;
+               $safeLen = $avail - $crlfBoundaryLen - 2;
 
                if ($safeLen > 0) {
-                  if ($appendField(substr($data, 0, $safeLen)) === false) {
-                     $data = '';
-                     break;
+                  if ($appendField(substr($data, $offset, $safeLen)) === false) {
+                     break 2;
                   }
-                  $this->tailBuffer = substr($data, $safeLen);
+                  $this->tailBuffer = substr($data, $offset + $safeLen);
                }
                else {
-                  $this->tailBuffer = $data;
+                  $this->tailBuffer = $offset === 0 ? $data : substr($data, $offset);
                }
 
-               $data = null;
-               break;
-         }
-
-         if ($Package->rejected) {
-            $Package->consumed = 0;
-            return States::Rejected;
-         }
-
-         // @ If data is null, we need more data (save remainder in tail buffer)
-         if ($data === null) {
-            break;
+               break 2;
          }
       }
-
-      // @ Update Body metadata
-      $Body->downloaded = $this->downloaded;
 
       if ($Package->rejected) {
          $Package->consumed = 0;
          return States::Rejected;
       }
+
+      // @ Update Body metadata
+      $Body->downloaded = $this->downloaded;
 
       // @ Check if all data received
       if ($Body->length !== null && $this->downloaded >= $Body->length) {
