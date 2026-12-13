@@ -987,6 +987,19 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     */
    protected function loading (): void
    {
+      // ? Self-contained Modes::Test suites (HTTP/2, ACME, Metrics, …) wire
+      //   their own RequestReceived handler and production Encoder_ before
+      //   start(): skip booting the index-based E2E test harness so Encoder_ is
+      //   preserved and tests/E2E/*.Test.php is never loaded (avoiding static
+      //   Upgrade/state leaks across persistent parallel workers).
+      if (
+         $this->Mode === Modes::Test
+         && (self::$Encoder instanceof Encoder_Testing) === false
+         && isSet(SAPI::$Handler)
+      ) {
+         return;
+      }
+
       if (self::$Application) {
          self::$Application::boot(
             $this->Mode === Modes::Test

@@ -16,7 +16,14 @@ use const BOOTGLY_TTY;
 use const BOOTGLY_VERSION;
 use const BOOTGLY_WORKING_DIR;
 use const DIRECTORY_SEPARATOR;
+use const E_COMPILE_ERROR;
+use const E_CORE_ERROR;
+use const E_ERROR;
+use const E_PARSE;
+use const E_RECOVERABLE_ERROR;
+use const E_USER_ERROR;
 use const FILTER_VALIDATE_BOOL;
+use const JSON_INVALID_UTF8_SUBSTITUTE;
 use const JSON_THROW_ON_ERROR;
 use const JSON_UNESCAPED_SLASHES;
 use const PHP_BINARY;
@@ -28,6 +35,8 @@ use const STDERR;
 use const STDIN;
 use const STDOUT;
 use const STR_PAD_LEFT;
+use const STREAM_SERVER_BIND;
+use const STREAM_SERVER_LISTEN;
 use function array_filter;
 use function array_intersect_key;
 use function array_key_last;
@@ -41,6 +50,7 @@ use function basename;
 use function bin2hex;
 use function chmod;
 use function chr;
+use function clearstatcache;
 use function cli_get_process_title;
 use function cli_set_process_title;
 use function constant;
@@ -84,6 +94,7 @@ use function is_string;
 use function is_writable;
 use function json_decode;
 use function json_encode;
+use function lstat;
 use function ltrim;
 use function max;
 use function mb_strlen;
@@ -98,6 +109,7 @@ use function pcntl_exec;
 use function pcntl_signal;
 use function pcntl_signal_get_handler;
 use function pcntl_sigprocmask;
+use function posix_getppid;
 use function posix_kill;
 use function posix_setpgid;
 use function preg_match;
@@ -124,17 +136,22 @@ use function str_replace;
 use function str_starts_with;
 use function stream_get_meta_data;
 use function stream_isatty;
+use function stream_set_timeout;
+use function stream_socket_accept;
+use function stream_socket_server;
 use function strlen;
 use function strpos;
 use function strtolower;
 use function substr;
 use function substr_count;
 use function trim;
+use function umask;
 use function unlink;
 use Closure;
 use InvalidArgumentException;
 use LogicException;
 use RuntimeException;
+use SensitiveParameter;
 use stdClass;
 use Throwable;
 
@@ -277,6 +294,10 @@ class TestCommand extends Command
    private int $failures = 0;
    /** Whether the coverage step passed — a failed gate or measurement fails the run */
    private bool $gated = true;
+   /** Whether durations persistence succeeded — tracked apart from coverage gate */
+   private bool $persisted = true;
+   /** POSIX signal number (`SIGINT`/`SIGTERM`) that interrupted a parallel pool */
+   private int $interrupted = 0;
    /** Set once the sweep reached its own end — an abrupt end leaves it false */
    private bool $completed = false;
    /** True when this process runs as an internal parallel worker subprocess */
@@ -341,10 +362,17 @@ class TestCommand extends Command
          $settings = ['-d', 'zend.assertions=1', '-d', 'bootgly.assertions=1'];
          foreach (self::SETTINGS as $setting) {
             $value = ini_get($setting);
-            if ($value !== false && ($value !== '' || str_starts_with($setting, 'opcache.') === false)) {
-               $settings[] = '-d';
-               $settings[] = "{$setting}={$value}";
+            if ($value === false) {
+               continue;
             }
+            // ! PHP's ini_get() returns "" for boolean Off/false/no — normalize
+            //   opcache.* directives to '0' so `-d opcache.enable_cli=Off` and
+            //   `-d opcache.jit=Off` survive re-exec instead of falling back to php.ini
+            $forwarded = ($value === '' && str_starts_with($setting, 'opcache.'))
+               ? '0'
+               : $value;
+            $settings[] = '-d';
+            $settings[] = "{$setting}={$forwarded}";
          }
 
          // @ Replace this process when the platform allows it...
@@ -367,23 +395,56 @@ class TestCommand extends Command
          exit($code);
       }
 
+      // ! Worker detection — parallel worker subprocesses spawned by `Workers`
+      //   skip agent auto-detection, generation increment, temporary sweeps,
+      //   and human banners. Immediately clear the worker markers from the
+      //   process environment so suites that spawn nested `bootgly test`
+      //   children (coverage probes, harness/verdict tests) NEVER inherit
+      //   worker mode and block on control IO.
+      $workerSocket = getenv('BOOTGLY_TEST_WORKER_SOCKET');
+      $workerToken = getenv('BOOTGLY_TEST_WORKER');
+      $workerMode = getenv('BOOTGLY_TEST_WORKER_MODE');
+      $workerCoverage = getenv('BOOTGLY_TEST_WORKER_COVERAGE');
+      $this->worker = (is_string($workerSocket) && $workerSocket !== '')
+         || (is_string($workerToken) && $workerToken !== '');
+      if ($this->worker) {
+         putenv('BOOTGLY_TEST_WORKER_SOCKET');
+         putenv('BOOTGLY_TEST_WORKER');
+         putenv('BOOTGLY_TEST_WORKER_MODE');
+         putenv('BOOTGLY_TEST_WORKER_COVERAGE');
+         unset(
+            $_ENV['BOOTGLY_TEST_WORKER_SOCKET'],
+            $_ENV['BOOTGLY_TEST_WORKER'],
+            $_ENV['BOOTGLY_TEST_WORKER_MODE'],
+            $_ENV['BOOTGLY_TEST_WORKER_COVERAGE'],
+            $_SERVER['BOOTGLY_TEST_WORKER_SOCKET'],
+            $_SERVER['BOOTGLY_TEST_WORKER'],
+            $_SERVER['BOOTGLY_TEST_WORKER_MODE'],
+            $_SERVER['BOOTGLY_TEST_WORKER_COVERAGE']
+         );
+      }
+
       // ? A suite may re-exec `bootgly test` to get a process of its own (the
       //   E2E pattern). Nothing in that child stops it from re-entering the
       //   same suite — same working directory, same scope, same index — so
       //   the generation travels in the environment and the chain is refused
       //   here. A runaway re-exec is a fork bomb, not a test failure.
-      $generation = (int) getenv('BOOTGLY_TEST_DEPTH');
-      if ($generation >= self::GENERATIONS) {
-         fwrite(
-            STDERR,
-            '[test] refusing to nest deeper: ' . self::GENERATIONS
-            . ' generations of `bootgly test` are already running — a suite is re-executing'
-            . ' the runner in a loop.' . PHP_EOL
-         );
+      //   Internal parallel workers keep the coordinator's generation depth so
+      //   pool dispatch does not consume a nesting slot.
+      if ($this->worker === false) {
+         $generation = (int) getenv('BOOTGLY_TEST_DEPTH');
+         if ($generation >= self::GENERATIONS) {
+            fwrite(
+               STDERR,
+               '[test] refusing to nest deeper: ' . self::GENERATIONS
+               . ' generations of `bootgly test` are already running — a suite is re-executing'
+               . ' the runner in a loop.' . PHP_EOL
+            );
 
-         return false;
+            return false;
+         }
+         putenv('BOOTGLY_TEST_DEPTH=' . ($generation + 1));
       }
-      putenv('BOOTGLY_TEST_DEPTH=' . ($generation + 1));
 
       // ! Socket teardown
       // Suites that drive a live server keep TLS sessions open by design (the
@@ -414,33 +475,6 @@ class TestCommand extends Command
                }
             }
          });
-      }
-
-      // ! Worker detection — parallel worker subprocesses spawned by `Workers`
-      //   skip agent auto-detection, temporary sweeps, and human banners.
-      //   Immediately clear the worker markers from the process environment so
-      //   suites that spawn nested `bootgly test` children (coverage probes,
-      //   harness/verdict tests) NEVER inherit worker mode and block on control IO.
-      $workerToken = getenv('BOOTGLY_TEST_WORKER');
-      $workerMode = getenv('BOOTGLY_TEST_WORKER_MODE');
-      $workerCoverage = getenv('BOOTGLY_TEST_WORKER_COVERAGE');
-      $workerFd = getenv('BOOTGLY_TEST_WORKER_FD');
-      $this->worker = is_string($workerToken) && $workerToken !== '';
-      if ($this->worker) {
-         putenv('BOOTGLY_TEST_WORKER');
-         putenv('BOOTGLY_TEST_WORKER_MODE');
-         putenv('BOOTGLY_TEST_WORKER_COVERAGE');
-         putenv('BOOTGLY_TEST_WORKER_FD');
-         unset(
-            $_ENV['BOOTGLY_TEST_WORKER'],
-            $_ENV['BOOTGLY_TEST_WORKER_MODE'],
-            $_ENV['BOOTGLY_TEST_WORKER_COVERAGE'],
-            $_ENV['BOOTGLY_TEST_WORKER_FD'],
-            $_SERVER['BOOTGLY_TEST_WORKER'],
-            $_SERVER['BOOTGLY_TEST_WORKER_MODE'],
-            $_SERVER['BOOTGLY_TEST_WORKER_COVERAGE'],
-            $_SERVER['BOOTGLY_TEST_WORKER_FD']
-         );
       }
 
       // ! Agent detection
@@ -506,6 +540,20 @@ class TestCommand extends Command
             $this->tally($Suite, $this->suite, $this->title);
          }
 
+         // ? Interrupted by SIGINT/SIGTERM during parallel pool execution:
+         //   report signal termination honestly and preserve exit(128 + signal)
+         if ($this->interrupted !== 0) {
+            if (Results::$enabled === false) {
+               $tally = $Suites === null
+                  ? 'no suite ran'
+                  : "{$Suites->total} suites: {$failed} failed,"
+                     . " {$Suites->skipped} skipped, {$Suites->passed} passed";
+               fwrite(STDERR, "[test] INTERRUPTED — {$tally} (signal {$this->interrupted})" . PHP_EOL);
+            }
+
+            return;
+         }
+
          // ! A verdict on STDERR — immune to stdout draining, to Display
          //   muting and to a stdout buffer the process never got to flush, so
          //   a redirected run is never silent. Agents read the JSON document
@@ -523,10 +571,13 @@ class TestCommand extends Command
                if ($this->gated === false) {
                   $tally .= ', coverage failed';
                }
+               if ($this->persisted === false) {
+                  $tally .= ', durations failed';
+               }
                // ? A sweep that ended early because a case failed is FAILED, not
                //   incomplete — exit-on-failure is a deliberate end, not a hijack.
                $verdict = match (true) {
-                  $failed > 0, $this->gated === false => 'FAILED',
+                  $failed > 0, $this->gated === false, $this->persisted === false => 'FAILED',
                   $this->completed === false => 'INCOMPLETE',
                   default => 'PASSED',
                };
@@ -755,6 +806,7 @@ class TestCommand extends Command
       // ? Platform checkouts (bootgly-web / bootgly-console developing
       //   themselves) are consumer contexts whose working registry IS the
       //   platform registry — the kit contract below must not swallow them
+      $workerCwd = null;
       $checkout = Workspaces::detect() === Workspaces::Platform;
       if ($registry === null && BOOTGLY_ROOT_DIR !== BOOTGLY_WORKING_DIR && $checkout === true) {
          $registry = BOOTGLY_WORKING_DIR . 'tests/' . BOOTSTRAP_FILENAME;
@@ -796,6 +848,7 @@ class TestCommand extends Command
 
          if ($situation === '') {
             // # Every registered project, one merged run
+            $workerCwd = BOOTGLY_WORKING_DIR . 'projects';
             [$Suites, $executed, $missing, $broken] = $this->merge($paths);
             Tests::$registry = '';
             $scope = 'projects/';
@@ -843,6 +896,7 @@ class TestCommand extends Command
          }
          else {
             // # One project
+            $workerCwd = BOOTGLY_WORKING_DIR . "projects/{$situation}";
             $file = BOOTGLY_WORKING_DIR . "projects/{$situation}/tests/" . BOOTSTRAP_FILENAME;
             if (is_file($file) === false) {
                fwrite(
@@ -917,7 +971,7 @@ class TestCommand extends Command
             [$shardPart, $shardTotal] = Scheduler::parse($shardOption);
          }
          catch (InvalidArgumentException $Exception) {
-            fwrite(STDERR, "[test] {$Exception->getMessage()}" . PHP_EOL);
+            fwrite(STDERR, '[test] ' . $this->clean($Exception->getMessage()) . PHP_EOL);
 
             return false;
          }
@@ -949,18 +1003,24 @@ class TestCommand extends Command
             return false;
          }
          $durationsInPath = trim($durationsInOption);
+         if (str_contains($durationsInPath, "\0")) {
+            fwrite(STDERR, '[test] --durations-in path is invalid.' . PHP_EOL);
+
+            return false;
+         }
          if (is_file($durationsInPath)) {
             try {
                $HistoricalDurations = Durations::read($durationsInPath);
             }
             catch (RuntimeException $Exception) {
-               fwrite(STDERR, "[test] {$Exception->getMessage()}" . PHP_EOL);
+               fwrite(STDERR, '[test] ' . $this->clean($Exception->getMessage()) . PHP_EOL);
 
                return false;
             }
          }
          else {
-            fwrite(STDERR, "[test] --durations-in file not found, continuing without timing hints: '{$durationsInPath}'" . PHP_EOL);
+            $cleanPath = $this->clean($durationsInPath);
+            fwrite(STDERR, "[test] --durations-in file not found, continuing without timing hints: '{$cleanPath}'" . PHP_EOL);
          }
       }
 
@@ -973,8 +1033,15 @@ class TestCommand extends Command
             return false;
          }
          $durationsOut = trim($durationsOutOption);
-         if (is_link($durationsOut) || is_dir(dirname($durationsOut)) === false || is_writable(dirname($durationsOut)) === false) {
-            fwrite(STDERR, "[test] --durations-out path is not writable: '{$durationsOut}'" . PHP_EOL);
+         if (
+            str_contains($durationsOut, "\0")
+            || is_link($durationsOut)
+            || is_dir($durationsOut)
+            || is_dir(dirname($durationsOut)) === false
+            || is_writable(dirname($durationsOut)) === false
+         ) {
+            $cleanPath = $this->clean($durationsOut);
+            fwrite(STDERR, "[test] --durations-out path is not writable: '{$cleanPath}'" . PHP_EOL);
 
             return false;
          }
@@ -990,8 +1057,15 @@ class TestCommand extends Command
             return false;
          }
          $coverageExport = trim($coverageExportOption);
-         if (is_link($coverageExport) || is_dir(dirname($coverageExport)) === false || is_writable(dirname($coverageExport)) === false) {
-            fwrite(STDERR, "[test] --coverage-export path is not writable: '{$coverageExport}'" . PHP_EOL);
+         if (
+            str_contains($coverageExport, "\0")
+            || is_link($coverageExport)
+            || is_dir($coverageExport)
+            || is_dir(dirname($coverageExport)) === false
+            || is_writable(dirname($coverageExport)) === false
+         ) {
+            $cleanPath = $this->clean($coverageExport);
+            fwrite(STDERR, "[test] --coverage-export path is not writable: '{$cleanPath}'" . PHP_EOL);
 
             return false;
          }
@@ -1014,7 +1088,7 @@ class TestCommand extends Command
             $coverageMergeFiles = Snapshot::resolve($coverageMergeOption);
          }
          catch (RuntimeException $Exception) {
-            fwrite(STDERR, "[test] {$Exception->getMessage()}" . PHP_EOL);
+            fwrite(STDERR, '[test] ' . $this->clean($Exception->getMessage()) . PHP_EOL);
 
             return false;
          }
@@ -1076,15 +1150,34 @@ class TestCommand extends Command
 
             return false;
          }
-         // ? A stream destination (php://stderr) has no directory: its write
-         //   is checked when the report is written
-         if (
-            $destination !== null
-            && ($destination === '' || (str_contains($destination, '://') === false && is_dir(dirname($destination)) === false))
-         ) {
-            fwrite(STDERR, "[test] --coverage-report path has no directory to write to: '{$destination}'" . PHP_EOL);
+         // ? Only explicit stdio PHP streams bypass filesystem destination checks;
+         //   any other URI scheme (`file://`, `php://filter/...`) is rejected
+         //   upfront so all file writes go through symlink refusal and persist()
+         if ($destination !== null) {
+            $cleanDestination = $this->clean($destination);
+            $isStdio = in_array(strtolower($destination), ['php://stdout', 'php://stderr', 'php://output'], true);
+            if ($isStdio === false) {
+               if ($destination === '' || str_contains($destination, "\0")) {
+                  fwrite(STDERR, "[test] --coverage-report path has no directory to write to: '{$cleanDestination}'" . PHP_EOL);
 
-            return false;
+                  return false;
+               }
+               if (str_contains($destination, '://')) {
+                  fwrite(STDERR, "[test] --coverage-report only allows php://stdout, php://stderr, php://output or a local file path: '{$cleanDestination}'" . PHP_EOL);
+
+                  return false;
+               }
+               if (is_dir(dirname($destination)) === false) {
+                  fwrite(STDERR, "[test] --coverage-report path has no directory to write to: '{$cleanDestination}'" . PHP_EOL);
+
+                  return false;
+               }
+               if (is_link($destination)) {
+                  fwrite(STDERR, "[test] --coverage-report refuses to overwrite a symlink: '{$cleanDestination}'" . PHP_EOL);
+
+                  return false;
+               }
+            }
          }
       }
 
@@ -1092,7 +1185,7 @@ class TestCommand extends Command
       if ($coveragePath !== null) {
          $directory = is_string($coveragePath) ? realpath($coveragePath) : false;
          if ($directory === false || is_dir($directory) === false) {
-            $given = is_string($coveragePath) ? $coveragePath : '';
+            $given = $this->clean(is_string($coveragePath) ? $coveragePath : '');
             fwrite(STDERR, "[test] --coverage-path is not a directory: '{$given}'" . PHP_EOL);
 
             return false;
@@ -1108,7 +1201,7 @@ class TestCommand extends Command
             $coverageChanges = $Changes->fetch();
          }
          catch (InvalidArgumentException | RuntimeException $Exception) {
-            fwrite(STDERR, "[test] {$Exception->getMessage()}" . PHP_EOL);
+            fwrite(STDERR, '[test] ' . $this->clean($Exception->getMessage()) . PHP_EOL);
 
             return false;
          }
@@ -1125,7 +1218,7 @@ class TestCommand extends Command
             $Merged = Snapshot::merge($Snapshots, BOOTGLY_WORKING_DIR);
          }
          catch (InvalidArgumentException | RuntimeException $Exception) {
-            fwrite(STDERR, "[test] Coverage merge: {$Exception->getMessage()}" . PHP_EOL);
+            fwrite(STDERR, '[test] Coverage merge: ' . $this->clean($Exception->getMessage()) . PHP_EOL);
 
             return false;
          }
@@ -1284,7 +1377,7 @@ class TestCommand extends Command
       $Suites->sweeping = $this->sweeping;
       Tests::$scope = $scope;
 
-      // @ Internal parallel worker loop — executes suites assigned over stdin
+      // @ Internal parallel worker loop — executes suites assigned over control channel
       if ($this->worker) {
          $previousExit = Suite::$exitOnFailure;
          $previousQuiet = Suite::$quiet;
@@ -1297,11 +1390,10 @@ class TestCommand extends Command
 
          try {
             $this->work(
-               (string) $workerToken,
                $Suites,
                $Coverage,
                is_string($workerCoverage) ? $workerCoverage : '',
-               is_string($workerFd) ? $workerFd : ''
+               is_string($workerSocket) ? $workerSocket : ''
             );
          }
          finally {
@@ -1359,8 +1451,13 @@ class TestCommand extends Command
             coverageDriver: $coverageDriver,
             coverageNativeMode: $coverageNativeMode,
             options: $options,
-            MeasuredDurations: $MeasuredDurations
+            MeasuredDurations: $MeasuredDurations,
+            workerCwd: $workerCwd
          );
+         if ($this->interrupted !== 0) {
+            $this->completed = true;
+            exit(128 + $this->interrupted);
+         }
          $Suites->summarize();
       }
       else {
@@ -1416,8 +1513,16 @@ class TestCommand extends Command
                $MeasuredDurations->write($durationsOut);
             }
             catch (RuntimeException $Exception) {
-               $gated = false;
-               fwrite(STDERR, "[test] {$Exception->getMessage()}" . PHP_EOL);
+               $this->persisted = false;
+               $message = $this->clean($Exception->getMessage());
+               fwrite(STDERR, "[test] {$message}" . PHP_EOL);
+               Results::record(
+                  suite: '(durations)',
+                  case: 0,
+                  file: $durationsOut,
+                  status: 'failed',
+                  message: $Exception->getMessage()
+               );
             }
          }
       }
@@ -1431,7 +1536,7 @@ class TestCommand extends Command
             else if ($parallelCoverageErrors !== []) {
                $gated = false;
                foreach ($parallelCoverageErrors as $error) {
-                  fwrite(STDERR, "[test] Coverage: {$error}" . PHP_EOL);
+                  fwrite(STDERR, '[test] Coverage: ' . $this->clean($error) . PHP_EOL);
                }
                Results::$coverage = ['gate' => 'failed', 'failures' => $parallelCoverageErrors];
             }
@@ -1448,7 +1553,7 @@ class TestCommand extends Command
                   coverageChanges: $coverageChanges,
                   Gate: $Gate,
                   Snapshot: $MergedSnapshot
-               ) && $gated;
+               );
             }
             else if ($plan === []) {
                // ? An empty shard (e.g. --shard=5/5 with 3 suites) produces an empty snapshot
@@ -1465,7 +1570,7 @@ class TestCommand extends Command
                   coverageChanges: $coverageChanges,
                   Gate: $Gate,
                   Snapshot: $Empty
-               ) && $gated;
+               );
             }
             else {
                $gated = false;
@@ -1475,6 +1580,16 @@ class TestCommand extends Command
             }
          }
          else {
+            // ? Serial empty shard (e.g. --shard=200/200): stop the driver without
+            //   compiling runner/vendor bootstrap hits so serial and parallel match
+            $SerialSnapshot = null;
+            if ($plan === []) {
+               if ($Coverage->Driver->running) {
+                  $Coverage->Driver->stop();
+               }
+               $SerialSnapshot = new Snapshot(driver: Snapshot::identify($Coverage->Driver), base: BOOTGLY_WORKING_DIR);
+            }
+
             $gated = $this->cover(
                Coverage: $Coverage,
                Suites: $Suites,
@@ -1486,8 +1601,8 @@ class TestCommand extends Command
                coverageRange: $coverageRange,
                coverageChanges: $coverageChanges,
                Gate: $Gate,
-               Snapshot: null
-            ) && $gated;
+               Snapshot: $SerialSnapshot
+            );
          }
 
          // * Metadata
@@ -1504,18 +1619,17 @@ class TestCommand extends Command
       $this->completed = true;
 
       // :
-      return $Suites->failed === 0 && $this->failures === 0 && $gated;
+      return $Suites->failed === 0 && $this->failures === 0 && $gated && $this->persisted;
    }
 
    /**
-    * Execute the persistent parallel worker command loop over its control stream.
+    * Execute the persistent parallel worker command loop over its control channel.
     */
    private function work (
-      string $token,
       Suites $Suites,
       null|Coverage $Coverage,
       string $coverageFile = '',
-      string $controlFd = ''
+      string $controlSocket = ''
    ): void
    {
       // ! Own process group so the coordinator can cleanly reap any forked E2E
@@ -1524,14 +1638,10 @@ class TestCommand extends Command
          @posix_setpgid(0, 0);
       }
 
-      $Control = STDIN;
-      $closeControl = false;
-      if ($controlFd !== '' && preg_match('/\A[3-9][0-9]*\z/', $controlFd) === 1) {
-         $Opened = @fopen("php://fd/{$controlFd}", 'rb');
-         if (is_resource($Opened)) {
-            $Control = $Opened;
-            $closeControl = true;
-         }
+      // ! Establish a non-empty baseline process title on Linux so TestCommand::test()
+      //   can restore it after the first server suite overrides the title
+      if (function_exists('cli_set_process_title')) {
+         @cli_set_process_title('bootgly test (worker)');
       }
 
       $workerOwner = getmypid();
@@ -1545,7 +1655,8 @@ class TestCommand extends Command
          }
 
          $Suite = $this->Suite;
-         if ($Suite !== null && $this->tallied === false) {
+         $suiteFailed = $Suite instanceof Suite && $Suite->failed > 0;
+         if ($suiteFailed && $this->tallied === false) {
             $quiet = $this->view === 'heatmap';
             $this->replay($Suite, $this->segments, $quiet, $this->Level);
             Display::$segments = $this->segments;
@@ -1559,18 +1670,37 @@ class TestCommand extends Command
 
          $elapsedMs = round((microtime(true) - $inflight['started']) * 1000.0, 2);
          $cases = array_slice(Results::$cases, $inflight['casesBefore']);
-         $hasFailure = false;
-         foreach ($cases as $entry) {
-            if ($entry['status'] === 'failed') {
-               $hasFailure = true;
-               break;
+         $hasFailure = $suiteFailed;
+         if ($hasFailure === false) {
+            foreach ($cases as $entry) {
+               if ($entry['status'] === 'failed') {
+                  $hasFailure = true;
+                  break;
+               }
             }
          }
-         if ($hasFailure === false) {
+         $failures = [];
+         $crashed = false;
+         // ! Only suppress crash synthesis on a legitimate --fail-fast exit after
+         //   an assertion failure; in sweeping mode (or when no prior failure was
+         //   recorded) an abrupt mid-suite exit or fatal error is always a crash.
+         if ($hasFailure === false || $this->sweeping === true) {
+            $crashed = true;
+            if ($this->view === 'heatmap' && $Suite instanceof Suite && $Suite->failures !== []) {
+               foreach ($Suite->failures as $prior) {
+                  $failures[] = $prior;
+               }
+            }
             $fatal = error_get_last();
-            $message = is_array($fatal)
+            $isFatal = is_array($fatal) && in_array(
+               $fatal['type'],
+               [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR, E_RECOVERABLE_ERROR],
+               true
+            );
+            $message = $isFatal
                ? "Worker terminated with fatal error in {$fatal['file']}:{$fatal['line']}: {$fatal['message']}"
                : "Worker process exited abruptly while running {$inflight['directory']}.";
+            $failures[] = "(suite): {$message}";
             $cases[] = [
                'suite' => $inflight['directory'],
                'case' => 0,
@@ -1592,109 +1722,190 @@ class TestCommand extends Command
             'elapsed_ms' => $elapsedMs,
             'cases' => $cases,
             'aborted' => true,
+            'crashed' => $crashed,
+            'tallied' => $this->tallied,
+            'failures' => $failures,
          ];
-         $encoded = json_encode($payload, JSON_UNESCAPED_SLASHES);
+         $encoded = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
          if (is_string($encoded)) {
-            $temporary = "{$inflight['file']}.tmp";
-            if (@file_put_contents($temporary, $encoded) !== false) {
-               @chmod($temporary, 0o600);
-               @rename($temporary, $inflight['file']);
-            }
+            $this->persist($inflight['file'], $encoded);
          }
          @fflush(STDOUT);
       });
 
-      // @@ Read commands (`RUN <index> <nonce> <resultFile>` or `QUIT`)
-      try {
-         while (($line = fgets($Control)) !== false) {
-            $line = trim($line);
-            if ($line === '') {
-               continue;
+      // @@ Read commands (`RUN <token> <index> <nonce> <resultFile>` or `QUIT`)
+      //   On POSIX, bind and unlink a per-dispatch Unix domain socket inside
+      //   the 0700 slot directory and close BOTH server and client handles
+      //   BEFORE executing the suite so zero control FDs leak to child processes.
+      $parentPid = function_exists('posix_getppid') ? posix_getppid() : 0;
+      while (true) {
+         if ($controlSocket !== '') {
+            @unlink($controlSocket);
+            $previousMask = umask(0o077);
+            try {
+               $errno = 0;
+               $errstr = '';
+               $Server = @stream_socket_server(
+                  "unix://{$controlSocket}",
+                  $errno,
+                  $errstr,
+                  STREAM_SERVER_BIND | STREAM_SERVER_LISTEN
+               );
             }
-            if ($line === 'QUIT') {
+            finally {
+               umask($previousMask);
+            }
+            if (is_resource($Server) === false) {
                break;
             }
+            @chmod($controlSocket, 0o600);
 
-            $parts = explode(' ', $line, 4);
-            if ($parts[0] !== 'RUN' || count($parts) !== 4) {
-               continue;
-            }
-
-            $suiteIndex = (int) $parts[1];
-            $nonce = $parts[2];
-            $resultFile = $parts[3];
-            $suiteDir = $Suites->directories[$suiteIndex - 1] ?? '';
-
-            $casesBefore = count(Results::$cases);
-            $assertionsBefore = Assertions::$count;
-            $started = microtime(true);
-            $this->failures = 0;
-
-            $inflight = [
-               'index' => $suiteIndex,
-               'directory' => $suiteDir,
-               'file' => $resultFile,
-               'started' => $started,
-               'casesBefore' => $casesBefore,
-               'assertionsBefore' => $assertionsBefore,
-            ];
-
-            $Suite = null;
-            $failed = false;
+            $line = false;
+            $timedOut = false;
             try {
-               $Suite = $this->test($suiteDir, 0, $suiteIndex);
-               if ($Suite->failed > 0) {
-                  $failed = true;
+               $Client = false;
+               while ($Client === false) {
+                  $Client = @stream_socket_accept($Server, 1.0);
+                  if (
+                     $Client === false
+                     && $parentPid > 1
+                     && posix_getppid() !== $parentPid
+                  ) {
+                     break;
+                  }
+               }
+               if (is_resource($Client)) {
+                  @stream_set_timeout($Client, 5);
+                  $line = fgets($Client);
+                  if ($line === false) {
+                     $meta = @stream_get_meta_data($Client);
+                     $timedOut = $meta['timed_out'];
+                  }
+                  @fclose($Client);
                }
             }
-            catch (Throwable $Throwable) {
-               $this->record($Throwable, $suiteDir);
+            finally {
+               @fclose($Server);
+               @unlink($controlSocket);
+            }
+            if ($line === false) {
+               if ($timedOut && ($parentPid <= 1 || posix_getppid() === $parentPid)) {
+                  continue;
+               }
+               break;
+            }
+         }
+         else {
+            $line = fgets(STDIN);
+            if ($line === false) {
+               break;
+            }
+         }
+
+         $line = trim($line);
+         if ($line === '') {
+            continue;
+         }
+         if ($line === 'QUIT') {
+            break;
+         }
+
+         $parts = explode(' ', $line, 5);
+         if ($parts[0] !== 'RUN' || count($parts) !== 5) {
+            continue;
+         }
+
+         $runToken = $parts[1];
+         $suiteIndex = (int) $parts[2];
+         $nonce = $parts[3];
+         $resultFile = $parts[4];
+         if ($suiteIndex < 1 || isset($Suites->directories[$suiteIndex - 1]) === false) {
+            continue;
+         }
+         if (
+            $controlSocket !== ''
+            && (
+               dirname($resultFile) !== dirname($controlSocket)
+               || preg_match('/\Asuite-[0-9]+-[0-9a-f]+\.json\z/', basename($resultFile)) !== 1
+            )
+         ) {
+            continue;
+         }
+         $suiteDir = $Suites->directories[$suiteIndex - 1];
+
+         $casesBefore = count(Results::$cases);
+         $assertionsBefore = Assertions::$count;
+         $started = microtime(true);
+         $this->failures = 0;
+
+         $inflight = [
+            'index' => $suiteIndex,
+            'directory' => $suiteDir,
+            'file' => $resultFile,
+            'started' => $started,
+            'casesBefore' => $casesBefore,
+            'assertionsBefore' => $assertionsBefore,
+         ];
+
+         $Suite = null;
+         $failed = false;
+         $thrown = null;
+         try {
+            $Suite = $this->test($suiteDir, 0, $suiteIndex);
+            if ($Suite->failed > 0) {
                $failed = true;
             }
+         }
+         catch (Throwable $Throwable) {
+            $this->record($Throwable, $suiteDir);
+            $failed = true;
+            $origin = $Throwable::class;
+            $thrown = "{$origin}: {$Throwable->getMessage()} in {$Throwable->getFile()}:{$Throwable->getLine()}";
+         }
 
-            $elapsedMs = round((microtime(true) - $started) * 1000.0, 2);
-            $payload = [
-               'index' => $suiteIndex,
-               'directory' => $suiteDir,
-               'failed' => $failed,
-               'passed' => $Suite instanceof Suite ? $Suite->passed : 0,
-               'skipped' => $Suite instanceof Suite ? $Suite->skipped : 0,
-               'failed_cases' => $Suite instanceof Suite ? $Suite->failed : 1,
-               'assertions' => Assertions::$count - $assertionsBefore,
-               'elapsed_ms' => $elapsedMs,
-               'cases' => array_slice(Results::$cases, $casesBefore),
-            ];
+         $Resolved = $Suite ?? $this->Suite;
+         $elapsedMs = round((microtime(true) - $started) * 1000.0, 2);
+         $payload = [
+            'index' => $suiteIndex,
+            'directory' => $suiteDir,
+            'failed' => $failed,
+            'passed' => $Resolved instanceof Suite ? $Resolved->passed : 0,
+            'skipped' => $Resolved instanceof Suite ? $Resolved->skipped : 0,
+            'failed_cases' => $Resolved instanceof Suite ? max($failed ? 1 : 0, $Resolved->failed) : 1,
+            'assertions' => Assertions::$count - $assertionsBefore,
+            'elapsed_ms' => $elapsedMs,
+            'cases' => array_slice(Results::$cases, $casesBefore),
+            'tallied' => $this->tallied,
+         ];
+         if ($thrown !== null && ($Resolved === null || $this->view === 'heatmap')) {
+            $payload['crashed'] = true;
+            $payload['thrown'] = true;
+            $payload['failures'] = ["(suite): {$thrown}"];
+         }
 
-            $encoded = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
-            $temporary = "{$resultFile}.tmp";
-            @file_put_contents($temporary, $encoded);
-            @chmod($temporary, 0o600);
-            @rename($temporary, $resultFile);
+         $encoded = json_encode(
+            $payload,
+            JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR
+         );
+         $this->persist($resultFile, $encoded);
 
-            $inflight = null;
+         $inflight = null;
 
-            // @ Release cyclic graphs and leaked socket streams between suites so
-            //   a later suite's forked child never inherits dead TLS sockets
-            //   (which trigger SIGPIPE in PHP's shutdown stream destructor after
-            //   ext-pcntl restores default signal dispositions) and worker heap
-            //   stays bounded across long PCOV runs.
-            gc_collect_cycles();
-            foreach (get_resources('stream') as $Stream) {
-               $metadata = @stream_get_meta_data($Stream);
-               if (str_contains($metadata['stream_type'], 'socket')) {
-                  @fclose($Stream);
-               }
+         // @ Release cyclic graphs and leaked socket streams between suites so
+         //   a later suite's forked child never inherits dead TLS sockets
+         //   (which trigger SIGPIPE in PHP's shutdown stream destructor after
+         //   ext-pcntl restores default signal dispositions) and worker heap
+         //   stays bounded across long PCOV runs.
+         gc_collect_cycles();
+         foreach (get_resources('stream') as $Stream) {
+            $metadata = @stream_get_meta_data($Stream);
+            if (str_contains($metadata['stream_type'], 'socket')) {
+               @fclose($Stream);
             }
+         }
 
-            @fflush(STDOUT);
-            fwrite(STDOUT, "\n" . Workers::MARKER . ":{$token}:{$nonce}\n");
-            @fflush(STDOUT);
-         }
-      }
-      finally {
-         if ($closeControl && is_resource($Control)) {
-            @fclose($Control);
-         }
+         @fflush(STDOUT);
+         $this->announce($runToken, $nonce);
       }
 
       // @ Export raw driver coverage snapshot once on clean worker shutdown
@@ -1705,6 +1916,89 @@ class TestCommand extends Command
          $Snapshot = Snapshot::capture($Coverage->Driver, $raw, $included, BOOTGLY_WORKING_DIR);
          $Snapshot->write($coverageFile);
       }
+   }
+
+   /**
+    * Emit the worker completion sentinel line without exposing `$token` in traces.
+    */
+   private function announce (#[SensitiveParameter] string $token, string $nonce): void
+   {
+      fwrite(STDOUT, "\n" . Workers::MARKER . ":{$token}:{$nonce}\n");
+      @fflush(STDOUT);
+   }
+
+   /**
+    * Atomically write a payload to a local filesystem path via an exclusive
+    * `0600` sibling temp file, refusing NUL bytes, symlinks, and directories.
+    */
+   private function persist (string $path, string $payload): bool
+   {
+      if ($path === '' || str_contains($path, "\0") || is_link($path) || is_dir($path)) {
+         return false;
+      }
+
+      $directory = dirname($path);
+      if (is_dir($directory) === false || is_writable($directory) === false) {
+         return false;
+      }
+
+      $pid = (int) getmypid();
+      $suffix = bin2hex(random_bytes(8));
+      $temporary = "{$directory}/.bootgly-tmp-{$pid}-{$suffix}.tmp";
+
+      $previousMask = umask(0o077);
+      try {
+         $Handle = @fopen($temporary, 'xb');
+      }
+      finally {
+         umask($previousMask);
+      }
+      if ($Handle === false) {
+         return false;
+      }
+
+      $written = false;
+      try {
+         $length = strlen($payload);
+         $offset = 0;
+         while ($offset < $length) {
+            $bytes = @fwrite($Handle, substr($payload, $offset));
+            if ($bytes === false || $bytes === 0) {
+               break;
+            }
+            $offset += $bytes;
+         }
+         $written = $offset === $length;
+      }
+      finally {
+         fclose($Handle);
+         if ($written === false) {
+            @unlink($temporary);
+         }
+      }
+
+      if ($written === false) {
+         return false;
+      }
+
+      @chmod($temporary, 0o600);
+      clearstatcache(true, $path);
+      $existing = @lstat($path);
+      if (is_array($existing)) {
+         $type = ((int) $existing['mode']) & 0o170000;
+         if ($type === 0o120000 || $type === 0o040000) {
+            @unlink($temporary);
+
+            return false;
+         }
+      }
+      if (@rename($temporary, $path) === false) {
+         @unlink($temporary);
+
+         return false;
+      }
+
+      return true;
    }
 
    /**
@@ -1723,7 +2017,8 @@ class TestCommand extends Command
       null|string $coverageDriver,
       string $coverageNativeMode,
       array $options,
-      null|Durations $MeasuredDurations
+      null|Durations $MeasuredDurations,
+      null|string $workerCwd = null
    ): array
    {
       $outside = count($Suites->directories) - count($plan);
@@ -1742,14 +2037,22 @@ class TestCommand extends Command
       if (is_file($entry) === false) {
          $entry = BOOTGLY_ROOT_DIR . 'bootgly';
       }
+      $canonicalEntry = realpath($entry);
+      if ($canonicalEntry !== false) {
+         $entry = $canonicalEntry;
+      }
 
       $command = [PHP_BINARY, '-d', 'zend.assertions=1', '-d', 'bootgly.assertions=1'];
       foreach (self::SETTINGS as $setting) {
          $value = ini_get($setting);
-         if ($value !== false && ($value !== '' || str_starts_with($setting, 'opcache.') === false)) {
-            $command[] = '-d';
-            $command[] = "{$setting}={$value}";
+         if ($value === false) {
+            continue;
          }
+         $forwarded = ($value === '' && str_starts_with($setting, 'opcache.'))
+            ? '0'
+            : $value;
+         $command[] = '-d';
+         $command[] = "{$setting}={$forwarded}";
       }
       $command[] = $entry;
       $command[] = 'test';
@@ -1792,8 +2095,13 @@ class TestCommand extends Command
       $environment['BOOTGLY_TEST_WORKER_MODE'] = Results::$enabled ? 'agent' : 'human';
 
       $workspace = Temporaries::reserve('parallel');
-      $working = getcwd();
-      $working = is_string($working) ? $working : BOOTGLY_WORKING_DIR;
+      if ($workerCwd !== null && is_dir($workerCwd)) {
+         $working = $workerCwd;
+      }
+      else {
+         $cwd = getcwd();
+         $working = is_string($cwd) ? $cwd : BOOTGLY_WORKING_DIR;
+      }
 
       $Workers = new Workers(
          concurrency: $parallel,
@@ -1842,10 +2150,17 @@ class TestCommand extends Command
          if ($stdout !== '') {
             fwrite(STDOUT, $stdout);
          }
-         else if (($report['crashed'] ?? false) === true) {
+         if (($report['crashed'] ?? false) === true) {
             $index = is_scalar($report['index'] ?? null) ? (int) $report['index'] : 0;
             $clean = $this->clean($directory);
-            fwrite(STDOUT, "\033[91m✘\033[0m \033[36m({$index})\033[0m {$clean}  \033[91m1 failed (worker crashed)\033[0m" . PHP_EOL);
+            $thrown = ($report['thrown'] ?? false) === true;
+            if ($stdout !== '' && str_ends_with($stdout, "\n") === false) {
+               fwrite(STDOUT, PHP_EOL);
+            }
+            if ($thrown === false || ($report['tallied'] ?? false) === false) {
+               $label = $thrown ? '1 failed' : '1 failed (worker crashed)';
+               fwrite(STDOUT, "\033[91m✘\033[0m \033[36m({$index})\033[0m {$clean}  \033[91m{$label}\033[0m" . PHP_EOL);
+            }
             $failures = $report['failures'] ?? [];
             if (is_array($failures)) {
                foreach ($failures as $failure) {
@@ -1861,7 +2176,8 @@ class TestCommand extends Command
       });
 
       $Suites->skipped += $unstarted;
-      $abortedByFailFast = $this->sweeping === false && $Suites->failed > 0 && ($unstarted > 0 || $Workers->Snapshots === []);
+      $this->interrupted = $Workers->interrupted;
+      $abortedByFailFast = $Workers->aborted;
 
       if ($Coverage === null) {
          return [null, [], $abortedByFailFast];
@@ -1990,7 +2306,8 @@ class TestCommand extends Command
       }
       catch (LogicException | RuntimeException $Exception) {
          $gated = false;
-         fwrite(STDERR, "[test] Coverage: {$Exception->getMessage()}" . PHP_EOL);
+         $message = $this->clean($Exception->getMessage());
+         fwrite(STDERR, "[test] Coverage: {$message}" . PHP_EOL);
          Results::$coverage = ['gate' => 'failed', 'failures' => [$Exception->getMessage()]];
       }
 
@@ -2004,9 +2321,14 @@ class TestCommand extends Command
          $rendered = $Coverage->report($format);
 
          if ($path !== null) {
-            if (@file_put_contents($path, $rendered) === false) {
+            $isStdio = in_array(strtolower($path), ['php://stdout', 'php://stderr', 'php://output'], true);
+            $written = $isStdio
+               ? (@file_put_contents($path, $rendered) !== false)
+               : $this->persist($path, $rendered);
+            if ($written === false) {
                $gated = false;
-               $reason = "Coverage: the report could not be written to '{$path}'";
+               $cleanPath = $this->clean($path);
+               $reason = "Coverage: the report could not be written to '{$cleanPath}'";
                fwrite(STDERR, "[test] {$reason}" . PHP_EOL);
                Results::$coverage = ['gate' => 'failed', 'failures' => [$reason]];
             }
@@ -2477,11 +2799,21 @@ class TestCommand extends Command
       $processTitle = function_exists('cli_get_process_title')
          ? cli_get_process_title()
          : false;
+      if ($processTitle === '' && is_file('/proc/self/cmdline')) {
+         $cmdline = @file_get_contents('/proc/self/cmdline');
+         if (is_string($cmdline) && $cmdline !== '') {
+            $processTitle = trim(str_replace("\0", ' ', $cmdline));
+         }
+      }
 
       // ! No suite is under the runner until this one loads — a crash before
       //   the include must never be blamed on the previous suite
       $this->Suite = null;
       $this->tallied = false;
+      $previousCount = Suites::$count;
+      if ($suite !== null) {
+         Suites::$count = $suite;
+      }
       $this->suite = $suite ?? Suites::$count;
       // ! Display & output statics
       // Suites (e.g. live-server E2E boots, probe suites) may mute the global
@@ -2712,6 +3044,9 @@ class TestCommand extends Command
          Suite::$quiet = $quiet;
          Suite::$output = $output;
          Suite::$Observer = null;
+         if ($suite !== null) {
+            Suites::$count = $previousCount;
+         }
          // @ Suite output — the suite's one line, under the Display and output
          //   level restored above, never from a forked worker
          if ($returned && $this->Suite instanceof Suite) {
@@ -2751,7 +3086,10 @@ class TestCommand extends Command
          if (
             is_string($processTitle)
             && $processTitle !== ''
+            && function_exists('cli_get_process_title')
             && function_exists('cli_set_process_title')
+            && cli_get_process_title() !== ''
+            && cli_get_process_title() !== $processTitle
          ) {
             @cli_set_process_title($processTitle);
          }
@@ -2790,8 +3128,17 @@ class TestCommand extends Command
 
       // ? The suite loaded — it accounts for its own cases
       if ($this->Suite instanceof Suite) {
-         $this->Suite->abort($Throwable);
-         $this->tally($this->Suite, $this->suite, $title);
+         $previousCount = Suites::$count;
+         if ($this->suite > 0) {
+            Suites::$count = $this->suite;
+         }
+         try {
+            $this->Suite->abort($Throwable);
+            $this->tally($this->Suite, $this->suite, $title);
+         }
+         finally {
+            Suites::$count = $previousCount;
+         }
 
          return;
       }

@@ -127,10 +127,12 @@ class Suites
       }
 
       $planned = count($items);
-      foreach ($items as $position => $item) {
+      $visited = 0;
+      foreach ($items as $item) {
+         $visited++;
          $index = $item['index'];
          $dir = $item['directory'];
-         self::$count++;
+         self::$count = $index;
 
          if ($suite > 0 && $suite !== $index) {
             $this->skipped++;
@@ -169,7 +171,7 @@ class Suites
          //   suites it never reached count as skipped, so the summary and the
          //   results document keep adding up to the registered total
          if ($failed && $this->sweeping === false) {
-            $this->skipped += $planned - ($position + 1);
+            $this->skipped += $planned - $visited;
 
             break;
          }

@@ -291,5 +291,7 @@ return new Suite(
       //   HTTP/2 empty-DATA flood cap, stress pressure hysteresis, and kernel SO_SNDBUF / deferred-writer reaping
       '1.142-resilience_multipart_json_h2_empty_data',
       '1.143-resilience_slow_read_and_pressure',
+      // # 1.5.0: Self-contained Modes::Test suites preserve Encoder_ and skip eager E2E boot in loading()
+      '1.144-loading_self_contained_test_mode',
    ]
 );

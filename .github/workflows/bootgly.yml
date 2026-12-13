@@ -270,7 +270,7 @@ jobs:
         if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/bootgly-durations.json
+          path: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
           key: durations-v1-${{ matrix.os }}-${{ matrix.php }}-${{ hashFiles('tests/autoboot.php') }}
           restore-keys: |
             durations-v1-${{ matrix.os }}-${{ matrix.php }}-
@@ -280,7 +280,7 @@ jobs:
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/bootgly-durations.json
+          path: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
           key: durations-v1-${{ matrix.os }}-${{ matrix.php }}-${{ hashFiles('tests/autoboot.php') }}
           restore-keys: |
             durations-v1-${{ matrix.os }}-${{ matrix.php }}-
@@ -345,11 +345,13 @@ jobs:
           BOOTGLY_CI_APCU: ${{ runner.os == 'Linux' && '1' || '0' }}
           BOOTGLY_CI_PARALLEL: ${{ runner.os == 'Linux' && '4' || '2' }}
           BOOTGLY_CI_DURATIONS_TOP: 15
-          BOOTGLY_CI_DURATIONS_IN: ${{ runner.temp }}/bootgly-durations.json
-          BOOTGLY_CI_DURATIONS_OUT: ${{ runner.temp }}/bootgly-durations.json
+          BOOTGLY_CI_DURATIONS_IN: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
+          BOOTGLY_CI_DURATIONS_OUT: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
           REDIS_HOST: ${{ runner.os == 'Linux' && '127.0.0.1' || '' }}
           REDIS_PORT: ${{ runner.os == 'Linux' && '6379' || '' }}
-        run: bash .github/scripts/test.sh
+        run: |
+          mkdir -p "$RUNNER_TEMP/bootgly-durations"
+          bash .github/scripts/test.sh
 
       # # Container cells
       -
@@ -482,6 +484,7 @@ jobs:
         #   paths here (a Foreground server master that stops exits instead
         #   of returning), the runner cells take the CI ones.
         run: |
+          mkdir -p "$RUNNER_TEMP/bootgly-durations"
           docker run --rm --init --name bootgly-matrix-cell \
             --user "$(id -u):$(id -g)" \
             --sysctl net.ipv6.conf.lo.disable_ipv6=0 \
@@ -492,7 +495,7 @@ jobs:
             --env BOOTGLY_CI_PARALLEL --env BOOTGLY_CI_DURATIONS_TOP \
             --env BOOTGLY_CI_DURATIONS_IN --env BOOTGLY_CI_DURATIONS_OUT \
             --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
-            --volume "$RUNNER_TEMP:/run/bootgly-ci" \
+            --volume "$RUNNER_TEMP/bootgly-durations:/run/bootgly-ci" \
             --workdir "$GITHUB_WORKSPACE" \
             bootgly-matrix-cell bash .github/scripts/test.sh
       -
@@ -587,7 +590,7 @@ jobs:
         if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/bootgly-durations.json
+          path: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
           key: durations-v1-coverage-8.4-${{ hashFiles('tests/autoboot.php') }}
           restore-keys: |
             durations-v1-coverage-8.4-
@@ -597,7 +600,7 @@ jobs:
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/bootgly-durations.json
+          path: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
           key: durations-v1-coverage-8.4-${{ hashFiles('tests/autoboot.php') }}
           restore-keys: |
             durations-v1-coverage-8.4-
@@ -612,8 +615,8 @@ jobs:
           BOOTGLY_CI_XDEBUG: 0
           BOOTGLY_CI_PARALLEL: 4
           BOOTGLY_CI_DURATIONS_TOP: 15
-          BOOTGLY_CI_DURATIONS_IN: ${{ runner.temp }}/bootgly-durations.json
-          BOOTGLY_CI_DURATIONS_OUT: ${{ runner.temp }}/bootgly-durations.json
+          BOOTGLY_CI_DURATIONS_IN: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
+          BOOTGLY_CI_DURATIONS_OUT: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.base_ref }}
           HEAD: ${{ github.head_ref }}
@@ -621,6 +624,7 @@ jobs:
           #   integration branches skip the changed-lines gate
           INTERNAL: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
+          mkdir -p "$RUNNER_TEMP/bootgly-durations"
           set -- --coverage --coverage-driver=pcov --coverage-path=Bootgly/ \
              --coverage-floor="$BOOTGLY_COVERAGE_FLOOR" \
              --coverage-report=clover:"$RUNNER_TEMP/coverage.xml"

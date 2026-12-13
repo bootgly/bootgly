@@ -19,10 +19,13 @@ use function array_slice;
 use function array_sum;
 use function bin2hex;
 use function chmod;
+use function clearstatcache;
 use function count;
 use function dirname;
+use function fclose;
 use function file_get_contents;
-use function file_put_contents;
+use function fopen;
+use function fwrite;
 use function getmypid;
 use function implode;
 use function is_array;
@@ -38,19 +41,27 @@ use function is_writable;
 use function json_decode;
 use function json_encode;
 use function ksort;
+use function lstat;
 use function max;
+use function mb_scrub;
+use function preg_replace;
 use function random_bytes;
 use function rename;
 use function round;
 use function rtrim;
 use function sprintf;
+use function str_contains;
 use function str_pad;
 use function str_replace;
 use function strlen;
+use function substr;
 use function uksort;
+use function umask;
 use function unlink;
 use JsonException;
 use RuntimeException;
+
+use Bootgly\ABI\Code\__String\Controls;
 
 
 /**
@@ -159,9 +170,12 @@ final class Durations
       }
 
       $total = array_sum($this->entries);
+      $labels = [];
       $width = 0;
       foreach ($ranked as $directory => $_) {
-         $width = max($width, strlen($directory));
+         $label = self::sanitize($directory);
+         $labels[$directory] = $label;
+         $width = max($width, strlen($label));
       }
 
       $shown = count($ranked);
@@ -173,7 +187,7 @@ final class Durations
       foreach ($ranked as $directory => $milliseconds) {
          $seconds = $milliseconds / 1000.0;
          $share = $total > 0.0 ? ($milliseconds / $total) * 100.0 : 0.0;
-         $padded = str_pad($directory, $width);
+         $padded = str_pad($labels[$directory], $width);
          $lines[] = sprintf('  %7.2fs (%5.1f%%)  %s', $seconds, $share, $padded);
       }
 
@@ -185,6 +199,9 @@ final class Durations
     */
    public static function read (string $path): self
    {
+      if ($path === '' || str_contains($path, "\0")) {
+         throw new RuntimeException('Durations file path is invalid.');
+      }
       if (is_file($path) === false || is_readable($path) === false) {
          throw new RuntimeException("Durations file is not readable: {$path}");
       }
@@ -230,11 +247,14 @@ final class Durations
     */
    public function write (string $path): void
    {
-      if ($path === '') {
-         throw new RuntimeException('Durations output path cannot be empty.');
+      if ($path === '' || str_contains($path, "\0")) {
+         throw new RuntimeException('Durations output path cannot be empty or contain NUL bytes.');
       }
       if (is_link($path)) {
          throw new RuntimeException("Durations output refuses to overwrite a symlink: {$path}");
+      }
+      if (is_dir($path)) {
+         throw new RuntimeException("Durations output refuses to overwrite a directory: {$path}");
       }
       $directory = dirname($path);
       if (is_dir($directory) === false || is_writable($directory) === false) {
@@ -257,16 +277,75 @@ final class Durations
          throw new RuntimeException("Durations payload could not be encoded: {$Exception->getMessage()}", previous: $Exception);
       }
 
-      $temporary = "{$directory}/.bootgly-durations-" . getmypid() . '-' . bin2hex(random_bytes(4)) . '.tmp';
-      if (@file_put_contents($temporary, $payload) === false) {
-         @unlink($temporary);
+      $pid = (int) getmypid();
+      $suffix = bin2hex(random_bytes(8));
+      $temporary = "{$directory}/.bootgly-durations-{$pid}-{$suffix}.tmp";
+
+      // ! Create temp file exclusively with 0600 before writing payload bytes
+      $previousMask = umask(0o077);
+      try {
+         $Handle = @fopen($temporary, 'xb');
+      }
+      finally {
+         umask($previousMask);
+      }
+      if ($Handle === false) {
+         throw new RuntimeException("Durations file could not be created at: {$path}");
+      }
+
+      $written = false;
+      try {
+         $length = strlen($payload);
+         $offset = 0;
+         while ($offset < $length) {
+            $bytes = @fwrite($Handle, substr($payload, $offset));
+            if ($bytes === false || $bytes === 0) {
+               break;
+            }
+            $offset += $bytes;
+         }
+         $written = $offset === $length;
+      }
+      finally {
+         fclose($Handle);
+         if ($written === false) {
+            @unlink($temporary);
+         }
+      }
+
+      if ($written === false) {
          throw new RuntimeException("Durations file could not be written to: {$path}");
       }
+
       @chmod($temporary, 0o600);
+      clearstatcache(true, $path);
+      $existing = @lstat($path);
+      if (is_array($existing)) {
+         $type = ((int) $existing['mode']) & 0o170000;
+         if ($type === 0o120000 || $type === 0o040000) {
+            @unlink($temporary);
+            throw new RuntimeException("Durations output refuses to overwrite symlink or directory: {$path}");
+         }
+      }
       if (@rename($temporary, $path) === false) {
          @unlink($temporary);
          throw new RuntimeException("Durations file could not be moved into place: {$path}");
       }
+   }
+
+   /**
+    * Strip 7-bit/8-bit ANSI CSI/OSC escape sequences and visibly escape any
+    * remaining C0/DEL/C1 control characters from display strings.
+    */
+   private static function sanitize (string $value): string
+   {
+      $stripped = (string) preg_replace(
+         '/\x1B\[[0-?]*[ -\/]*[@-~]|\x1B\][^\x07\x1B]*(?:\x07|\x1B[\\\\\/])|\xC2\x9B[0-?]*[ -\/]*[@-~]|\xC2\x9D[^\x07\x1B\xC2]*(?:\x07|\x1B[\\\\\/]|\xC2\x9C)/',
+         '?',
+         mb_scrub($value, 'UTF-8')
+      );
+
+      return Controls::escape($stripped);
    }
 
    /**

@@ -19,11 +19,14 @@ use function array_unique;
 use function array_values;
 use function bin2hex;
 use function chmod;
+use function clearstatcache;
 use function count;
 use function dirname;
 use function explode;
+use function fclose;
 use function file_get_contents;
-use function file_put_contents;
+use function fopen;
+use function fwrite;
 use function getmypid;
 use function glob;
 use function in_array;
@@ -38,6 +41,8 @@ use function is_writable;
 use function json_decode;
 use function json_encode;
 use function ksort;
+use function lstat;
+use function mb_scrub;
 use function preg_replace;
 use function random_bytes;
 use function realpath;
@@ -50,11 +55,13 @@ use function str_starts_with;
 use function strlen;
 use function substr;
 use function trim;
+use function umask;
 use function unlink;
 use InvalidArgumentException;
 use JsonException;
 use RuntimeException;
 
+use Bootgly\ABI\Code\__String\Controls;
 use Bootgly\ACI\Tests\Coverage\Drivers\Native;
 use Bootgly\ACI\Tests\Coverage\Drivers\Nothing;
 use Bootgly\ACI\Tests\Coverage\Drivers\PCOV;
@@ -132,9 +139,12 @@ final class Snapshot
       string $base = ''
    )
    {
-      // ? Validate driver tag
+      // ? Validate driver tag and reject NUL bytes in paths
       if (in_array($driver, self::DRIVERS, true) === false) {
          throw new InvalidArgumentException("Unknown coverage snapshot driver: {$driver}");
+      }
+      if (str_contains($base, "\0")) {
+         throw new InvalidArgumentException('Coverage snapshot base path cannot contain NUL bytes.');
       }
 
       // * Config
@@ -144,7 +154,11 @@ final class Snapshot
       // * Data
       $normalized = [];
       foreach ($hits as $file => $lines) {
-         $canonical = self::normalize((string) $file);
+         $filePath = (string) $file;
+         if (str_contains($filePath, "\0")) {
+            throw new InvalidArgumentException('Coverage snapshot hit path cannot contain NUL bytes.');
+         }
+         $canonical = self::normalize($filePath);
          if (isset($normalized[$canonical]) === false) {
             $normalized[$canonical] = [];
          }
@@ -169,6 +183,9 @@ final class Snapshot
 
       $files = [];
       foreach ($included as $file) {
+         if (str_contains($file, "\0")) {
+            throw new InvalidArgumentException('Coverage snapshot included path cannot contain NUL bytes.');
+         }
          if ($file !== '') {
             $files[] = self::normalize($file);
          }
@@ -218,12 +235,15 @@ final class Snapshot
     */
    public function write (string $path): void
    {
-      // ? Refuse empty paths, symlink targets, or missing/unwritable directories
-      if ($path === '') {
-         throw new RuntimeException('Coverage snapshot path cannot be empty.');
+      // ? Refuse empty paths, NUL bytes, symlink/directory targets, or missing/unwritable directories
+      if ($path === '' || str_contains($path, "\0")) {
+         throw new RuntimeException('Coverage snapshot path cannot be empty or contain NUL bytes.');
       }
       if (is_link($path)) {
          throw new RuntimeException("Coverage snapshot refuses to overwrite a symlink: {$path}");
+      }
+      if (is_dir($path)) {
+         throw new RuntimeException("Coverage snapshot path is a directory: {$path}");
       }
       $directory = dirname($path);
       if (is_dir($directory) === false || is_writable($directory) === false) {
@@ -247,13 +267,45 @@ final class Snapshot
          throw new RuntimeException("Coverage snapshot could not be encoded: {$Exception->getMessage()}", previous: $Exception);
       }
 
-      // @ Atomic write via sibling temporary file + rename
-      $temporary = "{$directory}/.bootgly-coverage-" . getmypid() . '-' . bin2hex(random_bytes(4)) . '.tmp';
-      if (@file_put_contents($temporary, $payload) === false) {
+      // @ Exclusive 0600 temp-file creation + atomic rename
+      $temporary = "{$directory}/.bootgly-coverage-" . getmypid() . '-' . bin2hex(random_bytes(8)) . '.tmp';
+      $previousMask = umask(0o077);
+      try {
+         $Handle = @fopen($temporary, 'xb');
+      }
+      finally {
+         umask($previousMask);
+      }
+      if ($Handle === false) {
+         throw new RuntimeException("Coverage snapshot could not be created at: {$path}");
+      }
+
+      $length = strlen($payload);
+      $written = 0;
+      $failed = false;
+      while ($written < $length) {
+         $bytes = @fwrite($Handle, substr($payload, $written));
+         if ($bytes === false || $bytes === 0) {
+            $failed = true;
+            break;
+         }
+         $written += $bytes;
+      }
+      $closed = @fclose($Handle);
+      if ($failed || $closed === false) {
          @unlink($temporary);
          throw new RuntimeException("Coverage snapshot could not be written to: {$path}");
       }
       @chmod($temporary, 0o600);
+      clearstatcache(true, $path);
+      $existing = @lstat($path);
+      if (is_array($existing)) {
+         $type = ((int) $existing['mode']) & 0o170000;
+         if ($type === 0o120000 || $type === 0o040000) {
+            @unlink($temporary);
+            throw new RuntimeException("Coverage snapshot refuses to overwrite symlink or directory: {$path}");
+         }
+      }
       if (@rename($temporary, $path) === false) {
          @unlink($temporary);
          throw new RuntimeException("Coverage snapshot could not be moved into place: {$path}");
@@ -288,6 +340,7 @@ final class Snapshot
          || is_string($decoded['driver'] ?? null) === false
          || in_array($decoded['driver'], self::DRIVERS, true) === false
          || is_string($decoded['base'] ?? null) === false
+         || str_contains($decoded['base'], "\0")
          || is_array($decoded['hits'] ?? null) === false
          || is_array($decoded['included'] ?? null) === false
       ) {
@@ -298,14 +351,15 @@ final class Snapshot
       /** @var array<string, array<int, int>> $hits */
       $hits = [];
       foreach ($decoded['hits'] as $file => $lines) {
-         if (is_string($file) === false || is_array($lines) === false) {
+         if (is_string($file) === false || str_contains($file, "\0") || is_array($lines) === false) {
             throw new RuntimeException("Coverage snapshot contains an invalid file entry: {$path}");
          }
 
          $bucket = [];
          foreach ($lines as $line => $count) {
             if (is_int($line) === false || $line < 1 || is_int($count) === false || $count < 0) {
-               throw new RuntimeException("Coverage snapshot contains an invalid line entry in {$file}: {$path}");
+               $safeFile = Controls::escape(mb_scrub($file, 'UTF-8'));
+               throw new RuntimeException("Coverage snapshot contains an invalid line entry in {$safeFile}: {$path}");
             }
             $bucket[$line] = $count;
          }
@@ -315,7 +369,7 @@ final class Snapshot
       /** @var array<int, string> $included */
       $included = [];
       foreach ($decoded['included'] as $file) {
-         if (is_string($file) === false) {
+         if (is_string($file) === false || str_contains($file, "\0")) {
             throw new RuntimeException("Coverage snapshot contains an invalid included entry: {$path}");
          }
          $included[] = $file;
@@ -349,12 +403,14 @@ final class Snapshot
       }
 
       $targetBase = $base !== '' ? rtrim(self::normalize($base), '/') : '';
+      $firstBase = null;
       $drivers = [];
       $hits = [];
       $included = [];
 
       // @@
       foreach ($Snapshots as $Snapshot) {
+         $firstBase ??= $Snapshot->base;
          if ($Snapshot->driver !== 'nothing') {
             $drivers[$Snapshot->driver] = true;
          }
@@ -395,7 +451,7 @@ final class Snapshot
          driver: $driver,
          hits: $hits,
          included: $included,
-         base: $targetBase !== '' ? $targetBase : $Snapshots[0]->base
+         base: $targetBase !== '' ? $targetBase : $firstBase
       );
    }
 
@@ -424,16 +480,24 @@ final class Snapshot
       // @@
       $files = [];
       foreach ($tokens as $token) {
+         if (str_contains($token, "\0")) {
+            throw new RuntimeException('Coverage merge specification cannot contain NUL bytes.');
+         }
          $wildcard = str_contains($token, '*') || str_contains($token, '?') || str_contains($token, '[');
          if ($wildcard) {
             $matched = glob($token, GLOB_NOSORT);
             if ($matched === false || $matched === []) {
                throw new RuntimeException("Coverage merge pattern matched no files: {$token}");
             }
+            $added = 0;
             foreach ($matched as $entry) {
                if (is_file($entry)) {
                   $files[] = self::normalize($entry);
+                  $added++;
                }
+            }
+            if ($added === 0) {
+               throw new RuntimeException("Coverage merge pattern matched no files: {$token}");
             }
             continue;
          }
@@ -461,6 +525,10 @@ final class Snapshot
     */
    public static function normalize (string $file): string
    {
+      if (str_contains($file, "\0")) {
+         throw new InvalidArgumentException('Coverage snapshot path cannot contain NUL bytes.');
+      }
+
       $resolved = realpath($file);
       $path = $resolved !== false ? $resolved : $file;
       $path = str_replace('\\', '/', $path);
@@ -470,7 +538,7 @@ final class Snapshot
 
    /**
     * Rebase a file path recorded under another checkout root when the rebased
-    * source exists under the local working directory.
+    * source exists cleanly inside the canonical local working directory.
     */
    private static function rebase (string $file, string $sourceBase, string $targetBase): string
    {
@@ -478,13 +546,44 @@ final class Snapshot
          $sourceBase === ''
          || $targetBase === ''
          || $sourceBase === $targetBase
+         || str_contains($file, "\0")
+         || str_contains($sourceBase, "\0")
+         || str_contains($targetBase, "\0")
          || str_starts_with($file, "{$sourceBase}/") === false
       ) {
          return $file;
       }
 
-      $candidate = "{$targetBase}/" . substr($file, strlen($sourceBase) + 1);
+      $relative = substr($file, strlen($sourceBase) + 1);
+      if ($relative === '') {
+         return $file;
+      }
 
-      return is_file($candidate) ? self::normalize($candidate) : $file;
+      // ? Reject empty, dot, or parent-traversal segments before touching the filesystem
+      foreach (explode('/', $relative) as $segment) {
+         if ($segment === '' || $segment === '.' || $segment === '..') {
+            return $file;
+         }
+      }
+
+      $targetReal = realpath($targetBase);
+      if ($targetReal === false) {
+         return $file;
+      }
+      $targetCanonical = rtrim(str_replace('\\', '/', $targetReal), '/');
+
+      $candidate = "{$targetCanonical}/{$relative}";
+      if (is_file($candidate) === false) {
+         return $file;
+      }
+
+      // ? Confirm canonical target stays strictly inside $targetBase (blocks symlink escapes)
+      $resolved = realpath($candidate);
+      if ($resolved === false) {
+         return $file;
+      }
+      $canonical = self::normalize($resolved);
+
+      return str_starts_with($canonical, "{$targetCanonical}/") ? $canonical : $file;
    }
 }

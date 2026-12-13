@@ -17,19 +17,23 @@ use const SIGINT;
 use const SIGKILL;
 use const SIGTERM;
 use function array_shift;
+use function basename;
 use function bin2hex;
 use function chmod;
+use function clearstatcache;
 use function closedir;
 use function count;
 use function defined;
+use function dirname;
+use function explode;
 use function fclose;
 use function feof;
+use function file_exists;
 use function file_get_contents;
 use function fread;
 use function function_exists;
 use function fwrite;
 use function is_array;
-use function is_dir;
 use function is_file;
 use function is_resource;
 use function is_string;
@@ -46,6 +50,7 @@ use function pcntl_signal_get_handler;
 use function posix_geteuid;
 use function posix_getpgid;
 use function posix_kill;
+use function posix_setpgid;
 use function proc_close;
 use function proc_get_status;
 use function proc_open;
@@ -56,8 +61,11 @@ use function realpath;
 use function rmdir;
 use function round;
 use function rtrim;
+use function str_contains;
+use function str_replace;
 use function stream_select;
 use function stream_set_blocking;
+use function stream_socket_client;
 use function strlen;
 use function strpos;
 use function substr;
@@ -68,8 +76,11 @@ use Closure;
 use InvalidArgumentException;
 use JsonException;
 use RuntimeException;
+use SensitiveParameter;
 use Throwable;
 
+use Bootgly\ABI\Debugging\Data\Vars\Redactable;
+use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ACI\Tests\Coverage\Snapshot;
 
 
@@ -91,7 +102,9 @@ use Bootgly\ACI\Tests\Coverage\Snapshot;
  *    coverage: null|string,
  *    Process: resource,
  *    PID: int,
- *    control: int,
+ *    group: bool,
+ *    socket: null|string,
+ *    pending: null|string,
  *    pipes: array<int, resource>,
  *    stdout: string,
  *    stderr: string,
@@ -101,6 +114,8 @@ use Bootgly\ACI\Tests\Coverage\Snapshot;
  */
 final class Workers
 {
+   use Redactable;
+
    /**
     * Marker prefix emitted by a worker to STDOUT after atomically persisting
     * one suite's structured result JSON.
@@ -135,6 +150,7 @@ final class Workers
     *
     * @var array<string, string>
     */
+   #[Secret]
    public private(set) array $environment;
    /**
     * Whether workers should export a raw coverage snapshot on graceful exit.
@@ -158,6 +174,14 @@ final class Workers
     * Total number of worker slots spawned during execution.
     */
    public private(set) int $spawned = 0;
+   /**
+    * True when execution aborted early due to `--fail-fast` or a termination signal.
+    */
+   public private(set) bool $aborted = false;
+   /**
+    * POSIX signal number (`SIGINT`/`SIGTERM`) that interrupted execution, or `0` if none.
+    */
+   public private(set) int $interrupted = 0;
 
 
    /**
@@ -172,7 +196,7 @@ final class Workers
       string $workspace,
       string $working,
       array $command,
-      array $environment,
+      #[SensitiveParameter] array $environment,
       bool $coverage = false
    )
    {
@@ -182,11 +206,38 @@ final class Workers
       if ($command === []) {
          throw new InvalidArgumentException('Worker command cannot be empty.');
       }
+      if ($workspace === '' || str_contains($workspace, "\0")) {
+         throw new InvalidArgumentException('Worker workspace cannot be empty or contain NUL bytes.');
+      }
+      $normalized = rtrim($workspace, '/\\');
+      if ($normalized === '') {
+         throw new InvalidArgumentException('Worker workspace cannot be the filesystem root.');
+      }
+      foreach (explode('/', str_replace('\\', '/', $normalized)) as $segment) {
+         if ($segment === '.' || $segment === '..') {
+            throw new InvalidArgumentException("Worker workspace must not contain relative '.' or '..' segments: {$workspace}");
+         }
+      }
+      clearstatcache(true, $normalized);
+      $state = @lstat($normalized);
+      if (is_array($state) === false || (((int) $state['mode']) & 0o170000) !== 0o040000) {
+         throw new InvalidArgumentException("Worker workspace must be an existing directory (not a symlink): {$workspace}");
+      }
+      $canonical = realpath($normalized);
+      if ($canonical === false || dirname($canonical) === $canonical) {
+         throw new InvalidArgumentException("Worker workspace cannot be the filesystem root: {$workspace}");
+      }
+      if (function_exists('posix_geteuid') && (int) $state['uid'] !== posix_geteuid()) {
+         throw new InvalidArgumentException("Worker workspace must be owned by the current user: {$workspace}");
+      }
+      if (DIRECTORY_SEPARATOR !== '\\' && (((int) $state['mode']) & 0o022) !== 0) {
+         throw new InvalidArgumentException("Worker workspace must not be group- or world-writable: {$workspace}");
+      }
 
       // * Config
       $this->concurrency = $concurrency;
       $this->sweeping = $sweeping;
-      $this->workspace = rtrim($workspace, '/');
+      $this->workspace = $normalized;
       $this->working = $working;
       $this->command = $command;
       $this->environment = $environment;
@@ -200,13 +251,15 @@ final class Workers
     * @param array<int, array{index: int, directory: string, weight: float}> $plan
     * @param Closure(array<string, mixed>): void $Handler
     *
-    * @return int Number of suites left unstarted after a `--fail-fast` abort.
+    * @return int Number of suites left unstarted or aborted after `--fail-fast` or a signal.
     */
    public function execute (array $plan, Closure $Handler): int
    {
       $this->Snapshots = [];
       $this->errors = [];
       $this->spawned = 0;
+      $this->aborted = false;
+      $this->interrupted = 0;
 
       if ($plan === []) {
          return 0;
@@ -245,6 +298,16 @@ final class Workers
       try {
          // @ Spawn initial workers and dispatch the first batch of suites
          for ($i = 0; $i < $limit; $i++) {
+            $signal = self::intercept($interrupted);
+            if ($signal !== 0) {
+               $this->interrupted = $signal;
+               $this->aborted = true;
+               $unstarted = count($queue) + self::count($pool);
+               $queue = [];
+               $this->abort($pool);
+               $pool = [];
+               break;
+            }
             $slot = ++$this->spawned;
             $worker = $this->spawn($slot);
             $item = array_shift($queue);
@@ -256,18 +319,22 @@ final class Workers
 
          // @@ Event loop: drain pipes, collect finished suites, replace crashed workers
          while ($pool !== []) {
-            if (function_exists('pcntl_signal_dispatch')) {
-               pcntl_signal_dispatch();
-            }
-            if ($interrupted !== 0) {
-               $unstarted = count($queue);
+            $signal = self::intercept($interrupted);
+            if ($signal !== 0) {
+               $this->interrupted = $signal;
+               $this->aborted = true;
+               $unstarted = count($queue) + self::count($pool);
                $queue = [];
                $this->abort($pool);
                $pool = [];
                break;
             }
             $read = [];
+            $hasPending = false;
             foreach ($pool as $slot => $worker) {
+               if ($worker['pending'] !== null) {
+                  $hasPending = true;
+               }
                if (is_resource($worker['pipes'][1])) {
                   $read["out:{$slot}"] = $worker['pipes'][1];
                }
@@ -279,7 +346,18 @@ final class Workers
             if ($read !== []) {
                $write = null;
                $except = null;
-               @stream_select($read, $write, $except, 0, 50_000);
+               @stream_select($read, $write, $except, 0, $hasPending ? 5_000 : 50_000);
+
+               $signal = self::intercept($interrupted);
+               if ($signal !== 0) {
+                  $this->interrupted = $signal;
+                  $this->aborted = true;
+                  $unstarted = count($queue) + self::count($pool);
+                  $queue = [];
+                  $this->abort($pool);
+                  $pool = [];
+                  break;
+               }
 
                foreach ($read as $stream) {
                   foreach ($pool as $slot => &$worker) {
@@ -292,10 +370,27 @@ final class Workers
                }
             }
             else {
-               usleep(10_000);
+               usleep($hasPending ? 5_000 : 10_000);
+               $signal = self::intercept($interrupted);
+               if ($signal !== 0) {
+                  $this->interrupted = $signal;
+                  $this->aborted = true;
+                  $unstarted = count($queue) + self::count($pool);
+                  $queue = [];
+                  $this->abort($pool);
+                  $pool = [];
+                  break;
+               }
             }
 
             foreach ($pool as $slot => &$worker) {
+               if (self::intercept($interrupted) !== 0) {
+                  break;
+               }
+
+               if ($worker['pending'] !== null) {
+                  $this->deliver($worker);
+               }
                $this->drain($worker);
 
                // @ Check if the in-flight suite completed cleanly
@@ -303,6 +398,10 @@ final class Workers
                   $report = $this->collect($worker);
                   if ($report !== null) {
                      $Handler($report);
+
+                     if (self::intercept($interrupted) !== 0) {
+                        break;
+                     }
 
                      if (($report['failed'] ?? false) === true && $this->sweeping === false) {
                         $aborted = true;
@@ -321,12 +420,23 @@ final class Workers
                   }
                }
 
+               // ! Probe process-group ownership BEFORE proc_get_status() can
+               //   reap an exited worker leader PID via waitpid(WNOHANG)
+               if (
+                  $worker['group'] === false
+                  && $worker['PID'] > 0
+                  && function_exists('posix_getpgid')
+                  && @posix_getpgid($worker['PID']) === $worker['PID']
+               ) {
+                  $worker['group'] = true;
+               }
+
                // ? Check whether the worker process exited (gracefully or crashed)
                $status = proc_get_status($worker['Process']);
                $running = $status['running'];
                $eof = is_resource($worker['pipes'][1]) === false || feof($worker['pipes'][1]);
 
-               if ($running === false || ($worker['closing'] && $eof)) {
+               if ($running === false || ($worker['closing'] && $worker['pending'] === null && $eof)) {
                   $this->drain($worker);
                   $report = $worker['inflight'] !== null
                      ? $this->collect($worker)
@@ -336,6 +446,9 @@ final class Workers
                      if (($report['failed'] ?? false) === true && $this->sweeping === false) {
                         $aborted = true;
                      }
+                  }
+                  if (self::intercept($interrupted) !== 0) {
+                     break;
                   }
                   $crashed = $this->reap($worker, $status);
                   unset($pool[$slot]);
@@ -348,7 +461,7 @@ final class Workers
                         break;
                      }
                   }
-                  if ($aborted) {
+                  if ($aborted || self::intercept($interrupted) !== 0) {
                      break;
                   }
 
@@ -364,13 +477,24 @@ final class Workers
             }
             unset($worker);
 
-            if ($aborted) {
-               $unstarted = count($queue);
+            $signal = self::intercept($interrupted);
+            if ($aborted || $signal !== 0) {
+               if ($signal !== 0) {
+                  $this->interrupted = $signal;
+               }
+               $this->aborted = true;
+               $unstarted = count($queue) + self::count($pool);
                $queue = [];
                $this->abort($pool);
                $pool = [];
                break;
             }
+         }
+
+         $signal = self::intercept($interrupted);
+         if ($signal !== 0 && $this->interrupted === 0) {
+            $this->interrupted = $signal;
+            $this->aborted = true;
          }
       }
       finally {
@@ -387,10 +511,6 @@ final class Workers
          }
       }
 
-      if ($interrupted !== 0) {
-         exit(128 + $interrupted);
-      }
-
       return $unstarted;
    }
 
@@ -403,8 +523,8 @@ final class Workers
    {
       $directory = "{$this->workspace}/slot-{$slot}";
       $storage = "{$directory}/storage";
-      if (@mkdir($storage, 0o700, true) === false && is_dir($storage) === false) {
-         throw new RuntimeException("Could not create worker storage directory: {$storage}");
+      if (@mkdir($directory, 0o700) === false || @mkdir($storage, 0o700) === false) {
+         throw new RuntimeException("Could not create fresh worker storage directory: {$storage}");
       }
       @chmod($directory, 0o700);
       @chmod($storage, 0o700);
@@ -413,7 +533,6 @@ final class Workers
       $coverage = $this->coverage ? "{$directory}/coverage.json" : null;
 
       $environment = $this->environment;
-      $environment['BOOTGLY_TEST_WORKER'] = $token;
       $environment['BOOTGLY_TTY'] = '0';
 
       // ? autoboot.php validates BOOTGLY_STORAGE_DIR via posix_geteuid() and realpath()
@@ -432,22 +551,32 @@ final class Workers
          unset($environment['BOOTGLY_TEST_WORKER_COVERAGE']);
       }
 
-      // ! Keep worker STDIN on /dev/null and send coordinator commands over fd 3
-      //   on POSIX so suites spawning children with `0 => STDIN` never inherit
-      //   buffered pipe data or contend for the worker control stream.
-      if (DIRECTORY_SEPARATOR !== '\\') {
-         $control = 3;
-         $environment['BOOTGLY_TEST_WORKER_FD'] = '3';
+      // ! On POSIX, the worker binds and unlinks a per-dispatch Unix domain
+      //   socket inside its 0700 slot directory: the coordinator holds ZERO
+      //   control sockets across proc_open() (preventing non-CLOEXEC socket
+      //   inheritance into sibling workers), the worker closes and unlinks the
+      //   socket BEFORE executing each suite (zero control FDs in grandchildren),
+      //   and the worker token never enters `/proc/<pid>/environ`. Fall back to
+      //   stdin pipe on Windows or when the socket path exceeds `sun_path`.
+      $socketPath = "{$directory}/c.sock";
+      if (
+         DIRECTORY_SEPARATOR !== '\\'
+         && function_exists('stream_socket_server')
+         && function_exists('stream_socket_client')
+         && strlen($socketPath) <= 100
+      ) {
+         unset($environment['BOOTGLY_TEST_WORKER']);
+         $environment['BOOTGLY_TEST_WORKER_SOCKET'] = $socketPath;
          $descriptors = [
             0 => ['file', '/dev/null', 'r'],
             1 => ['pipe', 'w'],
             2 => ['pipe', 'w'],
-            3 => ['pipe', 'r'],
          ];
       }
       else {
-         $control = 0;
-         unset($environment['BOOTGLY_TEST_WORKER_FD']);
+         $socketPath = null;
+         unset($environment['BOOTGLY_TEST_WORKER_SOCKET']);
+         $environment['BOOTGLY_TEST_WORKER'] = '1';
          $descriptors = [
             0 => ['pipe', 'r'],
             1 => ['pipe', 'w'],
@@ -465,6 +594,16 @@ final class Workers
       stream_set_blocking($pipes[2], false);
 
       $status = proc_get_status($Process);
+      $PID = (int) $status['pid'];
+      $group = false;
+      if ($PID > 0) {
+         if (function_exists('posix_setpgid')) {
+            @posix_setpgid($PID, $PID);
+         }
+         if (function_exists('posix_getpgid')) {
+            $group = @posix_getpgid($PID) === $PID;
+         }
+      }
 
       return [
          'slot' => $slot,
@@ -472,8 +611,10 @@ final class Workers
          'directory' => $directory,
          'coverage' => $coverage,
          'Process' => $Process,
-         'PID' => (int) $status['pid'],
-         'control' => $control,
+         'PID' => $PID,
+         'group' => $group,
+         'socket' => $socketPath,
+         'pending' => null,
          'pipes' => $pipes,
          'stdout' => '',
          'stderr' => '',
@@ -483,7 +624,8 @@ final class Workers
    }
 
    /**
-    * Send the next suite assignment to an idle worker over its control pipe.
+    * Queue and immediately attempt to deliver the next suite assignment to an
+    * idle worker over its control channel.
     *
     * @param WorkerSlot $worker
     * @param array{index: int, directory: string, weight: float} $item
@@ -502,10 +644,8 @@ final class Workers
          'started' => microtime(true),
       ];
 
-      $control = $worker['control'];
-      if (is_resource($worker['pipes'][$control])) {
-         @fwrite($worker['pipes'][$control], "RUN {$index} {$nonce} {$file}\n");
-      }
+      $worker['pending'] = "RUN {$worker['token']} {$index} {$nonce} {$file}\n";
+      $this->deliver($worker);
    }
 
    /**
@@ -520,10 +660,55 @@ final class Workers
       }
 
       $worker['closing'] = true;
-      $control = $worker['control'];
-      if (is_resource($worker['pipes'][$control])) {
-         @fwrite($worker['pipes'][$control], "QUIT\n");
-         @fclose($worker['pipes'][$control]);
+      $worker['pending'] = "QUIT\n";
+      $this->deliver($worker);
+   }
+
+   /**
+    * Deliver a pending control line to the worker when its control channel is ready.
+    *
+    * @param WorkerSlot $worker
+    */
+   private function deliver (array &$worker): void
+   {
+      $line = $worker['pending'];
+      if ($line === null) {
+         return;
+      }
+
+      if (is_string($worker['socket'])) {
+         if (file_exists($worker['socket']) === false) {
+            return;
+         }
+         $errno = 0;
+         $errstr = '';
+         $Client = @stream_socket_client("unix://{$worker['socket']}", $errno, $errstr, 1.0);
+         if (is_resource($Client) === false) {
+            return;
+         }
+         $length = strlen($line);
+         $offset = 0;
+         while ($offset < $length) {
+            $written = @fwrite($Client, substr($line, $offset));
+            if ($written === false || $written === 0) {
+               break;
+            }
+            $offset += $written;
+         }
+         @fclose($Client);
+         if ($offset === $length) {
+            $worker['pending'] = null;
+         }
+
+         return;
+      }
+
+      if (isset($worker['pipes'][0]) && is_resource($worker['pipes'][0])) {
+         @fwrite($worker['pipes'][0], $line);
+         $worker['pending'] = null;
+         if ($worker['closing']) {
+            @fclose($worker['pipes'][0]);
+         }
       }
    }
 
@@ -644,12 +829,20 @@ final class Workers
             @fclose($pipe);
          }
       }
+      if (is_string($worker['socket'])) {
+         @unlink($worker['socket']);
+         $worker['socket'] = null;
+      }
 
-      // ! Probe group ownership BEFORE proc_close() reaps the leader PID
+      // ! Use cached group ownership established while the worker was alive;
+      //   never probe posix_getpgid() after proc_get_status() reaped the leader PID
       $PID = $worker['PID'];
-      $ownedGroup = $PID > 0
+      $ownedGroup = $worker['group'] || (
+         $status['running']
+         && $PID > 0
          && function_exists('posix_getpgid')
-         && @posix_getpgid($PID) === $PID;
+         && @posix_getpgid($PID) === $PID
+      );
 
       // @ Reap the worker and kill any orphaned descendants in its process group
       $exitCode = $status['exitcode'];
@@ -658,9 +851,7 @@ final class Workers
       if ($exitCode === -1 && $closed >= 0) {
          $exitCode = $closed;
       }
-      if ($ownedGroup && function_exists('posix_kill')) {
-         @posix_kill(-$PID, defined('SIGKILL') ? (int) SIGKILL : 9);
-      }
+      self::signal($PID, defined('SIGKILL') ? (int) SIGKILL : 9, $ownedGroup, alive: false);
 
       // @ Graceful exit: collect worker coverage snapshot if requested
       if ($inflight === null) {
@@ -761,6 +952,35 @@ final class Workers
    }
 
    /**
+    * Dispatch pending POSIX signals and return any caught termination signal.
+    */
+   private static function intercept (int &$interrupted): int
+   {
+      if (function_exists('pcntl_signal_dispatch')) {
+         pcntl_signal_dispatch();
+      }
+
+      return $interrupted;
+   }
+
+   /**
+    * Count how many workers in `$pool` currently have an in-flight suite.
+    *
+    * @param array<int, WorkerSlot> $pool
+    */
+   private static function count (array $pool): int
+   {
+      $inflight = 0;
+      foreach ($pool as $worker) {
+         if ($worker['inflight'] !== null) {
+            $inflight++;
+         }
+      }
+
+      return $inflight;
+   }
+
+   /**
     * Terminate and reap every remaining worker subprocess and its process group.
     *
     * @param array<int, WorkerSlot> $pool
@@ -770,28 +990,46 @@ final class Workers
       $sigterm = defined('SIGTERM') ? (int) SIGTERM : 15;
       $sigkill = defined('SIGKILL') ? (int) SIGKILL : 9;
 
-      // @ Phase 1: close control pipe and send SIGTERM to each worker process group
+      // @ Phase 1: close control channels, verify process-group ownership while
+      //   workers are still alive, and send SIGTERM to each worker process group
       foreach ($pool as &$worker) {
-         $control = $worker['control'];
-         if (is_resource($worker['pipes'][$control])) {
-            @fclose($worker['pipes'][$control]);
+         if (is_string($worker['socket'])) {
+            @unlink($worker['socket']);
+            $worker['socket'] = null;
          }
-         if ($worker['PID'] > 0) {
-            self::signal($worker['PID'], $sigterm);
+         if (isset($worker['pipes'][0]) && is_resource($worker['pipes'][0])) {
+            @fclose($worker['pipes'][0]);
          }
+         if (
+            $worker['group'] === false
+            && $worker['PID'] > 0
+            && function_exists('posix_getpgid')
+            && @posix_getpgid($worker['PID']) === $worker['PID']
+         ) {
+            $worker['group'] = true;
+         }
+         self::signal($worker['PID'], $sigterm, $worker['group'], alive: true);
          @proc_terminate($worker['Process'], $sigterm);
       }
       unset($worker);
 
-      // @ Phase 2: brief grace window for clean teardown before SIGKILL
+      // @ Phase 2: brief grace window for clean teardown before SIGKILL; record
+      //   reaped slots so Phase 3 never signals an already-reaped PID
+      /** @var array<int, true> $dead */
+      $dead = [];
       $deadline = microtime(true) + 0.5;
       while (microtime(true) < $deadline) {
          $alive = false;
-         foreach ($pool as $worker) {
+         foreach ($pool as $slot => $worker) {
+            if (isset($dead[$slot])) {
+               continue;
+            }
             $status = proc_get_status($worker['Process']);
             if ($status['running']) {
                $alive = true;
-               break;
+            }
+            else {
+               $dead[$slot] = true;
             }
          }
          if ($alive === false) {
@@ -800,12 +1038,14 @@ final class Workers
          usleep(20_000);
       }
 
-      // @ Phase 3: force-kill any survivor and close every pipe + process handle
-      foreach ($pool as &$worker) {
-         if ($worker['PID'] > 0) {
-            self::signal($worker['PID'], $sigkill);
+      // @ Phase 3: force-kill any surviving descendants in owned process groups
+      //   (and any still-running worker PID) without signaling reaped PIDs
+      foreach ($pool as $slot => &$worker) {
+         $alive = isset($dead[$slot]) === false;
+         self::signal($worker['PID'], $sigkill, $worker['group'], alive: $alive);
+         if ($alive) {
+            @proc_terminate($worker['Process'], $sigkill);
          }
-         @proc_terminate($worker['Process'], $sigkill);
          foreach ($worker['pipes'] as $pipe) {
             if (is_resource($pipe)) {
                @fclose($pipe);
@@ -817,30 +1057,41 @@ final class Workers
    }
 
    /**
-    * Signal a worker's entire process group only when it owns its own group
-    * (`pgid === pid`), otherwise signal only the worker PID itself.
+    * Signal a worker's process group (when ownership was established while the
+    * leader was alive) and/or the leader PID itself (only when still alive).
     */
-   private static function signal (int $PID, int $signal): void
+   private static function signal (int $PID, int $signal, bool $group, bool $alive = true): void
    {
       if ($PID <= 0 || function_exists('posix_kill') === false) {
          return;
       }
 
-      if (function_exists('posix_getpgid') && @posix_getpgid($PID) === $PID) {
+      if ($group) {
          @posix_kill(-$PID, $signal);
       }
-
-      @posix_kill($PID, $signal);
+      if ($alive) {
+         @posix_kill($PID, $signal);
+      }
    }
 
    /**
     * Best-effort recursive removal of the temporary worker workspace without
-    * following symlinks.
+    * following symlinks or descending into directories owned by another user.
     */
    private static function purge (string $path): void
    {
+      $name = basename($path);
+      if ($name === '' || $name === '.' || $name === '..') {
+         return;
+      }
+
+      clearstatcache(true, $path);
       $state = @lstat($path);
       if (is_array($state) === false) {
+         return;
+      }
+      $owner = function_exists('posix_geteuid') ? posix_geteuid() : null;
+      if ($owner !== null && (int) $state['uid'] !== $owner) {
          return;
       }
       if (((int) $state['mode'] & 0o170000) !== 0o040000) {
@@ -849,6 +1100,9 @@ final class Workers
          return;
       }
 
+      if (@chmod($path, 0o700) === false) {
+         return;
+      }
       $Directory = @opendir($path);
       if ($Directory !== false) {
          try {

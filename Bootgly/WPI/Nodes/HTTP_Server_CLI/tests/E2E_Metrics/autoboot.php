@@ -39,6 +39,7 @@ use Bootgly\ACI\Tests\Suite;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\API\Workables\Server as SAPI;
 use Bootgly\API\Workables\Server\Middlewares;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Access;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_;
@@ -74,6 +75,13 @@ return new Suite(
       $port = 8107;
 
       $Encoder = HTTP_Server_CLI::$Encoder;
+      $savedContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : [];
+      $savedDecoder = TCP_Server_CLI::$Decoder;
+      $savedProtocols = TCP_Server_CLI::$Protocols;
+      $savedMetrics = HTTP_Server_CLI::$metrics;
+      $savedHealth = HTTP_Server_CLI::$health;
+      $savedAccess = HTTP_Server_CLI::$Access;
+      $savedCensus = HTTP_Server_CLI::$Census;
       // ! The workers' console stays off, as this process's: 1.10 takes the
       //   snapshot directory away on purpose, and the warning each worker
       //   logs about it would land in the output of the run
@@ -222,7 +230,14 @@ return new Suite(
          $HTTP_Server_CLI->Process->State->clean();
 
          Emitter::$Instance->forget(Worker::Boot, $Quiet);
+         TCP_Server_CLI::$context = $savedContext;
+         TCP_Server_CLI::$Decoder = $savedDecoder;
+         TCP_Server_CLI::$Protocols = $savedProtocols;
          HTTP_Server_CLI::$Encoder = $Encoder;
+         HTTP_Server_CLI::$metrics = $savedMetrics;
+         HTTP_Server_CLI::$health = $savedHealth;
+         HTTP_Server_CLI::$Access = $savedAccess;
+         HTTP_Server_CLI::$Census = $savedCensus;
          SAPI::$Middlewares = new Middlewares;
          unset($GLOBALS['BOOTGLY_METRICS_E2E']);
       }
