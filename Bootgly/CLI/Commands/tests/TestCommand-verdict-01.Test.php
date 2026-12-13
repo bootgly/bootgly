@@ -267,12 +267,15 @@ return new Test(
          file_put_contents($probe, $green);
 
          // @ A redirected full run is a LOG: the list view, never the live
-         //   dashboard. This is the CI default the heatmap used to take.
+         //   dashboard. This is the CI default the heatmap used to take —
+         //   one line per suite (`--output=suite`), no case of a green suite.
          [$status, $output] = $run($entry, [], $human, $app);
          yield assert(
-            assertion: $status === 0 && str_contains($output, ' PASS ')
+            assertion: $status === 0 && str_contains($output, '✓')
+               && str_contains($output, 'Probe/tests')
+               && str_contains($output, ' PASS ') === false
                && str_contains($output, '╭') === false,
-            description: 'A redirected full run defaults to the list view'
+            description: 'A redirected full run defaults to the list view, one line per suite'
          );
 
          // @ ...and the same full run on a terminal keeps the dashboard
@@ -515,9 +518,10 @@ return new Test(
 
          // @ ...and a self-managed suite that FAILS ends the run at its own
          //   end: it runs its remaining cases (its own contract), the suites
-         //   after it never start, and they count as skipped
+         //   after it never start, and they count as skipped (`--output=case`:
+         //   the passing witness is named only at case level)
          file_put_contents($probe, $red);
-         [$status, $output, $error] = $run($entry, ['--fail-fast'], $human, $app);
+         [$status, $output, $error] = $run($entry, ['--fail-fast', '--output=case'], $human, $app);
          yield assert(
             assertion: $status === 1
                && str_contains($error, '[test] FAILED — 2 suites: 1 failed, 1 skipped, 0 passed')

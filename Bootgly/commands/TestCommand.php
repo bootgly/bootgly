@@ -75,7 +75,6 @@ use function json_decode;
 use function json_encode;
 use function ltrim;
 use function max;
-use function mb_scrub;
 use function mb_strlen;
 use function microtime;
 use function min;
@@ -86,6 +85,7 @@ use function pcntl_async_signals;
 use function pcntl_exec;
 use function pcntl_signal;
 use function pcntl_signal_get_handler;
+use function posix_kill;
 use function preg_match;
 use function preg_replace;
 use function printf;
@@ -126,10 +126,9 @@ use Throwable;
 use const Bootgly\ABI\BOOTSTRAP_FILENAME;
 use const Bootgly\CLI;
 use Bootgly\ABI\Code\__String;
-use Bootgly\ABI\Code\__String\Controls;
 use Bootgly\ABI\Code\__String\Escapeable\Text\Formattable;
-use Bootgly\ABI\Templates\Template\Escaped;
 use Bootgly\ACI\Logs\Data\Display;
+use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Tests;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Benchmark;
@@ -155,6 +154,7 @@ use Bootgly\ACI\Tests\Coverage\Drivers\XDebug;
 use Bootgly\ACI\Tests\Coverage\Gate;
 use Bootgly\ACI\Tests\Results;
 use Bootgly\ACI\Tests\Suite;
+use Bootgly\ACI\Tests\Suite\Outputs;
 use Bootgly\ACI\Tests\Suites;
 use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\API\Environment;
@@ -221,6 +221,7 @@ class TestCommand extends Command
       'Fail when covered statements are below PERCENT @#Black:(0-100)@;' => ['--coverage-floor=PERCENT'],
       'Fail when a class, trait or enum has no covered statement' => ['--coverage-classes'],
       'Output view, rendering only: @#Cyan:list | heatmap@; @#Black:(default: heatmap on a terminal)@;' => ['--view=MODE'],
+      'List output depth: @#Cyan:suite | case | assertion@; @#Black:(default: suite for a full run into a pipe or file, assertion otherwise)@;' => ['--output=LEVEL'],
       'Stop at the first failing case @#Black:(default: report every failure)@;' => ['--fail-fast'],
       'Show help information' => ['--help', '-h'],
    ];
@@ -228,6 +229,8 @@ class TestCommand extends Command
    // * Metadata
    /** Output view resolved from --view — RENDERING only (list | heatmap) */
    private string $view = 'list';
+   /** List output depth resolved from --output — RENDERING only */
+   private Outputs $Level = Outputs::Assertion;
    /**
     * Run everything the run was asked to run instead of stopping at the first
     * failing case.
@@ -257,12 +260,20 @@ class TestCommand extends Command
     * them deliberately; those are different objects and never land here.
     */
    private null|Suite $Suite = null;
+   /** Active suite index (1-based) for exception and fail-fast tallying */
+   private int $suite = 0;
+   /** Active suite tests path for exception and fail-fast tallying */
+   private string $title = '';
+   /** Whether tally() already printed the active suite's line */
+   private bool $tallied = false;
+   /** Caller Display mask saved at the start of the active suite */
+   private int $segments = Display::MESSAGE;
    // # Live card
    /** Rows painted by the previous live card frame */
    private int $rows = 0;
    /** Last live repaint timestamp — `0.0` while no live frame was painted */
    private float $painted = 0.0;
-   /** PID that owns the live card — forked children must stay silent */
+   /** PID that owns the runner and the live card — forked children must stay silent */
    private int $owner = 0;
 
 
@@ -400,8 +411,24 @@ class TestCommand extends Command
          //   failure exits from within, so Suites::iterate() never counts it.
          //   Self-test probes build throwaway Suites and fail them on purpose;
          //   those are different objects and never land here.
-         $stopped = ($this->Suite->failed ?? 0) > 0 && $this->completed === false;
+         $Suite = $this->Suite;
+         $stopped = ($Suite->failed ?? 0) > 0 && $this->completed === false;
          $failed = ($Suites->failed ?? 0) + ($stopped ? 1 : 0) + $this->failures;
+
+         // ? A fail-fast exit inside Tester::fail() or an abrupt mid-suite exit
+         //   skipped test()'s finally: surface any muted failures, settle
+         //   unreached cases if summarize() never ran, and emit the suite line
+         if ($stopped && $this->tallied === false && $Suite !== null) {
+            $quiet = $this->view === 'heatmap';
+            $this->replay($Suite, $this->segments, $quiet, $this->Level);
+            Display::$segments = $this->segments;
+            Suite::$quiet = $quiet;
+            Suite::$output = $this->Level;
+            if (isSet($Suite->finished) === false && $this->Level === Outputs::Suite && $quiet === false) {
+               $Suite->summarize();
+            }
+            $this->tally($Suite, $this->suite, $this->title);
+         }
 
          // ! A verdict on STDERR — immune to stdout draining, to Display
          //   muting and to a stdout buffer the process never got to flush, so
@@ -490,6 +517,43 @@ class TestCommand extends Command
          return false;
       }
 
+      // ! Output — RENDERING only: how deep the list view goes
+      $output = $options['output'] ?? null;
+      $Level = is_string($output) ? Outputs::tryFrom(strtolower($output)) : null;
+      if ($output !== null && $Level === null) {
+         $value = $this->clean(is_string($output) ? $output : '');
+         if (Results::$enabled) {
+            fwrite(STDERR, "[test] Invalid --output '{$value}'. Use: suite | case | assertion." . PHP_EOL);
+
+            return false;
+         }
+
+         $Output = CLI->Terminal->Output;
+         $Alert = new Alert($Output);
+         $Alert->Type::Failure->set();
+         $Alert->message = "Invalid --output '{$value}'. Use: suite | case | assertion.@.;";
+         $Alert->render();
+
+         return false;
+      }
+      // ? The heatmap renders its own cards: an explicit pair is a contradiction
+      if ($output !== null && $view === 'heatmap' && isSet($options['view'])) {
+         if (Results::$enabled) {
+            fwrite(STDERR, '[test] Drop --output or --view: the heatmap renders its own cards.' . PHP_EOL);
+
+            return false;
+         }
+
+         $Output = CLI->Terminal->Output;
+         $Alert = new Alert($Output);
+         $Alert->Type::Failure->set();
+         // ? Short on purpose, tokens first: the Alert crops to the terminal width
+         $Alert->message = 'Drop --output or --view: the heatmap renders its own cards.@.;';
+         $Alert->render();
+
+         return false;
+      }
+
       // ? Rendering — the heatmap is a LIVE dashboard, so it only earns the
       //   IMPLICIT default when stdout is a terminal that can paint it. A
       //   redirected or piped run is a log (CI, `> out.log`) and renders the
@@ -503,11 +567,19 @@ class TestCommand extends Command
          '0' => false,
          default => defined('STDOUT') && function_exists('stream_isatty') && stream_isatty(STDOUT),
       };
+      // ? A full run that is a log (CI, a pipe, a file) prints one line per
+      //   suite; a targeted run ("debug this one") or a terminal keeps every
+      //   assertion. A failed case prints in full at every level.
+      $Level ??= $targeted === false && $interactive === false
+         ? Outputs::Suite
+         : Outputs::Assertion;
       $this->view = match (true) {
          // ? Agents consume the JSON results document — no view paints over it
          Results::$enabled => 'list',
          // ? An implicit heatmap cannot survive a run that stops at its first red
          $this->sweeping === false => 'list',
+         // ? An explicit output depth is the list's (an explicit heatmap was refused)
+         $output !== null => 'list',
          $view === 'heatmap' && $interactive === false && isSet($options['view']) === false => 'list',
          default => $view,
       };
@@ -524,10 +596,7 @@ class TestCommand extends Command
 
       // ! Tester
       // * Config
-      // ? A sweeping run visits every suite; quiet mutes the ACI per-case
-      //   output because the heatmap card renders it instead.
-      Suite::$exitOnFailure = $this->sweeping === false;
-      Suite::$quiet = $this->view === 'heatmap';
+      $this->Level = $Level;
       // ? Global -v/-vv/-vvv raises the detail of assertion failure Fallbacks
       Assertion::$verbosity = $this->verbosity;
 
@@ -928,22 +997,41 @@ class TestCommand extends Command
          return false;
       }
 
-      // $Tester = new Tester;
-      $Suites->iterate(
-         suite: $suite_index,
-         case: $case_index,
-         iterator: function (string $suite_dir, int $index, int $suite): Suite {
-            try {
-               return $this->test($suite_dir, $index, $suite);
-            }
-            catch (Throwable $Throwable) {
-               $this->record($Throwable, $suite_dir);
+      // ? A sweeping run visits every suite; quiet mutes the ACI per-case
+      //   output because the heatmap card renders it instead. Mutated only once
+      //   all pre-flight refusals above have passed, and restored in finally.
+      $previousExit = Suite::$exitOnFailure;
+      $previousQuiet = Suite::$quiet;
+      $previousOutput = Suite::$output;
+      $previousOwner = $this->owner;
+      $this->owner = $owner ?: 0;
+      Suite::$exitOnFailure = $this->sweeping === false;
+      Suite::$quiet = $this->view === 'heatmap';
+      Suite::$output = $Level;
 
-               throw $Throwable;
+      try {
+         $Suites->iterate(
+            suite: $suite_index,
+            case: $case_index,
+            iterator: function (string $suite_dir, int $index, int $suite): Suite {
+               try {
+                  return $this->test($suite_dir, $index, $suite);
+               }
+               catch (Throwable $Throwable) {
+                  $this->record($Throwable, $suite_dir);
+
+                  throw $Throwable;
+               }
             }
-         }
-      );
-      $Suites->summarize();
+         );
+         $Suites->summarize();
+      }
+      finally {
+         Suite::$exitOnFailure = $previousExit;
+         Suite::$quiet = $previousQuiet;
+         Suite::$output = $previousOutput;
+         $this->owner = $previousOwner;
+      }
 
       // @ Coverage report
       if ($Coverage !== null) {
@@ -1449,6 +1537,7 @@ class TestCommand extends Command
       $Fieldset->content = 'bootgly test @#Black: [suite] [case] @;@.;';
       $Fieldset->content .= 'bootgly test @#Black: [suite] --coverage @;@.;';
       $Fieldset->content .= 'bootgly test @#Black: [suite] --view=heatmap @;@.;';
+      $Fieldset->content .= 'bootgly test @#Black: [suite] --output=LEVEL @;@.;';
       $Fieldset->content .= 'bootgly test @#Black: [suite] --fail-fast @;@.;';
       $Fieldset->content .= 'bootgly test @#Black: benchmark CASE --opponents=LIST --loads=SET:SELECTOR @;';
       $Fieldset->render();
@@ -1458,6 +1547,7 @@ class TestCommand extends Command
       $examples .= '@#Black:bootgly test 23@;' . PHP_EOL;
       $examples .= '@#Black:bootgly test 23 1@;' . PHP_EOL;
       $examples .= '@#Black:bootgly test --view=heatmap@;' . PHP_EOL;
+      $examples .= '@#Black:bootgly test --output=case > tests.log@;  (one line per case, no passing assertion)' . PHP_EOL;
       $examples .= '@#Black:bootgly test 23 --fail-fast@;  (stop at the first failing case)' . PHP_EOL;
       $examples .= '@#Black:php -d opcache.enable_cli=0 bootgly test 8 --coverage-driver=native@;' . PHP_EOL;
       $examples .= '@#Black:bootgly test --coverage --coverage-path=Bootgly/ --coverage-floor=80 --coverage-classes@;  (coverage gate)' . PHP_EOL;
@@ -1498,137 +1588,151 @@ class TestCommand extends Command
       // ! No suite is under the runner until this one loads — a crash before
       //   the include must never be blamed on the previous suite
       $this->Suite = null;
+      $this->tallied = false;
+      $this->suite = $suite ?? Suites::$count;
+      // ! Display & output statics
+      // Suites (e.g. live-server E2E boots, probe suites) may mute the global
+      // Display or mutate Suite::$quiet / Suite::$output; restore the caller's
+      // state so later suites stay visible at the runner's chosen level.
+      $segments = Display::$segments;
+      $this->segments = $segments;
+      $exitOnFailure = Suite::$exitOnFailure;
+      $quiet = Suite::$quiet;
+      $output = Suite::$output;
+      $runner = $this->owner > 0 ? $this->owner : (getmypid() ?: 0);
 
       // ! Entries already inside a tests folder load their own autoboot —
       //   including workspace-root suites (`tests/...`, e.g. the kit example)
-      $hasTests = str_contains($suite_dir, '/tests/')
-         || str_ends_with($suite_dir, '/tests')
-         || str_starts_with($suite_dir, 'tests/');
+      $normalized = rtrim(str_replace('\\', '/', $suite_dir), '/');
+      $hasTests = $normalized === 'tests'
+         || str_contains($normalized, '/tests/')
+         || str_ends_with($normalized, '/tests')
+         || str_starts_with($normalized, 'tests/');
+      // ! Title — the suite's tests directory path
+      $title = $normalized;
+      if ($hasTests === false) {
+         $title .= '/tests';
+      }
+      $this->title = $title;
       $bootstrap_file = str_replace('\\', '/', $suite_dir . ($hasTests ? '' : '/tests') . '/' . BOOTSTRAP_FILENAME);
       $bootstrap_file = preg_replace('#/{2,}#', '/', $bootstrap_file) ?? $bootstrap_file;
       $bootstrap = BOOTGLY_ROOT_DIR !== BOOTGLY_WORKING_DIR
          ? BOOTGLY_WORKING_DIR . $bootstrap_file
          : BOOTGLY_ROOT_DIR . $bootstrap_file;
 
-      if (is_file($bootstrap) === false) {
-         $suite ??= 0;
-         throw new LogicException("Test suite index {$suite} was not loaded or does not exist: {$suite_dir}");
-      }
-
-      // ? Trace each suite boundary to STDERR (immune to Display muting) — set
-      //   BOOTGLY_TEST_TRACE=1 to locate a stall in otherwise-silent suites.
-      if (Environment::get('BOOTGLY_TEST_TRACE')) {
-         fwrite(STDERR, "[test-trace] suite {$suite}: {$suite_dir}" . PHP_EOL);
-      }
-
-      // ? The contract owns exit-on-failure for every suite: a suite autoboot
-      //   may flip the static for ITSELF (the E2E harnesses manage their own
-      //   cases), never for the suites after it
-      Suite::$exitOnFailure = $this->sweeping === false;
-
-      $Suite = include $bootstrap;
-      // ?
-      if ($Suite instanceof Suite === false) {
-         $suite ??= 0;
-         throw new LogicException("Test suite index {$suite} did not load a valid Suite: {$suite_dir}");
-      }
-
-      // ? A case the suite does not register would run nothing and still
-      //   report green — refuse it before the suite is under the runner (a
-      //   suite-level failure, never a list of cases "not reached")
-      if ($index && $index > count($Suite->tests)) {
-         throw new LogicException("Test case index {$index} does not exist in the suite: {$suite_dir}");
-      }
-
-      $this->Suite = $Suite;
-
-      // ! Title — the suite's tests directory path
-      $title = rtrim(str_replace('\\', '/', $suite_dir), '/');
-      if ($hasTests === false) {
-         $title .= '/tests';
-      }
-
-      // ? A suite autoboot may re-enable exit-on-failure — a sweeping run
-      //   overrides it back, whichever view is being rendered
-      if ($this->sweeping) {
-         Suite::$exitOnFailure = false;
-      }
-
-      $Meter = null;
-      $Heatmap = null;
-      if ($this->view === 'heatmap') {
-
-         // ! Card pieces — the Meter gauges CASES (their count is known
-         //   upfront, so progress is deterministic); the Heatmap cells are the
-         //   ASSERTIONS discovered as each case runs. The card paints lazily on
-         //   the first record, so closure/E2E suites that fork (and never run
-         //   a case in this process) never paint an empty card.
-         $totalCases = count($Suite->tests);
-         $Meter = new Meter(CLI->Terminal->Output);
-         $Meter->Gradient = new Gradient(['#98c379']);
-         $Heatmap = new Heatmap(CLI->Terminal->Output);
-
-         $this->rows = 0;
-         $this->painted = 0.0;
-         $this->owner = getmypid() ?: 0;
-
-         // ! Per-case observer — self-test cases build probe Suites of their
-         //   own; only records owned by this Suite feed this card
-         $passed = 0;
-         Suite::$Observer = function (Suite $Notified) use ($Suite, $Meter, $Heatmap, $title, $totalCases, &$passed): void {
-            if ($Notified !== $Suite) {
-               return;
-            }
-            $records = $Notified->records;
-            // ! No record yet looks up '' — the key PHP read for null before 8.5
-            $record = $records[array_key_last($records) ?? ''] ?? null;
-            if ($record === null) {
-               return;
-            }
-
-            $cells = $this->map([$record]);
-            foreach ($cells as $cell) {
-               if ($cell === 'passed') {
-                  $passed++;
-               }
-            }
-
-            $Heatmap->feed(...$cells); // not started — appends silently
-            $this->fill($Meter, $Heatmap, $Suite, $totalCases, $passed);
-
-            // ? Live repaint — interactive terminals, owner process only
-            if (BOOTGLY_TTY === false || getmypid() !== $this->owner) {
-               return;
-            }
-            // ? Throttle
-            if (microtime(true) - $this->painted < 0.1) {
-               return;
-            }
-
-            $this->repaint($this->compose($Meter, $Heatmap, $title));
-         };
-      }
-
-      // ?!
-      // * Config
-      if ($index) {
-         $Suite->target = $index;
-      }
-
-      // ! Display
-      // Suites (e.g. live-server E2E boots) mute the global Display for their
-      // own run; restore the caller's mask so later suites stay visible.
-      $segments = Display::$segments;
-      // ! JIT — a Suite an engine defect crashes under the JIT runs with it off
-      //   (`@`: a JIT disabled at startup cannot change at runtime — the call
-      //   warns and returns false, and the Suite runs as the process does)
-      $JIT = $Suite->JIT ? false : @ini_set('opcache.jit', '0');
+      $JIT = false;
+      // ? Whether the suite returned — one that threw gets tallied by record()
+      //   after Suite::abort() settles its unreached cases
+      $returned = false;
 
       // @
       try {
+         if (is_file($bootstrap) === false) {
+            $suite ??= 0;
+            throw new LogicException("Test suite index {$suite} was not loaded or does not exist: {$suite_dir}");
+         }
+
+         // ? Trace each suite boundary to STDERR (immune to Display muting) — set
+         //   BOOTGLY_TEST_TRACE=1 to locate a stall in otherwise-silent suites.
+         if (Environment::get('BOOTGLY_TEST_TRACE')) {
+            fwrite(STDERR, "[test-trace] suite {$suite}: {$suite_dir}" . PHP_EOL);
+         }
+
+         // ? The contract owns exit-on-failure for every suite: a suite autoboot
+         //   may flip the static for ITSELF (the E2E harnesses manage their own
+         //   cases), never for the suites after it
+         Suite::$exitOnFailure = $this->sweeping === false;
+
+         $Suite = include $bootstrap;
+         // ?
+         if ($Suite instanceof Suite === false) {
+            $suite ??= 0;
+            throw new LogicException("Test suite index {$suite} did not load a valid Suite: {$suite_dir}");
+         }
+
+         // ? A case the suite does not register would run nothing and still
+         //   report green — refuse it before the suite is under the runner (a
+         //   suite-level failure, never a list of cases "not reached")
+         if ($index && $index > count($Suite->tests)) {
+            throw new LogicException("Test case index {$index} does not exist in the suite: {$suite_dir}");
+         }
+
+         $this->Suite = $Suite;
+
+         // ? A suite autoboot may re-enable exit-on-failure — a sweeping run
+         //   overrides it back, whichever view is being rendered
+         if ($this->sweeping) {
+            Suite::$exitOnFailure = false;
+         }
+
+         $Meter = null;
+         $Heatmap = null;
+         if ($this->view === 'heatmap') {
+
+            // ! Card pieces — the Meter gauges CASES (their count is known
+            //   upfront, so progress is deterministic); the Heatmap cells are the
+            //   ASSERTIONS discovered as each case runs. The card paints lazily on
+            //   the first record, so closure/E2E suites that fork (and never run
+            //   a case in this process) never paint an empty card.
+            $totalCases = count($Suite->tests);
+            $Meter = new Meter(CLI->Terminal->Output);
+            $Meter->Gradient = new Gradient(['#98c379']);
+            $Heatmap = new Heatmap(CLI->Terminal->Output);
+
+            $this->rows = 0;
+            $this->painted = 0.0;
+            $this->owner = $runner;
+
+            // ! Per-case observer — self-test cases build probe Suites of their
+            //   own; only records owned by this Suite feed this card
+            $passed = 0;
+            Suite::$Observer = function (Suite $Notified) use ($Suite, $Meter, $Heatmap, $title, $totalCases, &$passed): void {
+               if ($Notified !== $Suite) {
+                  return;
+               }
+               $records = $Notified->records;
+               // ! No record yet looks up '' — the key PHP read for null before 8.5
+               $record = $records[array_key_last($records) ?? ''] ?? null;
+               if ($record === null) {
+                  return;
+               }
+
+               $cells = $this->map([$record]);
+               foreach ($cells as $cell) {
+                  if ($cell === 'passed') {
+                     $passed++;
+                  }
+               }
+
+               $Heatmap->feed(...$cells); // not started — appends silently
+               $this->fill($Meter, $Heatmap, $Suite, $totalCases, $passed);
+
+               // ? Live repaint — interactive terminals, owner process only
+               if (BOOTGLY_TTY === false || getmypid() !== $this->owner) {
+                  return;
+               }
+               // ? Throttle
+               if (microtime(true) - $this->painted < 0.1) {
+                  return;
+               }
+
+               $this->repaint($this->compose($Meter, $Heatmap, $title));
+            };
+         }
+
+         // ?!
+         // * Config
+         if ($index) {
+            $Suite->target = $index;
+         }
+
+         // ! JIT — a Suite an engine defect crashes under the JIT runs with it off
+         //   (`@`: a JIT disabled at startup cannot change at runtime — the call
+         //   warns and returns false, and the Suite runs as the process does)
+         $JIT = $Suite->JIT ? false : @ini_set('opcache.jit', '0');
+
          $autoBoot = $Suite->autoBoot ?? false;
          if ($autoBoot instanceof Closure) {
-            $runner = getmypid();
             try {
                $autoBoot($Suite);
 
@@ -1647,20 +1751,14 @@ class TestCommand extends Command
                //   cases unseen: name each failure where the list shows it —
                //   a failed case or a vacant run, whether it returned or threw,
                //   never from a forked worker
-               if (
-                  getmypid() === $runner
-                  && $Suite->failed > 0
-                  && Display::$segments === Display::NONE && $segments !== Display::NONE
-                  && Results::$enabled === false && Suite::$quiet === false
-               ) {
-                  Display::$segments = $segments;
-                  // @@
-                  foreach ($Suite->failures as $failure) {
-                     // ! Case text is not this program's: plain, never markup
-                     $failure = Escaped::scrub(Controls::escape(mb_scrub($failure, 'UTF-8')));
-                     $Suite->Logger->log(debug: "\033[0;30;41m FAIL \033[0m {$failure}" . PHP_EOL);
-                  }
+               if (getmypid() === $runner) {
+                  $this->replay($Suite, $segments, $quiet, $output);
                }
+            }
+            // ? An escaped forked worker terminates in the outer finally before
+            //   any card plot or return to Suites::iterate()
+            if ($runner > 0 && getmypid() !== $runner) {
+               return $Suite;
             }
             // ? Closure suites run their own lifecycle (E2E boots often fork
             //   server workers, but run their client cases in this process).
@@ -1676,6 +1774,8 @@ class TestCommand extends Command
                }
             }
 
+            $returned = true;
+
             return $Suite;
          }
          else if ($autoBoot) {
@@ -1683,6 +1783,11 @@ class TestCommand extends Command
 
             if ($Suite->autoInstance) {
                $Suite->autoinstance($Suite->autoInstance);
+            }
+            // ? An escaped forked worker terminates in the outer finally before
+            //   summarize(), plot(), or returning to Suites::iterate()
+            if ($runner > 0 && getmypid() !== $runner) {
+               return $Suite;
             }
             if ($Suite->autoSummarize) {
                $Suite->summarize();
@@ -1692,12 +1797,33 @@ class TestCommand extends Command
                $this->plot($Suite, $Meter, $Heatmap, $title);
             }
 
+            $returned = true;
+
             return $Suite;
          }
       }
       finally {
+         // ? A forked worker that escaped its closure autoBoot must never unwind
+         //   into record() or Suites::iterate() nor run parent destructors
+         $current = getmypid();
+         if ($runner > 0 && $current !== false && $current !== $runner) {
+            if (function_exists('posix_kill')) {
+               @posix_kill($current, defined('SIGKILL') ? (int) constant('SIGKILL') : 9);
+            }
+
+            exit(1);
+         }
+
          Display::$segments = $segments;
+         Suite::$exitOnFailure = $exitOnFailure;
+         Suite::$quiet = $quiet;
+         Suite::$output = $output;
          Suite::$Observer = null;
+         // @ Suite output — the suite's one line, under the Display and output
+         //   level restored above, never from a forked worker
+         if ($returned && $this->Suite instanceof Suite) {
+            $this->tally($this->Suite, $this->suite, $title);
+         }
          if ($JIT !== false) {
             @ini_set('opcache.jit', $JIT);
          }
@@ -1747,9 +1873,17 @@ class TestCommand extends Command
     */
    private function record (Throwable $Throwable, string $suite_dir): void
    {
+      // ? Forked workers never record suite-level outcomes
+      if ($this->owner > 0 && getmypid() !== $this->owner) {
+         return;
+      }
+
+      $title = $this->title !== '' ? $this->title : $suite_dir;
+
       // ? The suite loaded — it accounts for its own cases
       if ($this->Suite instanceof Suite) {
          $this->Suite->abort($Throwable);
+         $this->tally($this->Suite, $this->suite, $title);
 
          return;
       }
@@ -1762,6 +1896,127 @@ class TestCommand extends Command
          file: '',
          status: 'failed',
          message: "{$origin}: {$Throwable->getMessage()} in {$Throwable->getFile()}:{$Throwable->getLine()}"
+      );
+      $this->tally(null, $this->suite, $title);
+   }
+   /**
+    * Replay the failures and captured debug output of a muted-Display closure
+    * `autoBoot` suite once the caller's Display is restored.
+    *
+    * @param Suite $Suite
+    * @param int $segments Caller Display mask saved before the suite ran.
+    * @param bool $quiet Saved `Suite::$quiet` before the suite ran.
+    * @param Outputs $Output Saved `Suite::$output` before the suite ran.
+    *
+    * @return void
+    */
+   private function replay (Suite $Suite, int $segments, bool $quiet, Outputs $Output): void
+   {
+      if (
+         $Suite->failed <= 0
+         || Display::$segments !== Display::NONE || $segments === Display::NONE
+         || Results::$enabled || $quiet
+      ) {
+         return;
+      }
+
+      Display::$segments = $segments;
+      Suite::$quiet = false;
+      Suite::$output = $Output;
+      // @ Frame muted failures once across all list output levels
+      $Suite->separate(header: $Suite->name);
+
+      $debugs = [];
+      foreach ($Suite->records as $record) {
+         if ($record['status'] === 'failed') {
+            $debugs[] = $record['debug'] ?? '';
+         }
+      }
+      // @@
+      foreach ($Suite->failures as $failureIndex => $failure) {
+         // ! Case text is not this program's: plain, never markup
+         $failure = $this->clean($failure);
+         $Suite->Logger->log(debug: "\033[0;30;41m FAIL \033[0m {$failure}" . PHP_EOL);
+         $debug = $debugs[$failureIndex] ?? '';
+         if ($debug !== '') {
+            $Suite->Logger->log(debug: rtrim($this->clean($debug, breaks: true), "\n") . PHP_EOL);
+         }
+      }
+   }
+   /**
+    * Tally a Suite in one line — the list view at `Outputs::Suite`.
+    *
+    * Status, index, title, case counts and duration (or `1 failed` when the
+    * suite never loaded); the failed cases were already printed, framed by the
+    * suite header.
+    *
+    * @param null|Suite $Suite `null` when the suite bootstrap failed before returning a `Suite`.
+    * @param int $suite The suite index in the run.
+    * @param string $title The suite's tests directory path.
+    *
+    * @return void
+    */
+   private function tally (null|Suite $Suite, int $suite, string $title): void
+   {
+      // ? Once per suite, only in the list view at Suite output, never for agents
+      if ($this->tallied || Results::$enabled || Suite::$quiet || Suite::$output !== Outputs::Suite) {
+         return;
+      }
+      $this->tallied = true;
+
+      // ? Aligned on the longest registered suite path (`/tests` appended only when absent)
+      $width = 0;
+      foreach ($this->Suites->directories ?? [] as $directory) {
+         $trimmed = rtrim(str_replace('\\', '/', $directory), '/');
+         $hasTests = $trimmed === 'tests'
+            || str_contains($trimmed, '/tests/')
+            || str_ends_with($trimmed, '/tests')
+            || str_starts_with($trimmed, 'tests/');
+         $width = max($width, strlen($trimmed) + ($hasTests ? 0 : 6));
+      }
+      // ! A path is printed as text — controls escaped, bidi stripped, markup defused
+      $clean = $this->clean($title);
+      $title = str_pad($clean, max($width, strlen($clean)));
+
+      if ($Suite === null) {
+         $Logger = $this->Suites->Logger ?? new Logger(channel: Suite::class);
+         $Logger->log(debug:
+            "\033[91m✘\033[0m \033[36m({$suite})\033[0m {$title}  \033[91m1 failed\033[0m" . PHP_EOL
+         );
+
+         return;
+      }
+
+      // !
+      $unreached = 0;
+      foreach ($Suite->records as $record) {
+         if ($record['status'] === 'skipped' && $record['message'] === Suite::UNREACHED) {
+            $unreached++;
+         }
+      }
+      // ? A Suite that never summarized has no finish time of its own
+      $finished = isSet($Suite->finished) ? $Suite->finished : microtime(true);
+      $duration = Benchmark::format($Suite->started, $finished);
+
+      // @
+      $icon = match (true) {
+         $Suite->failed > 0 => "\033[91m✘\033[0m",
+         $Suite->passed === 0 && $Suite->skipped > 0 => "\033[33m─\033[0m",
+         default => "\033[92m✓\033[0m",
+      };
+      $counts = [];
+      if ($Suite->failed > 0) {
+         $counts[] = "\033[91m{$Suite->failed} failed\033[0m";
+      }
+      if ($Suite->skipped > 0) {
+         $note = $unreached > 0 ? " ({$unreached} not reached)" : '';
+         $counts[] = "\033[33m{$Suite->skipped} skipped{$note}\033[0m";
+      }
+      $counts[] = "\033[92m{$Suite->passed} passed\033[0m";
+      $counts = implode(', ', $counts);
+
+      $Suite->Logger->log(debug:
+         "{$icon} \033[36m({$suite})\033[0m {$title}  {$counts} \033[95m+{$duration}s\033[0m" . PHP_EOL
       );
    }
    /**

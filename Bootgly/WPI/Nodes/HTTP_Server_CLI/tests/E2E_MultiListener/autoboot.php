@@ -36,7 +36,6 @@ require_once __DIR__ . '/../HTTP2/Client.php';
 return new Suite(
    // * Config
    autoBoot: function (Suite|null $Suite = null): true {
-      $savedDisplay = Display::$segments;
       Display::show(Display::NONE);
 
       $savedContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : [];
@@ -138,7 +137,6 @@ return new Suite(
          if ($OldEncoder !== null) {
             HTTP_Server_CLI::$Encoder = $OldEncoder;
          }
-         Display::show($savedDisplay);
       }
 
       return true;

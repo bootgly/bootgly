@@ -137,5 +137,7 @@ return new Suite(
       '9.5.2-Suite-nested_failure',
       // # 1.4.0: the agent document lists the assertions each case skipped
       '9.6.1-Results-skips',
+      // # the list output level decides how deep a case prints (--output)
+      '9.7.1-Suite-output_levels',
    ]
 );

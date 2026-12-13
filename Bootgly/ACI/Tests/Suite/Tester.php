@@ -17,16 +17,21 @@ use const STR_PAD_BOTH;
 use const STR_PAD_RIGHT;
 use function array_reduce;
 use function array_values;
+use function constant;
 use function count;
 use function current;
+use function defined;
 use function error_reporting;
 use function file_put_contents;
+use function function_exists;
+use function getmypid;
 use function gettype;
 use function is_a;
 use function microtime;
 use function ob_end_clean;
 use function ob_get_clean;
 use function ob_start;
+use function posix_kill;
 use function preg_replace;
 use function sprintf;
 use function str_pad;
@@ -44,6 +49,7 @@ use ReflectionUnionType;
 use Throwable;
 use UnderflowException;
 
+use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertions;
@@ -51,6 +57,7 @@ use Bootgly\ACI\Tests\Benchmark;
 use Bootgly\ACI\Tests\Fixture;
 use Bootgly\ACI\Tests\Results;
 use Bootgly\ACI\Tests\Suite;
+use Bootgly\ACI\Tests\Suite\Outputs;
 use Bootgly\ACI\Tests\Suite\Test;
 
 
@@ -226,7 +233,7 @@ class Tester
    }
    public function separate (): void
    {
-      if (Results::$enabled || Suite::$quiet) {
+      if (Results::$enabled || Suite::$quiet || Suite::$output === Outputs::Suite) {
          return;
       }
 
@@ -322,6 +329,8 @@ class Tester
       //   handler is registered at E_ALL but short-circuits on
       //   `error_reporting() & $level`, so raising it here is what makes it fire.
       $reporting = error_reporting(E_ALL);
+      $runner = getmypid() ?: 0;
+      $segments = Display::$segments;
 
       try {
          ob_start();
@@ -393,6 +402,8 @@ class Tester
             $this->results[] = true;
          }
 
+         $this->contain($runner);
+         Display::$segments = $segments;
          $this->postest();
 
          // ---
@@ -401,8 +412,10 @@ class Tester
          }
       }
       catch (AssertionError $AssertionError) {
+         $this->contain($runner);
          @ob_end_clean();
 
+         Display::$segments = $segments;
          $this->postest();
 
          // ---
@@ -416,15 +429,19 @@ class Tester
          }
       }
       catch (UnderflowException $Exception) {
+         $this->contain($runner);
          // @ ignore — but still run postest() so the fixture lifecycle
          //   completes even when an assertion yielded null.
+         Display::$segments = $segments;
          $this->postest();
 
          $this->ignore('ignored: an assertion yielded null');
       }
       catch (Throwable $Throwable) {
+         $this->contain($runner);
          @ob_end_clean();
 
+         Display::$segments = $segments;
          $this->postest();
 
          // ? A crashed Case is a failed test, not a runner abort: rethrowing
@@ -446,6 +463,8 @@ class Tester
          }
       }
       finally {
+         $this->contain($runner);
+         Display::$segments = $segments;
          error_reporting($reporting);
 
          if ($retest) {
@@ -458,6 +477,26 @@ class Tester
 
             $this->test(...$arguments);
          }
+      }
+   }
+
+   /**
+    * Terminate a forked child that escaped a case body before it can touch
+    * runner statics, Display, Results, fixtures, or parent destructors.
+    *
+    * @param int $runner PID that started executing this case.
+    *
+    * @return void
+    */
+   private function contain (int $runner): void
+   {
+      $current = getmypid();
+      if ($runner > 0 && $current !== false && $current !== $runner) {
+         if (function_exists('posix_kill')) {
+            @posix_kill($current, defined('SIGKILL') ? (int) constant('SIGKILL') : 9);
+         }
+
+         exit(1);
       }
    }
 
@@ -634,7 +673,18 @@ class Tester
          (Suite::$Observer)($this->Suite);
       }
 
+      $exiting = Suite::$exitOnFailure && Suite::$quiet === false && $this->Test->retest === null;
       if (Results::$enabled === false && Suite::$quiet === false) {
+         // ? A fail-fast exit terminates here, bypassing the runner's Display
+         //   restore — unmute now so the stopping failure is never lost
+         if ($exiting && (Display::$segments & Display::MESSAGE) === 0) {
+            Display::show(Display::MESSAGE);
+         }
+         // ? Suite output — frame with the suite header once if not yet printed
+         if (Suite::$output === Outputs::Suite) {
+            $this->Suite->separate(header: $this->Suite->name);
+         }
+
          // header
          $this->Logger->log(debug: 
             "\033[30m\033[47m " . $case . " \033[0m" .
@@ -670,7 +720,7 @@ class Tester
       // @ exit
       // ? Quiet runs feed a runner view (dashboard) — they must survive the
       //   whole run, even when a mid-suite `new Suite` re-enables the static.
-      if (Suite::$exitOnFailure && Suite::$quiet === false && $this->Test->retest === null) {
+      if ($exiting) {
          $this->Suite->summarize();
 
          if (Results::$enabled) {
@@ -704,7 +754,9 @@ class Tester
       }
 
       // @ output
-      if (Results::$enabled === false && Suite::$quiet === false) {
+      // ? Suite output — a passing case prints nothing (the runner prints the
+      //   suite's line); Case output — its line, without its assertions
+      if (Results::$enabled === false && Suite::$quiet === false && Suite::$output !== Outputs::Suite) {
          // header
          $this->Logger->log(debug: 
             "\033[47;30m " . $case . " \033[0m" .
@@ -713,7 +765,9 @@ class Tester
             "\033[1;35m +" . $elapsed . "s\033[0m" . PHP_EOL
          );
          // assertions
-         $this->describing(status: true);
+         if (Suite::$output === Outputs::Assertion) {
+            $this->describing(status: true);
+         }
       }
 
       // @ Record result for AI agent output

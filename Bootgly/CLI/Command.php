@@ -164,8 +164,8 @@ abstract class Command
    {
       // ! UTF-8 only — a stray byte becomes `?`
       $text = mb_scrub($text, 'UTF-8');
-      // ! The zero-width / bidi format characters that disguise a path
-      $text = preg_replace('/[\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}-\x{2064}\x{2066}-\x{206F}\x{FEFF}]/u', '', $text) ?? '';
+      // ! The zero-width / bidi format characters that disguise a path (ALM U+061C included)
+      $text = preg_replace('/[\x{061C}\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}-\x{2064}\x{2066}-\x{206F}\x{FEFF}]/u', '', $text) ?? '';
 
       // : Controls shown (`\u001b`, `\u009b`, `\t`), markup defused
       return TemplateEscaped::scrub(Controls::escape($text, $breaks === true ? "\n" : ''));

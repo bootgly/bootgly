@@ -171,8 +171,9 @@ return new Test(
          }
 
          // @ Inside a registered project: only ITS registry runs, and the
-         //   run's first line states the resolution
-         [$status, $output] = $run([$entry, 'test'], $human, "{$directory}/projects/App");
+         //   run's first line states the resolution (`--output=case`: the
+         //   case names are the witness, and a piped full run prints suites)
+         [$status, $output] = $run([$entry, 'test', '--output=case'], $human, "{$directory}/projects/App");
          yield assert(
             assertion: $status === 0
                && str_starts_with($output, '[test] scope: projects/App/')
@@ -182,7 +183,7 @@ return new Test(
          );
 
          // @ Deep inside a NESTED project: the longest registered path wins
-         [$status, $output] = $run([$entry, 'test'], $human, "{$directory}/projects/App/API/tests/deep");
+         [$status, $output] = $run([$entry, 'test', '--output=case'], $human, "{$directory}/projects/App/API/tests/deep");
          yield assert(
             assertion: $status === 0
                && str_starts_with($output, '[test] scope: projects/App/API/')
