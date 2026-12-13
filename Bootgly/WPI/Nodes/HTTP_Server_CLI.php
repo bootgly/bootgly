@@ -41,6 +41,7 @@ use const STREAM_SERVER_LISTEN;
 use const STREAM_SOCK_DGRAM;
 use const STREAM_SOCK_STREAM;
 use const WNOHANG;
+use function array_chunk;
 use function array_key_first;
 use function array_keys;
 use function array_reverse;
@@ -113,7 +114,6 @@ use function str_replace;
 use function str_starts_with;
 use function stream_context_create;
 use function stream_get_contents;
-use function stream_select;
 use function stream_set_blocking;
 use function stream_set_timeout;
 use function stream_socket_accept;
@@ -148,6 +148,7 @@ use const Bootgly\ABI\BOOTSTRAP_FILENAME;
 use const Bootgly\WPI;
 use Bootgly\ABI\Configs as Configuring;
 use Bootgly\ABI\Debugging\Data\Throwables\Exceptions;
+use Bootgly\ABI\Events\Selector;
 use Bootgly\ABI\IO\FS\File;
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Logs\Logger;
@@ -1792,6 +1793,10 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             continue;
          }
 
+         if (is_resource($Connection->Socket) === false) {
+            continue;
+         }
+
          $Sockets[$id] = $Connection->Socket;
       }
       // ?
@@ -1800,14 +1805,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       // ! Input already waiting (a request, or the peer's close) is read by
-      //   the loop first — keys are kept by the select
-      $Readable = $Sockets;
-      $Writes = null;
-      $Excepts = null;
-      if (@stream_select($Readable, $Writes, $Excepts, 0) === false) {
-         return;
-      }
-
+      //   the loop first — keys are kept by the poll. Poll in bounded chunks
+      //   so a recycling worker with thousands of idle connections never
+      //   doubles its kernel watches or fails open on one bad descriptor.
       // @@ Close the silent ones — connections with bytes still queued in kernel
       //    `SO_SNDBUF` (in-flight response during graceful reload) linger via
       //    `finish()`, while drained TCP/TLS sockets close in 0 ms (H-HSC-32).
@@ -1818,16 +1818,25 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          null,
          Connection::class
       );
-      foreach ($Sockets as $id => $Socket) {
-         if (isSet($Readable[$id])) {
+      foreach (array_chunk($Sockets, 512, preserve_keys: true) as $Chunk) {
+         $Readable = $Chunk;
+         $Writes = [];
+         if (Selector::poll($Readable, $Writes, 0) === false) {
             continue;
          }
 
-         $Connection = Connections::$Connections[$id] ?? null;
-         if ($Connection === null) {
-            continue;
+         // @@ Close the silent ones in this chunk
+         foreach ($Chunk as $id => $Socket) {
+            if (isSet($Readable[$id])) {
+               continue;
+            }
+
+            $Connection = Connections::$Connections[$id] ?? null;
+            if ($Connection === null) {
+               continue;
+            }
+            ($Settle)($Connection);
          }
-         ($Settle)($Connection);
       }
    }
 
@@ -2412,9 +2421,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $seconds = (int) $remaining;
             $microseconds = (int) (($remaining - $seconds) * 1_000_000);
             $read = [$Pair[0]];
-            $write = null;
-            $except = null;
-            $selected = @stream_select($read, $write, $except, $seconds, $microseconds);
+            $write = [];
+            $selected = Selector::poll($read, $write, $seconds, $microseconds);
             if ($selected !== 1) {
                break;
             }
@@ -2617,8 +2625,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                $write[] = $client['socket'];
             }
          }
-         $except = null;
-         @stream_select($read, $write, $except, 1, 0);
+         Selector::poll($read, $write, 1, 0);
 
          // @ Accept every queued connection without blocking. A fixed cap
          //   bounds descriptors/memory under a validation-port flood.
@@ -4016,8 +4023,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                $Connection->input = '';
 
                // @ Detect dead/stale connection from previous test's reject/close
-               $r = [$Socket]; $w = null; $e = null;
-               if (@feof($Socket) || @stream_select($r, $w, $e, 0, 10000) > 0) {
+               $r = [$Socket]; $w = [];
+               $ready = Selector::poll($r, $w, 0, 10000);
+               if (@feof($Socket) || (is_int($ready) && $ready > 0)) {
                   // @@ Drain stale data from socket buffer
                   while (@fread($Socket, 65535) !== '' && !@feof($Socket)) {}
                   // @ Reconnect with fresh socket

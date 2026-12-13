@@ -31,5 +31,7 @@ return new Suite(
       '2.2-watcher-timers',
       '2.3-watcher-signals',
       '2.4-watcher-fibers',
+      // # 1.5.0: backend-agnostic Guard and Timers primitives
+      '3.1-guard-and-timers',
    ]
 );

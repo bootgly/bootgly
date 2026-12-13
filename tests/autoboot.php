@@ -2,6 +2,7 @@
 
 use Bootgly\ACI\Tests\Suites;
 
+
 return new Suites(
    directories: [
       // ! Abstract Bootable Interface (ABI)
@@ -289,5 +290,8 @@ return new Suites(
       // # 1.5.0: Multi-listener HTTP_Server_CLI (4 mixed listeners + AutoTLS secondary)
       //   (appended last to keep every suite index above stable)
       'Bootgly/WPI/Nodes/HTTP_Server_CLI/tests/E2E_MultiListener/',
+      // # The `Io\Poll` event loop (PHP 8.6) against the loop contract
+      //   (appended last to keep every suite index above stable)
+      'Bootgly/WPI/Events/tests/',
    ]
 );

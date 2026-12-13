@@ -19,7 +19,6 @@ use function is_finite;
 use function is_resource;
 use function microtime;
 use function min;
-use function stream_select;
 use function stream_socket_recvfrom;
 use function stream_socket_sendto;
 use function strlen;
@@ -32,6 +31,7 @@ use Throwable;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
+use Bootgly\ABI\Events\Selector;
 use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\WPI;
@@ -398,15 +398,14 @@ class Packages implements WPI\Connections\Packages
                continue;
             }
 
-            // @ Block until readable or the bound (an interrupted select is
+            // @ Block until readable or the bound (an interrupted poll is
             //   re-proven by the probe above)
             $read = [$Socket];
-            $write = null;
-            $except = null;
+            $write = [];
             $seconds = (int) ($remaining / 1_000_000_000);
             $microseconds = (int) (($remaining % 1_000_000_000) / 1_000);
             try {
-               @stream_select($read, $write, $except, $seconds, $microseconds);
+               Selector::poll($read, $write, $seconds, $microseconds);
             }
             catch (Throwable) {
                // ...
@@ -442,10 +441,9 @@ class Packages implements WPI\Connections\Packages
       // @@ At most two attempts
       for ($attempt = 0; $attempt < 2; $attempt++) {
          $read = [$Socket];
-         $write = null;
-         $except = null;
+         $write = [];
          try {
-            $selected = @stream_select($read, $write, $except, 0, 0);
+            $selected = Selector::poll($read, $write, 0, 0);
          }
          catch (Throwable) {
             $selected = false;

@@ -22,6 +22,11 @@ parameters:
       - ../Bootgly/
       - ../scripts/
       - __docker__/provenance.php
+   # PHP 8.6's `Io\Poll` (the `Poll` event loop): the 8.4/8.5 targets do not know
+   # `StreamPollHandle` nor `Time\Duration`, and the bundled stubs type the event
+   # and watcher lists as bare arrays.
+   scanFiles:
+      - phpstan/Io.Poll.stub
    ignoreErrors:
       - identifier: property.uninitializedReadonly
       - identifier: property.private

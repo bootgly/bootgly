@@ -1,6 +1,8 @@
 <?php
 
 use Bootgly\ABI\Debugging\Data\Vars;
+use Bootgly\ACI\Events\Timers;
+use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
@@ -34,6 +36,11 @@ $State->timers = [];
 // @ The recurring timers this worker's loop holds right now
 $Timers = static function (): array {
    $Loop = HTTP_Server_CLI::$Event;
+   if ($Loop instanceof Poll) {
+      $Store = new ReflectionProperty(Poll::class, 'Timers')->getValue($Loop);
+
+      return array_keys(new ReflectionProperty(Timers::class, 'Repeaters')->getValue($Store));
+   }
 
    return $Loop instanceof Select
       ? array_keys(new ReflectionProperty(Select::class, 'Repeaters')->getValue($Loop))

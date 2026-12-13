@@ -4,6 +4,8 @@ use Bootgly\ABI\Debugging\Data\Vars;
 use Bootgly\ACI\Tests\Suite\Test\Separator;
 use Bootgly\ADI\Database\Pool;
 use Bootgly\ADI\Databases\KV as KVDatabase;
+use Bootgly\WPI\Events\Capacity;
+use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
@@ -124,8 +126,8 @@ $Census = static function (null|KVDatabase $KV, bool $ports = false) use ($Descr
    $Pool = $KV?->Pool;
    $Event = TCP_Server_CLI::$Event;
    $reads = null;
-   if ($Event instanceof Select) {
-      $reads = count((array) new ReflectionProperty(Select::class, 'reads')->getValue($Event));
+   if ($Event instanceof Select || $Event instanceof Poll) {
+      $reads = count((array) new ReflectionProperty($Event::class, 'reads')->getValue($Event));
    }
 
    // ! Slots still quarantined for withdrawn statements (unexpired only)
@@ -150,6 +152,7 @@ $Census = static function (null|KVDatabase $KV, bool $ports = false) use ($Descr
       'reads' => $reads,
       ...$Descriptors(),
       'headroom' => TCP_Server_CLI::$headroom,
+      'capacity' => $Event instanceof Capacity ? $Event->capacity : Select::CAPACITY,
    ];
    if ($ports) {
       $census['ports'] = [];
@@ -454,6 +457,7 @@ return new Test(
          $Query,
          $Read,
          $Release,
+         $reserve,
          $surplus,
       ): string {
          $census = "GET /rh3/census HTTP/1.1\r\n"
@@ -498,10 +502,13 @@ return new Test(
             }
 
             // ! The flood is sized from this case's own reserve, never from
-            //   what the worker reports: a worker that ignores the reserve
-            //   admits it whole
+            //   what the worker reports as headroom: a worker that ignores
+            //   the reserve admits it whole. Under Poll with a tight soft
+            //   RLIMIT_NOFILE (e.g. 1024), `$baseline['capacity'] < 1000`, so
+            //   the admissible ceiling is `min($cap, capacity - $reserve)`.
             $baseline = $Parse($Ask('C'), 'CENSUS:');
-            $admit = $cap - (int) $baseline['connections'];
+            $effectiveCap = min($cap, (int) ($baseline['capacity'] ?? Select::CAPACITY) - $reserve);
+            $admit = $effectiveCap - (int) $baseline['connections'];
             $count = $admit + $surplus;
             $master = $Descriptors();
 
@@ -516,7 +523,7 @@ return new Test(
             );
             $fault = match (true) {
                $admit < 1
-                  => "the worker already holds {$baseline['connections']} clients: none left to admit under {$cap}",
+                  => "the worker already holds {$baseline['connections']} clients: none left to admit under {$effectiveCap}",
                $master['descriptors'] === null || ($baseline['descriptors'] ?? null) === null
                   => 'descriptors cannot be counted (/proc/self/fd is unreadable)',
                $master['limit'] === null || ($baseline['limit'] ?? null) === null
@@ -616,7 +623,7 @@ return new Test(
             $evidence = [
                'baseline' => $baseline,
                'master' => $master,
-               'cap' => $cap,
+               'cap' => $effectiveCap,
                'flood' => count($flood),
                'settled' => $settled,
                'admitted' => $admitted,
@@ -698,9 +705,13 @@ return new Test(
          }
 
          // @ Raise this worker's selector reserve for the headroom leg; its
-         //   own value comes back at teardown
+         //   own value comes back at teardown. On Poll (`capacity > Select::CAPACITY`),
+         //   keep the admissible census at `Select::CAPACITY - $reserve` so the
+         //   reserve still forces real saturation within FD_SETSIZE.
          $Probe->previous ??= TCP_Server_CLI::$headroom;
-         TCP_Server_CLI::$headroom = $reserve;
+         $Event = TCP_Server_CLI::$Event;
+         $capacity = $Event instanceof Capacity ? $Event->capacity : Select::CAPACITY;
+         TCP_Server_CLI::$headroom = max($reserve, $capacity - (Select::CAPACITY - $reserve));
 
          // ! Per-worker pool with one slot: a leaked claim blocks every later command
          $Probe->KV = new KVDatabase([
@@ -881,9 +892,15 @@ return new Test(
 
       // @ Setup: an empty single-slot pool, the worker's reserve raised
       $setup = $Decode($setupWire, 'RH3-SETUP:');
+      $setupCapacity = $setup['capacity'] ?? null;
+      $expectedReserve = is_int($setupCapacity)
+         ? max($reserve, $setupCapacity - $cap)
+         : null;
       if (
          $Pool($setup) !== ['busy' => 0, 'idle' => 0, 'pending' => 0, 'created' => 0, 'quarantine' => 0]
-         || ($setup['headroom'] ?? null) !== $reserve
+         || $expectedReserve === null
+         || ($setup['headroom'] ?? null) !== $expectedReserve
+         || ($setup['headroom'] ?? 0) < $reserve
          || is_int($setup['previous'] ?? null) === false
       ) {
          return 'RH-H3 setup did not build an empty KV pool under the raised selector reserve: ' . json_encode($setupWire);
@@ -948,12 +965,15 @@ return new Test(
       $floodWire = (string) ($headroom['wire'] ?? '');
       $baseline = $headroom['baseline'] ?? [];
       $recovered = $headroom['recovered'] ?? null;
+      $expectedCap = min($cap, $setupCapacity - $reserve);
 
       if (
-         ($baseline['headroom'] ?? null) !== $reserve
-         || ($headroom['cap'] ?? null) !== $cap
-         || ($settled['connections'] ?? null) !== $cap
-         || ($settled['reads'] ?? PHP_INT_MAX) > $cap + 1
+         ($baseline['headroom'] ?? null) !== ($setup['headroom'] ?? null)
+         || ($baseline['capacity'] ?? null) !== $setupCapacity
+         || $expectedCap !== $setupCapacity - $expectedReserve
+         || ($headroom['cap'] ?? null) !== $expectedCap
+         || ($settled['connections'] ?? null) !== $expectedCap
+         || ($settled['reads'] ?? PHP_INT_MAX) > $expectedCap + 1
          || ($headroom['admitted'] ?? 0) + ($headroom['refused'] ?? 0) !== ($headroom['flood'] ?? null)
          || ($headroom['refused'] ?? 0) < 1
          || ($headroom['refused'] ?? 0) > $surplus
@@ -965,8 +985,8 @@ return new Test(
          || ($result['value'] ?? null) !== 'HEADROOM'
          || array_key_exists('error', $result) === false
          || $result['error'] !== null
-         || ($result['census']['connections'] ?? null) !== $cap
-         || ($result['census']['reads'] ?? PHP_INT_MAX) > $cap + 2
+         || ($result['census']['connections'] ?? null) !== $expectedCap
+         || ($result['census']['reads'] ?? PHP_INT_MAX) > $expectedCap + 2
          || str_starts_with($floodWire, 'HTTP/1.1 200 OK') === false
          || str_ends_with($floodWire, "\r\n\r\nRH3-HEADROOM:\"HEADROOM\"") === false
          || $recovered === null
@@ -975,8 +995,8 @@ return new Test(
          Vars::$labels = ['RH-H3 selector headroom under an idle flood'];
          dump(json_encode($headroom));
 
-         return "RH-H3 regression: an idle flood past the admissible census did not stop at {$cap} "
-            . "clients (Select::CAPACITY - {$reserve}) and leave the deferred dependency wait its "
+         return "RH-H3 regression: an idle flood past the admissible census did not stop at {$expectedCap} "
+            . "clients (capacity {$setupCapacity} - reserve {$expectedReserve}) and leave the deferred dependency wait its "
             . 'selector reserve. Evidence: ' . json_encode($headroom);
       }
 

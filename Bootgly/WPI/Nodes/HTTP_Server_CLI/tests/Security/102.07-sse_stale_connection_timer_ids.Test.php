@@ -2,7 +2,9 @@
 
 use Bootgly\ACI\Events\Repeating;
 use Bootgly\ACI\Events\Timer;
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Suite\Test\Separator;
+use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Modules\HTTP2;
@@ -79,8 +81,14 @@ $Recurring = static function (): null|array {
    if ($Loop instanceof Repeating === false) {
       return null;
    }
-   if ($Loop instanceof Select === false) {
+   if (($Loop instanceof Select || $Loop instanceof Poll) === false) {
       return [-1];
+   }
+
+   if ($Loop instanceof Poll) {
+      $Store = new ReflectionProperty(Poll::class, 'Timers')->getValue($Loop);
+
+      return array_keys(new ReflectionProperty(Timers::class, 'Repeaters')->getValue($Store));
    }
 
    // :

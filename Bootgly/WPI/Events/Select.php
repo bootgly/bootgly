@@ -21,12 +21,18 @@ use function array_shift;
 use function constant;
 use function count;
 use function defined;
+use function gc_disable;
+use function gc_enable;
+use function gc_enabled;
 use function get_debug_type;
 use function hrtime;
+use function in_array;
 use function intdiv;
+use function is_array;
 use function is_finite;
 use function is_int;
 use function is_resource;
+use function is_string;
 use function max;
 use function microtime;
 use function min;
@@ -35,14 +41,16 @@ use function pcntl_signal_dispatch;
 use function pcntl_signal_get_handler;
 use function sleep;
 use function spl_object_id;
+use function str_contains;
+use function str_starts_with;
 use function stream_select;
+use function strtolower;
 use function usleep;
 use function var_export;
 use Closure;
 use Fiber;
 use InvalidArgumentException;
 use LogicException;
-use ReflectionFunction;
 use RuntimeException;
 use SplMinHeap;
 use Throwable;
@@ -57,12 +65,14 @@ use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Events\Repeating;
 use Bootgly\ACI\Events\Scheduler;
 use Bootgly\ACI\Events\Signalling;
+use Bootgly\ACI\Events\Signalling\Trampolines;
 use Bootgly\WPI\Connections;
 use Bootgly\WPI\Connections\Acceptor;
 use Bootgly\WPI\Events;
+use Bootgly\WPI\Events\Capacity;
 
 
-class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signalling
+class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signalling, Capacity
 {
    /**
     * Entries each descriptor table admits (reads, writes) — shared by client
@@ -179,6 +189,8 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
    private array $Handlers = [];
    /** @var array<int,callable|int> */
    private array $dispositions = [];
+   /** @var array<int,true> */
+   private array $untrapping = [];
    private null|Closure $Trampoline = null;
    // # Backend
    // @ Consecutive false selector returns. A timeout is not a failure.
@@ -193,6 +205,12 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
     * callbacks may reuse it instead of paying one clock syscall per socket.
     */
    public private(set) int $wakeNS = 0;
+   /**
+    * Descriptors this loop can watch at once: `CAPACITY` entries per table.
+    */
+   public int $capacity {
+      get => self::CAPACITY;
+   }
 
 
    public function __construct (Connections &$Connections)
@@ -590,56 +608,150 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
          throw new InvalidArgumentException("Signal {$signal} cannot be trapped.");
       }
 
+      if (isset($this->untrapping[$signal])) {
+         throw new LogicException("Signal {$signal} is being released by this loop.");
+      }
+
       $Trampoline = $this->Trampoline ??= $this->relay(...);
 
       // @ Install — once per signal, and again if something replaced it
-      $current = pcntl_signal_get_handler($signal);
-      if ($current !== $Trampoline) {
-         // ? Signals belong to the process: one loop holds each at a time
-         if ($current instanceof Closure) {
-            $Holder = (new ReflectionFunction($current))->getClosureThis();
-            if (
-               $Holder instanceof self && $Holder !== $this
-               && $Holder->Trampoline === $current
-            ) {
-               if (isset($Holder->Handlers[$signal])) {
-                  throw new LogicException(
-                     "Signal {$signal} is trapped by another loop of this process."
-                  );
+      // ! Validate outside gc_disable() so any E_DEPRECATED error handler runs
+      //   with GC enabled, then re-read and commit atomically under gc_disable()
+      //   retrying if the OS handler changed during validation
+      for ($attempt = 0; $attempt < 8; $attempt++) {
+         $current = null;
+         $saved = SIG_DFL;
+         $Retry = null;
+         $Installed = null;
+         $Validated = null;
+         $OldDisposition = null;
+         $OldHandler = null;
+         $committed = false;
+         try {
+            $current = pcntl_signal_get_handler($signal);
+            if ($current !== $Trampoline) {
+               $saved = $current;
+               // ? Signals belong to the process: one loop holds each at a time
+               if ($current instanceof Closure) {
+                  $held = Trampolines::inspect($current, $this, $signal);
+                  if ($held === true) {
+                     throw new LogicException(
+                        "Signal {$signal} is trapped by another loop of this process."
+                     );
+                  }
+                  if ($held === false) {
+                     // ? That loop released the signal and other code put its
+                     //   trampoline back: nothing older is known
+                     $saved = SIG_DFL;
+                  }
                }
-
-               // ? That loop released the signal and other code put its
-               //   trampoline back: nothing older is known
-               $current = SIG_DFL;
+               // ? What is installed must be something this loop can put back — a
+               //   callable only its own class may call is not
+               if (is_int($saved) === false) {
+                  try {
+                     $Validated = Closure::fromCallable($saved);
+                  }
+                  catch (TypeError) {
+                     throw new LogicException(
+                        "Signal {$signal} has a handler this loop could not put back."
+                     );
+                  }
+               }
             }
-         }
-         // ? What is installed must be something this loop can put back — a
-         //   callable only its own class may call is not
-         if (is_int($current) === false) {
+
+            $gc = gc_enabled();
             try {
-               Closure::fromCallable($current);
+               if ($gc) {
+                  gc_disable();
+               }
+               if (isset($this->untrapping[$signal])) {
+                  throw new LogicException("Signal {$signal} is being released by this loop.");
+               }
+               $live = pcntl_signal_get_handler($signal);
+               if ($live !== $current) {
+                  $Retry = $live;
+                  $live = null;
+               }
+               else if ($current !== $Trampoline) {
+                  $live = null;
+                  if ($current instanceof Closure) {
+                     $held = Trampolines::inspect($current, $this, $signal);
+                     if ($held === true) {
+                        throw new LogicException(
+                           "Signal {$signal} is trapped by another loop of this process."
+                        );
+                     }
+                     if ($held === false) {
+                        $saved = SIG_DFL;
+                     }
+                  }
+                  $Installed = $current;
+                  $OldDisposition = $this->dispositions[$signal] ?? null;
+                  $OldHandler = $this->Handlers[$signal] ?? null;
+                  $this->dispositions[$signal] = $saved;
+                  $this->Handlers[$signal] = $Handler;
+                  Trampolines::claim($Trampoline, $this, $signal);
+                  pcntl_signal($signal, $Trampoline, false);
+                  $committed = true;
+               }
+               else {
+                  $live = null;
+                  // ? The trampoline is installed and this loop holds no handler for the
+                  //   signal: other code put it back after this loop released the signal
+                  //   (a save and restore around the release) — nothing older is known
+                  $OldHandler = $this->Handlers[$signal] ?? null;
+                  $this->dispositions[$signal] ??= SIG_DFL;
+                  $this->Handlers[$signal] = $Handler;
+                  Trampolines::claim($Trampoline, $this, $signal);
+                  $committed = true;
+               }
             }
-            catch (TypeError) {
-               throw new LogicException(
-                  "Signal {$signal} has a handler this loop could not put back."
-               );
+            finally {
+               if ($gc) {
+                  gc_enable();
+               }
+            }
+         }
+         finally {
+            try {
+               $Retry = null;
+            }
+            finally {
+               try {
+                  $Validated = null;
+               }
+               finally {
+                  try {
+                     $Installed = null;
+                  }
+                  finally {
+                     try {
+                        $current = null;
+                     }
+                     finally {
+                        try {
+                           $saved = SIG_DFL;
+                        }
+                        finally {
+                           try {
+                              $OldDisposition = null;
+                           }
+                           finally {
+                              $OldHandler = null;
+                           }
+                        }
+                     }
+                  }
+               }
             }
          }
 
-         // ! The handler before the trampoline: under asynchronous delivery
-         //   a signal may arrive between the two
-         $this->dispositions[$signal] = $current;
-         $this->Handlers[$signal] = $Handler;
-         pcntl_signal($signal, $Trampoline, false);
-
-         return;
+         if ($committed) {
+            return;
+         }
       }
 
-      // ? The trampoline is installed and this loop holds no handler for the
-      //   signal: other code put it back after this loop released the signal
-      //   (a save and restore around the release) — nothing older is known
-      $this->dispositions[$signal] ??= SIG_DFL;
-      $this->Handlers[$signal] = $Handler;
+      throw new LogicException("Signal {$signal} changed concurrently during trap().");
    }
    /**
     * Release a signal this loop trapped.
@@ -657,17 +769,95 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
     */
    public function untrap (int $signal): bool
    {
-      if (isset($this->Handlers[$signal]) === false) {
+      if (isset($this->Handlers[$signal]) === false || isset($this->untrapping[$signal])) {
          return false;
       }
 
       // ? Only while this loop's trampoline is still the one installed —
-      //   and before the handler goes: under asynchronous delivery a signal
-      //   may arrive between the two
-      if (pcntl_signal_get_handler($signal) === $this->Trampoline) {
-         pcntl_signal($signal, $this->dispositions[$signal], false);
+      //   restore the saved OS disposition before detaching loop state and
+      //   Trampolines (re-enabling GC around pcntl_signal() only for legacy
+      //   relative/colon dispositions that may emit E_DEPRECATED)
+      $Installed = null;
+      $OldHandler = null;
+      $OldDisposition = null;
+      try {
+         $gc = false;
+         $keepGcOff = false;
+         try {
+            $gc = gc_enabled();
+            if ($gc) {
+               gc_disable();
+            }
+            $Installed = pcntl_signal_get_handler($signal);
+            $OldDisposition = $this->dispositions[$signal];
+            $restore = $Installed === $this->Trampoline;
+            // ? Only legacy relative/colon callables can emit E_DEPRECATED in pcntl_signal():
+            //   re-enable GC before pcntl_signal() for those so any error handler runs
+            //   with GC enabled while preserving restore-before-drop order
+            $lower = is_string($OldDisposition) ? strtolower($OldDisposition) : '';
+            $legacy = (
+               $lower !== ''
+               && (
+                  str_starts_with($lower, 'self::')
+                  || str_starts_with($lower, 'parent::')
+                  || str_starts_with($lower, 'static::')
+               )
+            )
+            || (
+               is_array($OldDisposition)
+               && (
+                  str_contains($OldDisposition[1], '::')
+                  || (is_string($OldDisposition[0]) && in_array(strtolower($OldDisposition[0]), ['self', 'parent', 'static'], true))
+               )
+            );
+
+            try {
+               $this->untrapping[$signal] = true;
+               if ($restore && $legacy) {
+                  if ($gc) {
+                     $gc = false;
+                     gc_enable();
+                  }
+               }
+               else {
+                  $keepGcOff = $gc;
+               }
+               if ($restore) {
+                  pcntl_signal($signal, $OldDisposition, false);
+               }
+            }
+            finally {
+               if ($keepGcOff === false) {
+                  $gc = gc_enabled();
+                  if ($gc) {
+                     gc_disable();
+                  }
+               }
+               $OldHandler = $this->Handlers[$signal];
+               unset($this->Handlers[$signal], $this->dispositions[$signal]);
+               unset($this->untrapping[$signal]);
+               Trampolines::release($this->Trampoline, $signal);
+            }
+         }
+         finally {
+            if ($gc) {
+               gc_enable();
+            }
+         }
       }
-      unset($this->Handlers[$signal], $this->dispositions[$signal]);
+      finally {
+         try {
+            $Installed = null;
+         }
+         finally {
+            try {
+               $OldHandler = null;
+            }
+            finally {
+               $OldDisposition = null;
+            }
+         }
+      }
 
       return true;
    }

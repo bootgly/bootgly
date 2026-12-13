@@ -45,6 +45,7 @@ use Bootgly\WPI\Connections\Acceptor;
 use Bootgly\WPI\Connections\Packages;
 use Bootgly\WPI\Connections\Peer;
 use Bootgly\WPI\Endpoints\Servers\Ownership;
+use Bootgly\WPI\Events\Capacity;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI as Server;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
@@ -316,9 +317,11 @@ class Connections implements WPI\Connections, Acceptor
     * concurrency ceilings? (audit F-2)
     *
     * Returns false when accepting it would reach the global ceiling
-    * (`Server::$maxConnections`), the selector ceiling that keeps
+    * (`Server::$maxConnections`), the event-loop ceiling that keeps
     * `Server::$headroom` entries free for the worker's own dependency waits
-    * (`Select::CAPACITY` minus the headroom), or this peer's per-IP ceiling
+    * (the loop's `capacity` minus the headroom — `Select::CAPACITY` while no
+    * server built a loop, or when its loop declares no `Capacity`), or this
+    * peer's per-IP ceiling
     * (`Server::$maxConnectionsPerIP`, opt-in). The global and per-IP ceilings
     * are disabled by a 0 value. Mirrors `Connection::check()` (true = proceed) and is isolated so
     * it is unit-testable without a live socket. The boolean view of the
@@ -336,11 +339,16 @@ class Connections implements WPI\Connections, Acceptor
     */
    private static function limit (): int
    {
+      $capacity = isSet(Server::$Event) && Server::$Event instanceof Capacity
+         ? Server::$Event->capacity
+         : Select::CAPACITY;
       $extra = max(0, self::$listeners - 1);
       $reserve = $extra > 0
          ? max(max(0, Server::$headroom) + $extra, self::$listeners)
          : max(0, Server::$headroom);
-      $headroom = Select::CAPACITY - min($reserve, Select::CAPACITY - 2);
+      $headroom = $capacity <= 0
+         ? 0
+         : $capacity - min($reserve, max(0, $capacity - 2));
       if (Server::$maxConnections > 0 && Server::$maxConnections < $headroom) {
          return Server::$maxConnections;
       }
@@ -361,9 +369,11 @@ class Connections implements WPI\Connections, Acceptor
       $ceiling = self::limit();
       $live = count(self::$Connections);
 
-      // ?
+      // ? Overflow-safe 3/4 threshold: $ceiling may be near PHP_INT_MAX under
+      //   unlimited RLIMIT_NOFILE with Poll
+      $enter = intdiv($ceiling, 4) * 3 + intdiv(($ceiling % 4) * 3, 4);
       if (self::$pressured === false) {
-         if ($ceiling >= 16 && $live >= intdiv($ceiling * 3, 4)) {
+         if ($ceiling >= 16 && $live >= $enter) {
             self::$pressured = true;
          }
       }
@@ -641,16 +651,22 @@ class Connections implements WPI\Connections, Acceptor
          return 'capacity';
       }
 
-      // ?: Selector headroom: a client holds at most one read and one write
+      // ?: Loop headroom: a client holds at most one read and one write
       //    entry, so capping the census keeps the reserve free in both tables
       //    for the worker's own dependency waits (extra listeners beyond the
-      //    primary take additional read-table slots from `Select::CAPACITY`).
-      //    Clamped so a worker always admits clients.
+      //    primary and a WS relay take additional slots from the loop's
+      //    capacity). Clamped so a worker always admits clients.
+      $capacity = isSet(Server::$Event) && Server::$Event instanceof Capacity
+         ? Server::$Event->capacity
+         : Select::CAPACITY;
+      if ($capacity <= 0) {
+         return 'headroom';
+      }
       $extra = max(0, self::$listeners - 1);
       $reserve = $extra > 0
          ? max(max(0, Server::$headroom) + $extra, self::$listeners)
          : max(0, Server::$headroom);
-      if (count(self::$Connections) >= Select::CAPACITY - min($reserve, Select::CAPACITY - 2)) {
+      if (count(self::$Connections) >= $capacity - min($reserve, max(0, $capacity - 2))) {
          return 'headroom';
       }
 

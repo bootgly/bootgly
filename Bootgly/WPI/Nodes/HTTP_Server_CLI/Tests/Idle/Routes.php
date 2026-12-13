@@ -30,6 +30,8 @@ use Throwable;
 use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Events\Repeating;
 use Bootgly\ACI\Events\Timer\Registry;
+use Bootgly\ACI\Events\Timers;
+use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
@@ -186,7 +188,15 @@ final class Routes
          $Event = TCP_Server_CLI::$Event;
          $monotonic = 0;
          $wall = 0;
-         if ($Event instanceof Select) {
+         if ($Event instanceof Poll) {
+            $Timers = (new ReflectionProperty(Poll::class, 'Timers'))->getValue($Event);
+            if ($Timers instanceof Timers) {
+               $monotonic = count((array) (new ReflectionProperty(Timers::class, 'MonotonicTimers'))->getValue($Timers));
+               $wall = count((array) (new ReflectionProperty(Timers::class, 'Timers'))->getValue($Timers));
+            }
+         }
+         else if ($Event instanceof Select) {
+            // ! The declaring class: a subclass cannot reflect its private properties
             $monotonic = count((array) (new ReflectionProperty(Select::class, 'MonotonicTimers'))->getValue($Event));
             $wall = count((array) (new ReflectionProperty(Select::class, 'Timers'))->getValue($Event));
          }
@@ -226,11 +236,20 @@ final class Routes
             }
          }
 
+         $loopRepeaters = null;
+         if ($Loop instanceof Poll) {
+            $Timers = (new ReflectionProperty(Poll::class, 'Timers'))->getValue($Loop);
+            if ($Timers instanceof Timers) {
+               $loopRepeaters = count((array) (new ReflectionProperty(Timers::class, 'Repeaters'))->getValue($Timers));
+            }
+         }
+         else if ($Loop instanceof Select) {
+            $loopRepeaters = count((array) (new ReflectionProperty(Select::class, 'Repeaters'))->getValue($Loop));
+         }
+
          $Response->JSON->send([
             'static' => count(Registry::snapshot()),
-            'loop' => $Loop instanceof Select
-               ? count((array) (new ReflectionProperty(Select::class, 'Repeaters'))->getValue($Loop))
-               : null,
+            'loop' => $loopRepeaters,
             'repeating' => $Loop instanceof Repeating,
             'connections' => count(Connections::$Connections),
             'timers' => $timers,

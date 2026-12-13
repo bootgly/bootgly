@@ -38,7 +38,6 @@ use function socket_import_stream;
 use function str_contains;
 use function str_starts_with;
 use function stream_context_create;
-use function stream_select;
 use function stream_set_blocking;
 use function stream_socket_client;
 use function stream_socket_enable_crypto;
@@ -49,6 +48,7 @@ use InvalidArgumentException;
 use RuntimeException;
 use Throwable;
 
+use Bootgly\ABI\Events\Selector;
 use Bootgly\ACI\Events\Readiness;
 use Bootgly\ADI\Database\Config;
 use Bootgly\ADI\Database\Connection\ConnectionStates;
@@ -235,10 +235,8 @@ class Connection
       //    A dial that completed — connected or failed — is writable at once.
       $read = [];
       $write = [$this->socket];
-      $except = [];
-      // ! A signal can interrupt even a zero-time probe (EINTR): `false` is a
-      //   retry, never a failure, so the warning is not raised
-      if (@stream_select($read, $write, $except, 0) !== 1) {
+      // ! Zero-time readiness check across any descriptor count (EINTR / failure keeps waiting)
+      if (Selector::poll($read, $write, 0) !== 1) {
          return null;
       }
 

@@ -311,6 +311,8 @@ return new Test(
             999_002 => ['index' => 3, 'secure' => false],
          ]);
          $FairReg = new Connections($FairServer);
+         $CapSelect = new Select($FairReg);
+         TCP_Server_CLI::$Event = $CapSelect;
          $LimitMethod = new ReflectionMethod(Connections::class, 'limit');
          $ClassifyMethod = new ReflectionMethod(Connections::class, 'classify');
          // ! 4 listeners + headroom 2 => reserve = 2 + 3 = 5 => limit = 1000 - 5 = 995
@@ -321,6 +323,7 @@ return new Test(
          Connections::$Connections = array_fill(0, Select::CAPACITY - 5, $DummyConn);
          $classifyAt = $ClassifyMethod->invoke(null);
          Connections::$Connections = [];
+         $CapSelect->destroy();
 
          new ReflectionProperty(TCP_Server_CLI::class, 'listening')->setValue($FairServer, [
             (int) $Fair0 => ['index' => 0, 'secure' => false],

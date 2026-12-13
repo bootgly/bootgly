@@ -1,0 +1,2791 @@
+<?php
+/*
+ * --------------------------------------------------------------------------
+ * Bootgly PHP Framework
+ * Developed by Rodrigo Vieira (@rodrigoslayertech)
+ * Copyright (c) 2023-present Bootgly and contributors
+ * Licensed under MIT
+ * --------------------------------------------------------------------------
+ */
+
+namespace Bootgly\WPI\Events;
+
+
+use const SIG_DFL;
+use const SIGKILL;
+use const SIGSTOP;
+use function array_keys;
+use function constant;
+use function count;
+use function current;
+use function defined;
+use function gc_disable;
+use function gc_enable;
+use function gc_enabled;
+use function getmypid;
+use function hrtime;
+use function in_array;
+use function is_array;
+use function is_finite;
+use function is_int;
+use function is_resource;
+use function is_string;
+use function key;
+use function max;
+use function microtime;
+use function min;
+use function next;
+use function pcntl_async_signals;
+use function pcntl_signal;
+use function pcntl_signal_dispatch;
+use function pcntl_signal_get_handler;
+use function reset;
+use function sleep;
+use function str_contains;
+use function str_starts_with;
+use function strtolower;
+use function usleep;
+use Closure;
+use Fiber;
+use InvalidArgumentException;
+use LogicException;
+use RuntimeException;
+use Throwable;
+use TypeError;
+
+use Bootgly\ABI\Debugging\Data\Throwables;
+use Bootgly\ACI\Events\Cancelling;
+use Bootgly\ACI\Events\Guard;
+use Bootgly\ACI\Events\Loops;
+use Bootgly\ACI\Events\Repeating;
+use Bootgly\ACI\Events\Scheduler;
+use Bootgly\ACI\Events\Signalling;
+use Bootgly\ACI\Events\Signalling\Trampolines;
+use Bootgly\ACI\Events\Timers;
+use Bootgly\WPI\Connections;
+use Bootgly\WPI\Connections\Acceptor;
+use Bootgly\WPI\Events;
+use Bootgly\WPI\Events\Capacity;
+use Bootgly\WPI\Events\Fibers;
+use Bootgly\WPI\Events\Fibers\State;
+use Bootgly\WPI\Events\Poll\Kernel;
+use Io\Poll\Backend;
+use Io\Poll\Event;
+use Time\Duration;
+
+
+/**
+ * The event loop on PHP's native readiness API (`Io\Poll`, PHP 8.6+): epoll
+ * on Linux, kqueue on the BSDs and macOS, `poll()` elsewhere — the backend is
+ * `Backend::Auto`, reported by `$Backend`.
+ *
+ * Orchestrates four focused collaborators while keeping the hot-path socket
+ * tables (`$reads`, `$writes`, `$connecting`, `$reading`, `$writing`) direct
+ * on this class for zero-indirection steady-state dispatch:
+ * - `Bootgly\WPI\Events\Poll\Kernel` — `Io\Poll\Context` lifecycle, watcher
+ *   reconciliation, fork-safety, and open-descriptor `capacity`.
+ * - `Bootgly\ACI\Events\Timers` — wall-clock, monotonic, and recurring grid
+ *   timers (`defer()`, `repeat()`, `cancel()`).
+ * - `Bootgly\WPI\Events\Fibers` — Fiber scheduling, generation bindings,
+ *   safe-point `$Graveyard`/`reap()`, and min-heap awaiting-I/O deadlines.
+ * - `Bootgly\ABI\Events\Selector\Probe` — TLS `SSL_pending()` surfacing and
+ *   `ERROR_NOSUPPORT` stream classification.
+ *
+ * Runtime limits tracked in `.docs/PHP/`:
+ * - **Fork** (`.docs/PHP/BUGS.md` `PHP-1`): inherited contexts are abandoned
+ *   without `Watcher::remove()` on `loop()` entry, admissions, flushes,
+ *   waits, teardown, `connect()`, `$Package` removal, loop exit, and via a
+ *   weak shutdown guard. Explicit `fclose()` of an inherited watched stream in
+ *   a child before touching the loop, an earlier shutdown hook calling
+ *   `exit()`/`throw`, or a non-self-deleting `reading()`/`writing()` callback
+ *   that forks and returns with `$loop === true` into a sibling ready socket
+ *   of the same wakeup batch remain kernel-hook limits (avoiding a per-socket
+ *   `SYS_getpid` syscall on every steady-state HTTP request).
+ * - **TLS** (`.docs/PHP/BUGS.md` `PHP-2`): awaited Fiber reads surface
+ *   `SSL_pending()` via `Probe::surface()`; persistent `add()` owners must
+ *   read at least one whole TLS record (16 KiB) per wakeup with read buffer 0.
+ * - **Asynchronous signals** (`.docs/PHP/BUGS.md` `PHP-3`): per `Signalling`,
+ *   signals are dispatched synchronously via `pcntl_signal_dispatch()` between
+ *   callbacks. `Kernel` wraps kernel mutations in a single-level `Guard`
+ *   critical section, but re-entering or mutating a `Poll` instance from an
+ *   asynchronous `pcntl_async_signals(true)` handler is unsupported.
+ */
+class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signalling, Capacity
+{
+   /**
+    * Shortest recurring interval, in seconds (`Timers::RESOLUTION`).
+    */
+   public const float RESOLUTION = Timers::RESOLUTION;
+   /**
+    * Longest recurring interval, in seconds (`Timers::HORIZON`).
+    */
+   public const float HORIZON = Timers::HORIZON;
+   // ! Awaited-descriptor count up to which `inspect()` runs on every pass
+   private const int INSPECT_DIRECT = 64;
+   // ! Minimum nanoseconds between `inspect()` scans above `INSPECT_DIRECT` (10 ms)
+   private const int INSPECT_FLOOR = 10_000_000;
+   // ! Nanoseconds of cooldown per awaited descriptor above `INSPECT_DIRECT` (20 µs -> <0.5% CPU)
+   private const int INSPECT_BUDGET = 20_000;
+   // ! Passes between incremental sweeps for descriptors closed while registered
+   private const int SWEEP = 1024;
+   // ! Maximum entries scanned per table on a periodic sweep (bounds stall at CON-1M)
+   private const int SWEEP_BUDGET = 256;
+
+   // * Config
+   public Connections $Connections;
+
+   public bool $loop = true;
+
+   // * Data
+   // # Sockets (kept directly on Poll for zero-indirection hot-path dispatch)
+   /** @var array<int,resource> */
+   protected array $reads = [];
+   /** @var array<int,resource> */
+   protected array $writes = [];
+
+   // * Metadata
+   private State $State;
+   private Kernel $Kernel;
+   private Timers $Timers;
+   private Fibers $Fibers;
+   /** @var Closure():void */
+   private Closure $OnGuard;
+   /** @var Closure():bool */
+   private Closure $OnRunning;
+   /** Reentrancy tripwire: a nested loop() is never legal. */
+   private bool $entered = false;
+   // # Events
+   /** @var array<int,mixed> */
+   private array $connecting = [];
+   /** Round-robin cursor across simultaneously ready listeners (prevents starvation under saturation). */
+   private int $listenerCursor = 0;
+   /** @var array<int,mixed> */
+   private array $reading = [];
+   /** @var array<int,mixed> */
+   private array $writing = [];
+   // # Signals trapped on this loop
+   /** @var array<int,Closure> */
+   private array $Handlers = [];
+   /** @var array<int,callable|int> */
+   private array $dispositions = [];
+   /** @var array<int,true> */
+   private array $untrapping = [];
+   private null|Closure $Trampoline = null;
+   // # Loop counters
+   private int $passes = 0;
+   private int $inspected = 0;
+   private int $generation = 0;
+   private int $readSweep = 0;
+   private int $writeSweep = 0;
+   // ! Reusable reactor: assigned on every loop() entry/exit (never readonly)
+   public private(set) float $started = 0.0;
+   public private(set) float $finished = 0.0;
+   /**
+    * One monotonic stamp per dispatching wakeup — hot read callbacks may reuse
+    * it instead of paying one clock syscall per socket.
+    */
+   public private(set) int $wakeNS = 0;
+   /**
+    * Peak count of concurrently scheduled waiters (tick queue + awaited descriptors).
+    */
+   public int $parked {
+      get => $this->Fibers->parked;
+   }
+   /**
+    * The kernel mechanism `Io\Poll` picked — `null` until the first admission.
+    */
+   public null|Backend $Backend {
+      get => $this->Kernel->Backend;
+   }
+   /**
+    * Descriptors this loop can watch at once (see `Kernel::$capacity`).
+    */
+   public int $capacity {
+      get => $this->Kernel->capacity;
+   }
+
+
+   /**
+    * @throws LogicException When PHP has no `Io\Poll` (PHP < 8.6).
+    */
+   public function __construct (Connections &$Connections)
+   {
+      $this->State = new State;
+      $this->Kernel = new Kernel(
+         Mask: fn (int $id): int => (isSet($this->reads[$id]) ? 1 : 0) | (isSet($this->writes[$id]) ? 2 : 0),
+         State: $this->State,
+      );
+      $this->OnGuard = $this->Kernel->guard(...);
+      $this->OnRunning = fn (): bool => $this->loop;
+      $this->Connections = $Connections;
+      $this->Timers = new Timers;
+      $this->Fibers = new Fibers(
+         State: $this->State,
+         Admit: function (mixed $Socket, int $flag, bool &$unsupported, int &$entryPid): bool {
+            /** @var resource $Socket */
+            return $this->Kernel->check($Socket, $flag, $this->reads, $this->writes, $this->generation, $unsupported, $entryPid);
+         },
+         Dirty: $this->Kernel->mark(...),
+         Drop: function (int $id): void {
+            try {
+               $this->Kernel->drop($id, $this->reads, $this->writes);
+            }
+            finally {
+               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  $this->Kernel->guard();
+               }
+            }
+         },
+         Guard: $this->OnGuard,
+         Running: $this->OnRunning,
+         Evict: function (Fiber $Target, Cancellation $Token, int $bindingId): void {
+            try {
+               $this->Fibers->evict(
+                  $Target,
+                  $Token,
+                  $bindingId,
+                  $this->reads,
+                  $this->writes,
+                  $this->connecting,
+                  $this->reading,
+                  $this->writing,
+               );
+            }
+            finally {
+               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  $this->Kernel->guard();
+               }
+            }
+         },
+         Confirm: $this->Kernel->confirm(...),
+      );
+   }
+
+   /**
+    * Add a socket to the event loop.
+    *
+    * @param resource $Socket
+    * @param int $flag `EVENT_CONNECT`, `EVENT_READ` or `EVENT_WRITE`.
+    * @param mixed $payload
+    *
+    * @return bool Whether the socket is now watched.
+    */
+   public function add ($Socket, int $flag, mixed $payload): bool
+   {
+      switch ($flag) {
+         case self::EVENT_CONNECT:
+         case self::EVENT_READ:
+         case self::EVENT_WRITE:
+            break;
+         default:
+            return false;
+      }
+
+      if (pcntl_async_signals() === false) {
+         $id = (int) $Socket;
+         $Old = null;
+         $admitted = false;
+         $async = false;
+         $entryGeneration = $this->generation;
+         $entryMutations = $this->State->mutations;
+
+         switch ($flag) {
+            case self::EVENT_CONNECT:
+               if (isset($this->reads[$id]) === false || $this->Kernel->open === false || $this->Kernel->pid !== getmypid()) {
+                  if ($this->admit($Socket, $flag, $entryGeneration, $entryMutations, $async) === false) {
+                     return false;
+                  }
+                  $admitted = true;
+                  if (isSet($this->reads[$id]) === false && isSet($this->connecting[$id]) === false) {
+                     $this->reads[$id] = $Socket;
+                     $this->connecting[$id] = $payload;
+                     $this->State->mutations++;
+                  }
+                  else {
+                     $gc = gc_enabled();
+                     try {
+                        if ($gc) {
+                           gc_disable();
+                        }
+                        $this->reads[$id] = $Socket;
+                        $Old = $this->connecting[$id] ?? null;
+                        $this->connecting[$id] = $payload;
+                        if ($Old === $payload) {
+                           $Old = null;
+                        }
+                        $this->State->mutations++;
+                        if ($gc) {
+                           $gc = false;
+                           gc_enable();
+                        }
+                     }
+                     finally {
+                        if ($gc) {
+                           gc_enable();
+                        }
+                     }
+                  }
+               }
+               else {
+                  $gc = gc_enabled();
+                  if ($gc) {
+                     gc_disable();
+                  }
+                  $this->Kernel->mark($id);
+                  $this->reads[$id] = $Socket;
+                  $Old = $this->connecting[$id] ?? null;
+                  $this->connecting[$id] = $payload;
+                  if ($Old === $payload) {
+                     $Old = null;
+                  }
+                  $this->State->mutations++;
+                  if ($gc) {
+                     gc_enable();
+                  }
+               }
+
+               break;
+            case self::EVENT_READ:
+               if (isset($this->reads[$id]) === false || $this->Kernel->open === false || $this->Kernel->pid !== getmypid()) {
+                  if ($this->admit($Socket, $flag, $entryGeneration, $entryMutations, $async) === false) {
+                     return false;
+                  }
+                  $admitted = true;
+                  if (isSet($this->reads[$id]) === false && isSet($this->reading[$id]) === false) {
+                     $this->reads[$id] = $Socket;
+                     $this->reading[$id] = $payload;
+                     $this->State->mutations++;
+                  }
+                  else {
+                     $gc = gc_enabled();
+                     try {
+                        if ($gc) {
+                           gc_disable();
+                        }
+                        $this->reads[$id] = $Socket;
+                        $Old = $this->reading[$id] ?? null;
+                        $this->reading[$id] = $payload;
+                        if ($Old === $payload) {
+                           $Old = null;
+                        }
+                        $this->State->mutations++;
+                        if ($gc) {
+                           $gc = false;
+                           gc_enable();
+                        }
+                     }
+                     finally {
+                        if ($gc) {
+                           gc_enable();
+                        }
+                     }
+                  }
+               }
+               else {
+                  $gc = gc_enabled();
+                  if ($gc) {
+                     gc_disable();
+                  }
+                  $this->Kernel->mark($id);
+                  $this->reads[$id] = $Socket;
+                  $Old = $this->reading[$id] ?? null;
+                  $this->reading[$id] = $payload;
+                  if ($Old === $payload) {
+                     $Old = null;
+                  }
+                  $this->State->mutations++;
+                  if ($gc) {
+                     gc_enable();
+                  }
+               }
+
+               break;
+            case self::EVENT_WRITE:
+               if (isset($this->writes[$id]) === false || $this->Kernel->open === false || $this->Kernel->pid !== getmypid()) {
+                  if ($this->admit($Socket, $flag, $entryGeneration, $entryMutations, $async) === false) {
+                     return false;
+                  }
+                  $admitted = true;
+                  if (isSet($this->writes[$id]) === false && isSet($this->writing[$id]) === false) {
+                     $this->writes[$id] = $Socket;
+                     $this->writing[$id] = $payload;
+                     $this->State->mutations++;
+                  }
+                  else {
+                     $gc = gc_enabled();
+                     try {
+                        if ($gc) {
+                           gc_disable();
+                        }
+                        $this->writes[$id] = $Socket;
+                        $Old = $this->writing[$id] ?? null;
+                        $this->writing[$id] = $payload;
+                        if ($Old === $payload) {
+                           $Old = null;
+                        }
+                        $this->State->mutations++;
+                        if ($gc) {
+                           $gc = false;
+                           gc_enable();
+                        }
+                     }
+                     finally {
+                        if ($gc) {
+                           gc_enable();
+                        }
+                     }
+                  }
+               }
+               else {
+                  $gc = gc_enabled();
+                  if ($gc) {
+                     gc_disable();
+                  }
+                  $this->Kernel->mark($id);
+                  $this->writes[$id] = $Socket;
+                  $Old = $this->writing[$id] ?? null;
+                  $this->writing[$id] = $payload;
+                  if ($Old === $payload) {
+                     $Old = null;
+                  }
+                  $this->State->mutations++;
+                  if ($gc) {
+                     gc_enable();
+                  }
+               }
+
+               break;
+         }
+
+         if ($async) {
+            if ($Old !== null) {
+               $thrown = false;
+               try {
+                  Guard::sync($async, true, $this->OnGuard);
+               }
+               catch (Throwable $Throwable) {
+                  $thrown = true;
+                  throw $Throwable;
+               }
+               finally {
+                  try {
+                     unset($Old);
+                  }
+                  catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                     if ($thrown === false) {
+                        throw $Dtor;
+                     }
+                     Guard::discard($Dtor, $this->OnGuard);
+                  }
+                  finally {
+                     while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                        $this->Kernel->guard();
+                     }
+                  }
+               }
+
+               return true;
+            }
+            Guard::sync($async, true, $this->OnGuard);
+
+            return true;
+         }
+
+         if ($Old !== null) {
+            if ($admitted) {
+               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  $this->Kernel->guard();
+               }
+            }
+            try {
+               unset($Old);
+            }
+            finally {
+               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  $this->Kernel->guard();
+               }
+            }
+         }
+
+         return true;
+      }
+
+      $Old = null;
+      $admitted = false;
+      $id = (int) $Socket;
+      $thrown = false;
+      try {
+         $async = false;
+         try {
+            Guard::mask($async);
+
+            $entryGeneration = $this->generation;
+            $entryMutations = $this->State->mutations;
+
+            switch ($flag) {
+               case self::EVENT_CONNECT:
+                  if (isset($this->reads[$id]) === false || $this->Kernel->open === false || $this->Kernel->pid !== getmypid()) {
+                     if ($this->admit($Socket, $flag, $entryGeneration, $entryMutations, $async) === false) {
+                        return false;
+                     }
+                     $gc = gc_enabled();
+                     try {
+                        if ($gc) {
+                           gc_disable();
+                        }
+                        $this->reads[$id] = $Socket;
+                        $Old = $this->connecting[$id] ?? null;
+                        $this->connecting[$id] = $payload;
+                        if ($Old === $payload) {
+                           $Old = null;
+                        }
+                        $this->State->mutations++;
+                        if ($gc) {
+                           $gc = false;
+                           gc_enable();
+                        }
+                     }
+                     finally {
+                        if ($gc) {
+                           gc_enable();
+                        }
+                     }
+                  }
+                  else {
+                     $gc = gc_enabled();
+                     try {
+                        if ($gc) {
+                           gc_disable();
+                        }
+                        $this->Kernel->mark($id);
+                        $this->reads[$id] = $Socket;
+                        $Old = $this->connecting[$id] ?? null;
+                        $this->connecting[$id] = $payload;
+                        if ($Old === $payload) {
+                           $Old = null;
+                        }
+                        $this->State->mutations++;
+                        if ($gc) {
+                           $gc = false;
+                           gc_enable();
+                        }
+                     }
+                     finally {
+                        if ($gc) {
+                           gc_enable();
+                        }
+                     }
+                  }
+                  $admitted = true;
+
+                  break;
+               case self::EVENT_READ:
+                  if (isset($this->reads[$id]) === false || $this->Kernel->open === false || $this->Kernel->pid !== getmypid()) {
+                     if ($this->admit($Socket, $flag, $entryGeneration, $entryMutations, $async) === false) {
+                        return false;
+                     }
+                     $gc = gc_enabled();
+                     try {
+                        if ($gc) {
+                           gc_disable();
+                        }
+                        $this->reads[$id] = $Socket;
+                        $Old = $this->reading[$id] ?? null;
+                        $this->reading[$id] = $payload;
+                        if ($Old === $payload) {
+                           $Old = null;
+                        }
+                        $this->State->mutations++;
+                        if ($gc) {
+                           $gc = false;
+                           gc_enable();
+                        }
+                     }
+                     finally {
+                        if ($gc) {
+                           gc_enable();
+                        }
+                     }
+                  }
+                  else {
+                     $gc = gc_enabled();
+                     try {
+                        if ($gc) {
+                           gc_disable();
+                        }
+                        $this->Kernel->mark($id);
+                        $this->reads[$id] = $Socket;
+                        $Old = $this->reading[$id] ?? null;
+                        $this->reading[$id] = $payload;
+                        if ($Old === $payload) {
+                           $Old = null;
+                        }
+                        $this->State->mutations++;
+                        if ($gc) {
+                           $gc = false;
+                           gc_enable();
+                        }
+                     }
+                     finally {
+                        if ($gc) {
+                           gc_enable();
+                        }
+                     }
+                  }
+                  $admitted = true;
+
+                  break;
+               case self::EVENT_WRITE:
+                  if (isset($this->writes[$id]) === false || $this->Kernel->open === false || $this->Kernel->pid !== getmypid()) {
+                     if ($this->admit($Socket, $flag, $entryGeneration, $entryMutations, $async) === false) {
+                        return false;
+                     }
+                     $gc = gc_enabled();
+                     try {
+                        if ($gc) {
+                           gc_disable();
+                        }
+                        $this->writes[$id] = $Socket;
+                        $Old = $this->writing[$id] ?? null;
+                        $this->writing[$id] = $payload;
+                        if ($Old === $payload) {
+                           $Old = null;
+                        }
+                        $this->State->mutations++;
+                        if ($gc) {
+                           $gc = false;
+                           gc_enable();
+                        }
+                     }
+                     finally {
+                        if ($gc) {
+                           gc_enable();
+                        }
+                     }
+                  }
+                  else {
+                     $gc = gc_enabled();
+                     try {
+                        if ($gc) {
+                           gc_disable();
+                        }
+                        $this->Kernel->mark($id);
+                        $this->writes[$id] = $Socket;
+                        $Old = $this->writing[$id] ?? null;
+                        $this->writing[$id] = $payload;
+                        if ($Old === $payload) {
+                           $Old = null;
+                        }
+                        $this->State->mutations++;
+                        if ($gc) {
+                           $gc = false;
+                           gc_enable();
+                        }
+                     }
+                     finally {
+                        if ($gc) {
+                           gc_enable();
+                        }
+                     }
+                  }
+                  $admitted = true;
+
+                  break;
+            }
+         }
+         finally {
+            if ($async) {
+               Guard::sync($async, true, $this->OnGuard);
+            }
+         }
+      }
+      catch (Throwable $Throwable) {
+         $thrown = true;
+         throw $Throwable;
+      }
+      finally {
+         if ($Old !== null) {
+            try {
+               unset($Old);
+            }
+            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+               if ($thrown === false) {
+                  throw $Dtor;
+               }
+               Guard::discard($Dtor, $this->OnGuard);
+            }
+            finally {
+               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  $this->Kernel->guard();
+               }
+            }
+         }
+      }
+
+      return $admitted;
+   }
+
+   /**
+    * Remove a socket from the event loop.
+    *
+    * @param resource $Socket
+    * @param int $flag `EVENT_CONNECT`, `EVENT_READ` or `EVENT_WRITE`.
+    */
+   public function del ($Socket, int $flag): bool
+   {
+      switch ($flag) {
+         case self::EVENT_CONNECT:
+         case self::EVENT_READ:
+         case self::EVENT_WRITE:
+            break;
+         default:
+            return false;
+      }
+
+      $id = (int) $Socket;
+      if (
+         $this->entered
+         && (
+            $this->Fibers->awaited === 0
+            || (
+               $flag === self::EVENT_WRITE
+                  ? isSet($this->Fibers->awaitingWrites[$id]) === false
+                  : isSet($this->Fibers->awaitingReads[$id]) === false
+            )
+         )
+      ) {
+         $Current = $flag === self::EVENT_WRITE
+            ? ($this->writes[$id] ?? null)
+            : ($this->reads[$id] ?? null);
+         if (
+            $Current === null
+            && (
+               ($flag === self::EVENT_WRITE && isSet($this->writing[$id]) === false)
+               || ($flag === self::EVENT_READ && isSet($this->reading[$id]) === false)
+               || ($flag === self::EVENT_CONNECT && isSet($this->connecting[$id]) === false)
+            )
+         ) {
+            while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               $this->Kernel->guard();
+            }
+
+            return true;
+         }
+
+         if (
+            pcntl_async_signals() === false
+            && ($this->Kernel->open === false || $this->Kernel->pid === getmypid())
+            && ($Current === null || $Current === $Socket)
+         ) {
+            $Current = null;
+            $Old = null;
+            $gc = gc_enabled();
+            if ($gc) {
+               gc_disable();
+            }
+            switch ($flag) {
+               case self::EVENT_CONNECT:
+                  $Old = $this->connecting[$id] ?? null;
+                  unset($this->connecting[$id], $this->reads[$id]);
+
+                  break;
+               case self::EVENT_READ:
+                  $Old = $this->reading[$id] ?? null;
+                  unset($this->reading[$id], $this->reads[$id]);
+
+                  break;
+               case self::EVENT_WRITE:
+                  $Old = $this->writing[$id] ?? null;
+                  unset($this->writing[$id], $this->writes[$id]);
+
+                  break;
+            }
+            $this->Kernel->mark($id);
+            $this->State->mutations++;
+            if ($gc) {
+               gc_enable();
+            }
+
+            if ($Old !== null) {
+               try {
+                  unset($Old);
+               }
+               finally {
+                  while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                     $this->Kernel->guard();
+                  }
+               }
+            }
+
+            return true;
+         }
+         $Current = null;
+      }
+
+      $Old = null;
+      $Pinned = null;
+      $Queued = [];
+      $generation = 0;
+      /** @var bool $thrown */
+      $thrown = false;
+      try {
+         $async = false;
+         try {
+            if (pcntl_async_signals()) {
+               Guard::mask($async);
+            }
+
+            // ? Drop inherited parent context before releasing waiters or payload destructors
+            while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               $this->Kernel->guard();
+            }
+            $generation = $this->generation;
+
+            $gc = gc_enabled();
+            try {
+               if ($gc) {
+                  gc_disable();
+               }
+               switch ($flag) {
+                  case self::EVENT_CONNECT:
+                     $Old = $this->connecting[$id] ?? null;
+                     if (isSet($this->reads[$id]) && $this->reads[$id] !== $Socket) {
+                        $Pinned = $this->reads[$id];
+                     }
+                     unset($this->connecting[$id], $this->reads[$id]);
+                     if ($this->Fibers->awaited !== 0) {
+                        $Queued = $this->Fibers->extract($id, self::SCHEDULE_READ);
+                     }
+
+                     break;
+                  case self::EVENT_READ:
+                     $Old = $this->reading[$id] ?? null;
+                     if (isSet($this->reads[$id]) && $this->reads[$id] !== $Socket) {
+                        $Pinned = $this->reads[$id];
+                     }
+                     unset($this->reading[$id], $this->reads[$id]);
+                     if ($this->Fibers->awaited !== 0) {
+                        $Queued = $this->Fibers->extract($id, self::SCHEDULE_READ);
+                     }
+
+                     break;
+                  case self::EVENT_WRITE:
+                     $Old = $this->writing[$id] ?? null;
+                     if (isSet($this->writes[$id]) && $this->writes[$id] !== $Socket) {
+                        $Pinned = $this->writes[$id];
+                     }
+                     unset($this->writing[$id], $this->writes[$id]);
+                     if ($this->Fibers->awaited !== 0) {
+                        $Queued = $this->Fibers->extract($id, self::SCHEDULE_WRITE);
+                     }
+
+                     break;
+               }
+               $this->Kernel->mark($id);
+               $this->State->mutations++;
+               if ($gc) {
+                  $gc = false;
+                  gc_enable();
+               }
+            }
+            finally {
+               if ($gc) {
+                  gc_enable();
+               }
+            }
+
+            if (
+               $this->entered === false
+               && isSet($this->reads[$id]) === false
+               && isSet($this->writes[$id]) === false
+            ) {
+               try {
+                  $this->Kernel->drop($id, $this->reads, $this->writes);
+               }
+               finally {
+                  while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                     $this->Kernel->guard();
+                  }
+               }
+            }
+         }
+         finally {
+            if ($async) {
+               Guard::sync($async, true, $this->OnGuard);
+            }
+         }
+      }
+      catch (Throwable $Throwable) {
+         $thrown = true;
+         throw $Throwable;
+      }
+      finally {
+         if ($Pinned !== null || $Old !== null) {
+            try {
+               if ($Pinned !== null) {
+                  try {
+                     try {
+                        unset($Pinned);
+                     }
+                     catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown
+                        if ($thrown === false) {
+                           $thrown = true;
+                           throw $Throwable;
+                        }
+                        Guard::discard($Throwable, $this->OnGuard);
+                     }
+                     finally {
+                        while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                           $this->Kernel->guard();
+                        }
+                     }
+                  }
+                  finally {
+                     if ($Old !== null) {
+                        try {
+                           unset($Old);
+                        }
+                        catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown
+                           if ($thrown === false) {
+                              $thrown = true;
+                              throw $Throwable;
+                           }
+                           Guard::discard($Throwable, $this->OnGuard);
+                        }
+                        finally {
+                           while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                              $this->Kernel->guard();
+                           }
+                        }
+                     }
+                  }
+               }
+               else {
+                  try {
+                     unset($Old);
+                  }
+                  catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown
+                     if ($thrown === false) {
+                        $thrown = true;
+                        throw $Throwable;
+                     }
+                     Guard::discard($Throwable, $this->OnGuard);
+                  }
+                  finally {
+                     while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                        $this->Kernel->guard();
+                     }
+                  }
+               }
+            }
+            finally {
+               if ($Queued !== []) {
+                  try {
+                     $this->Fibers->release(
+                        $Queued,
+                        $generation,
+                        $this->reads,
+                        $this->writes,
+                        $this->connecting,
+                        $this->reading,
+                        $this->writing,
+                        $thrown,
+                     );
+                  }
+                  finally {
+                     while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                        $this->Kernel->guard();
+                     }
+                  }
+               }
+            }
+         }
+         else if ($Queued !== []) {
+            try {
+               $this->Fibers->release(
+                  $Queued,
+                  $generation,
+                  $this->reads,
+                  $this->writes,
+                  $this->connecting,
+                  $this->reading,
+                  $this->writing,
+                  $thrown,
+               );
+            }
+            finally {
+               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  $this->Kernel->guard();
+               }
+            }
+         }
+      }
+
+      return true;
+   }
+
+   /**
+    * Register a one-shot callback (float wall-clock seconds or int monotonic nanoseconds).
+    */
+   public function defer (float|int $deadline, Closure $Callback): int
+   {
+      $this->State->mutations++;
+
+      return $this->Timers->defer($deadline, $Callback);
+   }
+
+   /**
+    * Register a recurring callback on a fixed monotonic grid.
+    *
+    * @param Closure(int):void $Callback
+    */
+   public function repeat (float $interval, Closure $Callback, float $slack = 0.0): int
+   {
+      $this->State->mutations++;
+
+      return $this->Timers->repeat($interval, $Callback, $slack);
+   }
+
+   /**
+    * Cancel a one-shot or recurring timer before its next run.
+    */
+   public function cancel (int $ID): bool
+   {
+      $cancelled = $this->Timers->cancel($ID, $this->OnGuard);
+      if ($cancelled) {
+         $this->State->mutations++;
+      }
+
+      return $cancelled;
+   }
+
+   /**
+    * Run a handler on the loop each time the process receives a signal.
+    *
+    * @param Closure(int):void $Handler
+    *
+    * @throws InvalidArgumentException
+    * @throws LogicException
+    */
+   public function trap (int $signal, Closure $Handler): void
+   {
+      if (
+         $signal < 1 || $signal === SIGKILL || $signal === SIGSTOP
+         || (
+            $signal > 31
+            && (
+               defined('SIGRTMIN') === false
+               || $signal < constant('SIGRTMIN')
+               || $signal > constant('SIGRTMAX')
+            )
+         )
+      ) {
+         throw new InvalidArgumentException("Signal {$signal} cannot be trapped.");
+      }
+
+      while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+         $this->Kernel->guard();
+      }
+      if (isset($this->untrapping[$signal])) {
+         throw new LogicException("Signal {$signal} is being released by this loop.");
+      }
+      $Trampoline = $this->Trampoline ??= $this->relay(...);
+
+      for ($attempt = 0; $attempt < 8; $attempt++) {
+         $current = null;
+         $saved = SIG_DFL;
+         $Retry = null;
+         $Installed = null;
+         $Validated = null;
+         $OldDisposition = null;
+         $OldHandler = null;
+         $committed = false;
+         try {
+            $current = pcntl_signal_get_handler($signal);
+            if ($current !== $Trampoline) {
+               $saved = $current;
+               if ($current instanceof Closure) {
+                  $held = Trampolines::inspect($current, $this, $signal);
+                  if ($held === true) {
+                     throw new LogicException(
+                        "Signal {$signal} is trapped by another loop of this process."
+                     );
+                  }
+                  if ($held === false) {
+                     $saved = SIG_DFL;
+                  }
+               }
+               if (is_int($saved) === false) {
+                  try {
+                     $Validated = Closure::fromCallable($saved);
+                  }
+                  catch (TypeError) {
+                     throw new LogicException(
+                        "Signal {$signal} has a handler this loop could not put back."
+                     );
+                  }
+               }
+            }
+            while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               $this->Kernel->guard();
+            }
+
+            $gc = gc_enabled();
+            try {
+               if ($gc) {
+                  gc_disable();
+               }
+               if (isset($this->untrapping[$signal])) {
+                  throw new LogicException("Signal {$signal} is being released by this loop.");
+               }
+               $live = pcntl_signal_get_handler($signal);
+               if ($live !== $current) {
+                  $Retry = $live;
+                  $live = null;
+               }
+               else if ($current !== $Trampoline) {
+                  $live = null;
+                  if ($current instanceof Closure) {
+                     $held = Trampolines::inspect($current, $this, $signal);
+                     if ($held === true) {
+                        throw new LogicException(
+                           "Signal {$signal} is trapped by another loop of this process."
+                        );
+                     }
+                     if ($held === false) {
+                        $saved = SIG_DFL;
+                     }
+                  }
+                  $Installed = $current;
+                  $OldDisposition = $this->dispositions[$signal] ?? null;
+                  $OldHandler = $this->Handlers[$signal] ?? null;
+                  $this->dispositions[$signal] = $saved;
+                  $this->Handlers[$signal] = $Handler;
+                  Trampolines::claim($Trampoline, $this, $signal);
+                  pcntl_signal($signal, $Trampoline, false);
+                  $committed = true;
+               }
+               else {
+                  $live = null;
+                  $OldHandler = $this->Handlers[$signal] ?? null;
+                  $this->dispositions[$signal] ??= SIG_DFL;
+                  $this->Handlers[$signal] = $Handler;
+                  Trampolines::claim($Trampoline, $this, $signal);
+                  $committed = true;
+               }
+            }
+            finally {
+               if ($gc) {
+                  gc_enable();
+               }
+            }
+         }
+         finally {
+            while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               $this->Kernel->guard();
+            }
+            try {
+               $Retry = null;
+            }
+            finally {
+               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  $this->Kernel->guard();
+               }
+               try {
+                  $Validated = null;
+               }
+               finally {
+                  while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                     $this->Kernel->guard();
+                  }
+                  try {
+                     $Installed = null;
+                  }
+                  finally {
+                     while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                        $this->Kernel->guard();
+                     }
+                     try {
+                        $current = null;
+                     }
+                     finally {
+                        while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                           $this->Kernel->guard();
+                        }
+                        try {
+                           $saved = SIG_DFL;
+                        }
+                        finally {
+                           while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                              $this->Kernel->guard();
+                           }
+                           try {
+                              $OldDisposition = null;
+                           }
+                           finally {
+                              while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                                 $this->Kernel->guard();
+                              }
+                              try {
+                                 $OldHandler = null;
+                              }
+                              finally {
+                                 while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                                    $this->Kernel->guard();
+                                 }
+                              }
+                           }
+                        }
+                     }
+                  }
+               }
+            }
+         }
+
+         if ($committed) {
+            return;
+         }
+      }
+
+      throw new LogicException("Signal {$signal} changed concurrently during trap().");
+   }
+
+   /**
+    * Release a signal this loop trapped.
+    */
+   public function untrap (int $signal): bool
+   {
+      while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+         $this->Kernel->guard();
+      }
+      if (isset($this->Handlers[$signal]) === false || isset($this->untrapping[$signal])) {
+         return false;
+      }
+
+      $Installed = null;
+      $OldHandler = null;
+      $OldDisposition = null;
+      try {
+         $gc = false;
+         $keepGcOff = false;
+         try {
+            $gc = gc_enabled();
+            if ($gc) {
+               gc_disable();
+            }
+            $Installed = pcntl_signal_get_handler($signal);
+            $OldDisposition = $this->dispositions[$signal];
+            $restore = $Installed === $this->Trampoline;
+            // ? Only legacy relative/colon callables can emit E_DEPRECATED in pcntl_signal():
+            //   re-enable GC before pcntl_signal() for those so any error handler runs
+            //   with GC enabled while preserving restore-before-drop order
+            $lower = is_string($OldDisposition) ? strtolower($OldDisposition) : '';
+            $legacy = (
+               $lower !== ''
+               && (
+                  str_starts_with($lower, 'self::')
+                  || str_starts_with($lower, 'parent::')
+                  || str_starts_with($lower, 'static::')
+               )
+            )
+            || (
+               is_array($OldDisposition)
+               && (
+                  str_contains($OldDisposition[1], '::')
+                  || (is_string($OldDisposition[0]) && in_array(strtolower($OldDisposition[0]), ['self', 'parent', 'static'], true))
+               )
+            );
+
+            try {
+               $this->untrapping[$signal] = true;
+               if ($restore && $legacy) {
+                  if ($gc) {
+                     $gc = false;
+                     gc_enable();
+                  }
+               }
+               else {
+                  $keepGcOff = $gc;
+               }
+               if ($restore) {
+                  pcntl_signal($signal, $OldDisposition, false);
+               }
+            }
+            finally {
+               if ($keepGcOff === false) {
+                  $gc = gc_enabled();
+                  if ($gc) {
+                     gc_disable();
+                  }
+               }
+               $OldHandler = $this->Handlers[$signal];
+               unset($this->Handlers[$signal], $this->dispositions[$signal]);
+               unset($this->untrapping[$signal]);
+               Trampolines::release($this->Trampoline, $signal);
+            }
+         }
+         finally {
+            if ($gc) {
+               gc_enable();
+            }
+         }
+      }
+      finally {
+         while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+            $this->Kernel->guard();
+         }
+         try {
+            $Installed = null;
+         }
+         finally {
+            while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               $this->Kernel->guard();
+            }
+            try {
+               $OldHandler = null;
+            }
+            finally {
+               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  $this->Kernel->guard();
+               }
+               try {
+                  $OldDisposition = null;
+               }
+               finally {
+                  while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                     $this->Kernel->guard();
+                  }
+               }
+            }
+         }
+      }
+
+      return true;
+   }
+
+   /**
+    * Start the event loop (Fiber-scheduled).
+    */
+   public function loop (): void
+   {
+      if ($this->entered) {
+         throw new LogicException('The event loop is not reentrant.');
+      }
+      $this->entered = true;
+      $this->State->entered = true;
+
+      $Ready = null;
+      $Watcher = null;
+      $collectGc = false;
+      $read = [];
+      $write = [];
+      $ReadyListeners = [];
+      $ActiveListeners = [];
+      $ReadyListener = null;
+      $Socket = null;
+      $Package = null;
+      $Kernel = $this->Kernel;
+      $Timers = $this->Timers;
+      $Fibers = $this->Fibers;
+      $OnGuard = $this->OnGuard;
+      $Instant = null;
+
+      try {
+         // ? Entered in a child (or with descriptors awaiting first context): renew now
+         if ($this->loop && ($this->reads || $this->writes) && $Kernel->verify() === false) {
+            $Kernel->renew($this->reads, $this->writes);
+         }
+
+         $this->started = microtime(true);
+         $Connections = $this->Connections;
+         $Acceptor = $Connections instanceof Acceptor ? $Connections : null;
+
+         while ($this->loop) {
+            // @ Signals — one process-wide dispatch per pass, between callbacks
+            pcntl_signal_dispatch();
+            if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+               $Kernel->guard();
+               break;
+            }
+
+            // @ Timers & timed Fiber deadlines (O(1) zero-call bypass when empty or idle repeater)
+            if ($Timers->pending !== 0 || $Fibers->timed) {
+               $wait = ($Fibers->timed === false && $Timers->next > 0 && ($nowNs = (int) hrtime(true)) < $Timers->next)
+                  ? ($Timers->next - $nowNs) / 1_000_000_000
+                  : $this->tick();
+            }
+            else {
+               $wait = null;
+            }
+            if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+               break;
+            }
+
+            // @ Tick-based Fibers (O(1) skip when none parked)
+            if ($Fibers->queued) {
+               $Fibers->step(
+                  $this->reads,
+                  $this->writes,
+                  $this->connecting,
+                  $this->reading,
+                  $this->writing,
+               );
+               while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                  $Kernel->guard();
+               }
+               if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                  break;
+               }
+               if ($Timers->pending !== 0 || $Fibers->timed) {
+                  $wait = ($Fibers->timed === false && $Timers->next > 0 && ($nowNs = (int) hrtime(true)) < $Timers->next)
+                     ? ($Timers->next - $nowNs) / 1_000_000_000
+                     : $this->tick();
+               }
+               else {
+                  $wait = null;
+               }
+               if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                  break;
+               }
+            }
+
+            // @ Safe point: release evicted Fibers outside every queue walk
+            while ($Fibers->graves) {
+               $reapMutations = $this->State->mutations;
+               $unwound = $Fibers->reap();
+               while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                  $Kernel->guard();
+               }
+               if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                  break;
+               }
+               if (($unwound || $this->State->mutations !== $reapMutations) && ($Timers->pending !== 0 || $Fibers->timed)) {
+                  $wait = ($Fibers->timed === false && $Timers->next > 0 && ($nowNs = (int) hrtime(true)) < $Timers->next)
+                     ? ($Timers->next - $nowNs) / 1_000_000_000
+                     : $this->tick();
+                  if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                     break;
+                  }
+               }
+            }
+            if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+               break;
+            }
+
+            // @ Closed descriptors: awaited ones checked via inspect(), incremental sweep every SWEEP passes
+            if (++$this->passes >= self::SWEEP) {
+               $this->passes = 0;
+               if ($this->sweep(false)) {
+                  if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                     break;
+                  }
+                  if ($Timers->pending !== 0 || $Fibers->timed) {
+                     $wait = ($Fibers->timed === false && $Timers->next > 0 && ($nowNs = (int) hrtime(true)) < $Timers->next)
+                        ? ($Timers->next - $nowNs) / 1_000_000_000
+                        : $this->tick();
+                  }
+                  else {
+                     $wait = null;
+                  }
+               }
+            }
+            else if ($Fibers->awaited !== 0 && $this->inspect($wait)) {
+               if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                  break;
+               }
+               if ($Timers->pending !== 0 || $Fibers->timed) {
+                  $wait = ($Fibers->timed === false && $Timers->next > 0 && ($nowNs = (int) hrtime(true)) < $Timers->next)
+                     ? ($Timers->next - $nowNs) / 1_000_000_000
+                     : $this->tick();
+               }
+               else {
+                  $wait = null;
+               }
+            }
+
+            if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+               break;
+            }
+            if ($Fibers->graves) { // @phpstan-ignore if.alwaysFalse (sweep()/tick() may bury graves)
+               continue;
+            }
+
+            if ($this->reads || $this->writes) {
+               $mutations = $this->State->mutations;
+               $flushedPid = 0;
+               if ($Kernel->dirty !== []) {
+                  $Kernel->flush($this->reads, $this->writes, $this->loop);
+                  if (pcntl_async_signals() === false) {
+                     while ($Kernel->open && $Kernel->pid !== ($flushedPid = (int) getmypid())) {
+                        $Kernel->guard();
+                        $flushedPid = 0;
+                     }
+                  }
+                  else {
+                     while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                        $Kernel->guard();
+                     }
+                  }
+                  if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                     break;
+                  }
+                  if (
+                     $this->State->mutations !== $mutations // @phpstan-ignore notIdentical.alwaysFalse
+                     || $Fibers->graves // @phpstan-ignore booleanOr.rightAlwaysFalse
+                     || ($this->reads === [] && $this->writes === []) // @phpstan-ignore booleanAnd.alwaysFalse, identical.alwaysFalse
+                  ) {
+                     continue;
+                  }
+               }
+
+               $wakeupGeneration = $this->generation;
+               $wakeupPid = $Kernel->pid;
+               if (
+                  $Kernel->open
+                  && pcntl_async_signals() === false
+                  && ($flushedPid === $wakeupPid || $wakeupPid === getmypid())
+               ) {
+                  if ($Fibers->queued) {
+                     $Ready = $Kernel->poll($Instant ??= Duration::fromNanoseconds(0));
+                  }
+                  else if ($wait !== null) {
+                     $clamped = is_finite($wait)
+                        ? min(Timers::HORIZON, max(0.0, $wait))
+                        : ($wait < 0.0 ? 0.0 : Timers::HORIZON);
+                     $Ready = $Kernel->poll(Duration::fromNanoseconds(
+                        (int) ($clamped * 1_000_000_000)
+                     ));
+                  }
+                  else {
+                     $Ready = $Kernel->poll(null);
+                  }
+               }
+               else {
+                  $mut = $mutations;
+                  $Changed = function () use ($mut, $Fibers): bool {
+                     return $this->loop === false
+                        || $this->State->mutations !== $mut
+                        || $Fibers->graves // @phpstan-ignore booleanOr.rightAlwaysFalse
+                        || ($this->reads === [] && $this->writes === []);
+                  };
+                  $Ready = $Kernel->await(
+                     $wait,
+                     $Fibers->queued,
+                     $this->reads,
+                     $this->writes,
+                     $this->loop,
+                     $Changed,
+                  );
+               }
+            }
+            else {
+               if ($Kernel->dirty !== []) {
+                  $mutations = $this->State->mutations;
+                  $Kernel->flush($this->reads, $this->writes, $this->loop);
+                  while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                     $Kernel->guard();
+                  }
+                  if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                     break;
+                  }
+                  if (
+                     $this->State->mutations !== $mutations // @phpstan-ignore notIdentical.alwaysFalse
+                     || $Fibers->graves // @phpstan-ignore booleanOr.rightAlwaysFalse
+                  ) {
+                     continue;
+                  }
+               }
+
+               if ($Fibers->queued) {
+                  continue;
+               }
+
+               if ($wait !== null && is_finite($wait) && $wait < 1.0) {
+                  usleep((int) (max(0.0, $wait) * 1_000_000));
+               }
+               else {
+                  sleep(1);
+               }
+
+               continue;
+            }
+
+            if ($Ready === null || $Ready === false) {
+               // ? EINTR or wait error: dispatch signals; sweep closed descriptors only on wait failure
+               $failed = $Ready === false;
+               pcntl_signal_dispatch();
+               $Kernel->guard();
+               if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                  break;
+               }
+               if ($failed) {
+                  $this->sweep();
+                  if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                     break;
+                  }
+               }
+
+               if ($this->reads || $this->writes) { // @phpstan-ignore booleanOr.rightAlwaysTrue
+                  if ($Kernel->dirty !== []) {
+                     $Kernel->flush($this->reads, $this->writes, $this->loop);
+                     while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                        $Kernel->guard();
+                     }
+                     if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                        break;
+                     }
+                  }
+
+                  $wakeupGeneration = $this->generation;
+                  $wakeupPid = $Kernel->pid;
+                  $Ready = $Kernel->await(null, true, $this->reads, $this->writes, $this->loop);
+                  $Ready ??= [];
+               }
+               else {
+                  $Ready = [];
+               }
+
+               if ($Ready === false) {
+                  $failures = $Kernel->fail();
+                  if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                     $Kernel->guard();
+                     break;
+                  }
+                  $this->tick();
+                  if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                     $Kernel->guard();
+                     break;
+                  }
+
+                  usleep(min(100_000, 1_000 << min(6, $failures - 1)));
+                  if ($failures >= 3) {
+                     throw new RuntimeException(
+                        'Io\Poll failed to wait on the admitted event set.'
+                     );
+                  }
+
+                  continue;
+               }
+            }
+            if ($Kernel->failures !== 0) {
+               $Kernel->reset();
+            }
+
+            $collectAsync = $Ready !== [] && pcntl_async_signals();
+            if (
+               $this->loop === false // @phpstan-ignore identical.alwaysFalse
+               || $this->generation !== $wakeupGeneration // @phpstan-ignore notIdentical.alwaysFalse
+               || (
+                  $Ready !== []
+                     ? ($Kernel->open === false || $Kernel->pid !== $wakeupPid || $wakeupPid !== getmypid())
+                     : ($Kernel->open && $Kernel->pid !== getmypid())
+               )
+            ) {
+               while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                  $Kernel->guard();
+               }
+               if ($Ready !== []) {
+                  $DrainFirst = null;
+                  Guard::drain($Ready, $DrainFirst, $OnGuard);
+                  if ($DrainFirst !== null) {
+                     Guard::discard($DrainFirst, $OnGuard);
+                  }
+               }
+               while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                  $Kernel->guard();
+               }
+               if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                  break;
+               }
+               continue;
+            }
+
+            if ($Ready === []) {
+               if (
+                  ($Timers->pending !== 0 || $Fibers->timed)
+                  && ($Fibers->timed || $Timers->next <= 0 || (int) hrtime(true) >= $Timers->next)
+               ) {
+                  $this->tick();
+               }
+
+               continue;
+            }
+
+            // @ Ready watchers → read & write maps inline under gc_disable() (outer catch
+            //   restores $collectGc on async-signal throw) so `$Watcher = null; $Ready = [];`
+            //   neither splits across a 2nd GC fork nor pays a method-frame return teardown
+            //   that could fire GC after gc_enable()
+            $read = [];
+            $write = [];
+            $collectGc = gc_enabled();
+            if ($collectGc) {
+               gc_disable();
+            }
+            foreach ($Ready as $Watcher) {
+               /** @var int $id */
+               $id = $Watcher->getData();
+
+               $readable = $Watcher->hasTriggered(Event::Read);
+               $writes = isSet($this->writes[$id]);
+               $writable = $writes && $Watcher->hasTriggered(Event::Write);
+               if (
+                  ($readable === false || ($writes && $writable === false))
+                  && ($Watcher->hasTriggered(Event::HangUp) || $Watcher->hasTriggered(Event::Error))
+               ) {
+                  $readable = true;
+                  $writable = $writes;
+               }
+
+               if ($readable && isSet($this->reads[$id])) {
+                  $read[$id] = $this->reads[$id];
+               }
+               if ($writable) {
+                  $write[$id] = $this->writes[$id];
+               }
+            }
+            $Watcher = null;
+            $Ready = [];
+            if ($collectGc) {
+               $collectGc = false;
+               gc_enable();
+            }
+            if (
+               $collectAsync
+               && (
+                  $this->loop === false // @phpstan-ignore identical.alwaysFalse
+                  || $this->generation !== $wakeupGeneration // @phpstan-ignore notIdentical.alwaysFalse
+                  || $Kernel->open === false // @phpstan-ignore identical.alwaysFalse
+                  || $Kernel->pid !== $wakeupPid
+                  || $Kernel->pid !== getmypid()
+               )
+            ) {
+               while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                  $Kernel->guard();
+               }
+               if ($read !== []) {
+                  $DrainFirst = null;
+                  Guard::drain($read, $DrainFirst, $OnGuard);
+                  if ($DrainFirst !== null) {
+                     Guard::discard($DrainFirst, $OnGuard);
+                  }
+               }
+               if ($write !== []) {
+                  $DrainFirst = null;
+                  Guard::drain($write, $DrainFirst, $OnGuard);
+                  if ($DrainFirst !== null) {
+                     Guard::discard($DrainFirst, $OnGuard);
+                  }
+               }
+               while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                  $Kernel->guard();
+               }
+               if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                  break;
+               }
+               continue;
+            }
+
+            // ! One monotonic wakeup stamp and active PID for the whole dispatch pass
+            $this->wakeNS = (int) hrtime(true);
+            $wakeupPid = $Kernel->pid;
+            $pidFresh = true;
+
+            // @ Hot-path zero-allocation read dispatch
+            if ($read !== []) {
+               $multiListener = count($this->connecting) > 1;
+               foreach ($read as $id => $Socket) {
+                  if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
+                     break;
+                  }
+
+                  if ($Fibers->awaited !== 0 && isSet($Fibers->awaitingReads[$id])) {
+                     $dispatched = $Fibers->dispatch(
+                        $id,
+                        self::SCHEDULE_READ,
+                        $this->reads,
+                        $this->writes,
+                        $this->connecting,
+                        $this->reading,
+                        $this->writing,
+                        $pidFresh ? $wakeupPid : 0,
+                        true,
+                     );
+                     while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                        $Kernel->guard();
+                     }
+                     $pidFresh = true;
+                     if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
+                        break;
+                     }
+                     if ($dispatched && isSet($this->reading[$id]) === false && isSet($this->connecting[$id]) === false) {
+                        continue;
+                     }
+                  }
+
+                  if (isSet($this->connecting[$id])) {
+                     if ($multiListener) {
+                        $ReadyListeners[] = $Socket;
+                     }
+                     else {
+                        if ($Acceptor !== null) {
+                           $Acceptor->receive($Socket);
+                        }
+                        else {
+                           $Connections->connect();
+                        }
+                        if ($wakeupPid !== getmypid()) {
+                           $Kernel->guard();
+                        }
+                        $pidFresh = true;
+                        if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
+                           break;
+                        }
+                     }
+
+                     continue;
+                  }
+
+                  /** @var null|Connections\Packages $Package */
+                  $Package = $this->reading[$id] ?? null;
+                  if ($Package !== null) {
+                     $Package->reading($Socket);
+                     if (($this->reading[$id] ?? null) !== $Package) {
+                        if ($wakeupPid !== getmypid()) {
+                           $Kernel->guard();
+                        }
+                        $Package = null;
+                        if ($wakeupPid !== getmypid()) {
+                           $Kernel->guard();
+                        }
+                        $pidFresh = true;
+                        if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
+                           break;
+                        }
+                     }
+                     else if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
+                        while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                           $Kernel->guard();
+                        }
+                        $Package = null;
+                        while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                           $Kernel->guard();
+                        }
+                        break;
+                     }
+                     else {
+                        $Package = null;
+                        $pidFresh = false;
+                     }
+                  }
+               }
+               // @ Round-robin ready listeners across ticks so a flooded listener
+               //   cannot starve siblings under worker capacity/handshake pressure,
+               //   and divide the pass's accept budget across simultaneously ready
+               //   listeners. Filter against `$this->connecting` before computing
+               //   `$readyCount` so listeners unregistered during the read pass
+               //   never skew `$share`/`$remaining` or skip `$i === 0`.
+               if ($ReadyListeners !== [] && $this->loop && $this->generation === $wakeupGeneration) { // @phpstan-ignore booleanAnd.rightAlwaysTrue, identical.alwaysTrue
+                  if (count($ReadyListeners) === 1) {
+                     $ReadyListener = $ReadyListeners[0];
+                     if (isSet($this->connecting[(int) $ReadyListener])) {
+                        if ($Acceptor !== null) {
+                           $Acceptor->receive($ReadyListener);
+                        }
+                        else {
+                           $Connections->connect();
+                        }
+                        if ($wakeupPid !== getmypid()) {
+                           $Kernel->guard();
+                        }
+                        $pidFresh = true;
+                     }
+                     $ReadyListener = null;
+                  }
+                  else {
+                     foreach ($ReadyListeners as $Candidate) {
+                        if (isSet($this->connecting[(int) $Candidate])) {
+                           $ActiveListeners[] = $Candidate;
+                        }
+                     }
+                     $Candidate = null;
+                     $readyCount = count($ActiveListeners);
+                     if ($readyCount === 1) {
+                        $ReadyListener = $ActiveListeners[0];
+                        if ($Acceptor !== null) {
+                           $Acceptor->receive($ReadyListener);
+                        }
+                        else {
+                           $Connections->connect();
+                        }
+                        if ($wakeupPid !== getmypid()) {
+                           $Kernel->guard();
+                        }
+                        $pidFresh = true;
+                        $ReadyListener = null;
+                     }
+                     else if ($readyCount > 1) {
+                        $start = $this->listenerCursor % $readyCount;
+                        $this->listenerCursor = ($this->listenerCursor + 1) & 0x3FFFFFFF;
+                        for ($i = 0; $i < $readyCount; $i++) {
+                           if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
+                              break;
+                           }
+                           $ReadyListener = $ActiveListeners[($start + $i) % $readyCount];
+                           if (isSet($this->connecting[(int) $ReadyListener]) === false) {
+                              continue;
+                           }
+                           if ($Acceptor !== null) {
+                              $Acceptor->receive(
+                                 $ReadyListener,
+                                 $readyCount,
+                                 $readyCount - $i,
+                                 $i === 0 ? $ActiveListeners : []
+                              );
+                           }
+                           else {
+                              $Connections->connect();
+                           }
+                           if ($wakeupPid !== getmypid()) {
+                              $Kernel->guard();
+                           }
+                           $pidFresh = true;
+                        }
+                        $ReadyListener = null;
+                     }
+                  }
+               }
+               if ($this->loop === false || $this->generation !== $wakeupGeneration || $Kernel->pid !== $wakeupPid) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
+                  $Kernel->guard();
+                  $Socket = null;
+                  $ReadyListener = null;
+                  $DrainFirst = null;
+                  if ($ActiveListeners !== []) {
+                     Guard::drain($ActiveListeners, $DrainFirst, $OnGuard);
+                  }
+                  if ($ReadyListeners !== []) {
+                     Guard::drain($ReadyListeners, $DrainFirst, $OnGuard);
+                  }
+                  Guard::drain($read, $DrainFirst, $OnGuard);
+                  if ($DrainFirst !== null) {
+                     Guard::discard($DrainFirst, $OnGuard);
+                  }
+               }
+               else {
+                  $Socket = null;
+                  $ReadyListener = null;
+                  $ActiveListeners = [];
+                  $ReadyListeners = [];
+                  $read = [];
+                  while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                     $Kernel->guard();
+                  }
+                  $pidFresh = true;
+               }
+            }
+
+            // @ Hot-path zero-allocation write dispatch
+            if ($write !== [] && $this->loop && $this->generation === $wakeupGeneration) { // @phpstan-ignore booleanAnd.rightAlwaysTrue, identical.alwaysTrue
+               foreach ($write as $id => $Socket) {
+                  if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
+                     break;
+                  }
+
+                  if ($Fibers->awaited !== 0 && isSet($Fibers->awaitingWrites[$id])) {
+                     $dispatched = $Fibers->dispatch(
+                        $id,
+                        self::SCHEDULE_WRITE,
+                        $this->reads,
+                        $this->writes,
+                        $this->connecting,
+                        $this->reading,
+                        $this->writing,
+                        $pidFresh ? $wakeupPid : 0,
+                        true,
+                     );
+                     while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                        $Kernel->guard();
+                     }
+                     $pidFresh = true;
+                     if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
+                        break;
+                     }
+                     if ($dispatched && isSet($this->writing[$id]) === false) {
+                        continue;
+                     }
+                  }
+
+                  /** @var null|Connections\Packages $Package */
+                  $Package = $this->writing[$id] ?? null;
+                  if ($Package !== null) {
+                     $Package->writing($Socket);
+                     if (($this->writing[$id] ?? null) !== $Package) {
+                        if ($wakeupPid !== getmypid()) {
+                           $Kernel->guard();
+                        }
+                        $Package = null;
+                        if ($wakeupPid !== getmypid()) {
+                           $Kernel->guard();
+                        }
+                        $pidFresh = true;
+                        if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
+                           break;
+                        }
+                     }
+                     else if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
+                        while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                           $Kernel->guard();
+                        }
+                        $Package = null;
+                        while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                           $Kernel->guard();
+                        }
+                        break;
+                     }
+                     else {
+                        $Package = null;
+                        $pidFresh = false;
+                     }
+                  }
+               }
+               if ($this->loop === false || $this->generation !== $wakeupGeneration || $Kernel->pid !== $wakeupPid) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
+                  $Kernel->guard();
+                  $Socket = null;
+                  $DrainFirst = null;
+                  Guard::drain($write, $DrainFirst, $OnGuard);
+                  if ($DrainFirst !== null) {
+                     Guard::discard($DrainFirst, $OnGuard);
+                  }
+               }
+               else {
+                  $Socket = null;
+                  $write = [];
+                  while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                     $Kernel->guard();
+                  }
+               }
+            }
+            else if ($write !== []) {
+               $Kernel->guard();
+               $DrainFirst = null;
+               Guard::drain($write, $DrainFirst, $OnGuard);
+               if ($DrainFirst !== null) {
+                  Guard::discard($DrainFirst, $OnGuard);
+               }
+            }
+         }
+
+         while ($Fibers->graves) {
+            $Fibers->reap();
+         }
+         // ? Abandon inherited parent context BEFORE flush() so a stopped forked child never calls renew()
+         $Kernel->guard();
+         if ($Kernel->dirty !== []) {
+            $Kernel->flush($this->reads, $this->writes, $this->loop);
+            while ($Kernel->open && $Kernel->pid !== getmypid()) {
+               $Kernel->guard();
+            }
+         }
+
+         $this->entered = false;
+         $this->State->entered = false;
+         $this->finished = microtime(true);
+      }
+      catch (Throwable $Throwable) {
+         if ($collectGc) {
+            $collectGc = false;
+            gc_enable();
+         }
+         $Kernel->guard();
+         $DrainFirst = null;
+         if ($Watcher !== null) {
+            try {
+               $Watcher = null;
+            }
+            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+               Guard::discard($Dtor, $OnGuard);
+            }
+            $Kernel->guard();
+         }
+         if ($Package !== null) {
+            try {
+               $Package = null;
+            }
+            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+               Guard::discard($Dtor, $OnGuard);
+            }
+            $Kernel->guard();
+         }
+         if ($ReadyListener !== null) {
+            try {
+               $ReadyListener = null;
+            }
+            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+               Guard::discard($Dtor, $OnGuard);
+            }
+            $Kernel->guard();
+         }
+         if ($Socket !== null) {
+            try {
+               $Socket = null;
+            }
+            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+               Guard::discard($Dtor, $OnGuard);
+            }
+            $Kernel->guard();
+         }
+         if (is_array($Ready) && $Ready !== []) {
+            Guard::drain($Ready, $DrainFirst, $OnGuard);
+         }
+         if ($ActiveListeners !== []) {
+            Guard::drain($ActiveListeners, $DrainFirst, $OnGuard);
+         }
+         if ($ReadyListeners !== []) {
+            Guard::drain($ReadyListeners, $DrainFirst, $OnGuard);
+         }
+         if ($read !== []) {
+            Guard::drain($read, $DrainFirst, $OnGuard);
+         }
+         if ($write !== []) {
+            Guard::drain($write, $DrainFirst, $OnGuard);
+         }
+         if ($DrainFirst !== null) {
+            Guard::discard($DrainFirst, $OnGuard);
+         }
+         $this->Kernel->guard();
+         throw $Throwable;
+      }
+   }
+
+   /**
+    * Schedule a suspended Fiber for resumption in the event loop.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    */
+   public function schedule (Fiber $Fiber, mixed $value = null, int $flag = self::SCHEDULE_READ): bool
+   {
+      try {
+         return $this->Fibers->schedule(
+            $Fiber,
+            $value,
+            $flag,
+            $this->reads,
+            $this->writes,
+            $this->connecting,
+            $this->reading,
+            $this->writing,
+         );
+      }
+      finally {
+         while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+            $this->Kernel->guard();
+         }
+      }
+   }
+
+   /**
+    * Bind callbacks around every scheduled execution segment of a Fiber.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    */
+   public function bind (Fiber $Fiber, Closure $Enter, Closure $Leave): void
+   {
+      $this->Fibers->bind($Fiber, $Enter, $Leave);
+   }
+
+   /**
+    * Deliver a Throwable at the suspension point of one scheduled Fiber.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    */
+   public function interrupt (Fiber $Fiber, Throwable $Throwable): bool
+   {
+      try {
+         return $this->Fibers->interrupt(
+            $Fiber,
+            $Throwable,
+            $this->reads,
+            $this->writes,
+            $this->connecting,
+            $this->reading,
+            $this->writing,
+         );
+      }
+      finally {
+         while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+            $this->Kernel->guard();
+         }
+      }
+   }
+
+   /**
+    * Stop the event loop and release every registered socket, timer, signal
+    * handler, binding, and parked Fiber safely.
+    */
+   public function destroy (): void
+   {
+      $this->generation++;
+      $this->State->generation = $this->generation;
+      $this->State->mutations++;
+      $First = null;
+      $OnGuard = $this->OnGuard;
+
+      // 1. Pin every parked Fiber in `$Graveyard` and clear queues BEFORE stream teardown
+      $this->Fibers->collect();
+      $this->loop = false;
+
+      // 2. Abandon kernel context FIRST so stream teardown cannot strip inherited parent watches
+      $this->Kernel->abandon();
+      Guard::drain($this->reads, $First, $OnGuard);
+      Guard::drain($this->writes, $First, $OnGuard);
+      $this->passes = 0;
+      $this->inspected = 0;
+      $this->readSweep = 0;
+      $this->writeSweep = 0;
+
+      // 3. Payload maps
+      Guard::drain($this->connecting, $First, $OnGuard);
+      Guard::drain($this->reading, $First, $OnGuard);
+      Guard::drain($this->writing, $First, $OnGuard);
+
+      // 4. Fiber bindings & timers
+      $this->Fibers->clear($First);
+      $this->Timers->clear($First, $OnGuard);
+
+      // 5. Signals — restore original dispositions
+      foreach (array_keys($this->Handlers) as $signal) {
+         try {
+            $this->untrap($signal);
+         }
+         catch (Throwable $Throwable) {
+            $this->Kernel->guard();
+            if ($First === null) {
+               $First = $Throwable;
+            }
+            else {
+               Guard::discard($Throwable, $OnGuard);
+            }
+         }
+         finally {
+            $this->Kernel->guard();
+         }
+      }
+
+      $this->loop = false;
+
+      // 6. Safe-point reap on clean queues
+      $this->Fibers->reap();
+      $this->Kernel->guard();
+
+      if ($First !== null) {
+         throw $First;
+      }
+   }
+
+   /**
+    * The trampoline installed for every signal trapped on this loop.
+    */
+   private function relay (int $signal): void
+   {
+      $Handler = $this->Handlers[$signal] ?? null;
+      if ($Handler === null) {
+         if (pcntl_signal_get_handler($signal) === $this->Trampoline) {
+            pcntl_signal($signal, SIG_DFL);
+         }
+
+         return;
+      }
+
+      $OnGuard = $this->OnGuard;
+      $this->Kernel->guard();
+      try {
+         $Handler($signal);
+      }
+      catch (Throwable $Throwable) {
+         $this->Kernel->guard();
+         try {
+            Throwables::notify($Throwable, ['origin' => 'loop.signal', 'signal' => $signal]);
+         }
+         finally {
+            Guard::discard($Throwable, $OnGuard);
+         }
+      }
+      finally {
+         $this->Kernel->guard();
+         try {
+            unset($Handler);
+         }
+         catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+            $this->Kernel->guard();
+            try {
+               Throwables::notify($Dtor, ['origin' => 'loop.signal', 'signal' => $signal]);
+            }
+            finally {
+               Guard::discard($Dtor, $OnGuard);
+            }
+         }
+         finally {
+            $this->Kernel->guard();
+         }
+      }
+   }
+
+   /**
+    * Tick timers and timed I/O Fibers and return the nearest remaining wait in seconds.
+    */
+   private function tick (): null|float
+   {
+      $wait = $this->Timers->tick($this->OnRunning, $this->OnGuard);
+      while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+         $this->Kernel->guard();
+      }
+      if ($this->loop === false) {
+         return null;
+      }
+
+      if ($this->Fibers->timed) {
+         $expired = $this->Fibers->expire(
+            microtime(true),
+            $wait,
+            $this->reads,
+            $this->writes,
+            $this->connecting,
+            $this->reading,
+            $this->writing,
+         );
+         while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+            $this->Kernel->guard();
+         }
+         if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+            return null;
+         }
+         if ($expired && $this->Timers->pending !== 0) {
+            $timerWait = $this->Timers->bound();
+            while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               $this->Kernel->guard();
+            }
+            if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+               return null;
+            }
+            if ($timerWait !== null && $timerWait <= 0.0) {
+               $timerWait = $this->Timers->tick($this->OnRunning, $this->OnGuard);
+               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  $this->Kernel->guard();
+               }
+               if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                  return null;
+               }
+               $wait = $this->Fibers->bound(microtime(true));
+               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  $this->Kernel->guard();
+               }
+               if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                  return null;
+               }
+            }
+            if ($timerWait !== null && ($wait === null || $timerWait < $wait)) {
+               $wait = $timerWait;
+            }
+         }
+      }
+
+      return $wait;
+   }
+
+   /**
+    * Drop closed descriptors from `$reads`/`$writes` and release awaiting Fibers back to ticks.
+    *
+    * Periodic sweeps scan at most `SWEEP_BUDGET` entries per table via the
+    * array's internal pointer (O(1) per step) to bound latency at CON-1M;
+    * `full: true` scans every registered descriptor (used on wait errors and
+    * awaited-descriptor close detection).
+    */
+   private function sweep (bool $full = true): bool
+   {
+      $dropped = false;
+      if ($full && $this->Fibers->awaited > 0) {
+         $this->inspected = (int) hrtime(true);
+      }
+
+      if ($full) {
+         $this->readSweep = 0;
+         $this->writeSweep = 0;
+         foreach ($this->reads as $id => $Socket) {
+            if (is_resource($Socket)) {
+               continue;
+            }
+            $generation = $this->generation;
+            $this->prune($id, false);
+            $dropped = true;
+            if ($this->loop === false || $this->generation !== $generation) {
+               return $dropped;
+            }
+         }
+
+         foreach ($this->writes as $id => $Socket) {
+            if (is_resource($Socket)) {
+               continue;
+            }
+            $generation = $this->generation;
+            $this->prune($id, true);
+            $dropped = true;
+            if ($this->loop === false || $this->generation !== $generation) {
+               return $dropped;
+            }
+         }
+
+         return $dropped;
+      }
+
+      $closedReads = [];
+      if ($this->reads !== []) {
+         // ! Suppress cyclic GC across the pure-C local move so `$this->reads = []`
+         //   can never run userland destructors while empty, and `next()`/`reset()`
+         //   never turn `$this->reads` into IS_REFERENCE (0 COW)
+         $gc = gc_enabled();
+         $reads = $this->reads;
+         try {
+            if ($gc) {
+               gc_disable();
+            }
+            $this->reads = [];
+            if ($this->readSweep <= 0) {
+               $this->readSweep = count($reads);
+               reset($reads);
+            }
+            $budget = min(self::SWEEP_BUDGET, $this->readSweep);
+            while ($budget-- > 0) {
+               $id = key($reads);
+               if ($id === null) { // @phpstan-ignore identical.alwaysFalse
+                  $this->readSweep = 0;
+                  reset($reads);
+                  break;
+               }
+               if (is_resource(current($reads)) === false) {
+                  $closedReads[] = $id;
+               }
+               next($reads);
+               $this->readSweep--;
+            }
+            if ($this->readSweep <= 0 || key($reads) === null) { // @phpstan-ignore identical.alwaysFalse
+               $this->readSweep = 0;
+               reset($reads);
+            }
+         }
+         finally {
+            $this->reads = $reads;
+            unset($reads);
+            if ($gc) {
+               gc_enable();
+            }
+         }
+      }
+      else {
+         $this->readSweep = 0;
+      }
+      foreach ($closedReads as $id) {
+         if (isset($this->reads[$id]) && is_resource($this->reads[$id]) === false) {
+            $generation = $this->generation;
+            $this->prune($id, false);
+            $dropped = true;
+            if ($this->loop === false || $this->generation !== $generation) {
+               return $dropped;
+            }
+         }
+      }
+
+      $closedWrites = [];
+      if ($this->writes !== []) {
+         $gc = gc_enabled();
+         $writes = $this->writes;
+         try {
+            if ($gc) {
+               gc_disable();
+            }
+            $this->writes = [];
+            if ($this->writeSweep <= 0) {
+               $this->writeSweep = count($writes);
+               reset($writes);
+            }
+            $budget = min(self::SWEEP_BUDGET, $this->writeSweep);
+            while ($budget-- > 0) {
+               $id = key($writes);
+               if ($id === null) { // @phpstan-ignore identical.alwaysFalse
+                  $this->writeSweep = 0;
+                  reset($writes);
+                  break;
+               }
+               if (is_resource(current($writes)) === false) {
+                  $closedWrites[] = $id;
+               }
+               next($writes);
+               $this->writeSweep--;
+            }
+            if ($this->writeSweep <= 0 || key($writes) === null) { // @phpstan-ignore identical.alwaysFalse
+               $this->writeSweep = 0;
+               reset($writes);
+            }
+         }
+         finally {
+            $this->writes = $writes;
+            unset($writes);
+            if ($gc) {
+               gc_enable();
+            }
+         }
+      }
+      else {
+         $this->writeSweep = 0;
+      }
+      foreach ($closedWrites as $id) {
+         if (isset($this->writes[$id]) && is_resource($this->writes[$id]) === false) {
+            $generation = $this->generation;
+            $this->prune($id, true);
+            $dropped = true;
+            if ($this->loop === false || $this->generation !== $generation) {
+               return $dropped;
+            }
+         }
+      }
+
+      return $dropped;
+   }
+
+   /**
+    * Extract and tear down one closed descriptor safely so a throwing payload
+    * destructor never skips `Kernel::mark()` or awaiting Fiber release.
+    */
+   private function prune (int $id, bool $write): void
+   {
+      $generation = $this->generation;
+      $this->Kernel->guard();
+
+      $First = null;
+      $Second = null;
+      if ($write) {
+         $First = $this->writing[$id] ?? null;
+         unset($this->writes[$id], $this->writing[$id]);
+         $Queued = $this->Fibers->awaited !== 0
+            ? $this->Fibers->extract($id, self::SCHEDULE_WRITE)
+            : [];
+      }
+      else {
+         $First = $this->reading[$id] ?? null;
+         $Second = $this->connecting[$id] ?? null;
+         unset($this->reads[$id], $this->reading[$id], $this->connecting[$id]);
+         $Queued = $this->Fibers->awaited !== 0
+            ? $this->Fibers->extract($id, self::SCHEDULE_READ)
+            : [];
+      }
+      $this->Kernel->mark($id);
+      $this->State->mutations++;
+
+      /** @var bool $thrown */
+      $thrown = false;
+      try {
+         if ($First !== null) {
+            try {
+               unset($First);
+            }
+            catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown
+               $thrown = true;
+               throw $Throwable;
+            }
+            finally {
+               $this->Kernel->guard();
+            }
+         }
+      }
+      finally {
+         try {
+            if ($Second !== null) {
+               try {
+                  unset($Second);
+               }
+               catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown
+                  if ($thrown === false) {
+                     $thrown = true;
+                     throw $Throwable;
+                  }
+                  Guard::discard($Throwable, $this->OnGuard);
+               }
+               finally {
+                  $this->Kernel->guard();
+               }
+            }
+         }
+         finally {
+            if ($Queued !== []) {
+               $this->Fibers->release(
+                  $Queued,
+                  $generation,
+                  $this->reads,
+                  $this->writes,
+                  $this->connecting,
+                  $this->reading,
+                  $this->writing,
+                  $thrown,
+               );
+            }
+         }
+      }
+   }
+
+   /**
+    * Check descriptors Fibers await (with adaptive cooldown above `INSPECT_DIRECT`),
+    * sweeping when one was closed.
+    */
+   private function inspect (null|float &$wait): bool
+   {
+      $awaited = $this->Fibers->awaited;
+      if ($awaited > self::INSPECT_DIRECT) {
+         $now = (int) hrtime(true);
+         $interval = max(self::INSPECT_FLOOR, $awaited * self::INSPECT_BUDGET);
+         if ($this->inspected !== 0) {
+            $remaining = $interval - ($now - $this->inspected);
+            if ($remaining > 0) {
+               $seconds = $remaining / 1_000_000_000.0;
+               if ($wait === null || $seconds < $wait) {
+                  $wait = $seconds;
+               }
+
+               return false;
+            }
+         }
+         $this->inspected = $now;
+      }
+
+      if ($this->Fibers->probe($this->reads, $this->writes)) {
+         return $this->sweep();
+      }
+
+      return false;
+   }
+
+   /**
+    * Admit a descriptor through `Kernel::check()` with `try/finally` fork-guard
+    * around return frame teardown and bounded retry if a return-teardown GC
+    * callback mutated loop state (`PHP-1`). Fails closed when retries exhaust.
+    *
+    * @param resource $Socket
+    */
+   private function admit (
+      mixed $Socket,
+      int $flag,
+      int $entryGeneration,
+      int $entryMutations,
+      bool &$async = false,
+   ): bool
+   {
+      $callerMasked = $async;
+      $reMasked = false;
+      try {
+         for ($pass = 0; $pass < 8; $pass++) {
+            try {
+               $ok = $this->Kernel->check($Socket, $flag, $this->reads, $this->writes, $entryGeneration);
+            }
+            finally {
+               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  $this->Kernel->guard();
+               }
+            }
+            if ($ok === false || $this->generation !== $entryGeneration || $this->Kernel->open === false) {
+               return false;
+            }
+            if ($this->State->mutations === $entryMutations) {
+               // ? If `stream_cast()` enabled async signals inside `Kernel::check()`, mask
+               //   BEFORE returning `true` so caller's table commit cannot be torn or orphaned (R32-H3)
+               if (pcntl_async_signals()) {
+                  $reMasked = false;
+                  Guard::mask($reMasked);
+                  if ($reMasked) {
+                     $async = true;
+                  }
+               }
+
+               return true;
+            }
+            $entryMutations = $this->State->mutations;
+         }
+      }
+      catch (Throwable $Throwable) {
+         // ? Clean up any watcher admitted before an async-signal/wrapper throw (R31-H4, R32-M1)
+         $id = (int) $Socket;
+         $asyncDrop = false;
+         $gcDrop = false;
+         try {
+            if (pcntl_async_signals()) {
+               Guard::mask($asyncDrop);
+            }
+            $gcDrop = gc_enabled();
+            if ($gcDrop) {
+               gc_disable();
+            }
+            $this->Kernel->mark($id);
+            $this->State->mutations++;
+            if ($gcDrop) {
+               $gcDrop = false;
+               gc_enable();
+            }
+            if ($this->entered === false && isSet($this->reads[$id]) === false && isSet($this->writes[$id]) === false) {
+               try {
+                  $this->Kernel->drop($id, $this->reads, $this->writes);
+               }
+               finally {
+                  while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                     $this->Kernel->guard();
+                  }
+               }
+            }
+         }
+         finally {
+            if ($gcDrop) {
+               gc_enable();
+            }
+            if ($callerMasked === false && ($asyncDrop || $reMasked)) {
+               Guard::sync(true, false, $this->OnGuard);
+            }
+         }
+
+         throw $Throwable;
+      }
+
+      $id = (int) $Socket;
+      $asyncFail = false;
+      $gc = false;
+      try {
+         if (pcntl_async_signals()) {
+            Guard::mask($asyncFail);
+         }
+         $gc = gc_enabled();
+         if ($gc) {
+            gc_disable();
+         }
+         $this->Kernel->mark($id);
+         $this->State->mutations++;
+         if ($gc) {
+            $gc = false;
+            gc_enable();
+         }
+         if ($this->entered === false && isSet($this->reads[$id]) === false && isSet($this->writes[$id]) === false) {
+            try {
+               $this->Kernel->drop($id, $this->reads, $this->writes);
+            }
+            finally {
+               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  $this->Kernel->guard();
+               }
+            }
+         }
+      }
+      finally {
+         if ($gc) {
+            gc_enable();
+         }
+         if ($callerMasked === false && $asyncFail) {
+            Guard::sync($asyncFail, true, $this->OnGuard);
+         }
+      }
+
+      return false;
+   }
+}

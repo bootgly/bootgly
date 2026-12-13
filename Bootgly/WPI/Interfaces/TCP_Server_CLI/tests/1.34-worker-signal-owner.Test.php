@@ -15,8 +15,10 @@ use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
+use Io\Poll\Context;
 
 
 /**
@@ -323,7 +325,8 @@ PHP;
             && ($Pending[0]['level'] ?? '') === 'child';
          $Observed['from the loop, not from an admission'] = ($Pending[0]['relay'] ?? null) === true
             && ($Pending[0]['admission'] ?? null) === false;
-         $Observed['the loop holds the whole list in the worker'] = ($Pending[0]['owners'] ?? null) === [Select::class];
+         $ExpectedLoop = class_exists(Context::class) ? Poll::class : Select::class;
+         $Observed['the loop holds the whole list in the worker'] = ($Pending[0]['owners'] ?? null) === [$ExpectedLoop];
          $Observed['SIGPIPE stays ignored'] = ($Pending[0]['pipe'] ?? null) === SIG_IGN;
 
          // @ The master keeps its own handlers
@@ -600,6 +603,7 @@ PHP;
          // [log calls: [depth inside the block, starts a statement]; throw/return/exit/break in it]
          'a refused trap is logged once and the walk goes on to the next signal' => $refusals,
          'Select offers the capability' => is_subclass_of(Select::class, Signalling::class),
+         'Poll offers the capability' => is_subclass_of(Poll::class, Signalling::class),
       ];
 
       yield new Assertion(description: 'the worker registration is guarded by the capability and is the only signal installation of work(); a refused trap is only logged, and delivery turns synchronous unconditionally')
@@ -613,6 +617,7 @@ PHP;
             'delivery turns synchronous in the body of work() itself, under no condition' => [[0, true]],
             'a refused trap is logged once and the walk goes on to the next signal' => [['logs' => [[0, true]], 'exits' => []]],
             'Select offers the capability' => true,
+            'Poll offers the capability' => true,
          ])
          ->assert();
    })

@@ -1,0 +1,4259 @@
+<?php
+/*
+ * --------------------------------------------------------------------------
+ * Bootgly PHP Framework
+ * Developed by Rodrigo Vieira (@rodrigoslayertech)
+ * Copyright (c) 2023-present Bootgly and contributors
+ * Licensed under MIT
+ * --------------------------------------------------------------------------
+ */
+
+namespace Bootgly\WPI\Events;
+
+
+use function array_key_last;
+use function array_keys;
+use function count;
+use function gc_disable;
+use function gc_enable;
+use function gc_enabled;
+use function get_debug_type;
+use function getmypid;
+use function in_array;
+use function is_array;
+use function is_finite;
+use function is_object;
+use function is_resource;
+use function max;
+use function microtime;
+use function pcntl_async_signals;
+use function reset;
+use function spl_object_id;
+use function stream_get_meta_data;
+use Closure;
+use Fiber;
+use RuntimeException;
+use SplMinHeap;
+use Throwable;
+use WeakMap;
+use WeakReference;
+
+use Bootgly\ABI\Events\Selector\Probe;
+use Bootgly\ACI\Events\Guard;
+use Bootgly\ACI\Events\Readiness;
+use Bootgly\ACI\Events\Scheduler;
+use Bootgly\WPI\Events;
+use Bootgly\WPI\Events\Cancellation;
+use Bootgly\WPI\Events\Fibers\State;
+
+
+/**
+ * Backend-agnostic Fiber scheduler and awaiting-I/O deadline engine for WPI
+ * event loops (`Poll`, and ready for `Select` adoption without file moves).
+ *
+ * Unifies tick resumption, I/O-readiness resumption, and throw delivery
+ * (`reject()` / `interrupt()`) into a single transition engine (`drive()`),
+ * preserving:
+ * - Pooled-Fiber generation identity via `WeakMap $Bindings`, monotonic
+ *   `$binding` ids, `Cancellation` tokens, and monotonic `$Detaches` epochs.
+ * - Safe-point `$Graveyard` / `reap()` unwind containment (`.docs/PHP/IMPROVEMENTS.md` `PHP-4`).
+ * - Min-heap `$Deadlines` expiry with mid-batch pause restoration and compaction.
+ * - TLS `SSL_pending()` surfacing via `ABI\Events\Selector\Probe::surface()`
+ *   and regular-file classification via `Probe::classify()`.
+ *
+ * Exposes `public private(set)` occupancy fields (`$queued`, `$graves`,
+ * `$awaited`, `$timed`, `$parked`) and awaited-descriptor maps
+ * (`$awaitingReads`, `$awaitingWrites`) so reactor hot paths skip empty Fiber
+ * stages and non-Fiber sockets with zero method calls.
+ */
+final class Fibers
+{
+   // ! Leftover deadline-heap entries tolerated before a rebuild is worth its walk
+   private const int SLACK = 64;
+
+   // * Data
+   private State $State;
+   /** @var Closure(mixed,int,bool&,int&):bool */
+   private Closure $Admit;
+   /** @var Closure(int):void */
+   private Closure $Dirty;
+   /** @var Closure(int):void */
+   private Closure $Drop;
+   /** @var Closure():void */
+   private Closure $Guard;
+   /** @var Closure():bool */
+   private Closure $Running;
+   /** @var Closure(Fiber<mixed,mixed,mixed,mixed>,Cancellation,int):void */
+   private Closure $Evict;
+   /** @var null|Closure(int,int,int&):bool */
+   private null|Closure $Confirm;
+
+   // * Metadata
+   // # Tick-based (resumed every iteration)
+   /** @var array<int,Fiber<mixed,mixed,mixed,mixed>> */
+   private array $Fibers = [];
+   /** @var WeakMap<Fiber<mixed,mixed,mixed,mixed>,array{Enter:Closure,Leave:Closure,Token:null|Cancellation,id:int}> */
+   private WeakMap $Bindings;
+   private int $binding = 0;
+   private int $seat = 0;
+   // # Deliberate superset indices so eviction/withdrawal costs only a Fiber's own seats
+   /** @var null|WeakMap<Fiber<mixed,mixed,mixed,mixed>,array<int,true>> */
+   private null|WeakMap $Waits = null;
+   /** @var null|WeakMap<Fiber<mixed,mixed,mixed,mixed>,array<int,true>> */
+   private null|WeakMap $Ticks = null;
+   // # Evicted generations awaiting release at the reactor safe point
+   /** @var array<int,Fiber<mixed,mixed,mixed,mixed>> */
+   private array $Graveyard = [];
+   // # Binding IDs currently pinned on `advance()`'s stack (`$Enter`/`$Leave` refcount >= 2)
+   /** @var array<int,true> */
+   private array $active = [];
+   private int $detach = 0;
+   /** @var null|WeakMap<Fiber<mixed,mixed,mixed,mixed>,int> */
+   private null|WeakMap $Detaches = null;
+   // # I/O-bound waiters and their min-heap deadlines
+   /** @var array<int,array<int,Fiber<mixed,mixed,mixed,mixed>>> */
+   public private(set) array $awaitingReads = [];
+   /** @var array<int,array<int,Fiber<mixed,mixed,mixed,mixed>>> */
+   public private(set) array $awaitingWrites = [];
+   /** @var array<int,float> */
+   private array $awaitingReadDeadlines = [];
+   /** @var array<int,float> */
+   private array $awaitingWriteDeadlines = [];
+   /** @var SplMinHeap<array{float,int,int}> */
+   private SplMinHeap $Deadlines;
+   private int $staleDeadlines = 0;
+   /** @var array<int,array<int,true>> */
+   private array $expiring = [];
+   // # Fast O(1) occupancy markers for the host loop's hot path
+   public private(set) int $parked = 0;
+   public private(set) bool $queued = false;
+   public private(set) bool $graves = false;
+   public private(set) int $awaited = 0;
+   public private(set) bool $timed = false;
+
+
+   /**
+    * @param Closure(mixed,int,bool&,int&):bool $Admit Synchronous descriptor admission (`$Socket`, `Events::EVENT_*`, `&$unsupported`, `&$entryPid`).
+    * @param Closure(int):void $Dirty Mark descriptor id dirty for next kernel flush.
+    * @param Closure(int):void $Drop Immediately drop watcher for descriptor id when outside `loop()`.
+    * @param Closure():void $Guard Non-throwing fork guard (drops inherited parent context).
+    * @param Closure():bool $Running Returns whether the host loop is still running (`$loop === true`).
+    * @param Closure(Fiber<mixed,mixed,mixed,mixed>,Cancellation,int):void $Evict Invokes `evict()` with host I/O sets on token cancellation.
+    * @param null|Closure(int,int,int&):bool $Confirm Optional pure-C fast admission check (`$id`, `Events::EVENT_*`, `&$entryPid`) runnable under `gc_disable()`.
+    */
+   public function __construct (
+      State $State,
+      Closure $Admit,
+      Closure $Dirty,
+      Closure $Drop,
+      Closure $Guard,
+      Closure $Running,
+      Closure $Evict,
+      null|Closure $Confirm = null,
+   )
+   {
+      $this->State = $State;
+      $this->Admit = $Admit;
+      $this->Dirty = $Dirty;
+      $this->Drop = $Drop;
+      $this->Guard = $Guard;
+      $this->Running = $Running;
+      $this->Evict = $Evict;
+      $this->Confirm = $Confirm;
+
+      $this->Bindings = new WeakMap;
+      $this->Deadlines = new SplMinHeap;
+   }
+
+   /**
+    * Bind callbacks around every scheduled execution segment of a Fiber.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    */
+   public function bind (Fiber $Fiber, Closure $Enter, Closure $Leave): void
+   {
+      $Token = Cancellation::fetch($Fiber);
+      $bindingId = ++$this->binding;
+      $Old = $this->Bindings[$Fiber] ?? null;
+      $this->Bindings[$Fiber] = [
+         'Enter' => $Enter,
+         'Leave' => $Leave,
+         'Token' => $Token,
+         'id' => $bindingId,
+      ];
+      $this->State->mutations++;
+
+      if ($Token !== null) {
+         // ! Weak reference avoids pinning pooled Fibers and `$tokenId` avoids a
+         //   strong `$Token <-> $Observer` cycle so unsettled tokens destruct
+         //   synchronously; registered BEFORE releasing `$Old`.
+         $Reference = WeakReference::create($Fiber);
+         $tokenId = spl_object_id($Token);
+         $Evict = $this->Evict;
+         $Token->observe(static function (
+            Cancellation $Observed,
+            bool $cancelled,
+         ) use ($Reference, $tokenId, $bindingId, $Evict): void {
+            if (spl_object_id($Observed) !== $tokenId) {
+               return;
+            }
+
+            $Target = $Reference->get();
+            if ($Target !== null) {
+               $Evict($Target, $Observed, $bindingId);
+            }
+         });
+      }
+
+      if ($Old !== null) {
+         while ($this->State->open && $this->State->pid !== getmypid()) {
+            ($this->Guard)();
+         }
+         $OldToken = $Old['Token'];
+         $OldEnter = $Old['Enter'];
+         $OldLeave = $Old['Leave'];
+         unset($Old);
+         try {
+            unset($OldToken);
+         }
+         finally {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            try {
+               unset($OldEnter);
+            }
+            finally {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+               try {
+                  unset($OldLeave);
+               }
+               finally {
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+               }
+            }
+         }
+      }
+   }
+
+   /**
+    * Schedule a suspended Fiber for tick or I/O-readiness resumption.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    */
+   public function schedule (
+      Fiber $Fiber,
+      mixed $value,
+      int $flag,
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+   ): bool
+   {
+      $Token = $this->Bindings[$Fiber]['Token'] ?? null;
+      $bindingId = $this->Bindings[$Fiber]['id'] ?? 0;
+      $generation = $this->State->generation;
+      $entryDetach = $this->Detaches[$Fiber] ?? 0;
+      $admitted = false;
+
+      try {
+         if ($Token?->check() === true) {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            $this->dispose($Fiber, $Token, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing);
+
+            return false;
+         }
+         if ($Fiber->isTerminated()) {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            $this->conclude($Fiber, $Token, $generation, $bindingId, true, $reads, $writes, $connecting, $reading, $writing);
+
+            return false;
+         }
+
+         if ($value === Scheduler::DETACH) {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            $this->Detaches ??= new WeakMap;
+            $this->Detaches[$Fiber] = ++$this->detach;
+            $this->State->mutations++;
+            if ($this->evict($Fiber, $Token, $bindingId, $reads, $writes, $connecting, $reading, $writing) === false) {
+               $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+               if ($this->State->generation === $generation && $currentId === 0 && $bindingId === 0) {
+                  if ($Fiber->isSuspended()) {
+                     $this->bury($Fiber);
+                  }
+                  try {
+                     $this->withdraw($Fiber, $generation, 0, $reads, $writes, $connecting, $reading, $writing);
+                  }
+                  finally {
+                     $this->contain($Fiber, $bindingId);
+                  }
+               }
+               else {
+                  $this->contain($Fiber, $bindingId);
+               }
+            }
+
+            return false;
+         }
+
+         if ($this->detect($Fiber, $bindingId, $entryDetach)) {
+            return false;
+         }
+
+         $entryPid = 0;
+         $queued = $this->queue(
+            $Fiber,
+            $value,
+            $flag,
+            $bindingId,
+            $Token,
+            $entryDetach,
+            $generation,
+            $reads,
+            $writes,
+            $connecting,
+            $reading,
+            $writing,
+            $entryPid,
+         );
+
+         $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+         if ($this->State->generation !== $generation) {
+            $this->contain($Fiber, $bindingId);
+
+            return false;
+         }
+         if ($currentId !== $bindingId || $Token?->check() === true) { // @phpstan-ignore identical.alwaysFalse
+            $this->dispose($Fiber, $Token, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing);
+
+            return false;
+         }
+         if ($Fiber->isTerminated()) { // @phpstan-ignore if.alwaysFalse
+            $this->conclude($Fiber, $Token, $generation, $bindingId, true, $reads, $writes, $connecting, $reading, $writing);
+
+            return false;
+         }
+         if ($Fiber->isSuspended() === false) {
+            return false;
+         }
+         if ($queued === true) {
+            $admitted = true;
+
+            return true;
+         }
+         if ($this->detect($Fiber, $bindingId, $entryDetach)) {
+            return false;
+         }
+         if ($queued === false) {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            if ($this->locate($Fiber)) {
+               return false;
+            }
+            if (($this->Running)() === false && $entryPid !== 0 && (int) getmypid() !== $entryPid) {
+               return false;
+            }
+
+            return $this->reject(
+               $Fiber,
+               $generation,
+               $bindingId,
+               $Token,
+               (int) getmypid(),
+               $entryDetach,
+               $reads,
+               $writes,
+               $connecting,
+               $reading,
+               $writing,
+            );
+         }
+
+         // @ Tick-based wakeup: if the Fiber is already parked on an I/O wait
+         //   (e.g. a sibling completion edge calling `schedule($Fiber, null)`),
+         //   withdraw that seat first so it moves cleanly into `$Fibers`.
+         if ($this->Waits !== null && isSet($this->Waits[$Fiber])) {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            $this->withdraw($Fiber, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing);
+            if (
+               $this->State->generation !== $generation
+               || ($this->Bindings[$Fiber]['id'] ?? 0) !== $bindingId
+               || $Token?->check() === true // @phpstan-ignore identical.alwaysFalse
+               || $Fiber->isSuspended() === false
+               || $this->detect($Fiber, $bindingId, $entryDetach)
+            ) {
+               return false;
+            }
+         }
+         if ($this->Ticks !== null && isSet($this->Ticks[$Fiber])) {
+            $admitted = true;
+
+            return true;
+         }
+
+         // @ Tick-based: resume every iteration (I/O path already guarded inside Admit/check)
+         while ($this->State->open && $this->State->pid !== getmypid()) {
+            ($this->Guard)();
+         }
+         $this->park($Fiber);
+         $admitted = true;
+
+         return true;
+      }
+      finally {
+         if ($admitted === false) {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+            if (
+               $this->State->generation !== $generation
+               || $Token?->check() === true
+               || ($bindingId !== 0 && $currentId === 0)
+               || $value === Scheduler::DETACH
+               || $this->detect($Fiber, $bindingId, $entryDetach)
+            ) {
+               $this->contain($Fiber, $bindingId);
+            }
+         }
+      }
+   }
+
+   /**
+    * Deliver a Throwable at the suspension point of one scheduled Fiber.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    */
+   public function interrupt (
+      Fiber $Fiber,
+      Throwable $Throwable,
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+   ): bool
+   {
+      while ($this->State->open && $this->State->pid !== getmypid()) {
+         ($this->Guard)();
+      }
+
+      $Token = null;
+      try {
+         $Token = $this->Bindings[$Fiber]['Token'] ?? null;
+         $bindingId = $this->Bindings[$Fiber]['id'] ?? 0;
+         $generation = $this->State->generation;
+         $entryPid = (int) getmypid();
+         $entryDetach = $this->Detaches[$Fiber] ?? 0;
+
+         if ($Token?->check() === true) {
+            $this->dispose($Fiber, $Token, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing);
+
+            return false;
+         }
+         if ($Fiber->isSuspended() === false || $this->locate($Fiber) === false) {
+            return false;
+         }
+         if (($this->Running)() === false && (int) getmypid() !== $entryPid) {
+            return false;
+         }
+
+         try {
+            $withdrawn = $this->withdraw($Fiber, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing);
+         }
+         catch (Throwable $WithdrawThrowable) {
+            $this->rescue($Fiber, $Token, $generation, $bindingId, $entryDetach);
+            throw $WithdrawThrowable;
+         }
+
+         if ($withdrawn === false) {
+            $this->contain($Fiber, $bindingId);
+
+            return false;
+         }
+
+         $delivered = false;
+         while ($this->State->open && $this->State->pid !== getmypid()) {
+            ($this->Guard)();
+         }
+         $this->drive(
+            $Fiber,
+            $generation,
+            $bindingId,
+            $Token,
+            $entryDetach,
+            $entryPid,
+            $reads,
+            $writes,
+            $connecting,
+            $reading,
+            $writing,
+            $Throwable,
+            false,
+            $delivered,
+         );
+
+         return $delivered;
+      }
+      finally {
+         while ($this->State->open && $this->State->pid !== getmypid()) {
+            ($this->Guard)();
+         }
+         if ($Token !== null) {
+            try {
+               $Token = null;
+            }
+            finally {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+            }
+         }
+      }
+   }
+
+   /**
+    * Execute one captured tick-batch of parked Fibers.
+    *
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    */
+   public function step (
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+   ): void
+   {
+      if ($this->Fibers === []) {
+         return;
+      }
+
+      $generation = $this->State->generation;
+      $Generations = $this->capture($this->Fibers);
+      $Generation = null;
+      $Fiber = null;
+      $Token = null;
+      $clean = false;
+      try {
+         foreach ($Generations as $id => $Generation) {
+            if (($this->Running)() === false || $this->State->generation !== $generation) {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+               break;
+            }
+            unset($Generations[$id]);
+
+            $Fiber = $Generation['Fiber'];
+            $Token = $Generation['Token'];
+            $bindingId = $Generation['binding'];
+            $entryDetach = $Generation['detach'];
+
+            if (($this->Fibers[$id] ?? null) !== $Fiber) {
+               continue;
+            }
+
+            // ! Unseat before resuming and prune `$Ticks` so long-lived tick Fibers stay O(1)
+            unset($this->Fibers[$id]);
+            $this->queued = $this->Fibers !== [];
+            if ($this->Ticks !== null && isSet($this->Ticks[$Fiber])) {
+               $tickIndexes = $this->Ticks[$Fiber];
+               unset($tickIndexes[$id]);
+               if ($tickIndexes === []) {
+                  unset($this->Ticks[$Fiber]);
+               }
+               else {
+                  $this->Ticks[$Fiber] = $tickIndexes;
+               }
+            }
+
+            if ($this->locate($Fiber)) {
+               continue;
+            }
+
+            $delivered = false;
+            $entryPid = (int) getmypid();
+            while ($this->State->open && $this->State->pid !== $entryPid) {
+               ($this->Guard)();
+               $entryPid = (int) getmypid();
+            }
+            $this->drive(
+               $Fiber,
+               $generation,
+               $bindingId,
+               $Token,
+               $entryDetach,
+               $entryPid,
+               $reads,
+               $writes,
+               $connecting,
+               $reading,
+               $writing,
+               null,
+               true,
+               $delivered,
+            );
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            if (($this->Running)() === false || $this->State->generation !== $generation) {
+               break;
+            }
+            // ! Drop loop-local refs BEFORE the next `foreach` header overwrites `$Generation`
+            //   so any GC fork on refcount 2->1 is guarded before the next Fiber resumes (`PHP-1`)
+            $Fiber = null;
+            $Token = null;
+            $Generation = null;
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+         }
+         $clean = true;
+      }
+      finally {
+         $hadRefs = $clean === false
+            || $this->State->generation !== $generation
+            || $Generation !== null
+            || $Generations !== []
+            || $Fiber !== null
+            || $Token !== null;
+         if ($hadRefs) {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            if ($this->State->generation !== $generation) {
+               if ($Generation !== null) {
+                  $this->contain($Generation['Fiber'], $Generation['binding']);
+               }
+               foreach ($Generations as $Remaining) {
+                  $this->contain($Remaining['Fiber'], $Remaining['binding']);
+               }
+               $gc = gc_enabled();
+               if ($gc) {
+                  gc_disable();
+               }
+               unset($Remaining);
+               if ($gc) {
+                  gc_enable();
+               }
+            }
+            /** @var null|Throwable $DrainFirst */
+            $DrainFirst = null;
+            if ($Fiber !== null) {
+               try {
+                  $Fiber = null;
+               }
+               catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                  if ($clean && $DrainFirst === null) {
+                     $DrainFirst = $Dtor;
+                  }
+                  else {
+                     Guard::discard($Dtor, $this->Guard);
+                  }
+               }
+               finally {
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+               }
+            }
+            if ($Token !== null) {
+               try {
+                  $Token = null;
+               }
+               catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                  if ($clean && $DrainFirst === null) {
+                     $DrainFirst = $Dtor;
+                  }
+                  else {
+                     Guard::discard($Dtor, $this->Guard);
+                  }
+               }
+               finally {
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+               }
+            }
+            if ($Generation !== null) {
+               $gc = gc_enabled();
+               if ($gc) {
+                  gc_disable();
+               }
+               $GenFiber = $Generation['Fiber'];
+               $GenToken = $Generation['Token'];
+               $Generation = null;
+               if ($gc) {
+                  gc_enable();
+               }
+               try {
+                  $GenFiber = null;
+               }
+               catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                  if ($clean && $DrainFirst === null) {
+                     $DrainFirst = $Dtor;
+                  }
+                  else {
+                     Guard::discard($Dtor, $this->Guard);
+                  }
+               }
+               finally {
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+               }
+               if ($GenToken !== null) {
+                  try {
+                     $GenToken = null;
+                  }
+                  catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                     if ($clean && $DrainFirst === null) {
+                        $DrainFirst = $Dtor;
+                     }
+                     else {
+                        Guard::discard($Dtor, $this->Guard);
+                     }
+                  }
+                  finally {
+                     while ($this->State->open && $this->State->pid !== getmypid()) {
+                        ($this->Guard)();
+                     }
+                  }
+               }
+            }
+            if ($Generations !== []) {
+               foreach (array_keys($Generations) as $remKey) {
+                  $gc = gc_enabled();
+                  if ($gc) {
+                     gc_disable();
+                  }
+                  $Entry = $Generations[$remKey];
+                  unset($Generations[$remKey]);
+                  $GenFiber = $Entry['Fiber'];
+                  $GenToken = $Entry['Token'];
+                  unset($Entry);
+                  if ($gc) {
+                     gc_enable();
+                  }
+                  try {
+                     $GenFiber = null;
+                  }
+                  catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                     if ($clean && $DrainFirst === null) {
+                        $DrainFirst = $Dtor;
+                     }
+                     else {
+                        Guard::discard($Dtor, $this->Guard);
+                     }
+                  }
+                  finally {
+                     while ($this->State->open && $this->State->pid !== getmypid()) {
+                        ($this->Guard)();
+                     }
+                  }
+                  if ($GenToken !== null) {
+                     try {
+                        $GenToken = null;
+                     }
+                     catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                        if ($clean && $DrainFirst === null) {
+                           $DrainFirst = $Dtor;
+                        }
+                        else {
+                           Guard::discard($Dtor, $this->Guard);
+                        }
+                     }
+                     finally {
+                        while ($this->State->open && $this->State->pid !== getmypid()) {
+                           ($this->Guard)();
+                        }
+                     }
+                  }
+               }
+            }
+            if ($DrainFirst !== null) {
+               throw $DrainFirst;
+            }
+         }
+      }
+   }
+
+   /**
+    * Resume all Fibers awaiting readiness on descriptor `$id` (`SCHEDULE_READ`
+    * or `SCHEDULE_WRITE`). Returns `true` when at least one waiter existed.
+    *
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    * @param int $entryPid Optional owner PID captured by the caller before dispatch (`0` queries `getmypid()`).
+    * @param bool $pinned When `true`, caller guarantees `$reads[$id]`/`$writes[$id]` stays pinned (`refcount >= 2`) across `unset()`, so `stream_close()` cannot fire inside `dispatch()`.
+    */
+   public function dispatch (
+      int $id,
+      int $flag,
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+      int $entryPid = 0,
+      bool $pinned = false,
+   ): bool
+   {
+      $write = $flag === Scheduler::SCHEDULE_WRITE;
+      if ($write ? (isSet($this->awaitingWrites[$id]) === false) : (isSet($this->awaitingReads[$id]) === false)) {
+         return false;
+      }
+
+      $unseatSafe = $pinned
+         && $entryPid !== 0
+         && $this->State->open
+         && $this->State->pid === $entryPid
+         && pcntl_async_signals() === false;
+      $unseatGc = false;
+      if ($unseatSafe) {
+         $unseatGc = gc_enabled();
+         if ($unseatGc) {
+            gc_disable();
+         }
+      }
+
+      if ($write) {
+         $Waiters = $this->awaitingWrites[$id];
+         unset($this->awaitingWrites[$id]);
+         if (isSet($this->awaitingWriteDeadlines[$id])) {
+            $this->forget($this->awaitingWriteDeadlines, $id, Scheduler::SCHEDULE_WRITE);
+         }
+      }
+      else {
+         $Waiters = $this->awaitingReads[$id];
+         unset($this->awaitingReads[$id]);
+         if (isSet($this->awaitingReadDeadlines[$id])) {
+            $this->forget($this->awaitingReadDeadlines, $id, Scheduler::SCHEDULE_READ);
+         }
+      }
+      if ($this->Waits !== null) {
+         $Opposite = $write ? ($this->awaitingReads[$id] ?? null) : ($this->awaitingWrites[$id] ?? null);
+         foreach ($Waiters as $QueuedFiber) {
+            if ($Opposite === null || in_array($QueuedFiber, $Opposite, true) === false) {
+               $this->unmark($QueuedFiber, $id);
+            }
+         }
+         unset($QueuedFiber, $Opposite);
+      }
+      $this->awaited = count($this->awaitingReads) + count($this->awaitingWrites);
+
+      $generation = $this->State->generation;
+
+      // @ Fast single-waiter path (avoids capture() array allocation & finally frame)
+      if (count($Waiters) === 1) {
+         $Fiber = reset($Waiters);
+         unset($Waiters);
+         $Binding = $this->Bindings[$Fiber] ?? null;
+         $Token = $Binding['Token'] ?? null;
+         $bindingId = $Binding['id'] ?? 0;
+         $entryDetach = $this->Detaches[$Fiber] ?? 0;
+         unset($Binding);
+
+         if ($pinned) {
+            if ($write) {
+               if (isSet($writing[$id]) === false) {
+                  unset($writes[$id]);
+                  ($this->Dirty)($id);
+               }
+            }
+            else if (isSet($reading[$id]) === false && isSet($connecting[$id]) === false) {
+               unset($reads[$id]);
+               ($this->Dirty)($id);
+            }
+         }
+         else {
+            try {
+               if ($write) {
+                  if (isSet($writing[$id]) === false) {
+                     unset($writes[$id]);
+                     ($this->Dirty)($id);
+                     while ($this->State->open && $this->State->pid !== getmypid()) {
+                        ($this->Guard)();
+                     }
+                  }
+               }
+               else if (isSet($reading[$id]) === false && isSet($connecting[$id]) === false) {
+                  unset($reads[$id]);
+                  ($this->Dirty)($id);
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+               }
+            }
+            catch (Throwable $Throwable) {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+               $Remaining = [['Fiber' => $Fiber, 'Token' => $Token, 'binding' => $bindingId, 'detach' => $entryDetach]];
+               try {
+                  $this->retain(
+                     $Remaining,
+                     $generation,
+                     $reads,
+                     $writes,
+                     $connecting,
+                     $reading,
+                     $writing,
+                  );
+               }
+               finally {
+                  $Remaining = [];
+                  try {
+                     $Fiber = null;
+                  }
+                  finally {
+                     while ($this->State->open && $this->State->pid !== getmypid()) {
+                        ($this->Guard)();
+                     }
+                     if ($Token !== null) {
+                        try {
+                           $Token = null;
+                        }
+                        finally {
+                           while ($this->State->open && $this->State->pid !== getmypid()) {
+                              ($this->Guard)();
+                           }
+                        }
+                     }
+                  }
+               }
+               throw $Throwable;
+            }
+         }
+
+         $running = ($this->Running)();
+         $sameGeneration = $this->State->generation === $generation;
+         if ($unseatGc) {
+            $unseatGc = false;
+            gc_enable();
+         }
+
+         if ($running === false || $sameGeneration === false) {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            $Remaining = [['Fiber' => $Fiber, 'Token' => $Token, 'binding' => $bindingId, 'detach' => $entryDetach]];
+            try {
+               $this->retain(
+                  $Remaining,
+                  $generation,
+                  $reads,
+                  $writes,
+                  $connecting,
+                  $reading,
+                  $writing,
+               );
+            }
+            finally {
+               $Remaining = [];
+               try {
+                  $Fiber = null;
+               }
+               finally {
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+                  if ($Token !== null) {
+                     try {
+                        $Token = null;
+                     }
+                     finally {
+                        while ($this->State->open && $this->State->pid !== getmypid()) {
+                           ($this->Guard)();
+                        }
+                     }
+                  }
+               }
+            }
+
+            return true;
+         }
+
+         $delivered = false;
+         if ($unseatSafe && $this->State->open && $this->State->pid === $entryPid) {
+            $drivePid = $entryPid;
+         }
+         else {
+            $drivePid = (int) getmypid();
+            while ($this->State->open && $this->State->pid !== $drivePid) {
+               ($this->Guard)();
+               $drivePid = (int) getmypid();
+            }
+         }
+         try {
+            $requeued = $this->drive(
+               $Fiber,
+               $generation,
+               $bindingId,
+               $Token,
+               $entryDetach,
+               $drivePid,
+               $reads,
+               $writes,
+               $connecting,
+               $reading,
+               $writing,
+               null,
+               true,
+               $delivered,
+            );
+         }
+         catch (Throwable $Throwable) {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            if ($this->State->generation !== $generation) {
+               $this->contain($Fiber, $bindingId);
+            }
+            try {
+               $Fiber = null;
+            }
+            finally {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+               if ($Token !== null) {
+                  try {
+                     $Token = null;
+                  }
+                  finally {
+                     while ($this->State->open && $this->State->pid !== getmypid()) {
+                        ($this->Guard)();
+                     }
+                  }
+               }
+            }
+            throw $Throwable;
+         }
+
+         while ($this->State->open && $this->State->pid !== getmypid()) {
+            ($this->Guard)();
+         }
+         if (
+            $requeued
+            && $this->State->generation === $generation
+            && pcntl_async_signals() === false
+            && (
+               ($this->Waits !== null && isSet($this->Waits[$Fiber]))
+               || ($this->Ticks !== null && isSet($this->Ticks[$Fiber]))
+            )
+            && ($Token === null || ($this->Bindings[$Fiber]['Token'] ?? null) === $Token)
+         ) {
+            $dropGc = gc_enabled();
+            if ($dropGc) {
+               gc_disable();
+            }
+            $Fiber = null;
+            $Token = null;
+            if ($dropGc) {
+               gc_enable();
+            }
+         }
+         else {
+            if ($this->State->generation !== $generation) {
+               $this->contain($Fiber, $bindingId);
+            }
+            try {
+               $Fiber = null;
+            }
+            finally {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+               if ($Token !== null) {
+                  try {
+                     $Token = null;
+                  }
+                  finally {
+                     while ($this->State->open && $this->State->pid !== getmypid()) {
+                        ($this->Guard)();
+                     }
+                  }
+               }
+            }
+         }
+
+         return true;
+      }
+
+      if ($unseatGc) {
+         $unseatGc = false;
+         gc_enable();
+      }
+
+      $Generations = $this->capture($Waiters);
+      unset($Waiters);
+      $Generation = null;
+      $clean = false;
+      try {
+         if ($write) {
+            if (isSet($writing[$id]) === false) {
+               unset($writes[$id]);
+               ($this->Dirty)($id);
+               if ($pinned === false) {
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+               }
+            }
+         }
+         else if (isSet($reading[$id]) === false && isSet($connecting[$id]) === false) {
+            unset($reads[$id]);
+            ($this->Dirty)($id);
+            if ($pinned === false) {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+            }
+         }
+
+         foreach ($Generations as $index => $Generation) {
+            if (($this->Running)() === false || $this->State->generation !== $generation) {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+               break;
+            }
+            unset($Generations[$index]);
+            $delivered = false;
+            $entryPid = (int) getmypid();
+            while ($this->State->open && $this->State->pid !== $entryPid) {
+               ($this->Guard)();
+               $entryPid = (int) getmypid();
+            }
+            $this->drive(
+               $Generation['Fiber'],
+               $generation,
+               $Generation['binding'],
+               $Generation['Token'],
+               $Generation['detach'],
+               $entryPid,
+               $reads,
+               $writes,
+               $connecting,
+               $reading,
+               $writing,
+               null,
+               true,
+               $delivered,
+            );
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            if (($this->Running)() === false || $this->State->generation !== $generation) {
+               break;
+            }
+            $Generation = null;
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+         }
+         $clean = true;
+      }
+      finally {
+         $hadRefs = $clean === false || $this->State->generation !== $generation || $Generation !== null || $Generations !== [];
+         if ($hadRefs) {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            if ($this->State->generation !== $generation && $Generation !== null) {
+               $this->contain($Generation['Fiber'], $Generation['binding']);
+            }
+         }
+         try {
+            if ($Generation !== null) {
+               $gc = gc_enabled();
+               if ($gc) {
+                  gc_disable();
+               }
+               $GenFiber = $Generation['Fiber'];
+               $GenToken = $Generation['Token'];
+               $Generation = null;
+               if ($gc) {
+                  gc_enable();
+               }
+               try {
+                  $GenFiber = null;
+               }
+               finally {
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+                  if ($GenToken !== null) {
+                     try {
+                        $GenToken = null;
+                     }
+                     finally {
+                        while ($this->State->open && $this->State->pid !== getmypid()) {
+                           ($this->Guard)();
+                        }
+                     }
+                  }
+               }
+            }
+         }
+         finally {
+            try {
+               if ($Generations !== []) {
+                  $this->retain($Generations, $generation, $reads, $writes, $connecting, $reading, $writing);
+               }
+            }
+            finally {
+               $Generations = [];
+               if ($hadRefs) {
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+               }
+            }
+         }
+      }
+
+      return true;
+   }
+
+   /**
+    * Release every evicted generation at the reactor safe point outside any
+    * queue walk (`.docs/PHP/IMPROVEMENTS.md` `PHP-4`).
+    *
+    * @return bool Whether at least one Fiber actually unwound on release.
+    */
+   public function reap (): bool
+   {
+      if ($this->Graveyard === []) {
+         return false;
+      }
+
+      $unwound = false;
+      while ($this->State->open && $this->State->pid !== getmypid()) {
+         ($this->Guard)();
+      }
+
+      while ($this->Graveyard !== []) {
+         $Graveyard = [];
+         $Fiber = null;
+         $needsGuard = false;
+         try {
+            $gc = gc_enabled();
+            try {
+               if ($gc) {
+                  gc_disable();
+               }
+               $Graveyard = $this->Graveyard;
+               $this->Graveyard = [];
+               $this->graves = false;
+            }
+            finally {
+               if ($gc) {
+                  gc_enable();
+               }
+            }
+
+            foreach (array_keys($Graveyard) as $key) {
+               $gc = gc_enabled();
+               try {
+                  if ($gc) {
+                     gc_disable();
+                  }
+                  $Fiber = $Graveyard[$key];
+                  unset($Graveyard[$key]);
+               }
+               finally {
+                  if ($gc) {
+                     gc_enable();
+                  }
+               }
+               $wasSuspended = $Fiber->isSuspended();
+               $Probe = WeakReference::create($Fiber);
+               $needsGuard = true;
+               try {
+                  // ! Last reactor reference: PHP runs the Fiber's `finally` blocks here if unreferenced externally
+                  $Fiber = null;
+               }
+               catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown
+                  $unwound = true;
+                  Guard::discard($Throwable, $this->Guard);
+               }
+               finally {
+                  // ! Guard immediately after every drop: even a pooled refcount 2->1
+                  //   decrement can trigger synchronous gc_collect_cycles() and fork (`PHP-1`)
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+                  $needsGuard = false;
+               }
+               $gc = gc_enabled();
+               try {
+                  if ($gc) {
+                     gc_disable();
+                  }
+                  $Live = $Probe->get();
+                  if ($Live === null || ($wasSuspended && $Live->isSuspended() === false)) {
+                     $unwound = true;
+                  }
+                  $Live = null;
+                  $Probe = null;
+               }
+               finally {
+                  if ($gc) {
+                     gc_enable();
+                  }
+               }
+            }
+         }
+         finally {
+            if ($needsGuard) {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+            }
+            if ($Fiber !== null || $Graveyard !== []) {
+               $gc = gc_enabled();
+               try {
+                  if ($gc) {
+                     gc_disable();
+                  }
+                  if ($Fiber !== null) {
+                     $this->Graveyard[spl_object_id($Fiber)] = $Fiber;
+                     $this->graves = true;
+                     $this->State->mutations++;
+                     $Fiber = null;
+                     $needsGuard = true;
+                  }
+                  if ($Graveyard !== []) {
+                     foreach ($Graveyard as $Remaining) {
+                        $this->Graveyard[spl_object_id($Remaining)] = $Remaining;
+                     }
+                     $this->graves = true;
+                     $this->State->mutations++;
+                     $Graveyard = [];
+                     unset($Remaining);
+                     $needsGuard = true;
+                  }
+               }
+               finally {
+                  if ($gc) {
+                     gc_enable();
+                  }
+               }
+               if ($needsGuard) {
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+               }
+            }
+         }
+      }
+
+      return $unwound;
+   }
+
+   /**
+    * Expire timed awaiting-I/O Fibers due at `$now` via the min-heap, and bound
+    * `$wait` by the nearest remaining live awaiting-I/O deadline.
+    *
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    * @return bool Whether at least one due deadline bucket expired.
+    */
+   public function expire (
+      float $now,
+      null|float &$wait,
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+   ): bool
+   {
+      if ($this->timed === false) {
+         return false;
+      }
+
+      $Heap = $this->Deadlines;
+      /** @var list<array{float,int,int}> $due */
+      $due = [];
+      /** @var array<int,array<int,true>> $seen */
+      $seen = [];
+
+      while ($Heap->isEmpty() === false) {
+         [$deadline, $flag, $id] = $Heap->top();
+         if ($deadline > $now) {
+            break;
+         }
+         $Heap->extract();
+
+         $live = $flag === Scheduler::SCHEDULE_READ
+            ? ($this->awaitingReadDeadlines[$id] ?? null)
+            : ($this->awaitingWriteDeadlines[$id] ?? null);
+         if ($live !== $deadline || isset($seen[$flag][$id])) {
+            $this->staleDeadlines--;
+
+            continue;
+         }
+
+         $seen[$flag][$id] = true;
+         $due[] = [$deadline, $flag, $id];
+      }
+
+      $ran = false;
+      $this->expiring = $seen;
+      try {
+         foreach ($due as $dueIndex => [$deadline, $flag, $id]) {
+            unset($due[$dueIndex]);
+
+            $write = $flag === Scheduler::SCHEDULE_WRITE;
+            $live = $write
+               ? ($this->awaitingWriteDeadlines[$id] ?? null)
+               : ($this->awaitingReadDeadlines[$id] ?? null);
+            if (isset($this->expiring[$flag][$id]) === false || $live !== $deadline) {
+               unset($this->expiring[$flag][$id]);
+               if ($this->Deadlines === $Heap) {
+                  $this->staleDeadlines--;
+               }
+
+               continue;
+            }
+            unset($this->expiring[$flag][$id]);
+            $ran = true;
+
+            if ($write) {
+               $Queued = $this->awaitingWrites[$id] ?? [];
+               unset($this->awaitingWrites[$id]);
+               if ($this->Deadlines === $Heap) {
+                  unset($this->awaitingWriteDeadlines[$id]);
+               }
+               else {
+                  $this->forget($this->awaitingWriteDeadlines, $id, Scheduler::SCHEDULE_WRITE);
+               }
+               $dropRead = false;
+               $dropWrite = isSet($writing[$id]) === false;
+            }
+            else {
+               $Queued = $this->awaitingReads[$id] ?? [];
+               unset($this->awaitingReads[$id]);
+               if ($this->Deadlines === $Heap) {
+                  unset($this->awaitingReadDeadlines[$id]);
+               }
+               else {
+                  $this->forget($this->awaitingReadDeadlines, $id, Scheduler::SCHEDULE_READ);
+               }
+               $dropRead = isSet($reading[$id]) === false && isSet($connecting[$id]) === false;
+               $dropWrite = false;
+            }
+            if ($this->Waits !== null && $Queued !== []) {
+               $Opposite = $write ? ($this->awaitingReads[$id] ?? null) : ($this->awaitingWrites[$id] ?? null);
+               foreach ($Queued as $QueuedFiber) {
+                  if ($Opposite === null || in_array($QueuedFiber, $Opposite, true) === false) {
+                     $this->unmark($QueuedFiber, $id);
+                  }
+               }
+               unset($QueuedFiber, $Opposite);
+            }
+            $this->recount();
+            $this->timed = $this->awaitingReadDeadlines !== [] || $this->awaitingWriteDeadlines !== [];
+
+            $generation = $this->State->generation;
+            $Generations = $this->capture($Queued);
+            unset($Queued);
+            $Generation = null;
+            $clean = false;
+            try {
+               if ($dropRead) {
+                  ($this->Dirty)($id);
+                  try {
+                     unset($reads[$id]);
+                  }
+                  finally {
+                     while ($this->State->open && $this->State->pid !== getmypid()) {
+                        ($this->Guard)();
+                     }
+                  }
+               }
+               if ($dropWrite) {
+                  ($this->Dirty)($id);
+                  try {
+                     unset($writes[$id]);
+                  }
+                  finally {
+                     while ($this->State->open && $this->State->pid !== getmypid()) {
+                        ($this->Guard)();
+                     }
+                  }
+               }
+
+               foreach ($Generations as $index => $Generation) {
+                  if (($this->Running)() === false || $this->State->generation !== $generation) {
+                     while ($this->State->open && $this->State->pid !== getmypid()) {
+                        ($this->Guard)();
+                     }
+                     break;
+                  }
+                  unset($Generations[$index]);
+                  $delivered = false;
+                  $entryPid = (int) getmypid();
+                  while ($this->State->open && $this->State->pid !== $entryPid) {
+                     ($this->Guard)();
+                     $entryPid = (int) getmypid();
+                  }
+                  $this->drive(
+                     $Generation['Fiber'],
+                     $generation,
+                     $Generation['binding'],
+                     $Generation['Token'],
+                     $Generation['detach'],
+                     $entryPid,
+                     $reads,
+                     $writes,
+                     $connecting,
+                     $reading,
+                     $writing,
+                     null,
+                     true,
+                     $delivered,
+                  );
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+                  if (($this->Running)() === false || $this->State->generation !== $generation) {
+                     break;
+                  }
+                  $Generation = null;
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+               }
+               $clean = true;
+            }
+            finally {
+               $hadRefs = $clean === false || $this->State->generation !== $generation || $Generation !== null || $Generations !== [];
+               if ($hadRefs) {
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+                  if ($this->State->generation !== $generation && $Generation !== null) {
+                     $this->contain($Generation['Fiber'], $Generation['binding']);
+                  }
+               }
+               try {
+                  if ($Generation !== null) {
+                     $gc = gc_enabled();
+                     if ($gc) {
+                        gc_disable();
+                     }
+                     $GenFiber = $Generation['Fiber'];
+                     $GenToken = $Generation['Token'];
+                     $Generation = null;
+                     if ($gc) {
+                        gc_enable();
+                     }
+                     try {
+                        $GenFiber = null;
+                     }
+                     finally {
+                        while ($this->State->open && $this->State->pid !== getmypid()) {
+                           ($this->Guard)();
+                        }
+                        if ($GenToken !== null) {
+                           try {
+                              $GenToken = null;
+                           }
+                           finally {
+                              while ($this->State->open && $this->State->pid !== getmypid()) {
+                                 ($this->Guard)();
+                              }
+                           }
+                        }
+                     }
+                  }
+               }
+               finally {
+                  try {
+                     if ($Generations !== []) {
+                        $this->retain($Generations, $generation, $reads, $writes, $connecting, $reading, $writing);
+                     }
+                  }
+                  finally {
+                     $Generations = [];
+                     if ($hadRefs) {
+                        while ($this->State->open && $this->State->pid !== getmypid()) {
+                           ($this->Guard)();
+                        }
+                     }
+                  }
+               }
+            }
+
+            if (($this->Running)() === false || $this->State->generation !== $generation) {
+               break;
+            }
+         }
+      }
+      finally {
+         // ? Restore unvisited live due deadlines back to the min-heap when paused mid-batch
+         if ($due !== [] && $this->Deadlines === $Heap) {
+            foreach ($due as [$remDeadline, $remFlag, $remId]) {
+               $live = $remFlag === Scheduler::SCHEDULE_READ
+                  ? ($this->awaitingReadDeadlines[$remId] ?? null)
+                  : ($this->awaitingWriteDeadlines[$remId] ?? null);
+               if (isset($this->expiring[$remFlag][$remId]) && $live === $remDeadline) {
+                  $this->Deadlines->insert([$remDeadline, $remFlag, $remId]);
+               }
+               else {
+                  $this->staleDeadlines--;
+               }
+            }
+         }
+         $this->expiring = [];
+      }
+
+      if ($ran) {
+         $wait = null;
+         $now = microtime(true);
+      }
+
+      $fiberWait = $this->bound($now);
+      if ($fiberWait !== null && ($wait === null || $fiberWait < $wait)) {
+         $wait = $fiberWait;
+      }
+
+      return $ran;
+   }
+
+   /**
+    * Compute the nearest remaining awaiting-I/O deadline in seconds without
+    * expiring any Fibers (or `null` when no timed awaiting Fibers remain).
+    */
+   public function bound (float $now): null|float
+   {
+      if ($this->timed === false) {
+         return null;
+      }
+
+      if ($this->awaitingReadDeadlines === [] && $this->awaitingWriteDeadlines === []) {
+         $this->Deadlines = new SplMinHeap;
+         $this->staleDeadlines = 0;
+         $this->timed = false;
+
+         return null;
+      }
+
+      while ($this->Deadlines->isEmpty() === false) {
+         [$deadline, $flag, $id] = $this->Deadlines->top();
+         $live = $flag === Scheduler::SCHEDULE_READ
+            ? ($this->awaitingReadDeadlines[$id] ?? null)
+            : ($this->awaitingWriteDeadlines[$id] ?? null);
+         if ($live === $deadline) {
+            return max(0.0, $deadline - $now);
+         }
+
+         $this->Deadlines->extract();
+         $this->staleDeadlines--;
+      }
+
+      return null;
+   }
+
+   /**
+    * Pop the Fibers awaiting a removed socket, snapshot their generations, and
+    * clear its deadline without running user destructors.
+    *
+    * @return array<int,array{
+    *    Fiber:Fiber<mixed,mixed,mixed,mixed>,
+    *    Token:null|Cancellation,
+    *    binding:int,
+    *    detach:int
+    * }>
+    */
+   public function extract (int $id, int $flag): array
+   {
+      $write = $flag === Scheduler::SCHEDULE_WRITE;
+      if ($write) {
+         $Queued = $this->awaitingWrites[$id] ?? [];
+         unset($this->awaitingWrites[$id]);
+         $this->forget($this->awaitingWriteDeadlines, $id, Scheduler::SCHEDULE_WRITE);
+      }
+      else {
+         $Queued = $this->awaitingReads[$id] ?? [];
+         unset($this->awaitingReads[$id]);
+         $this->forget($this->awaitingReadDeadlines, $id, Scheduler::SCHEDULE_READ);
+      }
+      if ($this->Waits !== null && $Queued !== []) {
+         $Opposite = $write ? ($this->awaitingReads[$id] ?? null) : ($this->awaitingWrites[$id] ?? null);
+         foreach ($Queued as $QueuedFiber) {
+            if ($Opposite === null || in_array($QueuedFiber, $Opposite, true) === false) {
+               $this->unmark($QueuedFiber, $id);
+            }
+         }
+         unset($QueuedFiber, $Opposite);
+      }
+      $this->recount();
+
+      return $Queued === [] ? [] : $this->capture($Queued);
+   }
+
+   /**
+    * Move extracted Fibers awaiting a removed socket back to tick scheduling
+    * (evicting terminal/detached generations and burying destroyed ones).
+    *
+    * @param array<int,array{
+    *    Fiber:Fiber<mixed,mixed,mixed,mixed>,
+    *    Token:null|Cancellation,
+    *    binding:int,
+    *    detach:int
+    * }> $Generations
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    */
+   public function release (
+      array &$Generations,
+      int $generation,
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+      bool $suppress = false,
+   ): void
+   {
+      $First = null;
+      $Fiber = null;
+      $Token = null;
+      $bindingId = 0;
+      $entryDetach = 0;
+
+      try {
+         foreach (array_keys($Generations) as $key) {
+            $Entry = $Generations[$key];
+            unset($Generations[$key]);
+            $Fiber = $Entry['Fiber'];
+            $Token = $Entry['Token'];
+            $bindingId = $Entry['binding'];
+            $entryDetach = $Entry['detach'];
+            unset($Entry);
+
+            $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+            if ($currentId !== $bindingId || $Token?->check() === true) {
+               if ($currentId === 0 || $currentId === $bindingId) {
+                  try {
+                     $this->dispose($Fiber, $Token, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing);
+                  }
+                  catch (Throwable $Throwable) {
+                     while ($this->State->open && $this->State->pid !== getmypid()) {
+                        ($this->Guard)();
+                     }
+                     $this->contain($Fiber, $bindingId);
+                     if ($suppress === false && $First === null) {
+                        $First = $Throwable;
+                     }
+                     else {
+                        Guard::discard($Throwable, $this->Guard);
+                     }
+                  }
+                  finally {
+                     while ($this->State->open && $this->State->pid !== getmypid()) {
+                        ($this->Guard)();
+                     }
+                  }
+               }
+               $Fiber = null;
+               $Token = null;
+               $bindingId = 0;
+               $entryDetach = 0;
+
+               continue;
+            }
+
+            if ($this->detect($Fiber, $bindingId, $entryDetach)) {
+               $this->contain($Fiber, $bindingId);
+            }
+            else if ($Fiber->isSuspended() && $this->locate($Fiber) === false) {
+               if ($this->State->generation !== $generation) {
+                  $this->bury($Fiber);
+               }
+               else {
+                  $this->park($Fiber);
+               }
+            }
+            $Fiber = null;
+            $Token = null;
+            $bindingId = 0;
+            $entryDetach = 0;
+         }
+      }
+      finally {
+         if ($Fiber !== null) {
+            $this->rescue($Fiber, $Token, $generation, $bindingId, $entryDetach);
+         }
+         $Fiber = null;
+         $Token = null;
+         $bindingId = 0;
+         $entryDetach = 0;
+         foreach (array_keys($Generations) as $key) {
+            $Entry = $Generations[$key];
+            unset($Generations[$key]);
+            $Rem = $Entry['Fiber'];
+            $RemToken = $Entry['Token'];
+            $remBinding = $Entry['binding'];
+            $remDetach = $Entry['detach'];
+            unset($Entry);
+            $this->rescue($Rem, $RemToken, $generation, $remBinding, $remDetach);
+         }
+         unset($Rem, $RemToken);
+         while ($this->State->open && $this->State->pid !== getmypid()) {
+            ($this->Guard)();
+         }
+      }
+
+      if ($this->State->generation !== $generation && $this->State->entered === false && $this->Graveyard !== []) {
+         $this->reap();
+      }
+
+      if ($First !== null) {
+         throw $First;
+      }
+   }
+
+   /**
+    * Tell whether any awaited descriptor is no longer an open stream resource.
+    *
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    */
+   public function probe (array &$reads, array &$writes): bool
+   {
+      foreach ($this->awaitingReads as $id => $_) {
+         if (is_resource($reads[$id] ?? null) === false) {
+            return true;
+         }
+      }
+      foreach ($this->awaitingWrites as $id => $_) {
+         if (is_resource($writes[$id] ?? null) === false) {
+            return true;
+         }
+      }
+
+      return false;
+   }
+
+   /**
+    * Phase 1 of `destroy()`: seat every parked tick and awaiting Fiber into
+    * `$Graveyard` and reset all queues and deadlines BEFORE stream teardown.
+    */
+   public function collect (): void
+   {
+      $this->Detaches ??= new WeakMap;
+      foreach ($this->Fibers as $Fiber) {
+         $this->Detaches[$Fiber] = ++$this->detach;
+         $this->Graveyard[spl_object_id($Fiber)] = $Fiber;
+      }
+      foreach ([$this->awaitingReads, $this->awaitingWrites] as $Buckets) {
+         foreach ($Buckets as $Queued) {
+            foreach ($Queued as $Fiber) {
+               $this->Detaches[$Fiber] = ++$this->detach;
+               $this->Graveyard[spl_object_id($Fiber)] = $Fiber;
+            }
+         }
+      }
+      unset($Fiber, $Queued, $Buckets);
+
+      $this->awaitingReads = [];
+      $this->awaitingWrites = [];
+      $this->awaitingReadDeadlines = [];
+      $this->awaitingWriteDeadlines = [];
+      $this->Deadlines = new SplMinHeap;
+      $this->staleDeadlines = 0;
+      $this->expiring = [];
+      $this->Fibers = [];
+      $this->Waits = null;
+      $this->Ticks = null;
+      $this->parked = 0;
+      $this->queued = false;
+      $this->awaited = 0;
+      $this->timed = false;
+      $this->graves = $this->Graveyard !== [];
+   }
+
+   /**
+    * Phase 2 of `destroy()`: cancel active binding tokens and drop binding
+    * closures iteratively before the final `reap()`.
+    */
+   public function clear (null|Throwable &$First = null): void
+   {
+      $Bindings = [];
+      foreach ($this->Bindings as $Binding) {
+         $Bindings[] = $Binding;
+      }
+      $this->Bindings = new WeakMap;
+      unset($Binding);
+
+      foreach ($Bindings as $Binding) {
+         $Token = $Binding['Token'];
+         if ($Token === null || $Token->check()) {
+            continue;
+         }
+         try {
+            $Token->cancel();
+         }
+         catch (Throwable $Throwable) {
+            Guard::discard($Throwable, $this->Guard);
+         }
+         finally {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+         }
+      }
+      unset($Binding, $Token);
+
+      while ($Bindings !== []) {
+         $key = array_key_last($Bindings);
+         $Entry = $Bindings[$key];
+         unset($Bindings[$key]);
+         $Enter = $Entry['Enter'];
+         $Leave = $Entry['Leave'];
+         $EntryToken = $Entry['Token'];
+         unset($Entry);
+
+         // ! Drop each closure/token iteratively with guard between destructors so `reap()` sees zero retained handles
+         try {
+            $EntryToken = null;
+         }
+         catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            if ($First === null) {
+               $First = $Throwable;
+            }
+            else {
+               Guard::discard($Throwable, $this->Guard);
+            }
+         }
+         finally {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            try {
+               $Enter = null;
+            }
+            catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+               if ($First === null) {
+                  $First = $Throwable;
+               }
+               else {
+                  Guard::discard($Throwable, $this->Guard);
+               }
+            }
+            finally {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+               try {
+                  $Leave = null;
+               }
+               catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+                  if ($First === null) {
+                     $First = $Throwable;
+                  }
+                  else {
+                     Guard::discard($Throwable, $this->Guard);
+                  }
+               }
+               finally {
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+               }
+            }
+         }
+      }
+   }
+
+   /**
+    * Unified single-step Fiber transition engine replacing `step()`, `resume()`,
+    * and `deliver()`.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    */
+   private function drive (
+      Fiber $Fiber,
+      int $generation,
+      int $bindingId,
+      null|Cancellation $Token,
+      int $entryDetach,
+      int $entryPid,
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+      null|Throwable $Throwable,
+      bool $allowReject,
+      bool &$delivered,
+   ): bool
+   {
+      $throwing = $Throwable !== null;
+      $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+
+      if ($this->State->generation !== $generation) {
+         $this->contain($Fiber, $bindingId);
+
+         return false;
+      }
+      if ($currentId !== $bindingId || $Token?->check() === true) {
+         if ($currentId === 0 || $currentId === $bindingId) {
+            if ($Token !== null) {
+               $this->dispose($Fiber, $Token, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing);
+            }
+            else {
+               $this->contain($Fiber, $bindingId);
+            }
+         }
+
+         return false;
+      }
+      if ($Fiber->isTerminated()) {
+         $this->conclude($Fiber, $Token, $generation, $bindingId, $throwing, $reads, $writes, $connecting, $reading, $writing);
+
+         return false;
+      }
+      if ($this->detect($Fiber, $bindingId, $entryDetach)) {
+         $this->contain($Fiber, $bindingId);
+
+         return false;
+      }
+      if ($Fiber->isSuspended() === false || $this->locate($Fiber)) {
+         return false;
+      }
+      if (($this->Running)() === false) {
+         if ($throwing && (int) getmypid() !== $entryPid) {
+            $this->park($Fiber);
+
+            return true;
+         }
+         if ($throwing === false) {
+            $this->rescue($Fiber, $Token, $generation, $bindingId, $entryDetach);
+
+            return false;
+         }
+      }
+
+      $value = null;
+      $pendingReject = false;
+      $handled = false;
+      $seated = false;
+      $detached = false;
+      try {
+         try {
+            $entered = false;
+            if ($throwing === false && $bindingId === 0 && count($this->Bindings) === 0) {
+               try {
+                  $value = $Fiber->resume();
+               }
+               finally {
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+               }
+            }
+            else {
+               $value = $this->advance(
+                  $Fiber,
+                  $generation,
+                  $bindingId,
+                  $Token,
+                  $entryPid,
+                  $entryDetach,
+                  $reads,
+                  $writes,
+                  $connecting,
+                  $reading,
+                  $writing,
+                  $Throwable,
+                  $delivered,
+                  $entered,
+               );
+            }
+            $detached = $value === Scheduler::DETACH;
+         }
+         catch (Throwable $Caught) {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            $handled = true;
+            if ($throwing === false) {
+               $this->contain($Fiber, $bindingId);
+               throw $Caught;
+            }
+            if ($delivered === false && $entered === false) {
+               throw $Caught;
+            }
+            try {
+               unset($Caught);
+            }
+            finally {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+               $this->abort($Fiber, $Token, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing);
+            }
+
+            return false;
+         }
+
+         // @ Settle post-resume / post-throw state
+         $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+         if ($this->State->generation !== $generation) {
+            $this->contain($Fiber, $bindingId);
+            $handled = true;
+
+            return false;
+         }
+         if ($currentId !== $bindingId || $Token?->check() === true) { // @phpstan-ignore identical.alwaysFalse
+            if ($currentId === 0 || $currentId === $bindingId) {
+               $this->dispose($Fiber, $Token, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing);
+            }
+            $handled = true;
+
+            return false;
+         }
+         if ($Fiber->isTerminated()) {
+            $this->conclude($Fiber, $Token, $generation, $bindingId, $throwing, $reads, $writes, $connecting, $reading, $writing);
+            $handled = true;
+
+            return false;
+         }
+         if ($detached) {
+            $this->dispose($Fiber, $Token, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing);
+            $handled = true;
+
+            return false;
+         }
+         if ($this->detect($Fiber, $bindingId, $entryDetach) && $this->locate($Fiber) === false) {
+            $this->contain($Fiber, $bindingId);
+            $handled = true;
+
+            return false;
+         }
+         if (($this->Running)() === false && (int) getmypid() !== $entryPid) {
+            if ($Fiber->isSuspended() && $this->locate($Fiber) === false) {
+               $this->park($Fiber);
+            }
+            $handled = true;
+
+            return true;
+         }
+
+         // @ Fast non-I/O tick re-park
+         if (
+            is_resource($value) === false
+            && ($value instanceof Readiness) === false
+            && get_debug_type($value) !== 'resource (closed)'
+         ) {
+            $handled = true;
+            if ($Fiber->isSuspended() === false || $this->locate($Fiber)) {
+               return false;
+            }
+            $this->park($Fiber);
+
+            return true;
+         }
+
+         // @ Explicit I/O wait admission
+         $queued = $this->queue(
+            $Fiber,
+            $value,
+            Scheduler::SCHEDULE_READ,
+            $bindingId,
+            $Token,
+            $entryDetach,
+            $generation,
+            $reads,
+            $writes,
+            $connecting,
+            $reading,
+            $writing,
+         );
+
+         $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+         if ($this->State->generation !== $generation) {
+            $this->contain($Fiber, $bindingId);
+            $handled = true;
+
+            return false;
+         }
+         if ($currentId !== $bindingId || $Token?->check() === true) { // @phpstan-ignore identical.alwaysFalse
+            if ($currentId === 0 || $currentId === $bindingId) {
+               $this->dispose($Fiber, $Token, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing);
+            }
+            $handled = true;
+
+            return false;
+         }
+         if ($Fiber->isTerminated()) { // @phpstan-ignore if.alwaysFalse
+            $this->conclude($Fiber, $Token, $generation, $bindingId, true, $reads, $writes, $connecting, $reading, $writing);
+            $handled = true;
+
+            return false;
+         }
+         if ($queued === true) {
+            if (is_resource($value)) {
+               // ! Guard after `queue()` returns in case parameter teardown triggered a GC fork (`PHP-1`),
+               //   and only mark `$seated` when `$reads`/`$writes` still pins `$value` at refcount >= 2
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+               $vid = (int) $value;
+               $seated = is_resource($value) // @phpstan-ignore function.alreadyNarrowedType (Guard() may close $value)
+                  && (($reads[$vid] ?? null) === $value || ($writes[$vid] ?? null) === $value);
+            }
+            $handled = true;
+
+            return true;
+         }
+         if ($this->detect($Fiber, $bindingId, $entryDetach)) {
+            $this->contain($Fiber, $bindingId);
+            $handled = true;
+
+            return false;
+         }
+         if ($Fiber->isSuspended() === false || $this->locate($Fiber)) {
+            $handled = true;
+
+            return false;
+         }
+         if ($queued === null) {
+            $this->park($Fiber);
+            $handled = true;
+
+            return true;
+         }
+         if (($this->Running)() === false && (int) getmypid() !== $entryPid) {
+            $this->park($Fiber);
+            $handled = true;
+
+            return true;
+         }
+
+         $pendingReject = true;
+      }
+      finally {
+         $valueDroppedUserland = false;
+         if ($seated) {
+            $value = null;
+         }
+         else if (is_object($value) || is_array($value) || is_resource($value)) {
+            $valueDroppedUserland = true;
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            // ! Release `$value` BEFORE rejection/return so any object destructor runs inside containment
+            try {
+               $value = null;
+            }
+            catch (Throwable $ValueThrowable) { // @phpstan-ignore catch.neverThrown
+               $pendingReject = false;
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+               $this->contain($Fiber, $bindingId);
+               throw $ValueThrowable;
+            }
+            finally {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+            }
+         }
+         else {
+            $value = null;
+         }
+
+         if ($handled === false && $pendingReject === false) {
+            if ($detached) {
+               $this->dispose($Fiber, $Token, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing, true);
+            }
+            else {
+               $this->rescue($Fiber, $Token, $generation, $bindingId, $entryDetach);
+            }
+         }
+         if ($pendingReject === false && ($handled === false || $valueDroppedUserland)) {
+            $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+            if (
+               $this->State->generation !== $generation
+               || $Token?->check() === true
+               || ($bindingId !== 0 && $currentId === 0)
+               || $this->detect($Fiber, $bindingId, $entryDetach)
+            ) {
+               $this->contain($Fiber, $bindingId);
+            }
+         }
+      }
+
+      // @ Rejected explicit I/O wait (runs AFTER `$value = null` released any user object)
+      if ($allowReject === false) {
+         $this->abort($Fiber, $Token, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing);
+
+         return false;
+      }
+
+      return $this->reject(
+         $Fiber,
+         $generation,
+         $bindingId,
+         $Token,
+         $entryPid,
+         $entryDetach,
+         $reads,
+         $writes,
+         $connecting,
+         $reading,
+         $writing,
+      );
+   }
+
+   /**
+    * Fail one rejected I/O wait inside its suspended Fiber (bounded to depth 1).
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    */
+   private function reject (
+      Fiber $Fiber,
+      int $generation,
+      int $bindingId,
+      null|Cancellation $Token,
+      int $entryPid,
+      int $entryDetach,
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+   ): bool
+   {
+      $delivered = false;
+      // ! Select's exact text: clients match "selector admission".
+      //   Construct before guarding: stack-trace capture can trigger a cyclic GC fork (`PHP-1`)
+      $Exception = new RuntimeException('Fiber I/O resource failed selector admission.');
+      while ($this->State->open && $this->State->pid !== getmypid()) {
+         ($this->Guard)();
+      }
+
+      return $this->drive(
+         $Fiber,
+         $generation,
+         $bindingId,
+         $Token,
+         $entryDetach,
+         $entryPid,
+         $reads,
+         $writes,
+         $connecting,
+         $reading,
+         $writing,
+         $Exception,
+         false,
+         $delivered,
+      );
+   }
+
+   /**
+    * Resume or throw into one Fiber within its optional execution-segment binding.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    */
+   private function advance (
+      Fiber $Fiber,
+      int $expectedGeneration,
+      int $expectedBinding,
+      null|Cancellation $ExpectedToken,
+      int $entryPid,
+      int $entryDetach,
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+      null|Throwable $Throwable,
+      bool &$delivered,
+      bool &$entered,
+   ): mixed
+   {
+      $Binding = $this->Bindings[$Fiber] ?? null;
+      $currentId = $Binding['id'] ?? 0;
+
+      if (
+         $this->State->generation !== $expectedGeneration
+         || $ExpectedToken?->check() === true
+         || $currentId !== $expectedBinding
+         || ($expectedBinding !== 0 && $Binding === null)
+         || $this->detect($Fiber, $expectedBinding, $entryDetach)
+      ) {
+         if ($currentId === 0 || $currentId === $expectedBinding) {
+            $this->dispose($Fiber, $ExpectedToken, $expectedGeneration, $expectedBinding, $reads, $writes, $connecting, $reading, $writing);
+         }
+
+         return Scheduler::DETACH;
+      }
+      if ($Fiber->isSuspended() === false || $this->locate($Fiber)) {
+         return null;
+      }
+      if (($this->Running)() === false && (int) getmypid() !== $entryPid) {
+         return null;
+      }
+
+      if ($Binding === null) {
+         try {
+            if ($Throwable === null) {
+               return $Fiber->resume();
+            }
+            $delivered = true;
+
+            return $Fiber->throw($Throwable);
+         }
+         finally {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+         }
+      }
+
+      $Enter = $Binding['Enter'];
+      $Leave = $Binding['Leave'];
+      unset($Binding);
+      $this->active[$expectedBinding] = true;
+      $failed = false;
+      try {
+         $entered = true;
+         $Enter();
+         while ($this->State->open && $this->State->pid !== getmypid()) {
+            ($this->Guard)();
+         }
+
+         if ($Fiber->isSuspended() && $this->locate($Fiber)) {
+            return null;
+         }
+         if (
+            $this->State->generation !== $expectedGeneration
+            || $ExpectedToken?->check() === true // @phpstan-ignore identical.alwaysFalse
+            || ($this->Bindings[$Fiber]['id'] ?? 0) !== $expectedBinding
+            || $this->detect($Fiber, $expectedBinding, $entryDetach)
+            || $Fiber->isSuspended() === false
+         ) {
+            return Scheduler::DETACH;
+         }
+
+         if ($Throwable === null) {
+            return $Fiber->resume();
+         }
+         $delivered = true;
+
+         return $Fiber->throw($Throwable);
+      }
+      catch (Throwable $Caught) {
+         $failed = true;
+         throw $Caught;
+      }
+      finally {
+         while ($this->State->open && $this->State->pid !== getmypid()) {
+            ($this->Guard)();
+         }
+         /** @var null|Throwable $DtorFirst */
+         $DtorFirst = null;
+         try {
+            $Leave();
+         }
+         catch (Throwable $Caught) {
+            $failed = true;
+            throw $Caught;
+         }
+         finally {
+            unset($this->active[$expectedBinding]);
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            try {
+               $Enter = null;
+            }
+            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+               if ($failed === false && $DtorFirst === null) {
+                  $DtorFirst = $Dtor;
+               }
+               else {
+                  Guard::discard($Dtor, $this->Guard);
+               }
+               $failed = true;
+            }
+            finally {
+               // ! Guard unconditionally before `$Leave = null`: even a reused `$Enter`
+               //   refcount 2->1 decrement can trigger synchronous gc_collect_cycles() and fork (`PHP-1`)
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+               try {
+                  $Leave = null;
+               }
+               catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                  if ($failed === false && $DtorFirst === null) {
+                     $DtorFirst = $Dtor;
+                  }
+                  else {
+                     Guard::discard($Dtor, $this->Guard);
+                  }
+                  $failed = true;
+               }
+               finally {
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+                  if ($failed) {
+                     $this->abort($Fiber, $ExpectedToken, $expectedGeneration, $expectedBinding, $reads, $writes, $connecting, $reading, $writing);
+                  }
+               }
+            }
+            if ($DtorFirst !== null) {
+               throw $DtorFirst;
+            }
+         }
+      }
+   }
+
+   /**
+    * Queue a Fiber by explicit stream readiness, surfacing OpenSSL `SSL_pending()`
+    * on crypto reads via `Probe::surface()` and parking always-ready files on ticks.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    *
+    * @return null|bool `null` for tick-compatible values/regular files, `true` admitted, `false` rejected.
+    */
+   private function queue (
+      Fiber $Fiber,
+      mixed $value,
+      int $flag,
+      int $bindingId,
+      null|Cancellation $Token,
+      int $detachEpoch,
+      int $generation,
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+      int &$entryPid = 0,
+   ): null|bool
+   {
+      $deadline = 0.0;
+      $readiness = $value instanceof Readiness;
+      if ($readiness) {
+         if ($value::class !== Readiness::class) {
+            $entryPid = (int) getmypid();
+         }
+         /** @var Readiness $Readiness */
+         $Readiness = $value;
+         $flag = $Readiness->flag;
+         $deadline = $Readiness->deadline;
+         $value = $Readiness->socket;
+      }
+
+      if (is_resource($value) === false) {
+         return $readiness || get_debug_type($value) === 'resource (closed)'
+            ? false
+            : null;
+      }
+      if ($flag !== Scheduler::SCHEDULE_READ && $flag !== Scheduler::SCHEDULE_WRITE) {
+         return false;
+      }
+
+      $Socket = $value;
+      $id = (int) $Socket;
+      $oid = spl_object_id($Fiber);
+      $write = $flag === Scheduler::SCHEDULE_WRITE;
+      $event = $write ? Events::EVENT_WRITE : Events::EVENT_READ;
+
+      $mutationsBefore = $this->State->mutations;
+      $admitted = false;
+      $matched = null;
+      $seatIndex = 0;
+
+      // ! Run initial staleness checks, $bucket scan, locate(), and pure-C $Confirm +
+      //   seating atomically under narrow async-signal mask + gc_disable() so neither
+      //   cyclic GC nor a throwing async signal can tear Fiber/table state (R29-H1, R29-H2, R30-H2)
+      $wasAsync = pcntl_async_signals();
+      $async = false;
+      $gc = false;
+      $earlyReject = false;
+      try {
+         if ($wasAsync) {
+            Guard::mask($async);
+         }
+         $gc = gc_enabled();
+         if ($gc) {
+            gc_disable();
+         }
+
+         if (
+            $this->State->generation !== $generation
+            || $Fiber->isSuspended() === false
+            || $Token?->check() === true
+            || ($this->Bindings[$Fiber]['id'] ?? 0) !== $bindingId
+            || $this->detect($Fiber, $bindingId, $detachEpoch)
+         ) {
+            $earlyReject = true;
+         }
+         else {
+            $bucket = $write ? ($this->awaitingWrites[$id] ?? []) : ($this->awaitingReads[$id] ?? []);
+            foreach ($bucket as $existingSeat => $Queued) {
+               if ($Queued === $Fiber) {
+                  $matched = $existingSeat;
+                  break;
+               }
+            }
+            unset($bucket, $Queued);
+            if ($matched === null && $this->locate($Fiber)) {
+               $earlyReject = true;
+            }
+            else {
+               if ($this->Confirm !== null && $wasAsync === false && $this->State->open) {
+                  $admitted = ($this->Confirm)($id, $event, $entryPid);
+               }
+
+               if ($admitted) {
+                  $seatIndex = $this->seat(
+                     $Fiber,
+                     $Socket,
+                     $id,
+                     $oid,
+                     $write,
+                     $deadline,
+                     $matched,
+                     $reads,
+                     $writes,
+                  );
+               }
+            }
+         }
+         if ($gc) {
+            $gc = false;
+            gc_enable();
+         }
+      }
+      finally {
+         if ($gc) {
+            gc_enable();
+         }
+         if ($async) {
+            Guard::sync($async, true, $this->Guard);
+         }
+      }
+      if ($earlyReject) {
+         return false;
+      }
+
+      if ($admitted === false) {
+         $admitPass = 0;
+         $needCleanup = false;
+         $seated = false;
+         try {
+            while (true) {
+               $passMutations = $this->State->mutations;
+               $unsupported = false;
+               $needCleanup = true;
+               try {
+                  $ok = ($this->Admit)($Socket, $event, $unsupported, $entryPid);
+               }
+               finally {
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+               }
+
+               if ($ok === false) {
+                  if ($admitPass === 0) {
+                     $needCleanup = false;
+                  }
+                  if (
+                     $this->State->generation !== $generation
+                     || $Fiber->isSuspended() === false // @phpstan-ignore identical.alwaysFalse
+                     || $Token?->check() === true // @phpstan-ignore identical.alwaysFalse
+                     || ($this->Bindings[$Fiber]['id'] ?? 0) !== $bindingId
+                     || $this->detect($Fiber, $bindingId, $detachEpoch)
+                  ) {
+                     return false;
+                  }
+
+                  if ($unsupported === false) {
+                     return false;
+                  }
+
+                  $alwaysReady = Probe::classify($Socket);
+                  if (
+                     $this->State->generation !== $generation
+                     || $Fiber->isSuspended() === false // @phpstan-ignore identical.alwaysFalse
+                     || $Token?->check() === true // @phpstan-ignore identical.alwaysFalse
+                     || ($this->Bindings[$Fiber]['id'] ?? 0) !== $bindingId
+                     || $this->locate($Fiber)
+                     || $this->detect($Fiber, $bindingId, $detachEpoch)
+                  ) {
+                     return false;
+                  }
+
+                  return $alwaysReady ? null : false;
+               }
+
+               $retry = false;
+               $reject = false;
+               // ! Run post-Admit staleness checks, $bucket re-scan, locate(), and seating
+               //   atomically under narrow async-signal mask + gc_disable() (closes R29-H1, R29-H3, R30-H2)
+               $asyncPost = false;
+               $gc = false;
+               try {
+                  if (pcntl_async_signals()) {
+                     Guard::mask($asyncPost);
+                  }
+                  $gc = gc_enabled();
+                  if ($gc) {
+                     gc_disable();
+                  }
+
+                  if ($this->Confirm !== null && $this->State->open === false) {
+                     $needCleanup = false;
+                     $reject = true;
+                  }
+                  else if (
+                     $this->State->generation !== $generation
+                     || $Fiber->isSuspended() === false // @phpstan-ignore identical.alwaysFalse
+                     || $Token?->check() === true // @phpstan-ignore identical.alwaysFalse
+                     || ($this->Bindings[$Fiber]['id'] ?? 0) !== $bindingId
+                     || $this->detect($Fiber, $bindingId, $detachEpoch)
+                  ) {
+                     $reject = true;
+                  }
+                  else if ($this->State->mutations !== $passMutations) {
+                     // ? If the Admit call or its return-frame GC teardown mutated loop state
+                     //   (e.g. `del($Socket)` or fork+renew), retry until mutations settle
+                     if (++$admitPass >= 8) {
+                        $reject = true;
+                     }
+                     else {
+                        $retry = true;
+                     }
+                  }
+                  else {
+                     if ($this->State->mutations !== $mutationsBefore) {
+                        $bucket = $write ? ($this->awaitingWrites[$id] ?? []) : ($this->awaitingReads[$id] ?? []);
+                        $matched = null;
+                        foreach ($bucket as $existingSeat => $Queued) {
+                           if ($Queued === $Fiber) {
+                              $matched = $existingSeat;
+                              break;
+                           }
+                        }
+                        unset($bucket, $Queued);
+                        if ($matched === null && $this->locate($Fiber)) {
+                           $reject = true;
+                        }
+                     }
+
+                     if ($reject === false) {
+                        $seatIndex = $this->seat(
+                           $Fiber,
+                           $Socket,
+                           $id,
+                           $oid,
+                           $write,
+                           $deadline,
+                           $matched,
+                           $reads,
+                           $writes,
+                        );
+                        $needCleanup = false;
+                        $seated = true;
+                     }
+                  }
+
+                  // ? Run fail-closed Dirty + Drop while $asyncPost is still masked so no
+                  //   unmask/remask gap can orphan an admitted Kernel watcher (R31-H3)
+                  if ($reject && $needCleanup) {
+                     ($this->Dirty)($id);
+                     $this->State->mutations++;
+                  }
+                  if ($gc) {
+                     $gc = false;
+                     gc_enable();
+                  }
+                  if ($reject && $needCleanup) {
+                     $needCleanup = false;
+                     if ($this->State->entered === false && isSet($reads[$id]) === false && isSet($writes[$id]) === false) {
+                        ($this->Drop)($id);
+                     }
+                  }
+               }
+               finally {
+                  if ($gc) {
+                     gc_enable();
+                  }
+                  if ($asyncPost) {
+                     Guard::sync($asyncPost, true, $this->Guard);
+                  }
+               }
+
+               if ($reject) {
+                  return false;
+               }
+               if ($seated) {
+                  break;
+               }
+               if ($retry) {
+                  continue;
+               }
+            }
+         }
+         finally {
+            // ? Clean up an unseated admitted watcher on fail-closed return or async-signal throw (R29-H1, R30-H2)
+            if ($needCleanup) {
+               $asyncDrop = false;
+               $gcDrop = false;
+               try {
+                  if (pcntl_async_signals()) {
+                     Guard::mask($asyncDrop);
+                  }
+                  $gcDrop = gc_enabled();
+                  if ($gcDrop) {
+                     gc_disable();
+                  }
+                  ($this->Dirty)($id);
+                  $this->State->mutations++;
+                  if ($gcDrop) {
+                     $gcDrop = false;
+                     gc_enable();
+                  }
+                  if ($this->State->entered === false && isSet($reads[$id]) === false && isSet($writes[$id]) === false) {
+                     ($this->Drop)($id);
+                  }
+               }
+               finally {
+                  if ($gcDrop) {
+                     gc_enable();
+                  }
+                  if ($asyncDrop) {
+                     Guard::sync($asyncDrop, true, $this->Guard);
+                  }
+               }
+            }
+         }
+      }
+
+      $rolledBack = false;
+      if ($write === false && is_resource($Socket)) {
+         $thrown = false;
+         $meta = null;
+         try {
+            $meta = @stream_get_meta_data($Socket);
+            if (isSet($meta['crypto'])) {
+               // ? TLS: surface bytes decrypted inside OpenSSL (`SSL_pending()`, `.docs/PHP/BUGS.md` `PHP-2`)
+               Probe::surface($Socket);
+            }
+         }
+         catch (Throwable $Throwable) {
+            $thrown = true;
+            throw $Throwable;
+         }
+         finally {
+            if ($thrown || $meta === null || isSet($meta['crypto']) || $meta['stream_type'] === 'user-space') {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+               $stillSeated = ($this->awaitingReads[$id][$seatIndex] ?? null) === $Fiber;
+               if (
+                  $stillSeated === false
+                  || $thrown
+                  || $this->State->generation !== $generation
+                  || $Fiber->isSuspended() === false // @phpstan-ignore identical.alwaysFalse
+                  || $Token?->check() === true // @phpstan-ignore identical.alwaysFalse
+                  || ($this->Bindings[$Fiber]['id'] ?? 0) !== $bindingId
+                  || $this->detect($Fiber, $bindingId, $detachEpoch)
+               ) {
+                  if ($stillSeated) {
+                     $this->retract($Fiber, $id, Scheduler::SCHEDULE_READ, $seatIndex, $reads, $writes, $connecting, $reading, $writing);
+                  }
+                  $rolledBack = true;
+               }
+            }
+         }
+      }
+
+      return $rolledBack === false;
+   }
+
+   /**
+    * Seat a validated, admitted Fiber into `$awaitingReads`/`$awaitingWrites`,
+    * `$reads`/`$writes`, `$Waits`, and occupancy counters (caller holds `gc_disable()`).
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param resource $Socket
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    */
+   private function seat (
+      Fiber $Fiber,
+      mixed $Socket,
+      int $id,
+      int $oid,
+      bool $write,
+      float $deadline,
+      null|int $matched,
+      array &$reads,
+      array &$writes,
+   ): int
+   {
+      $seatIndex = ++$this->seat;
+      if ($write) {
+         if ($matched !== null) {
+            unset($this->awaitingWrites[$id][$matched]);
+         }
+         $this->awaitingWrites[$id][$seatIndex] = $Fiber;
+         $writes[$id] = $Socket;
+         $awaited = count($this->awaitingReads) + count($this->awaitingWrites);
+         $this->awaited = $awaited;
+         if ($deadline > 0.0) {
+            $this->track($this->awaitingWriteDeadlines, $id, $deadline, Scheduler::SCHEDULE_WRITE);
+         }
+      }
+      else {
+         if ($matched !== null) {
+            unset($this->awaitingReads[$id][$matched]);
+         }
+         $this->awaitingReads[$id][$seatIndex] = $Fiber;
+         $reads[$id] = $Socket;
+         $awaited = count($this->awaitingReads) + count($this->awaitingWrites);
+         $this->awaited = $awaited;
+         if ($deadline > 0.0) {
+            $this->track($this->awaitingReadDeadlines, $id, $deadline, Scheduler::SCHEDULE_READ);
+         }
+      }
+
+      if ($this->graves) {
+         unset($this->Graveyard[$oid]);
+         $this->graves = $this->Graveyard !== [];
+      }
+      $Waits = $this->Waits ??= new WeakMap;
+      $locations = $Waits[$Fiber] ?? [];
+      $locations[$id] = true;
+      $Waits[$Fiber] = $locations;
+      if ($matched === null) {
+         $parked = count($this->Fibers) + $awaited;
+         if ($parked > $this->parked) {
+            $this->parked = $parked;
+         }
+      }
+      $this->State->mutations++;
+
+      return $seatIndex;
+   }
+
+   /**
+    * Retract an exact `$seatIndex` queued by `queue()` when TLS surfacing throws or closes.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    */
+   private function retract (
+      Fiber $Fiber,
+      int $id,
+      int $flag,
+      int $seatIndex,
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+   ): void
+   {
+      $drop = false;
+      $async = false;
+      $gc = false;
+      try {
+         if (pcntl_async_signals()) {
+            Guard::mask($async);
+         }
+         $gc = gc_enabled();
+         if ($gc) {
+            gc_disable();
+         }
+         if ($flag === Scheduler::SCHEDULE_WRITE) {
+            if (($this->awaitingWrites[$id][$seatIndex] ?? null) === $Fiber) {
+               unset($this->awaitingWrites[$id][$seatIndex]);
+               $emptied = $this->awaitingWrites[$id] === [];
+               if ($emptied) {
+                  unset($this->awaitingWrites[$id]);
+                  $this->forget($this->awaitingWriteDeadlines, $id, Scheduler::SCHEDULE_WRITE);
+               }
+               if (
+                  in_array($Fiber, $this->awaitingReads[$id] ?? [], true) === false
+                  && in_array($Fiber, $this->awaitingWrites[$id] ?? [], true) === false
+               ) {
+                  $this->unmark($Fiber, $id);
+               }
+               $this->recount();
+               if ($emptied && isSet($writing[$id]) === false) {
+                  ($this->Dirty)($id);
+                  $this->State->mutations++;
+                  unset($writes[$id]);
+                  $drop = true;
+               }
+            }
+         }
+         else {
+            if (($this->awaitingReads[$id][$seatIndex] ?? null) === $Fiber) {
+               unset($this->awaitingReads[$id][$seatIndex]);
+               $emptied = $this->awaitingReads[$id] === [];
+               if ($emptied) {
+                  unset($this->awaitingReads[$id]);
+                  $this->forget($this->awaitingReadDeadlines, $id, Scheduler::SCHEDULE_READ);
+               }
+               if (
+                  in_array($Fiber, $this->awaitingReads[$id] ?? [], true) === false
+                  && in_array($Fiber, $this->awaitingWrites[$id] ?? [], true) === false
+               ) {
+                  $this->unmark($Fiber, $id);
+               }
+               $this->recount();
+               if ($emptied && isSet($reading[$id]) === false && isSet($connecting[$id]) === false) {
+                  ($this->Dirty)($id);
+                  $this->State->mutations++;
+                  unset($reads[$id]);
+                  $drop = true;
+               }
+            }
+         }
+         if ($gc) {
+            $gc = false;
+            gc_enable();
+         }
+      }
+      finally {
+         if ($gc) {
+            gc_enable();
+         }
+         if ($drop && $this->State->entered === false && isSet($reads[$id]) === false && isSet($writes[$id]) === false) {
+            try {
+               ($this->Drop)($id);
+            }
+            finally {
+               if ($async) {
+                  Guard::sync($async, true, $this->Guard);
+               }
+            }
+         }
+         else if ($async) {
+            Guard::sync($async, true, $this->Guard);
+         }
+      }
+   }
+
+   /**
+    * Evict one exact scheduled generation from every reactor queue and bind table.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    */
+   public function evict (
+      Fiber $Fiber,
+      null|Cancellation $Token,
+      null|int $bindingId,
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+   ): bool
+   {
+      // ! Guard FIRST (scalar fast-path, zero Closure/GC roots when not forked) so
+      //   `abandon()` -> `stream_close()` runs before reading `$this->Bindings[$Fiber]`
+      while ($this->State->open && $this->State->pid !== getmypid()) {
+         ($this->Guard)();
+      }
+      $Binding = $this->Bindings[$Fiber] ?? null;
+      if (
+         $Binding === null
+         || $Binding['Token'] !== $Token
+         || ($bindingId !== null && $Binding['id'] !== $bindingId)
+      ) {
+         return false;
+      }
+
+      $expectedBinding = $Binding['id'];
+      $evictGeneration = $this->State->generation;
+      $active = isSet($this->active[$expectedBinding]);
+      $buried = false;
+      $Enter = null;
+      $Leave = null;
+      $Drops = [];
+      $DropFirst = null;
+      $thrown = false;
+      try {
+         $async = false;
+         $gc = false;
+         $hasSeats = false;
+         try {
+            if (pcntl_async_signals()) {
+               Guard::mask($async);
+            }
+            $gc = gc_enabled();
+            if ($gc) {
+               gc_disable();
+            }
+            $this->Detaches ??= new WeakMap;
+            $this->Detaches[$Fiber] = ++$this->detach;
+            if ($Fiber->isSuspended()) {
+               $this->bury($Fiber);
+               $buried = true;
+            }
+            $this->State->mutations++;
+            if ($active === false) {
+               $Enter = $Binding['Enter'];
+               $Leave = $Binding['Leave'];
+            }
+            if (($this->Bindings[$Fiber]['id'] ?? 0) === $expectedBinding) {
+               unset($this->Bindings[$Fiber]);
+            }
+            unset($Binding);
+            $hasSeats = ($this->Ticks !== null && isSet($this->Ticks[$Fiber]))
+               || ($this->Waits !== null && isSet($this->Waits[$Fiber]));
+            if ($gc) {
+               $gc = false;
+               gc_enable();
+            }
+            // ! Complete seat withdrawal & out-of-loop watcher drop BEFORE unmasking signals (R31-H1, R33-H1)
+            if ($hasSeats) {
+               $this->withdraw(
+                  $Fiber,
+                  $evictGeneration,
+                  0,
+                  $reads,
+                  $writes,
+                  $connecting,
+                  $reading,
+                  $writing,
+                  true,
+                  $Drops,
+                  $DropFirst,
+               );
+            }
+         }
+         finally {
+            if ($gc) {
+               gc_enable();
+            }
+            if ($async) {
+               Guard::sync($async, true, $this->Guard);
+            }
+            else if ($hasSeats) {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+            }
+         }
+      }
+      catch (Throwable $Throwable) {
+         $thrown = true;
+         throw $Throwable;
+      }
+      finally {
+         // ! Always drain $Drops, $Enter, and $Leave sequentially with fork guards between
+         //   every drop, even when Guard::sync() throws a pending async signal (R31-H1, R32-H2, R32-M2)
+         if ($Drops !== [] || $Enter !== null || $Leave !== null) {
+            try {
+               try {
+                  if ($Drops !== []) {
+                     $DrainFirst = null;
+                     Guard::drain($Drops, $DrainFirst, $this->Guard);
+                     if ($DrainFirst !== null) {
+                        if ($thrown === false && $DropFirst === null) {
+                           $DropFirst = $DrainFirst;
+                        }
+                        else {
+                           Guard::discard($DrainFirst, $this->Guard);
+                        }
+                     }
+                  }
+               }
+               finally {
+                  if ($Enter !== null || $Leave !== null) {
+                     try {
+                        if ($Enter !== null) {
+                           try {
+                              unset($Enter);
+                           }
+                           catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                              if ($thrown === false && $DropFirst === null) {
+                                 $DropFirst = $Dtor;
+                              }
+                              else {
+                                 Guard::discard($Dtor, $this->Guard);
+                              }
+                           }
+                           finally {
+                              while ($this->State->open && $this->State->pid !== getmypid()) {
+                                 ($this->Guard)();
+                              }
+                           }
+                        }
+                     }
+                     finally {
+                        if ($Leave !== null) {
+                           try {
+                              unset($Leave);
+                           }
+                           catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                              if ($thrown === false && $DropFirst === null) {
+                                 $DropFirst = $Dtor;
+                              }
+                              else {
+                                 Guard::discard($Dtor, $this->Guard);
+                              }
+                           }
+                           finally {
+                              while ($this->State->open && $this->State->pid !== getmypid()) {
+                                 ($this->Guard)();
+                              }
+                           }
+                        }
+                     }
+                  }
+               }
+            }
+            finally {
+               if ($thrown && $DropFirst !== null) {
+                  Guard::discard($DropFirst, $this->Guard);
+               }
+               $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+               if (
+                  $buried
+                  && $Fiber->isSuspended() // @phpstan-ignore booleanAnd.rightAlwaysTrue
+                  && $this->locate($Fiber) === false
+                  && ($currentId === 0 || $currentId === $expectedBinding)
+               ) {
+                  $this->bury($Fiber);
+               }
+            }
+         }
+         else {
+            if ($thrown && $DropFirst !== null) {
+               Guard::discard($DropFirst, $this->Guard);
+            }
+            $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+            if (
+               $buried
+               && $Fiber->isSuspended() // @phpstan-ignore booleanAnd.rightAlwaysTrue
+               && $this->locate($Fiber) === false
+               && ($currentId === 0 || $currentId === $expectedBinding)
+            ) {
+               $this->bury($Fiber);
+            }
+         }
+      }
+
+      if ($DropFirst !== null) {
+         throw $DropFirst;
+      }
+
+      return true;
+   }
+
+   /**
+    * Withdraw one Fiber from every queue seat it recorded.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    * @param array<int,resource> $DeferredDrops
+    */
+   private function withdraw (
+      Fiber $Fiber,
+      null|int $expectedGeneration,
+      null|int $expectedBinding,
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+      bool $masked = false,
+      array &$DeferredDrops = [],
+      null|Throwable &$DeferredFirst = null,
+   ): bool
+   {
+      if (
+         ($expectedGeneration !== null && $this->State->generation !== $expectedGeneration)
+         || ($expectedBinding !== null && ($this->Bindings[$Fiber]['id'] ?? 0) !== $expectedBinding)
+      ) {
+         return false;
+      }
+      // ! Pure-C empty-seat fast exit (avoids gc_disable()/try/finally on normal Fiber completion, R31-L2)
+      if (
+         ($this->Ticks === null || isSet($this->Ticks[$Fiber]) === false)
+         && ($this->Waits === null || isSet($this->Waits[$Fiber]) === false)
+      ) {
+         return false;
+      }
+
+      $removed = false;
+      $Drops = [];
+      $dropIds = [];
+      $First = null;
+      $thrown = false;
+      try {
+         $async = false;
+         $gc = false;
+         try {
+            if ($masked === false && pcntl_async_signals()) {
+               Guard::mask($async);
+            }
+            $gc = gc_enabled();
+            if ($gc) {
+               gc_disable();
+            }
+
+            $Ticks = $this->Ticks;
+            $indexes = $Ticks === null ? null : ($Ticks[$Fiber] ?? null);
+            if ($indexes !== null) {
+               unset($Ticks[$Fiber]);
+               foreach ($indexes as $index => $_) {
+                  if (($this->Fibers[$index] ?? null) === $Fiber) {
+                     unset($this->Fibers[$index]);
+                     $removed = true;
+                  }
+               }
+               $this->queued = $this->Fibers !== [];
+            }
+
+            $Waits = $this->Waits;
+            $locations = $Waits === null ? null : ($Waits[$Fiber] ?? null);
+            if ($locations !== null) {
+               unset($Waits[$Fiber]);
+
+               foreach ($locations as $id => $_) {
+                  if (isSet($this->awaitingReads[$id])) {
+                     foreach ($this->awaitingReads[$id] as $index => $Queued) {
+                        if ($Queued === $Fiber) {
+                           unset($this->awaitingReads[$id][$index]);
+                           $removed = true;
+                        }
+                     }
+                     if ($this->awaitingReads[$id] === []) {
+                        unset($this->awaitingReads[$id]);
+                        $this->forget($this->awaitingReadDeadlines, $id, Scheduler::SCHEDULE_READ);
+                        if (isSet($reading[$id]) === false && isSet($connecting[$id]) === false) {
+                           ($this->Dirty)($id);
+                           $this->State->mutations++;
+                           if (isSet($reads[$id])) {
+                              if ($masked) {
+                                 $DeferredDrops[] = $reads[$id];
+                              }
+                              else {
+                                 $Drops[] = $reads[$id];
+                              }
+                              unset($reads[$id]);
+                           }
+                        }
+                     }
+                  }
+
+                  if (isSet($this->awaitingWrites[$id])) {
+                     foreach ($this->awaitingWrites[$id] as $index => $Queued) {
+                        if ($Queued === $Fiber) {
+                           unset($this->awaitingWrites[$id][$index]);
+                           $removed = true;
+                        }
+                     }
+                     if ($this->awaitingWrites[$id] === []) {
+                        unset($this->awaitingWrites[$id]);
+                        $this->forget($this->awaitingWriteDeadlines, $id, Scheduler::SCHEDULE_WRITE);
+                        if (isSet($writing[$id]) === false) {
+                           ($this->Dirty)($id);
+                           $this->State->mutations++;
+                           if (isSet($writes[$id])) {
+                              if ($masked) {
+                                 $DeferredDrops[] = $writes[$id];
+                              }
+                              else {
+                                 $Drops[] = $writes[$id];
+                              }
+                              unset($writes[$id]);
+                           }
+                        }
+                     }
+                  }
+
+                  if ($this->State->entered === false && isSet($reads[$id]) === false && isSet($writes[$id]) === false) {
+                     $dropIds[] = $id;
+                  }
+               }
+               $this->recount();
+            }
+
+            if ($removed) {
+               $this->State->mutations++;
+            }
+            unset($Ticks, $Waits);
+            if ($gc) {
+               $gc = false;
+               gc_enable();
+            }
+         }
+         finally {
+            if ($gc) {
+               gc_enable();
+            }
+            if ($dropIds !== []) {
+               try {
+                  foreach ($dropIds as $dropId) {
+                     if ($this->State->entered || isSet($reads[$dropId]) || isSet($writes[$dropId])) {
+                        continue;
+                     }
+                     try {
+                        ($this->Drop)($dropId);
+                     }
+                     catch (Throwable $Throwable) {
+                        while ($this->State->open && $this->State->pid !== getmypid()) {
+                           ($this->Guard)();
+                        }
+                        if ($First === null) {
+                           $First = $Throwable;
+                        }
+                        else {
+                           Guard::discard($Throwable, $this->Guard);
+                        }
+                     }
+                  }
+               }
+               finally {
+                  if ($async) {
+                     Guard::sync($async, true, $this->Guard);
+                  }
+               }
+            }
+            else if ($async) {
+               Guard::sync($async, true, $this->Guard);
+            }
+         }
+      }
+      catch (Throwable $Throwable) {
+         $thrown = true;
+         throw $Throwable;
+      }
+      finally {
+         if ($masked) {
+            if ($First !== null) {
+               if ($thrown === false && $DeferredFirst === null) {
+                  $DeferredFirst = $First;
+               }
+               else {
+                  Guard::discard($First, $this->Guard);
+               }
+            }
+         }
+         else {
+            if ($Drops !== []) {
+               $DrainFirst = null;
+               Guard::drain($Drops, $DrainFirst, $this->Guard);
+               if ($DrainFirst !== null) {
+                  if ($thrown === false && $First === null) {
+                     $First = $DrainFirst;
+                  }
+                  else {
+                     Guard::discard($DrainFirst, $this->Guard);
+                  }
+               }
+            }
+            if ($thrown && $First !== null) {
+               Guard::discard($First, $this->Guard);
+            }
+         }
+      }
+      if ($masked === false && $First !== null) {
+         throw $First;
+      }
+
+      return $removed;
+   }
+
+   /**
+    * Preserve un-dispatched sibling waiters when the loop pauses or unwinds.
+    *
+    * @param array<int,array{
+    *    Fiber:Fiber<mixed,mixed,mixed,mixed>,
+    *    Token:null|Cancellation,
+    *    binding:int,
+    *    detach:int
+    * }> $Generations
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    */
+   private function retain (
+      array &$Generations,
+      int $generation,
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+   ): void
+   {
+      $Fiber = null;
+      $Token = null;
+      $bindingId = 0;
+      $entryDetach = 0;
+      try {
+         foreach (array_keys($Generations) as $key) {
+            $gc = gc_enabled();
+            if ($gc) {
+               gc_disable();
+            }
+            $Remaining = $Generations[$key];
+            unset($Generations[$key]);
+            $Fiber = $Remaining['Fiber'];
+            $Token = $Remaining['Token'];
+            $bindingId = $Remaining['binding'];
+            $entryDetach = $Remaining['detach'];
+            unset($Remaining);
+            if ($gc) {
+               gc_enable();
+            }
+
+            try {
+               $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+               if ($currentId !== $bindingId || $Token?->check() === true) {
+                  if ($currentId === 0 || $currentId === $bindingId) {
+                     $this->dispose($Fiber, $Token, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing, true);
+                  }
+               }
+               else if ($Fiber->isSuspended() === false || $this->locate($Fiber) || $this->detect($Fiber, $bindingId, $entryDetach)) {
+                  if ($this->detect($Fiber, $bindingId, $entryDetach)) {
+                     $this->contain($Fiber, $bindingId);
+                  }
+               }
+               else if ($this->State->generation === $generation) {
+                  $this->park($Fiber);
+               }
+               else {
+                  $this->bury($Fiber);
+               }
+            }
+            finally {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+               $bindingId = 0;
+               $entryDetach = 0;
+               try {
+                  $Fiber = null;
+               }
+               finally {
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+                  if ($Token !== null) {
+                     try {
+                        $Token = null;
+                     }
+                     finally {
+                        while ($this->State->open && $this->State->pid !== getmypid()) {
+                           ($this->Guard)();
+                        }
+                     }
+                  }
+               }
+            }
+         }
+      }
+      finally {
+         while ($this->State->open && $this->State->pid !== getmypid()) {
+            ($this->Guard)();
+         }
+         if ($Fiber !== null) {
+            try {
+               $this->rescue($Fiber, $Token, $generation, $bindingId, $entryDetach);
+            }
+            catch (Throwable $Dtor) {
+               Guard::discard($Dtor, $this->Guard);
+            }
+            finally {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+            }
+            $bindingId = 0;
+            $entryDetach = 0;
+            try {
+               $Fiber = null;
+            }
+            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+               Guard::discard($Dtor, $this->Guard);
+            }
+            finally {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+            }
+         }
+         if ($Token !== null) {
+            try {
+               $Token = null;
+            }
+            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+               Guard::discard($Dtor, $this->Guard);
+            }
+            finally {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+            }
+         }
+         foreach (array_keys($Generations) as $key) {
+            $gc = gc_enabled();
+            if ($gc) {
+               gc_disable();
+            }
+            $Remaining = $Generations[$key];
+            unset($Generations[$key]);
+            $GenFiber = $Remaining['Fiber'];
+            $GenToken = $Remaining['Token'];
+            $remBinding = $Remaining['binding'];
+            $remDetach = $Remaining['detach'];
+            unset($Remaining);
+            if ($gc) {
+               gc_enable();
+            }
+            try {
+               $this->rescue($GenFiber, $GenToken, $generation, $remBinding, $remDetach);
+            }
+            catch (Throwable $Dtor) {
+               Guard::discard($Dtor, $this->Guard);
+            }
+            finally {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+            }
+            try {
+               $GenFiber = null;
+            }
+            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+               Guard::discard($Dtor, $this->Guard);
+            }
+            finally {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+            }
+            if ($GenToken !== null) {
+               try {
+                  $GenToken = null;
+               }
+               catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                  Guard::discard($Dtor, $this->Guard);
+               }
+               finally {
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+               }
+            }
+         }
+      }
+   }
+
+   /**
+    * Rescue one unvisited Fiber inside a `finally` block without running user code.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    */
+   private function rescue (
+      Fiber $Fiber,
+      null|Cancellation $Token,
+      int $generation,
+      int $bindingId = 0,
+      int $entryDetach = 0,
+   ): void
+   {
+      if ($Fiber->isSuspended() === false) {
+         return;
+      }
+
+      $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+      if ($currentId !== $bindingId || $Token?->check() === true) {
+         if ($currentId !== 0 && $currentId !== $bindingId) {
+            return;
+         }
+         if ($this->locate($Fiber) === false) {
+            $this->bury($Fiber);
+         }
+
+         return;
+      }
+      if ($this->detect($Fiber, $bindingId, $entryDetach)) {
+         $this->contain($Fiber, $bindingId);
+
+         return;
+      }
+      if ($this->locate($Fiber)) {
+         return;
+      }
+
+      if ($this->State->generation !== $generation) {
+         $this->bury($Fiber);
+      }
+      else {
+         $this->park($Fiber);
+      }
+   }
+
+   /**
+    * Evict one generation when bound, or contain it safely in `$Graveyard`.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    */
+   private function dispose (
+      Fiber $Fiber,
+      null|Cancellation $Token,
+      int $generation,
+      int $bindingId,
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+      bool $safe = false,
+   ): void
+   {
+      $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+      if ($currentId !== 0 && $currentId !== $bindingId) {
+         return;
+      }
+      if ($this->State->generation !== $generation) {
+         $this->contain($Fiber, $bindingId);
+
+         return;
+      }
+
+      if ($safe) {
+         try {
+            if ($this->evict($Fiber, $Token, $bindingId, $reads, $writes, $connecting, $reading, $writing) === false) {
+               $this->contain($Fiber, $bindingId);
+            }
+         }
+         catch (Throwable $Throwable) {
+            Guard::discard($Throwable, $this->Guard);
+            $this->contain($Fiber, $bindingId);
+         }
+
+         return;
+      }
+
+      if ($this->evict($Fiber, $Token, $bindingId, $reads, $writes, $connecting, $reading, $writing) === false) {
+         $this->contain($Fiber, $bindingId);
+      }
+   }
+
+   /**
+    * Finalize a terminated Fiber generation.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    */
+   private function conclude (
+      Fiber $Fiber,
+      null|Cancellation $Token,
+      int $generation,
+      int $bindingId,
+      bool $cancel,
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+   ): void
+   {
+      try {
+         if ($cancel && $Token !== null) {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            $Token->cancel();
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+         }
+      }
+      finally {
+         if ($this->State->generation === $generation && ($this->Bindings[$Fiber]['id'] ?? 0) === $bindingId) {
+            if ($this->evict($Fiber, $Token, $bindingId, $reads, $writes, $connecting, $reading, $writing) === false && $bindingId === 0) {
+               $this->withdraw($Fiber, $generation, 0, $reads, $writes, $connecting, $reading, $writing);
+            }
+         }
+      }
+   }
+
+   /**
+    * Cancel and evict/bury a generation after an uncaught throw or double rejection.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    */
+   private function abort (
+      Fiber $Fiber,
+      null|Cancellation $Token,
+      int $generation,
+      int $bindingId,
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+   ): void
+   {
+      $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+      if ($this->State->generation !== $generation) {
+         $this->contain($Fiber, $bindingId);
+
+         return;
+      }
+      if ($currentId !== 0 && $currentId !== $bindingId) {
+         return;
+      }
+
+      try {
+         while ($this->State->open && $this->State->pid !== getmypid()) {
+            ($this->Guard)();
+         }
+         $Token?->cancel();
+      }
+      finally {
+         while ($this->State->open && $this->State->pid !== getmypid()) {
+            ($this->Guard)();
+         }
+         $this->dispose($Fiber, $Token, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing);
+      }
+   }
+
+   /**
+    * Park a Fiber on the tick queue.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    */
+   private function park (Fiber $Fiber): void
+   {
+      if (pcntl_async_signals() === false) {
+         if ($this->graves && isSet($this->Graveyard[$oid = spl_object_id($Fiber)])) {
+            $gc = gc_enabled();
+            try {
+               if ($gc) {
+                  gc_disable();
+               }
+               unset($this->Graveyard[$oid]);
+               $this->graves = $this->Graveyard !== [];
+               if ($gc) {
+                  $gc = false;
+                  gc_enable();
+               }
+            }
+            catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown
+               if ($gc) {
+                  gc_enable();
+               }
+
+               throw $Throwable;
+            }
+         }
+         $this->Fibers[] = $Fiber;
+         $index = array_key_last($this->Fibers);
+         $this->queued = true;
+         $this->State->mutations++;
+
+         $this->Ticks ??= new WeakMap;
+         $indexes = $this->Ticks[$Fiber] ?? [];
+         $indexes[$index] = true;
+         $this->Ticks[$Fiber] = $indexes;
+
+         $this->weigh();
+
+         return;
+      }
+
+      $async = false;
+      $gc = false;
+      try {
+         Guard::mask($async);
+         $gc = gc_enabled();
+         if ($gc) {
+            gc_disable();
+         }
+         if ($this->graves && isSet($this->Graveyard[$oid = spl_object_id($Fiber)])) {
+            unset($this->Graveyard[$oid]);
+            $this->graves = $this->Graveyard !== [];
+         }
+         $this->Fibers[] = $Fiber;
+         $index = array_key_last($this->Fibers);
+         $this->queued = true;
+         $this->State->mutations++;
+
+         $this->Ticks ??= new WeakMap;
+         $indexes = $this->Ticks[$Fiber] ?? [];
+         $indexes[$index] = true;
+         $this->Ticks[$Fiber] = $indexes;
+
+         $this->weigh();
+         if ($gc) {
+            $gc = false;
+            gc_enable();
+         }
+      }
+      finally {
+         if ($gc) {
+            gc_enable();
+         }
+         if ($async) {
+            Guard::sync($async, true, $this->Guard);
+         }
+      }
+   }
+
+   /**
+    * Seat a suspended Fiber into `$Graveyard` in O(1).
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    */
+   private function bury (Fiber $Fiber): void
+   {
+      $this->Detaches ??= new WeakMap;
+      $this->Detaches[$Fiber] = ++$this->detach;
+      $this->State->mutations++;
+
+      $id = spl_object_id($Fiber);
+      if (($this->Graveyard[$id] ?? null) === $Fiber) {
+         return;
+      }
+
+      $this->Graveyard[$id] = $Fiber;
+      $this->graves = true;
+   }
+
+   /**
+    * Pin a suspended, unlocated, non-rebound Fiber into `$Graveyard`.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    */
+   private function contain (Fiber $Fiber, int $bindingId): bool
+   {
+      if ($Fiber->isSuspended() && $this->locate($Fiber) === false) {
+         $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+         if ($currentId === 0 || $currentId === $bindingId) {
+            $this->bury($Fiber);
+
+            return true;
+         }
+      }
+
+      return false;
+   }
+
+   /**
+    * Test whether an unbound Fiber was detached or buried after `$entryDetach`.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    *
+    * @phpstan-impure
+    */
+   private function detect (Fiber $Fiber, int $bindingId, int $entryDetach = 0): bool
+   {
+      if ($bindingId !== 0) {
+         return false;
+      }
+
+      return ($this->Detaches[$Fiber] ?? 0) !== $entryDetach
+         || ($entryDetach === 0 && ($this->Graveyard[spl_object_id($Fiber)] ?? null) === $Fiber);
+   }
+
+   /**
+    * Whether `$Fiber` currently occupies a live tick or awaiting-I/O seat.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    *
+    * @phpstan-impure
+    */
+   private function locate (Fiber $Fiber): bool
+   {
+      if ($this->Ticks !== null && isset($this->Ticks[$Fiber])) {
+         foreach ($this->Ticks[$Fiber] as $tickIndex => $_) {
+            if (($this->Fibers[$tickIndex] ?? null) === $Fiber) {
+               return true;
+            }
+         }
+      }
+      if ($this->Waits !== null && isset($this->Waits[$Fiber])) {
+         foreach ($this->Waits[$Fiber] as $waitId => $_) {
+            if (
+               in_array($Fiber, $this->awaitingReads[$waitId] ?? [], true)
+               || in_array($Fiber, $this->awaitingWrites[$waitId] ?? [], true)
+            ) {
+               return true;
+            }
+         }
+      }
+
+      return false;
+   }
+
+   /**
+    * Snapshot exact Fiber generations before dispatching a mutable batch.
+    *
+    * @param array<int,Fiber<mixed,mixed,mixed,mixed>> $Fibers
+    *
+    * @return array<int,array{
+    *    Fiber:Fiber<mixed,mixed,mixed,mixed>,
+    *    Token:null|Cancellation,
+    *    binding:int,
+    *    detach:int
+    * }>
+    */
+   private function capture (array $Fibers): array
+   {
+      $Generations = [];
+      foreach ($Fibers as $id => $Fiber) {
+         $Generations[$id] = [
+            'Fiber' => $Fiber,
+            'Token' => $this->Bindings[$Fiber]['Token'] ?? null,
+            'binding' => $this->Bindings[$Fiber]['id'] ?? 0,
+            'detach' => $this->Detaches[$Fiber] ?? 0,
+         ];
+      }
+
+      return $Generations;
+   }
+
+   /**
+    * Register the nearest positive finite deadline for a socket wait list.
+    *
+    * @param array<int,float> $deadlines
+    */
+   private function track (array &$deadlines, int $id, float $deadline, int $flag): void
+   {
+      if ($deadline <= 0.0 || is_finite($deadline) === false) {
+         return;
+      }
+
+      if (isset($deadlines[$id]) === false) {
+         $deadlines[$id] = $deadline;
+         $this->Deadlines->insert([$deadline, $flag, $id]);
+         $this->timed = true;
+
+         return;
+      }
+
+      if ($deadline < $deadlines[$id]) {
+         $deadlines[$id] = $deadline;
+         $this->Deadlines->insert([$deadline, $flag, $id]);
+         if (
+            ++$this->staleDeadlines > self::SLACK
+            && $this->staleDeadlines > count($this->awaitingReadDeadlines) + count($this->awaitingWriteDeadlines)
+         ) {
+            $this->repack();
+         }
+      }
+   }
+
+   /**
+    * Drop one tracked awaiting-I/O deadline and compact the heap once stale entries outnumber live ones.
+    *
+    * @param array<int,float> $deadlines
+    */
+   private function forget (array &$deadlines, int $id, int $flag): void
+   {
+      unset($this->expiring[$flag][$id]);
+
+      if (isset($deadlines[$id]) === false) {
+         return;
+      }
+
+      unset($deadlines[$id]);
+      $this->timed = $this->awaitingReadDeadlines !== [] || $this->awaitingWriteDeadlines !== [];
+
+      if ($this->timed === false) {
+         $this->Deadlines = new SplMinHeap;
+         $this->staleDeadlines = 0;
+
+         return;
+      }
+
+      if (
+         ++$this->staleDeadlines > self::SLACK
+         && $this->staleDeadlines > count($this->awaitingReadDeadlines) + count($this->awaitingWriteDeadlines)
+      ) {
+         $this->repack();
+      }
+   }
+
+   /**
+    * Rebuild the awaiting-I/O deadline heap from live entries.
+    */
+   private function repack (): void
+   {
+      $this->Deadlines = new SplMinHeap;
+      $this->staleDeadlines = 0;
+      foreach ($this->awaitingReadDeadlines as $id => $deadline) {
+         $this->Deadlines->insert([$deadline, Scheduler::SCHEDULE_READ, $id]);
+      }
+      foreach ($this->awaitingWriteDeadlines as $id => $deadline) {
+         $this->Deadlines->insert([$deadline, Scheduler::SCHEDULE_WRITE, $id]);
+      }
+   }
+
+   /**
+    * Raise the scheduled-waiter high-water mark to current occupancy.
+    */
+   private function weigh (): void
+   {
+      $parked = count($this->Fibers)
+         + count($this->awaitingReads)
+         + count($this->awaitingWrites);
+
+      if ($parked > $this->parked) {
+         $this->parked = $parked;
+      }
+   }
+
+   /**
+    * Sync cached awaiting descriptor count.
+    */
+   private function recount (): void
+   {
+      $this->awaited = count($this->awaitingReads) + count($this->awaitingWrites);
+   }
+
+   /**
+    * Remove descriptor `$id` from `$this->Waits[$Fiber]` so long-lived Fibers
+    * never accumulate stale wait-index entries.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    */
+   private function unmark (Fiber $Fiber, int $id): void
+   {
+      $Waits = $this->Waits;
+      if ($Waits === null || isSet($Waits[$Fiber]) === false) {
+         return;
+      }
+
+      $locations = $Waits[$Fiber];
+      if (isSet($locations[$id]) === false) {
+         return;
+      }
+
+      if (count($locations) === 1) {
+         unset($Waits[$Fiber]);
+
+         return;
+      }
+
+      unset($locations[$id]);
+      $Waits[$Fiber] = $locations;
+   }
+}

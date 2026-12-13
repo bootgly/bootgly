@@ -82,6 +82,7 @@ use function basename;
 use function bin2hex;
 use function chdir;
 use function chmod;
+use function class_exists;
 use function constant;
 use function count;
 use function defined;
@@ -184,7 +185,6 @@ use function stream_context_get_options;
 use function stream_context_set_options;
 use function stream_get_meta_data;
 use function stream_isatty;
-use function stream_select;
 use function stream_set_blocking;
 use function stream_set_timeout;
 use function stream_socket_accept;
@@ -222,6 +222,7 @@ use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\Debugging\Shutdown;
 use Bootgly\ABI\Events\Emitter;
+use Bootgly\ABI\Events\Selector;
 use Bootgly\ABI\IO\IPC\Pipe as IPCPipe;
 use Bootgly\ACI\Events\Loops;
 use Bootgly\ACI\Events\Repeating;
@@ -258,11 +259,13 @@ use Bootgly\WPI\Endpoints\Servers\Reporter;
 use Bootgly\WPI\Endpoints\Servers\Resident;
 use Bootgly\WPI\Event;
 use Bootgly\WPI\Events;
+use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Commands;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Configs;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Tap;
+use Io\Poll\Context;
 
 
 class TCP_Server_CLI implements Servers
@@ -443,14 +446,17 @@ class TCP_Server_CLI implements Servers
    //   client onto one source IP; enable it only when the peer IP is the real
    //   client. When > 0, accepts past it are shed.
    public static int $maxConnectionsPerIP = 0;
-   //   Selector entries each worker keeps free for its own dependency I/O — the
-   //   Fibers of deferred responses awaiting their DB/KV pools, the embedded
-   //   HTTP client, notifiers — by shedding clients earlier. The selector
-   //   admits 1000 entries per table (`Select::CAPACITY`) and client sockets
-   //   share them: without a reserve, an idle-connection flood leaves every
-   //   dependency wait refused. The listener takes one of these entries (a
-   //   WebSocket relay one more), so size it to at least the sum of the
-   //   `pool.max` of the worker's resources plus those; 0 disables it.
+   //   Event-loop entries each worker keeps free for its own dependency I/O —
+   //   the Fibers of deferred responses awaiting their DB/KV pools, the
+   //   embedded HTTP client, notifiers — by shedding clients earlier. The loop
+   //   watches `$Event->capacity` descriptors (`Select`: 1000 entries per
+   //   table; `Poll`: the worker's soft open-file limit minus the descriptors
+   //   open at its first read; a loop without `Events\Capacity`:
+   //   `Select::CAPACITY`) and client sockets share them: without a reserve, an
+   //   idle-connection flood leaves every dependency wait refused. The listener
+   //   takes one of these entries (a WebSocket relay one more), so size it to
+   //   at least the sum of the `pool.max` of the worker's resources plus those;
+   //   0 disables it.
    public static int $headroom = 32;
    // # Idle connections
    //   Seconds an established connection may stay silent — no completed write
@@ -719,8 +725,10 @@ class TCP_Server_CLI implements Servers
       // ! Connection(s)
       $this->Connections = new Connections($this);
 
-      // ! WPI\Events
-      static::$Event = new Select($this->Connections); // @phpstan-ignore-line
+      // ! WPI\Events — Io\Poll on PHP 8.6+, Select elsewhere
+      static::$Event = class_exists(Context::class)
+         ? new Poll($this->Connections) // @phpstan-ignore assign.propertyType (Loop constructors take an invariant by-reference Connections interface)
+         : new Select($this->Connections); // @phpstan-ignore assign.propertyType (Loop constructors take an invariant by-reference Connections interface)
 
       // ! @\Process
       // ? State stays unqualified (and unlocked) until start() knows the bound
@@ -1750,7 +1758,7 @@ class TCP_Server_CLI implements Servers
       //   until the master resumes it (`resume()`)
       if ($this->Status === Status::Paused) {
          foreach ($this->gather() as $Socket) {
-            self::$Event->del($Socket, Select::EVENT_CONNECT);
+            self::$Event->del($Socket, Events::EVENT_CONNECT);
          }
       }
 
@@ -1896,12 +1904,12 @@ class TCP_Server_CLI implements Servers
    private function admit ($Listener): bool
    {
       if (
-         self::$Event->add($Listener, Select::EVENT_CONNECT, true) === false
+         self::$Event->add($Listener, Events::EVENT_CONNECT, true) === false
       ) {
          return false;
       }
 
-      return self::$Event->del($Listener, Select::EVENT_CONNECT);
+      return self::$Event->del($Listener, Events::EVENT_CONNECT);
    }
 
    /**
@@ -2916,10 +2924,9 @@ class TCP_Server_CLI implements Servers
          return;
       }
 
-      // @ A signal interrupts the select (false): the loop dispatches it next
-      $Writes = null;
-      $Excepts = null;
-      @stream_select($Beacons, $Writes, $Excepts, 0, $microseconds);
+      // @ A signal interrupts the wait (false): the loop dispatches it next
+      $Writes = [];
+      Selector::poll($Beacons, $Writes, 0, $microseconds);
    }
    /**
     * Create one connected pair of Unix sockets the master builds before the
@@ -3053,9 +3060,8 @@ class TCP_Server_CLI implements Servers
             $seconds = (int) $remaining;
             $microseconds = (int) (($remaining - $seconds) * 1_000_000);
             $read = [$Pair[0]];
-            $write = null;
-            $except = null;
-            $selected = @stream_select($read, $write, $except, $seconds, $microseconds);
+            $write = [];
+            $selected = Selector::poll($read, $write, $seconds, $microseconds);
             if ($selected === false) {
                continue;
             }
@@ -3081,9 +3087,8 @@ class TCP_Server_CLI implements Servers
                $seconds = (int) $remaining;
                $microseconds = (int) (($remaining - $seconds) * 1_000_000);
                $read = [$Pair[0]];
-               $write = null;
-               $except = null;
-               $selected = @stream_select($read, $write, $except, $seconds, $microseconds);
+               $write = [];
+               $selected = Selector::poll($read, $write, $seconds, $microseconds);
                if ($selected !== 1) {
                   break;
                }
@@ -4869,16 +4874,26 @@ class TCP_Server_CLI implements Servers
       $this->listening = [];
 
       // @ Resident protocols leave, whatever the drain's reason
-      $this->dismiss();
+      try {
+         $this->dismiss();
+      }
+      catch (Throwable $Throwable) {
+         Throwables::notify($Throwable, ['origin' => 'worker.drain', 'phase' => 'dismiss']);
+      }
 
       // @ A recycle hands back the connections that carry no work
       if (self::$recycling) {
-         $this->shed();
+         try {
+            $this->shed();
+         }
+         catch (Throwable $Throwable) {
+            Throwables::notify($Throwable, ['origin' => 'worker.drain', 'phase' => 'shed']);
+         }
       }
 
       // ? Already idle — break the loop at once (the common lightly-loaded case).
       if (count(Connections::$Connections) === 0) {
-         self::$Event->loop = false; // @phpstan-ignore-line (property on the Select impl)
+         self::$Event->loop = false; // @phpstan-ignore-line (property on the loop implementations)
          return;
       }
 
@@ -4887,16 +4902,21 @@ class TCP_Server_CLI implements Servers
       //    Breaking the loop returns from work() → stop() → the forked child exits.
       $deadline = time() + self::$drainTimeout;
       $this->repeat(1, function () use ($deadline): void {
-         // @ A resident session established since leaves too
-         $this->dismiss();
+         try {
+            // @ A resident session established since leaves too
+            $this->dismiss();
 
-         // @ A connection whose work ended since is handed back too
-         if (self::$recycling) {
-            $this->shed();
+            // @ A connection whose work ended since is handed back too
+            if (self::$recycling) {
+               $this->shed();
+            }
+         }
+         catch (Throwable $Throwable) {
+            Throwables::notify($Throwable, ['origin' => 'worker.drain', 'phase' => 'tick']);
          }
 
          if (count(Connections::$Connections) === 0 || time() >= $deadline) {
-            self::$Event->loop = false; // @phpstan-ignore-line (property on the Select impl)
+            self::$Event->loop = false; // @phpstan-ignore-line (property on the loop implementations)
          }
       });
    }
@@ -5183,9 +5203,8 @@ class TCP_Server_CLI implements Servers
          $seconds = (int) $wait;
          $microseconds = (int) (($wait - $seconds) * 1_000_000);
          $read = [$Relay];
-         $write = null;
-         $except = null;
-         $selected = @stream_select($read, $write, $except, $seconds, $microseconds);
+         $write = [];
+         $selected = Selector::poll($read, $write, $seconds, $microseconds);
          if ($selected === false) {
             usleep(10000);
             continue;

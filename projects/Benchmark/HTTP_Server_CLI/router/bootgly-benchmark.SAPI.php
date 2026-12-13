@@ -32,6 +32,7 @@ use Benchmark\HTTP_Server_CLI\Profiler;
 use Bootgly\ADI\Databases\SQL;
 use Bootgly\ADI\Databases\SQL\Config;
 use Bootgly\ADI\Databases\SQL\Operation;
+use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
@@ -465,10 +466,10 @@ return static function
     * One sustained event stream per connection.
     *
     * Unlike every other probe here this one parks NOTHING in the reactor: an
-    * open stream is driven by timers, and `Select::$parked` counts
-    * deferred-generation waiters only. What it costs instead is one recurring
-    * loop timer per stream for its `Tick` (and one more for its supervisor
-    * when that must run faster), on the loop's monotonic grid. Both are
+    * open stream is driven by timers, and the loop's `parked` (`Select` or
+    * `Poll`) counts deferred-generation waiters only. What it costs instead is
+    * one recurring loop timer per stream for its `Tick` (and one more for its
+    * supervisor when that must run faster), on the loop's monotonic grid. Both are
     * registered with a slack, so the streams of a worker share at most 16
     * instants per period and run as bursts on those instants rather than one
     * wakeup per stream.
@@ -539,7 +540,7 @@ return static function
          code: 200,
          body: json_encode([
             'pid' => getmypid(),
-            'parked' => $Event instanceof Select ? $Event->parked : -1,
+            'parked' => $Event instanceof Select || $Event instanceof Poll ? $Event->parked : -1,
          ]) ?: '{}'
       );
    };
