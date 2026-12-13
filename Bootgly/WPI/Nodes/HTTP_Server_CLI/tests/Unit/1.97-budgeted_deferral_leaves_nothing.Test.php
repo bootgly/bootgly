@@ -216,7 +216,11 @@ return new Test(
                $Deferred->JSON->send(['leg' => 'answered']);
             }, timeout: $timeout);
             $armed = $timers($Select) - $baseline;
-            $escaped = $run($Select, static fn (): bool => $log !== [], 2.0);
+            // ! Capture $log by reference: an arrow function captures by value
+            //   at creation time ([]), which spun every leg to the full 2 s bound.
+            $escaped = $run($Select, static function () use (&$log): bool {
+               return $log !== [];
+            }, 2.0);
             $wire = '';
             $run($Select, static function () use (&$wire, $Receive, $Client, $handoff): bool {
                $wire .= $Receive($Client);

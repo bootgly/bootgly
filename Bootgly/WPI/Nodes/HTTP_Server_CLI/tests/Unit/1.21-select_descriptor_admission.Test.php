@@ -162,6 +162,23 @@ return new Test(
       $caught = '';
       $alarmAdded = false;
       $started = microtime(true);
+      $signaler = -1;
+      $entered = false;
+      $Ready = false;
+      $forked = function_exists('pcntl_fork')
+         && function_exists('pcntl_waitpid')
+         && function_exists('posix_kill')
+         && function_exists('posix_getppid');
+      if ($forked) {
+         $Ready = stream_socket_pair(
+            STREAM_PF_UNIX,
+            STREAM_SOCK_STREAM,
+            STREAM_IPPROTO_IP
+         );
+         if ($Ready === false) {
+            $forked = false;
+         }
+      }
 
       try {
          $alarmAdded = $AlarmSelector->add(
@@ -171,17 +188,94 @@ return new Test(
          );
          pcntl_signal(
             SIGALRM,
-            static function () use (&$signals, $AlarmSelector): void {
+            static function () use (&$signals, $AlarmSelector, &$forked, &$entered, $started): void {
+               if ($AlarmSelector->loop === false || ($forked && $entered === false)) {
+                  return;
+               }
                $signals++;
                if ($signals >= 4) {
                   $AlarmSelector->loop = false;
                   return;
                }
 
-               pcntl_alarm(1);
+               if ($forked === false || microtime(true) - $started >= 4.5) {
+                  pcntl_alarm(1);
+               }
             }
          );
-         pcntl_alarm(1);
+         // @ Deliver periodic SIGALRM EINTR interruptions from a synchronized
+         //   child once loop() has passed its initial signal dispatch and is
+         //   entering stream_select(), instead of burning 4 s of pcntl_alarm(1).
+         if ($forked && is_array($Ready)) {
+            $parent = getmypid();
+            $AlarmSelector->defer(
+               0.0,
+               static function () use (&$Ready, &$entered): void {
+                  $entered = true;
+                  if (is_array($Ready) && is_resource($Ready[0])) {
+                     @fwrite($Ready[0], '1');
+                     @fclose($Ready[0]);
+                     $Ready[0] = null;
+                  }
+               }
+            );
+            $signaler = pcntl_fork();
+            if ($signaler === 0) {
+               if (is_resource($Ready[0])) {
+                  @fclose($Ready[0]);
+               }
+               // @ Wait up to 2 s for loop() entry before sending signals
+               $waitDeadline = microtime(true) + 2.0;
+               while (microtime(true) < $waitDeadline) {
+                  if ($parent === false || posix_getppid() !== $parent) {
+                     posix_kill((int) getmypid(), SIGKILL);
+                     exit(0);
+                  }
+                  $read = [$Ready[1]];
+                  $write = null;
+                  $except = null;
+                  if (@stream_select($read, $write, $except, 0, 50_000) > 0) {
+                     @fread($Ready[1], 1);
+                     break;
+                  }
+               }
+               if (is_resource($Ready[1])) {
+                  @fclose($Ready[1]);
+               }
+               // @@ Keep sending SIGALRM every 25 ms (up to 4 s ceiling) so
+               //    POSIX signal coalescing under load can never deadlock the
+               //    blocking stream_select(..., null) loop; parent kills us
+               //    once 4 interruptions have been observed.
+               for ($tick = 0; $tick < 160; $tick++) {
+                  usleep(25_000);
+                  if ($parent === false || posix_getppid() !== $parent) {
+                     break;
+                  }
+                  @posix_kill($parent, SIGALRM);
+               }
+               posix_kill((int) getmypid(), SIGKILL);
+               exit(0);
+            }
+            if (is_resource($Ready[1])) {
+               @fclose($Ready[1]);
+               $Ready[1] = null;
+            }
+            if ($signaler < 0) {
+               if (is_resource($Ready[0])) {
+                  @fclose($Ready[0]);
+                  $Ready[0] = null;
+               }
+               $forked = false;
+               pcntl_alarm(1);
+            }
+            else {
+               // ! Deadlock safety net if the child exits early unexpectedly
+               pcntl_alarm(5);
+            }
+         }
+         else {
+            pcntl_alarm(1);
+         }
          $AlarmSelector->loop();
       }
       catch (Throwable $Throwable) {
@@ -189,9 +283,26 @@ return new Test(
       }
       finally {
          pcntl_alarm(0);
+         pcntl_signal(SIGALRM, SIG_IGN);
+         if ($signaler > 0) {
+            @posix_kill($signaler, SIGKILL);
+            $hasErrno = function_exists('pcntl_get_last_error') && defined('PCNTL_EINTR');
+            do {
+               $reaped = pcntl_waitpid($signaler, $status);
+            } while ($reaped === -1 && $hasErrno && pcntl_get_last_error() === PCNTL_EINTR);
+         }
+         // @ Drain any queued SIGALRM through SIG_IGN before restoring $OldHandler
+         pcntl_signal_dispatch();
          pcntl_signal(SIGALRM, $OldHandler);
          if ($oldAlarm > 0) {
             pcntl_alarm($oldAlarm);
+         }
+         if (is_array($Ready)) {
+            foreach ($Ready as $Handle) {
+               if (is_resource($Handle)) {
+                  @fclose($Handle);
+               }
+            }
          }
          if ($alarmAdded) {
             $AlarmSelector->del($Idle[0], Select::EVENT_READ);
@@ -208,7 +319,9 @@ return new Test(
             'added' => $alarmAdded,
             'signals' => $signals,
             'caught' => $caught,
-            'duration' => $duration >= 3.0 && $duration < 6.0,
+            'duration' => $forked
+               ? ($duration >= 0.05 && $duration < 4.0)
+               : ($duration >= 3.0 && $duration < 6.0),
          ])
          ->to->be([
             'added' => true,

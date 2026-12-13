@@ -7,7 +7,6 @@ use const JSON_THROW_ON_ERROR;
 use function assert;
 use function bin2hex;
 use function function_exists;
-use function hrtime;
 use function is_dir;
 use function json_encode;
 use function random_bytes;
@@ -15,11 +14,11 @@ use function rmdir;
 use function sys_get_temp_dir;
 use function time;
 use function unlink;
-use function usleep;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 use Throwable;
 
+use Bootgly\ACI\Tests\Doubles\Fake\Clock;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\API\Security\JWT\KeySet;
 use Bootgly\API\Security\JWT\Remote;
@@ -251,16 +250,18 @@ return new Test(
          try {
             $sharedURI = 'https://issuer.example/shared-cache-policy';
             $sharedCalls = 0;
+            $Clock = new Clock(time());
             $SharedA = new Remote(
                $sharedURI,
                static function () use (&$sharedCalls, $first): Response {
                   $sharedCalls++;
 
                   return new Response(200, $first['body'], [
-                     'Cache-Control: public, max-age=3',
+                     'Cache-Control: public, max-age=10',
                   ]);
                },
-               ttl: 60
+               ttl: 60,
+               Clock: $Clock
             );
             $SharedA->cache(new Vault($path));
             $Initial = $SharedA->fetch();
@@ -271,10 +272,11 @@ return new Test(
                   $sharedCalls++;
 
                   return new Response(200, $second['body'], [
-                     'Cache-Control: public, max-age=3',
+                     'Cache-Control: public, max-age=10',
                   ]);
                },
-               ttl: 60
+               ttl: 60,
+               Clock: $Clock
             );
             $SharedB->cache(new Vault($path));
             $Shared = $SharedB->fetch();
@@ -287,10 +289,7 @@ return new Test(
                && $readerDeadline === $deadline
                && $callsBefore === 1;
 
-            $waitStarted = hrtime(true);
-            while (time() < $deadline && hrtime(true) - $waitStarted < 5_000_000_000) {
-               usleep(100000);
-            }
+            $Clock->advance(11);
 
             $Refetched = $SharedB->fetch();
             $refetchedPassed = $Refetched instanceof KeySet

@@ -8,14 +8,19 @@ use function fclose;
 use function feof;
 use function fread;
 use function fwrite;
+use function max;
 use function microtime;
+use function min;
 use function ord;
 use function stream_context_create;
+use function stream_select;
 use function stream_set_blocking;
 use function stream_socket_client;
 use function strlen;
 use function substr;
 use function usleep;
+use RuntimeException;
+use Throwable;
 
 use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Modules\HTTP2\Frame;
@@ -49,7 +54,7 @@ final class Client
          stream_context_create($options)
       );
       if ($Socket === false) {
-         throw new \RuntimeException("h2 test client connect failed: $error");
+         throw new RuntimeException("h2 test client connect failed: $error");
       }
 
       stream_set_blocking($Socket, false);
@@ -109,11 +114,23 @@ final class Client
             $this->buffer .= $chunk;
             continue;
          }
-         if (@feof($this->Socket) && strlen($this->buffer) < 9) {
+         if (@feof($this->Socket)) {
             return null;
          }
 
-         usleep(10000);
+         $remaining = $deadline - microtime(true);
+         if ($remaining <= 0) {
+            return null;
+         }
+         $read = [$this->Socket];
+         $write = null;
+         $except = null;
+         $wait = min($remaining, 0.05);
+         $seconds = (int) $wait;
+         $microseconds = max(1, (int) (($wait - $seconds) * 1_000_000));
+         if (@stream_select($read, $write, $except, $seconds, $microseconds) === false) {
+            usleep(1000);
+         }
       }
    }
 
@@ -155,7 +172,19 @@ final class Client
          if (@feof($this->Socket)) {
             return true;
          }
-         usleep(10000);
+         $remaining = $deadline - microtime(true);
+         if ($remaining <= 0) {
+            break;
+         }
+         $read = [$this->Socket];
+         $write = null;
+         $except = null;
+         $wait = min($remaining, 0.05);
+         $seconds = (int) $wait;
+         $microseconds = max(1, (int) (($wait - $seconds) * 1_000_000));
+         if (@stream_select($read, $write, $except, $seconds, $microseconds) === false) {
+            usleep(1000);
+         }
       }
 
       return false;
@@ -166,7 +195,7 @@ final class Client
       try {
          @fclose($this->Socket);
       }
-      catch (\Throwable) {
+      catch (Throwable) {
          // ...
       }
    }

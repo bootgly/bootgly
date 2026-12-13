@@ -41,11 +41,12 @@ on:
 permissions:
   contents: read
 
-# ! A newer push to a pull request cancels its older run; every other run is
-#   its own group, so a push to a branch is never cancelled while pending.
+# ! A newer push to a pull request or `dev` cancels its older run; `main`,
+#   releases, schedules and manual dispatches keep their own group so they
+#   are never cancelled while pending.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/dev') }}
 
 jobs:
   # The style rules are OS- and PHP-independent (token-level checks): one job.
@@ -325,13 +326,59 @@ jobs:
 
       # # Container cells
       -
+        # ! Key each cached cell image by runner uid/gid (baked into the image),
+        #   base image reference hash, and ISO week (`%G-W%V`) so weekly updates
+        #   rotate cleanly. The weekly `schedule` run bypasses the cache on
+        #   purpose to catch upstream distro drift; untrusted fork PRs bypass it
+        #   completely so a fork cannot poison `docker load` or churn quota.
+        name: Resolve cell image cache key
+        id: cell_cache_key
+        if: matrix.kind == 'container' && github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        env:
+          CELL_BASE: ${{ matrix.image }}
+        run: |
+          echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+          echo "ug=$(id -u)-$(id -g)" >> "$GITHUB_OUTPUT"
+          echo "base=$(printf '%s' "$CELL_BASE" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      -
+        name: Cache the cell image
+        id: cell_cache
+        if: matrix.kind == 'container' && github.event_name != 'schedule' && github.event_name != 'pull_request'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/bootgly-matrix-cell.tar.zst
+          key: cell-v1-${{ matrix.os }}-${{ matrix.php }}-${{ steps.cell_cache_key.outputs.base }}-${{ steps.cell_cache_key.outputs.ug }}-${{ steps.cell_cache_key.outputs.week }}-${{ hashFiles('Dockerfile', '@/__php__/zz-bootgly.ini', '.github/scripts/cell.Dockerfile', '.github/scripts/install.sh') }}
+      -
+        # ! Internal PRs restore cached cell images read-only so PR edits to
+        #   Dockerfiles/install.sh never write ~1 GB archives into the 10 GB quota.
+        name: Restore the cell image (internal PR)
+        id: cell_cache_pr
+        if: matrix.kind == 'container' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/bootgly-matrix-cell.tar.zst
+          key: cell-v1-${{ matrix.os }}-${{ matrix.php }}-${{ steps.cell_cache_key.outputs.base }}-${{ steps.cell_cache_key.outputs.ug }}-${{ steps.cell_cache_key.outputs.week }}-${{ hashFiles('Dockerfile', '@/__php__/zz-bootgly.ini', '.github/scripts/cell.Dockerfile', '.github/scripts/install.sh') }}
+      -
         name: Build the cell image
         if: matrix.kind == 'container'
         env:
           CELL_OS: ${{ matrix.os }}
           CELL_PHP: ${{ matrix.php }}
           CELL_BASE: ${{ matrix.image }}
+          CELL_CACHE_HIT: ${{ steps.cell_cache.outputs.cache-hit || steps.cell_cache_pr.outputs.cache-hit }}
+          CELL_CACHE_ARCHIVE: ${{ runner.temp }}/bootgly-matrix-cell.tar.zst
+          CELL_CACHE_SAVE: ${{ github.event_name != 'schedule' && github.event_name != 'pull_request' }}
         run: |
+          # ? Reuse the cached cell image when present and valid — skips both
+          #   upstream registry pulls (rate-limit risk) and distro provisioning.
+          if [ "${CELL_CACHE_HIT:-}" = true ] && [ -s "$CELL_CACHE_ARCHIVE" ] && command -v zstd >/dev/null 2>&1; then
+            if zstd -dc "$CELL_CACHE_ARCHIVE" | docker load && docker image inspect bootgly-matrix-cell >/dev/null 2>&1; then
+              echo "Loaded cached cell image: bootgly-matrix-cell"
+              exit 0
+            fi
+            echo "::warning::Cached cell image failed to load; rebuilding from scratch."
+            rm -f "$CELL_CACHE_ARCHIVE"
+          fi
           # ! Public registries throttle the runners' shared addresses (ECR
           #   answered 429 to every cell, for minutes): pull each base with a
           #   growing, jittered pause, falling back to Google's and Docker's
@@ -382,6 +429,9 @@ jobs:
             --build-arg CI_UID="$(id -u)" \
             --build-arg CI_GID="$(id -g)" \
             --tag bootgly-matrix-cell .github/scripts
+          if [ "$CELL_CACHE_SAVE" = true ] && [ "${CELL_CACHE_HIT:-}" != true ] && command -v zstd >/dev/null 2>&1; then
+            docker save bootgly-matrix-cell | zstd -T0 -3 -q -o "$CELL_CACHE_ARCHIVE" || rm -f "$CELL_CACHE_ARCHIVE"
+          fi
       -
         name: Run Bootgly Test command
         if: matrix.kind == 'container'

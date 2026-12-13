@@ -62,6 +62,7 @@ use function fread;
 use function fstat;
 use function function_exists;
 use function fwrite;
+use function getenv;
 use function glob;
 use function hash;
 use function hash_equals;
@@ -73,8 +74,10 @@ use function is_a;
 use function is_array;
 use function is_dir;
 use function is_file;
+use function is_finite;
 use function is_int;
 use function is_link;
+use function is_numeric;
 use function is_resource;
 use function is_string;
 use function json_decode;
@@ -83,6 +86,7 @@ use function lchown;
 use function lstat;
 use function max;
 use function microtime;
+use function min;
 use function mkdir;
 use function opcache_invalidate;
 use function pcntl_alarm;
@@ -104,6 +108,7 @@ use function posix_getuid;
 use function posix_kill;
 use function preg_match;
 use function preg_split;
+use function round;
 use function rtrim;
 use function scandir;
 use function spl_object_id;
@@ -3899,7 +3904,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $Suite->separate($Suite->name);
 
             // @ Reconnection closure (for tests that close the connection)
-            $reconnect = static function () use ($TCP_Client_CLI, &$Socket): void {
+            $closing = false;
+            $reconnect = static function () use ($TCP_Client_CLI, &$Socket, &$closing): void {
+               $closing = false;
                $context = stream_context_create([
                   'socket' => ['tcp_nodelay' => true]
                ]);
@@ -3914,6 +3921,50 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                   stream_set_blocking($newSocket, false);
                   $Socket = $newSocket;
                }
+            };
+            // @ Detect whether a response will leave the server-side socket
+            //   closed or lingering: `Connection: close` in the header block,
+            //   bare 4xx/5xx parser rejections (`reject()` omits `Connection:
+            //   close` and calls `linger()`), HTTP/1.0 without keep-alive, or
+            //   an empty answer.
+            $willClose = static function (string $response): bool {
+               if ($response === '') {
+                  return true;
+               }
+               // ? Skip leading 1xx interim blocks (100 Continue, 103 Early Hints)
+               //   so the final response header block decides connection persistence.
+               $offset = 0;
+               while (true) {
+                  $headerEnd = strpos($response, "\r\n\r\n", $offset);
+                  $head = $headerEnd === false
+                     ? substr($response, $offset)
+                     : substr($response, $offset, $headerEnd + 2 - $offset);
+                  if ($headerEnd === false || preg_match('/^HTTP\/\d\.\d 1\d\d\b/', $head) !== 1) {
+                     break;
+                  }
+                  $next = $headerEnd + 4;
+                  if ($next >= strlen($response) || str_starts_with(substr($response, $next, 5), 'HTTP/') === false) {
+                     break;
+                  }
+                  $offset = $next;
+               }
+               if (preg_match('/\r\nConnection:[^\r\n]*\bclose\b/i', $head) === 1) {
+                  return true;
+               }
+               if (
+                  preg_match('/^HTTP\/\d\.\d [45]\d\d\b/', $head) === 1
+                  && preg_match('/\r\n(?:Content-Length|Transfer-Encoding):/i', $head) !== 1
+               ) {
+                  return true;
+               }
+               if (
+                  str_starts_with($head, 'HTTP/1.0 ')
+                  && preg_match('/\r\nConnection:[^\r\n]*\bkeep-alive\b/i', $head) !== 1
+               ) {
+                  return true;
+               }
+
+               return false;
             };
 
             // @ Inject `X-Bootgly-Test: N` into the first HTTP request of a
@@ -3937,12 +3988,26 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                   . "X-Bootgly-Test: {$testIndex}\r\n"
                   . substr($bytes, $EOL + 2);
             };
+            // ! Optional per-read timeout override for harness self-tests (default: 2 s)
+            $readTimeout = 2;
+            $configured = getenv('BOOTGLY_TEST_HARNESS_TIMEOUT');
+            if ($configured !== false && is_numeric($configured)) {
+               $parsed = (float) $configured;
+               if (is_finite($parsed) && $parsed > 0) {
+                  $readTimeout = $parsed;
+               }
+            }
+            $probeTimeout = min(2.0, max(0.2, (float) $readTimeout));
+            $probeTotalUs = (int) round($probeTimeout * 1_000_000);
+            $probeSeconds = intdiv($probeTotalUs, 1_000_000);
+            $probeMicroseconds = $probeTotalUs % 1_000_000;
+
             // @ Complete a response whose body exceeded one socket read: when
             //   the headers advertise a Content-Length bigger than the bytes
             //   already received, keep reading exactly the missing remainder
             //   (large bodies — e.g. the built-in debug page — span several
             //   TCP reads).
-            $completeBody = static function (string $input, string $request = '') use ($Connection, &$Socket): string {
+            $completeBody = static function (string $input, string $request = '') use ($Connection, &$Socket, $readTimeout): string {
                // ? HEAD responses carry Content-Length without a body (RFC 9110 §9.3.2)
                if (strncmp($request, 'HEAD ', 5) === 0) {
                   return $input;
@@ -3966,8 +4031,14 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                }
 
                // @ Read exactly the missing remainder
-               if ($Connection->reading($Socket, $missing, 2)) {
+               if ($Connection->reading($Socket, $missing, $readTimeout)) {
                   $input .= $Connection->input;
+               }
+               else {
+                  // ! A premature EOF mid-body leaves `$Connection->expired`
+                  //   false after `Packages::receive()` breaks on `@feof()`:
+                  //   flag it so a truncated response never passes as complete.
+                  $Connection->expired = true;
                }
 
                return $input;
@@ -4002,12 +4073,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $unresponsive = "the server stopped answering ({$limit} consecutive timeouts and an unanswered liveness probe): the run stops here";
             // @ Probe liveness with a request the parser rejects before any
             //   handler runs — no spec state is touched
-            $alive = static function () use ($TCP_Client_CLI): bool {
-               $Probe = @stream_socket_client("tcp://{$TCP_Client_CLI->host}:{$TCP_Client_CLI->port}", $errno, $error, 2);
+            $alive = static function () use ($TCP_Client_CLI, $probeTimeout, $probeSeconds, $probeMicroseconds): bool {
+               $Probe = @stream_socket_client("tcp://{$TCP_Client_CLI->host}:{$TCP_Client_CLI->port}", $errno, $error, $probeTimeout);
                if ($Probe === false) {
                   return false;
                }
-               stream_set_timeout($Probe, 2);
+               stream_set_timeout($Probe, $probeSeconds, $probeMicroseconds);
                @fwrite($Probe, "BOOTGLY-PROBE\r\n\r\n");
                $answer = @fread($Probe, 16);
                @fclose($Probe);
@@ -4023,13 +4094,22 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                $Connection->input = '';
 
                // @ Detect dead/stale connection from previous test's reject/close
-               $r = [$Socket]; $w = [];
-               $ready = Selector::poll($r, $w, 0, 10000);
-               if (@feof($Socket) || (is_int($ready) && $ready > 0)) {
-                  // @@ Drain stale data from socket buffer
-                  while (@fread($Socket, 65535) !== '' && !@feof($Socket)) {}
-                  // @ Reconnect with fresh socket
+               //   without burning a 10ms wait per healthy case: reconnect upfront
+               //   when the previous response signalled close/reject, and do a
+               //   non-blocking poll otherwise (a late EOF is caught at once by
+               //   `Packages::receive()` and retried below).
+               if ($closing) {
                   $reconnect();
+               }
+               else {
+                  $r = [$Socket]; $w = [];
+                  $ready = Selector::poll($r, $w, 0, 0);
+                  if (@feof($Socket) || (is_int($ready) && $ready > 0)) {
+                     // @@ Drain stale data from socket buffer
+                     while (@fread($Socket, 65535) !== '' && !@feof($Socket)) {}
+                     // @ Reconnect with fresh socket
+                     $reconnect();
+                  }
                }
 
                /** @var Test|null $test */
@@ -4087,6 +4167,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                      // @ Inject handler-dispatch header (index-based).
                      $requestData = $injectTestIndex($requestData, $specIndex + $reqIndex);
                      $requestLength = strlen($requestData);
+                     if ($reqIndex > 0 && $closing) {
+                        $reconnect();
+                     }
                      // @ Send Request to Server
                      $Connection->output = $requestData;
                      if ( ! $Connection->writing($Socket, $requestLength) ) { // @phpstan-ignore booleanNot.alwaysTrue
@@ -4099,7 +4182,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                         }
                      }
                      // ? Response
-                     $timeout = 2;
+                     $timeout = $readTimeout;
                      $input = '';
                      // @ Get Response from Server
                      if ( $Connection->reading($Socket, $responseLength, $timeout) ) {
@@ -4130,7 +4213,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                         $expired = true;
                         break;
                      }
+                     if ($input === '' && $Connection->Connection->peerEOF) { // @phpstan-ignore identical.alwaysTrue, booleanAnd.rightAlwaysFalse
+                        $failure = "request #{$ordinal}: the connection closed before a response after a reconnect";
+                        break;
+                     }
 
+                     $closing = $willClose($input);
                      $responses[] = $input;
                   }
 
@@ -4220,6 +4308,15 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
                // @ Generator: yield chunks with delay for server event loop
                if ($requestResult instanceof Generator) {
+                  // ! Generator chunks cannot be rewound for a peerEOF retry:
+                  //   give a lingering server FIN a 5ms window to surface on the
+                  //   rare chunked cases so chunk #1 never writes to a closing peer.
+                  $r = [$Socket]; $w = [];
+                  $ready = Selector::poll($r, $w, 0, 5000);
+                  if (@feof($Socket) || (is_int($ready) && $ready > 0)) {
+                     while (@fread($Socket, 65535) !== '' && !@feof($Socket)) {}
+                     $reconnect();
+                  }
                   $injected = false;
                   $failure = null;
                   $unreachable = false;
@@ -4260,11 +4357,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                   }
 
                   // ? Response
-                  $timeout = 2;
+                  $timeout = $readTimeout;
                   $input = '';
                   if ( $Connection->reading($Socket, $responseLength, $timeout) ) {
                      $input = $completeBody($Connection->input);
                   }
+                  $closing = $willClose($input);
 
                   // @ Execute Test
                   $Test->test($input);
@@ -4322,7 +4420,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                   }
                }
                // ? Response
-               $timeout = 2;
+               $timeout = $readTimeout;
                $input = '';
                // @ Get Response from Server
                if ( $Connection->reading($Socket, $responseLength, $timeout) ) {
@@ -4345,6 +4443,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                }
 
                // @ Execute Test
+               $closing = $willClose($input);
                $Test->test($input);
                /** @var bool $expired PHPStan keeps the per-case reset across `reading()` */
                $expired = $Connection->expired;
