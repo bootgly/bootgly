@@ -537,12 +537,6 @@ class Connections implements WPI\Connections, Acceptor
       $id = spl_object_id($Connection);
       if ($linger) {
          unset(self::$Draining[$id], self::$drainingMeta[$id]);
-         if (
-            self::$overflowTimer > 0
-            && (self::$Draining === [] || (count(self::$Draining) + count(self::$SlowLingering)) <= self::DRAINING_CAP)
-         ) {
-            self::unarm();
-         }
          if ($slow) {
             self::$SlowLingering[$id] = $Connection;
             // @ Cap concurrent unacked slow-lingering sockets even when
@@ -594,6 +588,15 @@ class Connections implements WPI\Connections, Acceptor
          }
          else {
             self::$Lingering[$id] = $Connection;
+         }
+         if (
+            self::$Draining !== []
+            && (count(self::$Draining) + count(self::$SlowLingering)) > self::DRAINING_CAP
+         ) {
+            self::schedule((int) hrtime(true));
+         }
+         else if (self::$overflowTimer > 0) {
+            self::unarm();
          }
          return;
       }
@@ -666,22 +669,37 @@ class Connections implements WPI\Connections, Acceptor
          }
       };
       try {
-         $id = $Loop->defer($nowNS + self::DRAINING_OVERFLOW_GRACE_NS, static function () use ($Sentinel): void {
+         $id = $Loop->defer($nowNS + self::DRAINING_OVERFLOW_GRACE_NS, static function () use ($Sentinel, $token): void {
             $Sentinel->disarm();
+            if (self::$overflowToken !== $token) {
+               return;
+            }
             self::drain();
          });
       }
       catch (Throwable) {
          $Sentinel->disarm();
+         if (self::$overflowToken === $token) {
+            self::$overflowToken++;
+         }
 
          return;
       }
-      if ($id > 0) {
+      if ($id > 0 && self::$overflowToken === $token) {
          self::$overflowTimer = $id;
          self::$OverflowLoop = $Loop;
       }
       else {
          $Sentinel->disarm();
+         if (self::$overflowToken === $token) {
+            self::$overflowToken++;
+         }
+         if ($id > 0) {
+            try {
+               $Loop->cancel($id);
+            }
+            catch (Throwable) {}
+         }
       }
    }
    /**
@@ -1440,7 +1458,7 @@ class Connections implements WPI\Connections, Acceptor
          $Examine = self::$DrainProbe;
          $Sever = self::$Sever;
          $nowNS = (int) hrtime(true);
-         $stallSeconds = (self::$pressured || count(self::$Draining) > self::DRAINING_HIGH_WATER)
+         $stallSeconds = (self::$pressured || (count(self::$Draining) + count(self::$SlowLingering)) > self::DRAINING_HIGH_WATER)
             ? self::RECLAIM_MIN_AGE
             : max(self::RECLAIM_MIN_AGE, Server::$maxWriteWallTime);
 

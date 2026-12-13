@@ -18,7 +18,10 @@ use const STREAM_PF_UNIX;
 use const STREAM_SERVER_BIND;
 use const STREAM_SERVER_LISTEN;
 use const STREAM_SOCK_STREAM;
+use function array_key_first;
+use function array_key_last;
 use function class_exists;
+use function count;
 use function fclose;
 use function fread;
 use function fwrite;
@@ -38,6 +41,7 @@ use function stream_socket_get_name;
 use function stream_socket_pair;
 use function stream_socket_server;
 use function usleep;
+use Closure;
 use Fiber;
 use ReflectionProperty;
 use RuntimeException;
@@ -92,7 +96,7 @@ return new Test(
          'Connections', 'Supervised', 'Sweeper', 'sweep', 'Lingering',
          'SlowLingering', 'Carrying', 'Writing', 'Draining', 'drainingMeta',
          'pressured', 'memoryPressured', 'drainingPressured', 'drainingEvictions',
-         'lastDrainProbeNS', 'overflowTimer', 'OverflowLoop',
+         'lastDrainProbeNS', 'overflowTimer', 'overflowToken', 'OverflowLoop',
          'overloaded', 'overloadSeconds', 'lastOverloadNS',
          'accepted', 'closed', 'refused', 'errors',
       ];
@@ -199,9 +203,8 @@ return new Test(
             ->to->be([true, true, true])
             ->assert();
 
-         // @@ 2) Slow >256 wave: mid-wave timer, unread probe survives 2 consecutive 64-connect sibling bursts (FRESH_CAP=256 + tail rotation) & completes 3 flights (FRESH_BUDGET=3, 4th flight exhausted),
-         //       deleted mid-wave socket skipped (index 40 < 96), del() removes from $fresh, $wasRead===false keeps re-added socket out of $fresh, $overloadNS > 0 (Test Proof #2, Security #1)
-         $l3Ctx = stream_context_create(['socket' => ['backlog' => 128]]);
+         // @@ 2) Slow >256 wave: mid-wave timer, unread probe survives 2x64 sibling bursts (129 > old FRESH_CAP=128) BEFORE flight 1 + 2 more bursts across flights 1-2 (256+ total, kills missing tail rotation!) & completes 3 flights (FRESH_BUDGET=3, 4th exhausted) (Test Proof #1/#2, Security #1)
+         $l3Ctx = stream_context_create(['socket' => ['backlog' => 256]]);
          $L3 = stream_socket_server('tcp://127.0.0.1:0', $e4, $s4, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $l3Ctx);
          $L4 = stream_socket_server('tcp://127.0.0.1:0', $e5, $s5, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
          stream_set_blocking($L3, false);
@@ -216,10 +219,12 @@ return new Test(
             'timerFiredAt' => -1,
             'probeAcceptedAt' => -1,
             'probeFd' => 0,
+            'probeRotatedOffHead' => false,
             'probeReads' => 0,
             'probeRead3At' => -1,
             'probeEvictedAfter3' => false,
             'probeCli' => null,
+            'burstClis' => [],
             'l3Accepted' => 0,
             'victimHits' => 0,
             'victimPair' => null,
@@ -245,6 +250,9 @@ return new Test(
                if ($data !== '') {
                   $this->State->probeReads++;
                   if ($this->State->probeReads === 1 && is_resource($this->State->probeCli)) {
+                     $freshNow = $this->FreshProp->getValue($this->State->Poll);
+                     $this->State->probeRotatedOffHead = array_key_first($freshNow) !== $this->State->probeFd
+                        && array_key_last($freshNow) === $this->State->probeFd;
                      // Send 2nd flight (e.g. TLS Finished) -> must dispatch mid-wave via FRESH_BUDGET = 3!
                      @fwrite($this->State->probeCli, 'flight2');
                   }
@@ -396,6 +404,7 @@ return new Test(
                      );
                      if (is_resource($Burst)) {
                         stream_set_blocking($Burst, false);
+                        $this->State->burstClis[] = $Burst;
                         $this->cleanup[] = $Burst;
                      }
                   }
@@ -427,10 +436,7 @@ return new Test(
                   }
                }
                if ($this->State->floodCount === 36) {
-                  // Write flight 1 after Burst #1 AND fire Burst #2 (64 more connects -> total 128 accepts > old FRESH_CAP=128!)
-                  if (is_resource($this->State->probeCli)) {
-                     @fwrite($this->State->probeCli, 'flight1');
-                  }
+                  // Burst #2: 64 more connects BEFORE flight1 -> hit 48 puts 129 entries in $fresh while probe is STILL unread at index 0 (kills FRESH_CAP=128!)
                   for ($k = 0; $k < 64; $k++) {
                      $Burst2 = @stream_socket_client(
                         "tcp://{$this->addr3}",
@@ -441,11 +447,49 @@ return new Test(
                      );
                      if (is_resource($Burst2)) {
                         stream_set_blocking($Burst2, false);
+                        $this->State->burstClis[] = $Burst2;
                         $this->cleanup[] = $Burst2;
                      }
                   }
                }
-               if ($this->State->floodCount >= 112) {
+               if ($this->State->floodCount === 52) {
+                  // Keep Burst #1/#2 client FDs open & SILENT (no TCP FINs -> burst sockets stay unprogressed in $fresh!)
+                  // NOW write flight 1 (dispatched at hit 64 -> rotates probe to tail!) + Burst #3 (64 connects)
+                  if (is_resource($this->State->probeCli)) {
+                     @fwrite($this->State->probeCli, 'flight1');
+                  }
+                  for ($k = 0; $k < 64; $k++) {
+                     $Burst3 = @stream_socket_client(
+                        "tcp://{$this->addr3}",
+                        $e,
+                        $s,
+                        1.0,
+                        STREAM_CLIENT_CONNECT | STREAM_CLIENT_ASYNC_CONNECT
+                     );
+                     if (is_resource($Burst3)) {
+                        stream_set_blocking($Burst3, false);
+                        $this->State->burstClis[] = $Burst3;
+                        $this->cleanup[] = $Burst3;
+                     }
+                  }
+               }
+               if ($this->State->floodCount === 68) {
+                  // Keep Burst #3 client FDs open & SILENT while adding Burst #4 (256 silent sibling accepts -> proves Step 3 tail rotation!)
+                  for ($k = 0; $k < 64; $k++) {
+                     $Burst4 = @stream_socket_client(
+                        "tcp://{$this->addr3}",
+                        $e,
+                        $s,
+                        1.0,
+                        STREAM_CLIENT_CONNECT | STREAM_CLIENT_ASYNC_CONNECT
+                     );
+                     if (is_resource($Burst4)) {
+                        stream_set_blocking($Burst4, false);
+                        $this->cleanup[] = $Burst4;
+                     }
+                  }
+               }
+               if ($this->State->floodCount >= 144) {
                   $this->Poll->loop = false;
                }
 
@@ -459,12 +503,14 @@ return new Test(
             stream_set_blocking($pair[1], false);
             fwrite($pair[1], 'f');
             $cleanup[] = $pair[0];
-            $cleanup[] = $pair[1];
             if ($i === 40) {
+               $cleanup[] = $pair[1];
                $state->victimPair = $pair;
                $Poll2->add($pair[0], Poll::EVENT_READ, $VictimPkg);
             }
             else {
+               // Close write end immediately to reclaim 264 FDs so all 256 TCP burst client FDs stay open & silent under ulimit -n=1024!
+               @fclose($pair[1]);
                if ($i === 200) {
                   $state->existingPair = $pair;
                }
@@ -492,6 +538,7 @@ return new Test(
                'timerAt' => $state->timerFiredAt,
                'accAt' => $state->probeAcceptedAt,
                'l3Acc' => $state->l3Accepted,
+               'rotated' => $state->probeRotatedOffHead,
                'reads' => $state->probeReads,
                'read3At' => $state->probeRead3At,
                'evictedAfter3' => $state->probeEvictedAfter3,
@@ -504,15 +551,16 @@ return new Test(
             ->expect([
                $state->timerFiredAt > 0 && $state->timerFiredAt < 64,
                $state->probeAcceptedAt > 0 && $state->probeAcceptedAt < 32,
-               $state->l3Accepted >= 120,
-               $state->probeReads === 3 && $state->probeRead3At > 36 && $state->probeRead3At < 112 && $state->probeEvictedAfter3,
+               $state->l3Accepted >= 240,
+               $state->probeRotatedOffHead,
+               $state->probeReads === 3 && $state->probeRead3At > 52 && $state->probeRead3At < 144 && $state->probeEvictedAfter3,
                $state->victimHits === 0,
                $state->delRemovedFresh,
                $state->readdNotInFresh,
                $overloadAfterOverrun > 0,
                $overloadAfterDestroy === 0,
             ])
-            ->to->be([true, true, true, true, true, true, true, true, true])
+            ->to->be([true, true, true, true, true, true, true, true, true, true])
             ->assert();
 
          // @@ 3a-1) Single BLOCKING listener hoisted & FULL 261-entry wave completes with NO freeze (Test Proof #1)
@@ -804,6 +852,529 @@ return new Test(
          $flush();
          $step4Revalidated = $sibStep3Ran && $sibAccepted === 0;
 
+         // @@ 3a-2c) Step 3 SLICE_NS cap (every-dispatch check) + closed sibling fresh socket guard (Correctness #2, Security #2, Test Proof #1)
+         $LSlice = stream_socket_server('tcp://127.0.0.1:0', $esl, $ssl, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
+         stream_set_blocking($LSlice, false);
+         $cleanup[] = $LSlice;
+         $addrSl = stream_socket_get_name($LSlice, false);
+         $slState = (object) ['hits' => 0, 'slowDispatches' => 0, 'closedTargetHits' => 0, 'acceptedInSameSlice' => false, 'closedTarget' => null, 'Poll' => null];
+         $ConnsSl = new class ($slState, $cleanup) extends Connections implements Acceptor {
+            // * Data
+            private object $State;
+            /** @var array<int,resource> */
+            private array $cleanup;
+            /** @param array<int,resource> $cleanup */
+            public function __construct (object $State, array &$cleanup)
+            {
+               $this->State = $State;
+               $this->cleanup = &$cleanup;
+            }
+            public function receive (mixed $Socket, int $share = 1, int $remaining = 1, array $batch = []): bool
+            {
+               $c = @stream_socket_accept($Socket, 0);
+               if (is_resource($c)) {
+                  $this->cleanup[] = $c;
+                  // Step 4 ran right after Step 3 visited & skipped closedTarget (#1) and broke early (< 5 slow sockets dispatched)
+                  if ($this->State->slowDispatches >= 2 && $this->State->slowDispatches < 5) {
+                     $this->State->acceptedInSameSlice = true;
+                  }
+               }
+
+               return true;
+            }
+         };
+         $PollSl = new Poll($ConnsSl);
+         $Polls[] = $PollSl;
+         $slState->Poll = $PollSl;
+         $PollSl->add($LSlice, Poll::EVENT_CONNECT, $ConnsSl);
+         $SlClosedPkg = new class ($slState) extends Packages {
+            // * Data
+            private object $State;
+            public function __construct (object $State)
+            {
+               $this->State = $State;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               $this->State->closedTargetHits++;
+
+               return true;
+            }
+         };
+         $SlSlowPkg = new class ($slState) extends Packages {
+            // * Data
+            private object $State;
+            public function __construct (object $State)
+            {
+               $this->State = $State;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               $this->State->slowDispatches++;
+               if ($this->State->slowDispatches === 1 && is_resource($this->State->closedTarget)) {
+                  // Close sibling fresh socket #2 directly without del() -> Step 3 MUST skip it!
+                  @fclose($this->State->closedTarget);
+               }
+               // 6 ms each -> 1 dispatch (6 ms) < SLICE_NS (15 ms), so closedTarget (#1) is visited & skipped;
+               // 3 dispatches (18 ms) >= SLICE_NS -> Step 3 breaks before remaining slow sockets (#4/#5)!
+               usleep(6_000);
+
+               return true;
+            }
+         };
+         $SlFloodPkg = new class ($slState, $addrSl, $SlSlowPkg, $SlClosedPkg, $cleanup) extends Packages {
+            // * Data
+            private object $State;
+            private string $addrSl;
+            private Packages $SlowPkg;
+            private Packages $ClosedPkg;
+            /** @var array<int,resource> */
+            private array $cleanup;
+            /** @param array<int,resource> $cleanup */
+            public function __construct (object $State, string $addrSl, Packages $SlowPkg, Packages $ClosedPkg, array &$cleanup)
+            {
+               $this->State = $State;
+               $this->addrSl = $addrSl;
+               $this->SlowPkg = $SlowPkg;
+               $this->ClosedPkg = $ClosedPkg;
+               $this->cleanup = &$cleanup;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               $h = ++$this->State->hits;
+               usleep(1_200);
+               if ($h === 2) {
+                  // Add 6 fresh sockets: #0 slow (closes #1), #1 closed target, #2..#5 slow
+                  for ($j = 0; $j < 6; $j++) {
+                     $fp = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+                     stream_set_blocking($fp[0], false);
+                     stream_set_blocking($fp[1], false);
+                     fwrite($fp[1], 'q');
+                     $this->cleanup[] = $fp[0];
+                     $this->cleanup[] = $fp[1];
+                     if ($j === 1) {
+                        $this->State->closedTarget = $fp[0];
+                        $this->State->Poll->add($fp[0], Poll::EVENT_READ, $this->ClosedPkg);
+                     }
+                     else {
+                        $this->State->Poll->add($fp[0], Poll::EVENT_READ, $this->SlowPkg);
+                     }
+                  }
+                  $c = @stream_socket_client("tcp://{$this->addrSl}", $e, $s, 1.0, STREAM_CLIENT_CONNECT);
+                  if (is_resource($c)) {
+                     $this->cleanup[] = $c;
+                  }
+               }
+               if ($h >= 24) {
+                  $this->State->Poll->loop = false;
+               }
+
+               return true;
+            }
+         };
+         for ($i = 0; $i < 260; $i++) {
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($pair[0], false);
+            stream_set_blocking($pair[1], false);
+            fwrite($pair[1], 'z');
+            $cleanup[] = $pair[0];
+            $cleanup[] = $pair[1];
+            $PollSl->add($pair[0], Poll::EVENT_READ, $SlFloodPkg);
+         }
+         $PollSl->defer(microtime(true) + 5.0, static function () use ($PollSl): void {
+            $PollSl->loop = false;
+         });
+         $PollSl->loop();
+         $PollSl->destroy();
+         $flush();
+         $step3BoundedAndSafe = $slState->closedTargetHits === 0 && $slState->acceptedInSameSlice;
+
+         // @@ 3a-2d) Poll::track() oldest-half bound + fallback survival + live $freshPending protection & non-blocking admission (R5 Security #1/#2, Correctness #1, TP #4/#5)
+         $FreshPendingProp = new ReflectionProperty(Poll::class, 'freshPending');
+         $TrackFresh = Closure::bind(
+            static function (Poll $Target, int $id): void {
+               $Target->track($id);
+            },
+            null,
+            Poll::class
+         );
+         $ConnsTrk = new class extends Connections {
+            public function __construct () {}
+         };
+         $PollTrk = new Poll($ConnsTrk);
+         $Polls[] = $PollTrk;
+
+         // (i) 255 progressed (budget=2) entries + 1 brand-new probe (budget=3) at index 255:
+         //     new accepts MUST evict oldest entry (1000..1010) via oldest-half fallback, NEVER index 255!
+         $seedOldHalf = [];
+         for ($k = 0; $k < 255; $k++) {
+            $seedOldHalf[1000 + $k] = 2;
+         }
+         $seedOldHalf[2000] = 3;
+         $FreshProp->setValue($PollTrk, $seedOldHalf);
+         $FreshPendingProp->setValue($PollTrk, []);
+         $TrackFresh($PollTrk, 3000);
+         $after1 = $FreshProp->getValue($PollTrk);
+         $oldHalfFirstOk = count($after1) === 256
+            && isSet($after1[2000]) === true
+            && isSet($after1[1000]) === false
+            && isSet($after1[3000]) === true;
+         for ($k = 1; $k <= 10; $k++) {
+            $TrackFresh($PollTrk, 3000 + $k);
+         }
+         $after11 = $FreshProp->getValue($PollTrk);
+         $oldHalfBurstOk = count($after11) === 256
+            && isSet($after11[2000]) === true
+            && isSet($after11[1010]) === false;
+
+         // (ii) All 256 entries have budget < 3 with rotated probe (5000) at index 255: fallback evicts oldest (4000) and spares 5000!
+         $seedAllProg = [];
+         for ($k = 0; $k < 255; $k++) {
+            $seedAllProg[4000 + $k] = 2;
+         }
+         $seedAllProg[5000] = 2;
+         $FreshProp->setValue($PollTrk, $seedAllProg);
+         $FreshPendingProp->setValue($PollTrk, []);
+         $TrackFresh($PollTrk, 6000);
+         $afterProg = $FreshProp->getValue($PollTrk);
+         $allProgFallbackOk = count($afterProg) === 256
+            && isSet($afterProg[5000]) === true
+            && isSet($afterProg[4000]) === false
+            && isSet($afterProg[6000]) === true;
+
+         // (iii) Oldest 128 entries are ALL in $freshPending, 128..254 have budget=2, index 255 has budget=3 (8000):
+         //       MUST skip 7000..7127, evict oldest non-pending (7128), and NEVER evict brand-new tail probe 8000!
+         $seedPendHalf = [];
+         $pendHalfMap = [];
+         for ($k = 0; $k < 128; $k++) {
+            $seedPendHalf[7000 + $k] = 3;
+            $pendHalfMap[7000 + $k] = true;
+         }
+         for ($k = 128; $k < 255; $k++) {
+            $seedPendHalf[7000 + $k] = 2;
+         }
+         $seedPendHalf[8000] = 3;
+         $FreshProp->setValue($PollTrk, $seedPendHalf);
+         $FreshPendingProp->setValue($PollTrk, $pendHalfMap);
+         $TrackFresh($PollTrk, 9000);
+         $afterPendHalf = $FreshProp->getValue($PollTrk);
+         $pendHalfSafeOk = count($afterPendHalf) === 256
+            && isSet($afterPendHalf[7000]) === true
+            && isSet($afterPendHalf[7127]) === true
+            && isSet($afterPendHalf[7128]) === false
+            && isSet($afterPendHalf[8000]) === true
+            && isSet($afterPendHalf[9000]) === true;
+         $PollTrk->destroy();
+         $freshTrackBoundedOk = $oldHalfFirstOk && $oldHalfBurstOk && $allProgFallbackOk && $pendHalfSafeOk;
+
+         // (iv-a) Live Step 3 SLICE_NS overrun protects unserviced ready probe at index 0 across Step 4 burst and runs it next slice!
+         $LP1 = stream_socket_server('tcp://127.0.0.1:0', $ep1, $sp1, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
+         stream_set_blocking($LP1, false);
+         $cleanup[] = $LP1;
+         $addrP1 = stream_socket_get_name($LP1, false);
+         $p1State = (object) [
+            'hits' => 0,
+            'pendingFd' => 0,
+            'burstAccepted' => 0,
+            'pendingSurvivedStep4' => false,
+            'pendingProbeRan' => 0,
+            'Poll' => null,
+         ];
+         $P1DummyPkg = new class extends Packages {
+            public function __construct () {}
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+
+               return true;
+            }
+         };
+         $ConnsP1 = new class ($p1State, $P1DummyPkg, $FreshProp, $cleanup) extends Connections implements Acceptor {
+            // * Data
+            private object $State;
+            private Packages $DummyPkg;
+            private ReflectionProperty $FreshProp;
+            /** @var array<int,resource> */
+            private array $cleanup;
+            /** @param array<int,resource> $cleanup */
+            public function __construct (object $State, Packages $DummyPkg, ReflectionProperty $FreshProp, array &$cleanup)
+            {
+               $this->State = $State;
+               $this->DummyPkg = $DummyPkg;
+               $this->FreshProp = $FreshProp;
+               $this->cleanup = &$cleanup;
+            }
+            public function receive (mixed $Socket, int $share = 1, int $remaining = 1, array $batch = []): bool
+            {
+               for ($k = 0; $k < 16; $k++) {
+                  $c = @stream_socket_accept($Socket, 0);
+                  if (is_resource($c) === false) {
+                     break;
+                  }
+                  stream_set_blocking($c, false);
+                  $this->cleanup[] = $c;
+                  $this->State->burstAccepted++;
+                  $this->State->Poll->add($c, Poll::EVENT_READ, $this->DummyPkg);
+               }
+               if ($this->State->pendingFd > 0) {
+                  $this->State->pendingSurvivedStep4 = isSet($this->FreshProp->getValue($this->State->Poll)[$this->State->pendingFd]);
+               }
+
+               return true;
+            }
+         };
+         $PollP1 = new Poll($ConnsP1);
+         $Polls[] = $PollP1;
+         $p1State->Poll = $PollP1;
+         $PollP1->add($LP1, Poll::EVENT_CONNECT, $ConnsP1);
+         $P1SlowPkg = new class extends Packages {
+            public function __construct () {}
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               usleep(16_000); // > SLICE_NS (15 ms) -> Step 3 breaks leaving slot 1 in $freshPending!
+
+               return true;
+            }
+         };
+         $P1PendingPkg = new class ($p1State) extends Packages {
+            // * Data
+            private object $State;
+            public function __construct (object $State)
+            {
+               $this->State = $State;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               $this->State->pendingProbeRan++;
+
+               return true;
+            }
+         };
+         $P1FloodPkg = new class ($p1State, $addrP1, $P1SlowPkg, $P1PendingPkg, $P1DummyPkg, $cleanup) extends Packages {
+            // * Data
+            private object $State;
+            private string $addr;
+            private Packages $SlowPkg;
+            private Packages $PendingPkg;
+            private Packages $DummyPkg;
+            /** @var array<int,resource> */
+            private array $cleanup;
+            /** @param array<int,resource> $cleanup */
+            public function __construct (
+               object $State,
+               string $addr,
+               Packages $SlowPkg,
+               Packages $PendingPkg,
+               Packages $DummyPkg,
+               array &$cleanup
+            )
+            {
+               $this->State = $State;
+               $this->addr = $addr;
+               $this->SlowPkg = $SlowPkg;
+               $this->PendingPkg = $PendingPkg;
+               $this->DummyPkg = $DummyPkg;
+               $this->cleanup = &$cleanup;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               $h = ++$this->State->hits;
+               usleep(1_200);
+               if ($h === 2) {
+                  // Slot 0: slow ready socket; Slot 1: ready probe (moves to index 0 when slot 0 rotates!); Slots 2..255: 254 silent sockets
+                  $spSlow = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+                  stream_set_blocking($spSlow[0], false);
+                  stream_set_blocking($spSlow[1], false);
+                  fwrite($spSlow[1], 's');
+                  $this->cleanup[] = $spSlow[0];
+                  $this->cleanup[] = $spSlow[1];
+                  $this->State->Poll->add($spSlow[0], Poll::EVENT_READ, $this->SlowPkg);
+
+                  $spPend = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+                  stream_set_blocking($spPend[0], false);
+                  stream_set_blocking($spPend[1], false);
+                  fwrite($spPend[1], 'p');
+                  $this->cleanup[] = $spPend[0];
+                  $this->cleanup[] = $spPend[1];
+                  $this->State->pendingFd = (int) $spPend[0];
+                  $this->State->Poll->add($spPend[0], Poll::EVENT_READ, $this->PendingPkg);
+
+                  for ($j = 0; $j < 254; $j++) {
+                     $spSil = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+                     stream_set_blocking($spSil[0], false);
+                     stream_set_blocking($spSil[1], false);
+                     $this->cleanup[] = $spSil[0];
+                     $this->cleanup[] = $spSil[1];
+                     $this->State->Poll->add($spSil[0], Poll::EVENT_READ, $this->DummyPkg);
+                  }
+                  for ($j = 0; $j < 8; $j++) {
+                     $c = @stream_socket_client("tcp://{$this->addr}", $e, $s, 1.0, STREAM_CLIENT_CONNECT);
+                     if (is_resource($c)) {
+                        stream_set_blocking($c, false);
+                        $this->cleanup[] = $c;
+                     }
+                  }
+               }
+               if ($h >= 40) {
+                  $this->State->Poll->loop = false;
+               }
+
+               return true;
+            }
+         };
+         for ($i = 0; $i < 260; $i++) {
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($pair[0], false);
+            fwrite($pair[1], 'a');
+            @fclose($pair[1]);
+            $cleanup[] = $pair[0];
+            $PollP1->add($pair[0], Poll::EVENT_READ, $P1FloodPkg);
+         }
+         $PollP1->defer(microtime(true) + 5.0, static function () use ($PollP1): void {
+            $PollP1->loop = false;
+         });
+         $PollP1->loop();
+         $PollP1->destroy();
+         $flush();
+
+         // (iv-b) Live Step 3 SLICE_NS overrun with 0 unserviced ready probes left (255 silent + 1 slow):
+         //        $freshPending MUST be [] so Step 4 STILL admits a newly accepted liveness probe!
+         $LP2 = stream_socket_server('tcp://127.0.0.1:0', $ep2, $sp2, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
+         stream_set_blocking($LP2, false);
+         $cleanup[] = $LP2;
+         $addrP2 = stream_socket_get_name($LP2, false);
+         $p2State = (object) [
+            'hits' => 0,
+            'newProbeAdmitted' => false,
+            'newProbeRan' => 0,
+            'Poll' => null,
+         ];
+         $P2ProbePkg = new class ($p2State) extends Packages {
+            // * Data
+            private object $State;
+            public function __construct (object $State)
+            {
+               $this->State = $State;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               $this->State->newProbeRan++;
+
+               return true;
+            }
+         };
+         $ConnsP2 = new class ($p2State, $P2ProbePkg, $FreshProp, $cleanup) extends Connections implements Acceptor {
+            // * Data
+            private object $State;
+            private Packages $ProbePkg;
+            private ReflectionProperty $FreshProp;
+            /** @var array<int,resource> */
+            private array $cleanup;
+            /** @param array<int,resource> $cleanup */
+            public function __construct (object $State, Packages $ProbePkg, ReflectionProperty $FreshProp, array &$cleanup)
+            {
+               $this->State = $State;
+               $this->ProbePkg = $ProbePkg;
+               $this->FreshProp = $FreshProp;
+               $this->cleanup = &$cleanup;
+            }
+            public function receive (mixed $Socket, int $share = 1, int $remaining = 1, array $batch = []): bool
+            {
+               $c = @stream_socket_accept($Socket, 0);
+               if (is_resource($c)) {
+                  stream_set_blocking($c, false);
+                  $this->cleanup[] = $c;
+                  $this->State->Poll->add($c, Poll::EVENT_READ, $this->ProbePkg);
+                  $this->State->newProbeAdmitted = isSet($this->FreshProp->getValue($this->State->Poll)[(int) $c]);
+               }
+
+               return true;
+            }
+         };
+         $PollP2 = new Poll($ConnsP2);
+         $Polls[] = $PollP2;
+         $p2State->Poll = $PollP2;
+         $PollP2->add($LP2, Poll::EVENT_CONNECT, $ConnsP2);
+         $P2FloodPkg = new class ($p2State, $addrP2, $P1SlowPkg, $P1DummyPkg, $cleanup) extends Packages {
+            // * Data
+            private object $State;
+            private string $addr;
+            private Packages $SlowPkg;
+            private Packages $DummyPkg;
+            /** @var array<int,resource> */
+            private array $cleanup;
+            /** @param array<int,resource> $cleanup */
+            public function __construct (object $State, string $addr, Packages $SlowPkg, Packages $DummyPkg, array &$cleanup)
+            {
+               $this->State = $State;
+               $this->addr = $addr;
+               $this->SlowPkg = $SlowPkg;
+               $this->DummyPkg = $DummyPkg;
+               $this->cleanup = &$cleanup;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               $h = ++$this->State->hits;
+               usleep(1_200);
+               if ($h === 2) {
+                  // 255 silent + 1 slow ready (ONLY ready entry in $probe -> 0 unserviced entries left!)
+                  for ($j = 0; $j < 255; $j++) {
+                     $spSil = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+                     stream_set_blocking($spSil[0], false);
+                     stream_set_blocking($spSil[1], false);
+                     $this->cleanup[] = $spSil[0];
+                     $this->cleanup[] = $spSil[1];
+                     $this->State->Poll->add($spSil[0], Poll::EVENT_READ, $this->DummyPkg);
+                  }
+                  $spSlow = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+                  stream_set_blocking($spSlow[0], false);
+                  stream_set_blocking($spSlow[1], false);
+                  fwrite($spSlow[1], 's');
+                  $this->cleanup[] = $spSlow[0];
+                  $this->cleanup[] = $spSlow[1];
+                  $this->State->Poll->add($spSlow[0], Poll::EVENT_READ, $this->SlowPkg);
+
+                  $c = @stream_socket_client("tcp://{$this->addr}", $e, $s, 1.0, STREAM_CLIENT_CONNECT);
+                  if (is_resource($c)) {
+                     stream_set_blocking($c, false);
+                     @fwrite($c, 'live');
+                     $this->cleanup[] = $c;
+                  }
+               }
+               if ($h >= 40) {
+                  $this->State->Poll->loop = false;
+               }
+
+               return true;
+            }
+         };
+         for ($i = 0; $i < 260; $i++) {
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($pair[0], false);
+            fwrite($pair[1], 'b');
+            @fclose($pair[1]);
+            $cleanup[] = $pair[0];
+            $PollP2->add($pair[0], Poll::EVENT_READ, $P2FloodPkg);
+         }
+         $PollP2->defer(microtime(true) + 5.0, static function () use ($PollP2): void {
+            $PollP2->loop = false;
+         });
+         $PollP2->loop();
+         $PollP2->destroy();
+         $flush();
+         $freshPendingExactOk = $p1State->burstAccepted === 8
+            && $p1State->pendingSurvivedStep4
+            && $p1State->pendingProbeRan === 1
+            && $p2State->newProbeAdmitted
+            && $p2State->newProbeRan === 1;
+
          // @@ 3a-3) Separate mid-wave destroy(): overloadNS > 0 right before destroy(), === 0 after loop() returns
          $ConnsD = new class extends Connections {
             public function __construct () {}
@@ -1036,18 +1607,21 @@ return new Test(
          $flush();
 
          yield new Assertion(
-            description: 'Single blocking listener completes full 261-entry wave without freeze, multi-listener $ReadyListeners skips interleaved listener, Step 4 re-validates mutated listeners, mid-wave destroy() zeroes $overloadNS, Fiber listener is spared, and Guard preserves primary exception',
-            fallback: "ms3a={$ms3a} accM1={$acceptCountM1}@{$mState->receiveAtHit} step4=" . json_encode([$sibStep3Ran, $sibAccepted]) . " dBefore={$dState->beforeDestroy} fib=" . implode(',', $fibLog) . " caught={$caughtGuard}"
+            description: 'Single blocking listener completes full 261-entry wave without freeze, multi-listener $ReadyListeners skips interleaved listener, Step 4 re-validates mutated listeners, Step 3 honors SLICE_NS & skips closed fresh sockets, Poll::track() oldest-half bound & exact $freshPending work, mid-wave destroy() zeroes $overloadNS, Fiber listener is spared, and Guard preserves primary exception',
+            fallback: "ms3a={$ms3a} accM1={$acceptCountM1}@{$mState->receiveAtHit} step4=" . json_encode([$sibStep3Ran, $sibAccepted]) . " step3=" . json_encode([$slState->slowDispatches, $slState->closedTargetHits, $slState->acceptedInSameSlice]) . " trk=" . json_encode([$oldHalfFirstOk, $oldHalfBurstOk, $allProgFallbackOk, $pendHalfSafeOk]) . " pend=" . json_encode([$p1State->burstAccepted, $p1State->pendingSurvivedStep4, $p1State->pendingProbeRan, $p2State->newProbeAdmitted, $p2State->newProbeRan]) . " dBefore={$dState->beforeDestroy} fib=" . implode(',', $fibLog) . " caught={$caughtGuard}"
          )
             ->expect([
                $blockingFullWaveOk,
                $noDoubleAcceptMulti,
                $step4Revalidated,
+               $step3BoundedAndSafe,
+               $freshTrackBoundedOk,
+               $freshPendingExactOk,
                $destroyMidWaveZero,
                $fibLog === ['fiber_got_client'],
                $caughtGuard === 'PRIMARY_INTERLEAVE_ERROR',
             ])
-            ->to->be([true, true, true, true, true, true])
+            ->to->be([true, true, true, true, true, true, true, true, true])
             ->assert();
       }
       finally {

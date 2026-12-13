@@ -196,6 +196,8 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
    private int $writeSweep = 0;
    // # Wave slicing & overload telemetry (H-HSC-38)
    private bool $slicing = false;
+   /** @var array<int,true> Unserviced ready fresh socket ids remaining after Step 3 hit `SLICE_NS` (ids only, never resources). */
+   private array $freshPending = [];
    /** @var array<int,int> Newly admitted read socket ids with remaining priority-probe budget during a sliced wave. */
    private array $fresh = [];
    /** Monotonic nanoseconds spent inside sliced (`> SLICE_BATCH`) waves that overran `SLICE_NS`. */
@@ -379,10 +381,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                      $this->reading[$id] = $payload;
                      $this->State->mutations++;
                      if ($this->slicing) {
-                        if (isSet($this->fresh[$id]) === false && count($this->fresh) >= self::FRESH_CAP) {
-                           unset($this->fresh[array_key_first($this->fresh)]);
-                        }
-                        $this->fresh[$id] = self::FRESH_BUDGET;
+                        $this->track($id);
                      }
                   }
                   else {
@@ -400,10 +399,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                         }
                         $this->State->mutations++;
                         if ($this->slicing && $wasRead === false) {
-                           if (isSet($this->fresh[$id]) === false && count($this->fresh) >= self::FRESH_CAP) {
-                              unset($this->fresh[array_key_first($this->fresh)]);
-                           }
-                           $this->fresh[$id] = self::FRESH_BUDGET;
+                           $this->track($id);
                         }
                         if ($gc) {
                            $gc = false;
@@ -634,10 +630,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                         }
                         $this->State->mutations++;
                         if ($this->slicing && $wasRead === false) {
-                           if (isSet($this->fresh[$id]) === false && count($this->fresh) >= self::FRESH_CAP) {
-                              unset($this->fresh[array_key_first($this->fresh)]);
-                           }
-                           $this->fresh[$id] = self::FRESH_BUDGET;
+                           $this->track($id);
                         }
                         if ($gc) {
                            $gc = false;
@@ -834,7 +827,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   break;
                case self::EVENT_READ:
                   $Old = $this->reading[$id] ?? null;
-                  unset($this->reading[$id], $this->reads[$id], $this->fresh[$id]);
+                  unset($this->reading[$id], $this->reads[$id], $this->fresh[$id], $this->freshPending[$id]);
 
                   break;
                case self::EVENT_WRITE:
@@ -906,7 +899,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                      if (isSet($this->reads[$id]) && $this->reads[$id] !== $Socket) {
                         $Pinned = $this->reads[$id];
                      }
-                     unset($this->reading[$id], $this->reads[$id], $this->fresh[$id]);
+                     unset($this->reading[$id], $this->reads[$id], $this->fresh[$id], $this->freshPending[$id]);
                      if ($this->Fibers->awaited !== 0) {
                         $Queued = $this->Fibers->extract($id, self::SCHEDULE_READ);
                      }
@@ -2010,6 +2003,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                      }
                   }
                   $this->slicing = false;
+                  $this->freshPending = [];
                   $this->fresh = [];
                }
                // @ Round-robin any remaining ready listeners (e.g. a Fiber-awaited
@@ -2155,6 +2149,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
       }
       catch (Throwable $Throwable) {
          $this->slicing = false;
+         $this->freshPending = [];
          $this->fresh = [];
          if ($collectGc) {
             $collectGc = false;
@@ -2295,6 +2290,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
       $this->readSweep = 0;
       $this->writeSweep = 0;
       $this->slicing = false;
+      $this->freshPending = [];
       $this->fresh = [];
       $this->overloadNS = 0;
 
@@ -2997,6 +2993,55 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
    }
 
    /**
+    * Enroll a newly admitted read socket in the sliced-wave priority probe map
+    * without evicting unserviced ready probes (`$this->freshPending`), preferring
+    * to evict oldest unprogressed entries within the oldest half of `$this->fresh`
+    * so a newly admitted probe at the tail can never be evicted ahead of older
+    * entries (H-HSC-38).
+    */
+   private function track (int $id): void
+   {
+      if (isSet($this->fresh[$id])) {
+         $this->fresh[$id] = self::FRESH_BUDGET;
+
+         return;
+      }
+      if (count($this->fresh) >= self::FRESH_CAP) {
+         $evict = null;
+         $fallback = null;
+         $pos = 0;
+         $half = self::FRESH_CAP >> 1;
+         foreach ($this->fresh as $candidate => $budget) {
+            $inOldHalf = $pos < $half;
+            $pos++;
+            if (isSet($this->freshPending[$candidate])) {
+               continue;
+            }
+            if ($fallback === null) {
+               $fallback = $candidate;
+               if ($inOldHalf === false || $budget === self::FRESH_BUDGET) {
+                  $evict = $candidate;
+                  break;
+               }
+            }
+            else if ($inOldHalf && $budget === self::FRESH_BUDGET) {
+               $evict = $candidate;
+               break;
+            }
+            if ($pos >= $half) {
+               break;
+            }
+         }
+         $evict ??= $fallback;
+         if ($evict === null) {
+            return;
+         }
+         unset($this->fresh[$evict]);
+      }
+      $this->fresh[$id] = self::FRESH_BUDGET;
+   }
+
+   /**
     * Interleave due timers, priority probes for freshly admitted sockets, and
     * listener accepts during a massive (> `SLICE_BATCH`) read wave (H-HSC-38).
     *
@@ -3091,14 +3136,20 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          //    liveness probes (`ClientHello` -> `Finished` -> `GET`) complete mid-wave;
          //    progressing sockets rotate to the tail so they never sit at
          //    `array_key_first($this->fresh)` ahead of new bursts, and Step 3
-         //    honors `SLICE_NS` so attacker bursts cannot starve Step 4 `accept()`.
+         //    checks `SLICE_NS` on every dispatch so slow callbacks cannot starve
+         //    Step 4 `accept()` or head-evict unserviced ready probes.
          $step3Start = (int) hrtime(true);
-         $step3Dispatched = 0;
+         $this->freshPending = [];
          foreach ($probe as $rawFid => $FreshSocket) {
             if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
                break;
             }
+            unset($probe[$rawFid]);
             $fid = (int) $rawFid;
+            if (is_resource($FreshSocket) === false) {
+               unset($this->fresh[$fid]);
+               continue;
+            }
             if (
                ($this->reads[$fid] ?? null) !== $FreshSocket
                || ($this->Fibers->awaited !== 0 && isSet($this->Fibers->awaitingReads[$fid]))
@@ -3124,7 +3175,18 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                $Kernel->guard();
             }
             $pidFresh = true;
-            if ((++$step3Dispatched & 7) === 0 && ((int) hrtime(true) - $step3Start) >= self::SLICE_NS) {
+            if (((int) hrtime(true) - $step3Start) >= self::SLICE_NS) {
+               foreach (array_keys($probe) as $pendingFid) {
+                  $pid = (int) $pendingFid;
+                  if (
+                     isSet($this->fresh[$pid], $this->reads[$pid])
+                     && is_resource($this->reads[$pid])
+                     && $this->reads[$pid] === $probe[$pendingFid]
+                     && ($this->Fibers->awaited === 0 || isSet($this->Fibers->awaitingReads[$pid]) === false)
+                  ) {
+                     $this->freshPending[$pid] = true;
+                  }
+               }
                break;
             }
          }
@@ -3161,6 +3223,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          throw $Throwable;
       }
       finally {
+         $this->freshPending = [];
          $Kernel->guard();
          /** @var null|Throwable $DrainFirst */
          $DrainFirst = null;

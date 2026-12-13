@@ -86,6 +86,7 @@ return new Test(
    test: new Assertions(Case: function (): Generator {
       $WPI = WPI;
       $OldServer = $WPI->Server ?? null;
+      $OldEvent = isSet(TCP_Server_CLI::$Event) ? TCP_Server_CLI::$Event : null;
       $OldRequest = isSet(HTTP_Server_CLI::$Request) ? HTTP_Server_CLI::$Request : null;
       $oldBudget = TCP_Server_CLI::$maxWorkerPendingBytes;
       $oldPendingBytes = TCP_Server_CLI::$pendingBytes;
@@ -100,7 +101,7 @@ return new Test(
          'Connections', 'Supervised', 'Sweeper', 'sweep', 'Lingering',
          'SlowLingering', 'Carrying', 'Writing', 'Draining', 'drainingMeta',
          'pressured', 'memoryPressured', 'drainingPressured', 'drainingEvictions',
-         'lastDrainProbeNS', 'overflowTimer', 'OverflowLoop',
+         'lastDrainProbeNS', 'overflowTimer', 'overflowToken', 'OverflowLoop',
          'overloaded', 'overloadSeconds', 'lastOverloadNS',
       ];
       foreach ($connProps as $prop) {
@@ -451,16 +452,21 @@ return new Test(
          $ReqLarge->Body->input = '{"ok":42}';
          $mutatedOk = $ReqLarge->input();
 
-         // 413-rejected JSON bomb MUST NOT be retained in $ValidatedJson (R2-D12)
+         // 413-rejected JSON bomb ($least > $share) MUST drop any pre-existing stale entry in $ValidatedJson (Test Proof #3, R2-D12)
          $bomb = '[' . str_repeat('[0],', 199_999) . '[0]]'; // ~800 KiB -> > 32 MiB share
          $ReqBomb = new Request;
          $ReqBomb->reset();
          $ReqBomb->Header->adopt(['content-type' => 'application/json']);
+         $ReqBomb->Body->raw = $largeValid;
+         $ReqBomb->Body->length = strlen($largeValid);
+         $ReqBomb->Body->downloaded = strlen($largeValid);
+         $ReqBomb->check();
+         $bombHadCached = isSet($ValidatedProp->getValue(null)[$ReqBomb]);
          $ReqBomb->Body->raw = $bomb;
          $ReqBomb->Body->length = strlen($bomb);
          $ReqBomb->Body->downloaded = strlen($bomb);
          $bombRefused = $ReqBomb->check() === false;
-         $bombNotPinned = isSet($ValidatedProp->getValue(null)[$ReqBomb]) === false;
+         $bombNotPinned = $bombHadCached && isSet($ValidatedProp->getValue(null)[$ReqBomb]) === false;
          unset($bomb, $ReqBomb);
 
          // Cache-miss OOM guard (Test Proof #4): un-checked 1.16 MB unterminated [[0],… MUST peak < 1 MiB in input()!
@@ -736,6 +742,12 @@ return new Test(
          @rmdir($dlDir);
          foreach ($savedConnStatics as $prop => $val) {
             (new ReflectionProperty(Connections::class, $prop))->setValue(null, $val);
+         }
+         if (isSet(TCP_Server_CLI::$Event) && TCP_Server_CLI::$Event !== $OldEvent) {
+            TCP_Server_CLI::$Event->destroy();
+         }
+         if ($OldEvent !== null) {
+            TCP_Server_CLI::$Event = $OldEvent;
          }
          if ($OldRequest !== null) {
             HTTP_Server_CLI::$Request = $OldRequest;

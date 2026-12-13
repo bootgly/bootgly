@@ -310,7 +310,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          && $this->directUploadRemaining === 0
          && ! $this->uploadAwaiting
          && ! $this->writeRegistered
-         && $this->gathered === '';
+         && $this->gathered === ''
+         && (self::$relieving === [] || isSet(self::$relieving[spl_object_id($this)]) === false);
    }
    //   Absolute reservation for this Package's persistent in-memory transport
    //   bytes. Independent protocol owners use their own token against the
@@ -475,6 +476,15 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       &$Socket, null|int $length = null, null|int $timeout = null
    ): bool
    {
+      if (self::$relieving !== []) {
+         $oid = spl_object_id($this);
+         if (isSet(self::$relieving[$oid])) {
+            self::$relieving[$oid] = true;
+
+            return false;
+         }
+      }
+
       // ! TLS is advanced only from reactor readiness. The accepted socket
       //   remains nonblocking, so a silent or fragmented ClientHello never
       //   monopolizes the worker. One write-ready retry lets OpenSSL flush its
@@ -1913,6 +1923,16 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    protected function transmit (&$Socket, #[SensitiveParameter] string $buffer, int &$written): null|bool
    {
       $written = 0;
+
+      if (self::$relieving !== []) {
+         $oid = spl_object_id($this);
+         if (isSet(self::$relieving[$oid])) {
+            self::$relieving[$oid] = true;
+
+            return false;
+         }
+      }
+
       $length = strlen($buffer);
       if ($length === 0) {
          return true;
@@ -2438,6 +2458,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
+            $this->truncated = true;
          }
       }
 
@@ -3167,6 +3188,20 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       int $length
    ): array
    {
+      if (self::$relieving !== []) {
+         $oid = spl_object_id($this);
+         if (isSet(self::$relieving[$oid])) {
+            self::$relieving[$oid] = true;
+
+            return [
+               'written' => 0,
+               'read' => 0,
+               'success' => false,
+               'deferred' => false,
+            ];
+         }
+      }
+
       $written = 0;
       $owned = 0;
       $deferred = false;
@@ -3344,6 +3379,15 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    private function linger (): void
    {
+      if (self::$relieving !== []) {
+         $oid = spl_object_id($this);
+         if (isSet(self::$relieving[$oid])) {
+            self::$relieving[$oid] = true;
+
+            return;
+         }
+      }
+
       $Connection = $this->Connection;
       $Socket = $Connection->Socket;
 
