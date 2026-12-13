@@ -110,6 +110,9 @@ class Connection extends Packages
     * @var null|WeakMap<self, array{0: Socket, 1: resource}>
     */
    private static null|WeakMap $RawSockets = null;
+   private static null|bool $canImport = null;
+   private static null|bool $canGauge = null;
+   private static null|bool $canLinger = null;
    // Cached private bridges (no public or protected API/property widening).
    /** @var null|Closure(): void */
    private static null|Closure $Evaluate = null;
@@ -186,7 +189,8 @@ class Connection extends Packages
          //   bind it to this `Connection` + exact stream resource in a `WeakMap` so
          //   `gauge()` can read `SO_MEMINFO['wmem_queued']` on active TLS/HTTP2
          //   connections without detaching crypto or risking `spl_object_id()` reuse (H-HSC-37).
-         if (function_exists('socket_import_stream')) {
+         self::$canImport ??= function_exists('socket_import_stream');
+         if (self::$canImport) {
             try {
                $Raw = @socket_import_stream($this->Socket);
                if ($Raw !== false) {
@@ -618,13 +622,11 @@ class Connection extends Packages
    private static function gauge (self $Connection, bool $detachTLS = false, mixed $Socket = null): int
    {
       $Stream = $Socket ?? $Connection->Socket;
-      if (
-         is_resource($Stream) === false
-         || defined('SOL_SOCKET') === false
-         || defined('SO_MEMINFO') === false
-         || function_exists('socket_import_stream') === false
-         || function_exists('socket_get_option') === false
-      ) {
+      self::$canGauge ??= defined('SOL_SOCKET')
+         && defined('SO_MEMINFO')
+         && function_exists('socket_import_stream')
+         && function_exists('socket_get_option');
+      if (is_resource($Stream) === false || self::$canGauge === false) {
          return -1;
       }
       if ($detachTLS) {
@@ -863,6 +865,7 @@ class Connection extends Packages
       $graceful = $this->gracefulOnClose;
       $this->resetOnClose = false;
       $this->gracefulOnClose = false;
+      $clearedRaw = false;
       if (is_resource($Socket)) {
          // ? Centralized orphan guard (H-HSC-32): any unspared close of a socket
          //   that pushed `>= 4 KiB` or owed deferred/gathered output inspects
@@ -878,13 +881,13 @@ class Connection extends Packages
                : $hadPending;
          }
 
-         if (
-            $reset
-            && function_exists('socket_import_stream')
-            && function_exists('socket_set_option')
-            && defined('SOL_SOCKET')
-            && defined('SO_LINGER')
-         ) {
+         if ($reset) {
+            self::$canLinger ??= function_exists('socket_import_stream')
+               && function_exists('socket_set_option')
+               && defined('SOL_SOCKET')
+               && defined('SO_LINGER');
+         }
+         if ($reset && self::$canLinger) {
             try {
                // ? Active TLS streams reject `socket_import_stream()` until the
                //   crypto wrapper is detached (`stream_socket_enable_crypto(false)`),
@@ -895,6 +898,7 @@ class Connection extends Packages
                   : null;
                if (self::$RawSockets !== null) {
                   unset(self::$RawSockets[$this]);
+                  $clearedRaw = true;
                }
                $Raw = ($entry !== null && $entry[1] === $Socket)
                   ? $entry[0]
@@ -910,7 +914,7 @@ class Connection extends Packages
             }
          }
       }
-      if (self::$RawSockets !== null) {
+      if ($clearedRaw === false && self::$RawSockets !== null) {
          unset(self::$RawSockets[$this]);
       }
 
@@ -1164,16 +1168,14 @@ class Connection extends Packages
                || $Candidate->lingering > 0
                || $Candidate->pendingBuffer !== ''
             ) {
-               $Candidate->drainingTracked = false;
-               $Candidate->drainingMark = $Candidate->writtenTotal;
+               $Candidate->drainingAt = $Candidate->writtenTotal + Packages::KERNEL_WRITE_TRACK;
 
                return 0;
             }
 
             $queued = $Gauge($Candidate);
             if ($queued < Packages::LARGE_WRITE_THRESHOLD) {
-               $Candidate->drainingTracked = false;
-               $Candidate->drainingMark = $Candidate->writtenTotal;
+               $Candidate->drainingAt = $Candidate->writtenTotal + Packages::KERNEL_WRITE_RETRACK;
 
                return 0;
             }
@@ -1210,8 +1212,7 @@ class Connection extends Packages
             //   baselining so active fast downloads are never RST-truncated.
             if ($stallSeconds === 0) {
                if ($graceNS > 0 && $meta[1] > 0 && ($nowNS - $meta[1]) >= $graceNS) {
-                  $Candidate->drainingTracked = false;
-                  $Candidate->drainingMark = $written;
+                  $Candidate->drainingAt = $written + Packages::KERNEL_WRITE_TRACK;
 
                   return 2;
                }
@@ -1229,8 +1230,7 @@ class Connection extends Packages
                   && ($meta[1] === 0 || ($nowNS - $meta[1]) >= $stallSeconds * 1_000_000_000)
                )
             ) {
-               $Candidate->drainingTracked = false;
-               $Candidate->drainingMark = $written;
+               $Candidate->drainingAt = $written + Packages::KERNEL_WRITE_TRACK;
 
                return 2;
             }

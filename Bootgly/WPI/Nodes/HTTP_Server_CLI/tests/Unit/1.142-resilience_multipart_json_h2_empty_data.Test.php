@@ -421,6 +421,7 @@ return new Test(
             ])
             ->to->be([true, true, true, true, true, true, []])
             ->assert();
+         $ReqCut->reset();
 
          // @@ B2) Large JSON (> cutoff): caches verdict in WeakMap, honors cached verdict in input(),
          //        never pins 413-rejected bodies, releases automatically when Request leaves scope,
@@ -556,13 +557,14 @@ return new Test(
          $ConnAss->close();
          @fclose($pAss[1]);
 
-         // clone Request automatically has no WeakMap cache entry; scrub() and reset() clear it
+         // clone Request automatically has no WeakMap cache entry; scrub() and reset() clear it and release the empty WeakMap back to null
          $ClonedLarge = clone $ReqLarge;
          $cloneEmpty = isSet($ValidatedProp->getValue(null)[$ClonedLarge]) === false;
          $ReqLarge->scrub();
-         $scrubCleared = isSet($ValidatedProp->getValue(null)[$ReqLarge]) === false;
+         $scrubMap = $ValidatedProp->getValue(null);
+         $scrubCleared = $scrubMap === null || isSet($scrubMap[$ReqLarge]) === false;
          $ReqLargeBad->reset();
-         $resetCleared = isSet($ValidatedProp->getValue(null)[$ReqLargeBad]) === false;
+         $resetCleared = $ValidatedProp->getValue(null) === null;
 
          yield new Assertion(
             description: 'H-HSC-36: WeakMap JSON cache is honored by input(), auto-evicts on scope exit, drops stale entries on 413 ($least & walk()), un-checked 1.16 MB unterminated input() peaks < 1 MiB, and assume/clone/scrub/reset stay clean',

@@ -1112,6 +1112,9 @@ class Request
       $this->sessioned = false;
       if (self::$ValidatedJson !== null) {
          unset(self::$ValidatedJson[$this]);
+         if (count(self::$ValidatedJson) === 0) {
+            self::$ValidatedJson = null;
+         }
       }
 
       // @ Decode state `decode()` does not rewrite.
@@ -1146,6 +1149,9 @@ class Request
       $this->_fields = [];
       if (self::$ValidatedJson !== null) {
          unset(self::$ValidatedJson[$this]);
+         if (count(self::$ValidatedJson) === 0) {
+            self::$ValidatedJson = null;
+         }
       }
    }
 
@@ -1236,6 +1242,9 @@ class Request
       if ($shape === null) {
          if (self::$ValidatedJson !== null) {
             unset(self::$ValidatedJson[$this]);
+            if (count(self::$ValidatedJson) === 0) {
+               self::$ValidatedJson = null;
+            }
          }
 
          return false;
@@ -1265,6 +1274,9 @@ class Request
       if ($least > $share) {
          if (self::$ValidatedJson !== null) {
             unset(self::$ValidatedJson[$this]);
+            if (count(self::$ValidatedJson) === 0) {
+               self::$ValidatedJson = null;
+            }
          }
 
          return false;
@@ -1273,6 +1285,9 @@ class Request
       if (self::walk($shape, $content) > $share) {
          if (self::$ValidatedJson !== null) {
             unset(self::$ValidatedJson[$this]);
+            if (count(self::$ValidatedJson) === 0) {
+               self::$ValidatedJson = null;
+            }
          }
 
          return false;
@@ -1524,6 +1539,9 @@ class Request
       $this->sessioned = false;
       if (self::$ValidatedJson !== null) {
          unset(self::$ValidatedJson[$this]);
+         if (count(self::$ValidatedJson) === 0) {
+            self::$ValidatedJson = null;
+         }
       }
    }
 

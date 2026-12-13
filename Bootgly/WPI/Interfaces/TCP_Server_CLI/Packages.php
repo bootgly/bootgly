@@ -97,6 +97,15 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    private const int LARGE_WRITE_THRESHOLD = 4_096;
    private const int KERNEL_WRITE_TRACK = 32_768;
+   // ! Initial cumulative write threshold for tiny (< 4 KiB) keep-alive writes
+   //   so high-RPS small-response workloads (`baseline`, `limited-conn`,
+   //   `uneven-con`, `echo-ws-pipeline`) never churn `$Draining` / `SO_MEMINFO`,
+   //   while unpipelined `< 4 KiB` slow-read floods still enroll well before
+   //   filling kernel `SO_SNDBUF` (~212 KiB). Any write >= 4 KiB immediately
+   //   lowers `$drainingAt` to `KERNEL_WRITE_TRACK` (32 KiB).
+   private const int KERNEL_WRITE_TINY = 131_072;
+   /** @phpstan-ignore classConstant.unused (read via Closure::bind from Connection::examine()) */
+   private const int KERNEL_WRITE_RETRACK = 262_144;
    private const int LINGER_TIMEOUT_WINDOW = 60;
    private const int MAX_GRACEFUL_LINGER_TIMEOUTS = 4;
    /**
@@ -281,17 +290,18 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    private int $lingerQueued = -1;
    private bool $largeWrite = false;
    private int $writtenTotal = 0;
-   //   Large-write kernel `SO_SNDBUF` tracking (`Connections::$Draining`,
-   //   H-HSC-37): latched once per `>= KERNEL_WRITE_TRACK` (32 KiB) cumulative
-   //   untracked bytes written; probe snapshot lives in `Connections::$drainingMeta`
-   //   so `Connection` stays in the 1,536 B Zend MM bin (0 B delta on `connections-1m`).
-   private bool $drainingTracked = false;
-   private int $drainingMark = 0;
+   //   Next cumulative `$writtenTotal` byte mark at which this socket enrolls
+   //   in `Connections::$Draining` (`PHP_INT_MAX` while already tracked;
+   //   H-HSC-37). Single int eliminates JIT trace splits on the fast lane and
+   //   drops `Connection` to 90 backed properties (1,536 B bin, 0 B delta).
+   private int $drainingAt = self::KERNEL_WRITE_TINY;
    //   Worker-wide tumbling window of large-write linger timeouts without peer
    //   EOF: protects unpressured slow WAN downloads while bounding sub-pressure
    //   explicit `Connection: close` slow-read floods to `MAX_GRACEFUL_LINGER_TIMEOUTS`.
    private static int $lingerTimeoutsWindow = 0;
    private static int $lingerTimeouts = 0;
+   /** Fast scalar gate mirroring `self::$relieving !== []` so hot paths avoid array identity checks. */
+   private static bool $relievingActive = false;
    /**
     * Active `rescue()` re-entrancy tripwire keyed by `spl_object_id($this)`
     * (`false` = clean, `true` = mutated re-entrantly during `Connections::relieve()`).
@@ -311,7 +321,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          && ! $this->uploadAwaiting
          && ! $this->writeRegistered
          && $this->gathered === ''
-         && (self::$relieving === [] || isSet(self::$relieving[spl_object_id($this)]) === false);
+         && (self::$relievingActive === false || isSet(self::$relieving[spl_object_id($this)]) === false);
    }
    //   Absolute reservation for this Package's persistent in-memory transport
    //   bytes. Independent protocol owners use their own token against the
@@ -476,7 +486,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       &$Socket, null|int $length = null, null|int $timeout = null
    ): bool
    {
-      if (self::$relieving !== []) {
+      if (self::$relievingActive) {
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
@@ -1199,7 +1209,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    public function write (&$Socket, null|int $length = null): bool
    {
-      if (self::$relieving !== []) {
+      if (self::$relievingActive) {
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
@@ -1325,7 +1335,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    public function writing (&$Socket, null|int $length = null, #[SensitiveParameter] string $buffer = ''): bool
    {
-      if (self::$relieving !== []) {
+      if (self::$relievingActive) {
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
@@ -1461,8 +1471,14 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          if ($sent === $available) {
             // ! Always-on: `expire()` activity signal (idle reaping).
             $this->Connection->writes++;
-            $this->writtenTotal += $sent;
-            if ($this->largeWrite === false && $this->writtenTotal >= self::LARGE_WRITE_THRESHOLD) {
+            $written = ($this->writtenTotal += $sent);
+            if ($sent >= self::LARGE_WRITE_THRESHOLD) {
+               $this->largeWrite = true;
+               if ($this->drainingAt === self::KERNEL_WRITE_TINY) {
+                  $this->drainingAt = self::KERNEL_WRITE_TRACK;
+               }
+            }
+            else if ($this->largeWrite === false && $written >= self::LARGE_WRITE_THRESHOLD) {
                $this->largeWrite = true;
             }
             if (Connections::$stats) {
@@ -1475,10 +1491,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                $this->closeAfterDrain = false;
                $this->linger();
             }
-            else if (
-               $this->drainingTracked === false
-               && ($this->writtenTotal - $this->drainingMark) >= self::KERNEL_WRITE_TRACK
-            ) {
+            else if ($written >= $this->drainingAt) {
                $this->monitor();
             }
 
@@ -1535,7 +1548,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    private function flush (&$Socket): bool
    {
-      if (self::$relieving !== []) {
+      if (self::$relievingActive) {
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
@@ -1575,8 +1588,14 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
          if ($sent === $available) {
             $this->Connection->writes++;
-            $this->writtenTotal += $sent;
-            if ($this->largeWrite === false && $this->writtenTotal >= self::LARGE_WRITE_THRESHOLD) {
+            $written = ($this->writtenTotal += $sent);
+            if ($sent >= self::LARGE_WRITE_THRESHOLD) {
+               $this->largeWrite = true;
+               if ($this->drainingAt === self::KERNEL_WRITE_TINY) {
+                  $this->drainingAt = self::KERNEL_WRITE_TRACK;
+               }
+            }
+            else if ($this->largeWrite === false && $written >= self::LARGE_WRITE_THRESHOLD) {
                $this->largeWrite = true;
             }
             if (Connections::$stats) {
@@ -1589,10 +1608,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                $this->closeAfterDrain = false;
                $this->linger();
             }
-            else if (
-               $this->drainingTracked === false
-               && ($this->writtenTotal - $this->drainingMark) >= self::KERNEL_WRITE_TRACK
-            ) {
+            else if ($written >= $this->drainingAt) {
                $this->monitor();
             }
 
@@ -1879,18 +1895,20 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $this->linger();
       }
       else {
+         $monitored = false;
          if (
-            $this->drainingTracked === false
+            $this->drainingAt !== PHP_INT_MAX
             && (
-               ($wasPending && $this->largeWrite)
-               || ($this->writtenTotal - $this->drainingMark) >= self::KERNEL_WRITE_TRACK
+               ($wasPending && $written >= self::LARGE_WRITE_THRESHOLD)
+               || $this->writtenTotal >= $this->drainingAt
             )
          ) {
+            $monitored = true;
             $this->monitor();
          }
          if (
             $this->decoded instanceof Resuming
-            && $this->idle
+            && ($monitored ? $this->idle : ($this->stagedUploading === [] && ! $this->uploadAwaiting && $this->gathered === '' && self::$relievingActive === false))
             && $this->lingering === 0
             && $this->closeAfterDrain === false
             && (
@@ -1924,7 +1942,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    {
       $written = 0;
 
-      if (self::$relieving !== []) {
+      if (self::$relievingActive) {
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
@@ -1987,7 +2005,13 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $written = $sent;
       if ($sent > 0) {
          $this->writtenTotal += $sent;
-         if ($this->largeWrite === false && $this->writtenTotal >= self::LARGE_WRITE_THRESHOLD) {
+         if ($sent >= self::LARGE_WRITE_THRESHOLD) {
+            $this->largeWrite = true;
+            if ($this->drainingAt === self::KERNEL_WRITE_TINY) {
+               $this->drainingAt = self::KERNEL_WRITE_TRACK;
+            }
+         }
+         else if ($this->largeWrite === false && $this->writtenTotal >= self::LARGE_WRITE_THRESHOLD) {
             $this->largeWrite = true;
          }
       }
@@ -2033,7 +2057,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    protected function defer (&$Socket, #[SensitiveParameter] string $buffer): bool
    {
-      if (self::$relieving !== []) {
+      if (self::$relievingActive) {
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
@@ -2083,8 +2107,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $this->pendingSince = time();
          $this->pendingSinceNS = (int) hrtime(true);
          $this->pendingProgress = 0;
-         $this->drainingTracked = false;
-         $this->drainingMark = $this->writtenTotal;
+         $this->drainingAt = $this->writtenTotal + self::KERNEL_WRITE_TRACK;
          if (isSet($this->Connection)) { // @phpstan-ignore isset.initializedProperty
             self::track($this->Connection, true);
          }
@@ -2176,7 +2199,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    protected function queue (&$Socket, #[SensitiveParameter] string $buffer, array $uploads): bool
    {
-      if (self::$relieving !== []) {
+      if (self::$relievingActive) {
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
@@ -2454,7 +2477,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    protected function release (): void
    {
-      if (self::$relieving !== []) {
+      if (self::$relievingActive) {
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
@@ -2533,15 +2556,14 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $this->directUploadRemaining = 0;
 
       $wasPending = $this->pendingSince !== 0;
-      $wasDraining = $this->drainingTracked;
+      $wasDraining = $this->drainingAt === PHP_INT_MAX;
       $this->pendingBuffer = '';
       $this->pendingOffset = 0;
       $this->pendingDeadline = 0.0;
       $this->pendingSince = 0;
       $this->pendingSinceNS = 0;
       $this->pendingProgress = 0;
-      $this->drainingTracked = false;
-      $this->drainingMark = 0;
+      $this->drainingAt = self::KERNEL_WRITE_TINY;
       if ($wasPending && isSet($this->Connection)) { // @phpstan-ignore isset.initializedProperty
          self::untrack($this->Connection, true);
       }
@@ -2578,7 +2600,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    protected function reset (&$Socket): void
    {
-      if (self::$relieving !== []) {
+      if (self::$relievingActive) {
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
@@ -2732,7 +2754,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    public function uploading ($Socket): int
    {
-      if (self::$relieving !== []) {
+      if (self::$relievingActive) {
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
@@ -3120,7 +3142,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    public function upload (&$Socket, &$Handler, int $rate, int $length): int
    {
-      if (self::$relieving !== []) {
+      if (self::$relievingActive) {
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
@@ -3160,10 +3182,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
       else if (
          $Result['deferred'] === false
-         && $this->drainingTracked === false
          && $this->pendingBuffer === ''
          && $this->lingering === 0
-         && ($this->writtenTotal - $this->drainingMark) >= self::KERNEL_WRITE_TRACK
+         && $this->writtenTotal >= $this->drainingAt
       ) {
          $this->monitor();
       }
@@ -3188,7 +3209,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       int $length
    ): array
    {
-      if (self::$relieving !== []) {
+      if (self::$relievingActive) {
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
@@ -3268,7 +3289,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
    public function reject (string $raw): void
    {
-      if (self::$relieving !== []) {
+      if (self::$relievingActive) {
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
@@ -3340,7 +3361,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    public function finish (): void
    {
-      if (self::$relieving !== []) {
+      if (self::$relievingActive) {
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
@@ -3379,7 +3400,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    private function linger (): void
    {
-      if (self::$relieving !== []) {
+      if (self::$relievingActive) {
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
@@ -3451,8 +3472,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
 
       // @ Bounded in bytes and in time: a slow sender cannot hold the slot.
-      $this->drainingTracked = false;
-      $this->drainingMark = $this->writtenTotal;
+      $this->drainingAt = $this->writtenTotal + self::KERNEL_WRITE_TRACK;
       $this->lingering = self::LINGER_BUDGET;
       $this->lingeringSinceNS = (int) hrtime(true);
       $this->lingerQueued = $queued;
@@ -3806,8 +3826,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          return;
       }
 
-      $this->drainingTracked = true;
-      $this->drainingMark = $this->writtenTotal;
+      $this->drainingAt = PHP_INT_MAX;
 
       self::track($this->Connection, false);
    }
@@ -3866,6 +3885,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $oid = spl_object_id($this);
       $prev = self::$relieving[$oid] ?? null;
       self::$relieving[$oid] = false;
+      self::$relievingActive = true;
       $mutated = false;
       try {
          $relieved = self::relieve($this->Connection);
@@ -3878,6 +3898,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          else {
             self::$relieving[$oid] = $prev || $mutated; // @phpstan-ignore booleanOr.rightAlwaysFalse
          }
+         self::$relievingActive = self::$relieving !== [];
       }
 
       if ($relieved === false || $mutated) { // @phpstan-ignore booleanOr.rightAlwaysFalse

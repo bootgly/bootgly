@@ -149,7 +149,9 @@ return new Test(
       $GatheredProp = new ReflectionProperty(Packages::class, 'gathered');
       $GatheredCountProp = new ReflectionProperty(Packages::class, 'gatheredCount');
       $CloseAfterDrainProp = new ReflectionProperty(Packages::class, 'closeAfterDrain');
+      $RelievingActiveProp = new ReflectionProperty(Packages::class, 'relievingActive');
       $RelievingProp = new ReflectionProperty(Packages::class, 'relieving');
+      $DrainingAtProp = new ReflectionProperty(Packages::class, 'drainingAt');
       $TruncatedProp = new ReflectionProperty(Packages::class, 'truncated');
 
       $PressuredProp = new ReflectionProperty(Connections::class, 'pressured');
@@ -463,8 +465,33 @@ return new Test(
          usleep(10_000);
          Connections::sweep();
          $poppedFast = isSet($DrainingProp->getValue()[$fastId]) === false
-            && isSet($DrainingMetaProp->getValue()[$fastId]) === false;
+            && isSet($DrainingMetaProp->getValue()[$fastId]) === false
+            && $DrainingAtProp->getValue($ConnFast) === $GetWrittenTotal($ConnFast) + 262_144;
          $aliveFast = $ConnFast->status === Connections::STATUS_ESTABLISHED;
+
+         // Tiny (< 4 KiB) keep-alive writes stay out of $Draining below KERNEL_WRITE_TINY (128 KiB),
+         // but still enroll at >= 128 KiB so unpipelined tiny slow-read floods cannot fill SO_SNDBUF!
+         [$srvTiny, $cliTiny] = $TcpPair();
+         $ConnTiny = new Connection($srvTiny, '127.0.0.1', 0, secure: false);
+         $Conns[] = $ConnTiny;
+         $tinyId = spl_object_id($ConnTiny);
+         $tinyPayload = str_repeat('T', 66);
+         for ($ti = 0; $ti < 1_000; $ti++) {
+            $ConnTiny->writing($srvTiny, null, $tinyPayload);
+            if (($ti & 63) === 63) {
+               @fread($cliTiny, 65_536);
+            }
+         }
+         $tinyUnder128kUntracked = isSet($DrainingProp->getValue()[$tinyId]) === false;
+         for ($ti = 0; $ti < 1_000; $ti++) {
+            $ConnTiny->writing($srvTiny, null, $tinyPayload);
+            if (($ti & 63) === 63) {
+               @fread($cliTiny, 65_536);
+            }
+         }
+         $tinyOver128kTracked = isSet($DrainingProp->getValue()[$tinyId]) === true;
+         $ConnTiny->close();
+         $poppedFast = $poppedFast && $tinyUnder128kUntracked && $tinyOver128kTracked;
 
          // Direct Packages::upload() >= 32 KiB enrolls in $Draining and close() clears $drainingMeta
          [$srvUp] = $TcpPair();
@@ -1995,32 +2022,65 @@ return new Test(
             ->to->be([true, true, true])
             ->assert();
 
-         // @@ E) Connections::sweep() 2-second Poll::$overloadNS sustain hysteresis + non-vacuous negative delta (Test Proof #9)
+         // @@ E) Connections::sweep() 2-second Poll::$overloadNS sustain hysteresis, OVERLOAD_MIN_CONNECTIONS=2048 floor, and non-vacuous negative delta
          if (class_exists(Context::class) === false) {
             yield (new Assertion(
-               description: 'H-HSC-38: Poll::$overloadNS 2-second sustain hysteresis (skipped: Io\\Poll requires PHP 8.6)'
+               description: 'H-HSC-38: Poll::$overloadNS 2-second sustain hysteresis & OVERLOAD_MIN_CONNECTIONS floor (skipped: Io\\Poll requires PHP 8.6)'
             ))->skip();
          }
          else {
-            $Poll = new Poll($Connections);
+            $Poll = new class ($Connections) extends Poll {
+               public int $capacity {
+                  get => 65_536;
+               }
+            };
             TCP_Server_CLI::$Event = $Poll;
             $OverloadNSProp = new ReflectionProperty(Poll::class, 'overloadNS');
+            $ConnsMapProp = new ReflectionProperty(Connections::class, 'Connections');
+            $savedConnsE = $ConnsMapProp->getValue(null);
+            [$srvOver] = $TcpPair();
+            $DummyOver = new Connection($srvOver, '127.0.0.1', 0, secure: false);
+            $Conns[] = $DummyOver;
             try {
+               // Below OVERLOAD_MIN_CONNECTIONS (1,000 conns/worker like uneven-con @64000): MUST NOT enter $overloaded/$pressured even after 3 consecutive >= 700 ms seconds!
+               $belowFloor = [];
+               for ($k = 0; $k < 1_000; $k++) {
+                  $belowFloor[$k] = $DummyOver;
+               }
+               $ConnsMapProp->setValue(null, $belowFloor);
                $OverloadNSProp->setValue($Poll, 0);
+               Connections::sweep();
+               $OverloadNSProp->setValue($Poll, 800_000_000);
+               Connections::sweep();
+               $OverloadNSProp->setValue($Poll, 1_600_000_000);
+               Connections::sweep();
+               $OverloadNSProp->setValue($Poll, 2_400_000_000);
+               Connections::sweep();
+               $oBelowFloorSpared = $OverloadedProp->getValue() === false && $PressuredProp->getValue() === false;
+
+               // At OVERLOAD_MIN_CONNECTIONS (2,048 conns/worker): 1st >= 700 ms stays false, 2nd consecutive latches $overloaded & $pressured!
+               $atFloor = $belowFloor;
+               for ($k = 1_000; $k < 2_048; $k++) {
+                  $atFloor[$k] = $DummyOver;
+               }
+               $ConnsMapProp->setValue(null, $atFloor);
+               $OverloadNSProp->setValue($Poll, 2_400_000_000);
                Connections::sweep();
                $o0 = $OverloadedProp->getValue() === false && $PressuredProp->getValue() === false;
 
                // 1st consecutive >= 700 ms -> stays unpressured
-               $OverloadNSProp->setValue($Poll, 750_000_000);
+               $OverloadNSProp->setValue($Poll, 3_150_000_000);
                Connections::sweep();
                $o1 = $OverloadedProp->getValue() === false && $PressuredProp->getValue() === false;
 
                // 2nd consecutive >= 700 ms -> latches $overloaded & $pressured
-               $OverloadNSProp->setValue($Poll, 1_500_000_000);
+               $OverloadNSProp->setValue($Poll, 3_900_000_000);
                Connections::sweep();
                $o2 = $OverloadedProp->getValue() === true && $PressuredProp->getValue() === true;
 
-               // Non-vacuous negative delta directly from overloaded state: 1,500M -> 800M (raw -700M, clamped to 800M >= 700M -> STAYS overloaded!)
+               // Hysteresis while latched + non-vacuous negative delta: even if reaping drops conns < 2,048,
+               // 3,900M -> 800M (raw -3,100M, clamped to 800M >= 700M) STAYS overloaded until a quiet second!
+               $ConnsMapProp->setValue(null, $belowFloor);
                $OverloadNSProp->setValue($Poll, 800_000_000);
                Connections::sweep();
                $oNegStays = $OverloadedProp->getValue() === true && $PressuredProp->getValue() === true;
@@ -2031,14 +2091,17 @@ return new Test(
                $oQuietClears = $OverloadedProp->getValue() === false && $PressuredProp->getValue() === false;
             }
             finally {
+               $ConnsMapProp->setValue(null, $savedConnsE);
+               $DummyOver->close();
                $Poll->destroy();
             }
 
             yield new Assertion(
-               description: 'H-HSC-38: Connections::sweep() latches $overloaded/$pressured after 2 consecutive >= 700 ms seconds, clamps negative delta from overloaded state, and clears on quiet second'
+               description: 'H-HSC-38: Connections::sweep() spares < 2048 conns/worker (uneven-con), latches $overloaded/$pressured at >= 2048 after 2 consecutive >= 700 ms seconds, holds hysteresis & clamps negative delta, and clears on quiet second',
+               fallback: json_encode([$oBelowFloorSpared, $o0, $o1, $o2, $oNegStays, $oQuietClears])
             )
-               ->expect([$o0, $o1, $o2, $oNegStays, $oQuietClears])
-               ->to->be([true, true, true, true, true])
+               ->expect([$oBelowFloorSpared, $o0, $o1, $o2, $oNegStays, $oQuietClears])
+               ->to->be([true, true, true, true, true, true])
                ->assert();
          }
       }
@@ -2068,6 +2131,7 @@ return new Test(
          foreach ($savedConnStatics as $prop => $val) {
             (new ReflectionProperty(Connections::class, $prop))->setValue(null, $val);
          }
+         $RelievingActiveProp->setValue(null, false);
          $RelievingProp->setValue(null, []);
          $RawSocketsProp->setValue(null, $savedRawSockets);
          if (

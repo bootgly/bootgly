@@ -165,7 +165,7 @@ return new Test(
             {
                @fread($Socket, 16);
                $this->Conns->log[] = 'read';
-               if (++$this->hits >= 260) {
+               if (++$this->hits >= 520) {
                   $this->Poll->loop = false;
                }
 
@@ -173,13 +173,12 @@ return new Test(
             }
          };
 
-         for ($i = 0; $i < 260; $i++) {
+         for ($i = 0; $i < 520; $i++) {
             $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
             stream_set_blocking($pair[0], false);
-            stream_set_blocking($pair[1], false);
             fwrite($pair[1], 'x');
+            @fclose($pair[1]);
             $cleanup[] = $pair[0];
-            $cleanup[] = $pair[1];
             $Poll1->add($pair[0], Poll::EVENT_READ, $ReadPkg1);
          }
 
@@ -191,16 +190,62 @@ return new Test(
          $Poll1->destroy();
          $flush();
 
+         // Boundary check: exact SLICE_BATCH (512) slow wave MUST stay on unsliced fast path ($overloadNS === 0)!
+         $Conns512 = new class extends Connections {
+            public function __construct () {}
+         };
+         $Poll512 = new Poll($Conns512);
+         $Polls[] = $Poll512;
+         $hits512 = 0;
+         $Pkg512 = new class ($hits512, $Poll512) extends Packages {
+            // * Data
+            private int $hits;
+            private Poll $Poll;
+            public function __construct (int &$hits, Poll $Poll)
+            {
+               $this->hits = &$hits;
+               $this->Poll = $Poll;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               if ($this->hits < 20) {
+                  usleep(1_000); // > SLICE_NS (15 ms) total wave time, but count($read) === 512 <= SLICE_BATCH!
+               }
+               if (++$this->hits >= 512) {
+                  $this->Poll->loop = false;
+               }
+
+               return true;
+            }
+         };
+         for ($i = 0; $i < 512; $i++) {
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($pair[0], false);
+            fwrite($pair[1], 'u');
+            @fclose($pair[1]);
+            $cleanup[] = $pair[0];
+            $Poll512->add($pair[0], Poll::EVENT_READ, $Pkg512);
+         }
+         $Poll512->defer(microtime(true) + 5.0, static function () use ($Poll512): void {
+            $Poll512->loop = false;
+         });
+         $Poll512->loop();
+         $exact512Unsliced = $hits512 === 512 && $Poll512->overloadNS === 0;
+         $Poll512->destroy();
+         $flush();
+
          yield new Assertion(
-            description: 'Fast >256 multi-listener wave dispatches ready listeners before client reads and accrues $overloadNS === 0 before destroy()',
-            fallback: 'first=' . ($Conns1->log[0] ?? 'none') . " hits={$ReadPkg1->hits} overloadNS={$overloadFastBeforeDestroy}"
+            description: 'Fast >512 multi-listener wave dispatches ready listeners before client reads with $overloadNS === 0, and exact 512-socket slow wave stays on unsliced fast path',
+            fallback: 'first=' . ($Conns1->log[0] ?? 'none') . " hits={$ReadPkg1->hits} overloadNS={$overloadFastBeforeDestroy} exact512=" . json_encode([$hits512, $exact512Unsliced])
          )
             ->expect([
                ($Conns1->log[0] ?? '') === 'accept',
-               $ReadPkg1->hits === 260,
+               $ReadPkg1->hits === 520,
                $overloadFastBeforeDestroy === 0,
+               $exact512Unsliced,
             ])
-            ->to->be([true, true, true])
+            ->to->be([true, true, true, true])
             ->assert();
 
          // @@ 2) Slow >256 wave: mid-wave timer, unread probe survives 2x64 sibling bursts (129 > old FRESH_CAP=128) BEFORE flight 1 + 2 more bursts across flights 1-2 (256+ total, kills missing tail rotation!) & completes 3 flights (FRESH_BUDGET=3, 4th exhausted) (Test Proof #1/#2, Security #1)
@@ -393,8 +438,8 @@ return new Test(
                   }
                }
                if ($this->State->floodCount === 20) {
-                  // Burst #1: 64 async connects on flooded L3 (backlog=128) -> accepted at hit 32 while L4 probe is STILL unread!
-                  for ($k = 0; $k < 64; $k++) {
+                  // Burst #1: 44 silent TCP connects on L3 + 88 silent 1-FD UDP sockets (132 > old FRESH_CAP=128) while L4 probe is STILL unread!
+                  for ($k = 0; $k < 44; $k++) {
                      $Burst = @stream_socket_client(
                         "tcp://{$this->addr3}",
                         $e,
@@ -406,6 +451,14 @@ return new Test(
                         stream_set_blocking($Burst, false);
                         $this->State->burstClis[] = $Burst;
                         $this->cleanup[] = $Burst;
+                     }
+                  }
+                  for ($k = 0; $k < 88; $k++) {
+                     $UDP = @stream_socket_server('udp://127.0.0.1:0', $eu, $su, STREAM_SERVER_BIND);
+                     if (is_resource($UDP)) {
+                        stream_set_blocking($UDP, false);
+                        $this->cleanup[] = $UDP;
+                        $this->Poll->add($UDP, Poll::EVENT_READ, $this->DummyPkg);
                      }
                   }
                   // Delete queued wave victim at index 40 (< 112!) -> skipped cleanly
@@ -436,8 +489,8 @@ return new Test(
                   }
                }
                if ($this->State->floodCount === 36) {
-                  // Burst #2: 64 more connects BEFORE flight1 -> hit 48 puts 129 entries in $fresh while probe is STILL unread at index 0 (kills FRESH_CAP=128!)
-                  for ($k = 0; $k < 64; $k++) {
+                  // Burst #2: 44 more connects BEFORE flight1 -> hit 48 puts 177 entries in $fresh while probe is STILL unread at index 0 (kills FRESH_CAP=128!)
+                  for ($k = 0; $k < 44; $k++) {
                      $Burst2 = @stream_socket_client(
                         "tcp://{$this->addr3}",
                         $e,
@@ -454,11 +507,11 @@ return new Test(
                }
                if ($this->State->floodCount === 52) {
                   // Keep Burst #1/#2 client FDs open & SILENT (no TCP FINs -> burst sockets stay unprogressed in $fresh!)
-                  // NOW write flight 1 (dispatched at hit 64 -> rotates probe to tail!) + Burst #3 (64 connects)
+                  // NOW write flight 1 (dispatched at hit 64 -> rotates probe to tail!) + Burst #3 (44 connects)
                   if (is_resource($this->State->probeCli)) {
                      @fwrite($this->State->probeCli, 'flight1');
                   }
-                  for ($k = 0; $k < 64; $k++) {
+                  for ($k = 0; $k < 44; $k++) {
                      $Burst3 = @stream_socket_client(
                         "tcp://{$this->addr3}",
                         $e,
@@ -474,8 +527,8 @@ return new Test(
                   }
                }
                if ($this->State->floodCount === 68) {
-                  // Keep Burst #3 client FDs open & SILENT while adding Burst #4 (256 silent sibling accepts -> proves Step 3 tail rotation!)
-                  for ($k = 0; $k < 64; $k++) {
+                  // Keep Burst #3 client FDs open & SILENT while adding Burst #4 (44 connects -> 264 total silent entries > 256 -> proves Step 3 tail rotation!)
+                  for ($k = 0; $k < 44; $k++) {
                      $Burst4 = @stream_socket_client(
                         "tcp://{$this->addr3}",
                         $e,
@@ -497,7 +550,7 @@ return new Test(
             }
          };
 
-         for ($i = 0; $i < 265; $i++) {
+         for ($i = 0; $i < 516; $i++) {
             $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
             stream_set_blocking($pair[0], false);
             stream_set_blocking($pair[1], false);
@@ -551,7 +604,7 @@ return new Test(
             ->expect([
                $state->timerFiredAt > 0 && $state->timerFiredAt < 64,
                $state->probeAcceptedAt > 0 && $state->probeAcceptedAt < 32,
-               $state->l3Accepted >= 240,
+               $state->l3Accepted >= 165,
                $state->probeRotatedOffHead,
                $state->probeReads === 3 && $state->probeRead3At > 52 && $state->probeRead3At < 144 && $state->probeEvictedAfter3,
                $state->victimHits === 0,
@@ -586,15 +639,16 @@ return new Test(
             public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
             {
                @fread($Socket, 16);
+               $this->State->Poll->del($Socket, Poll::EVENT_READ);
                if ($this->State->hits === 0) {
                   $this->State->acceptedBeforeHit1 = Connections::$accepted === 1;
                }
                $this->State->hits++;
-               // Trigger one interleave() around hit 16, then finish ALL 260 reads + index 260
+               // Trigger one interleave() around hit 16, then finish ALL 520 reads + index 520
                if ($this->State->hits <= 20) {
                   usleep(1_200);
                }
-               if ($this->State->hits >= 260) {
+               if ($this->State->hits >= 520) {
                   $this->State->Poll->defer(microtime(true) + 0.001, function (): void {
                      $this->State->Poll->loop = false;
                   });
@@ -603,13 +657,12 @@ return new Test(
                return true;
             }
          };
-         for ($i = 0; $i < 260; $i++) {
+         for ($i = 0; $i < 520; $i++) {
             $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
             stream_set_blocking($pair[0], false);
-            stream_set_blocking($pair[1], false);
             fwrite($pair[1], 'x');
+            @fclose($pair[1]);
             $cleanup[] = $pair[0];
-            $cleanup[] = $pair[1];
             $Poll3a->add($pair[0], Poll::EVENT_READ, $Pkg3a);
          }
          $Poll3a->add($BlockingL, Poll::EVENT_CONNECT, $Conns3a);
@@ -623,7 +676,7 @@ return new Test(
          $Poll3a->loop();
          $ms3a = (hrtime(true) - $t3a) / 1e6;
          $blockingFullWaveOk = $s3a->acceptedBeforeHit1
-            && $s3a->hits === 260
+            && $s3a->hits === 520
             && $ms3a < 1_500.0
             && Connections::$accepted === 1
             && Connections::$refused['accept'] === 0
@@ -692,10 +745,11 @@ return new Test(
             public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
             {
                @fread($Socket, 16);
+               $this->State->Poll->del($Socket, Poll::EVENT_READ);
                if (++$this->State->hits <= 20) {
                   usleep(1_200);
                }
-               if ($this->State->hits >= 260) {
+               if ($this->State->hits >= 520) {
                   $this->State->Poll->defer(microtime(true) + 0.001, function (): void {
                      $this->State->Poll->loop = false;
                   });
@@ -704,13 +758,12 @@ return new Test(
                return true;
             }
          };
-         for ($i = 0; $i < 260; $i++) {
+         for ($i = 0; $i < 520; $i++) {
             $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
             stream_set_blocking($pair[0], false);
-            stream_set_blocking($pair[1], false);
             fwrite($pair[1], 'm');
+            @fclose($pair[1]);
             $cleanup[] = $pair[0];
-            $cleanup[] = $pair[1];
             $PollM->add($pair[0], Poll::EVENT_READ, $PkgM);
          }
          $PollM->defer(microtime(true) + 5.0, static function () use ($PollM): void {
@@ -720,7 +773,7 @@ return new Test(
          $PollM->destroy();
          $flush();
          $acceptCountM1 = $mState->acceptCount;
-         $noDoubleAcceptMulti = $acceptCountM1 === 1 && $mState->receiveAtHit > 0 && $mState->receiveAtHit < 260;
+         $noDoubleAcceptMulti = $acceptCountM1 === 1 && $mState->receiveAtHit > 0 && $mState->receiveAtHit < 520;
 
          // @@ 3a-2b) Step 4 listener re-validation: Step 3 fresh callback closes/dels $LSib1 AND Fiber-schedules $LSib2 in the same interleave() (Test Proof #8)
          $LSib1 = stream_socket_server('tcp://127.0.0.1:0', $es1, $ss1, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
@@ -835,13 +888,12 @@ return new Test(
                return true;
             }
          };
-         for ($i = 0; $i < 260; $i++) {
+         for ($i = 0; $i < 520; $i++) {
             $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
             stream_set_blocking($pair[0], false);
-            stream_set_blocking($pair[1], false);
             fwrite($pair[1], 's');
+            @fclose($pair[1]);
             $cleanup[] = $pair[0];
-            $cleanup[] = $pair[1];
             $PollSib->add($pair[0], Poll::EVENT_READ, $SibFloodPkg);
          }
          $PollSib->defer(microtime(true) + 5.0, static function () use ($PollSib): void {
@@ -974,13 +1026,12 @@ return new Test(
                return true;
             }
          };
-         for ($i = 0; $i < 260; $i++) {
+         for ($i = 0; $i < 520; $i++) {
             $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
             stream_set_blocking($pair[0], false);
-            stream_set_blocking($pair[1], false);
             fwrite($pair[1], 'z');
+            @fclose($pair[1]);
             $cleanup[] = $pair[0];
-            $cleanup[] = $pair[1];
             $PollSl->add($pair[0], Poll::EVENT_READ, $SlFloodPkg);
          }
          $PollSl->defer(microtime(true) + 5.0, static function () use ($PollSl): void {
@@ -1205,12 +1256,10 @@ return new Test(
                   $this->State->Poll->add($spPend[0], Poll::EVENT_READ, $this->PendingPkg);
 
                   for ($j = 0; $j < 254; $j++) {
-                     $spSil = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
-                     stream_set_blocking($spSil[0], false);
-                     stream_set_blocking($spSil[1], false);
-                     $this->cleanup[] = $spSil[0];
-                     $this->cleanup[] = $spSil[1];
-                     $this->State->Poll->add($spSil[0], Poll::EVENT_READ, $this->DummyPkg);
+                     $spSil = stream_socket_server('udp://127.0.0.1:0', $eu, $su, STREAM_SERVER_BIND);
+                     stream_set_blocking($spSil, false);
+                     $this->cleanup[] = $spSil;
+                     $this->State->Poll->add($spSil, Poll::EVENT_READ, $this->DummyPkg);
                   }
                   for ($j = 0; $j < 8; $j++) {
                      $c = @stream_socket_client("tcp://{$this->addr}", $e, $s, 1.0, STREAM_CLIENT_CONNECT);
@@ -1227,7 +1276,7 @@ return new Test(
                return true;
             }
          };
-         for ($i = 0; $i < 260; $i++) {
+         for ($i = 0; $i < 520; $i++) {
             $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
             stream_set_blocking($pair[0], false);
             fwrite($pair[1], 'a');
@@ -1324,14 +1373,12 @@ return new Test(
                $h = ++$this->State->hits;
                usleep(1_200);
                if ($h === 2) {
-                  // 255 silent + 1 slow ready (ONLY ready entry in $probe -> 0 unserviced entries left!)
+                  // 255 silent 1-FD UDP sockets + 1 slow ready (ONLY ready entry in $probe -> 0 unserviced entries left!)
                   for ($j = 0; $j < 255; $j++) {
-                     $spSil = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
-                     stream_set_blocking($spSil[0], false);
-                     stream_set_blocking($spSil[1], false);
-                     $this->cleanup[] = $spSil[0];
-                     $this->cleanup[] = $spSil[1];
-                     $this->State->Poll->add($spSil[0], Poll::EVENT_READ, $this->DummyPkg);
+                     $spSil = stream_socket_server('udp://127.0.0.1:0', $eu, $su, STREAM_SERVER_BIND);
+                     stream_set_blocking($spSil, false);
+                     $this->cleanup[] = $spSil;
+                     $this->State->Poll->add($spSil, Poll::EVENT_READ, $this->DummyPkg);
                   }
                   $spSlow = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
                   stream_set_blocking($spSlow[0], false);
@@ -1355,7 +1402,7 @@ return new Test(
                return true;
             }
          };
-         for ($i = 0; $i < 260; $i++) {
+         for ($i = 0; $i < 520; $i++) {
             $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
             stream_set_blocking($pair[0], false);
             fwrite($pair[1], 'b');
@@ -1401,13 +1448,12 @@ return new Test(
                return true;
             }
          };
-         for ($i = 0; $i < 260; $i++) {
+         for ($i = 0; $i < 520; $i++) {
             $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
             stream_set_blocking($pair[0], false);
-            stream_set_blocking($pair[1], false);
             fwrite($pair[1], 'd');
+            @fclose($pair[1]);
             $cleanup[] = $pair[0];
-            $cleanup[] = $pair[1];
             $PollD->add($pair[0], Poll::EVENT_READ, $PkgD);
          }
          $PollD->defer(microtime(true) + 5.0, static function () use ($PollD): void {
@@ -1486,13 +1532,12 @@ return new Test(
                return true;
             }
          };
-         for ($i = 0; $i < 260; $i++) {
+         for ($i = 0; $i < 520; $i++) {
             $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
             stream_set_blocking($pair[0], false);
-            stream_set_blocking($pair[1], false);
             fwrite($pair[1], 'z');
+            @fclose($pair[1]);
             $cleanup[] = $pair[0];
-            $cleanup[] = $pair[1];
             $PollFib->add($pair[0], Poll::EVENT_READ, $FibFlood);
          }
          $PollFib->defer(microtime(true) + 5.0, static function () use ($PollFib): void {
@@ -1584,13 +1629,12 @@ return new Test(
                return true;
             }
          };
-         for ($i = 0; $i < 260; $i++) {
+         for ($i = 0; $i < 520; $i++) {
             $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
             stream_set_blocking($pair[0], false);
-            stream_set_blocking($pair[1], false);
             fwrite($pair[1], 'g');
+            @fclose($pair[1]);
             $cleanup[] = $pair[0];
-            $cleanup[] = $pair[1];
             $PollGuard->add($pair[0], Poll::EVENT_READ, $GuardFlood);
          }
          $PollGuard->defer(microtime(true) + 5.0, static function () use ($PollGuard): void {

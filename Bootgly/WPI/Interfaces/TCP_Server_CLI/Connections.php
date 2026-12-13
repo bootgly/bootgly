@@ -166,6 +166,12 @@ class Connections implements WPI\Connections, Acceptor
    private static null|Scheduler $OverflowLoop = null;
    private const int OVERLOAD_THRESHOLD_NS = 700_000_000;
    private const int OVERLOAD_SUSTAIN_SECONDS = 2;
+   // ! Minimum live connections per worker before sustained wave overload may
+   //   enter `$overloaded` → `$pressured` (`Connection: close` shedding, H-HSC-38):
+   //   prevents legitimate saturated keep-alive fleets (`uneven-con` ~1k/worker,
+   //   `json-comp @16384` ~256–320/worker) from self-closing while still latching
+   //   at 2 s on 10k–16.3k/worker adversarial floods.
+   private const int OVERLOAD_MIN_CONNECTIONS = 2_048;
    // @ Kernel `SO_SNDBUF` & deferred-write slow-read bounds (H-HSC-37)
    private const int DRAINING_HIGH_WATER = 256;
    private const int DRAINING_CAP = 384;
@@ -444,29 +450,32 @@ class Connections implements WPI\Connections, Acceptor
       $live = count(self::$Connections);
       $budget = max(0, Server::$maxWorkerPendingBytes);
       if ($budget > 0) {
-         $resident = Buffers::measure(Shares::Resident);
-         $available = max(0, $budget - $resident);
-         $transient = max(0, Server::$pendingBytes - $resident);
-         if (self::$memoryPressured === false) {
-            if ($transient > 0 && $transient >= intdiv($available, 2)) {
-               self::$memoryPressured = true;
+         // ? Mathematically exact fast-skip: since `$resident >= 0`, `$transient >= ($budget - $resident) / 2`
+         //   implies `$pendingBytes >= ($budget + $resident) / 2 >= intdiv($budget, 2)`.
+         if (self::$memoryPressured || Server::$pendingBytes >= intdiv($budget, 2)) {
+            $resident = Buffers::measure(Shares::Resident);
+            $available = max(0, $budget - $resident);
+            $transient = max(0, Server::$pendingBytes - $resident);
+            if (self::$memoryPressured === false) {
+               if ($transient > 0 && $transient >= intdiv($available, 2)) {
+                  self::$memoryPressured = true;
+               }
             }
-         }
-         else if ($transient <= intdiv($available, 4)) {
-            self::$memoryPressured = false;
+            else if ($transient <= intdiv($available, 4)) {
+               self::$memoryPressured = false;
+            }
          }
       }
       else {
          self::$memoryPressured = false;
       }
 
-      $unackedCount = count(self::$Draining) + count(self::$SlowLingering);
       if (self::$drainingEvictions > 0) {
          self::$drainingPressured = true;
       }
       else if (
          self::$drainingPressured
-         && $unackedCount <= intdiv(self::DRAINING_HIGH_WATER, 2)
+         && (count(self::$Draining) + count(self::$SlowLingering)) <= intdiv(self::DRAINING_HIGH_WATER, 2)
       ) {
          self::$drainingPressured = false;
       }
@@ -593,7 +602,7 @@ class Connections implements WPI\Connections, Acceptor
             self::$Draining !== []
             && (count(self::$Draining) + count(self::$SlowLingering)) > self::DRAINING_CAP
          ) {
-            self::schedule((int) hrtime(true));
+            self::schedule();
          }
          else if (self::$overflowTimer > 0) {
             self::unarm();
@@ -628,7 +637,7 @@ class Connections implements WPI\Connections, Acceptor
       }
    }
    /** Arm one coalesced 50 ms one-shot overflow drain timer while `$Draining` is non-empty and `$unacked > DRAINING_CAP` (H-HSC-37). */
-   private static function schedule (int $nowNS): void
+   private static function schedule (null|int $nowNS = null): void
    {
       $Loop = Server::$Event ?? null;
       if (
@@ -642,6 +651,7 @@ class Connections implements WPI\Connections, Acceptor
       if (self::$overflowTimer > 0 && self::$OverflowLoop === $Loop) {
          return;
       }
+      $nowNS ??= (int) hrtime(true);
       self::unarm();
       $token = ++self::$overflowToken;
       $Sentinel = new class ($token, self::clear(...)) {
@@ -803,7 +813,11 @@ class Connections implements WPI\Connections, Acceptor
             self::unarm();
          }
          self::$Writing[$id] = $Connection;
-         if (self::$memoryPressured === false && Server::$maxWorkerPendingBytes > 0) {
+         if (
+            self::$memoryPressured === false
+            && Server::$maxWorkerPendingBytes > 0
+            && Server::$pendingBytes >= intdiv(Server::$maxWorkerPendingBytes, 2)
+         ) {
             $resident = Buffers::measure(Shares::Resident);
             $available = max(0, Server::$maxWorkerPendingBytes - $resident);
             $transient = max(0, Server::$pendingBytes - $resident);
@@ -1359,7 +1373,10 @@ class Connections implements WPI\Connections, Acceptor
          if ($deltaNS < 0) {
             $deltaNS = $overloadNS;
          }
-         if ($deltaNS >= self::OVERLOAD_THRESHOLD_NS) {
+         if (
+            $deltaNS >= self::OVERLOAD_THRESHOLD_NS
+            && (self::$overloaded || count(self::$Connections) >= self::OVERLOAD_MIN_CONNECTIONS)
+         ) {
             if (++self::$overloadSeconds >= self::OVERLOAD_SUSTAIN_SECONDS) {
                self::$overloaded = true;
             }
@@ -1444,7 +1461,8 @@ class Connections implements WPI\Connections, Acceptor
       //       (or `RECLAIM_MIN_AGE` under pressure / high-water) are aborted
       //       via `SO_LINGER {1, 0}`.
       self::$drainingEvictions = 0;
-      if (self::$Draining !== []) {
+      $hadDraining = self::$Draining !== [];
+      if ($hadDraining) {
          self::$DrainProbe ??= (Closure::bind(
             static fn (): Closure => Connection::examine(),
             null,
@@ -1492,7 +1510,9 @@ class Connections implements WPI\Connections, Acceptor
       ) {
          self::unarm();
       }
-      self::evaluate();
+      if ($hadDraining || self::$drainingPressured) {
+         self::evaluate();
+      }
 
       // @@ Carrying connections with an armed header-read deadline are checked
       //    even when `connectionIdleTimeout === 0` (not in `$Supervised`).
