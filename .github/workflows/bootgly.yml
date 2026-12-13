@@ -263,6 +263,29 @@ jobs:
           echo "::error::cannot start Redis from any registry"
           exit 1
 
+      # # Suite timing ledger cache (LPT scheduling hints for --parallel)
+      # ! Trusted refs read-write; internal PRs restore read-only; fork PRs bypass.
+      -
+        name: Cache suite durations
+        if: github.event_name != 'pull_request'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/bootgly-durations.json
+          key: durations-v1-${{ matrix.os }}-${{ matrix.php }}-${{ hashFiles('tests/autoboot.php') }}
+          restore-keys: |
+            durations-v1-${{ matrix.os }}-${{ matrix.php }}-
+            durations-v1-
+      -
+        name: Restore suite durations (internal PR)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/bootgly-durations.json
+          key: durations-v1-${{ matrix.os }}-${{ matrix.php }}-${{ hashFiles('tests/autoboot.php') }}
+          restore-keys: |
+            durations-v1-${{ matrix.os }}-${{ matrix.php }}-
+            durations-v1-
+
       # # Runner cells
       -
         name: Set up PHP
@@ -320,6 +343,10 @@ jobs:
           BOOTGLY_CI_PHP: ${{ matrix.php }}
           BOOTGLY_CI_XDEBUG: ${{ matrix.coverage == 'xdebug' && '1' || '0' }}
           BOOTGLY_CI_APCU: ${{ runner.os == 'Linux' && '1' || '0' }}
+          BOOTGLY_CI_PARALLEL: ${{ runner.os == 'Linux' && '4' || '2' }}
+          BOOTGLY_CI_DURATIONS_TOP: 15
+          BOOTGLY_CI_DURATIONS_IN: ${{ runner.temp }}/bootgly-durations.json
+          BOOTGLY_CI_DURATIONS_OUT: ${{ runner.temp }}/bootgly-durations.json
           REDIS_HOST: ${{ runner.os == 'Linux' && '127.0.0.1' || '' }}
           REDIS_PORT: ${{ runner.os == 'Linux' && '6379' || '' }}
         run: bash .github/scripts/test.sh
@@ -439,6 +466,10 @@ jobs:
           BOOTGLY_TEST_TRACE: 1
           BOOTGLY_CI_BUDGET: ${{ matrix.budget }}
           BOOTGLY_CI_PHP: ${{ matrix.php }}
+          BOOTGLY_CI_PARALLEL: 4
+          BOOTGLY_CI_DURATIONS_TOP: 15
+          BOOTGLY_CI_DURATIONS_IN: /run/bootgly-ci/bootgly-durations.json
+          BOOTGLY_CI_DURATIONS_OUT: /run/bootgly-ci/bootgly-durations.json
         # ! --init: docker-init is PID 1 and reaps orphans (TEST-11).
         #   --user: the runner's uid/gid, so the suite runs unprivileged and
         #   owns the bind-mounted checkout. The rest gives the container what
@@ -458,7 +489,10 @@ jobs:
             --add-host redis.ci:host-gateway \
             --env REDIS_HOST=redis.ci --env REDIS_PORT=6379 \
             --env BOOTGLY_TEST_TRACE --env BOOTGLY_CI_BUDGET --env BOOTGLY_CI_PHP \
+            --env BOOTGLY_CI_PARALLEL --env BOOTGLY_CI_DURATIONS_TOP \
+            --env BOOTGLY_CI_DURATIONS_IN --env BOOTGLY_CI_DURATIONS_OUT \
             --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            --volume "$RUNNER_TEMP:/run/bootgly-ci" \
             --workdir "$GITHUB_WORKSPACE" \
             bootgly-matrix-cell bash .github/scripts/test.sh
       -
@@ -549,6 +583,26 @@ jobs:
           extensions: mbstring, pcntl, posix, sockets, readline, session, sqlite3, fileinfo, ctype, iconv, tokenizer, zlib, sysvsem, sysvshm, simplexml, openssl
           coverage: pcov
       -
+        name: Cache suite durations
+        if: github.event_name != 'pull_request'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/bootgly-durations.json
+          key: durations-v1-coverage-8.4-${{ hashFiles('tests/autoboot.php') }}
+          restore-keys: |
+            durations-v1-coverage-8.4-
+            durations-v1-
+      -
+        name: Restore suite durations (internal PR)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/bootgly-durations.json
+          key: durations-v1-coverage-8.4-${{ hashFiles('tests/autoboot.php') }}
+          restore-keys: |
+            durations-v1-coverage-8.4-
+            durations-v1-
+      -
         name: Run Bootgly Test command under coverage
         env:
           BOOTGLY_TEST_TRACE: 1
@@ -556,6 +610,10 @@ jobs:
           BOOTGLY_CI_BUDGET: 1500
           BOOTGLY_CI_PHP: '8.4'
           BOOTGLY_CI_XDEBUG: 0
+          BOOTGLY_CI_PARALLEL: 4
+          BOOTGLY_CI_DURATIONS_TOP: 15
+          BOOTGLY_CI_DURATIONS_IN: ${{ runner.temp }}/bootgly-durations.json
+          BOOTGLY_CI_DURATIONS_OUT: ${{ runner.temp }}/bootgly-durations.json
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.base_ref }}
           HEAD: ${{ github.head_ref }}

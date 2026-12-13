@@ -21,6 +21,7 @@ use function clearstatcache;
 use function count;
 use function fclose;
 use function getcwd;
+use function getenv;
 use function is_array;
 use function is_resource;
 use function json_decode;
@@ -206,6 +207,8 @@ return new Test(
          //   outside it too)
          $elsewhere = Temporaries::reserve('mcp-skills-elsewhere');
          $made[] = $elsewhere;
+         $environment = getenv();
+         unset($environment['BOOTGLY_STORAGE_DIR']);
          $Process = proc_open(
             [
                PHP_BINARY,
@@ -226,7 +229,8 @@ return new Test(
             ],
             [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $Pipes,
-            $elsewhere
+            $elsewhere,
+            $environment
          );
          $output = '';
          $error = 'unspawned';

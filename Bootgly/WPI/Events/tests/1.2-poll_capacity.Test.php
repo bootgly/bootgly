@@ -176,10 +176,14 @@ return new Test(
                . 'posix_setrlimit(POSIX_RLIMIT_NOFILE, 200, $h);'
                . '$low = (new Bootgly\WPI\Events\Poll($c))->capacity;'
                . 'echo json_encode([$high === $expHigh, $high, $expHigh, $low]);';
+            $env = getenv();
+            unset($env['BOOTGLY_STORAGE_DIR']);
             $Proc = proc_open(
                [PHP_BINARY, '-d', 'open_basedir=' . $root, '-r', $code],
                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
-               $Pipes
+               $Pipes,
+               null,
+               $env
             );
             $fallbackOut = null;
             if (is_resource($Proc)) {

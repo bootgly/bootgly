@@ -43,7 +43,7 @@ return new Test(
       // ! A hostile stub Redis, driven in a child process without ext-redis
       $script = __DIR__ . '/redis-injection.php';
       $output = @shell_exec(
-         $command . $options
+         'unset BOOTGLY_STORAGE_DIR; ' . $command . $options
             . ' -r ' . escapeshellarg('require $_SERVER["argv"][1] ?? "";')
             . ' ' . escapeshellarg($script) . ' 2>/dev/null'
       );

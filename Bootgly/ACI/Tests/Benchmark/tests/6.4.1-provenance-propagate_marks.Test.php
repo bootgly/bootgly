@@ -66,7 +66,9 @@ return new Test(
          suffix: 'identity',
       );
 
-      $file = BOOTGLY_WORKING_DIR . $relative;
+      $file = str_starts_with($relative, 'storage/')
+         ? BOOTGLY_STORAGE_DIR . substr($relative, 8)
+         : BOOTGLY_WORKING_DIR . $relative;
       $marks = is_file($file) ? (string) file_get_contents($file) : '';
 
       is_file($file) && unlink($file);

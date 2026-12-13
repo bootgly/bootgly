@@ -60,6 +60,7 @@ return new Test(
       $oldConnections = Connections::$Connections;
       $OldProtocols = TCP_Server_CLI::$Protocols;
       $OldHTTPProtocols = HTTP_Server_CLI::$protocols;
+      $OldUpgrades = HTTP_Server_CLI::$Upgrades;
       $oldHTTP2 = HTTP_Server_CLI::$enableHTTP2;
       $oldHealth = HTTP_Server_CLI::$health;
       $OldRequest = isSet(HTTP_Server_CLI::$Request) ? HTTP_Server_CLI::$Request : null;
@@ -474,7 +475,9 @@ return new Test(
             }
          };
          $BootServer = new HTTP_Server_CLI(Mode: Modes::Test);
+         $BootServer->configure(new HTTP_Server_CLI\Configs(host: '127.0.0.1', port: 0, workers: 1));
          $BootServer->on(Events::RequestReceived, static fn (Request $R, Response $Res): Response => $Res(body: 'ok'));
+         HTTP_Server_CLI::$Upgrades = [];
          $BootMethod = new ReflectionMethod(HTTP_Server_CLI::class, 'booting');
          Request::$maxBodySize = Decoder_HTTP2::$maxConnectionBodySize + 1024;
 
@@ -560,6 +563,7 @@ return new Test(
          }
          TCP_Server_CLI::$Protocols = $OldProtocols;
          HTTP_Server_CLI::$protocols = $OldHTTPProtocols;
+         HTTP_Server_CLI::$Upgrades = $OldUpgrades;
          HTTP_Server_CLI::$enableHTTP2 = $oldHTTP2;
          HTTP_Server_CLI::$health = $oldHealth;
          if ($OldRequest !== null) {

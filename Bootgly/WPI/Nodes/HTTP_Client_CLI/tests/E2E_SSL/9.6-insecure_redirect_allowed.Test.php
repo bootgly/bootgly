@@ -14,7 +14,7 @@ return new Test(
    //   actually dialed here, so it reaches the TLS mock in cleartext and dies
    //   in the handshake — what matters is that it was NOT refused up front.
    response: function () {
-      return "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:9998/moved\r\n"
+      return "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:9993/moved\r\n"
          . "Content-Length: 0\r\nConnection: close\r\n\r\n";
    },
 
@@ -45,7 +45,7 @@ return new Test(
       );
 
       yield assert(
-         assertion: $secureAfter === true && $portAfter === 9998,
+         assertion: $secureAfter === true && $portAfter === 9993,
          description: 'TLS transport restored after the downgraded hop: secure='
             . var_export($secureAfter, true) . " port=" . var_export($portAfter, true)
       );

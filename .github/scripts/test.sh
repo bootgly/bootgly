@@ -6,10 +6,14 @@
 # through the same preflight, session isolation, budget and diagnostics.
 #
 #    usage: test.sh [bootgly test arguments]     (default: --bootgly)
-#    env    BOOTGLY_CI_BUDGET  seconds before the run counts as stalled (default 600)
-#           BOOTGLY_CI_PHP     the PHP minor version the cell claims (preflight checks it)
-#           BOOTGLY_CI_XDEBUG  1 when the cell runs Xdebug in coverage mode (default 0: absent)
-#           BOOTGLY_CI_APCU    1 when the cell must run the APCu specs: ext-apcu with apc.enable_cli
+#    env    BOOTGLY_CI_BUDGET         seconds before the run counts as stalled (default 600)
+#           BOOTGLY_CI_PHP            the PHP minor version the cell claims (preflight checks it)
+#           BOOTGLY_CI_XDEBUG         1 when the cell runs Xdebug in coverage mode (default 0: absent)
+#           BOOTGLY_CI_APCU           1 when the cell must run the APCu specs: ext-apcu with apc.enable_cli
+#           BOOTGLY_CI_PARALLEL       optional parallel worker count passed to `--parallel`
+#           BOOTGLY_CI_DURATIONS_TOP  optional slowest-suites count passed to `--durations`
+#           BOOTGLY_CI_DURATIONS_IN   optional timing ledger path passed to `--durations-in`
+#           BOOTGLY_CI_DURATIONS_OUT  optional timing ledger path passed to `--durations-out`
 set -eo pipefail
 
 # ! Darwin ships no util-linux, procps nor iproute2. The macOS cell installs
@@ -53,6 +57,18 @@ php .github/scripts/preflight.php
 BUDGET="${BOOTGLY_CI_BUDGET:-600}"
 if [ "$#" -eq 0 ]; then
    set -- --bootgly
+fi
+if [ -n "${BOOTGLY_CI_PARALLEL:-}" ]; then
+   set -- "$@" "--parallel=${BOOTGLY_CI_PARALLEL}"
+fi
+if [ -n "${BOOTGLY_CI_DURATIONS_TOP:-}" ]; then
+   set -- "$@" "--durations=${BOOTGLY_CI_DURATIONS_TOP}"
+fi
+if [ -n "${BOOTGLY_CI_DURATIONS_IN:-}" ]; then
+   set -- "$@" "--durations-in=${BOOTGLY_CI_DURATIONS_IN}"
+fi
+if [ -n "${BOOTGLY_CI_DURATIONS_OUT:-}" ]; then
+   set -- "$@" "--durations-out=${BOOTGLY_CI_DURATIONS_OUT}"
 fi
 
 # ---

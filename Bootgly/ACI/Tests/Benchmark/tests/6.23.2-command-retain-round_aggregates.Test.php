@@ -107,6 +107,7 @@ return new Test(
          $environment['BENCHMARK_JSON_TOKEN'],
          $environment['BENCHMARK_JSON_RESULT'],
          $environment['BENCHMARK_RUNTIME_FINGERPRINT'],
+         $environment['BOOTGLY_STORAGE_DIR'],
       );
       // ! The fixture case is no Git checkout: attribute it explicitly
       $environment['BOOTGLY_BENCHMARKS_SHA'] = str_repeat('c', 40);

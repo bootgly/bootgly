@@ -11,7 +11,7 @@ return new Test(
    //   Location would put the Authorization header and the body on the wire in
    //   cleartext (HCLI-8). The client must fail the request without dialing.
    response: function () {
-      return "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:9998/moved\r\n"
+      return "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:9993/moved\r\n"
          . "Content-Length: 0\r\nConnection: close\r\n\r\n";
    },
 

@@ -49,7 +49,7 @@ return new Test(
 
       $lanes = [];
       $lanes[] = $run('');
-      $lanes[] = $run('PHP_INI_SCAN_DIR= ');
+      $lanes[] = $run('unset BOOTGLY_STORAGE_DIR; PHP_INI_SCAN_DIR= ');
 
       $seen = [];
       foreach ($lanes as $observed) {

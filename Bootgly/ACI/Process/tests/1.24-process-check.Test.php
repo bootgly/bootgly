@@ -113,11 +113,14 @@ $L1->release();
 echo json_encode(['check' => $checkSelf, 'swept' => $swept, 'liveKept' => $liveKept, 'orphanGone' => $orphanGone, 'a1' => $a1, 'a2' => $a2]);
 PHP;
          $pp = [];
+         $pEnv = getenv();
+         unset($pEnv['BOOTGLY_STORAGE_DIR']);
          $pProc = proc_open(
             [PHP_BINARY, '-n', '-d', 'disable_functions=posix_kill', '-d', "sys_temp_dir={$probeDir}", '-d', "open_basedir={$openBase}", '-r', $probeCode, BOOTGLY_ROOT_DIR . 'autoboot.php', $probeDir, (string) $ownerUID],
             [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $pp,
-            $probeDir
+            $probeDir,
+            $pEnv
          );
          if (is_resource($pProc)) {
             $pOut = trim((string) stream_get_contents($pp[1]));

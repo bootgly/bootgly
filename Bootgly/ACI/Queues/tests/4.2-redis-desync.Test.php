@@ -23,7 +23,7 @@ return new Test(
       // ! A scripted stub Redis, driven in a child process without ext-redis
       $script = __DIR__ . '/redis-desync.php';
       $output = @shell_exec(
-         'PHP_INI_SCAN_DIR= ' . escapeshellarg($PHP)
+         'unset BOOTGLY_STORAGE_DIR; PHP_INI_SCAN_DIR= ' . escapeshellarg($PHP)
             . ' -r ' . escapeshellarg('require $_SERVER["argv"][1] ?? "";')
             . ' ' . escapeshellarg($script) . ' 2>/dev/null'
       );

@@ -37,7 +37,7 @@ return new Test(
    test: function () {
       // ! A child that boots Bootgly confined to the repository and measures without COLUMNS/LINES
       $Environment = getenv();
-      unset($Environment['COLUMNS'], $Environment['LINES']);
+      unset($Environment['COLUMNS'], $Environment['LINES'], $Environment['BOOTGLY_STORAGE_DIR']);
       $Environment['TERM'] = 'xterm-256color';
       $Process = proc_open(
          [

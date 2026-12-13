@@ -139,5 +139,9 @@ return new Suite(
       '9.6.1-Results-skips',
       // # the list output level decides how deep a case prints (--output)
       '9.7.1-Suite-output_levels',
+      // # 1.5.0: coverage snapshot export/merge, LPT scheduling/sharding, and parallel pool parity
+      '7.4.1-Coverage-Snapshot_and_merge',
+      '9.8.1-Suites-Durations_and_Scheduler',
+      '9.8.2-Suites-Parallel_and_CLI_parity',
    ]
 );

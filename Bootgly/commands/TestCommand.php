@@ -18,9 +18,11 @@ use const BOOTGLY_WORKING_DIR;
 use const DIRECTORY_SEPARATOR;
 use const FILTER_VALIDATE_BOOL;
 use const JSON_THROW_ON_ERROR;
+use const JSON_UNESCAPED_SLASHES;
 use const PHP_BINARY;
 use const PHP_EOL;
 use const SIG_IGN;
+use const SIG_UNBLOCK;
 use const SIGPIPE;
 use const STDERR;
 use const STDIN;
@@ -31,12 +33,16 @@ use function array_intersect_key;
 use function array_key_last;
 use function array_keys;
 use function array_map;
+use function array_merge;
 use function array_slice;
 use function array_unique;
 use function array_values;
 use function basename;
 use function bin2hex;
+use function chmod;
 use function chr;
+use function cli_get_process_title;
+use function cli_set_process_title;
 use function constant;
 use function count;
 use function defined;
@@ -46,13 +52,17 @@ use function escapeshellarg;
 use function explode;
 use function extension_loaded;
 use function fclose;
+use function fflush;
+use function fgets;
 use function file_get_contents;
 use function file_put_contents;
 use function filter_var;
 use function fopen;
 use function function_exists;
 use function fwrite;
+use function gc_collect_cycles;
 use function get_cfg_var;
+use function get_included_files;
 use function get_resources;
 use function getcwd;
 use function getenv;
@@ -71,6 +81,7 @@ use function is_link;
 use function is_resource;
 use function is_scalar;
 use function is_string;
+use function is_writable;
 use function json_decode;
 use function json_encode;
 use function ltrim;
@@ -81,11 +92,14 @@ use function min;
 use function ob_end_clean;
 use function ob_start;
 use function passthru;
+use function pcntl_alarm;
 use function pcntl_async_signals;
 use function pcntl_exec;
 use function pcntl_signal;
 use function pcntl_signal_get_handler;
+use function pcntl_sigprocmask;
 use function posix_kill;
+use function posix_setpgid;
 use function preg_match;
 use function preg_replace;
 use function printf;
@@ -115,6 +129,7 @@ use function strpos;
 use function strtolower;
 use function substr;
 use function substr_count;
+use function trim;
 use function unlink;
 use Closure;
 use InvalidArgumentException;
@@ -131,6 +146,7 @@ use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Tests;
 use Bootgly\ACI\Tests\Assertion;
+use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Benchmark;
 use Bootgly\ACI\Tests\Benchmark\Artifacts;
 use Bootgly\ACI\Tests\Benchmark\Configs;
@@ -152,10 +168,14 @@ use Bootgly\ACI\Tests\Coverage\Drivers\Nothing;
 use Bootgly\ACI\Tests\Coverage\Drivers\PCOV;
 use Bootgly\ACI\Tests\Coverage\Drivers\XDebug;
 use Bootgly\ACI\Tests\Coverage\Gate;
+use Bootgly\ACI\Tests\Coverage\Snapshot;
 use Bootgly\ACI\Tests\Results;
 use Bootgly\ACI\Tests\Suite;
 use Bootgly\ACI\Tests\Suite\Outputs;
 use Bootgly\ACI\Tests\Suites;
+use Bootgly\ACI\Tests\Suites\Durations;
+use Bootgly\ACI\Tests\Suites\Scheduler;
+use Bootgly\ACI\Tests\Suites\Workers;
 use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\API\Environment;
 use Bootgly\API\Environment\Agent;
@@ -191,7 +211,10 @@ class TestCommand extends Command
     * @var array<int,string>
     */
    private const array SETTINGS = [
+      'memory_limit',
       'opcache.enable_cli',
+      'opcache.jit',
+      'opcache.jit_buffer_size',
       'pcov.directory',
       'pcov.enabled',
       'pcov.exclude',
@@ -220,6 +243,13 @@ class TestCommand extends Command
       'Measure every PHP source under DIR — files no test loaded count at zero' => ['--coverage-path=DIR'],
       'Fail when covered statements are below PERCENT @#Black:(0-100)@;' => ['--coverage-floor=PERCENT'],
       'Fail when a class, trait or enum has no covered statement' => ['--coverage-classes'],
+      'Export raw coverage snapshot JSON to PATH (for parallel or sharded merges)' => ['--coverage-export=PATH'],
+      'Merge raw coverage snapshots (paths/glob) and render/gate without running suites' => ['--coverage-merge=GLOB'],
+      'Run suites in parallel across N isolated workers @#Black:(default: 1; bare/auto = CPU count)@;' => ['--parallel[=N|auto]'],
+      'Run only shard K of N using LPT deterministic partitioning' => ['--shard=K/N'],
+      'Print the N slowest test suites @#Black:(default: 10)@;' => ['--durations[=N]'],
+      'Load historical suite durations JSON for LPT scheduling and sharding' => ['--durations-in=PATH'],
+      'Write measured suite durations JSON to PATH' => ['--durations-out=PATH'],
       'Output view, rendering only: @#Cyan:list | heatmap@; @#Black:(default: heatmap on a terminal)@;' => ['--view=MODE'],
       'List output depth: @#Cyan:suite | case | assertion@; @#Black:(default: suite for a full run into a pipe or file, assertion otherwise)@;' => ['--output=LEVEL'],
       'Stop at the first failing case @#Black:(default: report every failure)@;' => ['--fail-fast'],
@@ -249,6 +279,10 @@ class TestCommand extends Command
    private bool $gated = true;
    /** Set once the sweep reached its own end — an abrupt end leaves it false */
    private bool $completed = false;
+   /** True when this process runs as an internal parallel worker subprocess */
+   private bool $worker = false;
+   /** True when this run executes standalone `--coverage-merge` without suites */
+   private bool $merged = false;
    /** The running sweep — the verdict handler reads its tally after an abrupt end */
    private null|Suites $Suites = null;
    /**
@@ -307,7 +341,7 @@ class TestCommand extends Command
          $settings = ['-d', 'zend.assertions=1', '-d', 'bootgly.assertions=1'];
          foreach (self::SETTINGS as $setting) {
             $value = ini_get($setting);
-            if ($value !== false) {
+            if ($value !== false && ($value !== '' || str_starts_with($setting, 'opcache.') === false)) {
                $settings[] = '-d';
                $settings[] = "{$setting}={$value}";
             }
@@ -360,6 +394,11 @@ class TestCommand extends Command
       // where the signal can still be ignored. Forked children inherit this
       // callback, so only the process that registered it may run it.
       if (function_exists('pcntl_signal')) {
+         // ! Ignore SIGPIPE process-wide before any suite runs so forked helper
+         //   children that inherit open TLS streams from an earlier suite never
+         //   die with signal 13 during PHP shutdown resource teardown.
+         pcntl_signal(SIGPIPE, SIG_IGN, false);
+
          $owner = getmypid();
          register_shutdown_function(static function () use ($owner): void {
             if (getmypid() !== $owner) {
@@ -377,6 +416,33 @@ class TestCommand extends Command
          });
       }
 
+      // ! Worker detection — parallel worker subprocesses spawned by `Workers`
+      //   skip agent auto-detection, temporary sweeps, and human banners.
+      //   Immediately clear the worker markers from the process environment so
+      //   suites that spawn nested `bootgly test` children (coverage probes,
+      //   harness/verdict tests) NEVER inherit worker mode and block on control IO.
+      $workerToken = getenv('BOOTGLY_TEST_WORKER');
+      $workerMode = getenv('BOOTGLY_TEST_WORKER_MODE');
+      $workerCoverage = getenv('BOOTGLY_TEST_WORKER_COVERAGE');
+      $workerFd = getenv('BOOTGLY_TEST_WORKER_FD');
+      $this->worker = is_string($workerToken) && $workerToken !== '';
+      if ($this->worker) {
+         putenv('BOOTGLY_TEST_WORKER');
+         putenv('BOOTGLY_TEST_WORKER_MODE');
+         putenv('BOOTGLY_TEST_WORKER_COVERAGE');
+         putenv('BOOTGLY_TEST_WORKER_FD');
+         unset(
+            $_ENV['BOOTGLY_TEST_WORKER'],
+            $_ENV['BOOTGLY_TEST_WORKER_MODE'],
+            $_ENV['BOOTGLY_TEST_WORKER_COVERAGE'],
+            $_ENV['BOOTGLY_TEST_WORKER_FD'],
+            $_SERVER['BOOTGLY_TEST_WORKER'],
+            $_SERVER['BOOTGLY_TEST_WORKER_MODE'],
+            $_SERVER['BOOTGLY_TEST_WORKER_COVERAGE'],
+            $_SERVER['BOOTGLY_TEST_WORKER_FD']
+         );
+      }
+
       // ! Agent detection
       // When an AI agent drives `bootgly test`, the `bootgly` executable
       // re-invokes itself via proc_open with a pipe on fd 1, drains the
@@ -385,11 +451,20 @@ class TestCommand extends Command
       //   - enable Results collection
       //   - suppress the framework's own human output (guards on Results::$enabled)
       //   - emit Results::encode() at the end
-      $Agent = Agent::detect();
-      if ($Agent->detected) {
-         Display::show(Display::NONE);
-         Results::$enabled = true;
-         Results::$agent = $Agent->name;
+      if ($this->worker) {
+         if ($workerMode === 'agent') {
+            Display::show(Display::NONE);
+            Results::$enabled = true;
+            Results::$agent = 'worker';
+         }
+      }
+      else {
+         $Agent = Agent::detect();
+         if ($Agent->detected) {
+            Display::show(Display::NONE);
+            Results::$enabled = true;
+            Results::$agent = $Agent->name;
+         }
       }
 
       // ! Verdict
@@ -399,8 +474,9 @@ class TestCommand extends Command
       // subcommand branch, so a measurement run is never touched.
       $owner = getmypid();
       register_shutdown_function(function () use ($owner): void {
-         // ? Forked children (E2E server workers) never decide the status
-         if (getmypid() !== $owner) {
+         // ? Forked children (E2E server workers) and parallel workers never
+         //   emit the top-level verdict — the coordinating runner owns it
+         if (getmypid() !== $owner || $this->worker) {
             return;
          }
 
@@ -435,20 +511,26 @@ class TestCommand extends Command
          //   a redirected run is never silent. Agents read the JSON document
          //   instead, so their pure-stdout contract stays intact.
          if (Results::$enabled === false) {
-            $tally = $Suites === null
-               ? 'no suite ran'
-               : "{$Suites->total} suites: {$failed} failed,"
-                  . " {$Suites->skipped} skipped, {$Suites->passed} passed";
-            if ($this->gated === false) {
-               $tally .= ', coverage failed';
+            if ($this->merged) {
+               $verdict = $this->gated && $this->completed ? 'PASSED' : 'FAILED';
+               $tally = $this->gated ? 'coverage merged' : 'coverage failed';
             }
-            // ? A sweep that ended early because a case failed is FAILED, not
-            //   incomplete — exit-on-failure is a deliberate end, not a hijack.
-            $verdict = match (true) {
-               $failed > 0, $this->gated === false => 'FAILED',
-               $this->completed === false => 'INCOMPLETE',
-               default => 'PASSED',
-            };
+            else {
+               $tally = $Suites === null
+                  ? 'no suite ran'
+                  : "{$Suites->total} suites: {$failed} failed,"
+                     . " {$Suites->skipped} skipped, {$Suites->passed} passed";
+               if ($this->gated === false) {
+                  $tally .= ', coverage failed';
+               }
+               // ? A sweep that ended early because a case failed is FAILED, not
+               //   incomplete — exit-on-failure is a deliberate end, not a hijack.
+               $verdict = match (true) {
+                  $failed > 0, $this->gated === false => 'FAILED',
+                  $this->completed === false => 'INCOMPLETE',
+                  default => 'PASSED',
+               };
+            }
 
             fwrite(STDERR, "[test] {$verdict} — {$tally}" . PHP_EOL);
          }
@@ -587,11 +669,13 @@ class TestCommand extends Command
       // ! Reap temporaries orphaned by interrupted past runs (age- and
       //   ownership-guarded; production surfaces are never matched). Silent:
       //   a shared-/tmp permission race must never break a test run.
-      try {
-         Temporaries::sweep();
-      }
-      catch (Throwable) {
-         // ...
+      if ($this->worker === false) {
+         try {
+            Temporaries::sweep();
+         }
+         catch (Throwable) {
+            // ...
+         }
       }
 
       // ! Tester
@@ -734,25 +818,27 @@ class TestCommand extends Command
             //   the same fact goes to stderr: `suites.total` counts what RAN,
             //   and a run that silently drops a registered project reads as
             //   a complete one otherwise.
-            $stream = Results::$enabled === true ? STDERR : STDOUT;
+            if ($this->worker === false) {
+               $stream = Results::$enabled === true ? STDERR : STDOUT;
 
-            fwrite($stream, "[test] scope: {$selector}" . PHP_EOL);
-            fwrite($stream, '[test] projects: ' . count($paths) . ' registered, ' . count($executed) . ' executed' . PHP_EOL);
+               fwrite($stream, "[test] scope: {$selector}" . PHP_EOL);
+               fwrite($stream, '[test] projects: ' . count($paths) . ' registered, ' . count($executed) . ' executed' . PHP_EOL);
 
-            if (Results::$enabled === false) {
-               $index = 1;
-               foreach ($executed as $path => $suites) {
-                  $last = $index + $suites - 1;
-                  $range = $suites === 1 ? "suite {$index}" : "suites {$index}-{$last}";
-                  fwrite(STDOUT, "   projects/{$path} — {$range}" . PHP_EOL);
-                  $index = $last + 1;
+               if (Results::$enabled === false) {
+                  $index = 1;
+                  foreach ($executed as $path => $suites) {
+                     $last = $index + $suites - 1;
+                     $range = $suites === 1 ? "suite {$index}" : "suites {$index}-{$last}";
+                     fwrite(STDOUT, "   projects/{$path} — {$range}" . PHP_EOL);
+                     $index = $last + 1;
+                  }
                }
-            }
-            foreach ($missing as $path) {
-               fwrite($stream, "   projects/{$path} — no tests/" . BOOTSTRAP_FILENAME . ' (not executed)' . PHP_EOL);
-            }
-            foreach ($broken as $path) {
-               fwrite($stream, "   projects/{$path} — registry unreadable (not executed)" . PHP_EOL);
+               foreach ($missing as $path) {
+                  fwrite($stream, "   projects/{$path} — no tests/" . BOOTSTRAP_FILENAME . ' (not executed)' . PHP_EOL);
+               }
+               foreach ($broken as $path) {
+                  fwrite($stream, "   projects/{$path} — registry unreadable (not executed)" . PHP_EOL);
+               }
             }
          }
          else {
@@ -781,14 +867,160 @@ class TestCommand extends Command
       //   does: `echo` goes through PHP's output layer and marks the headers
       //   as sent, which breaks every `ini_set('session.*')` in the suites
       //   that follow.
-      if (Results::$enabled === false && $Suites === null) {
+      if ($this->worker === false && Results::$enabled === false && $Suites === null) {
          $where = $registry ?? BOOTGLY_ROOT_DIR . 'tests/' . BOOTSTRAP_FILENAME;
          $where = str_replace([BOOTGLY_WORKING_DIR, BOOTGLY_ROOT_DIR], '', $where);
          fwrite(STDOUT, "[test] scope: {$selector} — {$where}" . PHP_EOL);
       }
       // options
+      // # parallel, shard & durations
+      $parallel = 1;
+      $parallelOption = $options['parallel'] ?? null;
+      if ($this->worker === false && $parallelOption !== null) {
+         if ($parallelOption === true || (is_string($parallelOption) && strtolower(trim($parallelOption)) === 'auto')) {
+            $parallel = Scheduler::detect();
+         }
+         else if (is_string($parallelOption) && preg_match('/\A[1-9][0-9]*\z/', trim($parallelOption)) === 1) {
+            $parallel = (int) trim($parallelOption);
+         }
+         else {
+            $given = $this->clean(is_string($parallelOption) ? $parallelOption : '');
+            fwrite(STDERR, "[test] Invalid --parallel value '{$given}': use a positive integer or 'auto'." . PHP_EOL);
+
+            return false;
+         }
+      }
+      if ($targeted && $parallel > 1) {
+         $parallel = 1;
+      }
+      if ($parallel > 1 && function_exists('proc_open') === false) {
+         fwrite(STDERR, '[test] --parallel requires proc_open(), which is unavailable in this PHP build.' . PHP_EOL);
+
+         return false;
+      }
+
+      $shardPart = null;
+      $shardTotal = null;
+      $shardOption = $options['shard'] ?? null;
+      if ($this->worker === false && $shardOption !== null) {
+         if ($targeted) {
+            fwrite(STDERR, '[test] --shard cannot be combined with a targeted suite index.' . PHP_EOL);
+
+            return false;
+         }
+         if (is_string($shardOption) === false) {
+            fwrite(STDERR, '[test] --shard requires a K/N value (e.g. --shard=1/4).' . PHP_EOL);
+
+            return false;
+         }
+         try {
+            [$shardPart, $shardTotal] = Scheduler::parse($shardOption);
+         }
+         catch (InvalidArgumentException $Exception) {
+            fwrite(STDERR, "[test] {$Exception->getMessage()}" . PHP_EOL);
+
+            return false;
+         }
+      }
+
+      $durationsLimit = null;
+      $durationsOption = $options['durations'] ?? null;
+      if ($this->worker === false && $durationsOption !== null) {
+         if ($durationsOption === true) {
+            $durationsLimit = 10;
+         }
+         else if (is_string($durationsOption) && preg_match('/\A[1-9][0-9]*\z/', trim($durationsOption)) === 1) {
+            $durationsLimit = (int) trim($durationsOption);
+         }
+         else {
+            $given = $this->clean(is_string($durationsOption) ? $durationsOption : '');
+            fwrite(STDERR, "[test] Invalid --durations value '{$given}': use a positive integer (e.g. --durations=15)." . PHP_EOL);
+
+            return false;
+         }
+      }
+
+      $HistoricalDurations = null;
+      $durationsInOption = $options['durations-in'] ?? null;
+      if ($this->worker === false && $durationsInOption !== null) {
+         if (is_string($durationsInOption) === false || trim($durationsInOption) === '') {
+            fwrite(STDERR, '[test] --durations-in requires a file path.' . PHP_EOL);
+
+            return false;
+         }
+         $durationsInPath = trim($durationsInOption);
+         if (is_file($durationsInPath)) {
+            try {
+               $HistoricalDurations = Durations::read($durationsInPath);
+            }
+            catch (RuntimeException $Exception) {
+               fwrite(STDERR, "[test] {$Exception->getMessage()}" . PHP_EOL);
+
+               return false;
+            }
+         }
+         else {
+            fwrite(STDERR, "[test] --durations-in file not found, continuing without timing hints: '{$durationsInPath}'" . PHP_EOL);
+         }
+      }
+
+      $durationsOut = null;
+      $durationsOutOption = $options['durations-out'] ?? null;
+      if ($this->worker === false && $durationsOutOption !== null) {
+         if (is_string($durationsOutOption) === false || trim($durationsOutOption) === '') {
+            fwrite(STDERR, '[test] --durations-out requires a file path.' . PHP_EOL);
+
+            return false;
+         }
+         $durationsOut = trim($durationsOutOption);
+         if (is_link($durationsOut) || is_dir(dirname($durationsOut)) === false || is_writable(dirname($durationsOut)) === false) {
+            fwrite(STDERR, "[test] --durations-out path is not writable: '{$durationsOut}'" . PHP_EOL);
+
+            return false;
+         }
+      }
+
       // # coverage
-      $coverageEnabled = isset($options['coverage']);
+      $coverageExport = null;
+      $coverageExportOption = $options['coverage-export'] ?? null;
+      if ($this->worker === false && $coverageExportOption !== null) {
+         if (is_string($coverageExportOption) === false || trim($coverageExportOption) === '') {
+            fwrite(STDERR, '[test] --coverage-export requires a file path.' . PHP_EOL);
+
+            return false;
+         }
+         $coverageExport = trim($coverageExportOption);
+         if (is_link($coverageExport) || is_dir(dirname($coverageExport)) === false || is_writable(dirname($coverageExport)) === false) {
+            fwrite(STDERR, "[test] --coverage-export path is not writable: '{$coverageExport}'" . PHP_EOL);
+
+            return false;
+         }
+      }
+
+      $coverageMergeFiles = null;
+      $coverageMergeOption = $options['coverage-merge'] ?? null;
+      if ($this->worker === false && $coverageMergeOption !== null) {
+         if (is_string($coverageMergeOption) === false || trim($coverageMergeOption) === '') {
+            fwrite(STDERR, '[test] --coverage-merge requires a snapshot path or glob pattern.' . PHP_EOL);
+
+            return false;
+         }
+         if ($targeted || $shardOption !== null || $parallelOption !== null || $failFast !== false) {
+            fwrite(STDERR, '[test] --coverage-merge aggregates existing snapshots without running suites; drop execution flags.' . PHP_EOL);
+
+            return false;
+         }
+         try {
+            $coverageMergeFiles = Snapshot::resolve($coverageMergeOption);
+         }
+         catch (RuntimeException $Exception) {
+            fwrite(STDERR, "[test] {$Exception->getMessage()}" . PHP_EOL);
+
+            return false;
+         }
+      }
+
+      $coverageEnabled = isset($options['coverage']) || $coverageExport !== null;
       $coverageDriver  = isset($options['coverage-driver'])
          ? strtolower((string) $options['coverage-driver'])
          : null;
@@ -882,9 +1114,71 @@ class TestCommand extends Command
          }
       }
 
+      // @ Standalone --coverage-merge mode: merge snapshots and evaluate/report
+      //   without executing any suites
+      if ($coverageMergeFiles !== null) {
+         try {
+            $Snapshots = [];
+            foreach ($coverageMergeFiles as $file) {
+               $Snapshots[] = Snapshot::read($file);
+            }
+            $Merged = Snapshot::merge($Snapshots, BOOTGLY_WORKING_DIR);
+         }
+         catch (InvalidArgumentException | RuntimeException $Exception) {
+            fwrite(STDERR, "[test] Coverage merge: {$Exception->getMessage()}" . PHP_EOL);
+
+            return false;
+         }
+
+         if ($Merged->driver === 'nothing') {
+            if ($Gate !== null) {
+               fwrite(STDERR, '[test] Coverage gate: merged snapshots contain nothing driver data, so no threshold can pass.' . PHP_EOL);
+
+               return false;
+            }
+            fwrite(STDERR, '[test] Coverage: merged snapshots contain nothing driver data — the report is empty.' . PHP_EOL);
+         }
+
+         if ($Suites === null) {
+            $Tests = new Tests($registry, $prefix);
+            $Suites = $Tests->Suites;
+         }
+         $this->Suites = $Suites;
+         $this->merged = true;
+
+         $Coverage = new Coverage(new Nothing());
+         $Coverage->diff = $coverageDiff;
+         $Coverage->paths = $coveragePaths;
+         $Coverage->changes = $coverageChanges;
+
+         $gated = $this->cover(
+            Coverage: $Coverage,
+            Suites: $Suites,
+            suiteIndex: 0,
+            plan: null,
+            coveragePaths: $coveragePaths,
+            coverageReport: $coverageReport,
+            coverageExport: $coverageExport,
+            coverageRange: $coverageRange,
+            coverageChanges: $coverageChanges,
+            Gate: $Gate,
+            Snapshot: $Merged
+         );
+         $this->gated = $gated;
+
+         if (Results::$enabled) {
+            echo Results::encode();
+         }
+
+         $this->completed = true;
+
+         return $gated;
+      }
+
       // @ Build Coverage instance when requested
       $gated = true;
       $Coverage = null;
+      $parallelMode = $this->worker === false && $parallel > 1;
       if (
          $coverageEnabled || $coverageDriver !== null || $coverageReport !== null || $coverageDiff
          || $coveragePaths !== [] || $Gate !== null
@@ -926,7 +1220,16 @@ class TestCommand extends Command
             }
 
             $Coverage = new Coverage($Driver);
-            $Coverage->start();
+            // ? In parallel coordinator mode, only the worker subprocesses record
+            //   hits — the coordinator merges their raw snapshots after execution
+            if ($parallelMode === false) {
+               $Coverage->start();
+            }
+         }
+         else if ($parallelMode && $Coverage->Driver->running) {
+            // ? Native coverage booted in autoboot.php: stop parent instrumentation
+            //   while coordinating workers (each worker instruments its own suites)
+            $Coverage->Driver->stop();
          }
 
          if ($Coverage->Driver instanceof Nothing) {
@@ -937,10 +1240,12 @@ class TestCommand extends Command
                return false;
             }
 
-            fwrite(STDERR, '[test] Coverage: the nothing driver measures nothing — the report is empty.' . PHP_EOL);
+            if ($this->worker === false) {
+               fwrite(STDERR, '[test] Coverage: the nothing driver measures nothing — the report is empty.' . PHP_EOL);
+            }
          }
 
-         if ($Coverage->Driver instanceof Native && ! Results::$enabled) {
+         if ($this->worker === false && $Coverage->Driver instanceof Native && ! Results::$enabled) {
             echo "Coverage (native): only files loaded after start() are instrumented." . PHP_EOL;
             echo "Coverage (native): ensure opcache.enable_cli=0 for accurate results." . PHP_EOL;
          }
@@ -979,6 +1284,38 @@ class TestCommand extends Command
       $Suites->sweeping = $this->sweeping;
       Tests::$scope = $scope;
 
+      // @ Internal parallel worker loop — executes suites assigned over stdin
+      if ($this->worker) {
+         $previousExit = Suite::$exitOnFailure;
+         $previousQuiet = Suite::$quiet;
+         $previousOutput = Suite::$output;
+         $previousOwner = $this->owner;
+         $this->owner = $owner ?: 0;
+         Suite::$exitOnFailure = $this->sweeping === false;
+         Suite::$quiet = $this->view === 'heatmap';
+         Suite::$output = $Level;
+
+         try {
+            $this->work(
+               (string) $workerToken,
+               $Suites,
+               $Coverage,
+               is_string($workerCoverage) ? $workerCoverage : '',
+               is_string($workerFd) ? $workerFd : ''
+            );
+         }
+         finally {
+            Suite::$exitOnFailure = $previousExit;
+            Suite::$quiet = $previousQuiet;
+            Suite::$output = $previousOutput;
+            $this->owner = $previousOwner;
+         }
+
+         $this->completed = true;
+
+         return true;
+      }
+
       // ! How many suites this run is ACCOUNTABLE for — a fact of the run, not
       //   of how far it got. A fail-fast end (an explicit `--fail-fast`)
       //   exits from inside the failing suite, so the tally
@@ -997,185 +1334,160 @@ class TestCommand extends Command
          return false;
       }
 
-      // ? A sweeping run visits every suite; quiet mutes the ACI per-case
-      //   output because the heatmap card renders it instead. Mutated only once
-      //   all pre-flight refusals above have passed, and restored in finally.
-      $previousExit = Suite::$exitOnFailure;
-      $previousQuiet = Suite::$quiet;
-      $previousOutput = Suite::$output;
-      $previousOwner = $this->owner;
-      $this->owner = $owner ?: 0;
-      Suite::$exitOnFailure = $this->sweeping === false;
-      Suite::$quiet = $this->view === 'heatmap';
-      Suite::$output = $Level;
+      // @ Build LPT schedule / shard plan when parallel, sharded, or guided by durations
+      $plan = null;
+      if ($targeted === false && ($shardPart !== null || $parallelMode || $HistoricalDurations !== null)) {
+         $Scheduler = new Scheduler($Suites->directories, $HistoricalDurations);
+         $plan = $Scheduler->plan($shardPart, $shardTotal);
+      }
 
-      try {
-         $Suites->iterate(
-            suite: $suite_index,
-            case: $case_index,
-            iterator: function (string $suite_dir, int $index, int $suite): Suite {
-               try {
-                  return $this->test($suite_dir, $index, $suite);
-               }
-               catch (Throwable $Throwable) {
-                  $this->record($Throwable, $suite_dir);
+      $MeasuredDurations = ($durationsLimit !== null || $durationsOut !== null)
+         ? new Durations()
+         : null;
 
-                  throw $Throwable;
-               }
-            }
+      $MergedSnapshot = null;
+      $parallelCoverageErrors = [];
+      $parallelAborted = false;
+
+      if ($parallelMode) {
+         /** @var array<int, array{index: int, directory: string, weight: float}> $plan */
+         [$MergedSnapshot, $parallelCoverageErrors, $parallelAborted] = $this->dispatch(
+            Suites: $Suites,
+            plan: $plan,
+            parallel: $parallel,
+            Coverage: $Coverage,
+            coverageDriver: $coverageDriver,
+            coverageNativeMode: $coverageNativeMode,
+            options: $options,
+            MeasuredDurations: $MeasuredDurations
          );
          $Suites->summarize();
       }
-      finally {
-         Suite::$exitOnFailure = $previousExit;
-         Suite::$quiet = $previousQuiet;
-         Suite::$output = $previousOutput;
-         $this->owner = $previousOwner;
+      else {
+         // ? A sweeping run visits every suite; quiet mutes the ACI per-case
+         //   output because the heatmap card renders it instead. Mutated only once
+         //   all pre-flight refusals above have passed, and restored in finally.
+         $previousExit = Suite::$exitOnFailure;
+         $previousQuiet = Suite::$quiet;
+         $previousOutput = Suite::$output;
+         $previousOwner = $this->owner;
+         $this->owner = $owner ?: 0;
+         Suite::$exitOnFailure = $this->sweeping === false;
+         Suite::$quiet = $this->view === 'heatmap';
+         Suite::$output = $Level;
+
+         try {
+            $Suites->iterate(
+               suite: $suite_index,
+               case: $case_index,
+               iterator: function (string $suite_dir, int $index, int $suite): Suite {
+                  try {
+                     return $this->test($suite_dir, $index, $suite);
+                  }
+                  catch (Throwable $Throwable) {
+                     $this->record($Throwable, $suite_dir);
+
+                     throw $Throwable;
+                  }
+               },
+               plan: $plan,
+               Durations: $MeasuredDurations
+            );
+            $Suites->summarize();
+         }
+         finally {
+            Suite::$exitOnFailure = $previousExit;
+            Suite::$quiet = $previousQuiet;
+            Suite::$output = $previousOutput;
+            $this->owner = $previousOwner;
+         }
+      }
+
+      // @ Durations profiler output and persistence
+      if ($MeasuredDurations !== null) {
+         if ($durationsLimit !== null && Results::$enabled === false) {
+            $summary = $MeasuredDurations->format($durationsLimit);
+            if ($summary !== '') {
+               fwrite(STDOUT, $summary);
+            }
+         }
+         if ($durationsOut !== null) {
+            try {
+               $MeasuredDurations->write($durationsOut);
+            }
+            catch (RuntimeException $Exception) {
+               $gated = false;
+               fwrite(STDERR, "[test] {$Exception->getMessage()}" . PHP_EOL);
+            }
+         }
       }
 
       // @ Coverage report
       if ($Coverage !== null) {
-         // Restrict coverage to selected suite scopes and, when possible,
-         // to each suite's canonical SUT file (pure SUT report).
-         $includes = [];
-         $targets = [];
-
-         foreach ($Suites->directories as $index => $dir) {
-            if ($suite_index > 0 && $suite_index !== $index + 1) {
-               continue;
+         if ($parallelMode) {
+            if ($parallelAborted) {
+               fwrite(STDERR, '[test] Coverage: skipped because parallel workers were aborted by --fail-fast.' . PHP_EOL);
             }
-
-            // e.g. 'Bootgly/ABI/Code/__Array/' → 'Bootgly/ABI/Code/__Array'
-            $scope = rtrim(str_replace('\\', '/', $dir), '/');
-            if ($scope === '') {
-               continue;
-            }
-
-            $source = $scope;
-            $targetable = true;
-
-            // Suites can be registered from an explicit lowercase /tests
-            // subtree (e.g. HTTP_Client_CLI/tests/Atomic). Test scripts are
-            // always excluded by Coverage, so the include scope must point
-            // back to the source package that those tests exercise.
-            if (str_contains($scope, '/tests/')) {
-               [$source] = explode('/tests/', $scope, 2);
-               $targetable = false;
-            }
-            else if (str_ends_with($scope, '/tests')) {
-               $source = substr($scope, 0, -6);
-               $targetable = false;
-            }
-
-            if ($source === '') {
-               continue;
-            }
-
-            $includes[] = $source;
-
-            // Package suites such as Bootgly/ACI/Tests exercise a whole
-            // directory of framework sources. Do not pin them to the
-            // aggregate Tests.php file; keep the include scope and let
-            // Coverage exclude lowercase /tests/ scripts.
-            $target = $targetable ? $this->locate($source) : null;
-            if ($target !== null && ! str_ends_with($source, '/Tests')) {
-               $targets[] = $target;
-            }
-         }
-
-         $Coverage->includes = array_values(array_unique($includes));
-         if ($suite_index > 0) {
-            $Coverage->targets = array_values(array_unique($targets));
-         }
-
-         // ? A measured path replaces the suite scopes: the report covers
-         //   every source under it, loaded or not
-         if ($coveragePaths !== []) {
-            $Coverage->includes = array_map(
-               static fn (string $path): string => "{$path}/",
-               $coveragePaths
-            );
-            $Coverage->targets = [];
-         }
-
-         // ? A measurement that cannot complete (a measured path that is not
-         //   a readable directory) fails the run with its reason, never a trace
-         try {
-            $Coverage->stop();
-         }
-         catch (LogicException | RuntimeException $Exception) {
-            $gated = false;
-            fwrite(STDERR, "[test] Coverage: {$Exception->getMessage()}" . PHP_EOL);
-            Results::$coverage = ['gate' => 'failed', 'failures' => [$Exception->getMessage()]];
-         }
-
-         if ($gated) {
-            // Parse "format[:path]" from the option value (default: text to stdout)
-            $reportOption = $coverageReport ?? 'text';
-            $parts  = explode(':', $reportOption, 2);
-            $format = $parts[0];
-            $path   = $parts[1] ?? null;
-
-            $rendered = $Coverage->report($format);
-
-            if ($path !== null) {
-               // ? A report that cannot be written fails the run
-               if (@file_put_contents($path, $rendered) === false) {
-                  $gated = false;
-                  $reason = "Coverage: the report could not be written to '{$path}'";
-                  fwrite(STDERR, "[test] {$reason}" . PHP_EOL);
-                  Results::$coverage = ['gate' => 'failed', 'failures' => [$reason]];
+            else if ($parallelCoverageErrors !== []) {
+               $gated = false;
+               foreach ($parallelCoverageErrors as $error) {
+                  fwrite(STDERR, "[test] Coverage: {$error}" . PHP_EOL);
                }
+               Results::$coverage = ['gate' => 'failed', 'failures' => $parallelCoverageErrors];
+            }
+            else if ($MergedSnapshot !== null) {
+               $gated = $this->cover(
+                  Coverage: $Coverage,
+                  Suites: $Suites,
+                  suiteIndex: $suite_index,
+                  plan: $plan,
+                  coveragePaths: $coveragePaths,
+                  coverageReport: $coverageReport,
+                  coverageExport: $coverageExport,
+                  coverageRange: $coverageRange,
+                  coverageChanges: $coverageChanges,
+                  Gate: $Gate,
+                  Snapshot: $MergedSnapshot
+               ) && $gated;
+            }
+            else if ($plan === []) {
+               // ? An empty shard (e.g. --shard=5/5 with 3 suites) produces an empty snapshot
+               $Empty = new Snapshot(driver: Snapshot::identify($Coverage->Driver), base: BOOTGLY_WORKING_DIR);
+               $gated = $this->cover(
+                  Coverage: $Coverage,
+                  Suites: $Suites,
+                  suiteIndex: $suite_index,
+                  plan: $plan,
+                  coveragePaths: $coveragePaths,
+                  coverageReport: $coverageReport,
+                  coverageExport: $coverageExport,
+                  coverageRange: $coverageRange,
+                  coverageChanges: $coverageChanges,
+                  Gate: $Gate,
+                  Snapshot: $Empty
+               ) && $gated;
             }
             else {
-               echo $rendered;
-            }
-         }
-
-         // ? Sources in scope the driver cannot reach are neither covered nor
-         //   unchanged: a gate cannot pass over them
-         if ($gated && $Coverage->unmeasured !== []) {
-            $count = count($Coverage->unmeasured);
-            $reasons = ["Coverage: {$count} source(s) in scope that the coverage driver cannot measure:"];
-            foreach ($Coverage->unmeasured as $file) {
-               $reasons[] = "  {$file}";
-            }
-            foreach ($reasons as $reason) {
-               fwrite(STDERR, "[test] {$reason}" . PHP_EOL);
-            }
-
-            if ($Gate !== null) {
                $gated = false;
-               Results::$coverage = ['gate' => 'failed', 'failures' => $reasons];
+               $reason = 'Parallel workers produced no coverage snapshots.';
+               fwrite(STDERR, "[test] Coverage: {$reason}" . PHP_EOL);
+               Results::$coverage = ['gate' => 'failed', 'failures' => [$reason]];
             }
          }
-
-         // @ Gate
-         if ($Gate !== null && $gated && $coverageChanges !== null && $Coverage->data === []) {
-            // ? A range that changed no statement in the measured scope leaves
-            //   nothing to gate (e.g. a change to docs or tests only)
-            fwrite(STDERR, "[test] Coverage gate: '{$coverageRange}' changed no statement in the measured scope — nothing to check." . PHP_EOL);
-            Results::$coverage = ['gate' => 'skipped', 'failures' => []];
-         }
-         else if ($Gate !== null && $gated) {
-            $gated = $Gate->check($Coverage->data);
-            Results::$coverage = [
-               'gate' => $gated ? 'passed' : 'failed',
-               'failures' => $Gate->failures,
-            ];
-
-            if ($gated === false) {
-               foreach ($Gate->failures as $failure) {
-                  fwrite(STDERR, "[test] {$failure}" . PHP_EOL);
-               }
-            }
-            else if (Results::$enabled === false) {
-               fwrite(STDOUT, sprintf(
-                  'Coverage gate: passed — %.2f%% of %d statements covered.' . PHP_EOL,
-                  $Gate->percent,
-                  $Gate->statements
-               ));
-            }
+         else {
+            $gated = $this->cover(
+               Coverage: $Coverage,
+               Suites: $Suites,
+               suiteIndex: $suite_index,
+               plan: $plan,
+               coveragePaths: $coveragePaths,
+               coverageReport: $coverageReport,
+               coverageExport: $coverageExport,
+               coverageRange: $coverageRange,
+               coverageChanges: $coverageChanges,
+               Gate: $Gate,
+               Snapshot: null
+            ) && $gated;
          }
 
          // * Metadata
@@ -1193,6 +1505,562 @@ class TestCommand extends Command
 
       // :
       return $Suites->failed === 0 && $this->failures === 0 && $gated;
+   }
+
+   /**
+    * Execute the persistent parallel worker command loop over its control stream.
+    */
+   private function work (
+      string $token,
+      Suites $Suites,
+      null|Coverage $Coverage,
+      string $coverageFile = '',
+      string $controlFd = ''
+   ): void
+   {
+      // ! Own process group so the coordinator can cleanly reap any forked E2E
+      //   descendants if this worker crashes or is aborted by --fail-fast
+      if (function_exists('posix_setpgid')) {
+         @posix_setpgid(0, 0);
+      }
+
+      $Control = STDIN;
+      $closeControl = false;
+      if ($controlFd !== '' && preg_match('/\A[3-9][0-9]*\z/', $controlFd) === 1) {
+         $Opened = @fopen("php://fd/{$controlFd}", 'rb');
+         if (is_resource($Opened)) {
+            $Control = $Opened;
+            $closeControl = true;
+         }
+      }
+
+      $workerOwner = getmypid();
+      /** @var null|array{index: int, directory: string, file: string, started: float, casesBefore: int, assertionsBefore: int} $inflight */
+      $inflight = null;
+
+      // ! Salvage partial failure details when a suite exits abruptly (e.g. --fail-fast)
+      register_shutdown_function(function () use ($workerOwner, &$inflight): void {
+         if (getmypid() !== $workerOwner || $inflight === null) {
+            return;
+         }
+
+         $Suite = $this->Suite;
+         if ($Suite !== null && $this->tallied === false) {
+            $quiet = $this->view === 'heatmap';
+            $this->replay($Suite, $this->segments, $quiet, $this->Level);
+            Display::$segments = $this->segments;
+            Suite::$quiet = $quiet;
+            Suite::$output = $this->Level;
+            if (isSet($Suite->finished) === false && $this->Level === Outputs::Suite && $quiet === false) {
+               $Suite->summarize();
+            }
+            $this->tally($Suite, $this->suite, $this->title);
+         }
+
+         $elapsedMs = round((microtime(true) - $inflight['started']) * 1000.0, 2);
+         $cases = array_slice(Results::$cases, $inflight['casesBefore']);
+         $hasFailure = false;
+         foreach ($cases as $entry) {
+            if ($entry['status'] === 'failed') {
+               $hasFailure = true;
+               break;
+            }
+         }
+         if ($hasFailure === false) {
+            $fatal = error_get_last();
+            $message = is_array($fatal)
+               ? "Worker terminated with fatal error in {$fatal['file']}:{$fatal['line']}: {$fatal['message']}"
+               : "Worker process exited abruptly while running {$inflight['directory']}.";
+            $cases[] = [
+               'suite' => $inflight['directory'],
+               'case' => 0,
+               'file' => $inflight['directory'],
+               'status' => 'failed',
+               'message' => $message,
+               'elapsed_ms' => $elapsedMs,
+               'skips' => [],
+            ];
+         }
+         $payload = [
+            'index' => $inflight['index'],
+            'directory' => $inflight['directory'],
+            'failed' => true,
+            'passed' => $Suite instanceof Suite ? $Suite->passed : 0,
+            'skipped' => $Suite instanceof Suite ? $Suite->skipped : 0,
+            'failed_cases' => $Suite instanceof Suite ? max(1, $Suite->failed) : 1,
+            'assertions' => Assertions::$count - $inflight['assertionsBefore'],
+            'elapsed_ms' => $elapsedMs,
+            'cases' => $cases,
+            'aborted' => true,
+         ];
+         $encoded = json_encode($payload, JSON_UNESCAPED_SLASHES);
+         if (is_string($encoded)) {
+            $temporary = "{$inflight['file']}.tmp";
+            if (@file_put_contents($temporary, $encoded) !== false) {
+               @chmod($temporary, 0o600);
+               @rename($temporary, $inflight['file']);
+            }
+         }
+         @fflush(STDOUT);
+      });
+
+      // @@ Read commands (`RUN <index> <nonce> <resultFile>` or `QUIT`)
+      try {
+         while (($line = fgets($Control)) !== false) {
+            $line = trim($line);
+            if ($line === '') {
+               continue;
+            }
+            if ($line === 'QUIT') {
+               break;
+            }
+
+            $parts = explode(' ', $line, 4);
+            if ($parts[0] !== 'RUN' || count($parts) !== 4) {
+               continue;
+            }
+
+            $suiteIndex = (int) $parts[1];
+            $nonce = $parts[2];
+            $resultFile = $parts[3];
+            $suiteDir = $Suites->directories[$suiteIndex - 1] ?? '';
+
+            $casesBefore = count(Results::$cases);
+            $assertionsBefore = Assertions::$count;
+            $started = microtime(true);
+            $this->failures = 0;
+
+            $inflight = [
+               'index' => $suiteIndex,
+               'directory' => $suiteDir,
+               'file' => $resultFile,
+               'started' => $started,
+               'casesBefore' => $casesBefore,
+               'assertionsBefore' => $assertionsBefore,
+            ];
+
+            $Suite = null;
+            $failed = false;
+            try {
+               $Suite = $this->test($suiteDir, 0, $suiteIndex);
+               if ($Suite->failed > 0) {
+                  $failed = true;
+               }
+            }
+            catch (Throwable $Throwable) {
+               $this->record($Throwable, $suiteDir);
+               $failed = true;
+            }
+
+            $elapsedMs = round((microtime(true) - $started) * 1000.0, 2);
+            $payload = [
+               'index' => $suiteIndex,
+               'directory' => $suiteDir,
+               'failed' => $failed,
+               'passed' => $Suite instanceof Suite ? $Suite->passed : 0,
+               'skipped' => $Suite instanceof Suite ? $Suite->skipped : 0,
+               'failed_cases' => $Suite instanceof Suite ? $Suite->failed : 1,
+               'assertions' => Assertions::$count - $assertionsBefore,
+               'elapsed_ms' => $elapsedMs,
+               'cases' => array_slice(Results::$cases, $casesBefore),
+            ];
+
+            $encoded = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+            $temporary = "{$resultFile}.tmp";
+            @file_put_contents($temporary, $encoded);
+            @chmod($temporary, 0o600);
+            @rename($temporary, $resultFile);
+
+            $inflight = null;
+
+            // @ Release cyclic graphs and leaked socket streams between suites so
+            //   a later suite's forked child never inherits dead TLS sockets
+            //   (which trigger SIGPIPE in PHP's shutdown stream destructor after
+            //   ext-pcntl restores default signal dispositions) and worker heap
+            //   stays bounded across long PCOV runs.
+            gc_collect_cycles();
+            foreach (get_resources('stream') as $Stream) {
+               $metadata = @stream_get_meta_data($Stream);
+               if (str_contains($metadata['stream_type'], 'socket')) {
+                  @fclose($Stream);
+               }
+            }
+
+            @fflush(STDOUT);
+            fwrite(STDOUT, "\n" . Workers::MARKER . ":{$token}:{$nonce}\n");
+            @fflush(STDOUT);
+         }
+      }
+      finally {
+         if ($closeControl && is_resource($Control)) {
+            @fclose($Control);
+         }
+      }
+
+      // @ Export raw driver coverage snapshot once on clean worker shutdown
+      if ($Coverage !== null && $coverageFile !== '') {
+         $Coverage->Driver->stop();
+         $raw = $Coverage->Driver->collect();
+         $included = $Coverage->Driver instanceof Native ? get_included_files() : [];
+         $Snapshot = Snapshot::capture($Coverage->Driver, $raw, $included, BOOTGLY_WORKING_DIR);
+         $Snapshot->write($coverageFile);
+      }
+   }
+
+   /**
+    * Coordinate parallel suite execution across isolated worker subprocesses.
+    *
+    * @param array<int, array{index: int, directory: string, weight: float}> $plan
+    * @param array<string, bool|int|string> $options
+    *
+    * @return array{0: null|Snapshot, 1: array<int, string>, 2: bool} `[MergedSnapshot, coverageErrors, abortedByFailFast]`
+    */
+   private function dispatch (
+      Suites $Suites,
+      array $plan,
+      int $parallel,
+      null|Coverage $Coverage,
+      null|string $coverageDriver,
+      string $coverageNativeMode,
+      array $options,
+      null|Durations $MeasuredDurations
+   ): array
+   {
+      $outside = count($Suites->directories) - count($plan);
+      if ($outside > 0) {
+         $Suites->skipped += $outside;
+      }
+
+      if ($plan === []) {
+         return [null, [], false];
+      }
+
+      // ! Build worker PHP command forwarding INI settings, scope, view, and driver
+      /** @var array<int, string> $argv */
+      $argv = (array) ($_SERVER['argv'] ?? []);
+      $entry = $argv[0] ?? (BOOTGLY_ROOT_DIR . 'bootgly');
+      if (is_file($entry) === false) {
+         $entry = BOOTGLY_ROOT_DIR . 'bootgly';
+      }
+
+      $command = [PHP_BINARY, '-d', 'zend.assertions=1', '-d', 'bootgly.assertions=1'];
+      foreach (self::SETTINGS as $setting) {
+         $value = ini_get($setting);
+         if ($value !== false && ($value !== '' || str_starts_with($setting, 'opcache.') === false)) {
+            $command[] = '-d';
+            $command[] = "{$setting}={$value}";
+         }
+      }
+      $command[] = $entry;
+      $command[] = 'test';
+
+      foreach (['bootgly', 'console', 'web'] as $flag) {
+         if (isset($options[$flag])) {
+            $command[] = "--{$flag}";
+            break;
+         }
+      }
+      if ($this->verbosity > 0) {
+         $command[] = '-' . str_repeat('v', $this->verbosity);
+      }
+      if ($this->sweeping === false) {
+         $command[] = '--fail-fast';
+      }
+      if (Results::$enabled === false) {
+         $command[] = "--view={$this->view}";
+         if ($this->view === 'list') {
+            $command[] = "--output={$this->Level->value}";
+         }
+      }
+      if ($Coverage !== null) {
+         $command[] = '--coverage';
+         if ($coverageDriver !== null && $coverageDriver !== '') {
+            $command[] = "--coverage-driver={$coverageDriver}";
+         }
+         if ($coverageDriver === 'native') {
+            $command[] = "--coverage-native-mode={$coverageNativeMode}";
+         }
+      }
+
+      // ! Sanitized worker environment — strip agent markers so the `bootgly`
+      //   launcher never wraps workers in a second stdout-capturing process
+      /** @var array<string, string> $environment */
+      $environment = getenv();
+      foreach ([...array_merge(...array_values(Agent::MARKERS)), 'AI_AGENT', 'BOOTGLY_AGENT_STDOUT_REDIRECTED', 'BOOTGLY_TTY'] as $variable) {
+         unset($environment[$variable]);
+      }
+      $environment['BOOTGLY_TEST_WORKER_MODE'] = Results::$enabled ? 'agent' : 'human';
+
+      $workspace = Temporaries::reserve('parallel');
+      $working = getcwd();
+      $working = is_string($working) ? $working : BOOTGLY_WORKING_DIR;
+
+      $Workers = new Workers(
+         concurrency: $parallel,
+         sweeping: $this->sweeping,
+         workspace: $workspace,
+         working: $working,
+         command: $command,
+         environment: $environment,
+         coverage: $Coverage !== null
+      );
+
+      // @ Execute pool and aggregate each completed suite report atomically
+      $unstarted = $Workers->execute($plan, function (array $report) use ($Suites, $MeasuredDurations): void {
+         $directory = is_string($report['directory'] ?? null) ? $report['directory'] : '';
+         $elapsedMs = is_scalar($report['elapsed_ms'] ?? null) ? (float) $report['elapsed_ms'] : 0.0;
+         if ($MeasuredDurations !== null && $directory !== '') {
+            $MeasuredDurations->record($directory, $elapsedMs);
+         }
+
+         $failed = (bool) ($report['failed'] ?? true);
+         if ($failed) {
+            $Suites->failed++;
+         }
+         else {
+            $Suites->passed++;
+         }
+
+         Assertions::$count += is_scalar($report['assertions'] ?? null) ? (int) $report['assertions'] : 0;
+
+         if (Results::$enabled) {
+            $cases = $report['cases'] ?? [];
+            if (is_array($cases)) {
+               foreach ($cases as $entry) {
+                  if (is_array($entry)) {
+                     /** @var array{suite:string,case:int,file:string,status:string,message:?string,elapsed_ms:float,skips:array<int,string>} $entry */
+                     Results::$cases[] = $entry;
+                  }
+               }
+            }
+
+            return;
+         }
+
+         $stdout = is_string($report['stdout'] ?? null) ? $report['stdout'] : '';
+         $stderr = is_string($report['stderr'] ?? null) ? $report['stderr'] : '';
+         if ($stdout !== '') {
+            fwrite(STDOUT, $stdout);
+         }
+         else if (($report['crashed'] ?? false) === true) {
+            $index = is_scalar($report['index'] ?? null) ? (int) $report['index'] : 0;
+            $clean = $this->clean($directory);
+            fwrite(STDOUT, "\033[91m✘\033[0m \033[36m({$index})\033[0m {$clean}  \033[91m1 failed (worker crashed)\033[0m" . PHP_EOL);
+            $failures = $report['failures'] ?? [];
+            if (is_array($failures)) {
+               foreach ($failures as $failure) {
+                  if (is_string($failure)) {
+                     fwrite(STDOUT, '   ' . $this->clean($failure) . PHP_EOL);
+                  }
+               }
+            }
+         }
+         if ($stderr !== '') {
+            fwrite(STDERR, $stderr);
+         }
+      });
+
+      $Suites->skipped += $unstarted;
+      $abortedByFailFast = $this->sweeping === false && $Suites->failed > 0 && ($unstarted > 0 || $Workers->Snapshots === []);
+
+      if ($Coverage === null) {
+         return [null, [], $abortedByFailFast];
+      }
+      if ($abortedByFailFast) {
+         return [null, [], true];
+      }
+      if ($Workers->errors !== []) {
+         return [null, $Workers->errors, false];
+      }
+      if ($Workers->Snapshots === []) {
+         return [null, [], false];
+      }
+
+      try {
+         $Merged = Snapshot::merge($Workers->Snapshots, BOOTGLY_WORKING_DIR);
+      }
+      catch (InvalidArgumentException | RuntimeException $Exception) {
+         return [null, [$Exception->getMessage()], false];
+      }
+
+      return [$Merged, [], false];
+   }
+
+   /**
+    * Finalize coverage: compile raw hits (from driver stop or merged snapshot),
+    * optionally export the raw snapshot, render reports, and evaluate gates.
+    *
+    * @param null|array<int, array{index: int, directory: string, weight: float}> $plan
+    * @param array<int, string> $coveragePaths
+    * @param null|array<string, array<int, true>> $coverageChanges
+    */
+   private function cover (
+      Coverage $Coverage,
+      Suites $Suites,
+      int $suiteIndex,
+      null|array $plan,
+      array $coveragePaths,
+      null|string $coverageReport,
+      null|string $coverageExport,
+      null|string $coverageRange,
+      null|array $coverageChanges,
+      null|Gate $Gate,
+      null|Snapshot $Snapshot = null
+   ): bool
+   {
+      $gated = true;
+      $includes = [];
+      $targets = [];
+
+      $selected = null;
+      if ($plan !== null) {
+         $selected = [];
+         foreach ($plan as $item) {
+            $selected[$item['index']] = true;
+         }
+      }
+
+      // @ Restrict coverage to selected suite scopes and, when possible,
+      //   to each suite's canonical SUT file (pure SUT report).
+      foreach ($Suites->directories as $index => $dir) {
+         $oneBased = $index + 1;
+         if ($suiteIndex > 0 && $suiteIndex !== $oneBased) {
+            continue;
+         }
+         if ($selected !== null && isset($selected[$oneBased]) === false) {
+            continue;
+         }
+
+         $scope = rtrim(str_replace('\\', '/', $dir), '/');
+         if ($scope === '') {
+            continue;
+         }
+
+         $source = $scope;
+         $targetable = true;
+
+         if (str_contains($scope, '/tests/')) {
+            [$source] = explode('/tests/', $scope, 2);
+            $targetable = false;
+         }
+         else if (str_ends_with($scope, '/tests')) {
+            $source = substr($scope, 0, -6);
+            $targetable = false;
+         }
+
+         if ($source === '') {
+            continue;
+         }
+
+         $includes[] = $source;
+
+         $target = $targetable ? $this->locate($source) : null;
+         if ($target !== null && ! str_ends_with($source, '/Tests')) {
+            $targets[] = $target;
+         }
+      }
+
+      $Coverage->includes = array_values(array_unique($includes));
+      if ($suiteIndex > 0) {
+         $Coverage->targets = array_values(array_unique($targets));
+      }
+
+      // ? A measured path replaces the suite scopes: the report covers
+      //   every source under it, loaded or not
+      if ($coveragePaths !== []) {
+         $Coverage->includes = array_map(
+            static fn (string $path): string => "{$path}/",
+            $coveragePaths
+         );
+         $Coverage->targets = [];
+      }
+
+      // ? A measurement that cannot complete fails the run with its reason, never a trace
+      try {
+         if ($Snapshot !== null) {
+            $Coverage->load($Snapshot);
+         }
+         else {
+            $Coverage->stop();
+         }
+
+         if ($coverageExport !== null) {
+            $Coverage->export($coverageExport);
+         }
+      }
+      catch (LogicException | RuntimeException $Exception) {
+         $gated = false;
+         fwrite(STDERR, "[test] Coverage: {$Exception->getMessage()}" . PHP_EOL);
+         Results::$coverage = ['gate' => 'failed', 'failures' => [$Exception->getMessage()]];
+      }
+
+      // @ Render report unless the caller asked exclusively for raw snapshot export
+      if ($gated && ($coverageReport !== null || $coverageExport === null || $Coverage->diff)) {
+         $reportOption = $coverageReport ?? 'text';
+         $parts  = explode(':', $reportOption, 2);
+         $format = $parts[0];
+         $path   = $parts[1] ?? null;
+
+         $rendered = $Coverage->report($format);
+
+         if ($path !== null) {
+            if (@file_put_contents($path, $rendered) === false) {
+               $gated = false;
+               $reason = "Coverage: the report could not be written to '{$path}'";
+               fwrite(STDERR, "[test] {$reason}" . PHP_EOL);
+               Results::$coverage = ['gate' => 'failed', 'failures' => [$reason]];
+            }
+         }
+         else {
+            echo $rendered;
+         }
+      }
+
+      // ? Sources in scope the driver cannot reach are neither covered nor
+      //   unchanged: a gate cannot pass over them
+      if ($gated && $Coverage->unmeasured !== []) {
+         $count = count($Coverage->unmeasured);
+         $reasons = ["Coverage: {$count} source(s) in scope that the coverage driver cannot measure:"];
+         foreach ($Coverage->unmeasured as $file) {
+            $reasons[] = "  {$file}";
+         }
+         foreach ($reasons as $reason) {
+            fwrite(STDERR, "[test] {$reason}" . PHP_EOL);
+         }
+
+         if ($Gate !== null) {
+            $gated = false;
+            Results::$coverage = ['gate' => 'failed', 'failures' => $reasons];
+         }
+      }
+
+      // @ Gate
+      if ($Gate !== null && $gated && $coverageChanges !== null && $Coverage->data === []) {
+         fwrite(STDERR, "[test] Coverage gate: '{$coverageRange}' changed no statement in the measured scope — nothing to check." . PHP_EOL);
+         Results::$coverage = ['gate' => 'skipped', 'failures' => []];
+      }
+      else if ($Gate !== null && $gated) {
+         $gated = $Gate->check($Coverage->data);
+         Results::$coverage = [
+            'gate' => $gated ? 'passed' : 'failed',
+            'failures' => $Gate->failures,
+         ];
+
+         if ($gated === false) {
+            foreach ($Gate->failures as $failure) {
+               fwrite(STDERR, "[test] {$failure}" . PHP_EOL);
+            }
+         }
+         else if (Results::$enabled === false) {
+            fwrite(STDOUT, sprintf(
+               'Coverage gate: passed — %.2f%% of %d statements covered.' . PHP_EOL,
+               $Gate->percent,
+               $Gate->statements
+            ));
+         }
+      }
+
+      return $gated;
    }
 
    // # Help
@@ -1535,7 +2403,9 @@ class TestCommand extends Command
       $Fieldset = new Fieldset($Output);
       $Fieldset->title = '@#green: Test usage @;';
       $Fieldset->content = 'bootgly test @#Black: [suite] [case] @;@.;';
-      $Fieldset->content .= 'bootgly test @#Black: [suite] --coverage @;@.;';
+      $Fieldset->content .= 'bootgly test @#Black: --parallel[=N|auto] [--shard=K/N] [--durations[=N]] @;@.;';
+      $Fieldset->content .= 'bootgly test @#Black: [suite] --coverage [--coverage-export=PATH] @;@.;';
+      $Fieldset->content .= 'bootgly test @#Black: --coverage-merge=GLOB [--coverage-report=FORMAT[:PATH]] @;@.;';
       $Fieldset->content .= 'bootgly test @#Black: [suite] --view=heatmap @;@.;';
       $Fieldset->content .= 'bootgly test @#Black: [suite] --output=LEVEL @;@.;';
       $Fieldset->content .= 'bootgly test @#Black: [suite] --fail-fast @;@.;';
@@ -1546,6 +2416,10 @@ class TestCommand extends Command
       $examples = '@#Black:bootgly test@;' . PHP_EOL;
       $examples .= '@#Black:bootgly test 23@;' . PHP_EOL;
       $examples .= '@#Black:bootgly test 23 1@;' . PHP_EOL;
+      $examples .= '@#Black:bootgly test --parallel=auto --durations=15@;  (parallel across CPU cores + top 15 slowest suites)' . PHP_EOL;
+      $examples .= '@#Black:bootgly test --parallel=4 --shard=1/4 --durations-in=durations.json@;  (LPT-balanced CI shard)' . PHP_EOL;
+      $examples .= '@#Black:bootgly test --parallel=4 --coverage --coverage-export=shard-1.cov.json@;  (export raw coverage snapshot)' . PHP_EOL;
+      $examples .= '@#Black:bootgly test --coverage-merge=\'shards/*.cov.json\' --coverage-path=Bootgly/ --coverage-floor=80@;  (merge snapshots + gate)' . PHP_EOL;
       $examples .= '@#Black:bootgly test --view=heatmap@;' . PHP_EOL;
       $examples .= '@#Black:bootgly test --output=case > tests.log@;  (one line per case, no passing assertion)' . PHP_EOL;
       $examples .= '@#Black:bootgly test 23 --fail-fast@;  (stop at the first failing case)' . PHP_EOL;
@@ -1575,7 +2449,23 @@ class TestCommand extends Command
          && function_exists('pcntl_signal_get_handler')
       ) {
          $asyncSignals = pcntl_async_signals();
-         foreach (['SIGCHLD'] as $signalName) {
+         foreach ([
+            'SIGALRM',
+            'SIGCHLD',
+            'SIGCONT',
+            'SIGHUP',
+            'SIGINT',
+            'SIGIO',
+            'SIGIOT',
+            'SIGPIPE',
+            'SIGQUIT',
+            'SIGTERM',
+            'SIGTSTP',
+            'SIGURG',
+            'SIGUSR1',
+            'SIGUSR2',
+            'SIGWINCH',
+         ] as $signalName) {
             if (defined($signalName) === false) {
                continue;
             }
@@ -1584,6 +2474,9 @@ class TestCommand extends Command
             $signalHandlers[$signal] = pcntl_signal_get_handler($signal);
          }
       }
+      $processTitle = function_exists('cli_get_process_title')
+         ? cli_get_process_title()
+         : false;
 
       // ! No suite is under the runner until this one loads — a crash before
       //   the include must never be blamed on the previous suite
@@ -1836,16 +2729,31 @@ class TestCommand extends Command
          }
 
          if ($asyncSignals !== null) {
-            // ! A suite may install a non-restarting SIGCHLD handler or enable
-            //   async dispatch. Restore the caller's child handler and async
-            //   mode so later suites cannot inherit interrupted waitpid() calls
-            //   or callbacks bound to already-torn-down servers. Other signals
-            //   retain the runner's process-wide policy (notably SIGPIPE).
+            // ! A suite (e.g. a live-server E2E boot) may install handlers for
+            //   SIGTERM, SIGCHLD, SIGALRM, etc., enable async dispatch, arm an
+            //   alarm, or block signals. Restore the caller's dispositions,
+            //   signal mask, and async mode so later suites — and any helper
+            //   processes they fork — cannot inherit stale server handlers
+            //   (which would otherwise ignore SIGTERM and hang waitpid()).
+            //   SIGPIPE retains the runner's process-wide policy.
             pcntl_async_signals(false);
+            if (function_exists('pcntl_alarm')) {
+               pcntl_alarm(0);
+            }
             foreach ($signalHandlers as $signal => $Handler) {
                pcntl_signal($signal, $Handler);
             }
+            if ($signalHandlers !== [] && function_exists('pcntl_sigprocmask')) {
+               pcntl_sigprocmask(SIG_UNBLOCK, array_keys($signalHandlers));
+            }
             pcntl_async_signals($asyncSignals);
+         }
+         if (
+            is_string($processTitle)
+            && $processTitle !== ''
+            && function_exists('cli_set_process_title')
+         ) {
+            @cli_set_process_title($processTitle);
          }
       }
 

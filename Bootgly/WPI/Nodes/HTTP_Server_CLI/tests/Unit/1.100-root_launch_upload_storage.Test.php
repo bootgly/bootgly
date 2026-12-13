@@ -725,7 +725,7 @@ return new Test(
                // ! Every record, straight to the trace — no file sink policy in the way
                $tap();
                $Server = new HTTP_Server_CLI(Modes::Test);
-               $Server->configure(new Configs(host: '127.0.0.1', port: 65003, workers: 1, user: 'daemon'));
+               $Server->configure(new Configs(host: '127.0.0.1', port: 65005, workers: 1, user: 'daemon'));
                $Server->on(
                   Events::RequestReceived,
                   static fn (Request $Request, Response $Response, Router $Router): Response => $Response

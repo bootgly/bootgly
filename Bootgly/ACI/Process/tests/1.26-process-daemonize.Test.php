@@ -254,11 +254,14 @@ file_put_contents($argv[2], json_encode(['pre' => $pre, 'childDetach' => $childD
 PHP;
          $detachReport = "{$dir}/detach-guard.json";
          $dp = [];
+         $dEnv = getenv();
+         unset($dEnv['BOOTGLY_STORAGE_DIR']);
          $dProc = proc_open(
             [PHP_BINARY, '-d', "open_basedir={$openBase}", '-r', $probeCode, BOOTGLY_ROOT_DIR . 'autoboot.php', $detachReport],
             [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $dp,
-            $dir
+            $dir,
+            $dEnv
          );
          if (is_resource($dProc)) {
             stream_get_contents($dp[1]);

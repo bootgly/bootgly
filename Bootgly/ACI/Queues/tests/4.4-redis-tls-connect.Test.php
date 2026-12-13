@@ -76,7 +76,7 @@ return new Test(
          //   certificate as that process's whole CA bundle
          $script = __DIR__ . '/redis-tls.php';
          $output = @shell_exec(
-            'PHP_INI_SCAN_DIR= ' . escapeshellarg($PHP)
+            'unset BOOTGLY_STORAGE_DIR; PHP_INI_SCAN_DIR= ' . escapeshellarg($PHP)
                . ' -d ' . escapeshellarg("openssl.cafile={$certificate}")
                . ' -r ' . escapeshellarg('require $_SERVER["argv"][1] ?? "";')
                . ' ' . escapeshellarg($script)
