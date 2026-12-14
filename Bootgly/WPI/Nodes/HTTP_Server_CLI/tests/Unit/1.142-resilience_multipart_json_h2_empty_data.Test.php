@@ -14,16 +14,20 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Unit;
 use const STREAM_IPPROTO_IP;
 use const STREAM_PF_UNIX;
 use const STREAM_SOCK_STREAM;
+use function array_shift;
 use function count;
 use function fclose;
 use function file_get_contents;
+use function fopen;
 use function fread;
+use function fwrite;
 use function gc_collect_cycles;
 use function hrtime;
 use function ini_get;
 use function ini_set;
 use function intdiv;
 use function is_array;
+use function is_int;
 use function is_resource;
 use function is_string;
 use function json_encode;
@@ -31,28 +35,44 @@ use function max;
 use function memory_get_peak_usage;
 use function memory_get_usage;
 use function memory_reset_peak_usage;
+use function microtime;
 use function mkdir;
 use function ord;
 use function rmdir;
+use function str_contains;
 use function str_repeat;
 use function str_split;
 use function str_starts_with;
 use function stream_set_blocking;
+use function stream_set_chunk_size;
+use function stream_set_read_buffer;
 use function stream_socket_pair;
+use function stream_wrapper_register;
+use function stream_wrapper_unregister;
 use function strlen;
+use function strpos;
 use function substr;
 use function sys_get_temp_dir;
 use function uniqid;
 use function unlink;
 use function unpack;
+use Closure;
 use Generator;
+use ReflectionMethod;
 use ReflectionProperty;
+use RuntimeException;
+use Throwable;
 
 use const Bootgly\WPI;
+use Bootgly\ABI\Data\Language;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\WPI\Endpoints\Servers\Decoder;
 use Bootgly\WPI\Endpoints\Servers\Decoder\States;
+use Bootgly\WPI\Endpoints\Servers\Encoder as ServerEncoder;
+use Bootgly\WPI\Endpoints\Servers\Packages as ServerPackages;
+use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
@@ -64,10 +84,16 @@ use Bootgly\WPI\Modules\HTTP2\Frame;
 use Bootgly\WPI\Modules\HTTP2\HPACK;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Downloading;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Downloading\Downloads;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Holding;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Streaming;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 
 
 /**
@@ -90,7 +116,20 @@ return new Test(
       $WPI = WPI;
       $OldServer = $WPI->Server ?? null;
       $OldEvent = isSet(TCP_Server_CLI::$Event) ? TCP_Server_CLI::$Event : null;
+      $OldDecoder = TCP_Server_CLI::$Decoder;
+      $OldDecoders = TCP_Server_CLI::$Decoders;
+      $OldEncoder = TCP_Server_CLI::$Encoder;
+      $oldContext = isSet(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : null;
+      $oldIdle = TCP_Server_CLI::$connectionIdleTimeout;
       $OldRequest = isSet(HTTP_Server_CLI::$Request) ? HTTP_Server_CLI::$Request : null;
+      $OldRouter = isSet($WPI->Router) ? $WPI->Router : null;
+      $OldAmbientReq = isSet($WPI->Request) ? $WPI->Request : null;
+      $OldAmbientRes = isSet($WPI->Response) ? $WPI->Response : null;
+      $PoolProp = new ReflectionProperty(Response::class, 'Pool');
+      $ContextsProp = new ReflectionProperty(Language::class, 'Contexts');
+      $OldPool = $PoolProp->getValue(null);
+      $OldContexts = $ContextsProp->getValue(null);
+      $oldDeferredTimeout = Response::$deferredTimeout;
       $oldBudget = TCP_Server_CLI::$maxWorkerPendingBytes;
       $oldPendingBytes = TCP_Server_CLI::$pendingBytes;
       $oldBodyBudget = Bodies::$maxWorkerBodySize;
@@ -106,6 +145,7 @@ return new Test(
          'pressured', 'memoryPressured', 'drainingPressured', 'drainingEvictions',
          'lastDrainProbeNS', 'overflowTimer', 'overflowToken', 'OverflowLoop',
          'overloaded', 'overloadSeconds', 'lastOverloadNS',
+         'stats', 'reads', 'read', 'received',
       ];
       foreach ($connProps as $prop) {
          $Ref = new ReflectionProperty(Connections::class, $prop);
@@ -171,9 +211,15 @@ return new Test(
       $dlCounter = "{$dlDir}/counter";
       @mkdir($dlDir, 0700, true);
       $ReqFile = null;
+      $ServerEvent = null;
+      $HoldEncoder = null;
+      $followScheme = '';
+      $CleanupConns = [];
+      $CleanupSocks = [];
 
       try {
          $Server = new HTTP_Server_CLI;
+         $ServerEvent = isSet(TCP_Server_CLI::$Event) ? TCP_Server_CLI::$Event : null;
          $WPI->Server = $Server;
          TCP_Server_CLI::$maxWorkerPendingBytes = 64 * 1024 * 1024;
          Bodies::$maxWorkerBodySize = 64 * 1024 * 1024;
@@ -499,6 +545,670 @@ return new Test(
                $ledgerCleanAfter503,
             ])
             ->to->be([true, true, true, true, true, true, true, true, true, true, true, true])
+            ->assert();
+
+         // @@ A6) Packages::follow(): deterministic stream-wrapper tests (zero host AF_UNIX buffer reliance, TP-2/TP-8/CC-7):
+         //        Wave-1 413 on 1,050-part multipart-flood, 70 KiB Decoder_Waiting + pipelined GET, non-pipelined 70 KiB POST
+         //        (keep-alive + Connection: close + Connections::$stats), 200 KiB 2-read fairness cap, exact 16_383 vs 16_384 B
+         //        boundary, and negative guards (timeout, length, pendingBuffer, closeAfterDrain, Decoder_HTTP2 Tier 2d)
+         $FollowEncoder = new class implements ServerEncoder {
+            public static function encode (ServerPackages $Package, null|int &$length): string
+            {
+               $Req = HTTP_Server_CLI::$Request;
+               if ($Req->Body->waiting) {
+                  $length = 0;
+
+                  return '';
+               }
+               if ($Req->closeConnection) {
+                  $Package->closeAfterWrite = true;
+               }
+               $tag = $Req->method === 'POST'
+                  ? 'post:' . strlen($Req->Body->raw)
+                  : "get:{$Req->URI}";
+               $connHdr = $Req->closeConnection ? "Connection: close\r\n" : '';
+               $wire = "HTTP/1.1 200 OK\r\n{$connHdr}Content-Length: " . strlen($tag) . "\r\n\r\n{$tag}";
+               $length = strlen($wire);
+
+               return $wire;
+            }
+         };
+         TCP_Server_CLI::$Decoder = new Decoder_;
+         TCP_Server_CLI::$Decoders = [];
+         TCP_Server_CLI::$Encoder = $FollowEncoder;
+         TCP_Server_CLI::$connectionIdleTimeout = 0;
+         HTTP_Server_CLI::$Request = new Request;
+         new Connections($Server);
+
+         $DrainSock = static function (mixed $Sock): string {
+            $out = '';
+            while (is_resource($Sock)) {
+               $chunk = @fread($Sock, 65_536);
+               if ($chunk === false || $chunk === '') {
+                  break;
+               }
+               $out .= $chunk;
+            }
+
+            return $out;
+         };
+
+         $followScheme = 'bootglyfollow' . uniqid();
+         $FollowStreamClass = new class {
+            /** @var array<string, list<string>> */
+            public static array $Queues = [];
+            /** @var array<string, int> */
+            public static array $ReadCalls = [];
+            /** @var array<string, string> */
+            public static array $Written = [];
+            /** @var array<string, bool> */
+            public static array $BlockWrites = [];
+            /** @var array<string, null|Closure> */
+            public static array $OnRead = [];
+            /** @var array<string, bool> */
+            public static array $EofOnEmpty = [];
+            /** @var null|resource */
+            public mixed $context = null;
+            private string $tag = '';
+            public function stream_open (string $path, string $mode, int $options, null|string &$openedPath): bool
+            {
+               $this->tag = $path;
+               self::$ReadCalls[$path] = 0;
+               self::$Written[$path] = '';
+
+               return isSet(self::$Queues[$path]);
+            }
+            public function stream_read (int $count): string
+            {
+               $call = ++self::$ReadCalls[$this->tag];
+               $Hook = self::$OnRead[$this->tag] ?? null;
+               if ($Hook !== null) {
+                  $res = $Hook($call, $count);
+                  if (is_string($res)) {
+                     return $res;
+                  }
+               }
+               if (self::$Queues[$this->tag] === []) {
+                  return '';
+               }
+               $chunk = self::$Queues[$this->tag][0];
+               if (strlen($chunk) <= $count) {
+                  array_shift(self::$Queues[$this->tag]);
+
+                  return $chunk;
+               }
+               self::$Queues[$this->tag][0] = substr($chunk, $count);
+
+               return substr($chunk, 0, $count);
+            }
+            public function stream_write (string $data): int
+            {
+               if (self::$BlockWrites[$this->tag] ?? false) {
+                  return 0;
+               }
+               self::$Written[$this->tag] .= $data;
+
+               return strlen($data);
+            }
+            public function stream_eof (): bool
+            {
+               if (self::$EofOnEmpty[$this->tag] ?? false) {
+                  return self::$Queues[$this->tag] === [];
+               }
+
+               return false;
+            }
+            public function stream_set_option (int $option, int $arg1, int $arg2): bool
+            {
+               return true;
+            }
+         };
+         stream_wrapper_register($followScheme, $FollowStreamClass::class);
+         $OpenMem = static function (string $name, array $chunks, int $port) use ($followScheme, $FollowStreamClass, &$CleanupConns, &$CleanupSocks): array {
+            $URI = "{$followScheme}://{$name}";
+            $FollowStreamClass::$Queues[$URI] = $chunks;
+            $Sock = fopen($URI, 'r+');
+            stream_set_chunk_size($Sock, 65_536);
+            $CleanupSocks[] = $Sock;
+            $Conn = new Connection($Sock, '127.0.0.1', $port, secure: false);
+            $CleanupConns[] = $Conn;
+
+            return [$Conn, $Sock, $URI];
+         };
+
+         $ReadCountProp = new ReflectionProperty(Packages::class, 'readCount');
+         $ReadBytesProp = new ReflectionProperty(Packages::class, 'readBytes');
+         $ReclaimableProp = new ReflectionProperty(Packages::class, 'ReclaimableDecoder');
+         $PendingBufProp = new ReflectionProperty(Packages::class, 'pendingBuffer');
+
+         // A6.1: 1,050-part multipart-flood (~76 KiB) rejects with 413 on ONE reading() call!
+         Request::$maxMultipartFields = 1_000;
+         $mpFloodBody = str_repeat("--{$b}\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n", 1_050) . "--{$b}--\r\n";
+         $mpFloodReq = "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary={$b}\r\nContent-Length: " . strlen($mpFloodBody) . "\r\n\r\n{$mpFloodBody}";
+         [$ConnA61, $SockA61, $uriA61] = $OpenMem('a61', [$mpFloodReq], 41421);
+         $ConnA61->reading($SockA61);
+         $wireA61 = $FollowStreamClass::$Written[$uriA61];
+         $a61Diag = [
+            $ReadCountProp->getValue($ConnA61),
+            $FollowStreamClass::$ReadCalls[$uriA61],
+            $ConnA61->rejected,
+            $ConnA61->Decoder === null,
+            $ReclaimableProp->getValue($ConnA61) === null,
+            substr($wireA61, 0, 24),
+            TCP_Server_CLI::$pendingBytes,
+         ];
+         $a61Ok = $ReadCountProp->getValue($ConnA61) === 2
+            && $FollowStreamClass::$ReadCalls[$uriA61] === 2
+            && $ConnA61->rejected === true
+            && $ConnA61->Decoder === null
+            && $ReclaimableProp->getValue($ConnA61) === null
+            && str_starts_with($wireA61, 'HTTP/1.1 413')
+            && TCP_Server_CLI::$pendingBytes === 0;
+         $ConnA61->close();
+
+         // A6.2: 70 KiB JSON Decoder_Waiting + pipelined GET /ping both answer in order on ONE reading() call!
+         $json70 = '{"s":"' . str_repeat('a', 69_992) . '"}';
+         $pipe70 = "POST /json HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " . strlen($json70) . "\r\n\r\n{$json70}"
+            . "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n";
+         [$ConnA62, $SockA62, $uriA62] = $OpenMem('a62', [$pipe70], 41422);
+         $ConnA62->reading($SockA62);
+         $wireA62 = $FollowStreamClass::$Written[$uriA62];
+         $a62Ok = $ReadCountProp->getValue($ConnA62) === 2
+            && $ConnA62->Decoder === null
+            && $ReclaimableProp->getValue($ConnA62) === null
+            && $ConnA62->carry === ''
+            && str_contains($wireA62, 'post:70000')
+            && str_contains($wireA62, 'get:/ping')
+            && strpos($wireA62, 'post:70000') < strpos($wireA62, 'get:/ping')
+            && str_starts_with($wireA62, 'HTTP/1.1 200 OK');
+         $ConnA62->close();
+
+         // A6.3: Non-pipelined 70 KiB POST (keep-alive + Connection: close + Connections::$stats = true)
+         //       Exercises Packages::follow() lines 883-887 & 910-931 directly (TP-2)!
+         Connections::$stats = true;
+         Connections::$reads = 0;
+         Connections::$read = 0;
+         Connections::$received = 0;
+         $single70Keep = "POST /json HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " . strlen($json70) . "\r\n\r\n{$json70}";
+         [$ConnA63a, $SockA63a, $uriA63a] = $OpenMem('a63a', [$single70Keep], 41423);
+         $ConnA63a->reading($SockA63a);
+         $wireA63a = $FollowStreamClass::$Written[$uriA63a];
+         $a63KeepOk = $ReadCountProp->getValue($ConnA63a) === 2
+            && $ConnA63a->Decoder === null
+            && $ConnA63a->lingering === 0
+            && str_contains($wireA63a, 'post:70000')
+            && Connections::$reads === 2
+            && Connections::$read === strlen($single70Keep)
+            && Connections::$received === strlen($single70Keep);
+         $ConnA63a->close();
+         Connections::$stats = false;
+
+         $single70Close = "POST /json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " . strlen($json70) . "\r\n\r\n{$json70}";
+         [$ConnA63b, $SockA63b, $uriA63b] = $OpenMem('a63b', [$single70Close], 41424);
+         $ConnA63b->reading($SockA63b);
+         $wireA63b = $FollowStreamClass::$Written[$uriA63b];
+         $a63CloseOk = $ReadCountProp->getValue($ConnA63b) === 2
+            && $ConnA63b->Decoder === null
+            && str_contains($wireA63b, 'post:70000')
+            && str_contains($wireA63b, 'Connection: close')
+            && ($ConnA63b->lingering > 0 || $ConnA63b->status > Connections::STATUS_ESTABLISHED);
+         $ConnA63b->close();
+
+         // A6.4: 200 KiB upload stays bounded to 2 reads (131_072 B) on first reading(), then completes cleanly
+         $big200 = str_repeat('b', 204_800);
+         $req200 = "POST /big HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: 204800\r\n\r\n{$big200}";
+         [$ConnA64, $SockA64, $uriA64] = $OpenMem('a64', [$req200], 41425);
+         $ConnA64->reading($SockA64);
+         $a64Bounded = $ReadCountProp->getValue($ConnA64) === 2 && $ReadBytesProp->getValue($ConnA64) === 131_072;
+         for ($step = 0; $step < 6 && $ConnA64->Decoder !== null; $step++) {
+            $ConnA64->reading($SockA64);
+         }
+         $a64Ok = $a64Bounded && $ConnA64->Decoder === null && str_contains($FollowStreamClass::$Written[$uriA64], 'post:204800');
+         $ConnA64->close();
+
+         // A6.5: Exact 16_383 vs 16_384 B TLS-record boundary (with 2nd chunk immediately ready in wrapper!) (TP-2)
+         $bHdr = "POST /bound HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: 20000\r\n\r\n";
+         $bFull = $bHdr . str_repeat('c', 20_000);
+         [$ConnB16383, $SockB16383, $uriB16383] = $OpenMem('b16383', [substr($bFull, 0, 16_383), substr($bFull, 16_383)], 41426);
+         $ConnB16383->reading($SockB16383);
+         $b16383Skipped = $FollowStreamClass::$ReadCalls[$uriB16383] === 1 && $ReadCountProp->getValue($ConnB16383) === 1;
+         $ConnB16383->close();
+
+         [$ConnB16384, $SockB16384, $uriB16384] = $OpenMem('b16384', [substr($bFull, 0, 16_384), substr($bFull, 16_384)], 41427);
+         $ConnB16384->reading($SockB16384);
+         $b16384Followed = $FollowStreamClass::$ReadCalls[$uriB16384] === 2
+            && $ReadCountProp->getValue($ConnB16384) === 2
+            && str_contains($FollowStreamClass::$Written[$uriB16384], 'post:20000');
+         $ConnB16384->close();
+
+         // A6.6: Non-vacuous negative & edge guards — every guard asserts status === STATUS_ESTABLISHED && rejected === false (TP-R12-1, SEC-5, CONC-5)
+         $WriteRegProp = new ReflectionProperty(Packages::class, 'writeRegistered');
+         $ReclaimIdleProp = new ReflectionProperty(Packages::class, 'reclaimIdle');
+         $CloseAfterDrainProp = new ReflectionProperty(Packages::class, 'closeAfterDrain');
+         $CarriedProp = new ReflectionProperty(Packages::class, 'carried');
+
+         [$ConnNegT, $SockNegT, $uriNegT] = $OpenMem('negt', [$mpFloodReq], 41428);
+         $ConnNegT->reading($SockNegT, timeout: 1);
+         $negTimeoutOk = $FollowStreamClass::$ReadCalls[$uriNegT] === 1
+            && $ConnNegT->status === Connections::STATUS_ESTABLISHED
+            && $ConnNegT->rejected === false;
+         $ConnNegT->close();
+
+         [$ConnNegL, $SockNegL, $uriNegL] = $OpenMem('negl', [$mpFloodReq], 41429);
+         $ConnNegL->reading($SockNegL, length: 65_536);
+         $negLenOk = $FollowStreamClass::$ReadCalls[$uriNegL] === 1
+            && $ConnNegL->status === Connections::STATUS_ESTABLISHED
+            && $ConnNegL->rejected === false;
+         $ConnNegL->close();
+
+         // pendingBuffer !== '' (with writeRegistered=true so defer() preserves pendingBuffer without aborting)
+         [$ConnNegP, $SockNegP, $uriNegP] = $OpenMem('negp', [$mpFloodReq], 41430);
+         $FollowStreamClass::$BlockWrites[$uriNegP] = true;
+         $WriteRegProp->setValue($ConnNegP, true);
+         $PendingBufProp->setValue($ConnNegP, 'queued-bytes');
+         $ConnNegP->reading($SockNegP);
+         $negPendingOk = $FollowStreamClass::$ReadCalls[$uriNegP] === 1
+            && $ConnNegP->status === Connections::STATUS_ESTABLISHED
+            && $ConnNegP->rejected === false
+            && $ConnNegP->Decoder instanceof Decoder_Downloading
+            && $PendingBufProp->getValue($ConnNegP) === 'queued-bytes';
+         $FollowStreamClass::$BlockWrites[$uriNegP] = false;
+         $PendingBufProp->setValue($ConnNegP, '');
+         $ConnNegP->close();
+
+         // Decoder_HTTP2 (Resuming) installed from Decoder_ ($hadDecoder === false) on valid >= 16_384 B h2c prior-knowledge
+         $HpackA6 = new HPACK;
+         $h2HdrA6 = $HpackA6->encode([
+            [':method', 'POST'],
+            [':scheme', 'http'],
+            [':authority', 'localhost'],
+            [':path', '/upload'],
+         ]);
+         $h2ValidChunk = HTTP2::PREFACE
+            . Frame::pack(HTTP2::FRAME_SETTINGS, 0, 0, '')
+            . Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, 1, $h2HdrA6)
+            . Frame::pack(HTTP2::FRAME_DATA, 0, 1, str_repeat('h', 8_192))
+            . Frame::pack(HTTP2::FRAME_DATA, 0, 1, str_repeat('h', 8_192));
+         [$ConnNegH2, $SockNegH2, $uriNegH2] = $OpenMem('negh2', [$h2ValidChunk, Frame::pack(HTTP2::FRAME_PING, 0, 0, '12345678')], 41431);
+         $ConnNegH2->reading($SockNegH2);
+         $negH2Ok = $FollowStreamClass::$ReadCalls[$uriNegH2] === 1
+            && $ConnNegH2->status === Connections::STATUS_ESTABLISHED
+            && $ConnNegH2->rejected === false
+            && $ConnNegH2->Decoder instanceof Decoder_HTTP2
+            && $ReclaimableProp->getValue($ConnNegH2) === $ConnNegH2->Decoder
+            && $ReclaimIdleProp->getValue($ConnNegH2) === false;
+         if ($ConnNegH2->Decoder instanceof Decoder_HTTP2) {
+            $ConnNegH2->Decoder->disconnect();
+         }
+         $ConnNegH2->close();
+
+         // $hadDecoder === true: pre-installed non-Resuming stateful decoder skips follow()
+         $HadSubDec = new class($ReclaimableProp, $ReclaimIdleProp) implements Decoder {
+            private ReflectionProperty $ReclaimableProp;
+            private ReflectionProperty $ReclaimIdleProp;
+            public function __construct (ReflectionProperty $ReclaimableProp, ReflectionProperty $ReclaimIdleProp)
+            {
+               $this->ReclaimableProp = $ReclaimableProp;
+               $this->ReclaimIdleProp = $ReclaimIdleProp;
+            }
+            public function decode (ServerPackages $Package, string $buffer, int $size): States
+            {
+               $Package->Decoder = $this;
+               $this->ReclaimableProp->setValue($Package, $this);
+               $this->ReclaimIdleProp->setValue($Package, false);
+
+               return States::Complete;
+            }
+         };
+         [$ConnNegHad, $SockNegHad, $uriNegHad] = $OpenMem('neghad', [str_repeat('a', 17_000), str_repeat('b', 1_000)], 41432);
+         $ConnNegHad->Decoder = $HadSubDec;
+         $ConnNegHad->reading($SockNegHad);
+         $negHadDecoderOk = $FollowStreamClass::$ReadCalls[$uriNegHad] === 1
+            && $ConnNegHad->status === Connections::STATUS_ESTABLISHED
+            && $ConnNegHad->rejected === false
+            && $ConnNegHad->Decoder === $HadSubDec;
+         $ConnNegHad->close();
+
+         // reclaimIdle === true, carry !== '', Decoder !== ReclaimableDecoder, and closeAfterDrain === true (set during decode()) each skip follow()
+         $OrigFollowDecoder = TCP_Server_CLI::$Decoder;
+         $negMode = '';
+         $SubGuardDecA = new class implements Decoder {
+            public function decode (ServerPackages $Package, string $buffer, int $size): States
+            {
+               return States::Complete;
+            }
+         };
+         $SubGuardDecB = new class implements Decoder {
+            public function decode (ServerPackages $Package, string $buffer, int $size): States
+            {
+               return States::Complete;
+            }
+         };
+         $CarryProp = new ReflectionProperty(Packages::class, 'carry');
+         $GuardDispatchDec = new class($negMode, $SubGuardDecA, $SubGuardDecB, $ReclaimableProp, $ReclaimIdleProp, $CarryProp, $CloseAfterDrainProp) implements Decoder {
+            private string $mode;
+            private Decoder $SubA;
+            private Decoder $SubB;
+            private ReflectionProperty $ReclaimableProp;
+            private ReflectionProperty $ReclaimIdleProp;
+            private ReflectionProperty $CarryProp;
+            private ReflectionProperty $CloseAfterDrainProp;
+            public function __construct (string &$mode, Decoder $SubA, Decoder $SubB, ReflectionProperty $ReclaimableProp, ReflectionProperty $ReclaimIdleProp, ReflectionProperty $CarryProp, ReflectionProperty $CloseAfterDrainProp)
+            {
+               $this->mode = &$mode;
+               $this->SubA = $SubA;
+               $this->SubB = $SubB;
+               $this->ReclaimableProp = $ReclaimableProp;
+               $this->ReclaimIdleProp = $ReclaimIdleProp;
+               $this->CarryProp = $CarryProp;
+               $this->CloseAfterDrainProp = $CloseAfterDrainProp;
+            }
+            public function decode (ServerPackages $Package, string $buffer, int $size): States
+            {
+               HTTP_Server_CLI::$Request->Body->waiting = true;
+               $Package->Decoder = $this->SubA;
+               if ($this->mode === 'idle') {
+                  $this->ReclaimableProp->setValue($Package, $this->SubA);
+                  $this->ReclaimIdleProp->setValue($Package, true);
+               }
+               else if ($this->mode === 'carry') {
+                  $this->ReclaimableProp->setValue($Package, $this->SubA);
+                  $this->ReclaimIdleProp->setValue($Package, false);
+                  $this->CarryProp->setValue($Package, 'leftover');
+               }
+               else if ($this->mode === 'mismatch') {
+                  $this->ReclaimableProp->setValue($Package, $this->SubB);
+                  $this->ReclaimIdleProp->setValue($Package, false);
+               }
+               else if ($this->mode === 'closeAfterDrain') {
+                  $this->ReclaimableProp->setValue($Package, $this->SubA);
+                  $this->ReclaimIdleProp->setValue($Package, false);
+                  $this->CloseAfterDrainProp->setValue($Package, true);
+               }
+
+               return States::Complete;
+            }
+         };
+         TCP_Server_CLI::$Decoder = $GuardDispatchDec;
+         try {
+            // closeAfterDrain === true directly isolates Packages::follow() line 876 (since reading() discards/lingers closeAfterDrain before follow())
+            $FollowRef = new ReflectionMethod(Packages::class, 'follow');
+            [$ConnNegCad, $SockNegCad, $uriNegCad] = $OpenMem('negcad', [str_repeat('x', 1_000)], 41433);
+            $ConnNegCad->Decoder = $SubGuardDecA;
+            $ReclaimableProp->setValue($ConnNegCad, $SubGuardDecA);
+            $ReclaimIdleProp->setValue($ConnNegCad, false);
+            $CloseAfterDrainProp->setValue($ConnNegCad, true);
+            $FollowRef->invokeArgs($ConnNegCad, [&$SockNegCad]);
+            $cadSkipped = $FollowStreamClass::$ReadCalls[$uriNegCad] === 0
+               && $ConnNegCad->status === Connections::STATUS_ESTABLISHED
+               && $ConnNegCad->rejected === false
+               && $ConnNegCad->closeAfterDrain === true;
+            // Positive control on same connection: clearing closeAfterDrain allows follow() to read!
+            $CloseAfterDrainProp->setValue($ConnNegCad, false);
+            $FollowRef->invokeArgs($ConnNegCad, [&$SockNegCad]);
+            $negCloseAfterDrainOk = $cadSkipped && $FollowStreamClass::$ReadCalls[$uriNegCad] === 1;
+            $ConnNegCad->close();
+
+            $negMode = 'idle';
+            [$ConnNegIdle, $SockNegIdle, $uriNegIdle] = $OpenMem('negidle', [str_repeat('i', 17_000), str_repeat('j', 1_000)], 41434);
+            $ConnNegIdle->reading($SockNegIdle);
+            $negIdleOk = $FollowStreamClass::$ReadCalls[$uriNegIdle] === 1
+               && $ConnNegIdle->status === Connections::STATUS_ESTABLISHED
+               && $ConnNegIdle->rejected === false;
+            $ConnNegIdle->close();
+
+            $negMode = 'carry';
+            [$ConnNegCarry, $SockNegCarry, $uriNegCarry] = $OpenMem('negcarry', [str_repeat('c', 17_000), str_repeat('d', 1_000)], 41435);
+            $ConnNegCarry->reading($SockNegCarry);
+            $negCarryOk = $FollowStreamClass::$ReadCalls[$uriNegCarry] === 1
+               && $ConnNegCarry->status === Connections::STATUS_ESTABLISHED
+               && $ConnNegCarry->rejected === false;
+            $ConnNegCarry->close();
+
+            $negMode = 'mismatch';
+            [$ConnNegMis, $SockNegMis, $uriNegMis] = $OpenMem('negmis', [str_repeat('m', 17_000), str_repeat('n', 1_000)], 41436);
+            $ConnNegMis->reading($SockNegMis);
+            $negMismatchOk = $FollowStreamClass::$ReadCalls[$uriNegMis] === 1
+               && $ConnNegMis->status === Connections::STATUS_ESTABLISHED
+               && $ConnNegMis->rejected === false;
+            $ConnNegMis->close();
+         }
+         finally {
+            HTTP_Server_CLI::$Request->Body->waiting = false;
+            TCP_Server_CLI::$Decoder = $OrigFollowDecoder;
+         }
+
+         // $this->carried = false reset inside follow(): split head in $carry -> >= 16_384 B body -> follow() + pipelined GET
+         $splitHead1 = "POST /json HTTP/1.1\r\nHost: loc";
+         $splitHead2 = "alhost\r\nContent-Type: application/json\r\nContent-Length: " . strlen($json70) . "\r\n\r\n" . substr($json70, 0, 20_000);
+         $splitTail3 = substr($json70, 20_000) . "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n";
+         [$ConnCar, $SockCar, $uriCar] = $OpenMem('carreset', [$splitHead1, $splitHead2, $splitTail3], 41437);
+         $ConnCar->reading($SockCar);
+         $carAfterHead1 = $ConnCar->carry === $splitHead1;
+         $ConnCar->reading($SockCar);
+         $wireCar = $FollowStreamClass::$Written[$uriCar];
+         $carriedResetOk = $carAfterHead1
+            && $FollowStreamClass::$ReadCalls[$uriCar] === 3
+            && $CarriedProp->getValue($ConnCar) === false
+            && str_contains($wireCar, 'post:70000')
+            && str_contains($wireCar, 'get:/ping')
+            && strpos($wireCar, 'post:70000') < strpos($wireCar, 'get:/ping');
+         $ConnCar->close();
+
+         // @fread throwing inside follow() is caught cleanly without uncaught exception
+         [$ConnThrowF, $SockThrowF, $uriThrowF] = $OpenMem('throwf', [substr($bFull, 0, 16_384), substr($bFull, 16_384)], 41438);
+         $FollowStreamClass::$OnRead[$uriThrowF] = static function (int $call): null|string {
+            if ($call === 2) {
+               throw new RuntimeException('FREAD_FOLLOW_THROW');
+            }
+
+            return null;
+         };
+         $followThrowCaught = false;
+         try {
+            $ConnThrowF->reading($SockThrowF);
+         }
+         catch (Throwable) {
+            $followThrowCaught = true;
+         }
+         $followThrowOk = $followThrowCaught === false
+            && $FollowStreamClass::$ReadCalls[$uriThrowF] === 2
+            && $ConnThrowF->status === Connections::STATUS_ESTABLISHED;
+         unset($FollowStreamClass::$OnRead[$uriThrowF]);
+         $ConnThrowF->close();
+
+         // SEC-5: follow() draining empty read with feof() === true (TLS close_notify) closes dead connection via fail()
+         $eofHdr = "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: 100000\r\n\r\n";
+         $eofChunk1 = $eofHdr . str_repeat('z', 16_384 - strlen($eofHdr));
+         [$ConnEofF, $SockEofF, $uriEofF] = $OpenMem('eoff', [$eofChunk1], 41439);
+         $FollowStreamClass::$EofOnEmpty[$uriEofF] = true;
+         $ConnEofF->reading($SockEofF);
+         $followEofOk = $FollowStreamClass::$ReadCalls[$uriEofF] === 2
+            && $ConnEofF->status === Connections::STATUS_CLOSED
+            && $ConnEofF->Decoder === null
+            && TCP_Server_CLI::$pendingBytes === 0;
+         unset($FollowStreamClass::$EofOnEmpty[$uriEofF]);
+         $ConnEofF->close();
+
+         // CONC-5: re-entrant stream_read() closing connection / clearing Decoder while returning non-empty bytes in follow()
+         [$ConnReentF, $SockReentF, $uriReentF] = $OpenMem('reentf', [substr($bFull, 0, 16_384)], 41440);
+         $FollowStreamClass::$OnRead[$uriReentF] = static function (int $call) use ($ConnReentF): null|string {
+            if ($call === 2) {
+               $ConnReentF->close();
+
+               return 'late-bytes-after-close';
+            }
+
+            return null;
+         };
+         $reentCrash = false;
+         try {
+            $ConnReentF->reading($SockReentF);
+         }
+         catch (Throwable) {
+            $reentCrash = true;
+         }
+         $followReentOk = $reentCrash === false
+            && $FollowStreamClass::$ReadCalls[$uriReentF] === 2
+            && $ConnReentF->status === Connections::STATUS_CLOSED;
+         unset($FollowStreamClass::$OnRead[$uriReentF]);
+         $ConnReentF->close();
+
+         $negGuardsOk = $negTimeoutOk
+            && $negLenOk
+            && $negPendingOk
+            && $negH2Ok
+            && $negHadDecoderOk
+            && $negCloseAfterDrainOk
+            && $negIdleOk
+            && $negCarryOk
+            && $negMismatchOk
+            && $carriedResetOk
+            && $followThrowOk
+            && $followEofOk
+            && $followReentOk;
+
+         yield new Assertion(
+            description: 'H-HSC-35: Packages::follow() rejects 1,050-part multipart-flood on Wave 1, settles pipelined/non-pipelined 70 KiB POSTs (keep-alive, close, stats), bounds 200 KiB to 2 reads, honors 16_383/16_384 B boundary, and enforces all non-vacuous negative/EOF/re-entrancy guards',
+            fallback: json_encode([$a61Ok, $a61Diag, $a62Ok, $a63KeepOk, $a63CloseOk, $a64Ok, $b16383Skipped, $b16384Followed, $negTimeoutOk, $negLenOk, $negPendingOk, $negH2Ok, $negHadDecoderOk, $negCloseAfterDrainOk, $negIdleOk, $negCarryOk, $negMismatchOk, $carriedResetOk, $followThrowOk, $followEofOk, $followReentOk])
+         )
+            ->expect([
+               $a61Ok,
+               $a62Ok,
+               $a63KeepOk && $a63CloseOk,
+               $a64Ok,
+               $b16383Skipped && $b16384Followed,
+               $negGuardsOk,
+            ])
+            ->to->be([true, true, true, true, true, true])
+            ->assert();
+
+         // @@ A7) Decoder_Downloading::collect() consecutive-name cache (plain + bracket/encoded + 1-byte/empty/multi-byte values),
+         //        same-length plain->non-plain invalidation ($prevPlainLen = -1), 16B & 80B plain cache bins,
+         //        direct ReflectionMethod mid-chunk 413 no-flush proof, and tight-budget Bodies accounting for repeated names (TP-5, TP-R12-3)
+         $cacheBody = "--{$b}\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n1\r\n"
+            . "--{$b}\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n\r\n"
+            . "--{$b}\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nz\r\n"
+            . "--{$b}\r\nContent-Disposition: form-data; name=\"g\"\r\n\r\nhello-world\r\n"
+            . "--{$b}\r\nContent-Disposition: form-data; name=\"g\"\r\n\r\n2\r\n"
+            . "--{$b}\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nfinal\r\n"
+            . "--{$b}\r\nContent-Disposition: form-data; name=\"abcd\"\r\n\r\np4\r\n"
+            . "--{$b}\r\nContent-Disposition: form-data; name=\"a[b]\"\r\n\r\nv1\r\n"
+            . "--{$b}\r\nContent-Disposition: form-data; name=\"a[b]\"\r\n\r\nv2\r\n"
+            . "--{$b}\r\nContent-Disposition: form-data; name=\"abcde\"\r\n\r\np5\r\n"
+            . "--{$b}\r\nContent-Disposition: form-data; name=\"x&y=1\"\r\n\r\ne1\r\n"
+            . "--{$b}\r\nContent-Disposition: form-data; name=\"x&y=1\"\r\n\r\ne2\r\n"
+            . "--{$b}\r\nContent-Disposition: form-data; name=\"arr[]\"\r\n\r\n\r\n"
+            . "--{$b}\r\nContent-Disposition: form-data; name=\"arr[]\"\r\n\r\nq\r\n"
+            . "--{$b}\r\nContent-Disposition: form-data; name=\"arr[]\"\r\n\r\nlong-val\r\n"
+            . "--{$b}--\r\n";
+         [$StCache1, $ReqCache1] = $RunMultipart("--{$b}", $cacheBody, 0);
+         [$StCache5, $ReqCache5] = $RunMultipart("--{$b}", $cacheBody, 5);
+         $expectedCache = [
+            'f' => 'final',
+            'g' => '2',
+            'abcd' => 'p4',
+            'a' => ['b' => 'v2'],
+            'abcde' => 'p5',
+            'x&y=1' => 'e2',
+            'arr' => ['', 'q', 'long-val'],
+         ];
+
+         // Direct collect() invocation on mid-chunk 413 BEFORE decode() calls abort() (non-vacuous TP-5 proof!)
+         $DecDirect = new Decoder_Downloading;
+         $DecDirect->init("--{$b}");
+         $ReqDirect = new Request;
+         $ReqDirect->reset();
+         $DecDirect->Request = $ReqDirect;
+         $directBody = str_repeat("Content-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n--{$b}\r\n", 10);
+         $directOffset = 0;
+         $directHdrRaw = '';
+         $CollectRef = new ReflectionMethod(Decoder_Downloading::class, 'collect');
+         $directStatus = $CollectRef->invokeArgs($DecDirect, [
+            $directBody,
+            strlen($directBody),
+            &$directOffset,
+            "\r\n--{$b}",
+            strlen("\r\n--{$b}"),
+            true,
+            8_192,
+            5,
+            65_536,
+            10_485_760,
+            1_000,
+            64,
+            &$directHdrRaw,
+         ]);
+         $directNoFlush = $directStatus === 413
+            && (new ReflectionProperty(Decoder_Downloading::class, 'fields'))->getValue($DecDirect) === []
+            && (new ReflectionProperty(Decoder_Downloading::class, 'fieldsEncoded'))->getValue($DecDirect) === '';
+         $DecDirect->disconnect();
+
+         // Tight-budget Bodies accounting for repeated consecutive plain & bracketed/encoded field names (TP-5)
+         $repPlainChunk = str_repeat("--{$b}\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv\r\n", 500) . "--{$b}\r\n";
+         $RunRepBudget = static function (string $chunk, int $budget) use ($b, $MakePackage): array {
+            Bodies::$maxWorkerBodySize = $budget;
+            $ReqR = new Request;
+            $ReqR->reset();
+            $ReqR->Body->length = strlen($chunk) + 64;
+            $ReqR->Body->waiting = true;
+            $DecR = new Decoder_Downloading;
+            $DecR->init("--{$b}");
+            $DecR->Request = $ReqR;
+            $PkgR = $MakePackage();
+            $PkgR->Decoder = $DecR;
+            $StR = $DecR->decode($PkgR, $chunk, strlen($chunk));
+            $nodesVal = (new ReflectionProperty(Decoder_Downloading::class, 'nodes'))->getValue($DecR);
+            $keysVal = (new ReflectionProperty(Decoder_Downloading::class, 'keysBlocks'))->getValue($DecR);
+            $DecR->disconnect();
+
+            return [$StR, $nodesVal, $keysVal, $PkgR->Decoder === null];
+         };
+         [$stRep503, , , $repDecCleared] = $RunRepBudget($repPlainChunk, 120_000);
+         [$stRepOk, $repNodes, $repKeys] = $RunRepBudget($repPlainChunk, 200_000);
+         // 16-byte (8..71 bin) and 80-byte (> 71 bin) repeated plain names on consecutive cache hits (TP-R12-3)
+         $name16 = 'field_16_bytes_x';
+         $name80 = str_repeat('k', 80);
+         $rep16Chunk = str_repeat("--{$b}\r\nContent-Disposition: form-data; name=\"{$name16}\"\r\n\r\nv\r\n", 50) . "--{$b}\r\n";
+         $rep80Chunk = str_repeat("--{$b}\r\nContent-Disposition: form-data; name=\"{$name80}\"\r\n\r\nv\r\n", 50) . "--{$b}\r\n";
+         [$stRep16Ok, $rep16Nodes, $rep16Keys] = $RunRepBudget($rep16Chunk, 64 * 1024 * 1024);
+         [$stRep80Ok, $rep80Nodes, $rep80Keys] = $RunRepBudget($rep80Chunk, 64 * 1024 * 1024);
+         $BlockRef = new ReflectionMethod(Decoder_Downloading::class, 'block');
+         $block80 = $BlockRef->invoke(null, 80);
+         $repBrackChunk = str_repeat("--{$b}\r\nContent-Disposition: form-data; name=\"a[b][c]\"\r\n\r\nv\r\n", 20) . "--{$b}\r\n";
+         [$stBrackOk, $brackNodes, $brackKeys] = $RunRepBudget($repBrackChunk, 64 * 1024 * 1024);
+         Bodies::$maxWorkerBodySize = 64 * 1024 * 1024;
+         $repAccountingOk = $stRep503 === States::Rejected
+            && $repDecCleared
+            && $stRepOk === States::Incomplete
+            && $repNodes === 500
+            && $repKeys === 500 * 64
+            && $stRep16Ok === States::Incomplete
+            && $rep16Nodes === 50
+            && $rep16Keys === 50 * 80
+            && $stRep80Ok === States::Incomplete
+            && $rep80Nodes === 50
+            && $rep80Keys === 50 * $block80
+            && $stBrackOk === States::Incomplete
+            && $brackNodes === 60
+            && $brackKeys > 0
+            && isSet($ReqCache1->fields['x']) === false;
+         Request::$maxMultipartFields = $oldMaxFields;
+
+         yield new Assertion(
+            description: 'H-HSC-35: Decoder_Downloading consecutive-name cache matches single/split parses, skips field flush on direct collect() 413, clears Decoder on reject, and enforces Bodies accounting on repeated names',
+            fallback: json_encode([$StCache1->name, $StCache5->name, $directNoFlush, $directStatus, $repAccountingOk, $stRep503->name, $stRepOk->name, $repNodes, $repKeys, $brackNodes, $brackKeys])
+         )
+            ->expect([
+               $StCache1 === States::Complete,
+               $StCache5 === States::Complete,
+               $ReqCache1->fields,
+               $ReqCache5->fields,
+               $directNoFlush,
+               $repAccountingOk,
+               TCP_Server_CLI::$pendingBytes === 0,
+            ])
+            ->to->be([true, true, $expectedCache, $expectedCache, true, true, true])
             ->assert();
 
          // @@ B1) Request JSON fast-skip boundary & bignum decode (H-HSC-36)
@@ -941,10 +1651,279 @@ return new Test(
             ])
             ->to->be([true, true, true, true, true, true])
             ->assert();
+
+         // @@ D) Response::defer() synchronous $Hold fast-release (0 monotonic timers when carry==='' && !close) vs deferred fallback (carry!=='' / Connection: close)
+         $HoldPeers = new class extends Connections {
+            public function __construct () {}
+         };
+         $SelectSpy = new class ($HoldPeers) extends Select {
+            // * Metadata
+            public int $monoDefers = 0;
+
+            public function defer (float|int $deadline, Closure $Callback): int
+            {
+               if (is_int($deadline)) {
+                  $this->monoDefers++;
+               }
+
+               return parent::defer($deadline, $Callback);
+            }
+         };
+         // TP-7: destroy the orphaned HTTP_Server_CLI Poll before overwriting TCP_Server_CLI::$Event!
+         if ($ServerEvent !== null && $ServerEvent !== $OldEvent) {
+            $ServerEvent->destroy();
+            $ServerEvent = null;
+         }
+         TCP_Server_CLI::$Event = $SelectSpy;
+         TCP_Server_CLI::$context = [];
+         TCP_Server_CLI::$connectionIdleTimeout = 0;
+         TCP_Server_CLI::$Decoder = new Decoder_;
+         TCP_Server_CLI::$Decoders = [];
+         $WPI->Router = new Router;
+         $WPI->Request = new Request;
+         $WPI->Response = new Response;
+         $PoolProp->setValue(null, []);
+         Response::$deferredTimeout = 0;
+
+         $HoldState = (object) [
+            'open' => false,
+            'seenOnFinish' => [],
+            'monoDefersOnFinish' => [],
+            'Exchanges' => [],
+         ];
+         $HoldEncoder = new class implements ServerEncoder {
+            public static null|Closure $Handler = null;
+
+            public static function encode (ServerPackages $Package, null|int &$length): string
+            {
+               $Handler = self::$Handler;
+               $wire = $Handler === null ? '' : $Handler(HTTP_Server_CLI::$Request, $Package);
+               $length = strlen($wire);
+
+               return $wire;
+            }
+         };
+         $HoldEncoder::$Handler = static function (Request $Req, ServerPackages $Pkg) use ($HoldState, $SelectSpy): string {
+            $path = $Req->URI;
+            if (str_starts_with($path, '/echo')) {
+               $body = "echo:{$path}";
+
+               return "HTTP/1.1 200 OK\r\nContent-Length: " . strlen($body) . "\r\n\r\n{$body}";
+            }
+
+            $Exchange = new Exchange;
+            Exchange::admit($Req, $Exchange);
+            $HoldState->Exchanges[$path] = $Exchange;
+            $Res = new Response;
+            $Res->reset($Pkg, $Req);
+            $Res->defer(static function (Response $Deferred) use ($HoldState, $path): void {
+               while ($HoldState->open === false) {
+                  $Deferred->wait();
+               }
+               $Deferred->Body->raw = "deferred:{$path}";
+            });
+            $Exchange->observe(static function () use ($Pkg, $HoldState, $SelectSpy, $path): void {
+               $HoldState->seenOnFinish[$path] = $Pkg->Decoder === null ? 'null' : $Pkg->Decoder::class;
+               $HoldState->monoDefersOnFinish[$path] = $SelectSpy->monoDefers;
+            });
+
+            return '';
+         };
+         TCP_Server_CLI::$Encoder = $HoldEncoder;
+
+         $RunSelect = static function (Select $Loop, Closure $Done): void {
+            $limit = microtime(true) + 1.5;
+            do {
+               $Loop->defer(microtime(true) + 0.005, static function () use ($Loop): void {
+                  $Loop->loop = false;
+               });
+               $Loop->loop = true;
+               try {
+                  $Loop->loop();
+               }
+               catch (Throwable) {
+                  break;
+               }
+            } while ($Done() === false && microtime(true) < $limit);
+         };
+
+         $OpenHoldPair = static function (int $port) use (&$CleanupConns, &$CleanupSocks): array {
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($pair[0], false);
+            stream_set_blocking($pair[1], false);
+            stream_set_read_buffer($pair[0], 0);
+            $CleanupSocks[] = $pair[1];
+            $Conn = new Connection($pair[0], '127.0.0.1', $port, secure: false);
+            $CleanupConns[] = $Conn;
+
+            return [$Conn, $pair[0], $pair[1]];
+         };
+
+         // D1: Fast path (carry === '', keep-alive): 0 monotonic timers armed, $Decoder === null synchronously inside Exchange::finish(), follow-up /echo works!
+         $SelectSpy->monoDefers = 0;
+         $HoldState->open = false;
+         [$ConnD1, $svD1, $clD1] = $OpenHoldPair(41431);
+         fwrite($clD1, "GET /fast HTTP/1.1\r\nHost: localhost\r\n\r\n");
+         $ConnD1->reading($svD1);
+         $d1HeldBefore = $ConnD1->Decoder instanceof Decoder_Holding;
+         $HoldState->open = true;
+         $wireD1 = '';
+         $RunSelect($SelectSpy, static function () use (&$wireD1, $DrainSock, $clD1): bool {
+            $wireD1 .= $DrainSock($clD1);
+
+            return str_contains($wireD1, 'deferred:/fast');
+         });
+         $d1MonoDefers = $SelectSpy->monoDefers;
+         $d1SyncCleared = ($HoldState->seenOnFinish['/fast'] ?? '') === 'null' && $ConnD1->Decoder === null;
+         fwrite($clD1, "GET /echo1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+         $ConnD1->reading($svD1);
+         $wireD1 .= $DrainSock($clD1);
+         $d1Ok = $d1HeldBefore && $d1MonoDefers === 0 && $d1SyncCleared && str_contains($wireD1, 'echo:/echo1');
+         $ConnD1->close();
+
+         // D2: Slow path (pipelined carry !== ''): 1 monotonic timer armed, $Decoder stays Decoder_Holding at Exchange::finish(), responses arrive in exact order!
+         $SelectSpy->monoDefers = 0;
+         $HoldState->open = false;
+         [$ConnD2, $svD2, $clD2] = $OpenHoldPair(41432);
+         fwrite($clD2, "GET /pipe HTTP/1.1\r\nHost: localhost\r\n\r\n");
+         $ConnD2->reading($svD2);
+         fwrite($clD2, "GET /echo2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+         $ConnD2->reading($svD2);
+         $HoldState->open = true;
+         $wireD2 = '';
+         $RunSelect($SelectSpy, static function () use (&$wireD2, $DrainSock, $clD2): bool {
+            $wireD2 .= $DrainSock($clD2);
+
+            return str_contains($wireD2, 'echo:/echo2');
+         });
+         $d2MonoDefers = $SelectSpy->monoDefers;
+         $d2DeferredHold = ($HoldState->seenOnFinish['/pipe'] ?? '') === Decoder_Holding::class && $ConnD2->Decoder === null;
+         $d2OrderOk = str_contains($wireD2, 'deferred:/pipe')
+            && str_contains($wireD2, 'echo:/echo2')
+            && strpos($wireD2, 'deferred:/pipe') < strpos($wireD2, 'echo:/echo2');
+         $d2Ok = $d2MonoDefers === 1 && $d2DeferredHold && $d2OrderOk;
+         $ConnD2->close();
+
+         // D3: Slow path (Connection: close with carry === ''): 1 monotonic timer armed, $Decoder stays Decoder_Holding at Exchange::finish(), connection closes/lingers!
+         $SelectSpy->monoDefers = 0;
+         $HoldState->open = false;
+         [$ConnD3, $svD3, $clD3] = $OpenHoldPair(41433);
+         fwrite($clD3, "GET /close HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+         $ConnD3->reading($svD3);
+         $HoldState->open = true;
+         $wireD3 = '';
+         $RunSelect($SelectSpy, static function () use (&$wireD3, $DrainSock, $clD3): bool {
+            $wireD3 .= $DrainSock($clD3);
+
+            return str_contains($wireD3, 'deferred:/close');
+         });
+         $d3Ok = ($HoldState->monoDefersOnFinish['/close'] ?? -1) === 1
+            && ($HoldState->seenOnFinish['/close'] ?? '') === Decoder_Holding::class
+            && str_contains($wireD3, 'deferred:/close')
+            && ($ConnD3->lingering > 0 || $ConnD3->status > Connections::STATUS_ESTABLISHED);
+         $ConnD3->close();
+
+         // TP-3 (D4-D7): Keep-alive with carry === '' MUST fall back to deferred timer when:
+         // D4: Exchange finishes with $code === null (abandoned/cancelled -> closes/lingers!)
+         $SelectSpy->monoDefers = 0;
+         $HoldState->open = false;
+         [$ConnD4, $svD4, $clD4] = $OpenHoldPair(41434);
+         fwrite($clD4, "GET /abort HTTP/1.1\r\nHost: localhost\r\n\r\n");
+         $ConnD4->reading($svD4);
+         $HoldState->Exchanges['/abort']->finish(null);
+         $d4DeferArmed = ($HoldState->monoDefersOnFinish['/abort'] ?? -1) === 1
+            && ($HoldState->seenOnFinish['/abort'] ?? '') === Decoder_Holding::class;
+         $RunSelect($SelectSpy, static fn (): bool => $ConnD4->lingering > 0 || $ConnD4->status > Connections::STATUS_ESTABLISHED);
+         $d4Ok = $d4DeferArmed && ($ConnD4->lingering > 0 || $ConnD4->status > Connections::STATUS_ESTABLISHED);
+         $ConnD4->close();
+
+         // D5: Slot replaced ($Decoder = Decoder_Streaming, e.g. SSE) -> slow path, NEVER overwritten to null!
+         $SelectSpy->monoDefers = 0;
+         $HoldState->open = false;
+         [$ConnD5, $svD5, $clD5] = $OpenHoldPair(41435);
+         fwrite($clD5, "GET /sse HTTP/1.1\r\nHost: localhost\r\n\r\n");
+         $ConnD5->reading($svD5);
+         $StreamDec = new Decoder_Streaming;
+         $ConnD5->Decoder = $StreamDec;
+         $HoldState->Exchanges['/sse']->finish(200);
+         $d5Ok = ($HoldState->monoDefersOnFinish['/sse'] ?? -1) === 1
+            && $ConnD5->Decoder === $StreamDec;
+         $ConnD5->close();
+
+         // D6: closeAfterWrite / closeAfterDrain set on keep-alive with carry === '' -> slow path!
+         $SelectSpy->monoDefers = 0;
+         $HoldState->open = false;
+         [$ConnD6, $svD6, $clD6] = $OpenHoldPair(41436);
+         fwrite($clD6, "GET /caw HTTP/1.1\r\nHost: localhost\r\n\r\n");
+         $ConnD6->reading($svD6);
+         $ConnD6->closeAfterWrite = true;
+         $HoldState->Exchanges['/caw']->finish(200);
+         $d6Ok = ($HoldState->monoDefersOnFinish['/caw'] ?? -1) === 1
+            && ($HoldState->seenOnFinish['/caw'] ?? '') === Decoder_Holding::class;
+         $ConnD6->close();
+
+         // D7: gathering === true on keep-alive with carry === '' -> slow path!
+         $SelectSpy->monoDefers = 0;
+         $HoldState->open = false;
+         [$ConnD7, $svD7, $clD7] = $OpenHoldPair(41437);
+         fwrite($clD7, "GET /gather HTTP/1.1\r\nHost: localhost\r\n\r\n");
+         $ConnD7->reading($svD7);
+         $GatheringProp = new ReflectionProperty(Packages::class, 'gathering');
+         $GatheringProp->setValue($ConnD7, true);
+         $HoldState->Exchanges['/gather']->finish(200);
+         $GatheringProp->setValue($ConnD7, false);
+         $d7Ok = ($HoldState->monoDefersOnFinish['/gather'] ?? -1) === 1
+            && ($HoldState->seenOnFinish['/gather'] ?? '') === Decoder_Holding::class;
+         $ConnD7->close();
+
+         $SelectSpy->destroy();
+
+         yield new Assertion(
+            description: 'Response::defer() releases Decoder_Holding synchronously with 0 monotonic timers when carry is empty and keep-alive, while deferring on carry, Connection: close, null code, replaced Decoder, closeAfterWrite, and gathering',
+            fallback: json_encode([$d1Ok, $d2Ok, $d3Ok, $d4Ok, $d5Ok, $d6Ok, $d7Ok, $HoldState->seenOnFinish, $HoldState->monoDefersOnFinish])
+         )
+            ->expect([
+               $d1Ok,
+               $d2Ok,
+               $d3Ok,
+               $d4Ok,
+               $d5Ok,
+               $d6Ok,
+               $d7Ok,
+            ])
+            ->to->be([true, true, true, true, true, true, true])
+            ->assert();
       }
       finally {
+         foreach ($CleanupConns as $CleanConn) {
+            try {
+               $CleanConn->close();
+            }
+            catch (Throwable) {}
+         }
+         foreach ($CleanupSocks as $CleanSock) {
+            if (is_resource($CleanSock)) {
+               @fclose($CleanSock);
+            }
+         }
+         if ($followScheme !== '') {
+            @stream_wrapper_unregister($followScheme);
+         }
+         if ($HoldEncoder !== null) {
+            $HoldEncoder::$Handler = null;
+         }
          $ReqFile?->clean();
          $ValidatedProp->setValue(null, $oldValidatedJson);
+         $PoolProp->setValue(null, $OldPool);
+         $ContextsProp->setValue(null, $OldContexts);
+         Response::$deferredTimeout = $oldDeferredTimeout;
+         TCP_Server_CLI::$Decoder = $OldDecoder;
+         TCP_Server_CLI::$Decoders = $OldDecoders;
+         TCP_Server_CLI::$Encoder = $OldEncoder;
+         if ($oldContext !== null) {
+            TCP_Server_CLI::$context = $oldContext;
+         }
+         TCP_Server_CLI::$connectionIdleTimeout = $oldIdle;
          TCP_Server_CLI::$maxWorkerPendingBytes = $oldBudget;
          Bodies::$maxWorkerBodySize = $oldBodyBudget;
          Request::$maxMultipartFields = $oldMaxFields;
@@ -959,6 +1938,9 @@ return new Test(
          foreach ($savedConnStatics as $prop => $val) {
             (new ReflectionProperty(Connections::class, $prop))->setValue(null, $val);
          }
+         if ($ServerEvent !== null && $ServerEvent !== $OldEvent) {
+            $ServerEvent->destroy();
+         }
          if (isSet(TCP_Server_CLI::$Event) && TCP_Server_CLI::$Event !== $OldEvent) {
             TCP_Server_CLI::$Event->destroy();
          }
@@ -967,6 +1949,15 @@ return new Test(
          }
          if ($OldRequest !== null) {
             HTTP_Server_CLI::$Request = $OldRequest;
+         }
+         if ($OldRouter !== null) {
+            $WPI->Router = $OldRouter;
+         }
+         if ($OldAmbientReq !== null) {
+            $WPI->Request = $OldAmbientReq;
+         }
+         if ($OldAmbientRes !== null) {
+            $WPI->Response = $OldAmbientRes;
          }
          if ($OldServer !== null) {
             $WPI->Server = $OldServer;

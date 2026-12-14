@@ -11,6 +11,8 @@
 namespace Bootgly\WPI\Events\Tests;
 
 
+use const SIG_DFL;
+use const SIGUSR1;
 use const STREAM_CLIENT_ASYNC_CONNECT;
 use const STREAM_CLIENT_CONNECT;
 use const STREAM_IPPROTO_IP;
@@ -28,6 +30,7 @@ use function fclose;
 use function fopen;
 use function fread;
 use function fwrite;
+use function gc_enabled;
 use function getenv;
 use function getmypid;
 use function hrtime;
@@ -38,6 +41,13 @@ use function is_resource;
 use function json_encode;
 use function microtime;
 use function pcntl_async_signals;
+use function pcntl_fork;
+use function pcntl_signal;
+use function pcntl_waitpid;
+use function pcntl_wexitstatus;
+use function pcntl_wifexited;
+use function posix_kill;
+use function spl_object_id;
 use function stream_context_create;
 use function stream_set_blocking;
 use function stream_socket_accept;
@@ -50,14 +60,21 @@ use function stream_wrapper_unregister;
 use function usleep;
 use Closure;
 use Fiber;
+use ReflectionMethod;
 use ReflectionProperty;
 use RuntimeException;
 use Throwable;
+use WeakMap;
 
+use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Connections\Acceptor;
+use Bootgly\WPI\Events\Cancellation;
+use Bootgly\WPI\Events\Fibers;
+use Bootgly\WPI\Events\Fibers\State;
 use Bootgly\WPI\Events\Poll;
+use Bootgly\WPI\Events\Poll\Kernel;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
@@ -2524,6 +2541,939 @@ return new Test(
                $caughtGuard === 'PRIMARY_INTERLEAVE_ERROR' && $sliceExOk && $acceptCatchOk && $acceptNormalUnpinnedOk,
             ])
             ->to->be([true, true, true, true, true, true, true, true, true])
+            ->assert();
+
+         // @@ 4) Fibers::$nextDeadline tracking + Poll O(1) monotonic/deadline bypass + Kernel::confirm() dirty-clear & Readiness $seated fast-path
+         $FibersProp = new ReflectionProperty(Poll::class, 'Fibers');
+         $KernelProp = new ReflectionProperty(Poll::class, 'Kernel');
+         $DirtyProp = new ReflectionProperty(Kernel::class, 'dirty');
+
+         $ConnsF = new class extends Connections {
+            public function __construct () {}
+         };
+         $PollF = new Poll($ConnsF);
+         $Polls[] = $PollF;
+         /** @var Fibers $FibersF */
+         $FibersF = $FibersProp->getValue($PollF);
+
+         $pairMed = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $pairShort = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $pairLong = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         foreach ([$pairMed, $pairShort, $pairLong] as $pF) {
+            stream_set_blocking($pF[0], false);
+            stream_set_blocking($pF[1], false);
+            $cleanup[] = $pF[0];
+            $cleanup[] = $pF[1];
+         }
+
+         $PollF->repeat(30.0, static function (int $due): void {});
+         $tBase = microtime(true);
+         $dMed = $tBase + 30.0;
+         $dShort = $tBase + 0.03;
+         $dLong = $tBase + 60.0;
+
+         $f1Data = null;
+         $f2Data = null;
+         $f3Data = null;
+         $nextAfterF3 = -1.0;
+         $nextAfterF2 = -1.0;
+         $nextAfterF1 = -1.0;
+
+         $F1 = new Fiber(static function () use ($pairMed, $dMed, &$f1Data, $PollF): void {
+            Fiber::suspend(Readiness::read($pairMed[0], $dMed));
+            $f1Data = (string) @fread($pairMed[0], 16);
+            $PollF->loop = false;
+         });
+         $F2 = new Fiber(static function () use ($pairShort, $dShort, &$f2Data, &$nextAfterF2, $FibersF, $pairMed): void {
+            Fiber::suspend(Readiness::read($pairShort[0], $dShort));
+            $f2Data = (string) @fread($pairShort[0], 16);
+            $nextAfterF2 = $FibersF->nextDeadline;
+            fwrite($pairMed[1], 'm');
+         });
+         $F3 = new Fiber(static function () use ($pairLong, $dLong, &$f3Data, &$nextAfterF3, $FibersF): void {
+            Fiber::suspend(Readiness::read($pairLong[0], $dLong));
+            $f3Data = (string) @fread($pairLong[0], 16);
+            $nextAfterF3 = $FibersF->nextDeadline;
+         });
+
+         $PollF->schedule($F1, $F1->start());
+         $nextOnlyMed = $FibersF->nextDeadline;
+         $PollF->schedule($F2, $F2->start());
+         $PollF->schedule($F3, $F3->start());
+         $nextAllThree = $FibersF->nextDeadline;
+         // Wake non-min $F3 first: $nextDeadline must stay $dShort; then $F2 must expire promptly (~30 ms, never 30 s!)
+         // Use monotonic safety defer so $Timers->monotonic stays > 0 (exercising Poll::loop()'s O(1) bypass!)
+         fwrite($pairLong[1], 'l');
+         $PollF->defer((int) hrtime(true) + 3_000_000_000, static function () use ($PollF): void {
+            $PollF->loop = false;
+         });
+         $tStartF = hrtime(true);
+         $PollF->loop();
+         $elapsedMsF = (hrtime(true) - $tStartF) / 1e6;
+         $nextAfterF1 = $FibersF->nextDeadline;
+         $PollF->destroy();
+         $flush();
+
+         $nextDeadlineOk = $nextOnlyMed === $dMed
+            && $nextAllThree === $dShort
+            && $f3Data === 'l'
+            && $nextAfterF3 === $dShort
+            && $f2Data === ''
+            && $nextAfterF2 === $dMed
+            && $f1Data === 'm'
+            && $nextAfterF1 === 0.0
+            && $elapsedMsF < 1_000.0;
+
+         // TP-6(g, h, i, j) + CC-8:
+         // (g) Same-socket two-Fiber deadline lowering (+30s then +0.03s -> expires promptly!)
+         // (h) Waking MIN-deadline socket while a later timed socket remains advances $nextDeadline via forget()->peek()
+         // (i) destroy() with pending timed Fibers resets $nextDeadline === 0.0 and reuse with later deadline works
+         // (j) Mid-batch expire() with 2 due sockets (A, B) + future C (+200s): A sees $nextDeadline === 0.0 (CC-8),
+         //     and throwing inside A restores $nextDeadline to B's due deadline in expire()'s finally!
+         $PollF2 = new Poll($ConnsF);
+         $Polls[] = $PollF2;
+         /** @var Fibers $FibersF2 */
+         $FibersF2 = $FibersProp->getValue($PollF2);
+         $pairSame = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $pairLater = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         foreach ([$pairSame, $pairLater] as $pS) {
+            stream_set_blocking($pS[0], false);
+            stream_set_blocking($pS[1], false);
+            $cleanup[] = $pS[0];
+            $cleanup[] = $pS[1];
+         }
+         $PollF2->repeat(30.0, static function (int $due): void {});
+         $tS = microtime(true);
+         $dSameLong = $tS + 30.0;
+         $dSameShort = $tS + 0.03;
+         $dLaterMin = $tS + 45.0;
+         $sameWoke = 0;
+         $FSameA = new Fiber(static function () use ($pairSame, $dSameLong, &$sameWoke): void {
+            Fiber::suspend(Readiness::read($pairSame[0], $dSameLong));
+            $sameWoke++;
+         });
+         $FSameB = new Fiber(static function () use ($pairSame, $dSameShort, &$sameWoke, $PollF2): void {
+            Fiber::suspend(Readiness::read($pairSame[0], $dSameShort));
+            $sameWoke++;
+            $PollF2->loop = false;
+         });
+         $FLater = new Fiber(static function () use ($pairLater, $dLaterMin): void {
+            Fiber::suspend(Readiness::read($pairLater[0], $dLaterMin));
+         });
+         $PollF2->schedule($FSameA, $FSameA->start());
+         $PollF2->schedule($FSameB, $FSameB->start());
+         $PollF2->schedule($FLater, $FLater->start());
+         $sameLowered = $FibersF2->nextDeadline === $dSameShort;
+         $PollF2->defer((int) hrtime(true) + 3_000_000_000, static function () use ($PollF2): void {
+            $PollF2->loop = false;
+         });
+         $tStartS = hrtime(true);
+         $PollF2->loop();
+         $sameElapsedMs = (hrtime(true) - $tStartS) / 1e6;
+         $sameExpiredOk = $sameLowered && $sameWoke === 2 && $sameElapsedMs < 1_000.0 && $FibersF2->nextDeadline === $dLaterMin;
+         // (i) destroy() resets $nextDeadline === 0.0 while $FLater is still pending, and reuse with a later deadline works
+         $PollF2->destroy();
+         $nextAfterDestroy = $FibersF2->nextDeadline;
+         $dReuseLater = $tS + 90.0;
+         $FReuse = new Fiber(static function () use ($pairLater, $dReuseLater): void {
+            Fiber::suspend(Readiness::read($pairLater[0], $dReuseLater));
+         });
+         $PollF2->schedule($FReuse, $FReuse->start());
+         $reuseNextOk = $nextAfterDestroy === 0.0 && $FibersF2->nextDeadline === $dReuseLater;
+         $PollF2->destroy();
+
+         // (h) Waking MIN-deadline socket via readiness triggers forget() -> peek() to advance $nextDeadline to the remaining socket
+         $PollMin = new Poll($ConnsF);
+         $Polls[] = $PollMin;
+         /** @var Fibers $FibersMin */
+         $FibersMin = $FibersProp->getValue($PollMin);
+         $pairMin = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $pairMax = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         foreach ([$pairMin, $pairMax] as $pM) {
+            stream_set_blocking($pM[0], false);
+            stream_set_blocking($pM[1], false);
+            $cleanup[] = $pM[0];
+            $cleanup[] = $pM[1];
+         }
+         $dMinWake = microtime(true) + 10.0;
+         $dMaxStay = microtime(true) + 40.0;
+         $nextAfterMinWake = -1.0;
+         $FMinW = new Fiber(static function () use ($pairMin, $dMinWake, $FibersMin, &$nextAfterMinWake, $PollMin): void {
+            Fiber::suspend(Readiness::read($pairMin[0], $dMinWake));
+            @fread($pairMin[0], 16);
+            $nextAfterMinWake = $FibersMin->nextDeadline;
+            $PollMin->loop = false;
+         });
+         $FMaxS = new Fiber(static function () use ($pairMax, $dMaxStay): void {
+            Fiber::suspend(Readiness::read($pairMax[0], $dMaxStay));
+         });
+         $PollMin->schedule($FMinW, $FMinW->start());
+         $PollMin->schedule($FMaxS, $FMaxS->start());
+         fwrite($pairMin[1], 'w');
+         $PollMin->defer((int) hrtime(true) + 2_000_000_000, static function () use ($PollMin): void {
+            $PollMin->loop = false;
+         });
+         $PollMin->loop();
+         $forgetPeekOk = $nextAfterMinWake === $dMaxStay;
+         $PollMin->destroy();
+
+         // (j) Mid-batch expire() with 2 due sockets (A, B) + future C (+200s): A sees $nextDeadline === 0.0 (CC-8) and throwing restores B's due deadline!
+         $PollMid = new Poll($ConnsF);
+         $Polls[] = $PollMid;
+         /** @var Fibers $FibersMid */
+         $FibersMid = $FibersProp->getValue($PollMid);
+         $pairDueA = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $pairDueB = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $pairFutC = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         foreach ([$pairDueA, $pairDueB, $pairFutC] as $pJ) {
+            stream_set_blocking($pJ[0], false);
+            stream_set_blocking($pJ[1], false);
+            $cleanup[] = $pJ[0];
+            $cleanup[] = $pJ[1];
+         }
+         $tJ = microtime(true);
+         $dDueA = $tJ + 0.005;
+         $dDueB = $tJ + 0.008;
+         $dFutC = $tJ + 200.0;
+         $seenNextInDueA = -1.0;
+         $FDueA = new Fiber(static function () use ($pairDueA, $dDueA, $FibersMid, &$seenNextInDueA): void {
+            Fiber::suspend(Readiness::read($pairDueA[0], $dDueA));
+            $seenNextInDueA = $FibersMid->nextDeadline;
+            throw new RuntimeException('MID_EXPIRE_THROW');
+         });
+         $FDueB = new Fiber(static function () use ($pairDueB, $dDueB): void {
+            Fiber::suspend(Readiness::read($pairDueB[0], $dDueB));
+         });
+         $FFutC = new Fiber(static function () use ($pairFutC, $dFutC): void {
+            Fiber::suspend(Readiness::read($pairFutC[0], $dFutC));
+         });
+         $PollMid->schedule($FDueA, $FDueA->start());
+         $PollMid->schedule($FDueB, $FDueB->start());
+         $PollMid->schedule($FFutC, $FFutC->start());
+         usleep(15_000);
+         $midCaught = '';
+         try {
+            $PollMid->loop();
+         }
+         catch (RuntimeException $MidEx) {
+            $midCaught = $MidEx->getMessage();
+         }
+         $midBatchExpireOk = $midCaught === 'MID_EXPIRE_THROW'
+            && $seenNextInDueA === 0.0
+            && $FibersMid->nextDeadline === $dDueB;
+         $PollMid->destroy();
+         $flush();
+
+         // TP-1: Non-vacuous Kernel::confirm() dirty-clear verified in the SAME wave BEFORE Kernel::flush(),
+         //       plus direct mask===3 ($oppositeSet=false keeps $dirty vs $oppositeSet=true clears $dirty)!
+         $PollK = new Poll($ConnsF);
+         $Polls[] = $PollK;
+         /** @var Fibers $FibersK */
+         $FibersK = $FibersProp->getValue($PollK);
+         /** @var Kernel $KernelK */
+         $KernelK = $KernelProp->getValue($PollK);
+         $MasksProp = new ReflectionProperty(Kernel::class, 'masks');
+
+         $pairK = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $pairSpy = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         foreach ([$pairK, $pairSpy] as $pK) {
+            stream_set_blocking($pK[0], false);
+            stream_set_blocking($pK[1], false);
+            $cleanup[] = $pK[0];
+            $cleanup[] = $pK[1];
+         }
+
+         $entersK = 0;
+         $leavesK = 0;
+         $readsK = 0;
+         $sameWaveDirty = [];
+         $FK = new Fiber(static function () use ($pairK, &$readsK, $PollK): void {
+            for ($i = 0; $i < 5; $i++) {
+               Fiber::suspend(Readiness::read($pairK[0], microtime(true) + 30.0));
+               $chunk = @fread($pairK[0], 16);
+               if ($chunk === 'k') {
+                  $readsK++;
+               }
+            }
+            $PollK->loop = false;
+         });
+         $PollK->bind(
+            $FK,
+            static function () use (&$entersK): void {
+               $entersK++;
+            },
+            static function () use (&$leavesK): void {
+               $leavesK++;
+            },
+         );
+         $PollK->schedule($FK, $FK->start());
+         // Register $SpyPkg AFTER $pairK[0] so on every wave $FK resumes & re-suspends FIRST,
+         // then $SpyPkg inspects $KernelK->dirty in the EXACT SAME WAVE before Kernel::flush() runs!
+         $SpyPkg = new class ($KernelK, $DirtyProp, $sameWaveDirty, $pairK, $pairSpy, $readsK) extends Packages {
+            // * Data
+            private Kernel $Kernel;
+            private ReflectionProperty $DirtyProp;
+            /** @var array<int, array<int, true>> */
+            private array $samples;
+            /** @var array{0: resource, 1: resource} */
+            private array $pairK;
+            /** @var array{0: resource, 1: resource} */
+            private array $pairSpy;
+            private int $readsK;
+            /**
+             * @param array<int, array<int, true>> $samples
+             * @param array{0: resource, 1: resource} $pairK
+             * @param array{0: resource, 1: resource} $pairSpy
+             */
+            public function __construct (
+               Kernel $Kernel,
+               ReflectionProperty $DirtyProp,
+               array &$samples,
+               array $pairK,
+               array $pairSpy,
+               int &$readsK,
+            )
+            {
+               $this->Kernel = $Kernel;
+               $this->DirtyProp = $DirtyProp;
+               $this->samples = &$samples;
+               $this->pairK = $pairK;
+               $this->pairSpy = $pairSpy;
+               $this->readsK = &$readsK;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               $this->samples[] = $this->DirtyProp->getValue($this->Kernel);
+               if ($this->readsK < 5) {
+                  fwrite($this->pairK[1], 'k');
+                  fwrite($this->pairSpy[1], 's');
+               }
+
+               return true;
+            }
+         };
+         $PollK->add($pairSpy[0], Poll::EVENT_READ, $SpyPkg);
+         fwrite($pairK[1], 'k');
+         fwrite($pairSpy[1], 's');
+         $PollK->defer((int) hrtime(true) + 3_000_000_000, static function () use ($PollK): void {
+            $PollK->loop = false;
+         });
+         $PollK->loop();
+         $nextAfterK = $FibersK->nextDeadline;
+
+         // Direct Kernel::confirm() $oppositeSet contract on a mask===3 (READ|WRITE) watcher
+         $pairOpp = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         stream_set_blocking($pairOpp[0], false);
+         stream_set_blocking($pairOpp[1], false);
+         $cleanup[] = $pairOpp[0];
+         $cleanup[] = $pairOpp[1];
+         $PollK->add($pairOpp[0], Poll::EVENT_READ, $SpyPkg);
+         $PollK->add($pairOpp[0], Poll::EVENT_WRITE, $SpyPkg);
+         $oppId = (int) $pairOpp[0];
+         // Force kernel mask === 3 (READ|WRITE) as after flush()
+         $masksArr = $MasksProp->getValue($KernelK);
+         $masksArr[$oppId] = 3;
+         $MasksProp->setValue($KernelK, $masksArr);
+         $DirtyProp->setValue($KernelK, [$oppId => true]);
+         $epOpp = 0;
+         $oppFalseOk = $KernelK->confirm($oppId, Poll::EVENT_READ, $epOpp, oppositeSet: false) === true
+            && isSet($DirtyProp->getValue($KernelK)[$oppId]);
+         $oppTrueOk = $KernelK->confirm($oppId, Poll::EVENT_READ, $epOpp, oppositeSet: true) === true
+            && isSet($DirtyProp->getValue($KernelK)[$oppId]) === false;
+         $PollK->destroy();
+         $flush();
+
+         $dirtyClearedAll = count($sameWaveDirty) >= 4;
+         foreach ($sameWaveDirty as $sample) {
+            if ($sample !== []) {
+               $dirtyClearedAll = false;
+            }
+         }
+         $confirmFastPathOk = $readsK === 5
+            && $entersK === 5
+            && $leavesK === 5
+            && $dirtyClearedAll
+            && $nextAfterK === 0.0
+            && $oppFalseOk
+            && $oppTrueOk;
+
+         // TP-4 + SEC-1/CONC-2: Readiness subclass throwing __destruct() AND WeakMap-keyed exact Readiness::class throwing __destruct()
+         // on an already-watched live socket MUST preserve gc_enabled() === true and isolate/propagate cleanly without corrupting Kernel!
+         $PollSub = new Poll($ConnsF);
+         $Polls[] = $PollSub;
+         $pairSub = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         stream_set_blocking($pairSub[0], false);
+         stream_set_blocking($pairSub[1], false);
+         $cleanup[] = $pairSub[0];
+         $cleanup[] = $pairSub[1];
+         // Pre-watch $pairSub[0] so Kernel::confirm() hits the live-watcher fast path!
+         $NoopPkg = new class extends Packages {
+            public function __construct () {}
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               return true;
+            }
+         };
+         $PollSub->add($pairSub[0], Poll::EVENT_READ, $NoopPkg);
+         $subDtorRan = false;
+         $subGcInDtor = false;
+         $SubReadiness = new class ($pairSub[0], $subDtorRan, $subGcInDtor) extends Readiness {
+            // * Data
+            private bool $ran;
+            private bool $gcIn;
+            /** @param resource $socket */
+            public function __construct (mixed $socket, bool &$ran, bool &$gcIn)
+            {
+               parent::__construct($socket, Poll::EVENT_READ, microtime(true) + 30.0);
+               $this->ran = &$ran;
+               $this->gcIn = &$gcIn;
+            }
+            public function __destruct ()
+            {
+               $this->ran = true;
+               $this->gcIn = gc_enabled();
+               throw new RuntimeException('READINESS_SUB_DTOR');
+            }
+         };
+         $FSub = null;
+         $FSub = new Fiber(static function () use ($pairSub, &$SubReadiness): void {
+            Fiber::suspend(Readiness::read($pairSub[0], microtime(true) + 30.0));
+            @fread($pairSub[0], 16);
+            $MakeSub = static function () use (&$SubReadiness): Readiness {
+               $R = $SubReadiness;
+               $SubReadiness = null;
+
+               return $R;
+            };
+            Fiber::suspend($MakeSub());
+            Fiber::suspend(null);
+         });
+         $subStep = 0;
+         $PollSub->bind(
+            $FSub,
+            static function (): void {},
+            static function () use (&$FSub, &$subStep): void {
+               // Advance past Fiber::suspend($SubReadiness) so $value in drive() is the sole refcount-1 owner!
+               if (++$subStep === 1 && $FSub !== null && $FSub->isSuspended()) {
+                  $FSub->resume();
+               }
+            },
+         );
+         $PollSub->schedule($FSub, $FSub->start());
+         // Also attach a WeakMap destructor to an exact Readiness::class instance on $pairSub[0] (CONC-2 / SEC-1)
+         $wmDtorRan = false;
+         $wmGcInDtor = false;
+         $WM = new WeakMap;
+         $FExactWm = null;
+         $FExactWm = new Fiber(static function () use ($pairSub, $WM, &$wmDtorRan, &$wmGcInDtor): void {
+            Fiber::suspend(Readiness::read($pairSub[0], microtime(true) + 30.0));
+            $MakeExact = static function () use ($pairSub, $WM, &$wmDtorRan, &$wmGcInDtor): Readiness {
+               $ExactR = Readiness::read($pairSub[0], microtime(true) + 30.0);
+               $WM[$ExactR] = new class ($wmDtorRan, $wmGcInDtor) {
+                  // * Data
+                  private bool $ran;
+                  private bool $gcIn;
+                  public function __construct (bool &$ran, bool &$gcIn)
+                  {
+                     $this->ran = &$ran;
+                     $this->gcIn = &$gcIn;
+                  }
+                  public function __destruct ()
+                  {
+                     $this->ran = true;
+                     $this->gcIn = gc_enabled();
+                     throw new RuntimeException('READINESS_WM_DTOR');
+                  }
+               };
+
+               return $ExactR;
+            };
+            Fiber::suspend($MakeExact());
+            Fiber::suspend(null);
+         });
+         $wmStep = 0;
+         $PollSub->bind(
+            $FExactWm,
+            static function (): void {},
+            static function () use (&$FExactWm, &$wmStep): void {
+               if (++$wmStep === 1 && $FExactWm !== null && $FExactWm->isSuspended()) {
+                  $FExactWm->resume();
+               }
+            },
+         );
+         $PollSub->schedule($FExactWm, $FExactWm->start());
+         fwrite($pairSub[1], 'r');
+         $PollSub->defer((int) hrtime(true) + 2_000_000_000, static function () use ($PollSub): void {
+            $PollSub->loop = false;
+         });
+         $StateSub = (new ReflectionProperty(Poll::class, 'State'))->getValue($PollSub);
+         $subCaught = [];
+         $loopCatchResetOk = false;
+         for ($trySub = 0; $trySub < 3; $trySub++) {
+            try {
+               $PollSub->loop();
+            }
+            catch (RuntimeException $SubEx) {
+               $subCaught[] = $SubEx->getMessage();
+               if (count($subCaught) === 1) {
+                  $loopCatchResetOk = $StateSub->entered === false && $PollSub->finished > 0.0;
+               }
+            }
+            if ($subDtorRan && $wmDtorRan) {
+               break;
+            }
+            fwrite($pairSub[1], 'r');
+         }
+         $gcAfterSub = gc_enabled();
+         // L2 (TP-R12-6): assert both destructors, exact caught messages, and loop catch-exit reset BEFORE destroy()!
+         $subBeforeDestroyOk = $subDtorRan === true
+            && $subGcInDtor === true
+            && $wmDtorRan === true
+            && $wmGcInDtor === true
+            && $subCaught === ['READINESS_SUB_DTOR', 'READINESS_WM_DTOR']
+            && $loopCatchResetOk;
+         try {
+            $PollSub->destroy();
+            $FSub = null;
+            $FExactWm = null;
+            $WM = null;
+         }
+         catch (RuntimeException $SubEx) {
+            $subCaught[] = $SubEx->getMessage();
+         }
+         $gcAfterSubDestroy = gc_enabled();
+         $flush();
+
+         // TP-4b + H5 (TP-R12-2): Readiness subclass $deadline hook fork + pcntl_wifexited() + confirm() arity === 4 + drive()-path fork
+         $confirmArityOk = (new ReflectionMethod(Kernel::class, 'confirm'))->getNumberOfParameters() === 4;
+         $forkHookOk = false;
+         $PollForkHook = new Poll($ConnsF);
+         $Polls[] = $PollForkHook;
+         $pairForkH = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         stream_set_blocking($pairForkH[0], false);
+         stream_set_blocking($pairForkH[1], false);
+         $cleanup[] = $pairForkH[0];
+         $cleanup[] = $pairForkH[1];
+         $PollForkHook->add($pairForkH[0], Poll::EVENT_READ, $NoopPkg);
+         $KernelFh = (new ReflectionProperty(Poll::class, 'Kernel'))->getValue($PollForkHook);
+         $CtxPropFh = new ReflectionProperty(Kernel::class, 'Context');
+         $ParentCtxFh = $CtxPropFh->getValue($KernelFh);
+         $parentCtxOidFh = $ParentCtxFh !== null ? spl_object_id($ParentCtxFh) : 0;
+         $childPidFh = 0;
+         $ForkReadiness = new class ($pairForkH[0], $childPidFh) extends Readiness {
+            // * Data
+            private int $childPid;
+            private bool $forked = false;
+            public float $deadline {
+               get {
+                  if ($this->forked === false) {
+                     $this->forked = true;
+                     $pid = pcntl_fork();
+                     if ($pid === 0) {
+                        return microtime(true) + 30.0;
+                     }
+                     $this->childPid = $pid;
+                  }
+
+                  return microtime(true) + 30.0;
+               }
+            }
+            /** @param resource $socket */
+            public function __construct (mixed $socket, int &$childPid)
+            {
+               parent::__construct($socket, Poll::EVENT_READ, microtime(true) + 30.0);
+               $this->childPid = &$childPid;
+            }
+         };
+         $parentPidFh = (int) getmypid();
+         $FForkH = new Fiber(static function () use ($ForkReadiness): void {
+            Fiber::suspend($ForkReadiness);
+         });
+         $admittedFh = $PollForkHook->schedule($FForkH, $FForkH->start());
+         if ((int) getmypid() !== $parentPidFh) {
+            // Child must NOT confirm on parent's Kernel context — it must renew its own Context/PID
+            $ChildCtxFh = $CtxPropFh->getValue($KernelFh);
+            $childOkFh = $admittedFh === true
+               && $KernelFh->pid === (int) getmypid()
+               && $KernelFh->pid !== $parentPidFh
+               && $ChildCtxFh !== null
+               && $parentCtxOidFh > 0
+               && spl_object_id($ChildCtxFh) !== $parentCtxOidFh;
+            $PollForkHook->destroy();
+            exit($childOkFh ? 0 : 77);
+         }
+         $childStatusFh = -1;
+         if ($childPidFh > 0) {
+            pcntl_waitpid($childPidFh, $childStatusFh);
+            $AfterParentCtxFh = $CtxPropFh->getValue($KernelFh);
+            $forkHookOk = pcntl_wifexited($childStatusFh)
+               && pcntl_wexitstatus($childStatusFh) === 0
+               && $admittedFh === true
+               && $parentCtxOidFh > 0
+               && $KernelFh->pid === $parentPidFh
+               && $AfterParentCtxFh !== null
+               && spl_object_id($AfterParentCtxFh) === $parentCtxOidFh;
+         }
+         $PollForkHook->destroy();
+         $flush();
+
+         // H5 (TP-R12-2): direct Kernel::confirm() after fork + Poll::loop() drive()-path fork on exact Readiness::class
+         $driveForkOk = false;
+         $PollDF = new Poll($ConnsF);
+         $Polls[] = $PollDF;
+         $pairDF = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         stream_set_blocking($pairDF[0], false);
+         stream_set_blocking($pairDF[1], false);
+         $cleanup[] = $pairDF[0];
+         $cleanup[] = $pairDF[1];
+         $PollDF->add($pairDF[0], Poll::EVENT_READ, $NoopPkg);
+         $KernelDF = (new ReflectionProperty(Poll::class, 'Kernel'))->getValue($PollDF);
+         $ParentCtxDF = $CtxPropFh->getValue($KernelDF);
+         $parentCtxOidDF = $ParentCtxDF !== null ? spl_object_id($ParentCtxDF) : 0;
+         $parentPidDF = (int) getmypid();
+         $childPidDF = 0;
+         $forkedDF = false;
+         $FDriveFork = new Fiber(static function () use ($pairDF): void {
+            Fiber::suspend(Readiness::read($pairDF[0], microtime(true) + 30.0));
+            @fread($pairDF[0], 16);
+            Fiber::suspend(Readiness::read($pairDF[0], microtime(true) + 30.0));
+         });
+         $PollDF->bind(
+            $FDriveFork,
+            static function (): void {},
+            static function () use (&$forkedDF, &$childPidDF): void {
+               if ($forkedDF === false) {
+                  $forkedDF = true;
+                  $pid = pcntl_fork();
+                  if ($pid > 0) {
+                     $childPidDF = $pid;
+                  }
+               }
+            },
+         );
+         $PollDF->schedule($FDriveFork, $FDriveFork->start());
+         fwrite($pairDF[1], 'x');
+         $PollDF->defer((int) hrtime(true) + 40_000_000, static function () use ($PollDF): void {
+            $PollDF->loop = false;
+         });
+         $PollDF->loop();
+         if ((int) getmypid() !== $parentPidDF) {
+            // In child: Kernel must have abandoned/renewed (never kept parent PID/Context), and direct confirm() on stale parent pid is impossible
+            $ChildCtxDF = $CtxPropFh->getValue($KernelDF);
+            $childOkDF = $KernelDF->pid !== $parentPidDF
+               && ($ChildCtxDF === null || spl_object_id($ChildCtxDF) !== $parentCtxOidDF);
+            $PollDF->destroy();
+            exit($childOkDF ? 0 : 78);
+         }
+         $childStatusDF = -1;
+         if ($childPidDF > 0) {
+            pcntl_waitpid($childPidDF, $childStatusDF);
+            $driveForkOk = pcntl_wifexited($childStatusDF) && pcntl_wexitstatus($childStatusDF) === 0;
+         }
+         // Also verify direct Kernel::confirm() returns false in a freshly forked child before guard()
+         $confirmForkOk = false;
+         $pidConf = pcntl_fork();
+         if ($pidConf === 0) {
+            $confRes = $KernelDF->confirm((int) $pairDF[0], Poll::EVENT_READ);
+            $PollDF->destroy();
+            exit($confRes === false ? 0 : 79);
+         }
+         if ($pidConf > 0) {
+            $confStatus = -1;
+            pcntl_waitpid($pidConf, $confStatus);
+            $confirmForkOk = pcntl_wifexited($confStatus) && pcntl_wexitstatus($confStatus) === 0;
+         }
+         $PollDF->destroy();
+         $flush();
+
+         // H1 (SEC-1/CC-1/CONC-1): expire() mid-batch nextDeadline=0.0 + longer re-suspend + mid-batch forget() + last-bucket throw must NOT starve C (+50ms)!
+         $PollH1 = new Poll($ConnsF);
+         $Polls[] = $PollH1;
+         $FibersH1 = (new ReflectionProperty(Poll::class, 'Fibers'))->getValue($PollH1);
+         $pH1A = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $pH1B = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $pH1C = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $pH1D = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         foreach ([$pH1A[0], $pH1A[1], $pH1B[0], $pH1B[1], $pH1C[0], $pH1C[1], $pH1D[0], $pH1D[1]] as $sH1) {
+            stream_set_blocking($sH1, false);
+            $cleanup[] = $sH1;
+         }
+         $tH1 = microtime(true);
+         $nextAfterForgetH1 = -1.0;
+         $nextAfterResuspendH1 = -1.0;
+         $cWokeH1 = false;
+         $FH1D = new Fiber(static function () use ($pH1D, $tH1): void {
+            Fiber::suspend(Readiness::read($pH1D[0], $tH1 + 20.0));
+         });
+         $FH1A = new Fiber(static function () use ($PollH1, $FibersH1, $pH1A, $pH1D, $tH1, &$nextAfterForgetH1, &$nextAfterResuspendH1): void {
+            Fiber::suspend(Readiness::read($pH1A[0], $tH1 + 0.005));
+            // Mid-batch forget() on unrelated future socket D while B is still in $due -> nextDeadline must stay 0.0
+            $PollH1->del($pH1D[0], Poll::EVENT_READ);
+            $nextAfterForgetH1 = $FibersH1->nextDeadline;
+            // Re-suspend A with +300s while nextDeadline === 0.0 -> must NOT clobber nextDeadline to +300s!
+            Fiber::suspend(Readiness::read($pH1A[0], $tH1 + 300.0));
+         });
+         $FH1B = new Fiber(static function () use ($pH1B, $tH1, $FibersH1, &$nextAfterResuspendH1): void {
+            Fiber::suspend(Readiness::read($pH1B[0], $tH1 + 0.008));
+            // By B's turn ($due is now empty), nextDeadline must have peeked C (+50ms), NOT A's +300s
+            $nextAfterResuspendH1 = $FibersH1->nextDeadline;
+            throw new RuntimeException('H1_LAST_DUE_THROW');
+         });
+         $FH1C = new Fiber(static function () use ($pH1C, $tH1, &$cWokeH1, $PollH1): void {
+            Fiber::suspend(Readiness::read($pH1C[0], $tH1 + 0.050));
+            $cWokeH1 = true;
+            $PollH1->loop = false;
+         });
+         $PollH1->schedule($FH1D, $FH1D->start());
+         $PollH1->schedule($FH1A, $FH1A->start());
+         $PollH1->schedule($FH1B, $FH1B->start());
+         $PollH1->schedule($FH1C, $FH1C->start());
+         usleep(15_000);
+         $h1Caught = false;
+         try {
+            $PollH1->loop();
+         }
+         catch (RuntimeException $ExH1) {
+            $h1Caught = $ExH1->getMessage() === 'H1_LAST_DUE_THROW';
+         }
+         $nextAfterH1Throw = $FibersH1->nextDeadline;
+         usleep(45_000);
+         $PollH1->defer((int) hrtime(true) + 300_000_000, static function () use ($PollH1): void {
+            $PollH1->loop = false;
+         });
+         $PollH1->loop();
+         $h1NextDeadlineOk = $h1Caught
+            && $nextAfterForgetH1 === 0.0
+            && $nextAfterResuspendH1 > 0.0 && $nextAfterResuspendH1 < $tH1 + 1.0
+            && $nextAfterH1Throw > 0.0 && $nextAfterH1Throw < $tH1 + 1.0
+            && $cWokeH1 === true;
+         $PollH1->destroy();
+         $flush();
+
+         // M6 (TP-R12-4a): Fibers::evict() exact Graveyard re-bury + reap() $State->mutations++ when $Enter dtor invokes reap()
+         $PollEv = new Poll($ConnsF);
+         $Polls[] = $PollEv;
+         $FibersEv = (new ReflectionProperty(Poll::class, 'Fibers'))->getValue($PollEv);
+         $StateEv = (new ReflectionProperty(Poll::class, 'State'))->getValue($PollEv);
+         $GraveyardPropEv = new ReflectionProperty(Fibers::class, 'Graveyard');
+         $GravesPropEv = new ReflectionProperty(Fibers::class, 'graves');
+         $FEv = new Fiber(static function (): void {
+            Fiber::suspend(null);
+         });
+         $TokEv = Cancellation::open($FEv);
+         $mutBeforeReap = -1;
+         $mutAfterReap = -1;
+         $ReapTriggerEv = new class($FibersEv, $StateEv, $mutBeforeReap, $mutAfterReap) {
+            private Fibers $Fibers;
+            private State $State;
+            private int $before;
+            private int $after;
+            public function __construct (Fibers $Fibers, State $State, int &$before, int &$after)
+            {
+               $this->Fibers = $Fibers;
+               $this->State = $State;
+               $this->before = &$before;
+               $this->after = &$after;
+            }
+            public function __destruct ()
+            {
+               $this->before = $this->State->mutations;
+               $this->Fibers->reap();
+               $this->after = $this->State->mutations;
+            }
+         };
+         $PollEv->bind(
+            $FEv,
+            static function () use ($ReapTriggerEv): void { $_ = $ReapTriggerEv; },
+            static function (): void {},
+         );
+         unset($ReapTriggerEv);
+         $PollEv->schedule($FEv, $FEv->start());
+         $TokEv->cancel();
+         $graveyardEv = $GraveyardPropEv->getValue($FibersEv);
+         $evictReburyOk = $mutAfterReap > $mutBeforeReap
+            && $GravesPropEv->getValue($FibersEv) === true
+            && ($graveyardEv[spl_object_id($FEv)] ?? null) === $FEv;
+         $PollEv->destroy();
+         $flush();
+
+         // M6 (TP-R12-4b): clearing $async = false before Guard::sync() in queue() and evict() prevents catch double-sync from re-enabling async signals
+         $asyncSyncOk = false;
+         $prevAsync19 = pcntl_async_signals(false);
+         try {
+            $sendSigOnGuard = false;
+            $StateAs = new State;
+            $FibersAs = new Fibers(
+               State: $StateAs,
+               Admit: static fn (mixed $S, int $f, bool &$u, int &$p): bool => true,
+               Dirty: static function (int $id): void {},
+               Drop: static function (int $id): void {},
+               Guard: static function () use (&$sendSigOnGuard): void {
+                  if ($sendSigOnGuard) {
+                     $sendSigOnGuard = false;
+                     posix_kill((int) getmypid(), SIGUSR1);
+                  }
+               },
+               Running: static fn (): bool => true,
+               Evict: static function (Fiber $T, Cancellation $Tok, int $b): void {},
+               Confirm: null,
+            );
+            pcntl_signal(SIGUSR1, static function (): void {
+               pcntl_async_signals(false);
+               throw new RuntimeException('SIG_ASYNC_OFF');
+            });
+            $pAs = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            $cleanup[] = $pAs[0];
+            $cleanup[] = $pAs[1];
+            $readsAs = [];
+            $writesAs = [];
+
+            // 1) queue(): trigger SIGUSR1 inside Guard::sync() -> handler disables async & throws -> must stay false!
+            $FAsQ = new Fiber(static function () use ($pAs): void {
+               Fiber::suspend(Readiness::read($pAs[0], microtime(true) + 30.0));
+            });
+            $valAsQ = $FAsQ->start();
+            $sendSigOnGuard = true;
+            pcntl_async_signals(true);
+            $qSigCaught = false;
+            try {
+               $FibersAs->schedule($FAsQ, $valAsQ, Poll::EVENT_READ, $readsAs, $writesAs, [], [], []);
+            }
+            catch (RuntimeException $ExQ) {
+               $qSigCaught = $ExQ->getMessage() === 'SIG_ASYNC_OFF';
+            }
+            $asyncAfterQ = pcntl_async_signals();
+
+            // 2) evict(): trigger SIGUSR1 inside Guard::sync() -> handler disables async & throws -> must stay false!
+            pcntl_async_signals(false);
+            $FAsE = new Fiber(static function (): void {
+               Fiber::suspend(null);
+            });
+            $TokAsE = Cancellation::open($FAsE);
+            $FibersAs->bind($FAsE, static function (): void {}, static function (): void {});
+            $FAsE->start();
+            $bindIdAsE = (new ReflectionProperty(Fibers::class, 'Bindings'))->getValue($FibersAs)[$FAsE]['id'] ?? 0;
+            $sendSigOnGuard = true;
+            pcntl_async_signals(true);
+            $eSigCaught = false;
+            try {
+               $FibersAs->evict($FAsE, $TokAsE, $bindIdAsE, $readsAs, $writesAs, [], [], []);
+            }
+            catch (RuntimeException $ExE) {
+               $eSigCaught = $ExE->getMessage() === 'SIG_ASYNC_OFF';
+            }
+            $asyncAfterE = pcntl_async_signals();
+            $FibersAs->collect();
+            $FibersAs->reap();
+            $asyncSyncOk = $qSigCaught && $asyncAfterQ === false && $eSigCaught && $asyncAfterE === false;
+         }
+         finally {
+            pcntl_signal(SIGUSR1, SIG_DFL);
+            pcntl_async_signals($prevAsync19);
+         }
+         $flush();
+
+         // M1 (SEC-4): Kernel::flush() hands remaining dirty watchers to masked slow path when $Watcher=null enables pcntl_async_signals(true)
+         $flushHandoffOk = false;
+         $prevAsyncFl = pcntl_async_signals(false);
+         try {
+            $PollFl = new Poll($ConnsF);
+            $Polls[] = $PollFl;
+            $KernelFl = (new ReflectionProperty(Poll::class, 'Kernel'))->getValue($PollFl);
+            $pFl1 = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            $pFl2 = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            foreach ([$pFl1[0], $pFl1[1], $pFl2[0], $pFl2[1]] as $sFl) {
+               stream_set_blocking($sFl, false);
+               $cleanup[] = $sFl;
+            }
+            $PollFl->add($pFl1[0], Poll::EVENT_READ, $NoopPkg);
+            $PollFl->add($pFl2[0], Poll::EVENT_READ, $NoopPkg);
+            $WatchersPropFl = new ReflectionProperty(Kernel::class, 'Watchers');
+            $DirtyPropFl = new ReflectionProperty(Kernel::class, 'dirty');
+            $MasksPropFl = new ReflectionProperty(Kernel::class, 'masks');
+            $W1Fl = $WatchersPropFl->getValue($KernelFl)[(int) $pFl1[0]];
+            $WMFl = new WeakMap;
+            $WMFl[$W1Fl] = new class {
+               public function __destruct ()
+               {
+                  pcntl_async_signals(true);
+               }
+            };
+            unset($W1Fl);
+            // Remove watcher 1 ($mask === 0 -> $Watcher = null triggers WeakMap dtor enabling async signals) and also dirty watcher 2 for WRITE
+            $PollFl->del($pFl1[0], Poll::EVENT_READ);
+            $PollFl->add($pFl2[0], Poll::EVENT_WRITE, $NoopPkg);
+            $readsFl = (new ReflectionProperty(Poll::class, 'reads'))->getValue($PollFl);
+            $writesFl = (new ReflectionProperty(Poll::class, 'writes'))->getValue($PollFl);
+            $KernelFl->flush($readsFl, $writesFl, true);
+            $flushHandoffOk = pcntl_async_signals() === true
+               && $DirtyPropFl->getValue($KernelFl) === []
+               && ($MasksPropFl->getValue($KernelFl)[(int) $pFl2[0]] ?? 0) === 3;
+            $WMFl = null;
+            $PollFl->destroy();
+         }
+         finally {
+            pcntl_async_signals($prevAsyncFl);
+         }
+         $flush();
+
+         // M9 (PERF-2): Nested-Fiber advance() -> execute() fallback preserves $Leave() & $active cleanup on outer FiberExit unwind
+         $PollNest = new Poll($ConnsF);
+         $Polls[] = $PollNest;
+         $FibersNest = (new ReflectionProperty(Poll::class, 'Fibers'))->getValue($PollNest);
+         $ActivePropNest = new ReflectionProperty(Fibers::class, 'active');
+         $nestEntered = 0;
+         $nestLeft = 0;
+         $OuterNest = new Fiber(static function () use ($PollNest, &$nestEntered, &$nestLeft): void {
+            $InnerNest = new Fiber(static function (): void {
+               Fiber::suspend(null);
+            });
+            $PollNest->bind(
+               $InnerNest,
+               static function () use (&$nestEntered): void {
+                  $nestEntered++;
+               },
+               static function () use (&$nestLeft): void {
+                  $nestLeft++;
+               },
+            );
+            $PollNest->schedule($InnerNest, $InnerNest->start());
+            $PollNest->defer((int) hrtime(true) + 5_000_000, static function () use ($PollNest): void {
+               $PollNest->loop = false;
+            });
+            $PollNest->loop();
+         });
+         $OuterNest->start();
+         $nestedExecuteOk = $nestEntered >= 1 && $nestLeft === $nestEntered && $ActivePropNest->getValue($FibersNest) === [];
+         $PollNest->destroy();
+         $flush();
+
+         $readinessSubOk = $gcAfterSub === true
+            && $gcAfterSubDestroy === true
+            && $subBeforeDestroyOk
+            && $confirmArityOk
+            && $forkHookOk
+            && $driveForkOk
+            && $confirmForkOk
+            && $h1NextDeadlineOk
+            && $evictReburyOk
+            && $asyncSyncOk
+            && $flushHandoffOk
+            && $nestedExecuteOk;
+
+         yield new Assertion(
+            description: 'Fibers::$nextDeadline updates across track/forget/expire/destroy/mid-batch throw/H1, Kernel::confirm() clears $dirty in-wave before flush() & respects $oppositeSet, and Readiness/fork/evict/async-sync/flush-handoff/nested-execute invariants hold',
+            fallback: 'nd=' . json_encode([$nextDeadlineOk, $sameExpiredOk, $reuseNextOk, $forgetPeekOk, $midBatchExpireOk, $seenNextInDueA])
+               . ' kp=' . json_encode([$readsK, $entersK, $leavesK, $sameWaveDirty, $nextAfterK, $oppFalseOk, $oppTrueOk])
+               . ' sub=' . json_encode([$gcAfterSub, $gcAfterSubDestroy, $subBeforeDestroyOk, $confirmArityOk, $forkHookOk, $driveForkOk, $confirmForkOk, $h1NextDeadlineOk, $evictReburyOk, $asyncSyncOk, $flushHandoffOk, $nestedExecuteOk, $subCaught])
+         )
+            ->expect([
+               $nextDeadlineOk && $sameExpiredOk && $reuseNextOk && $forgetPeekOk && $midBatchExpireOk,
+               $confirmFastPathOk,
+               $readinessSubOk,
+            ])
+            ->to->be([true, true, true])
             ->assert();
       }
       finally {

@@ -1631,6 +1631,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
       }
 
       if ($Package->rejected) {
+         $Package->Decoder = null;
          $Package->consumed = 0;
          return States::Rejected;
       }
@@ -1735,15 +1736,27 @@ class Decoder_Downloading extends Decoders implements Disconnecting
       $cursor = $offset;
       $index = count($this->fields);
       $fieldsCount = $this->fieldsCount;
-      $filesCount = $this->filesCount;
+      $fieldsLimit = min($maxFields, max(0, $maxVars - $this->filesCount));
       $fieldsSize = $this->fieldsSize;
       $fieldsBlocks = $this->fieldsBlocks;
-      $filesSize = $this->filesSize;
+      $fixedOverhead = 192 // 3 * self::block(0): empty fieldBuffer, tailBuffer, headerBuffer
+         + $this->filesSize
+         + self::MAP_OVERHEAD
+         + $filesContainers;
       $nodesTotal = $this->nodes;
       $keysBlocks = $this->keysBlocks;
-      $lastFieldName = null;
       $reserved = 0;
       $status = 0;
+      /** @var list<string> $newFields */
+      $newFields = [];
+      $encoded = '';
+      // ! Single-entry consecutive plain-name cache: only `$fieldName` and
+      //   `$prevPlainLen` stay live across the back-edge, keeping PHP 8.5/8.6
+      //   Tracing JIT C-stack spills strictly under the 64-byte limit while
+      //   skipping `strspn`/`substr` on repeated plain field names.
+      $fieldName = '';
+      $prevPlainLen = -1;
+      $hasField = false;
 
       while ($cursor < $dataLength) {
          $headerEnd = strpos($data, "\r\n\r\n", $cursor);
@@ -1764,15 +1777,10 @@ class Decoder_Downloading extends Decoders implements Disconnecting
          }
 
          $nameLen = $headerLen - 39;
-         $plain = false;
          if (
             $nameLen <= 0
             || $data[$headerEnd - 1] !== '"'
             || substr_compare($data, self::FAST_DISPOSITION_PREFIX, $cursor, 38) !== 0
-            || (
-               ($plain = strspn($data, self::PLAIN_NAME, $cursor + 38, $nameLen) === $nameLen) === false
-               && strcspn($data, self::FAST_NAME_FORBIDDEN, $cursor + 38, $nameLen) !== $nameLen
-            )
          ) {
             $headersRaw = substr($data, $cursor, $headerLen);
             $cursor = $headerEnd + 4;
@@ -1780,23 +1788,75 @@ class Decoder_Downloading extends Decoders implements Disconnecting
             break;
          }
 
-         if ($fieldsCount >= $maxFields) {
-            return 413;
-         }
-         $fieldsCount++;
-
-         $fieldName = substr($data, $cursor + 38, $nameLen);
+         $nameOffset = $cursor + 38;
          if (
-            $fieldsCount + $filesCount > $maxVars
-            || ($plain ? 0 : substr_count($fieldName, '[')) > $maxNesting
+            $nameLen === $prevPlainLen
+            && substr_compare($data, $fieldName, $nameOffset, $nameLen) === 0
          ) {
-            return 413;
+            if ($fieldsCount >= $fieldsLimit) {
+               return 413;
+            }
+            $fieldsCount++;
+
+            $nameBlock = $nameLen <= 7
+               ? 64
+               : ($nameLen <= 71 ? (($nameLen + 72) & ~15) : self::block($nameLen));
+            $keys = $nameBlock;
+            $nodes = 1;
+            $expanded = $nameLen;
+            $tempName = $nameLen;
+            $encodedName = $fieldName;
+         }
+         else {
+            $plain = strspn($data, self::PLAIN_NAME, $nameOffset, $nameLen) === $nameLen;
+            if (
+               $plain === false
+               && strcspn($data, self::FAST_NAME_FORBIDDEN, $nameOffset, $nameLen) !== $nameLen
+            ) {
+               $headersRaw = substr($data, $cursor, $headerLen);
+               $cursor = $headerEnd + 4;
+               $status = 0;
+               break;
+            }
+
+            if ($fieldsCount >= $fieldsLimit) {
+               return 413;
+            }
+            $fieldsCount++;
+
+            $fieldName = $nameLen === 1
+               ? $data[$nameOffset]
+               : substr($data, $nameOffset, $nameLen);
+            $hasField = true;
+            $brackets = $plain ? 0 : substr_count($fieldName, '[');
+            if ($brackets > $maxNesting) {
+               return 413;
+            }
+
+            $nameBlock = $nameLen <= 7
+               ? 64
+               : ($nameLen <= 71 ? (($nameLen + 72) & ~15) : self::block($nameLen));
+            if ($plain) {
+               $keys = $nameBlock;
+               $nodes = 1;
+               $expanded = $nameLen;
+               $tempName = $nameLen;
+               $encodedName = $fieldName;
+               $prevPlainLen = $nameLen;
+            }
+            else {
+               $keys = self::weigh($fieldName);
+               $nodes = 1 + $brackets;
+               $expanded = self::expand($fieldName);
+               $tempName = 3 * $nameLen;
+               $encodedName = urlencode($fieldName);
+               $prevPlainLen = -1;
+            }
          }
 
          $bodyOffset = $headerEnd + 4;
          $pos = strpos($data, $crlfBoundary, $bodyOffset);
          if ($pos === false) {
-            $lastFieldName = $fieldName;
             $this->fieldBuffer = '';
             $this->currentFieldSize = 0;
             $this->state = self::STATE_PART_BODY_FIELD;
@@ -1824,7 +1884,6 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                return 400;
             }
             if ($delimiter === self::DELIMITER_INCOMPLETE) {
-               $lastFieldName = $fieldName;
                $this->fieldBuffer = '';
                $this->currentFieldSize = 0;
                $this->state = self::STATE_PART_BODY_FIELD;
@@ -1840,25 +1899,6 @@ class Decoder_Downloading extends Decoders implements Disconnecting
             || $fieldsSize + $valLen > $maxBodySize
          ) {
             return 413;
-         }
-
-         if ($plain) {
-            $keys = $nameLen <= 7
-               ? 64
-               : ($nameLen <= 71 ? (($nameLen + 72) & ~15) : self::block($nameLen));
-            $nameBlock = $keys;
-            $nodes = 1;
-            $expanded = $nameLen;
-            $tempName = $nameLen;
-         }
-         else {
-            $keys = self::weigh($fieldName);
-            $nameBlock = $nameLen <= 7
-               ? 64
-               : ($nameLen <= 71 ? (($nameLen + 72) & ~15) : self::block($nameLen));
-            $nodes = 1 + substr_count($fieldName, '[');
-            $expanded = self::expand($fieldName);
-            $tempName = 3 * $nameLen;
          }
 
          $digits = $index < 10
@@ -1895,13 +1935,10 @@ class Decoder_Downloading extends Decoders implements Disconnecting
          // ! `measure()` + `$growth` combine `$index === 0 ? 0 : MAP_OVERHEAD`
          //   and `$index === 0 ? MAP_OVERHEAD : 0` to one `MAP_OVERHEAD`.
          $projected = $fieldsBlocks
-            + 192 // 3 * self::block(0): empty fieldBuffer, tailBuffer, headerBuffer
-            + $filesSize
+            + $fixedOverhead
             + $heldBlock
             + $nameBlock
             + (($index + $index + 1) * self::ENTRY_OVERHEAD)
-            + self::MAP_OVERHEAD
-            + $filesContainers
             + $tempBlock
             + $nextHeldBlock
             + $valBlock
@@ -1921,14 +1958,14 @@ class Decoder_Downloading extends Decoders implements Disconnecting
             }
          }
 
-         $this->fields[] = $valLen > 0 ? substr($data, $bodyOffset, $valLen) : '';
+         $newFields[] = $valLen === 1
+            ? $data[$bodyOffset]
+            : ($valLen > 0 ? substr($data, $bodyOffset, $valLen) : '');
          $fieldsSize += $valLen;
          $fieldsBlocks += $valBlock;
-         $encodedName = $plain ? $fieldName : urlencode($fieldName);
-         $this->fieldsEncoded .= "{$encodedName}={$index}&";
+         $encoded .= "{$encodedName}={$index}&";
          $nodesTotal += $nodes;
          $keysBlocks += $keys;
-         $lastFieldName = $fieldName;
 
          $index++;
          $held = $nextHeld;
@@ -1944,14 +1981,26 @@ class Decoder_Downloading extends Decoders implements Disconnecting
          $status = 1;
       }
 
+      if ($newFields !== []) {
+         if ($this->fields === []) {
+            $this->fields = $newFields;
+         }
+         else {
+            foreach ($newFields as $fieldValue) {
+               $this->fields[] = $fieldValue;
+            }
+         }
+         $this->fieldsEncoded .= $encoded;
+      }
+
       $offset = $cursor;
       $this->fieldsCount = $fieldsCount;
       $this->fieldsSize = $fieldsSize;
       $this->fieldsBlocks = $fieldsBlocks;
       $this->nodes = $nodesTotal;
       $this->keysBlocks = $keysBlocks;
-      if ($lastFieldName !== null) {
-         $this->currentFieldName = $lastFieldName;
+      if ($hasField) {
+         $this->currentFieldName = $fieldName;
       }
 
       return $status;

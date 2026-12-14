@@ -12,6 +12,7 @@ namespace Bootgly\ACI\Events;
 
 
 use const PHP_INT_MAX;
+use function array_key_first;
 use function count;
 use function gc_disable;
 use function gc_enable;
@@ -27,6 +28,7 @@ use function min;
 use function pcntl_async_signals;
 use function var_export;
 use Closure;
+use Fiber;
 use InvalidArgumentException;
 use SplMinHeap;
 use Throwable;
@@ -82,8 +84,18 @@ final class Timers
     * active — enables O(1), zero-call idle-repeater skips in hot loops.
     */
    public private(set) int $next = 0;
-   // ! Cached heap-top repeater deadline so one-shot cancel()/fire() skips SPL heap calls
+   /**
+    * Nearest live monotonic deadline (nanoseconds) across recurring timers and
+    * monotonic one-shots when no wall-clock one-shots exist (`0` otherwise) —
+    * enables O(1) zero-call skips in hot loops even while monotonic deadlines
+    * (e.g. request deferral budgets) are armed.
+    */
+   public private(set) int $monotonic = 0;
+   // ! Cached heap-top repeater deadline and nearest monotonic one-shot deadline
    private int $repeaterNext = 0;
+   private int $monotonicNext = 0;
+   private int $monotonicMax = 0;
+   private bool $monotonicOrdered = true;
 
 
    public function __construct ()
@@ -112,15 +124,39 @@ final class Timers
             'deadline' => $deadline,
             'Callback' => $Callback,
          ];
+         $this->pending++;
+         if ($deadline <= 0) {
+            $this->monotonicNext = 0;
+            $this->monotonicOrdered = false;
+         }
+         else if (count($this->MonotonicTimers) === 1) {
+            $this->monotonicNext = $deadline;
+            $this->monotonicMax = $deadline;
+            $this->monotonicOrdered = true;
+         }
+         else {
+            if ($deadline < $this->monotonicMax) {
+               $this->monotonicOrdered = false;
+            }
+            else {
+               $this->monotonicMax = $deadline;
+            }
+            if ($this->monotonicNext > 0 && $deadline < $this->monotonicNext) {
+               $this->monotonicNext = $deadline;
+            }
+         }
+         $this->combine();
+
+         return $ID;
       }
-      else {
-         $this->Timers[$ID] = [
-            'deadline' => $deadline,
-            'Callback' => $Callback,
-         ];
-      }
+
+      $this->Timers[$ID] = [
+         'deadline' => $deadline,
+         'Callback' => $Callback,
+      ];
       $this->pending++;
       $this->next = 0;
+      $this->monotonic = 0;
 
       return $ID;
    }
@@ -192,33 +228,79 @@ final class Timers
                return false;
             }
          }
-         $gc = gc_enabled();
-         try {
+         if (pcntl_async_signals() === false) {
+            $gc = gc_enabled();
             if ($gc) {
                gc_disable();
             }
             $Entry = $this->Timers[$ID];
             $this->pending--;
             unset($this->Timers[$ID]);
-            $this->next = ($this->Timers === [] && $this->MonotonicTimers === [])
-               ? $this->repeaterNext
-               : 0;
+            $this->combine();
             if ($gc) {
-               $gc = false;
                gc_enable();
             }
-         }
-         finally {
-            if ($gc) { // @phpstan-ignore if.alwaysFalse
-               gc_enable();
+            try {
+               unset($Entry);
             }
+            finally {
+               if ($OnGuard !== null) {
+                  $OnGuard();
+               }
+            }
+
+            return true;
          }
+         $Entry = null;
+         $thrown = false;
          try {
-            unset($Entry);
+            $async = false;
+            $gc = false;
+            try {
+               Guard::mask($async);
+               $gc = gc_enabled();
+               if ($gc) {
+                  gc_disable();
+               }
+               $Entry = $this->Timers[$ID];
+               $this->pending--;
+               unset($this->Timers[$ID]);
+               $this->combine();
+               if ($gc) {
+                  $gc = false;
+                  gc_enable();
+               }
+            }
+            finally {
+               if ($gc) {
+                  gc_enable();
+               }
+               if ($async) {
+                  $async = false;
+                  Guard::sync(true, true, $OnGuard);
+               }
+            }
+         }
+         catch (Throwable $Throwable) {
+            $thrown = true;
+            throw $Throwable;
          }
          finally {
-            if ($OnGuard !== null) {
-               $OnGuard();
+            if ($Entry !== null) {
+               try {
+                  unset($Entry);
+               }
+               catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                  if ($thrown === false) {
+                     throw $Dtor;
+                  }
+                  Guard::discard($Dtor, $OnGuard);
+               }
+               finally {
+                  if ($OnGuard !== null) {
+                     $OnGuard();
+                  }
+               }
             }
          }
 
@@ -232,33 +314,168 @@ final class Timers
                return false;
             }
          }
-         $gc = gc_enabled();
-         try {
+         if (pcntl_async_signals() === false) {
+            $gc = gc_enabled();
             if ($gc) {
                gc_disable();
             }
             $Entry = $this->MonotonicTimers[$ID];
+            $removedDeadline = $Entry['deadline'];
             $this->pending--;
             unset($this->MonotonicTimers[$ID]);
-            $this->next = ($this->Timers === [] && $this->MonotonicTimers === [])
-               ? $this->repeaterNext
-               : 0;
+            if ($this->MonotonicTimers === []) {
+               $this->monotonicNext = 0;
+               $this->monotonicMax = 0;
+               $this->monotonicOrdered = true;
+            }
+            else if ($removedDeadline === $this->monotonicNext) {
+               if ($this->monotonicOrdered) {
+                  $this->monotonicNext = $this->MonotonicTimers[array_key_first($this->MonotonicTimers)]['deadline'];
+               }
+               else if (count($this->MonotonicTimers) <= 32) {
+                  $minMono = PHP_INT_MAX;
+                  $ordered = true;
+                  $prev = 0;
+                  foreach ($this->MonotonicTimers as $Item) {
+                     $deadline = $Item['deadline'];
+                     if ($deadline < $minMono) {
+                        $minMono = $deadline;
+                     }
+                     if ($deadline <= 0 || $deadline < $prev) {
+                        $ordered = false;
+                     }
+                     $prev = $deadline;
+                  }
+                  unset($Item);
+                  $this->monotonicNext = $minMono > 0 ? $minMono : 0;
+                  if ($ordered) {
+                     $this->monotonicOrdered = true;
+                     $this->monotonicMax = $prev;
+                  }
+               }
+               else {
+                  $this->monotonicNext = 0;
+               }
+            }
+            $this->combine();
             if ($gc) {
-               $gc = false;
                gc_enable();
             }
-         }
-         finally {
-            if ($gc) { // @phpstan-ignore if.alwaysFalse
-               gc_enable();
-            }
-         }
-         try {
-            unset($Entry);
-         }
-         finally {
             if ($OnGuard !== null) {
-               $OnGuard();
+               if (Fiber::getCurrent() === null) {
+                  try {
+                     unset($Entry);
+                  }
+                  catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown (timer closure destructor may throw)
+                     $OnGuard();
+
+                     throw $Throwable;
+                  }
+                  $OnGuard();
+               }
+               else {
+                  try {
+                     unset($Entry);
+                  }
+                  finally {
+                     $OnGuard();
+                  }
+               }
+            }
+            else {
+               unset($Entry);
+            }
+
+            return true;
+         }
+
+         $Entry = null;
+         $thrown = false;
+         try {
+            $async = false;
+            $gc = false;
+            $Item = null;
+            try {
+               Guard::mask($async);
+               $gc = gc_enabled();
+               if ($gc) {
+                  gc_disable();
+               }
+               $Entry = $this->MonotonicTimers[$ID];
+               $removedDeadline = $Entry['deadline'];
+               $this->pending--;
+               unset($this->MonotonicTimers[$ID]);
+               if ($this->MonotonicTimers === []) {
+                  $this->monotonicNext = 0;
+                  $this->monotonicMax = 0;
+                  $this->monotonicOrdered = true;
+               }
+               else if ($removedDeadline === $this->monotonicNext) {
+                  if ($this->monotonicOrdered) {
+                     $this->monotonicNext = $this->MonotonicTimers[array_key_first($this->MonotonicTimers)]['deadline'];
+                  }
+                  else if (count($this->MonotonicTimers) <= 32) {
+                     $minMono = PHP_INT_MAX;
+                     $ordered = true;
+                     $prev = 0;
+                     foreach ($this->MonotonicTimers as $Item) {
+                        $deadline = $Item['deadline'];
+                        if ($deadline < $minMono) {
+                           $minMono = $deadline;
+                        }
+                        if ($deadline <= 0 || $deadline < $prev) {
+                           $ordered = false;
+                        }
+                        $prev = $deadline;
+                     }
+                     unset($Item);
+                     $this->monotonicNext = $minMono > 0 ? $minMono : 0;
+                     if ($ordered) {
+                        $this->monotonicOrdered = true;
+                        $this->monotonicMax = $prev;
+                     }
+                  }
+                  else {
+                     $this->monotonicNext = 0;
+                  }
+               }
+               $this->combine();
+               if ($gc) {
+                  $gc = false;
+                  gc_enable();
+               }
+            }
+            finally {
+               $Item = null;
+               if ($gc) {
+                  gc_enable();
+               }
+               if ($async) {
+                  $async = false;
+                  Guard::sync(true, true, $OnGuard);
+               }
+            }
+         }
+         catch (Throwable $Throwable) {
+            $thrown = true;
+            throw $Throwable;
+         }
+         finally {
+            if ($Entry !== null) {
+               try {
+                  unset($Entry);
+               }
+               catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                  if ($thrown === false) {
+                     throw $Dtor;
+                  }
+                  Guard::discard($Dtor, $OnGuard);
+               }
+               finally {
+                  if ($OnGuard !== null) {
+                     $OnGuard();
+                  }
+               }
             }
          }
 
@@ -381,6 +598,15 @@ final class Timers
          return null;
       }
 
+      // ? Pure monotonic timers (repeaters and/or monotonic one-shots), none due:
+      //   one clock read bounds the wait without walking any map or toggling GC.
+      if ($this->Timers === [] && $this->monotonic > 0) {
+         $nowMonotonic = (int) hrtime(true);
+         if ($nowMonotonic < $this->monotonic) {
+            return ($this->monotonic - $nowMonotonic) / 1_000_000_000;
+         }
+      }
+
       // ? Recurring timers only, none due — common worker shape (watchdog/idle reapers):
       //   one clock read and the heap top bound the wait without walking any map.
       if ($this->Timers === [] && $this->MonotonicTimers === [] && $this->Schedule->isEmpty() === false) {
@@ -405,7 +631,7 @@ final class Timers
       }
 
       if ($this->MonotonicTimers !== []) {
-         $fired = $this->fire($this->MonotonicTimers, $nowMonotonic, $Running, $OnGuard) || $fired;
+         $fired = $this->fire($this->MonotonicTimers, $nowMonotonic, $Running, $OnGuard, true) || $fired;
          if ($Running !== null && $Running() === false) {
             return null;
          }
@@ -452,11 +678,45 @@ final class Timers
       }
       if ($this->MonotonicTimers !== [] || $this->Repeaters !== []) {
          $nowMonotonic ??= (int) hrtime(true);
-         foreach ($this->MonotonicTimers as $Timer) {
-            $remaining = max(0.0, ($Timer['deadline'] - $nowMonotonic) / 1_000_000_000);
-            if ($wait === null || $remaining < $wait) {
-               $wait = $remaining;
+         if ($this->MonotonicTimers !== []) {
+            if ($this->monotonicNext > 0) {
+               $remaining = max(0.0, ($this->monotonicNext - $nowMonotonic) / 1_000_000_000);
+               if ($wait === null || $remaining < $wait) {
+                  $wait = $remaining;
+               }
             }
+            else {
+               $minMono = PHP_INT_MAX;
+               $ordered = true;
+               $prev = 0;
+               foreach ($this->MonotonicTimers as $Timer) {
+                  $deadline = $Timer['deadline'];
+                  if ($deadline < $minMono) {
+                     $minMono = $deadline;
+                  }
+                  if ($deadline <= 0 || $deadline < $prev) {
+                     $ordered = false;
+                  }
+                  $prev = $deadline;
+               }
+               unset($Timer);
+               $this->monotonicNext = $minMono > 0 ? $minMono : 0;
+               if ($ordered) {
+                  $this->monotonicOrdered = true;
+                  $this->monotonicMax = $prev;
+               }
+               if ($minMono < PHP_INT_MAX) {
+                  $remaining = max(0.0, ($minMono - $nowMonotonic) / 1_000_000_000);
+                  if ($wait === null || $remaining < $wait) {
+                     $wait = $remaining;
+                  }
+               }
+            }
+         }
+         else {
+            $this->monotonicNext = 0;
+            $this->monotonicMax = 0;
+            $this->monotonicOrdered = true;
          }
          if ($this->Repeaters !== []) {
             $next = $this->peek();
@@ -467,6 +727,9 @@ final class Timers
                   $wait = $remaining;
                }
             }
+         }
+         else {
+            $this->combine();
          }
       }
 
@@ -480,12 +743,20 @@ final class Timers
     */
    public function clear (null|Throwable &$First = null, null|Closure $OnGuard = null): void
    {
+      $this->next = 0;
+      $this->monotonic = 0;
       Guard::drain($this->Timers, $First, $OnGuard);
+      $this->monotonicNext = 0;
+      $this->monotonicMax = 0;
+      $this->monotonicOrdered = true;
+      $this->next = 0;
+      $this->monotonic = 0;
       Guard::drain($this->MonotonicTimers, $First, $OnGuard);
       $this->Schedule = new SplMinHeap;
       $this->stale = 0;
       $this->repeaterNext = 0;
       $this->next = 0;
+      $this->monotonic = 0;
       Guard::drain($this->Repeaters, $First, $OnGuard);
       // ? A repeater destructor may have registered a new timer via `repeat()`
       if ($this->Repeaters !== [] && $this->Schedule->isEmpty()) {
@@ -509,6 +780,7 @@ final class Timers
       float|int $now,
       null|Closure $Running,
       null|Closure $OnGuard,
+      bool $monotonic = false,
    ): bool
    {
       $due = [];
@@ -528,10 +800,16 @@ final class Timers
             gc_enable();
          }
       }
-      finally {
-         if ($gc) { // @phpstan-ignore if.alwaysFalse
+      catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown (pcntl_async_signals may throw inside gc_disable)
+         if ($gc) {
             gc_enable();
          }
+
+         throw $Throwable;
+      }
+
+      if ($due === []) {
+         return false;
       }
 
       $fired = false;
@@ -547,19 +825,31 @@ final class Timers
                $Timer = $Timers[$ID];
                $this->pending--;
                unset($Timers[$ID]);
-               $this->next = ($this->Timers === [] && $this->MonotonicTimers === [])
-                  ? $this->repeaterNext
-                  : 0;
+               if ($monotonic) {
+                  if ($this->MonotonicTimers === []) {
+                     $this->monotonicNext = 0;
+                     $this->monotonicMax = 0;
+                     $this->monotonicOrdered = true;
+                  }
+                  else if ($Timer['deadline'] === $this->monotonicNext) {
+                     $this->monotonicNext = $this->monotonicOrdered
+                        ? $this->MonotonicTimers[array_key_first($this->MonotonicTimers)]['deadline']
+                        : 0;
+                  }
+               }
+               $this->combine();
             }
             if ($gc) {
                $gc = false;
                gc_enable();
             }
          }
-         finally {
-            if ($gc) { // @phpstan-ignore if.alwaysFalse
+         catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown (pcntl_async_signals may throw inside gc_disable)
+            if ($gc) {
                gc_enable();
             }
+
+            throw $Throwable;
          }
          if ($Timer === null) {
             continue;
@@ -698,9 +988,45 @@ final class Timers
          $this->repeaterNext = ($deadline > 0 && isset($this->Repeaters[$ID])) ? $deadline : 0;
       }
 
-      $this->next = ($this->Timers === [] && $this->MonotonicTimers === [])
-         ? $this->repeaterNext
-         : 0;
+      $this->combine();
+   }
+
+   /**
+    * Recompute the cached fast-path deadlines `$next` (repeater-only contract)
+    * and `$monotonic` (repeaters + monotonic one-shots when no wall-clock
+    * one-shots exist).
+    */
+   private function combine (): void
+   {
+      if ($this->Timers !== []) {
+         $this->next = 0;
+         $this->monotonic = 0;
+
+         return;
+      }
+
+      if ($this->MonotonicTimers !== []) {
+         $this->next = 0;
+         if ($this->monotonicNext <= 0) {
+            $this->monotonic = 0;
+
+            return;
+         }
+         if ($this->Repeaters !== []) {
+            $this->monotonic = $this->repeaterNext > 0
+               ? ($this->repeaterNext < $this->monotonicNext ? $this->repeaterNext : $this->monotonicNext)
+               : 0;
+
+            return;
+         }
+
+         $this->monotonic = $this->monotonicNext;
+
+         return;
+      }
+
+      $this->next = $this->repeaterNext;
+      $this->monotonic = $this->repeaterNext;
    }
 
    /**

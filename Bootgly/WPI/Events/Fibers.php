@@ -85,7 +85,7 @@ final class Fibers
    private Closure $Running;
    /** @var Closure(Fiber<mixed,mixed,mixed,mixed>,Cancellation,int):void */
    private Closure $Evict;
-   /** @var null|Closure(int,int,int&):bool */
+   /** @var null|Closure(int,int,int&,bool):bool */
    private null|Closure $Confirm;
 
    // * Metadata
@@ -130,6 +130,7 @@ final class Fibers
    public private(set) bool $graves = false;
    public private(set) int $awaited = 0;
    public private(set) bool $timed = false;
+   public private(set) float $nextDeadline = 0.0;
 
 
    /**
@@ -139,7 +140,7 @@ final class Fibers
     * @param Closure():void $Guard Non-throwing fork guard (drops inherited parent context).
     * @param Closure():bool $Running Returns whether the host loop is still running (`$loop === true`).
     * @param Closure(Fiber<mixed,mixed,mixed,mixed>,Cancellation,int):void $Evict Invokes `evict()` with host I/O sets on token cancellation.
-    * @param null|Closure(int,int,int&):bool $Confirm Optional pure-C fast admission check (`$id`, `Events::EVENT_*`, `&$entryPid`) runnable under `gc_disable()`.
+    * @param null|Closure(int,int,int&,bool):bool $Confirm Optional pure-C fast admission check (`$id`, `Events::EVENT_*`, `&$entryPid`, `$oppositeSet`) runnable under `gc_disable()`.
     */
    public function __construct (
       State $State,
@@ -274,6 +275,8 @@ final class Fibers
             }
             $this->dispose($Fiber, $Token, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing);
 
+            $this->finalize($Fiber, $Token, $generation, $bindingId, $entryDetach, $value);
+
             return false;
          }
          if ($Fiber->isTerminated()) {
@@ -281,6 +284,8 @@ final class Fibers
                ($this->Guard)();
             }
             $this->conclude($Fiber, $Token, $generation, $bindingId, true, $reads, $writes, $connecting, $reading, $writing);
+
+            $this->finalize($Fiber, $Token, $generation, $bindingId, $entryDetach, $value);
 
             return false;
          }
@@ -310,10 +315,14 @@ final class Fibers
                }
             }
 
+            $this->finalize($Fiber, $Token, $generation, $bindingId, $entryDetach, $value);
+
             return false;
          }
 
          if ($this->detect($Fiber, $bindingId, $entryDetach)) {
+            $this->finalize($Fiber, $Token, $generation, $bindingId, $entryDetach, $value);
+
             return false;
          }
 
@@ -337,20 +346,25 @@ final class Fibers
          $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
          if ($this->State->generation !== $generation) {
             $this->contain($Fiber, $bindingId);
+            $this->finalize($Fiber, $Token, $generation, $bindingId, $entryDetach, $value);
 
             return false;
          }
          if ($currentId !== $bindingId || $Token?->check() === true) { // @phpstan-ignore identical.alwaysFalse
             $this->dispose($Fiber, $Token, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing);
+            $this->finalize($Fiber, $Token, $generation, $bindingId, $entryDetach, $value);
 
             return false;
          }
          if ($Fiber->isTerminated()) { // @phpstan-ignore if.alwaysFalse
             $this->conclude($Fiber, $Token, $generation, $bindingId, true, $reads, $writes, $connecting, $reading, $writing);
+            $this->finalize($Fiber, $Token, $generation, $bindingId, $entryDetach, $value);
 
             return false;
          }
          if ($Fiber->isSuspended() === false) {
+            $this->finalize($Fiber, $Token, $generation, $bindingId, $entryDetach, $value);
+
             return false;
          }
          if ($queued === true) {
@@ -359,6 +373,8 @@ final class Fibers
             return true;
          }
          if ($this->detect($Fiber, $bindingId, $entryDetach)) {
+            $this->finalize($Fiber, $Token, $generation, $bindingId, $entryDetach, $value);
+
             return false;
          }
          if ($queued === false) {
@@ -366,13 +382,17 @@ final class Fibers
                ($this->Guard)();
             }
             if ($this->locate($Fiber)) {
+               $this->finalize($Fiber, $Token, $generation, $bindingId, $entryDetach, $value);
+
                return false;
             }
             if (($this->Running)() === false && $entryPid !== 0 && (int) getmypid() !== $entryPid) {
+               $this->finalize($Fiber, $Token, $generation, $bindingId, $entryDetach, $value);
+
                return false;
             }
 
-            return $this->reject(
+            $rejected = $this->reject(
                $Fiber,
                $generation,
                $bindingId,
@@ -385,6 +405,9 @@ final class Fibers
                $reading,
                $writing,
             );
+            $this->finalize($Fiber, $Token, $generation, $bindingId, $entryDetach, $value);
+
+            return $rejected;
          }
 
          // @ Tick-based wakeup: if the Fiber is already parked on an I/O wait
@@ -402,6 +425,8 @@ final class Fibers
                || $Fiber->isSuspended() === false
                || $this->detect($Fiber, $bindingId, $entryDetach)
             ) {
+               $this->finalize($Fiber, $Token, $generation, $bindingId, $entryDetach, $value);
+
                return false;
             }
          }
@@ -420,22 +445,41 @@ final class Fibers
 
          return true;
       }
-      finally {
+      catch (Throwable $Throwable) {
          if ($admitted === false) {
-            while ($this->State->open && $this->State->pid !== getmypid()) {
-               ($this->Guard)();
-            }
-            $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
-            if (
-               $this->State->generation !== $generation
-               || $Token?->check() === true
-               || ($bindingId !== 0 && $currentId === 0)
-               || $value === Scheduler::DETACH
-               || $this->detect($Fiber, $bindingId, $entryDetach)
-            ) {
-               $this->contain($Fiber, $bindingId);
-            }
+            $this->finalize($Fiber, $Token, $generation, $bindingId, $entryDetach, $value);
          }
+
+         throw $Throwable;
+      }
+   }
+
+   /**
+    * Contain a Fiber whose `schedule()` admission did not succeed or threw.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    */
+   private function finalize (
+      Fiber $Fiber,
+      null|Cancellation $Token,
+      int $generation,
+      int $bindingId,
+      int $entryDetach,
+      mixed $value,
+   ): void
+   {
+      while ($this->State->open && $this->State->pid !== getmypid()) {
+         ($this->Guard)();
+      }
+      $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+      if (
+         $this->State->generation !== $generation
+         || $Token?->check() === true
+         || ($bindingId !== 0 && $currentId === 0)
+         || $value === Scheduler::DETACH
+         || $this->detect($Fiber, $bindingId, $entryDetach)
+      ) {
+         $this->contain($Fiber, $bindingId);
       }
    }
 
@@ -1067,16 +1111,20 @@ final class Fibers
          while ($this->State->open && $this->State->pid !== getmypid()) {
             ($this->Guard)();
          }
-         if (
-            $requeued
-            && $this->State->generation === $generation
+         $sameGen = $this->State->generation === $generation;
+         $fiberPinned = $sameGen
             && pcntl_async_signals() === false
             && (
-               ($this->Waits !== null && isSet($this->Waits[$Fiber]))
-               || ($this->Ticks !== null && isSet($this->Ticks[$Fiber]))
-            )
-            && ($Token === null || ($this->Bindings[$Fiber]['Token'] ?? null) === $Token)
-         ) {
+               (
+                  $requeued
+                  && (
+                     ($this->Waits !== null && isSet($this->Waits[$Fiber]))
+                     || ($this->Ticks !== null && isSet($this->Ticks[$Fiber]))
+                  )
+               )
+               || ($this->graves && ($this->Graveyard[spl_object_id($Fiber)] ?? null) === $Fiber)
+            );
+         if ($fiberPinned && ($Token === null || ($this->Bindings[$Fiber]['Token'] ?? null) === $Token)) {
             $dropGc = gc_enabled();
             if ($dropGc) {
                gc_disable();
@@ -1087,8 +1135,26 @@ final class Fibers
                gc_enable();
             }
          }
+         else if ($fiberPinned) {
+            $dropGc = gc_enabled();
+            if ($dropGc) {
+               gc_disable();
+            }
+            $Fiber = null;
+            if ($dropGc) {
+               gc_enable();
+            }
+            try {
+               $Token = null;
+            }
+            finally {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+            }
+         }
          else {
-            if ($this->State->generation !== $generation) {
+            if ($sameGen === false) {
                $this->contain($Fiber, $bindingId);
             }
             try {
@@ -1280,6 +1346,7 @@ final class Fibers
                $Graveyard = $this->Graveyard;
                $this->Graveyard = [];
                $this->graves = false;
+               $this->State->mutations++;
             }
             finally {
                if ($gc) {
@@ -1410,6 +1477,14 @@ final class Fibers
       if ($this->timed === false) {
          return false;
       }
+      if ($this->nextDeadline > 0.0 && $now < $this->nextDeadline) {
+         $fiberWait = $this->nextDeadline - $now;
+         if ($wait === null || $fiberWait < $wait) {
+            $wait = $fiberWait;
+         }
+
+         return false;
+      }
 
       $Heap = $this->Deadlines;
       /** @var list<array{float,int,int}> $due */
@@ -1493,6 +1568,17 @@ final class Fibers
             }
             $this->recount();
             $this->timed = $this->awaitingReadDeadlines !== [] || $this->awaitingWriteDeadlines !== [];
+            if ($this->timed === false) {
+               $this->nextDeadline = 0.0;
+            }
+            else if ($this->nextDeadline === 0.0 || $this->nextDeadline === $deadline) {
+               if ($due !== []) {
+                  $this->nextDeadline = 0.0;
+               }
+               else {
+                  $this->peek();
+               }
+            }
 
             $generation = $this->State->generation;
             $Generations = $this->capture($Queued);
@@ -1646,6 +1732,12 @@ final class Fibers
             }
          }
          $this->expiring = [];
+         if ($this->timed === false) {
+            $this->nextDeadline = 0.0;
+         }
+         else {
+            $this->peek();
+         }
       }
 
       if ($ran) {
@@ -1675,6 +1767,7 @@ final class Fibers
          $this->Deadlines = new SplMinHeap;
          $this->staleDeadlines = 0;
          $this->timed = false;
+         $this->nextDeadline = 0.0;
 
          return null;
       }
@@ -1685,12 +1778,16 @@ final class Fibers
             ? ($this->awaitingReadDeadlines[$id] ?? null)
             : ($this->awaitingWriteDeadlines[$id] ?? null);
          if ($live === $deadline) {
+            $this->nextDeadline = $deadline;
+
             return max(0.0, $deadline - $now);
          }
 
          $this->Deadlines->extract();
          $this->staleDeadlines--;
       }
+
+      $this->nextDeadline = 0.0;
 
       return null;
    }
@@ -1915,6 +2012,7 @@ final class Fibers
       $this->queued = false;
       $this->awaited = 0;
       $this->timed = false;
+      $this->nextDeadline = 0.0;
       $this->graves = $this->Graveyard !== [];
    }
 
@@ -2102,14 +2200,18 @@ final class Fibers
       try {
          try {
             $entered = false;
-            if ($throwing === false && $bindingId === 0 && count($this->Bindings) === 0) {
+            if ($throwing === false && $bindingId === 0 && $currentId === 0) {
                try {
                   $value = $Fiber->resume();
                }
-               finally {
+               catch (Throwable $ResumeThrowable) {
                   while ($this->State->open && $this->State->pid !== getmypid()) {
                      ($this->Guard)();
                   }
+                  throw $ResumeThrowable;
+               }
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
                }
             }
             else {
@@ -2162,6 +2264,7 @@ final class Fibers
          if ($this->State->generation !== $generation) {
             $this->contain($Fiber, $bindingId);
             $handled = true;
+            $this->drop($Fiber, $Token, $generation, $bindingId, $entryDetach, $value, false);
 
             return false;
          }
@@ -2170,12 +2273,14 @@ final class Fibers
                $this->dispose($Fiber, $Token, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing);
             }
             $handled = true;
+            $this->drop($Fiber, $Token, $generation, $bindingId, $entryDetach, $value, false);
 
             return false;
          }
          if ($Fiber->isTerminated()) {
             $this->conclude($Fiber, $Token, $generation, $bindingId, $throwing, $reads, $writes, $connecting, $reading, $writing);
             $handled = true;
+            $this->drop($Fiber, $Token, $generation, $bindingId, $entryDetach, $value, false);
 
             return false;
          }
@@ -2188,6 +2293,7 @@ final class Fibers
          if ($this->detect($Fiber, $bindingId, $entryDetach) && $this->locate($Fiber) === false) {
             $this->contain($Fiber, $bindingId);
             $handled = true;
+            $this->drop($Fiber, $Token, $generation, $bindingId, $entryDetach, $value, false);
 
             return false;
          }
@@ -2196,6 +2302,7 @@ final class Fibers
                $this->park($Fiber);
             }
             $handled = true;
+            $this->drop($Fiber, $Token, $generation, $bindingId, $entryDetach, $value, false);
 
             return true;
          }
@@ -2207,15 +2314,18 @@ final class Fibers
             && get_debug_type($value) !== 'resource (closed)'
          ) {
             $handled = true;
-            if ($Fiber->isSuspended() === false || $this->locate($Fiber)) {
-               return false;
+            $requeued = false;
+            if ($Fiber->isSuspended() && $this->locate($Fiber) === false) {
+               $this->park($Fiber);
+               $requeued = true;
             }
-            $this->park($Fiber);
+            $this->drop($Fiber, $Token, $generation, $bindingId, $entryDetach, $value, false);
 
-            return true;
+            return $requeued;
          }
 
          // @ Explicit I/O wait admission
+         $queueEntryPid = $entryPid;
          $queued = $this->queue(
             $Fiber,
             $value,
@@ -2229,12 +2339,15 @@ final class Fibers
             $connecting,
             $reading,
             $writing,
+            $queueEntryPid,
          );
+         $entryPid = $queueEntryPid;
 
          $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
          if ($this->State->generation !== $generation) {
             $this->contain($Fiber, $bindingId);
             $handled = true;
+            $this->drop($Fiber, $Token, $generation, $bindingId, $entryDetach, $value, false);
 
             return false;
          }
@@ -2243,19 +2356,22 @@ final class Fibers
                $this->dispose($Fiber, $Token, $generation, $bindingId, $reads, $writes, $connecting, $reading, $writing);
             }
             $handled = true;
+            $this->drop($Fiber, $Token, $generation, $bindingId, $entryDetach, $value, false);
 
             return false;
          }
          if ($Fiber->isTerminated()) { // @phpstan-ignore if.alwaysFalse
             $this->conclude($Fiber, $Token, $generation, $bindingId, true, $reads, $writes, $connecting, $reading, $writing);
             $handled = true;
+            $this->drop($Fiber, $Token, $generation, $bindingId, $entryDetach, $value, false);
 
             return false;
          }
          if ($queued === true) {
             if (is_resource($value)) {
-               // ! Guard after `queue()` returns in case parameter teardown triggered a GC fork (`PHP-1`),
-               //   and only mark `$seated` when `$reads`/`$writes` still pins `$value` at refcount >= 2
+               // ! Guard unconditionally after `queue()` returns in case parameter teardown
+               //   triggered a cyclic GC fork (`PHP-1`), and only mark `$seated` when
+               //   `$reads`/`$writes` still pins `$value` at refcount >= 2
                while ($this->State->open && $this->State->pid !== getmypid()) {
                   ($this->Guard)();
                }
@@ -2264,65 +2380,84 @@ final class Fibers
                   && (($reads[$vid] ?? null) === $value || ($writes[$vid] ?? null) === $value);
             }
             $handled = true;
+            if ($seated) {
+               $value = null;
+            }
+            else {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+               $dropMutations = $this->State->mutations;
+               try {
+                  $value = null;
+               }
+               catch (Throwable $ValueThrowable) { // @phpstan-ignore catch.neverThrown
+                  while ($this->State->open && $this->State->pid !== getmypid()) {
+                     ($this->Guard)();
+                  }
+                  $this->contain($Fiber, $bindingId);
+                  throw $ValueThrowable;
+               }
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+               if (
+                  $this->State->generation !== $generation
+                  || $this->State->mutations !== $dropMutations
+                  || $Token?->check() === true // @phpstan-ignore identical.alwaysFalse (destructor may cancel Token)
+               ) {
+                  $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+                  if (
+                     $this->State->generation !== $generation
+                     || $Token?->check() === true // @phpstan-ignore identical.alwaysFalse (destructor may cancel Token)
+                     || ($bindingId !== 0 && $currentId === 0)
+                     || $this->detect($Fiber, $bindingId, $entryDetach)
+                  ) {
+                     $this->contain($Fiber, $bindingId);
+                  }
+               }
+            }
 
             return true;
          }
          if ($this->detect($Fiber, $bindingId, $entryDetach)) {
             $this->contain($Fiber, $bindingId);
             $handled = true;
+            $this->drop($Fiber, $Token, $generation, $bindingId, $entryDetach, $value, false);
 
             return false;
          }
          if ($Fiber->isSuspended() === false || $this->locate($Fiber)) {
             $handled = true;
+            $this->drop($Fiber, $Token, $generation, $bindingId, $entryDetach, $value, false);
 
             return false;
          }
          if ($queued === null) {
             $this->park($Fiber);
             $handled = true;
+            $this->drop($Fiber, $Token, $generation, $bindingId, $entryDetach, $value, false);
 
             return true;
          }
          if (($this->Running)() === false && (int) getmypid() !== $entryPid) {
             $this->park($Fiber);
             $handled = true;
+            $this->drop($Fiber, $Token, $generation, $bindingId, $entryDetach, $value, false);
 
             return true;
          }
 
          $pendingReject = true;
+         $this->drop($Fiber, $Token, $generation, $bindingId, $entryDetach, $value, true);
       }
-      finally {
-         $valueDroppedUserland = false;
-         if ($seated) {
-            $value = null;
+      catch (Throwable $Throwable) {
+         $DropThrowable = null;
+         try {
+            $this->drop($Fiber, $Token, $generation, $bindingId, $entryDetach, $value, false);
          }
-         else if (is_object($value) || is_array($value) || is_resource($value)) {
-            $valueDroppedUserland = true;
-            while ($this->State->open && $this->State->pid !== getmypid()) {
-               ($this->Guard)();
-            }
-            // ! Release `$value` BEFORE rejection/return so any object destructor runs inside containment
-            try {
-               $value = null;
-            }
-            catch (Throwable $ValueThrowable) { // @phpstan-ignore catch.neverThrown
-               $pendingReject = false;
-               while ($this->State->open && $this->State->pid !== getmypid()) {
-                  ($this->Guard)();
-               }
-               $this->contain($Fiber, $bindingId);
-               throw $ValueThrowable;
-            }
-            finally {
-               while ($this->State->open && $this->State->pid !== getmypid()) {
-                  ($this->Guard)();
-               }
-            }
-         }
-         else {
-            $value = null;
+         catch (Throwable $Dtor) {
+            $DropThrowable = $Dtor;
          }
 
          if ($handled === false && $pendingReject === false) {
@@ -2333,7 +2468,7 @@ final class Fibers
                $this->rescue($Fiber, $Token, $generation, $bindingId, $entryDetach);
             }
          }
-         if ($pendingReject === false && ($handled === false || $valueDroppedUserland)) {
+         if ($handled === false) {
             $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
             if (
                $this->State->generation !== $generation
@@ -2344,6 +2479,11 @@ final class Fibers
                $this->contain($Fiber, $bindingId);
             }
          }
+         if ($DropThrowable !== null) {
+            Guard::discard($DropThrowable, $this->Guard);
+         }
+
+         throw $Throwable;
       }
 
       // @ Rejected explicit I/O wait (runs AFTER `$value = null` released any user object)
@@ -2366,6 +2506,57 @@ final class Fibers
          $reading,
          $writing,
       );
+   }
+
+   /**
+    * Release an unseated suspended `$value` safely under fork/containment guards.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    */
+   private function drop (
+      Fiber $Fiber,
+      null|Cancellation $Token,
+      int $generation,
+      int $bindingId,
+      int $entryDetach,
+      mixed &$value,
+      bool $pendingReject,
+   ): void
+   {
+      if (is_object($value) === false && is_array($value) === false && is_resource($value) === false) {
+         $value = null;
+
+         return;
+      }
+
+      while ($this->State->open && $this->State->pid !== getmypid()) {
+         ($this->Guard)();
+      }
+      try {
+         $value = null;
+      }
+      catch (Throwable $ValueThrowable) { // @phpstan-ignore catch.neverThrown
+         while ($this->State->open && $this->State->pid !== getmypid()) {
+            ($this->Guard)();
+         }
+         $this->contain($Fiber, $bindingId);
+         throw $ValueThrowable;
+      }
+      while ($this->State->open && $this->State->pid !== getmypid()) {
+         ($this->Guard)();
+      }
+
+      if ($pendingReject === false) {
+         $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+         if (
+            $this->State->generation !== $generation
+            || $Token?->check() === true
+            || ($bindingId !== 0 && $currentId === 0)
+            || $this->detect($Fiber, $bindingId, $entryDetach)
+         ) {
+            $this->contain($Fiber, $bindingId);
+         }
+      }
    }
 
    /**
@@ -2445,14 +2636,15 @@ final class Fibers
       bool &$entered,
    ): mixed
    {
-      $Binding = $this->Bindings[$Fiber] ?? null;
-      $currentId = $Binding['id'] ?? 0;
+      while ($this->State->open && $this->State->pid !== getmypid()) {
+         ($this->Guard)();
+      }
+      $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
 
       if (
          $this->State->generation !== $expectedGeneration
          || $ExpectedToken?->check() === true
          || $currentId !== $expectedBinding
-         || ($expectedBinding !== 0 && $Binding === null)
          || $this->detect($Fiber, $expectedBinding, $entryDetach)
       ) {
          if ($currentId === 0 || $currentId === $expectedBinding) {
@@ -2468,32 +2660,325 @@ final class Fibers
          return null;
       }
 
-      if ($Binding === null) {
+      if ($currentId === 0) {
          try {
+            if ($Throwable === null) {
+               $result = $Fiber->resume();
+            }
+            else {
+               $delivered = true;
+               $result = $Fiber->throw($Throwable);
+            }
+         }
+         catch (Throwable $Caught) {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            throw $Caught;
+         }
+         while ($this->State->open && $this->State->pid !== getmypid()) {
+            ($this->Guard)();
+         }
+
+         return $result;
+      }
+
+      // ? Inside a nested Fiber, delegate to the `try/finally` path so dead-Fiber
+      //   unwind (`FiberExit`) still runs `$Leave()`, `$Enter`/`$Leave` teardown,
+      //   and `abort()`. On the main stack (`Fiber::getCurrent() === null`),
+      //   `FiberExit` is impossible, so the straight-line `try/catch` path avoids
+      //   `FAST_CALL`/`FAST_RET` opcodes that blacklist OPcache tracing JIT.
+      if (Fiber::getCurrent() !== null) {
+         return $this->execute(
+            $Fiber,
+            $expectedGeneration,
+            $expectedBinding,
+            $ExpectedToken,
+            $entryDetach,
+            $reads,
+            $writes,
+            $connecting,
+            $reading,
+            $writing,
+            $Throwable,
+            $delivered,
+            $entered,
+         );
+      }
+
+      $Enter = null;
+      $Leave = null;
+      $dropGc = gc_enabled();
+      try {
+         if ($dropGc) {
+            gc_disable();
+         }
+         $Binding = $this->Bindings[$Fiber] ?? null;
+         if ($Binding !== null) {
+            $Enter = $Binding['Enter'];
+            $Leave = $Binding['Leave'];
+            $Binding = null;
+         }
+         if ($dropGc) {
+            $dropGc = false;
+            gc_enable();
+         }
+      }
+      catch (Throwable $DropThrowable) { // @phpstan-ignore catch.neverThrown
+         if ($dropGc) {
+            gc_enable();
+         }
+
+         throw $DropThrowable;
+      }
+      if ($Enter === null) {
+         return Scheduler::DETACH;
+      }
+      /** @var Closure():void $Leave */
+
+      $this->active[$expectedBinding] = true;
+      $failed = false;
+      $Main = null;
+      $result = null;
+      try {
+         $enterMutations = $this->State->mutations;
+         $entered = true;
+         $Enter();
+         while ($this->State->open && $this->State->pid !== getmypid()) {
+            ($this->Guard)();
+         }
+
+         if ($this->State->mutations === $enterMutations) {
+            if (
+               $ExpectedToken?->check() === true // @phpstan-ignore identical.alwaysFalse
+               || $Fiber->isSuspended() === false
+            ) {
+               $result = Scheduler::DETACH;
+            }
+            else if ($Throwable === null) {
+               $result = $Fiber->resume();
+            }
+            else {
+               $delivered = true;
+               $result = $Fiber->throw($Throwable);
+            }
+         }
+         else if ($Fiber->isSuspended() && $this->locate($Fiber)) {
+            $result = null;
+         }
+         else if (
+            $this->State->generation !== $expectedGeneration
+            || $ExpectedToken?->check() === true // @phpstan-ignore identical.alwaysFalse
+            || ($this->Bindings[$Fiber]['id'] ?? 0) !== $expectedBinding
+            || $this->detect($Fiber, $expectedBinding, $entryDetach)
+            || $Fiber->isSuspended() === false
+         ) {
+            $result = Scheduler::DETACH;
+         }
+         else if ($Throwable === null) {
+            $result = $Fiber->resume();
+         }
+         else {
+            $delivered = true;
+            $result = $Fiber->throw($Throwable);
+         }
+      }
+      catch (Throwable $Caught) {
+         $failed = true;
+         $Main = $Caught;
+      }
+
+      while ($this->State->open && $this->State->pid !== getmypid()) {
+         ($this->Guard)();
+      }
+      $LeaveError = null;
+      try {
+         $Leave();
+      }
+      catch (Throwable $Caught) {
+         $failed = true;
+         $LeaveError = $Caught;
+      }
+      unset($this->active[$expectedBinding]);
+      while ($this->State->open && $this->State->pid !== getmypid()) {
+         ($this->Guard)();
+      }
+      if (
+         $failed === false
+         && pcntl_async_signals() === false
+         && ($this->Bindings[$Fiber]['id'] ?? 0) === $expectedBinding
+      ) {
+         // ! Both closures remain pinned in `$this->Bindings[$Fiber]` (`refcount >= 2`):
+         //   dropping local aliases under `gc_disable()` cannot invoke destructors or
+         //   trigger synchronous cyclic GC (`PHP-1`), skipping 2 `getmypid()` syscalls.
+         $dropGc = gc_enabled();
+         if ($dropGc) {
+            gc_disable();
+         }
+         $Enter = null;
+         $Leave = null;
+         if ($dropGc) {
+            gc_enable();
+         }
+
+         return $result;
+      }
+
+      /** @var null|Throwable $DtorFirst */
+      $DtorFirst = null;
+      try {
+         $Enter = null;
+      }
+      catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+         if ($failed === false && $DtorFirst === null) {
+            $DtorFirst = $Dtor;
+         }
+         else {
+            Guard::discard($Dtor, $this->Guard);
+         }
+         $failed = true;
+      }
+      while ($this->State->open && $this->State->pid !== getmypid()) {
+         ($this->Guard)();
+      }
+      try {
+         $Leave = null;
+      }
+      catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+         if ($failed === false && $DtorFirst === null) {
+            $DtorFirst = $Dtor;
+         }
+         else {
+            Guard::discard($Dtor, $this->Guard);
+         }
+         $failed = true;
+      }
+      while ($this->State->open && $this->State->pid !== getmypid()) {
+         ($this->Guard)();
+      }
+      if ($failed) {
+         $this->abort($Fiber, $ExpectedToken, $expectedGeneration, $expectedBinding, $reads, $writes, $connecting, $reading, $writing);
+      }
+      if ($LeaveError !== null) {
+         if ($Main !== null) {
+            Guard::discard($Main, $this->Guard);
+         }
+         if ($result !== null) {
+            try {
+               $result = null;
+            }
+            catch (Throwable $DropResult) { // @phpstan-ignore catch.neverThrown
+               Guard::discard($DropResult, $this->Guard);
+            }
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+         }
+
+         throw $LeaveError;
+      }
+      if ($Main !== null) {
+         throw $Main;
+      }
+      if ($DtorFirst !== null) {
+         if ($result !== null) {
+            try {
+               $result = null;
+            }
+            catch (Throwable $DropResult) { // @phpstan-ignore catch.neverThrown
+               Guard::discard($DropResult, $this->Guard);
+            }
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+         }
+
+         throw $DtorFirst;
+      }
+
+      return $result;
+   }
+
+   /**
+    * Nested-Fiber fallback for bound `advance()`, preserving `try/finally`
+    * teardown when an enclosing Fiber unwinds via `FiberExit`.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    * @param array<int,mixed> $connecting
+    * @param array<int,mixed> $reading
+    * @param array<int,mixed> $writing
+    */
+   private function execute (
+      Fiber $Fiber,
+      int $expectedGeneration,
+      int $expectedBinding,
+      null|Cancellation $ExpectedToken,
+      int $entryDetach,
+      array &$reads,
+      array &$writes,
+      array $connecting,
+      array $reading,
+      array $writing,
+      null|Throwable $Throwable,
+      bool &$delivered,
+      bool &$entered,
+   ): mixed
+   {
+      $Enter = null;
+      $Leave = null;
+      $dropGc = gc_enabled();
+      try {
+         if ($dropGc) {
+            gc_disable();
+         }
+         $Binding = $this->Bindings[$Fiber] ?? null;
+         if ($Binding !== null) {
+            $Enter = $Binding['Enter'];
+            $Leave = $Binding['Leave'];
+            $Binding = null;
+         }
+         if ($dropGc) {
+            $dropGc = false;
+            gc_enable();
+         }
+      }
+      catch (Throwable $DropThrowable) { // @phpstan-ignore catch.neverThrown
+         if ($dropGc) {
+            gc_enable();
+         }
+
+         throw $DropThrowable;
+      }
+      if ($Enter === null) {
+         return Scheduler::DETACH;
+      }
+      /** @var Closure():void $Leave */
+
+      $this->active[$expectedBinding] = true;
+      $failed = false;
+      try {
+         $enterMutations = $this->State->mutations;
+         $entered = true;
+         $Enter();
+         while ($this->State->open && $this->State->pid !== getmypid()) {
+            ($this->Guard)();
+         }
+
+         if ($this->State->mutations === $enterMutations) {
+            if (
+               $ExpectedToken?->check() === true // @phpstan-ignore identical.alwaysFalse
+               || $Fiber->isSuspended() === false
+            ) {
+               return Scheduler::DETACH;
+            }
             if ($Throwable === null) {
                return $Fiber->resume();
             }
             $delivered = true;
 
             return $Fiber->throw($Throwable);
-         }
-         finally {
-            while ($this->State->open && $this->State->pid !== getmypid()) {
-               ($this->Guard)();
-            }
-         }
-      }
-
-      $Enter = $Binding['Enter'];
-      $Leave = $Binding['Leave'];
-      unset($Binding);
-      $this->active[$expectedBinding] = true;
-      $failed = false;
-      try {
-         $entered = true;
-         $Enter();
-         while ($this->State->open && $this->State->pid !== getmypid()) {
-            ($this->Guard)();
          }
 
          if ($Fiber->isSuspended() && $this->locate($Fiber)) {
@@ -2538,26 +3023,24 @@ final class Fibers
             while ($this->State->open && $this->State->pid !== getmypid()) {
                ($this->Guard)();
             }
-            try {
+            if (
+               $failed === false
+               && pcntl_async_signals() === false
+               && ($this->Bindings[$Fiber]['id'] ?? 0) === $expectedBinding
+            ) {
+               $dropGc = gc_enabled();
+               if ($dropGc) {
+                  gc_disable();
+               }
                $Enter = null;
+               $Leave = null;
+               if ($dropGc) {
+                  gc_enable();
+               }
             }
-            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
-               if ($failed === false && $DtorFirst === null) {
-                  $DtorFirst = $Dtor;
-               }
-               else {
-                  Guard::discard($Dtor, $this->Guard);
-               }
-               $failed = true;
-            }
-            finally {
-               // ! Guard unconditionally before `$Leave = null`: even a reused `$Enter`
-               //   refcount 2->1 decrement can trigger synchronous gc_collect_cycles() and fork (`PHP-1`)
-               while ($this->State->open && $this->State->pid !== getmypid()) {
-                  ($this->Guard)();
-               }
+            else {
                try {
-                  $Leave = null;
+                  $Enter = null;
                }
                catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
                   if ($failed === false && $DtorFirst === null) {
@@ -2572,13 +3055,30 @@ final class Fibers
                   while ($this->State->open && $this->State->pid !== getmypid()) {
                      ($this->Guard)();
                   }
-                  if ($failed) {
-                     $this->abort($Fiber, $ExpectedToken, $expectedGeneration, $expectedBinding, $reads, $writes, $connecting, $reading, $writing);
+                  try {
+                     $Leave = null;
+                  }
+                  catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                     if ($failed === false && $DtorFirst === null) {
+                        $DtorFirst = $Dtor;
+                     }
+                     else {
+                        Guard::discard($Dtor, $this->Guard);
+                     }
+                     $failed = true;
+                  }
+                  finally {
+                     while ($this->State->open && $this->State->pid !== getmypid()) {
+                        ($this->Guard)();
+                     }
+                     if ($failed) {
+                        $this->abort($Fiber, $ExpectedToken, $expectedGeneration, $expectedBinding, $reads, $writes, $connecting, $reading, $writing);
+                     }
                   }
                }
-            }
-            if ($DtorFirst !== null) {
-               throw $DtorFirst;
+               if ($DtorFirst !== null) {
+                  throw $DtorFirst;
+               }
             }
          }
       }
@@ -2685,7 +3185,8 @@ final class Fibers
             }
             else {
                if ($this->Confirm !== null && $wasAsync === false && $this->State->open) {
-                  $admitted = ($this->Confirm)($id, $event, $entryPid);
+                  $oppositeSet = $write ? isSet($reads[$id]) : isSet($writes[$id]);
+                  $admitted = ($this->Confirm)($id, $event, $entryPid, $oppositeSet);
                }
 
                if ($admitted) {
@@ -2707,14 +3208,21 @@ final class Fibers
             $gc = false;
             gc_enable();
          }
+         if ($async) {
+            $async = false;
+            Guard::sync(true, true, $this->Guard);
+         }
       }
-      finally {
+      catch (Throwable $Throwable) {
          if ($gc) {
             gc_enable();
          }
          if ($async) {
-            Guard::sync($async, true, $this->Guard);
+            $async = false;
+            Guard::sync(true, true, $this->Guard);
          }
+
+         throw $Throwable;
       }
       if ($earlyReject) {
          return false;
@@ -2916,7 +3424,6 @@ final class Fibers
 
       $rolledBack = false;
       if ($write === false && is_resource($Socket)) {
-         $thrown = false;
          $meta = null;
          try {
             $meta = @stream_get_meta_data($Socket);
@@ -2926,29 +3433,33 @@ final class Fibers
             }
          }
          catch (Throwable $Throwable) {
-            $thrown = true;
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            if (($this->awaitingReads[$id][$seatIndex] ?? null) === $Fiber) {
+               $this->retract($Fiber, $id, Scheduler::SCHEDULE_READ, $seatIndex, $reads, $writes, $connecting, $reading, $writing);
+            }
+
             throw $Throwable;
          }
-         finally {
-            if ($thrown || $meta === null || isSet($meta['crypto']) || $meta['stream_type'] === 'user-space') {
-               while ($this->State->open && $this->State->pid !== getmypid()) {
-                  ($this->Guard)();
+
+         if (isSet($meta['crypto']) || $meta['stream_type'] === 'user-space') {
+            while ($this->State->open && $this->State->pid !== getmypid()) {
+               ($this->Guard)();
+            }
+            $stillSeated = ($this->awaitingReads[$id][$seatIndex] ?? null) === $Fiber;
+            if (
+               $stillSeated === false
+               || $this->State->generation !== $generation
+               || $Fiber->isSuspended() === false // @phpstan-ignore identical.alwaysFalse
+               || $Token?->check() === true // @phpstan-ignore identical.alwaysFalse
+               || ($this->Bindings[$Fiber]['id'] ?? 0) !== $bindingId
+               || $this->detect($Fiber, $bindingId, $detachEpoch)
+            ) {
+               if ($stillSeated) {
+                  $this->retract($Fiber, $id, Scheduler::SCHEDULE_READ, $seatIndex, $reads, $writes, $connecting, $reading, $writing);
                }
-               $stillSeated = ($this->awaitingReads[$id][$seatIndex] ?? null) === $Fiber;
-               if (
-                  $stillSeated === false
-                  || $thrown
-                  || $this->State->generation !== $generation
-                  || $Fiber->isSuspended() === false // @phpstan-ignore identical.alwaysFalse
-                  || $Token?->check() === true // @phpstan-ignore identical.alwaysFalse
-                  || ($this->Bindings[$Fiber]['id'] ?? 0) !== $bindingId
-                  || $this->detect($Fiber, $bindingId, $detachEpoch)
-               ) {
-                  if ($stillSeated) {
-                     $this->retract($Fiber, $id, Scheduler::SCHEDULE_READ, $seatIndex, $reads, $writes, $connecting, $reading, $writing);
-                  }
-                  $rolledBack = true;
-               }
+               $rolledBack = true;
             }
          }
       }
@@ -3170,10 +3681,10 @@ final class Fibers
       $Drops = [];
       $DropFirst = null;
       $thrown = false;
+      $async = false;
+      $gc = false;
+      $hasSeats = false;
       try {
-         $async = false;
-         $gc = false;
-         $hasSeats = false;
          try {
             if (pcntl_async_signals()) {
                Guard::mask($async);
@@ -3219,13 +3730,9 @@ final class Fibers
                   $DropFirst,
                );
             }
-         }
-         finally {
-            if ($gc) {
-               gc_enable();
-            }
             if ($async) {
-               Guard::sync($async, true, $this->Guard);
+               $async = false;
+               Guard::sync(true, true, $this->Guard);
             }
             else if ($hasSeats) {
                while ($this->State->open && $this->State->pid !== getmypid()) {
@@ -3233,10 +3740,28 @@ final class Fibers
                }
             }
          }
-      }
-      catch (Throwable $Throwable) {
-         $thrown = true;
-         throw $Throwable;
+         catch (Throwable $Throwable) {
+            if ($gc) {
+               $gc = false;
+               gc_enable();
+            }
+            if ($async) {
+               $async = false;
+               try {
+                  Guard::sync(true, true, $this->Guard);
+               }
+               catch (Throwable $SyncThrowable) {
+                  Guard::discard($SyncThrowable, $this->Guard);
+               }
+            }
+            else if ($hasSeats) {
+               while ($this->State->open && $this->State->pid !== getmypid()) {
+                  ($this->Guard)();
+               }
+            }
+            $thrown = true;
+            throw $Throwable;
+         }
       }
       finally {
          // ! Always drain $Drops, $Enter, and $Leave sequentially with fork guards between
@@ -3306,14 +3831,18 @@ final class Fibers
                if ($thrown && $DropFirst !== null) {
                   Guard::discard($DropFirst, $this->Guard);
                }
-               $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
                if (
                   $buried
-                  && $Fiber->isSuspended() // @phpstan-ignore booleanAnd.rightAlwaysTrue
-                  && $this->locate($Fiber) === false
-                  && ($currentId === 0 || $currentId === $expectedBinding)
+                  && ($this->graves === false || ($this->Graveyard[spl_object_id($Fiber)] ?? null) !== $Fiber)
                ) {
-                  $this->bury($Fiber);
+                  $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+                  if (
+                     $Fiber->isSuspended() // @phpstan-ignore booleanAnd.rightAlwaysTrue
+                     && $this->locate($Fiber) === false
+                     && ($currentId === 0 || $currentId === $expectedBinding)
+                  ) {
+                     $this->bury($Fiber);
+                  }
                }
             }
          }
@@ -3321,14 +3850,18 @@ final class Fibers
             if ($thrown && $DropFirst !== null) {
                Guard::discard($DropFirst, $this->Guard);
             }
-            $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
             if (
                $buried
-               && $Fiber->isSuspended() // @phpstan-ignore booleanAnd.rightAlwaysTrue
-               && $this->locate($Fiber) === false
-               && ($currentId === 0 || $currentId === $expectedBinding)
+               && ($this->graves === false || ($this->Graveyard[spl_object_id($Fiber)] ?? null) !== $Fiber)
             ) {
-               $this->bury($Fiber);
+               $currentId = $this->Bindings[$Fiber]['id'] ?? 0;
+               if (
+                  $Fiber->isSuspended() // @phpstan-ignore booleanAnd.rightAlwaysTrue
+                  && $this->locate($Fiber) === false
+                  && ($currentId === 0 || $currentId === $expectedBinding)
+               ) {
+                  $this->bury($Fiber);
+               }
             }
          }
       }
@@ -4142,9 +4675,13 @@ final class Fibers
       }
 
       if (isset($deadlines[$id]) === false) {
+         $wasTimed = $this->timed;
          $deadlines[$id] = $deadline;
          $this->Deadlines->insert([$deadline, $flag, $id]);
          $this->timed = true;
+         if ($wasTimed === false || ($this->nextDeadline > 0.0 && $deadline < $this->nextDeadline)) {
+            $this->nextDeadline = $deadline;
+         }
 
          return;
       }
@@ -4152,6 +4689,9 @@ final class Fibers
       if ($deadline < $deadlines[$id]) {
          $deadlines[$id] = $deadline;
          $this->Deadlines->insert([$deadline, $flag, $id]);
+         if ($this->nextDeadline > 0.0 && $deadline < $this->nextDeadline) {
+            $this->nextDeadline = $deadline;
+         }
          if (
             ++$this->staleDeadlines > self::SLACK
             && $this->staleDeadlines > count($this->awaitingReadDeadlines) + count($this->awaitingWriteDeadlines)
@@ -4174,10 +4714,12 @@ final class Fibers
          return;
       }
 
+      $removed = $deadlines[$id];
       unset($deadlines[$id]);
       $this->timed = $this->awaitingReadDeadlines !== [] || $this->awaitingWriteDeadlines !== [];
 
       if ($this->timed === false) {
+         $this->nextDeadline = 0.0;
          $this->Deadlines = new SplMinHeap;
          $this->staleDeadlines = 0;
 
@@ -4189,7 +4731,36 @@ final class Fibers
          && $this->staleDeadlines > count($this->awaitingReadDeadlines) + count($this->awaitingWriteDeadlines)
       ) {
          $this->repack();
+
+         return;
       }
+
+      if (($this->nextDeadline === 0.0 && $this->expiring === []) || $removed === $this->nextDeadline) {
+         $this->peek();
+      }
+   }
+
+   /**
+    * Refresh `$nextDeadline` from the min-heap top, discarding stale entries in O(1) amortized.
+    */
+   private function peek (): void
+   {
+      while ($this->Deadlines->isEmpty() === false) {
+         [$deadline, $flag, $id] = $this->Deadlines->top();
+         $live = $flag === Scheduler::SCHEDULE_READ
+            ? ($this->awaitingReadDeadlines[$id] ?? null)
+            : ($this->awaitingWriteDeadlines[$id] ?? null);
+         if ($live === $deadline) {
+            $this->nextDeadline = $deadline;
+
+            return;
+         }
+
+         $this->Deadlines->extract();
+         $this->staleDeadlines--;
+      }
+
+      $this->nextDeadline = 0.0;
    }
 
    /**
@@ -4205,6 +4776,9 @@ final class Fibers
       foreach ($this->awaitingWriteDeadlines as $id => $deadline) {
          $this->Deadlines->insert([$deadline, Scheduler::SCHEDULE_WRITE, $id]);
       }
+      $this->nextDeadline = $this->Deadlines->isEmpty()
+         ? 0.0
+         : $this->Deadlines->top()[0];
    }
 
    /**

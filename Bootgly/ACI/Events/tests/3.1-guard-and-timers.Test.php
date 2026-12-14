@@ -656,6 +656,380 @@ return new Test(
             description: 'Timers::$next tracks nearest live repeater deadline across defer/cancel/fire/pulse/clear — observed: '
                . json_encode([$n0, $n1, $n2, $n3, $n4, $nMono, $nAfterMono, $nAfterCancelWallWithWall, $nAfterCancelWallWithMono, $nAfterCancelMonoWithMono, $nInFireWallWithMono, $nAfterFireWallWithMono, $nSyncMonoOnly, $nAfterCancelMonoWithWall, $nSyncWallOnly, $nInFireWallWithWall, $nAfterFireWallWithWall, $nAfterCancelLastWall, $nInFire, $nAfterFire, $n5, $n6Lazy, $n6, $nPulseBefore, $nInPulse, $nAfterPulseTail, $nextInClearDtor, $nextAfterClearOneShot, $n7, $nAfterAllRepCancel])
          );
+
+         // # 12. Timers::$monotonic tracks nearest monotonic deadline across repeaters + monotonic one-shots (while preserving strict repeater-only $next)
+         $TMono = new Timers;
+         $m0 = $TMono->monotonic;
+         $rMonoSlow = $TMono->repeat(60.0, static function (int $due): void {});
+         $mRepOnly = $TMono->monotonic;
+         $nRepOnly = $TMono->next;
+         $earlyNs = (int) hrtime(true) + 1_000_000_000;
+         $lateNs = (int) hrtime(true) + 120_000_000_000;
+         $idEarly = $TMono->defer($earlyNs, static function (): void {});
+         $mWithEarly = $TMono->monotonic;
+         $nWithEarly = $TMono->next;
+         $idLate = $TMono->defer($lateNs, static function (): void {});
+         $mWithLate = $TMono->monotonic;
+         // Pure-monotonic O(1) bypass return value in tick() (TP-6c)
+         $monoTickWait = $TMono->tick();
+         // Cancel earliest monotonic one-shot -> $monotonic falls back to repeater (< $lateNs), while $next stays 0
+         $TMono->cancel($idEarly);
+         $mAfterCancelEarly = $TMono->monotonic;
+         $nAfterCancelEarly = $TMono->next;
+         // Stale-heap-top repeater ($repeaterNext === 0) beside a monotonic one-shot forces $monotonic === 0 (TP-6d)
+         $rMonoFaster = $TMono->repeat(10.0, static function (int $due): void {});
+         $TMono->cancel($rMonoFaster);
+         $mWithStaleRepTop = $TMono->monotonic;
+         $TMono->bound();
+         // Cancel repeater -> $monotonic becomes $lateNs (sole remaining monotonic one-shot)
+         $TMono->cancel($rMonoSlow);
+         $mAfterCancelRep = $TMono->monotonic;
+         // Wall-clock one-shot forces $monotonic === 0; cancelling it restores $lateNs
+         $idWall = $TMono->defer(microtime(true) + 10.0, static function (): void {});
+         $mWithWall = $TMono->monotonic;
+         $TMono->cancel($idWall);
+         $mAfterCancelWall = $TMono->monotonic;
+         // Due monotonic one-shot fires in tick(): check inside callback AND with Running=false before bound() (TP-6b)
+         $dueMonoFired = false;
+         $mInDueCb = -1;
+         $TMono->defer((int) hrtime(true) - 1_000, static function () use ($TMono, &$dueMonoFired, &$mInDueCb): void {
+            $dueMonoFired = true;
+            $mInDueCb = $TMono->monotonic;
+         });
+         $TMono->tick(Running: static fn (): bool => false);
+         $mAfterDueStop = $TMono->monotonic;
+         $TMono->bound();
+         $mAfterDueFire = $TMono->monotonic;
+         // Non-positive monotonic deadline forces $monotonic === 0 even when a +60s timer is deferred after it (TP-6a)
+         $idZero = $TMono->defer(0, static function (): void {});
+         $mWithZero = $TMono->monotonic;
+         $idAfterZero = $TMono->defer((int) hrtime(true) + 60_000_000_000, static function (): void {});
+         $mAfterZeroPlusPos = $TMono->monotonic;
+         $TMono->cancel($idAfterZero);
+         $TMono->cancel($idZero);
+         $mAfterCancelZero = $TMono->monotonic;
+         // Cancel last monotonic one-shot, then defer a later one -> $monotonic updates cleanly (TP-6e)
+         $TMono->cancel($idLate);
+         $mAfterCancelLast = $TMono->monotonic;
+         $freshNs = (int) hrtime(true) + 50_000_000_000;
+         $idFresh = $TMono->defer($freshNs, static function (): void {});
+         $mAfterFresh = $TMono->monotonic;
+         $TMono->cancel($idFresh);
+         // PERF-2 / TP-6f: N = 40 (> 32) ordered FIFO monotonic timers keep O(1) exact $monotonic on cancel;
+         // out-of-order shorter insertion at N = 40 resets $monotonic === 0 on min cancel safely
+         $fifoIds = [];
+         $fifoBase = (int) hrtime(true) + 10_000_000_000;
+         for ($k = 0; $k < 40; $k++) {
+            $fifoIds[$k] = $TMono->defer($fifoBase + ($k * 1_000_000_000), static function (): void {});
+         }
+         $TMono->cancel($fifoIds[0]);
+         $mFifo40AfterCancel0 = $TMono->monotonic;
+         $oooEarlyId = $TMono->defer($fifoBase - 5_000_000_000, static function (): void {});
+         $mOooBeforeCancel = $TMono->monotonic;
+         $TMono->cancel($oooEarlyId);
+         $mOoo40AfterCancelMin = $TMono->monotonic;
+         $TMono->clear();
+         // CC-9: clear() resets $monotonic to 0 BEFORE draining BOTH $MonotonicTimers AND $Repeaters destructors
+         $monoInMonoDtor = -1;
+         $tickInMonoDtor = -1.0;
+         $ClearMonoTimerObs = new class($TMono, $monoInMonoDtor, $tickInMonoDtor) {
+            private Timers $Timers;
+            private int $seen;
+            private null|float $tickSeen;
+            public function __construct (Timers $Timers, int &$seen, null|float &$tickSeen)
+            {
+               $this->Timers = $Timers;
+               $this->seen = &$seen;
+               $this->tickSeen = &$tickSeen;
+            }
+            public function __destruct ()
+            {
+               $this->seen = $this->Timers->monotonic;
+               $this->tickSeen = $this->Timers->tick();
+            }
+         };
+         $TMono->defer((int) hrtime(true) + 60_000_000_000, static function () use ($ClearMonoTimerObs): void { $_ = $ClearMonoTimerObs; });
+         unset($ClearMonoTimerObs);
+         $TMono->clear();
+         $monoInClearDtor = -1;
+         $ClearMonoObs = new class($TMono, $monoInClearDtor) {
+            private Timers $Timers;
+            private int $seen;
+            public function __construct (Timers $Timers, int &$seen) { $this->Timers = $Timers; $this->seen = &$seen; }
+            public function __destruct () { $this->seen = $this->Timers->monotonic; }
+         };
+         $TMono->repeat(60.0, static function (int $due) use ($ClearMonoObs): void { $_ = $ClearMonoObs; });
+         unset($ClearMonoObs);
+         $TMono->clear();
+         $mAfterClear = $TMono->monotonic;
+
+         // H2 (SEC-2/CC-3): cancel() unsets foreach $Item before gc_enable() and $OnGuard()
+         $TItem = new Timers;
+         $itemEvents = [];
+         $OnGuardItem = static function () use (&$itemEvents): void {
+            $itemEvents[] = 'GUARD';
+         };
+         $VictimItem = new class($itemEvents) {
+            /** @var array<int,string> */
+            private array $events;
+            /** @param array<int,string> $events */
+            public function __construct (array &$events) { $this->events = &$events; }
+            public function __destruct () { $this->events[] = 'VICTIM_DTOR'; }
+         };
+         $idItemLate = $TItem->defer((int) hrtime(true) + 20_000_000_000, static function () use ($VictimItem): void { $_ = $VictimItem; });
+         unset($VictimItem);
+         $CancellerItem = new class($TItem, $idItemLate, $OnGuardItem, $itemEvents) {
+            private Timers $Timers;
+            private int $target;
+            private Closure $Guard;
+            /** @var array<int,string> */
+            private array $events;
+            /** @param array<int,string> $events */
+            public function __construct (Timers $Timers, int $target, Closure $Guard, array &$events)
+            {
+               $this->Timers = $Timers;
+               $this->target = $target;
+               $this->Guard = $Guard;
+               $this->events = &$events;
+            }
+            public function __destruct ()
+            {
+               $this->events[] = 'CANCELLER_START';
+               $this->Timers->cancel($this->target, $this->Guard);
+               $this->events[] = 'CANCELLER_END';
+            }
+         };
+         $idItemEarly = $TItem->defer((int) hrtime(true) + 10_000_000_000, static function () use ($CancellerItem): void { $_ = $CancellerItem; });
+         unset($CancellerItem);
+         $TItem->cancel($idItemEarly, $OnGuardItem);
+         $victimPos = array_search('VICTIM_DTOR', $itemEvents, true);
+         $lastGuardPos = array_key_last($itemEvents);
+         $itemUnsetOk = $victimPos !== false && $lastGuardPos !== null && $itemEvents[$lastGuardPos] === 'GUARD' && $victimPos < $lastGuardPos;
+
+         // H3 (CC-2/CONC-2/SEC-3): clear() must NOT clobber monotonicOrdered=false when drain destructor re-defers OOO timers
+         $TClearOoo = new Timers;
+         $rearmIds = [];
+         $rearmBase = (int) hrtime(true);
+         $d100 = $rearmBase + 100_000_000_000;
+         $d5 = $rearmBase + 5_000_000_000;
+         $d20 = $rearmBase + 20_000_000_000;
+         $RearmObj = new class($TClearOoo, $d100, $d5, $d20, $rearmIds) {
+            private Timers $Timers;
+            private int $d100;
+            private int $d5;
+            private int $d20;
+            /** @var array<int,int> */
+            private array $ids;
+            /** @param array<int,int> $ids */
+            public function __construct (Timers $Timers, int $d100, int $d5, int $d20, array &$ids)
+            {
+               $this->Timers = $Timers;
+               $this->d100 = $d100;
+               $this->d5 = $d5;
+               $this->d20 = $d20;
+               $this->ids = &$ids;
+            }
+            public function __destruct ()
+            {
+               $this->ids[] = $this->Timers->defer($this->d100, static function (): void {});
+               $this->ids[] = $this->Timers->defer($this->d5, static function (): void {});
+               $this->ids[] = $this->Timers->defer($this->d20, static function (): void {});
+            }
+         };
+         $TClearOoo->defer($rearmBase + 60_000_000_000, static function () use ($RearmObj): void { $_ = $RearmObj; });
+         unset($RearmObj);
+         $TClearOoo->clear();
+         $TClearOoo->bound();
+         $TClearOoo->cancel($rearmIds[1]);
+         $clearOooMono = $TClearOoo->monotonic;
+         $clearOooBound = $TClearOoo->bound();
+         $TClearOoo->clear();
+         $clearOooOk = $clearOooMono === $d20 && $clearOooBound !== null && $clearOooBound <= 25.0;
+
+         // M3 (CONC-3): cancel() inside a Fiber whose destructor suspends & unwinds via FiberExit still runs $OnGuard in finally
+         $TFib = new Timers;
+         $fibGuards = 0;
+         $OnGuardFib = static function () use (&$fibGuards): void {
+            $fibGuards++;
+         };
+         $SuspDtor = new class {
+            public function __destruct ()
+            {
+               Fiber::suspend('dtor-suspend');
+            }
+         };
+         $idFib = $TFib->defer((int) hrtime(true) + 30_000_000_000, static function () use ($SuspDtor): void { $_ = $SuspDtor; });
+         unset($SuspDtor);
+         $CancelFiber = new Fiber(static function () use ($TFib, $idFib, $OnGuardFib): void {
+            $TFib->cancel($idFib, $OnGuardFib);
+         });
+         $fibSuspVal = $CancelFiber->start();
+         $CancelFiber = null;
+         $fiberExitGuardOk = $fibSuspVal === 'dtor-suspend' && $fibGuards === 2;
+
+         // M7 (TP-R12-5 #1): cancel($id, $OnGuard) with throwing closure destructor under pcntl_async_signals(false)
+         $TThrow = new Timers;
+         $throwGuards = 0;
+         $OnGuardThrow = static function () use (&$throwGuards): void {
+            $throwGuards++;
+         };
+         $ThrowObj = new class {
+            public function __destruct () { throw new RuntimeException('CANCEL_MONO_DTOR'); }
+         };
+         $idThrow = $TThrow->defer((int) hrtime(true) + 30_000_000_000, static function () use ($ThrowObj): void { $_ = $ThrowObj; });
+         unset($ThrowObj);
+         $throwCaught = false;
+         try {
+            $TThrow->cancel($idThrow, $OnGuardThrow);
+         }
+         catch (RuntimeException $Ex) {
+            $throwCaught = $Ex->getMessage() === 'CANCEL_MONO_DTOR';
+         }
+         $asyncFalseCatchOk = $throwCaught && $throwGuards === 2 && gc_enabled() === true;
+
+         // M7 (TP-R12-5 #2) + M4 (CONC-4): FIFO-40 & OOO-40 cancel under pcntl_async_signals(true)
+         $TAsync = new Timers;
+         $asyncGuards = 0;
+         $OnGuardAsync = static function () use (&$asyncGuards): void {
+            $asyncGuards++;
+         };
+         pcntl_async_signals(true);
+         try {
+            $aBase = (int) hrtime(true) + 10_000_000_000;
+            $aIds = [];
+            for ($k = 0; $k < 40; $k++) {
+               $aIds[$k] = $TAsync->defer($aBase + ($k * 1_000_000_000), static function (): void {});
+            }
+            $TAsync->cancel($aIds[0], $OnGuardAsync);
+            $aFifoMono = $TAsync->monotonic;
+            $aOooId = $TAsync->defer($aBase - 5_000_000_000, static function (): void {});
+            $TAsync->cancel($aOooId, $OnGuardAsync);
+            $aOooMono = $TAsync->monotonic;
+            // Wall-clock cancel under pcntl_async_signals(true) also runs Guard::mask + $OnGuard
+            $aWallId = $TAsync->defer(microtime(true) + 30.0, static function (): void {});
+            $TAsync->cancel($aWallId, $OnGuardAsync);
+            $TAsync->clear();
+         }
+         finally {
+            pcntl_async_signals(false);
+         }
+         $asyncCancelOk = $aFifoMono === $aBase + 1_000_000_000
+            && $aOooMono === 0
+            && $asyncGuards >= 6
+            && gc_enabled() === true;
+
+         // M7 (TP-R12-5 #3): fresh FIFO fire() updates $monotonic to $t2 inside callback AND after stop
+         $TFifoFire = new Timers;
+         $t1Fire = (int) hrtime(true) + 5_000_000;
+         $t2Fire = (int) hrtime(true) + 60_000_000_000;
+         $mInFifoFire = -1;
+         $TFifoFire->defer($t1Fire, static function () use ($TFifoFire, &$mInFifoFire): void {
+            $mInFifoFire = $TFifoFire->monotonic;
+         });
+         $TFifoFire->defer($t2Fire, static function (): void {});
+         usleep(8_000);
+         $TFifoFire->tick(Running: static fn (): bool => false);
+         $mAfterFifoFire = $TFifoFire->monotonic;
+         $TFifoFire->clear();
+         $fifoFireOk = $mInFifoFire === $t2Fire && $mAfterFifoFire === $t2Fire;
+
+         // M7 (TP-R12-5 #4): ordered bound() returns (0.0, 0.1] alongside a +60s wall-clock timer
+         $TBound = new Timers;
+         $TBound->defer(microtime(true) + 60.0, static function (): void {});
+         $TBound->defer((int) hrtime(true) + 50_000_000, static function (): void {});
+         $boundVal = $TBound->bound();
+         $TBound->clear();
+         $orderedBoundOk = $boundVal !== null && $boundVal > 0.0 && $boundVal <= 0.1;
+
+         // M7 (TP-R12-5 #5): fresh defer(0) -> defer(+60s) -> defer(-1) -> cancel($id0) keeps $monotonic === 0
+         $TZeroOrder = new Timers;
+         $zId0 = $TZeroOrder->defer(0, static function (): void {});
+         $TZeroOrder->defer((int) hrtime(true) + 60_000_000_000, static function (): void {});
+         $TZeroOrder->defer(-1, static function (): void {});
+         $TZeroOrder->cancel($zId0);
+         $mZeroOrder = $TZeroOrder->monotonic;
+         $TZeroOrder->clear();
+         $zeroOrderOk = $mZeroOrder === 0;
+
+         // M7 (TP-R12-5 #6): fire() outer finally drops $Timer and invokes $OnGuard even if $OnGuard throws in Guard::discard()
+         $TFireFin = new Timers;
+         $fireFinDtor = false;
+         $fireFinGuardCalls = 0;
+         $FireFinObj = new class($fireFinDtor) {
+            private bool $ran;
+            public function __construct (bool &$ran) { $this->ran = &$ran; }
+            public function __destruct () { $this->ran = true; }
+         };
+         $TFireFin->defer((int) hrtime(true) - 1_000, static function () use ($FireFinObj): void {
+            $_ = $FireFinObj;
+            throw new RuntimeException('FIRE_CB_ERR');
+         });
+         unset($FireFinObj);
+         $fireFinCaught = false;
+         try {
+            $TFireFin->tick(
+               OnGuard: static function () use (&$fireFinGuardCalls): void {
+                  $fireFinGuardCalls++;
+                  if ($fireFinGuardCalls === 1) {
+                     throw new RuntimeException('GUARD_ERR');
+                  }
+               }
+            );
+         }
+         catch (RuntimeException $Ex) {
+            $fireFinCaught = $Ex->getMessage() === 'GUARD_ERR';
+         }
+         $fireOuterFinallyOk = $fireFinCaught && $fireFinDtor === true && $fireFinGuardCalls >= 2;
+
+         // M8 (PERF-1): self-healing $monotonicOrdered recovery after lone short timer cancels + bound()
+         $THeal = new Timers;
+         $healBase = (int) hrtime(true) + 30_000_000_000;
+         $healIds = [];
+         for ($k = 0; $k < 40; $k++) {
+            $healIds[$k] = $THeal->defer($healBase + ($k * 1_000_000_000), static function (): void {});
+         }
+         $shortLinger = $THeal->defer((int) hrtime(true) + 2_000_000_000, static function (): void {});
+         $THeal->cancel($shortLinger);
+         $THeal->bound();
+         $THeal->cancel($healIds[0]);
+         $healMono = $THeal->monotonic;
+         $THeal->clear();
+         $selfHealOk = $healMono === $healBase + 1_000_000_000;
+
+         yield assert(
+            assertion: $m0 === 0
+               && $mRepOnly > 0 && $mRepOnly === $nRepOnly
+               && $mWithEarly === $earlyNs && $nWithEarly === 0
+               && $mWithLate === $earlyNs
+               && $monoTickWait !== null && $monoTickWait > 0.0 && $monoTickWait <= 1.5
+               && $mAfterCancelEarly === $mRepOnly && $nAfterCancelEarly === 0
+               && $mWithStaleRepTop === 0
+               && $mAfterCancelRep === $lateNs
+               && $mWithWall === 0
+               && $mAfterCancelWall === $lateNs
+               && $dueMonoFired === true && $mInDueCb === 0 && $mAfterDueStop === 0 && $mAfterDueFire === $lateNs
+               && $mWithZero === 0 && $mAfterZeroPlusPos === 0
+               && $mAfterCancelZero === $lateNs
+               && $mAfterCancelLast === 0 && $mAfterFresh === $freshNs
+               && $mFifo40AfterCancel0 === $fifoBase + 1_000_000_000
+               && $mOooBeforeCancel === $fifoBase - 5_000_000_000
+               && $mOoo40AfterCancelMin === 0
+               && $monoInMonoDtor === 0 && $tickInMonoDtor === null
+               && $monoInClearDtor === 0
+               && $mAfterClear === 0
+               && $itemUnsetOk
+               && $clearOooOk
+               && $fiberExitGuardOk
+               && $asyncFalseCatchOk
+               && $asyncCancelOk
+               && $fifoFireOk
+               && $orderedBoundOk
+               && $zeroOrderOk
+               && $fireOuterFinallyOk
+               && $selfHealOk,
+            description: 'Timers::$monotonic tracks min(repeater, monotonic one-shot) across defer/cancel/fire/wall/zero/stale-top/FIFO-40/OOO-40/clear/async/FiberExit/self-heal while $next stays repeater-only — observed: '
+               . json_encode([$m0, $mRepOnly, $nRepOnly, $mWithEarly, $nWithEarly, $mWithLate, $monoTickWait, $mAfterCancelEarly, $nAfterCancelEarly, $mWithStaleRepTop, $mAfterCancelRep, $mWithWall, $mAfterCancelWall, $dueMonoFired, $mInDueCb, $mAfterDueStop, $mAfterDueFire, $mWithZero, $mAfterZeroPlusPos, $mAfterCancelZero, $mAfterCancelLast, $mAfterFresh, $mFifo40AfterCancel0 === $fifoBase + 1_000_000_000, $mOooBeforeCancel === $fifoBase - 5_000_000_000, $mOoo40AfterCancelMin, $monoInMonoDtor, $tickInMonoDtor, $monoInClearDtor, $mAfterClear, $itemUnsetOk, $clearOooOk, $fiberExitGuardOk, $asyncFalseCatchOk, $asyncCancelOk, $fifoFireOk, $orderedBoundOk, $zeroOrderOk, $fireOuterFinallyOk, $selfHealOk])
+         );
       }
       finally {
          pcntl_async_signals($prevAsync);

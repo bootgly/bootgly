@@ -209,7 +209,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    //   bytes. Invariant: the gather is only appended to while the ordered
    //   writer is idle, and it is empty whenever control returns to the
    //   reactor — the end of the read writes it.
-   private bool $gathering = false;
+   public private(set) bool $gathering = false;
    #[Secret]
    private string $gathered = '';
    private int $gatheredNS = 0;
@@ -765,11 +765,14 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       //   are resolved here instead of pinning `$this->Decoder`, preserving
       //   `$Connection->Decoder === null` for H-HSC-16 Tier 2(c)/Tier 3
       //   reclamation until a stateful decoder takes over.
-      $Decoder = $this->Decoder ?? (
-         Server::$Decoders !== []
-            ? (Server::$Decoders[$this->Connection->listener] ?? Server::$Decoder)
-            : Server::$Decoder
-      );
+      $hadDecoder = $this->Decoder !== null;
+      $Decoder = $hadDecoder
+         ? $this->Decoder
+         : (
+            Server::$Decoders !== []
+               ? (Server::$Decoders[$this->Connection->listener] ?? Server::$Decoder)
+               : Server::$Decoder
+         );
       if ($Decoder !== null) { // @ Decode Application Data if exists
          $state = $Decoder->decode($this, $input, $inputLength);
       }
@@ -828,12 +831,124 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             else {
                $this->linger();
             }
+
+            return true;
+         }
+
+         // ? Full transport read (`>= 16 KiB`, covering both 64 KiB TCP reads and
+         //   16 KiB TLS records) on a fresh entry decoder (`$hadDecoder === false`):
+         //   if `decode()` just installed a non-idle HTTP/1.1 body decoder, run one
+         //   bounded non-blocking follow-up read (`<= 64 KiB`) so oversized body /
+         //   multipart floods reject on Wave 1 instead of retaining 64 KiB buffers
+         //   across two event-loop waves (H-HSC-35).
+         if (
+            $received >= 16_384
+            && $hadDecoder === false
+            && $length === null
+            && $timeout === null
+            && $this->ReclaimableDecoder !== null
+            && is_resource($Socket)
+         ) {
+            return $this->follow($Socket);
          }
 
          return true;
       }
 
       return $this->settle($input, $inputLength, $Decoder, $state);
+   }
+   /**
+    * Perform one bounded non-blocking follow-up read (`<= READ`) immediately
+    * after a full read installed an active HTTP/1.1 body decoder, allowing
+    * oversized bodies/multipart floods already buffered in the kernel receive
+    * queue to settle or reject on the first event-loop wave (H-HSC-35).
+    *
+    * @param resource $Socket
+    */
+   private function follow (&$Socket): bool
+   {
+      if (
+         $this->Decoder === null
+         || $this->Decoder !== $this->ReclaimableDecoder
+         || $this->reclaimIdle
+         || $this->Decoder instanceof Resuming
+         || $this->carry !== ''
+         || $this->closeAfterDrain
+         || $this->idle === false
+      ) {
+         return true;
+      }
+
+      $this->carried = false;
+      try {
+         $extra = @fread($Socket, self::READ); // @phpstan-ignore-line
+      }
+      catch (Throwable) {
+         $extra = false;
+      }
+      if ($extra === false || $extra === '') {
+         if ($this->Connection->status <= Connections::STATUS_ESTABLISHED) {
+            $this->fail($Socket, 'read');
+         }
+
+         return true;
+      }
+
+      $extraLength = strlen($extra);
+      $this->readCount++;
+      $this->readBytes += $extraLength;
+
+      if (Connections::$stats) {
+         Connections::$reads++;
+         Connections::$read += $extraLength;
+         Connections::$received += $extraLength;
+      }
+
+      $this->rejected = false;
+      $Decoder = $this->Decoder;
+      if ($Decoder === null || $this->Connection->status > Connections::STATUS_ESTABLISHED) { // @phpstan-ignore identical.alwaysFalse (re-entrant stream_read() may clear Decoder)
+         return true;
+      }
+      $state = $Decoder->decode($this, $extra, $extraLength);
+
+      if ($state === States::Complete) {
+         if ($this->carryStarted !== 0) {
+            $this->carryStarted = 0;
+            $this->carryDeadline = 0;
+            self::drop($this->Connection, false);
+         }
+         if ($this->Decoder !== $this->ReclaimableDecoder) {
+            $this->ReclaimableDecoder = null;
+            $this->reclaimIdle = false;
+         }
+         if ($this->consumed > 0 && $this->consumed < $extraLength) {
+            return $this->relay($Socket, $extra, $extraLength);
+         }
+         if ($this->OffsetDecoder !== null) { // @phpstan-ignore notIdentical.alwaysFalse
+            $this->OffsetDecoder = null;
+         }
+         if (
+            $this->write($Socket) === false // @phpstan-ignore deadCode.unreachable
+            || $this->Connection->status > Connections::STATUS_ESTABLISHED
+            || $this->lingering > 0 // @phpstan-ignore greater.alwaysFalse
+            || $this->rejected // @phpstan-ignore booleanOr.rightAlwaysFalse
+         ) {
+            return true;
+         }
+         if ($this->closeAfterWrite) {
+            $this->closeAfterWrite = false;
+            if ($this->pendingBuffer !== '') {
+               $this->closeAfterDrain = true;
+            }
+            else {
+               $this->linger();
+            }
+         }
+
+         return true;
+      }
+
+      return $this->settle($extra, $extraLength, $Decoder, $state);
    }
    /**
     * Run the top-level decode + dispatch sequence for a nested re-entrant
@@ -844,11 +959,14 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    private function ingest (&$Socket, string &$input, int $inputLength): bool
    {
       $state = States::Complete;
-      $Decoder = $this->Decoder ?? (
-         Server::$Decoders !== []
-            ? (Server::$Decoders[$this->Connection->listener] ?? Server::$Decoder)
-            : Server::$Decoder
-      );
+      $hadDecoder = $this->Decoder !== null;
+      $Decoder = $hadDecoder
+         ? $this->Decoder
+         : (
+            Server::$Decoders !== []
+               ? (Server::$Decoders[$this->Connection->listener] ?? Server::$Decoder)
+               : Server::$Decoder
+         );
       if ($Decoder !== null) {
          $state = $Decoder->decode($this, $input, $inputLength);
       }
@@ -929,6 +1047,10 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
       // @ Consume test handler on reject (decoder rejected, encoder never ran)
       else if ($state === States::Rejected) {
+         if ($this->ReclaimableDecoder !== null && $this->Decoder !== $this->ReclaimableDecoder) {
+            $this->ReclaimableDecoder = null;
+            $this->reclaimIdle = false;
+         }
          if ($this->carryStarted !== 0 || $this->carryDeadline !== 0) {
             $this->carryStarted = 0;
             $this->carryDeadline = 0;

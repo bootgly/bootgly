@@ -1457,11 +1457,36 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                break;
             }
 
-            // @ Timers & timed Fiber deadlines (O(1) zero-call bypass when empty or idle repeater)
+            // @ Timers & timed Fiber deadlines (O(1) zero-call bypass when neither is due)
             if ($Timers->pending !== 0 || $Fibers->timed) {
-               $wait = ($Fibers->timed === false && $Timers->next > 0 && ($nowNs = (int) hrtime(true)) < $Timers->next)
-                  ? ($Timers->next - $nowNs) / 1_000_000_000
-                  : $this->tick();
+               $timerWait = null;
+               $timerDue = false;
+               if ($Timers->pending !== 0) {
+                  if ($Timers->monotonic > 0 && ($nowNs = (int) hrtime(true)) < $Timers->monotonic) {
+                     $timerWait = ($Timers->monotonic - $nowNs) / 1_000_000_000;
+                  }
+                  else {
+                     $timerDue = true;
+                  }
+               }
+               if (
+                  $timerDue === false
+                  && (
+                     $Fibers->timed === false
+                     || ($Fibers->nextDeadline > 0.0 && ($nowWall = microtime(true)) < $Fibers->nextDeadline)
+                  )
+               ) {
+                  if ($Fibers->timed) {
+                     $fiberWait = $Fibers->nextDeadline - $nowWall;
+                     $wait = ($timerWait === null || $fiberWait < $timerWait) ? $fiberWait : $timerWait;
+                  }
+                  else {
+                     $wait = $timerWait;
+                  }
+               }
+               else {
+                  $wait = $this->tick();
+               }
             }
             else {
                $wait = null;
@@ -1486,9 +1511,34 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   break;
                }
                if ($Timers->pending !== 0 || $Fibers->timed) {
-                  $wait = ($Fibers->timed === false && $Timers->next > 0 && ($nowNs = (int) hrtime(true)) < $Timers->next)
-                     ? ($Timers->next - $nowNs) / 1_000_000_000
-                     : $this->tick();
+                  $timerWait = null;
+                  $timerDue = false;
+                  if ($Timers->pending !== 0) {
+                     if ($Timers->monotonic > 0 && ($nowNs = (int) hrtime(true)) < $Timers->monotonic) {
+                        $timerWait = ($Timers->monotonic - $nowNs) / 1_000_000_000;
+                     }
+                     else {
+                        $timerDue = true;
+                     }
+                  }
+                  if (
+                     $timerDue === false
+                     && (
+                        $Fibers->timed === false
+                        || ($Fibers->nextDeadline > 0.0 && ($nowWall = microtime(true)) < $Fibers->nextDeadline)
+                     )
+                  ) {
+                     if ($Fibers->timed) {
+                        $fiberWait = $Fibers->nextDeadline - $nowWall;
+                        $wait = ($timerWait === null || $fiberWait < $timerWait) ? $fiberWait : $timerWait;
+                     }
+                     else {
+                        $wait = $timerWait;
+                     }
+                  }
+                  else {
+                     $wait = $this->tick();
+                  }
                }
                else {
                   $wait = null;
@@ -1509,9 +1559,34 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   break;
                }
                if (($unwound || $this->State->mutations !== $reapMutations) && ($Timers->pending !== 0 || $Fibers->timed)) {
-                  $wait = ($Fibers->timed === false && $Timers->next > 0 && ($nowNs = (int) hrtime(true)) < $Timers->next)
-                     ? ($Timers->next - $nowNs) / 1_000_000_000
-                     : $this->tick();
+                  $timerWait = null;
+                  $timerDue = false;
+                  if ($Timers->pending !== 0) {
+                     if ($Timers->monotonic > 0 && ($nowNs = (int) hrtime(true)) < $Timers->monotonic) {
+                        $timerWait = ($Timers->monotonic - $nowNs) / 1_000_000_000;
+                     }
+                     else {
+                        $timerDue = true;
+                     }
+                  }
+                  if (
+                     $timerDue === false
+                     && (
+                        $Fibers->timed === false
+                        || ($Fibers->nextDeadline > 0.0 && ($nowWall = microtime(true)) < $Fibers->nextDeadline)
+                     )
+                  ) {
+                     if ($Fibers->timed) {
+                        $fiberWait = $Fibers->nextDeadline - $nowWall;
+                        $wait = ($timerWait === null || $fiberWait < $timerWait) ? $fiberWait : $timerWait;
+                     }
+                     else {
+                        $wait = $timerWait;
+                     }
+                  }
+                  else {
+                     $wait = $this->tick();
+                  }
                   if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
                      break;
                   }
@@ -1529,9 +1604,34 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                      break;
                   }
                   if ($Timers->pending !== 0 || $Fibers->timed) {
-                     $wait = ($Fibers->timed === false && $Timers->next > 0 && ($nowNs = (int) hrtime(true)) < $Timers->next)
-                        ? ($Timers->next - $nowNs) / 1_000_000_000
-                        : $this->tick();
+                     $timerWait = null;
+                     $timerDue = false;
+                     if ($Timers->pending !== 0) {
+                        if ($Timers->monotonic > 0 && ($nowNs = (int) hrtime(true)) < $Timers->monotonic) {
+                           $timerWait = ($Timers->monotonic - $nowNs) / 1_000_000_000;
+                        }
+                        else {
+                           $timerDue = true;
+                        }
+                     }
+                     if (
+                        $timerDue === false
+                        && (
+                           $Fibers->timed === false
+                           || ($Fibers->nextDeadline > 0.0 && ($nowWall = microtime(true)) < $Fibers->nextDeadline)
+                        )
+                     ) {
+                        if ($Fibers->timed) {
+                           $fiberWait = $Fibers->nextDeadline - $nowWall;
+                           $wait = ($timerWait === null || $fiberWait < $timerWait) ? $fiberWait : $timerWait;
+                        }
+                        else {
+                           $wait = $timerWait;
+                        }
+                     }
+                     else {
+                        $wait = $this->tick();
+                     }
                   }
                   else {
                      $wait = null;
@@ -1543,9 +1643,34 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   break;
                }
                if ($Timers->pending !== 0 || $Fibers->timed) {
-                  $wait = ($Fibers->timed === false && $Timers->next > 0 && ($nowNs = (int) hrtime(true)) < $Timers->next)
-                     ? ($Timers->next - $nowNs) / 1_000_000_000
-                     : $this->tick();
+                  $timerWait = null;
+                  $timerDue = false;
+                  if ($Timers->pending !== 0) {
+                     if ($Timers->monotonic > 0 && ($nowNs = (int) hrtime(true)) < $Timers->monotonic) {
+                        $timerWait = ($Timers->monotonic - $nowNs) / 1_000_000_000;
+                     }
+                     else {
+                        $timerDue = true;
+                     }
+                  }
+                  if (
+                     $timerDue === false
+                     && (
+                        $Fibers->timed === false
+                        || ($Fibers->nextDeadline > 0.0 && ($nowWall = microtime(true)) < $Fibers->nextDeadline)
+                     )
+                  ) {
+                     if ($Fibers->timed) {
+                        $fiberWait = $Fibers->nextDeadline - $nowWall;
+                        $wait = ($timerWait === null || $fiberWait < $timerWait) ? $fiberWait : $timerWait;
+                     }
+                     else {
+                        $wait = $timerWait;
+                     }
+                  }
+                  else {
+                     $wait = $this->tick();
+                  }
                }
                else {
                   $wait = null;
@@ -1751,8 +1876,8 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
 
             if ($Ready === []) {
                if (
-                  ($Timers->pending !== 0 || $Fibers->timed)
-                  && ($Fibers->timed || $Timers->next <= 0 || (int) hrtime(true) >= $Timers->next)
+                  ($Timers->pending !== 0 && ($Timers->monotonic <= 0 || (int) hrtime(true) >= $Timers->monotonic))
+                  || ($Fibers->timed && ($Fibers->nextDeadline <= 0.0 || microtime(true) >= $Fibers->nextDeadline))
                ) {
                   $this->tick();
                }
@@ -2108,59 +2233,66 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          $this->finished = microtime(true);
       }
       catch (Throwable $Throwable) {
-         $this->slicing = false;
-         $this->freshPending = [];
-         $this->fresh = [];
-         if ($collectGc) {
-            $collectGc = false;
-            gc_enable();
-         }
-         $Kernel->guard();
-         $DrainFirst = null;
-         if ($Watcher !== null) {
-            try {
-               $Watcher = null;
-            }
-            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
-               Guard::discard($Dtor, $OnGuard);
+         try {
+            $this->slicing = false;
+            $this->freshPending = [];
+            $this->fresh = [];
+            if ($collectGc) {
+               $collectGc = false;
+               gc_enable();
             }
             $Kernel->guard();
-         }
-         if ($Package !== null) {
-            try {
-               $Package = null;
+            $DrainFirst = null;
+            if ($Watcher !== null) {
+               try {
+                  $Watcher = null;
+               }
+               catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                  Guard::discard($Dtor, $OnGuard);
+               }
+               $Kernel->guard();
             }
-            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
-               Guard::discard($Dtor, $OnGuard);
+            if ($Package !== null) {
+               try {
+                  $Package = null;
+               }
+               catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                  Guard::discard($Dtor, $OnGuard);
+               }
+               $Kernel->guard();
             }
-            $Kernel->guard();
-         }
-         if ($Socket !== null) {
-            try {
-               $Socket = null;
+            if ($Socket !== null) {
+               try {
+                  $Socket = null;
+               }
+               catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                  Guard::discard($Dtor, $OnGuard);
+               }
+               $Kernel->guard();
             }
-            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
-               Guard::discard($Dtor, $OnGuard);
+            if (is_array($Ready) && $Ready !== []) {
+               Guard::drain($Ready, $DrainFirst, $OnGuard);
             }
-            $Kernel->guard();
+            if ($ReadyListeners !== []) {
+               Guard::drain($ReadyListeners, $DrainFirst, $OnGuard);
+            }
+            $remaining = [];
+            if ($read !== []) {
+               Guard::drain($read, $DrainFirst, $OnGuard);
+            }
+            if ($write !== []) {
+               Guard::drain($write, $DrainFirst, $OnGuard);
+            }
+            if ($DrainFirst !== null) {
+               Guard::discard($DrainFirst, $OnGuard);
+            }
+            $this->Kernel->guard();
          }
-         if (is_array($Ready) && $Ready !== []) {
-            Guard::drain($Ready, $DrainFirst, $OnGuard);
+         finally {
+            $this->entered = false;
+            $this->State->entered = false;
+            $this->finished = microtime(true);
          }
-         if ($ReadyListeners !== []) {
-            Guard::drain($ReadyListeners, $DrainFirst, $OnGuard);
-         }
-         $remaining = [];
-         if ($read !== []) {
-            Guard::drain($read, $DrainFirst, $OnGuard);
-         }
-         if ($write !== []) {
-            Guard::drain($write, $DrainFirst, $OnGuard);
-         }
-         if ($DrainFirst !== null) {
-            Guard::discard($DrainFirst, $OnGuard);
-         }
-         $this->Kernel->guard();
          throw $Throwable;
       }
    }
@@ -2173,7 +2305,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
    public function schedule (Fiber $Fiber, mixed $value = null, int $flag = self::SCHEDULE_READ): bool
    {
       try {
-         return $this->Fibers->schedule(
+         $result = $this->Fibers->schedule(
             $Fiber,
             $value,
             $flag,
@@ -2184,11 +2316,19 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
             $this->writing,
          );
       }
-      finally {
+      catch (Throwable $Throwable) {
          while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
             $this->Kernel->guard();
          }
+
+         throw $Throwable;
       }
+
+      while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+         $this->Kernel->guard();
+      }
+
+      return $result;
    }
 
    /**
@@ -2347,56 +2487,77 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
     */
    private function tick (): null|float
    {
-      $wait = $this->Timers->tick($this->OnRunning, $this->OnGuard);
-      while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
-         $this->Kernel->guard();
+      $Timers = $this->Timers;
+      if ($Timers->pending !== 0) {
+         if ($Timers->monotonic > 0 && ($nowNs = (int) hrtime(true)) < $Timers->monotonic) {
+            $wait = ($Timers->monotonic - $nowNs) / 1_000_000_000;
+         }
+         else {
+            $wait = $Timers->tick($this->OnRunning, $this->OnGuard);
+            while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               $this->Kernel->guard();
+            }
+            if ($this->loop === false) {
+               return null;
+            }
+         }
       }
-      if ($this->loop === false) {
-         return null;
+      else {
+         $wait = null;
       }
 
-      if ($this->Fibers->timed) {
-         $expired = $this->Fibers->expire(
-            microtime(true),
-            $wait,
-            $this->reads,
-            $this->writes,
-            $this->connecting,
-            $this->reading,
-            $this->writing,
-         );
-         while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
-            $this->Kernel->guard();
+      $Fibers = $this->Fibers;
+      if ($Fibers->timed) {
+         $nowWall = microtime(true);
+         if ($Fibers->nextDeadline > 0.0 && $nowWall < $Fibers->nextDeadline) {
+            $fiberWait = $Fibers->nextDeadline - $nowWall;
+            if ($wait === null || $fiberWait < $wait) {
+               $wait = $fiberWait;
+            }
          }
-         if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
-            return null;
-         }
-         if ($expired && $this->Timers->pending !== 0) {
-            $timerWait = $this->Timers->bound();
+         else {
+            $expired = $Fibers->expire(
+               $nowWall,
+               $wait,
+               $this->reads,
+               $this->writes,
+               $this->connecting,
+               $this->reading,
+               $this->writing,
+            );
             while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                $this->Kernel->guard();
             }
             if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
                return null;
             }
-            if ($timerWait !== null && $timerWait <= 0.0) {
-               $timerWait = $this->Timers->tick($this->OnRunning, $this->OnGuard);
+            if ($expired && $Timers->pending !== 0) {
+               $timerWait = $Timers->bound();
                while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                   $this->Kernel->guard();
                }
                if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
                   return null;
                }
-               $wait = $this->Fibers->bound(microtime(true));
-               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
-                  $this->Kernel->guard();
+               if ($timerWait !== null && $timerWait <= 0.0) {
+                  $timerWait = $Timers->tick($this->OnRunning, $this->OnGuard);
+                  while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                     $this->Kernel->guard();
+                  }
+                  if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                     return null;
+                  }
+                  $wait = $Fibers->bound(microtime(true));
+                  while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                     $this->Kernel->guard();
+                  }
+                  if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                     return null;
+                  }
                }
-               if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
-                  return null;
+               if ($timerWait !== null && ($wait === null || $timerWait < $wait)) {
+                  $wait = $timerWait;
                }
-            }
-            if ($timerWait !== null && ($wait === null || $timerWait < $wait)) {
-               $wait = $timerWait;
             }
          }
       }
@@ -3312,8 +3473,8 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
       try {
          // 1. Keep 1s supervision sweep and deadline timers accurate mid-wave
          if (
-            ($this->Timers->pending !== 0 || $this->Fibers->timed)
-            && ($this->Fibers->timed || $this->Timers->next <= 0 || (int) hrtime(true) >= $this->Timers->next)
+            ($this->Timers->pending !== 0 && ($this->Timers->monotonic <= 0 || (int) hrtime(true) >= $this->Timers->monotonic))
+            || ($this->Fibers->timed && ($this->Fibers->nextDeadline <= 0.0 || microtime(true) >= $this->Fibers->nextDeadline))
          ) {
             $this->tick();
             while ($Kernel->open && $Kernel->pid !== getmypid()) {

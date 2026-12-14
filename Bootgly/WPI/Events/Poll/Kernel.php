@@ -255,8 +255,16 @@ final class Kernel
     * extra post-return `getmypid()` fork-guard.
     *
     * @param int $entryPid Optional out-parameter capturing this process's PID.
+    * @param bool $oppositeSet Whether the opposite direction (`WRITE` for `READ`,
+    *    or `READ` for `WRITE`) is also registered for `$id`, used to clear
+    *    `$dirty[$id]` when the kernel mask already matches the full target mask.
     */
-   public function confirm (int $id, int $flag, int &$entryPid = 0): bool
+   public function confirm (
+      int $id,
+      int $flag,
+      int &$entryPid = 0,
+      bool $oppositeSet = false,
+   ): bool
    {
       if (
          $flag !== Events::EVENT_CONNECT
@@ -283,7 +291,11 @@ final class Kernel
       }
 
       $mask = $flag === Events::EVENT_WRITE ? 2 : 1;
-      if ((($this->masks[$id] ?? 0) & $mask) === 0) {
+      $target = $mask | ($oppositeSet ? ($mask === 1 ? 2 : 1) : 0);
+      if (($this->masks[$id] ?? 0) === $target) {
+         unset($this->dirty[$id]);
+      }
+      else {
          $this->dirty[$id] = true;
       }
 
@@ -1367,6 +1379,7 @@ final class Kernel
          $retry = [];
          $pass = 0;
          $verified = true;
+         $handoff = false;
          $mutations = $this->State->mutations;
          $Watcher = null;
          $gc = false;
@@ -1415,6 +1428,11 @@ final class Kernel
                      $verified = true;
                   }
                   else if ($this->Context === null) {
+                     if ($gc) {
+                        $gc = false;
+                        gc_enable();
+                     }
+
                      return;
                   }
                   if ($gc === false) {
@@ -1448,6 +1466,15 @@ final class Kernel
                      }
                      if ($this->Context === null) { // @phpstan-ignore identical.alwaysFalse (stream_close() may destroy Context)
                         return;
+                     }
+                     if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse (stream_close() may enable async signals)
+                        $this->dirty += $dirty;
+                        if ($retry !== []) {
+                           $this->dirty += $retry;
+                        }
+                        $handoff = true;
+
+                        break 2;
                      }
                      $verified = true;
 
@@ -1487,6 +1514,15 @@ final class Kernel
                         if ($this->Context === null) {
                            return;
                         }
+                        if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse (stream_close() may enable async signals)
+                           $this->dirty += $dirty;
+                           if ($retry !== []) {
+                              $this->dirty += $retry;
+                           }
+                           $handoff = true;
+
+                           break 2;
+                        }
                         $verified = true;
 
                         continue;
@@ -1496,6 +1532,11 @@ final class Kernel
                      //   zero userland hooks and zero GC root push, keeping $verified === true
                      $this->Watchers[$id]->modifyEvents($this->Interests[$mask]);
                      if ($this->Context === null) {
+                        if ($gc) {
+                           $gc = false;
+                           gc_enable();
+                        }
+
                         return;
                      }
                      if (isSet($this->Watchers[$id])) {
@@ -1592,12 +1633,21 @@ final class Kernel
                            $this->abandon();
                         }
                      }
+                     if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse (stream_close() may enable async signals)
+                        $this->dirty += $dirty;
+                        if ($retry !== []) {
+                           $this->dirty += $retry;
+                        }
+                        $handoff = true;
+
+                        break 2;
+                     }
                   }
                }
                $pass++;
             }
          }
-         finally {
+         catch (Throwable $Throwable) {
             if ($gc) {
                $gc = false;
                gc_enable();
@@ -1618,17 +1668,28 @@ final class Kernel
                   }
                }
             }
+            while ($this->open && $this->pid !== getmypid()) {
+               $this->abandon();
+            }
+
+            throw $Throwable;
+         }
+         if ($gc) {
+            $gc = false;
+            gc_enable();
          }
          if ($verified === false) {
             while ($this->open && $this->pid !== getmypid()) {
                $this->abandon();
             }
          }
-         if ($retry !== [] && $this->open) {
-            $this->dirty += $retry;
-         }
+         if ($handoff === false) { // @phpstan-ignore identical.alwaysTrue (handoff set when async signals enabled mid-flush)
+            if ($retry !== [] && $this->open) {
+               $this->dirty += $retry;
+            }
 
-         return;
+            return;
+         }
       }
 
       $async = false;

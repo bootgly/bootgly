@@ -3086,6 +3086,30 @@ class Response extends Server\Response
                   Exchange $Finished,
                   null|int $code,
                ) use ($Event, $Package, $Hold, $close): void {
+                  // ? Fast path: answered non-closing HTTP/1.1 request with no
+                  //   pipelined tail carried behind it. The response writes
+                  //   synchronously before control returns to the reactor, so
+                  //   releasing `$Hold` immediately avoids arming a per-request
+                  //   zero-delay timer and extra wakeup while preserving exact
+                  //   RFC 9112 §9.3.2 ordering.
+                  if (
+                     $code !== null
+                     && $close === false
+                     && $Package->Decoder === $Hold
+                     && $Package->carry === ''
+                     && $Package->gathering === false
+                     && $Package->rejected === false
+                     && $Package->closeAfterWrite === false
+                     && $Package->closeAfterDrain === false
+                     && is_resource($Package->Connection->Socket)
+                     && $Package->Connection->status <= Connections::STATUS_ESTABLISHED
+                     && $Package->Connection->lingering === 0
+                  ) {
+                     $Package->Decoder = null;
+
+                     return;
+                  }
+
                   // ! Observers run before the parked response is written:
                   //   release the hold on the next tick, behind it
                   $Event->defer((int) hrtime(true), static function () use (
