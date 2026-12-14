@@ -20,12 +20,16 @@ use const STREAM_SERVER_LISTEN;
 use const STREAM_SOCK_STREAM;
 use function array_key_first;
 use function array_key_last;
+use function array_keys;
+use function array_sum;
 use function class_exists;
 use function count;
 use function fclose;
+use function fopen;
 use function fread;
 use function fwrite;
 use function getenv;
+use function getmypid;
 use function hrtime;
 use function implode;
 use function ini_get;
@@ -33,6 +37,7 @@ use function ini_set;
 use function is_resource;
 use function json_encode;
 use function microtime;
+use function pcntl_async_signals;
 use function stream_context_create;
 use function stream_set_blocking;
 use function stream_socket_accept;
@@ -40,6 +45,8 @@ use function stream_socket_client;
 use function stream_socket_get_name;
 use function stream_socket_pair;
 use function stream_socket_server;
+use function stream_wrapper_register;
+use function stream_wrapper_unregister;
 use function usleep;
 use Closure;
 use Fiber;
@@ -61,18 +68,24 @@ use Io\Poll\Context;
 
 /**
  * H-HSC-38 — `Poll::loop()` wave fairness & contracts:
- * (1) Fast (> 256) multi-listener wave dispatches listeners before client reads
- *     and accrues `$overloadNS === 0` (verified BEFORE `destroy()`);
- * (2) Slow (> 256) wave interleaves mid-wave timers, unread probe survival
- *     across a 64-connect sibling burst (`FRESH_CAP = 128 > 64`), multi-flight
- *     `FRESH_BUDGET = 3` dispatch, `del()` removal & `$wasRead === false` guard
- *     in `$fresh`, mid-wave deleted-socket skipping (index `< 96`), and
+ * (1) Fast (> 512) multi-listener wave dispatches listeners before client reads
+ *     and accrues `$overloadNS === 0` (verified BEFORE `destroy()`); exact 512
+ *     vs 513 `SLICE_BATCH` boundary; slow `<= 512` waves hand off to `slice()`
+ *     past `SLICE_NS` (15 ms), keeping `$overloadNS === 0` under `OVERLOAD_GRACE_NS`
+ *     (30 ms) and accruing `$overloadNS > 0` past 30 ms;
+ * (2) Slow (> 512) wave interleaves mid-wave timers, unread probe survival
+ *     across 4x44 TCP + 88 UDP sibling bursts (`FRESH_CAP = 256`), multi-flight
+ *     `FRESH_BUDGET = 3` dispatch, `del()` removal (fast + async-signal slow path)
+ *     & `$wasRead === false` guard in `$fresh`, mid-wave deleted-socket skipping,
+ *     normal-exit `$slicing/$fresh/$freshPending` reset BEFORE `destroy()`, and
  *     `$overloadNS > 0` (zeroed by `destroy()`);
- * (3) Single blocking listener hoisted across the FULL 261-entry wave (no
+ * (3) Single blocking listener hoisted across the FULL 521-entry wave (no
  *     `default_socket_timeout` freeze, accepted BEFORE hit #1), `$interleavedListeners`
  *     double-accept skip on Fiber-unscheduled multi-listener `$ReadyListeners`,
- *     mid-wave `destroy()` zeroing `$overloadNS` (proven `> 0` before `destroy()`),
- *     Fiber-awaited listener protection, and Guard destructor isolation.
+ *     Step 4 re-validation, Step 3 `SLICE_NS` bound, `Poll::track()` + `$freshPending`
+ *     `del()` cleanup, mid-wave `destroy()` zeroing `$overloadNS`, Fiber-awaited
+ *     listener protection, and Guard destructor isolation across `interleave()`,
+ *     direct `slice()`, and `accept()` (both `catch` and unpinned normal exit).
  */
 return new Test(
    description: 'H-HSC-38: Poll wave fairness, single/multi-listener hoisting, interleave(), $overloadNS, Fiber & Guard contracts',
@@ -107,9 +120,11 @@ return new Test(
       $RawSocketsProp = new ReflectionProperty(Connection::class, 'RawSockets');
       $savedRawSockets = $RawSocketsProp->getValue(null);
       $FreshProp = new ReflectionProperty(Poll::class, 'fresh');
+      $FreshPendingProp = new ReflectionProperty(Poll::class, 'freshPending');
+      $SlicingProp = new ReflectionProperty(Poll::class, 'slicing');
 
       try {
-         // @@ 1) Fast >256 multi-listener wave: listeners run first, $overloadNS === 0 BEFORE destroy()
+         // @@ 1) Fast >512 multi-listener wave: listeners run first, $overloadNS === 0 BEFORE destroy()
          $L1 = stream_socket_server('tcp://127.0.0.1:0', $e1, $s1, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
          $L2 = stream_socket_server('tcp://127.0.0.1:0', $e2, $s2, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
          stream_set_blocking($L1, false);
@@ -190,13 +205,15 @@ return new Test(
          $Poll1->destroy();
          $flush();
 
-         // Boundary check: exact SLICE_BATCH (512) slow wave MUST stay on unsliced fast path ($overloadNS === 0)!
+         // Boundary check 1a (SEC-4 + OVERLOAD_GRACE_NS + TP-R8-7): 512-socket wave overrunning SLICE_NS (~17 ms > 15 ms, < 30 ms grace)
+         // MUST hand off at exact socket #16 to fire the due 5 ms timer mid-wave while keeping $overloadNS === 0!
          $Conns512 = new class extends Connections {
             public function __construct () {}
          };
          $Poll512 = new Poll($Conns512);
          $Polls[] = $Poll512;
          $hits512 = 0;
+         $timerAt512 = -1;
          $Pkg512 = new class ($hits512, $Poll512) extends Packages {
             // * Data
             private int $hits;
@@ -209,8 +226,9 @@ return new Test(
             public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
             {
                @fread($Socket, 16);
-               if ($this->hits < 20) {
-                  usleep(1_000); // > SLICE_NS (15 ms) total wave time, but count($read) === 512 <= SLICE_BATCH!
+               // Single sleep at hit #15 (1x timer slack, ~17 ms > 15 ms SLICE_NS, safely < 30 ms OVERLOAD_GRACE_NS)
+               if ($this->hits === 15) {
+                  usleep(17_000);
                }
                if (++$this->hits >= 512) {
                   $this->Poll->loop = false;
@@ -227,28 +245,534 @@ return new Test(
             $cleanup[] = $pair[0];
             $Poll512->add($pair[0], Poll::EVENT_READ, $Pkg512);
          }
+         $Poll512->defer(microtime(true) + 0.005, static function () use (&$timerAt512, &$hits512): void {
+            if ($timerAt512 < 0) {
+               $timerAt512 = $hits512;
+            }
+         });
          $Poll512->defer(microtime(true) + 5.0, static function () use ($Poll512): void {
             $Poll512->loop = false;
          });
          $Poll512->loop();
-         $exact512Unsliced = $hits512 === 512 && $Poll512->overloadNS === 0;
+         $moderate512FallbackGraceOk = $hits512 === 512
+            && $timerAt512 === 16
+            && $Poll512->overloadNS === 0
+            && $SlicingProp->getValue($Poll512) === false
+            && $FreshProp->getValue($Poll512) === [];
          $Poll512->destroy();
          $flush();
 
+         // Boundary check 1b (SEC-4 + SEC-3 + SEC-R8-2 + TP-R8-2 + TP-R8-6/CC-R8-3):
+         // (i) 24-client slow wave (16 < 24 < 32) with 2 listeners (1 ready ahead of clients so $consumed=17 != $served=16)
+         //     + pre-handoff del($victim, EVENT_CONNECT) at hit #0 keeping $reading[$vid] intact ->
+         //     MUST fire due timer at EXACT hit 16 (kills deleting preOverran immediate interleave),
+         //     dispatch all 23 live clients ONCE (kills $served vs $consumed slicing), skip unpinned victim (kills late $sliceMutations),
+         //     accept listener once, and accrue $overloadNS > 0!
+         $LSm1 = stream_socket_server('tcp://127.0.0.1:0', $esm1, $ssm1, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
+         $LSm2 = stream_socket_server('tcp://127.0.0.1:0', $esm2, $ssm2, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
+         stream_set_blocking($LSm1, false);
+         stream_set_blocking($LSm2, false);
+         $cleanup[] = $LSm1;
+         $cleanup[] = $LSm2;
+         $addrSm1 = stream_socket_get_name($LSm1, false);
+         $smAcceptCount = 0;
+         $ConnsSlowSm = new class ($smAcceptCount, $cleanup) extends Connections implements Acceptor {
+            // * Data
+            private int $accepts;
+            /** @var array<int, resource> */
+            private array $cleanup;
+            /** @param array<int, resource> $cleanup */
+            public function __construct (int &$accepts, array &$cleanup)
+            {
+               $this->accepts = &$accepts;
+               $this->cleanup = &$cleanup;
+            }
+            public function receive (mixed $Socket, int $share = 1, int $remaining = 1, array $batch = []): bool
+            {
+               $this->accepts++;
+               $c = @stream_socket_accept($Socket, 0);
+               if (is_resource($c)) {
+                  stream_set_blocking($c, false);
+                  $this->cleanup[] = $c;
+               }
+
+               return true;
+            }
+         };
+         $PollSlowSm = new Poll($ConnsSlowSm);
+         $Polls[] = $PollSlowSm;
+         // Register listeners FIRST so ready $LSm1 precedes clients in $read ($consumed=17 vs $served=16 at hit 16!)
+         $PollSlowSm->add($LSm1, Poll::EVENT_CONNECT, $ConnsSlowSm);
+         $PollSlowSm->add($LSm2, Poll::EVENT_CONNECT, $ConnsSlowSm);
+         $hitsSlowSm = 0;
+         $timerAtSlowSm = -1;
+         $seenIdsSm = [];
+         $victimSmHits = 0;
+         $victimSmSock = null;
+         $PkgVictimSm = new class ($victimSmHits) extends Packages {
+            // * Data
+            private int $hits;
+            public function __construct (int &$hits)
+            {
+               $this->hits = &$hits;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               $this->hits++;
+
+               return true;
+            }
+         };
+         $PkgSlowSm = new class ($hitsSlowSm, $seenIdsSm, $victimSmSock, $PollSlowSm) extends Packages {
+            // * Data
+            private int $hits;
+            /** @var array<int, int> */
+            private array $seen;
+            private mixed $victim;
+            private Poll $Poll;
+            /** @param array<int, int> $seen */
+            public function __construct (int &$hits, array &$seen, mixed &$victim, Poll $Poll)
+            {
+               $this->hits = &$hits;
+               $this->seen = &$seen;
+               $this->victim = &$victim;
+               $this->Poll = $Poll;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               $id = (int) $Socket;
+               $this->seen[$id] = ($this->seen[$id] ?? 0) + 1;
+               if ($this->hits === 0 && is_resource($this->victim)) {
+                  // Pre-handoff mutation: del(EVENT_CONNECT) unsets $reads[$vid] while leaving $reading[$vid] intact!
+                  $this->Poll->del($this->victim, Poll::EVENT_CONNECT);
+               }
+               if ($this->hits === 15) {
+                  usleep(35_000); // > 15 ms SLICE_NS AND > 30 ms OVERLOAD_GRACE_NS at exact socket #16
+               }
+               if (++$this->hits >= 23) {
+                  $this->Poll->loop = false;
+               }
+
+               return true;
+            }
+         };
+         for ($i = 0; $i < 24; $i++) {
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($pair[0], false);
+            fwrite($pair[1], 's');
+            @fclose($pair[1]);
+            $cleanup[] = $pair[0];
+            if ($i === 20) {
+               $victimSmSock = $pair[0];
+               $PollSlowSm->add($pair[0], Poll::EVENT_READ, $PkgVictimSm);
+            }
+            else {
+               $PollSlowSm->add($pair[0], Poll::EVENT_READ, $PkgSlowSm);
+            }
+         }
+         $cliSm1 = stream_socket_client("tcp://{$addrSm1}", $ecsm, $scsm, 1.0, STREAM_CLIENT_CONNECT);
+         if (is_resource($cliSm1)) {
+            $cleanup[] = $cliSm1;
+         }
+         $PollSlowSm->defer(microtime(true) + 0.005, static function () use (&$timerAtSlowSm, &$hitsSlowSm): void {
+            if ($timerAtSlowSm < 0) {
+               $timerAtSlowSm = $hitsSlowSm;
+            }
+         });
+         $PollSlowSm->defer(microtime(true) + 5.0, static function () use ($PollSlowSm): void {
+            $PollSlowSm->loop = false;
+         });
+         $PollSlowSm->loop();
+         $allOnceSm = count($seenIdsSm) === 23 && array_sum($seenIdsSm) === 23;
+         $sm24Ok = $hitsSlowSm === 23
+            && $allOnceSm
+            && $victimSmHits === 0
+            && $smAcceptCount === 1
+            && $timerAtSlowSm === 16
+            && $PollSlowSm->overloadNS > 0
+            && $SlicingProp->getValue($PollSlowSm) === false;
+         $PollSlowSm->destroy();
+         $flush();
+
+         // (ii) SEC-R8-2 / CC-R8-2: <= 15 slow sockets (10 sockets, 45 ms > 30 ms grace) MUST accrue $overloadNS > 0 via end-of-wave accounting!
+         $Conns10 = new class extends Connections {
+            public function __construct () {}
+         };
+         $Poll10 = new Poll($Conns10);
+         $Polls[] = $Poll10;
+         $hits10 = 0;
+         $Pkg10 = new class ($hits10, $Poll10) extends Packages {
+            // * Data
+            private int $hits;
+            private Poll $Poll;
+            public function __construct (int &$hits, Poll $Poll)
+            {
+               $this->hits = &$hits;
+               $this->Poll = $Poll;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               if ($this->hits === 9) {
+                  usleep(45_000);
+               }
+               if (++$this->hits >= 10) {
+                  $this->Poll->loop = false;
+               }
+
+               return true;
+            }
+         };
+         for ($i = 0; $i < 10; $i++) {
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($pair[0], false);
+            fwrite($pair[1], 't');
+            @fclose($pair[1]);
+            $cleanup[] = $pair[0];
+            $Poll10->add($pair[0], Poll::EVENT_READ, $Pkg10);
+         }
+         $Poll10->defer(microtime(true) + 5.0, static function () use ($Poll10): void {
+            $Poll10->loop = false;
+         });
+         $Poll10->loop();
+         $slow10OverloadOk = $hits10 === 10 && $Poll10->overloadNS > 0;
+         $Poll10->destroy();
+         $flush();
+
+         // TP-R9-4: fast <= 15 wave (< 30 ms OVERLOAD_GRACE_NS) MUST keep overloadNS === 0, AND
+         // <= SLICE_BATCH wave hitting hit #16 at $consumed === $waveReads with non-empty $ReadyListeners MUST still hand off!
+         $Poll10Fast = new Poll($Conns10);
+         $hits10F = 0;
+         $Pkg10F = new class ($hits10F, $Poll10Fast) extends Packages {
+            // * Data
+            private int $hits;
+            private Poll $Poll;
+            public function __construct (int &$hits, Poll $Poll)
+            {
+               $this->hits = &$hits;
+               $this->Poll = $Poll;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               if ($this->hits === 0) {
+                  usleep(5_000);
+               }
+               if (++$this->hits >= 10) {
+                  $this->Poll->loop = false;
+               }
+
+               return true;
+            }
+         };
+         for ($i = 0; $i < 10; $i++) {
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($pair[0], false);
+            fwrite($pair[1], 'f');
+            @fclose($pair[1]);
+            $cleanup[] = $pair[0];
+            $Poll10Fast->add($pair[0], Poll::EVENT_READ, $Pkg10F);
+         }
+         $Poll10Fast->defer(microtime(true) + 5.0, static function () use ($Poll10Fast): void {
+            $Poll10Fast->loop = false;
+         });
+         $Poll10Fast->loop();
+         $fast10ZeroOverload = $hits10F === 10 && $Poll10Fast->overloadNS === 0;
+         $Poll10Fast->destroy();
+         $flush();
+
+         // TP-R9-4 (|| $ReadyListeners !== []): 16 clients + 1 ready listener where hit #16 sleeps 20 ms ($consumed === $waveReads)
+         $L16a = stream_socket_server('tcp://127.0.0.1:0', $e16a, $s16a, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
+         $L16b = stream_socket_server('tcp://127.0.0.1:0', $e16b, $s16b, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
+         stream_set_blocking($L16a, false);
+         stream_set_blocking($L16b, false);
+         $cleanup[] = $L16a;
+         $cleanup[] = $L16b;
+         $addr16b = stream_socket_get_name($L16b, false);
+         $ac16 = 0;
+         $Conns16 = new class ($ac16, $cleanup) extends Connections implements Acceptor {
+            // * Data
+            private int $ac;
+            /** @var array<int, resource> */
+            private array $cleanup;
+            /** @param array<int, resource> $cleanup */
+            public function __construct (int &$ac, array &$cleanup)
+            {
+               $this->ac = &$ac;
+               $this->cleanup = &$cleanup;
+            }
+            public function receive (mixed $Socket, int $share = 1, int $remaining = 1, array $batch = []): bool
+            {
+               $this->ac++;
+               $c = @stream_socket_accept($Socket, 0);
+               if (is_resource($c)) {
+                  $this->cleanup[] = $c;
+               }
+
+               return true;
+            }
+         };
+         $Poll16 = new Poll($Conns16);
+         $Poll16->add($L16a, Poll::EVENT_CONNECT, true);
+         $Poll16->add($L16b, Poll::EVENT_CONNECT, true);
+         $hits16 = 0;
+         $Pkg16 = new class ($hits16) extends Packages {
+            // * Data
+            private int $hits;
+            public function __construct (int &$hits)
+            {
+               $this->hits = &$hits;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               if (++$this->hits === 16) {
+                  usleep(35_000);
+               }
+
+               return true;
+            }
+         };
+         for ($i = 0; $i < 16; $i++) {
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($pair[0], false);
+            fwrite($pair[1], 'x');
+            @fclose($pair[1]);
+            $cleanup[] = $pair[0];
+            $Poll16->add($pair[0], Poll::EVENT_READ, $Pkg16);
+         }
+         $cli16 = stream_socket_client("tcp://{$addr16b}", $ec16, $sc16, 1.0);
+         if (is_resource($cli16)) {
+            $cleanup[] = $cli16;
+         }
+         $timerAt16 = -1;
+         $Poll16->defer(microtime(true) + 0.001, static function () use (&$timerAt16, &$ac16, $Poll16): void {
+            $timerAt16 = $ac16;
+            $Poll16->loop = false;
+         });
+         $Poll16->loop();
+         $tail16ReadyListenerOk = $hits16 === 16 && $ac16 >= 1 && $timerAt16 >= 1 && $Poll16->overloadNS > 0;
+         $Poll16->destroy();
+         $flush();
+
+         // TP-R9-2a (kills SEC-R8-4 reset after hoisted accept()): 513-socket wave (1 listener sleeping 40 ms + 512 fast clients, 0 interleave) -> overloadNS > 0!
+         $LH40a = stream_socket_server('tcp://127.0.0.1:0', $eh40a, $sh40a, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
+         $LH40b = stream_socket_server('tcp://127.0.0.1:0', $eh40b, $sh40b, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
+         stream_set_blocking($LH40a, false);
+         stream_set_blocking($LH40b, false);
+         $cleanup[] = $LH40a;
+         $cleanup[] = $LH40b;
+         $addrH40 = stream_socket_get_name($LH40b, false);
+         $ConnsH40 = new class ($cleanup) extends Connections implements Acceptor {
+            // * Data
+            /** @var array<int, resource> */
+            private array $cleanup;
+            /** @param array<int, resource> $cleanup */
+            public function __construct (array &$cleanup)
+            {
+               $this->cleanup = &$cleanup;
+            }
+            public function receive (mixed $Socket, int $share = 1, int $remaining = 1, array $batch = []): bool
+            {
+               usleep(40_000);
+               $c = @stream_socket_accept($Socket, 0);
+               if (is_resource($c)) {
+                  $this->cleanup[] = $c;
+               }
+
+               return true;
+            }
+         };
+         $PollH40 = new Poll($ConnsH40);
+         $PollH40->add($LH40a, Poll::EVENT_CONNECT, true);
+         $PollH40->add($LH40b, Poll::EVENT_CONNECT, true);
+         $hitsH40 = 0;
+         $PkgH40 = new class ($hitsH40, $PollH40) extends Packages {
+            // * Data
+            private int $hits;
+            private Poll $Poll;
+            public function __construct (int &$hits, Poll $Poll)
+            {
+               $this->hits = &$hits;
+               $this->Poll = $Poll;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               if (++$this->hits >= 512) {
+                  $this->Poll->loop = false;
+               }
+
+               return true;
+            }
+         };
+         for ($i = 0; $i < 512; $i++) {
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($pair[0], false);
+            fwrite($pair[1], 'h');
+            @fclose($pair[1]);
+            $cleanup[] = $pair[0];
+            $PollH40->add($pair[0], Poll::EVENT_READ, $PkgH40);
+         }
+         $cliH40 = stream_socket_client("tcp://{$addrH40}", $ech40, $sch40, 1.0);
+         if (is_resource($cliH40)) {
+            $cleanup[] = $cliH40;
+         }
+         $PollH40->defer(microtime(true) + 5.0, static function () use ($PollH40): void {
+            $PollH40->loop = false;
+         });
+         $PollH40->loop();
+         $hoistedAccept40msOverloadOk = $hitsH40 === 512 && $PollH40->overloadNS > 0;
+         $PollH40->destroy();
+         $flush();
+
+         // TP-R9-2b (kills SEC-R8-2 $interleaved && gate in slice()): 513-client wave, hits 0..511 fast (0 interleave), hit #512 sleeps 40 ms -> overloadNS > 0!
+         $PollT40 = new Poll($Conns10);
+         $hitsT40 = 0;
+         $PkgT40 = new class ($hitsT40, $PollT40) extends Packages {
+            // * Data
+            private int $hits;
+            private Poll $Poll;
+            public function __construct (int &$hits, Poll $Poll)
+            {
+               $this->hits = &$hits;
+               $this->Poll = $Poll;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               if ($this->hits === 512) {
+                  usleep(40_000);
+               }
+               if (++$this->hits >= 513) {
+                  $this->Poll->loop = false;
+               }
+
+               return true;
+            }
+         };
+         for ($i = 0; $i < 513; $i++) {
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($pair[0], false);
+            fwrite($pair[1], 'z');
+            @fclose($pair[1]);
+            $cleanup[] = $pair[0];
+            $PollT40->add($pair[0], Poll::EVENT_READ, $PkgT40);
+         }
+         $PollT40->defer(microtime(true) + 5.0, static function () use ($PollT40): void {
+            $PollT40->loop = false;
+         });
+         $PollT40->loop();
+         $tailSlice40msOverloadOk = $hitsT40 === 513 && $PollT40->overloadNS > 0;
+         $PollT40->destroy();
+         $flush();
+
+         $severeSmallWaveOk = $sm24Ok
+            && $slow10OverloadOk
+            && $fast10ZeroOverload
+            && $tail16ReadyListenerOk
+            && $hoistedAccept40msOverloadOk
+            && $tailSlice40msOverloadOk;
+
+         // Boundary check 1c (TP-6): exact SLICE_BATCH + 1 (513 total ready = 1 listener + 512 clients) hoists listener FIRST!
+         $L513a = stream_socket_server('tcp://127.0.0.1:0', $e513a, $s513a, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
+         $L513b = stream_socket_server('tcp://127.0.0.1:0', $e513b, $s513b, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
+         stream_set_blocking($L513a, false);
+         stream_set_blocking($L513b, false);
+         $cleanup[] = $L513a;
+         $cleanup[] = $L513b;
+         $addr513b = stream_socket_get_name($L513b, false);
+         $log513 = [];
+         $Conns513 = new class ($log513, $cleanup) extends Connections implements Acceptor {
+            // * Data
+            /** @var array<int, string> */
+            private array $log;
+            /** @var array<int, resource> */
+            private array $cleanup;
+            /** @param array<int, string> $log @param array<int, resource> $cleanup */
+            public function __construct (array &$log, array &$cleanup)
+            {
+               $this->log = &$log;
+               $this->cleanup = &$cleanup;
+            }
+            public function receive (mixed $Socket, int $share = 1, int $remaining = 1, array $batch = []): bool
+            {
+               $this->log[] = 'accept';
+               $c = @stream_socket_accept($Socket, 0);
+               if (is_resource($c)) {
+                  $this->cleanup[] = $c;
+               }
+               return true;
+            }
+         };
+         $Poll513 = new Poll($Conns513);
+         $Polls[] = $Poll513;
+         $Poll513->add($L513a, Poll::EVENT_CONNECT, $Conns513);
+         $Poll513->add($L513b, Poll::EVENT_CONNECT, $Conns513);
+         $hits513 = 0;
+         $Pkg513 = new class ($log513, $hits513, $Poll513) extends Packages {
+            // * Data
+            /** @var array<int, string> */
+            private array $log;
+            private int $hits;
+            private Poll $Poll;
+            /** @param array<int, string> $log */
+            public function __construct (array &$log, int &$hits, Poll $Poll)
+            {
+               $this->log = &$log;
+               $this->hits = &$hits;
+               $this->Poll = $Poll;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               if ($this->hits === 0) {
+                  $this->log[] = 'read';
+               }
+               if (++$this->hits >= 512) {
+                  $this->Poll->loop = false;
+               }
+               return true;
+            }
+         };
+         for ($i = 0; $i < 512; $i++) {
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($pair[0], false);
+            fwrite($pair[1], 'b');
+            @fclose($pair[1]);
+            $cleanup[] = $pair[0];
+            $Poll513->add($pair[0], Poll::EVENT_READ, $Pkg513);
+         }
+         $cli513 = stream_socket_client("tcp://{$addr513b}", $ec513, $sc513, 1.0, STREAM_CLIENT_CONNECT);
+         if (is_resource($cli513)) {
+            $cleanup[] = $cli513;
+         }
+         $Poll513->defer(microtime(true) + 5.0, static function () use ($Poll513): void {
+            $Poll513->loop = false;
+         });
+         $Poll513->loop();
+         $exact513Hoisted = ($log513[0] ?? '') === 'accept' && $hits513 === 512 && $Poll513->overloadNS === 0;
+         $Poll513->destroy();
+         $flush();
+
          yield new Assertion(
-            description: 'Fast >512 multi-listener wave dispatches ready listeners before client reads with $overloadNS === 0, and exact 512-socket slow wave stays on unsliced fast path',
-            fallback: 'first=' . ($Conns1->log[0] ?? 'none') . " hits={$ReadPkg1->hits} overloadNS={$overloadFastBeforeDestroy} exact512=" . json_encode([$hits512, $exact512Unsliced])
+            description: 'Fast >512 multi-listener wave hoists listeners at exact 513 with $overloadNS === 0; slow <=512 waves hand off at 15 ms (sparing <30 ms grace, accruing >30 ms overload)',
+            fallback: 'first=' . ($Conns1->log[0] ?? 'none') . " hits={$ReadPkg1->hits} overloadNS={$overloadFastBeforeDestroy} mod512=" . json_encode([$hits512, $timerAt512, $moderate512FallbackGraceOk]) . ' sevSm=' . json_encode([$hitsSlowSm, $timerAtSlowSm, $severeSmallWaveOk]) . ' b513=' . json_encode([$log513[0] ?? '', $hits513, $exact513Hoisted])
          )
             ->expect([
                ($Conns1->log[0] ?? '') === 'accept',
                $ReadPkg1->hits === 520,
                $overloadFastBeforeDestroy === 0,
-               $exact512Unsliced,
+               $moderate512FallbackGraceOk,
+               $severeSmallWaveOk,
+               $exact513Hoisted,
             ])
-            ->to->be([true, true, true, true])
+            ->to->be([true, true, true, true, true, true])
             ->assert();
 
-         // @@ 2) Slow >256 wave: mid-wave timer, unread probe survives 2x64 sibling bursts (129 > old FRESH_CAP=128) BEFORE flight 1 + 2 more bursts across flights 1-2 (256+ total, kills missing tail rotation!) & completes 3 flights (FRESH_BUDGET=3, 4th exhausted) (Test Proof #1/#2, Security #1)
+         // @@ 2) Slow >512 wave: mid-wave timer, unread probe survives 4x44 TCP (backlog=256) + 88 UDP sibling bursts (264 > FRESH_CAP=256) across 3 flights (FRESH_BUDGET=3, 4th exhausted) (Test Proof #1/#2, Security #1)
          $l3Ctx = stream_context_create(['socket' => ['backlog' => 256]]);
          $L3 = stream_socket_server('tcp://127.0.0.1:0', $e4, $s4, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $l3Ctx);
          $L4 = stream_socket_server('tcp://127.0.0.1:0', $e5, $s5, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
@@ -426,6 +950,12 @@ return new Test(
             public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
             {
                @fread($Socket, 16);
+               // TP-7: reclaim each consumed flood FD immediately so Section 2 stays well below 900 FDs under ulimit -n=1024!
+               $existingFd = $this->State->existingPair !== null ? (int) $this->State->existingPair[0] : -1;
+               if ((int) $Socket !== $existingFd) {
+                  $this->Poll->del($Socket, Poll::EVENT_READ);
+                  @fclose($Socket);
+               }
                $this->State->floodCount++;
                usleep(1_500);
                if ($this->State->floodCount === 3) {
@@ -469,17 +999,34 @@ return new Test(
                      @fclose($v0);
                      @fclose($v1);
                   }
-                  // Verify del() removes a fresh socket from Poll::$fresh
+                  // Verify del() removes a fresh socket from Poll::$fresh on BOTH fast path and async-signal slow path (TP-6/TP-7)
                   $delPair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
                   stream_set_blocking($delPair[0], false);
                   stream_set_blocking($delPair[1], false);
-                  $this->cleanup[] = $delPair[0];
-                  $this->cleanup[] = $delPair[1];
                   $this->Poll->add($delPair[0], Poll::EVENT_READ, $this->DummyPkg);
                   $inBefore = isSet($this->FreshProp->getValue($this->Poll)[(int) $delPair[0]]);
                   $this->Poll->del($delPair[0], Poll::EVENT_READ);
                   $inAfter = isSet($this->FreshProp->getValue($this->Poll)[(int) $delPair[0]]);
-                  $this->State->delRemovedFresh = $inBefore && $inAfter === false;
+                  @fclose($delPair[0]);
+                  @fclose($delPair[1]);
+
+                  $delPairSlow = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+                  stream_set_blocking($delPairSlow[0], false);
+                  stream_set_blocking($delPairSlow[1], false);
+                  $prevAsync = pcntl_async_signals();
+                  pcntl_async_signals(true);
+                  try {
+                     $this->Poll->add($delPairSlow[0], Poll::EVENT_READ, $this->DummyPkg);
+                     $inBeforeSlow = isSet($this->FreshProp->getValue($this->Poll)[(int) $delPairSlow[0]]);
+                     $this->Poll->del($delPairSlow[0], Poll::EVENT_READ);
+                     $inAfterSlow = isSet($this->FreshProp->getValue($this->Poll)[(int) $delPairSlow[0]]);
+                  }
+                  finally {
+                     pcntl_async_signals($prevAsync);
+                     @fclose($delPairSlow[0]);
+                     @fclose($delPairSlow[1]);
+                  }
+                  $this->State->delRemovedFresh = $inBefore && $inAfter === false && $inBeforeSlow && $inAfterSlow === false;
 
                   // Verify re-adding an existing EVENT_READ socket during $slicing keeps it OUT of $fresh ($wasRead === false)
                   if ($this->State->existingPair !== null) {
@@ -581,12 +1128,16 @@ return new Test(
          });
          $Poll2->loop();
          $overloadAfterOverrun = $Poll2->overloadNS;
+         // TP-2: normal-exit Poll::slice() MUST reset $slicing, $fresh, and $freshPending BEFORE destroy()!
+         $sliceResetBeforeDestroy = $SlicingProp->getValue($Poll2) === false
+            && $FreshProp->getValue($Poll2) === []
+            && $FreshPendingProp->getValue($Poll2) === [];
          $Poll2->destroy();
          $overloadAfterDestroy = $Poll2->overloadNS;
          $flush();
 
          yield new Assertion(
-            description: 'Slow >256 wave fires due timers, accepts 2x64 sibling bursts (backlog=128) while preserving probe across 3 flights (FRESH_CAP=256, FRESH_BUDGET=3, 4th exhausted), cleans $fresh on del()/re-add, and accrues $overloadNS',
+            description: 'Slow >512 wave fires due timers, accepts 4x44 TCP (backlog=256) + 88 UDP bursts while preserving probe across 3 flights (FRESH_CAP=256, FRESH_BUDGET=3, 4th exhausted), cleans $fresh on del() (fast+slow)/re-add, resets slice state before destroy(), and accrues $overloadNS',
             fallback: json_encode([
                'timerAt' => $state->timerFiredAt,
                'accAt' => $state->probeAcceptedAt,
@@ -598,6 +1149,7 @@ return new Test(
                'victimHits' => $state->victimHits,
                'delFresh' => $state->delRemovedFresh,
                'readdOut' => $state->readdNotInFresh,
+               'sliceReset' => $sliceResetBeforeDestroy,
                'overload' => [$overloadAfterOverrun, $overloadAfterDestroy],
             ])
          )
@@ -610,13 +1162,14 @@ return new Test(
                $state->victimHits === 0,
                $state->delRemovedFresh,
                $state->readdNotInFresh,
+               $sliceResetBeforeDestroy,
                $overloadAfterOverrun > 0,
                $overloadAfterDestroy === 0,
             ])
-            ->to->be([true, true, true, true, true, true, true, true, true, true])
+            ->to->be([true, true, true, true, true, true, true, true, true, true, true])
             ->assert();
 
-         // @@ 3a-1) Single BLOCKING listener hoisted & FULL 261-entry wave completes with NO freeze (Test Proof #1)
+         // @@ 3a-1) Single BLOCKING listener hoisted & FULL 521-entry wave completes with NO freeze (Test Proof #1)
          ini_set('default_socket_timeout', '2');
          $Server3a = new HTTP_Server_CLI;
          $BlockingL = stream_socket_server('tcp://127.0.0.1:0', $e6, $s6, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
@@ -1043,7 +1596,6 @@ return new Test(
          $step3BoundedAndSafe = $slState->closedTargetHits === 0 && $slState->acceptedInSameSlice;
 
          // @@ 3a-2d) Poll::track() oldest-half bound + fallback survival + live $freshPending protection & non-blocking admission (R5 Security #1/#2, Correctness #1, TP #4/#5)
-         $FreshPendingProp = new ReflectionProperty(Poll::class, 'freshPending');
          $TrackFresh = Closure::bind(
             static function (Poll $Target, int $id): void {
                $Target->track($id);
@@ -1128,6 +1680,8 @@ return new Test(
          $p1State = (object) [
             'hits' => 0,
             'pendingFd' => 0,
+            'pendingDelSock' => null,
+            'pendingDelCleared' => false,
             'burstAccepted' => 0,
             'pendingSurvivedStep4' => false,
             'pendingProbeRan' => 0,
@@ -1142,19 +1696,21 @@ return new Test(
                return true;
             }
          };
-         $ConnsP1 = new class ($p1State, $P1DummyPkg, $FreshProp, $cleanup) extends Connections implements Acceptor {
+         $ConnsP1 = new class ($p1State, $P1DummyPkg, $FreshProp, $FreshPendingProp, $cleanup) extends Connections implements Acceptor {
             // * Data
             private object $State;
             private Packages $DummyPkg;
             private ReflectionProperty $FreshProp;
+            private ReflectionProperty $FreshPendingProp;
             /** @var array<int,resource> */
             private array $cleanup;
             /** @param array<int,resource> $cleanup */
-            public function __construct (object $State, Packages $DummyPkg, ReflectionProperty $FreshProp, array &$cleanup)
+            public function __construct (object $State, Packages $DummyPkg, ReflectionProperty $FreshProp, ReflectionProperty $FreshPendingProp, array &$cleanup)
             {
                $this->State = $State;
                $this->DummyPkg = $DummyPkg;
                $this->FreshProp = $FreshProp;
+               $this->FreshPendingProp = $FreshPendingProp;
                $this->cleanup = &$cleanup;
             }
             public function receive (mixed $Socket, int $share = 1, int $remaining = 1, array $batch = []): bool
@@ -1171,6 +1727,16 @@ return new Test(
                }
                if ($this->State->pendingFd > 0) {
                   $this->State->pendingSurvivedStep4 = isSet($this->FreshProp->getValue($this->State->Poll)[$this->State->pendingFd]);
+               }
+               // TP-6: del() on a socket currently in $freshPending MUST remove it from BOTH $fresh and $freshPending!
+               if (is_resource($this->State->pendingDelSock)) {
+                  $delFd = (int) $this->State->pendingDelSock;
+                  $wasInPend = isSet($this->FreshPendingProp->getValue($this->State->Poll)[$delFd]);
+                  $this->State->Poll->del($this->State->pendingDelSock, Poll::EVENT_READ);
+                  $this->State->pendingDelSock = null;
+                  $this->State->pendingDelCleared = $wasInPend
+                     && isSet($this->FreshProp->getValue($this->State->Poll)[$delFd]) === false
+                     && isSet($this->FreshPendingProp->getValue($this->State->Poll)[$delFd]) === false;
                }
 
                return true;
@@ -1255,7 +1821,17 @@ return new Test(
                   $this->State->pendingFd = (int) $spPend[0];
                   $this->State->Poll->add($spPend[0], Poll::EVENT_READ, $this->PendingPkg);
 
-                  for ($j = 0; $j < 254; $j++) {
+                  // Slot 2: second ready probe also landing in $freshPending, deleted by Step 4 receive() (TP-6)
+                  $spPendDel = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+                  stream_set_blocking($spPendDel[0], false);
+                  stream_set_blocking($spPendDel[1], false);
+                  fwrite($spPendDel[1], 'd');
+                  $this->cleanup[] = $spPendDel[0];
+                  $this->cleanup[] = $spPendDel[1];
+                  $this->State->pendingDelSock = $spPendDel[0];
+                  $this->State->Poll->add($spPendDel[0], Poll::EVENT_READ, $this->DummyPkg);
+
+                  for ($j = 0; $j < 253; $j++) {
                      $spSil = stream_socket_server('udp://127.0.0.1:0', $eu, $su, STREAM_SERVER_BIND);
                      stream_set_blocking($spSil, false);
                      $this->cleanup[] = $spSil;
@@ -1440,7 +2016,8 @@ return new Test(
             {
                @fread($Socket, 16);
                usleep(1_200);
-               if (++$this->State->hits >= 32) {
+               // Past hit-32 interleave (~38.4 ms > OVERLOAD_GRACE_NS = 30 ms) so $overloadNS > 0 before destroy()!
+               if (++$this->State->hits >= 34) {
                   $this->State->beforeDestroy = $this->State->Poll->overloadNS;
                   $this->State->Poll->destroy();
                }
@@ -1650,9 +2227,290 @@ return new Test(
          $PollGuard->destroy();
          $flush();
 
+         // @@ 3d) Direct Poll::slice() throw cleanup & Guard isolation (TP-2, TP-R8-6)
+         $ConnsSlEx = new class extends Connections {
+            public function __construct () {}
+         };
+         $PollSlEx = new Poll($ConnsSlEx);
+         $Polls[] = $PollSlEx;
+         $sliceDtorSawClean = false;
+         $sliceFreshSeeded = false;
+         $SlPassPkg = new class extends Packages {
+            public function __construct () {}
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               return true;
+            }
+         };
+         $SlBoomPkg = new class (
+            $PollSlEx,
+            $SlPassPkg,
+            $SlicingProp,
+            $FreshProp,
+            $FreshPendingProp,
+            $sliceDtorSawClean,
+            $sliceFreshSeeded,
+            $cleanup
+         ) extends Packages {
+            // * Data
+            private Poll $Poll;
+            private Packages $PassPkg;
+            private ReflectionProperty $SlicingProp;
+            private ReflectionProperty $FreshProp;
+            private ReflectionProperty $FreshPendingProp;
+            private bool $dtorSawClean;
+            private bool $freshSeeded;
+            /** @var array<int, resource> */
+            private array $cleanup;
+            private bool $armed = false;
+            /** @param array<int, resource> $cleanup */
+            public function __construct (
+               Poll $Poll,
+               Packages $PassPkg,
+               ReflectionProperty $SlicingProp,
+               ReflectionProperty $FreshProp,
+               ReflectionProperty $FreshPendingProp,
+               bool &$dtorSawClean,
+               bool &$freshSeeded,
+               array &$cleanup
+            )
+            {
+               $this->Poll = $Poll;
+               $this->PassPkg = $PassPkg;
+               $this->SlicingProp = $SlicingProp;
+               $this->FreshProp = $FreshProp;
+               $this->FreshPendingProp = $FreshPendingProp;
+               $this->dtorSawClean = &$dtorSawClean;
+               $this->freshSeeded = &$freshSeeded;
+               $this->cleanup = &$cleanup;
+            }
+            public function reading (&$Socket, null|int $length = null, null|int $timeout = null): bool
+            {
+               @fread($Socket, 16);
+               // Seed NON-EMPTY $fresh and $freshPending before throw so deleting Poll.php:3004-3005 fails 3d (TP-R8-6)!
+               $freshPair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+               stream_set_blocking($freshPair[0], false);
+               $this->cleanup[] = $freshPair[0];
+               $this->cleanup[] = $freshPair[1];
+               $this->Poll->add($freshPair[0], Poll::EVENT_READ, $this->PassPkg);
+               $this->FreshPendingProp->setValue($this->Poll, [(int) $freshPair[0] => true]);
+               $this->freshSeeded = $this->FreshProp->getValue($this->Poll) !== []
+                  && $this->FreshPendingProp->getValue($this->Poll) !== [];
+               $this->armed = true;
+               $this->Poll->del($Socket, Poll::EVENT_READ);
+               throw new RuntimeException('PRIMARY_SLICE_ERROR');
+            }
+            public function __destruct ()
+            {
+               if ($this->armed) {
+                  $this->dtorSawClean = $this->SlicingProp->getValue($this->Poll) === false
+                     && $this->FreshProp->getValue($this->Poll) === []
+                     && $this->FreshPendingProp->getValue($this->Poll) === [];
+                  throw new RuntimeException('SECONDARY_SLICE_DTOR');
+               }
+            }
+         };
+         for ($i = 0; $i < 514; $i++) {
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($pair[0], false);
+            fwrite($pair[1], 'x');
+            @fclose($pair[1]);
+            $cleanup[] = $pair[0];
+            $PollSlEx->add($pair[0], Poll::EVENT_READ, $i === 0 ? $SlBoomPkg : $SlPassPkg);
+         }
+         unset($SlBoomPkg);
+         $PollSlEx->defer(microtime(true) + 5.0, static function () use ($PollSlEx): void {
+            $PollSlEx->loop = false;
+         });
+         $caughtSlice = '';
+         try {
+            $PollSlEx->loop();
+         }
+         catch (Throwable $T) {
+            $caughtSlice = $T->getMessage();
+         }
+         $sliceExOk = $caughtSlice === 'PRIMARY_SLICE_ERROR'
+            && $sliceFreshSeeded
+            && $sliceDtorSawClean
+            && $SlicingProp->getValue($PollSlEx) === false
+            && $FreshProp->getValue($PollSlEx) === []
+            && $FreshPendingProp->getValue($PollSlEx) === [];
+         $PollSlEx->destroy();
+         $flush();
+
+         // @@ 3e) Poll::accept() (no-finally) catch Guard isolation & normal-exit unpinned stream-wrapper Guard::drain (TP-2, CL-1/CC-4)
+         $accPid = (int) getmypid();
+         $schemeAcc = "r7accwrap{$accPid}";
+         $AccWrap = new class {
+            /** @var array<string, resource> */
+            public static array $Inners = [];
+            /** @var array<int, string> */
+            public static array $Closed = [];
+            /** @var null|resource */
+            public mixed $context = null;
+            private string $tag = '';
+            public function stream_open (string $p, string $m, int $o, null|string &$op): bool
+            {
+               $this->tag = $p;
+               return isSet(self::$Inners[$p]);
+            }
+            /** @return false|resource */
+            public function stream_cast (int $castAs): mixed
+            {
+               return self::$Inners[$this->tag] ?? false;
+            }
+            public function stream_close (): void
+            {
+               self::$Closed[] = $this->tag;
+               throw new RuntimeException("WRAP_CLOSE_{$this->tag}");
+            }
+         };
+         stream_wrapper_register($schemeAcc, $AccWrap::class);
+         $acceptCatchOk = false;
+         $acceptNormalUnpinnedOk = false;
+         $caughtNorm = '';
+         $InvokeAccept = Closure::bind(
+            static function (
+               Poll $Poll,
+               array &$ReadyListeners,
+               Acceptor $Acceptor,
+               Connections $Connections,
+               int $wakeupPid,
+               bool &$kernelPidMatched,
+            ): void {
+               $Poll->loop = true;
+               foreach (array_keys($ReadyListeners) as $rid) {
+                  $Poll->connecting[$rid] = $Connections;
+               }
+               $kernelPidMatched = $Poll->Kernel->open && $Poll->Kernel->pid === $wakeupPid;
+               $Poll->accept($ReadyListeners, $Acceptor, $Connections, $Poll->generation, $wakeupPid, true);
+            },
+            null,
+            Poll::class
+         );
+         try {
+            // Case A: accept() catch isolates throwing stream_close() on unpinned refcount-1 wrapper listeners and propagates PRIMARY_ACCEPT_ERROR
+            $LAccRaw1 = stream_socket_server('tcp://127.0.0.1:0', $ea1, $sa1, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
+            $LAccRaw2 = stream_socket_server('tcp://127.0.0.1:0', $ea2, $sa2, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
+            stream_set_blocking($LAccRaw1, false);
+            stream_set_blocking($LAccRaw2, false);
+            $cleanup[] = $LAccRaw1;
+            $cleanup[] = $LAccRaw2;
+            $AccWrap::$Inners["{$schemeAcc}://catch1"] = $LAccRaw1;
+            $AccWrap::$Inners["{$schemeAcc}://catch2"] = $LAccRaw2;
+            $AccWrap::$Closed = [];
+            $WCatch1 = fopen("{$schemeAcc}://catch1", 'r+');
+            $WCatch2 = fopen("{$schemeAcc}://catch2", 'r+');
+            $ConnsAccCatch = new class extends Connections implements Acceptor {
+               public function __construct () {}
+               public function receive (mixed $Socket, int $share = 1, int $remaining = 1, array $batch = []): bool
+               {
+                  throw new RuntimeException('PRIMARY_ACCEPT_ERROR');
+               }
+            };
+            $PollAccCatch = new Poll($ConnsAccCatch);
+            $Polls[] = $PollAccCatch;
+            // Open Kernel on $PollAccCatch so $Kernel->open && $Kernel->pid === $accPid
+            $dummyCatchPair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($dummyCatchPair[0], false);
+            $cleanup[] = $dummyCatchPair[0];
+            $cleanup[] = $dummyCatchPair[1];
+            $PollAccCatch->add($dummyCatchPair[0], Poll::EVENT_READ, $SlPassPkg);
+            // $ReadyCatch is the SOLE refcount-1 owner of both wrapper listeners (unpinned from $this->reads and $Kernel->Watchers).
+            // Enable zend.exception_ignore_args so PRIMARY_ACCEPT_ERROR's backtrace does NOT pin $Socket/$batch/$ReadyListeners,
+            // proving accept()'s own catch drops refcount 1->0 and isolates both throwing stream_close() calls!
+            $ReadyCatch = [(int) $WCatch1 => $WCatch1, (int) $WCatch2 => $WCatch2];
+            unset($WCatch1, $WCatch2);
+            $catchKernelPidOk = false;
+            $caughtAcc = '';
+            $oldIgnoreArgs = ini_get('zend.exception_ignore_args');
+            ini_set('zend.exception_ignore_args', '1');
+            try {
+               $InvokeAccept($PollAccCatch, $ReadyCatch, $ConnsAccCatch, $ConnsAccCatch, $accPid, $catchKernelPidOk);
+            }
+            catch (Throwable $T) {
+               $caughtAcc = $T->getMessage();
+            }
+            finally {
+               if ($oldIgnoreArgs !== false) {
+                  ini_set('zend.exception_ignore_args', $oldIgnoreArgs);
+               }
+            }
+            // BOTH unpinned wrapper listeners MUST have run stream_close() inside accept()'s catch without clobbering PRIMARY_ACCEPT_ERROR!
+            $acceptCatchOk = $catchKernelPidOk
+               && $caughtAcc === 'PRIMARY_ACCEPT_ERROR'
+               && count($AccWrap::$Closed) === 2
+               && $ReadyCatch === [];
+            $PollAccCatch->destroy();
+            $flush();
+
+            // Case B (CL-1 / CC-4): Normal-exit accept() with TWO unpinned refcount-1 wrapper listeners while
+            // $loop === true, $generation === $wakeupGeneration, AND $Kernel->pid === $wakeupPid (so ONLY $unpinned triggers Guard::drain!)
+            // MUST pop from array_key_last -> norm2 preserved as $DrainFirst with getPrevious() === null, norm1 discarded!
+            $LNormRaw1 = stream_socket_server('tcp://127.0.0.1:0', $en1, $sn1, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
+            $LNormRaw2 = stream_socket_server('tcp://127.0.0.1:0', $en2, $sn2, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
+            stream_set_blocking($LNormRaw1, false);
+            stream_set_blocking($LNormRaw2, false);
+            $cleanup[] = $LNormRaw1;
+            $cleanup[] = $LNormRaw2;
+            $AccWrap::$Inners["{$schemeAcc}://norm1"] = $LNormRaw1;
+            $AccWrap::$Inners["{$schemeAcc}://norm2"] = $LNormRaw2;
+            $AccWrap::$Closed = [];
+            $WNorm1 = fopen("{$schemeAcc}://norm1", 'r+');
+            $WNorm2 = fopen("{$schemeAcc}://norm2", 'r+');
+            $accNormCalls = 0;
+            $ConnsAccNorm = new class ($accNormCalls) extends Connections implements Acceptor {
+               // * Data
+               private int $calls;
+               public function __construct (int &$calls)
+               {
+                  $this->calls = &$calls;
+               }
+               public function receive (mixed $Socket, int $share = 1, int $remaining = 1, array $batch = []): bool
+               {
+                  $this->calls++;
+                  return true; // $loop stays true -> normal exit relies strictly on $unpinned!
+               }
+            };
+            $PollAccNorm = new Poll($ConnsAccNorm);
+            $Polls[] = $PollAccNorm;
+            // Open Kernel on $PollAccNorm so $Kernel->open && $Kernel->pid === $accPid (kills removal of $unpinned!)
+            $dummyNormPair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($dummyNormPair[0], false);
+            $cleanup[] = $dummyNormPair[0];
+            $cleanup[] = $dummyNormPair[1];
+            $PollAccNorm->add($dummyNormPair[0], Poll::EVENT_READ, $SlPassPkg);
+            // $ReadyNorm is the SOLE refcount-1 owner of both wrapper listeners (unpinned from $this->reads and $Kernel->Watchers)
+            $ReadyNorm = [(int) $WNorm1 => $WNorm1, (int) $WNorm2 => $WNorm2];
+            unset($WNorm1, $WNorm2);
+            $normKernelPidOk = false;
+            $caughtNormPrev = 'unset';
+            try {
+               $InvokeAccept($PollAccNorm, $ReadyNorm, $ConnsAccNorm, $ConnsAccNorm, $accPid, $normKernelPidOk);
+            }
+            catch (Throwable $T) {
+               $caughtNorm = $T->getMessage();
+               $caughtNormPrev = $T->getPrevious();
+            }
+            $acceptNormalUnpinnedOk = $normKernelPidOk
+               && $accNormCalls === 2
+               && $caughtNorm === "WRAP_CLOSE_{$schemeAcc}://norm2"
+               && $caughtNormPrev === null
+               && count($AccWrap::$Closed) === 2
+               && $ReadyNorm === [];
+            $PollAccNorm->destroy();
+            $flush();
+         }
+         finally {
+            $AccWrap::$Inners = [];
+            $AccWrap::$Closed = [];
+            stream_wrapper_unregister($schemeAcc);
+         }
+
          yield new Assertion(
-            description: 'Single blocking listener completes full 261-entry wave without freeze, multi-listener $ReadyListeners skips interleaved listener, Step 4 re-validates mutated listeners, Step 3 honors SLICE_NS & skips closed fresh sockets, Poll::track() oldest-half bound & exact $freshPending work, mid-wave destroy() zeroes $overloadNS, Fiber listener is spared, and Guard preserves primary exception',
-            fallback: "ms3a={$ms3a} accM1={$acceptCountM1}@{$mState->receiveAtHit} step4=" . json_encode([$sibStep3Ran, $sibAccepted]) . " step3=" . json_encode([$slState->slowDispatches, $slState->closedTargetHits, $slState->acceptedInSameSlice]) . " trk=" . json_encode([$oldHalfFirstOk, $oldHalfBurstOk, $allProgFallbackOk, $pendHalfSafeOk]) . " pend=" . json_encode([$p1State->burstAccepted, $p1State->pendingSurvivedStep4, $p1State->pendingProbeRan, $p2State->newProbeAdmitted, $p2State->newProbeRan]) . " dBefore={$dState->beforeDestroy} fib=" . implode(',', $fibLog) . " caught={$caughtGuard}"
+            description: 'Single blocking listener completes full 521-entry wave without freeze, multi-listener $ReadyListeners skips interleaved listener, Step 4 re-validates mutated listeners, Step 3 honors SLICE_NS & skips closed fresh sockets, Poll::track() oldest-half bound & exact $freshPending (incl. del()) work, mid-wave destroy() zeroes $overloadNS, Fiber listener is spared, and Guard isolates destructors across interleave(), direct slice(), and accept() (catch + unpinned normal exit)',
+            fallback: "ms3a={$ms3a} accM1={$acceptCountM1}@{$mState->receiveAtHit} step4=" . json_encode([$sibStep3Ran, $sibAccepted]) . " step3=" . json_encode([$slState->slowDispatches, $slState->closedTargetHits, $slState->acceptedInSameSlice]) . " trk=" . json_encode([$oldHalfFirstOk, $oldHalfBurstOk, $allProgFallbackOk, $pendHalfSafeOk]) . " pend=" . json_encode([$p1State->burstAccepted, $p1State->pendingSurvivedStep4, $p1State->pendingProbeRan, $p1State->pendingDelCleared, $p2State->newProbeAdmitted, $p2State->newProbeRan]) . " dBefore={$dState->beforeDestroy} fib=" . implode(',', $fibLog) . " caught={$caughtGuard} slEx=" . json_encode([$sliceExOk, $acceptCatchOk, $acceptNormalUnpinnedOk, $caughtNorm])
          )
             ->expect([
                $blockingFullWaveOk,
@@ -1660,10 +2518,10 @@ return new Test(
                $step4Revalidated,
                $step3BoundedAndSafe,
                $freshTrackBoundedOk,
-               $freshPendingExactOk,
+               $freshPendingExactOk && $p1State->pendingDelCleared,
                $destroyMidWaveZero,
                $fibLog === ['fiber_got_client'],
-               $caughtGuard === 'PRIMARY_INTERLEAVE_ERROR',
+               $caughtGuard === 'PRIMARY_INTERLEAVE_ERROR' && $sliceExOk && $acceptCatchOk && $acceptNormalUnpinnedOk,
             ])
             ->to->be([true, true, true, true, true, true, true, true, true])
             ->assert();

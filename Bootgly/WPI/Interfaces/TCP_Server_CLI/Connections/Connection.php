@@ -124,7 +124,7 @@ class Connection extends Packages
    private static null|Closure $ReclaimProbe = null;
    /** @var null|Closure(self, int, int): int */
    private static null|Closure $LingerProbe = null;
-   /** @var null|Closure(self, array{0:int, 1:int, 2:int, 3:int}, int, int, int, int): int */
+   /** @var null|Closure(self, array{0:int, 1:int, 2:int, 3:int, 4?:int}, int, int, int, int, bool): int */
    private static null|Closure $DrainProbe = null;
    /** @var null|Closure(self, int, int, int): int */
    private static null|Closure $StallProbe = null;
@@ -1136,11 +1136,11 @@ class Connection extends Packages
     * peer-drained bytes), or still inside grace, and `2` when confirmed stalled
     * past grace/stallSeconds (evict abortively via `sever()`).
     *
-    * `$meta` is the 4-tuple `[since, sinceNS, queued, writtenTotal]` owned by
-    * `Connections::$drainingMeta[$id]` so `Packages` adds zero per-connection
-    * drain-probe metadata bytes.
+    * `$meta` is the 5-tuple `[since, sinceNS, queued, writtenTotal, deadlineNS]`
+    * owned by `Connections::$drainingMeta[$id]` so `Packages` adds zero
+    * per-connection drain-probe metadata bytes.
     *
-    * @return Closure(self, array{0:int, 1:int, 2:int, 3:int}, int, int, int, int): int
+    * @return Closure(self, array{0:int, 1:int, 2:int, 3:int, 4?:int}, int, int, int, int, bool): int
     */
    /** @phpstan-ignore method.unused (invoked via Closure::bind from Connections) */
    private static function examine (): Closure
@@ -1153,7 +1153,7 @@ class Connection extends Packages
 
       return self::$DrainProbe = Closure::bind(
          /**
-          * @param array{0:int, 1:int, 2:int, 3:int} $meta
+          * @param array{0:int, 1:int, 2:int, 3:int, 4?:int} $meta
           */
          static function (
             Connection $Candidate,
@@ -1161,12 +1161,17 @@ class Connection extends Packages
             int $now,
             int $nowNS,
             int $stallSeconds,
-            int $graceNS
+            int $graceNS,
+            bool $retrack = false
          ) use ($Gauge): int {
+            if ($Candidate->pendingBuffer !== '') {
+               $Candidate->drainingAt = $Candidate->writtenTotal;
+
+               return 0;
+            }
             if (
                $Candidate->status > Connections::STATUS_ESTABLISHED
                || $Candidate->lingering > 0
-               || $Candidate->pendingBuffer !== ''
             ) {
                $Candidate->drainingAt = $Candidate->writtenTotal + Packages::KERNEL_WRITE_TRACK;
 
@@ -1175,42 +1180,77 @@ class Connection extends Packages
 
             $queued = $Gauge($Candidate);
             if ($queued < Packages::LARGE_WRITE_THRESHOLD) {
-               $Candidate->drainingAt = $Candidate->writtenTotal + Packages::KERNEL_WRITE_RETRACK;
+               $Candidate->drainingAt = $Candidate->writtenTotal + (
+                  $retrack ? Packages::KERNEL_WRITE_RETRACK : Packages::KERNEL_WRITE_TRACK
+               );
 
                return 0;
             }
 
-            // @ First observation: atomically baseline all four snapshot fields
-            //   so inline and 1 s sweep modes always share a consistent window.
+            // @ First observation: atomically baseline all snapshot fields so
+            //   inline and 1 s sweep modes share a consistent window. When a
+            //   stall epoch was carried from `$Writing` with `< 16 KiB` progress
+            //   (`$meta[0] > 0`), preserve `$meta[0..1]`/`$meta[3..4]` (SEC-R8-3).
             $written = $Candidate->writtenTotal;
+            $carriedFresh = false;
             if ($meta[2] < 0) {
-               $meta[0] = $now;
-               $meta[1] = $nowNS;
-               $meta[2] = $queued;
-               $meta[3] = $written;
+               if ($meta[0] > 0 && ($written - $meta[3]) < Packages::WRITE_PROGRESS_QUANTUM) {
+                  $meta[2] = $queued;
+                  $carriedFresh = true;
+               }
+               else {
+                  $meta[0] = $now;
+                  $meta[1] = $nowNS;
+                  $meta[2] = $queued;
+                  $meta[3] = $written;
+                  $meta[4] = 0;
 
-               return 1;
+                  return 1;
+               }
+            }
+            else {
+               // @ True peer-drained bytes: bytes previously queued plus newly
+               //   written bytes minus bytes still queued. Tiny keep-alive writes
+               //   with zero peer reads yield `drained <= 0` and never reset the
+               //   stall clock, while active keep-alive streams draining >= 16 KiB
+               //   refresh cleanly even when writing back-to-back large responses.
+               $drained = ($meta[2] + ($written - $meta[3])) - $queued;
+               if ($drained >= Packages::WRITE_PROGRESS_QUANTUM) {
+                  $meta[0] = $now;
+                  $meta[1] = $nowNS;
+                  $meta[2] = $queued;
+                  $meta[3] = $written;
+                  $meta[4] = 0;
+
+                  return 1;
+               }
             }
 
-            // @ True peer-drained bytes: bytes previously queued plus newly
-            //   written bytes minus bytes still queued. Tiny keep-alive writes
-            //   with zero peer reads yield `drained <= 0` and never reset the
-            //   stall clock, while active keep-alive streams draining >= 16 KiB
-            //   refresh cleanly even when writing back-to-back large responses.
-            $drained = ($meta[2] + ($written - $meta[3])) - $queued;
-            if ($drained >= Packages::WRITE_PROGRESS_QUANTUM) {
-               $meta[0] = $now;
-               $meta[1] = $nowNS;
-               $meta[2] = $queued;
-               $meta[3] = $written;
+            // ? Carried `maxWriteWallTime` deadline already elapsed while pinned.
+            if (($meta[4] ?? 0) > 0 && $nowNS >= $meta[4]) {
+               $Candidate->drainingAt = $written + Packages::KERNEL_WRITE_TRACK;
 
-               return 1;
+               return 2;
             }
 
             // ? Inline high-water / overflow probe mode (`$stallSeconds === 0`):
             //   always requires a positive grace window (`$graceNS > 0`) after
             //   baselining so active fast downloads are never RST-truncated.
+            //   On a first kernel-queue observation carrying userspace
+            //   `$pendingSinceNS` (`$carriedFresh`), only evict immediately once
+            //   the 2 s slow-read floor (`RECLAIM_MIN_AGE`) has elapsed; otherwise
+            //   arm a fresh kernel-drain grace window from `$nowNS` (`CC-R9-1`).
             if ($stallSeconds === 0) {
+               if ($carriedFresh) {
+                  if ($graceNS > 0 && $meta[1] > 0 && ($nowNS - $meta[1]) >= 2_000_000_000) {
+                     $Candidate->drainingAt = $written + Packages::KERNEL_WRITE_TRACK;
+
+                     return 2;
+                  }
+                  $meta[1] = $nowNS;
+
+                  return 1;
+               }
                if ($graceNS > 0 && $meta[1] > 0 && ($nowNS - $meta[1]) >= $graceNS) {
                   $Candidate->drainingAt = $written + Packages::KERNEL_WRITE_TRACK;
 

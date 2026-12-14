@@ -20,11 +20,14 @@ use function file_get_contents;
 use function fread;
 use function gc_collect_cycles;
 use function hrtime;
+use function ini_get;
+use function ini_set;
 use function intdiv;
 use function is_array;
 use function is_resource;
 use function is_string;
 use function json_encode;
+use function max;
 use function memory_get_peak_usage;
 use function memory_get_usage;
 use function memory_reset_peak_usage;
@@ -233,7 +236,7 @@ return new Test(
             ->to->be([true, true, true, $expectedFields, $expectedFields, $expectedFields])
             ->assert();
 
-         // @@ A2) Decoder_Downloading: file upload + text field interleaved, then clean() in finally
+         // @@ A2) Decoder_Downloading: file upload + text field interleaved (both orders: field->file and file->field exercising $filesContainers > 0), then clean() in finally
          $fileBody = "--{$b}\r\n"
             . "Content-Disposition: form-data; name=\"title\"\r\n\r\n"
             . "report\r\n"
@@ -241,24 +244,63 @@ return new Test(
             . "Content-Disposition: form-data; name=\"doc\"; filename=\"sample.txt\"\r\n"
             . "Content-Type: text/plain\r\n\r\n"
             . "file-bytes-0123456789\r\n"
+            . "--{$b}\r\n"
+            . "Content-Disposition: form-data; name=\"after\"\r\n\r\n"
+            . "tail\r\n"
             . "--{$b}--\r\n";
 
          [$StateFile, $ReqFile] = $RunMultipart("--{$b}", $fileBody, 11);
+         [$StateFileOne, $ReqFileOne] = $RunMultipart("--{$b}", $fileBody, 0);
+         // SEC-R8-1 / TP-R8-1: chunk boundary immediately after non-fast part header `\r\n\r\n` MUST NOT drop $headersRaw!
+         [$StateFileSplit, $ReqFileSplit] = $RunMultipartChunks("--{$b}", [
+            "--{$b}\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"sample.txt\"\r\nContent-Type: text/plain\r\n\r\n",
+            "file-bytes-0123456789\r\n--{$b}--\r\n",
+         ]);
+         [$StateMultiHdrSplit, $ReqMultiHdrSplit] = $RunMultipartChunks("--{$b}", [
+            "--{$b}\r\nContent-Disposition: form-data; name=\"comment\"\r\nContent-Type: text/plain\r\n\r\n",
+            "Content-Disposition: form-data; name=\"admin\"\r\n\r\n1\r\n--{$b}--\r\n",
+         ]);
+         [$StateBadHdrSplit, , $PkgBadHdrSplit] = $RunMultipartChunks("--{$b}", [
+            "--{$b}\r\nContent-Disposition: form-data; name=\"\"\r\n\r\n",
+            "Content-Disposition: form-data; name=\"smuggled\"\r\n\r\nevil\r\n--{$b}--\r\n",
+         ]);
          $uploaded = $ReqFile->files['doc'] ?? null;
          $fileContent = (is_array($uploaded) && is_string($uploaded['tmp_name'] ?? null) && $uploaded['tmp_name'] !== '')
             ? (string) @file_get_contents($uploaded['tmp_name'])
             : '';
+         $uploadedSplit = $ReqFileSplit->files['doc'] ?? null;
+         $fileContentSplit = (is_array($uploadedSplit) && is_string($uploadedSplit['tmp_name'] ?? null) && $uploadedSplit['tmp_name'] !== '')
+            ? (string) @file_get_contents($uploadedSplit['tmp_name'])
+            : '';
+         $ReqFileOne->clean();
+         $ReqFileSplit->clean();
 
          yield new Assertion(
-            description: 'H-HSC-35: interleaved text field and file upload parse cleanly with offset cursor'
+            description: 'H-HSC-35: interleaved text/file upload and chunk-boundary non-fast part headers (file upload, multi-header anti-smuggling, malformed 400) parse cleanly with offset cursor'
          )
             ->expect([
                $StateFile === States::Complete,
+               $StateFileOne === States::Complete,
+               $StateFileSplit === States::Complete && $fileContentSplit === 'file-bytes-0123456789',
+               $StateMultiHdrSplit === States::Complete
+                  && $ReqMultiHdrSplit->fields === ['comment' => "Content-Disposition: form-data; name=\"admin\"\r\n\r\n1"],
+               $StateBadHdrSplit === States::Rejected && str_starts_with($PkgBadHdrSplit->rejectedRaw, 'HTTP/1.1 400'),
                $ReqFile->fields,
+               $ReqFileOne->fields,
                is_array($uploaded) ? ($uploaded['name'] ?? '') : '',
                $fileContent,
             ])
-            ->to->be([true, ['title' => 'report'], 'sample.txt', 'file-bytes-0123456789'])
+            ->to->be([
+               true,
+               true,
+               true,
+               true,
+               true,
+               ['title' => 'report', 'after' => 'tail'],
+               ['title' => 'report', 'after' => 'tail'],
+               'sample.txt',
+               'file-bytes-0123456789',
+            ])
             ->assert();
 
          // @@ A3) Decoder_Downloading: malformed part headers (400), exact $maxHead splits (200), & oversized header (413)
@@ -343,20 +385,120 @@ return new Test(
          $esc503Body = "--{$b}\r\nContent-Disposition: form-data; name=\"k&v=1\"\r\n\r\n0123456789abcdef\r\n--{$b}--\r\n";
          [$St503Plain, , $Pkg503Plain] = $RunMultipart("--{$b}", $plain503Body, 0);
          [$St503Esc, , $Pkg503Esc] = $RunMultipart("--{$b}", $esc503Body, 0);
+         // Tight budget below `projected + 65_536` MUST fall back to exact reserve and still complete!
+         Bodies::$maxWorkerBodySize = 55_000;
+         [$StTightOk, $ReqTightOk] = $RunMultipart("--{$b}", $plain503Body, 0);
+         // TP-R8-3: file + completed fast-path field in unfinished chunk under 52_000 B budget MUST 503 (kills $filesContainers = 0)!
+         Bodies::$maxWorkerBodySize = 52_000;
+         $fileThenFieldChunk = "--{$b}\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"f.txt\"\r\n\r\nxy\r\n"
+            . "--{$b}\r\nContent-Disposition: form-data; name=\"after\"\r\n\r\ntail\r\n--{$b}\r\n";
+         $ReqFilesCap = new Request;
+         $ReqFilesCap->reset();
+         $ReqFilesCap->Body->length = strlen($fileThenFieldChunk) + 64;
+         $ReqFilesCap->Body->waiting = true;
+         $DecFilesCap = new Decoder_Downloading;
+         $DecFilesCap->init("--{$b}");
+         $DecFilesCap->Request = $ReqFilesCap;
+         $PkgFilesCap = $MakePackage();
+         $PkgFilesCap->Decoder = $DecFilesCap;
+         $StFilesCap = $DecFilesCap->decode($PkgFilesCap, $fileThenFieldChunk, strlen($fileThenFieldChunk));
+         $ReqFilesCap->clean();
          Bodies::$maxWorkerBodySize = 64 * 1024 * 1024;
+         // TP-R8-3: max_input_nesting_level + 1 brackets on fast-path field MUST reject with 413!
+         $maxNestIni = max(1, (int) ini_get('max_input_nesting_level'));
+         $deepName = 'a' . str_repeat('[b]', $maxNestIni + 1);
+         $deepBody = "--{$b}\r\nContent-Disposition: form-data; name=\"{$deepName}\"\r\n\r\nv\r\n--{$b}--\r\n";
+         [$StNestCap, , $PkgNestCap] = $RunMultipart("--{$b}", $deepBody, 0);
+         // TP-R8-3 + TP-R9-9: maxMultipartFields > max_input_vars with 1 file part + $maxVarsIni fast-path text fields MUST enforce ($fieldsCount + $filesCount > $maxVars -> 413)!
+         $maxVarsIni = max(1, (int) ini_get('max_input_vars'));
+         Request::$maxMultipartFields = $maxVarsIni + 10;
+         $varsFlood = "--{$b}\r\nContent-Disposition: form-data; name=\"up\"; filename=\"a.txt\"\r\n\r\nx\r\n"
+            . str_repeat("--{$b}\r\nContent-Disposition: form-data; name=\"v\"\r\n\r\n1\r\n", $maxVarsIni)
+            . "--{$b}--\r\n";
+         [$StVarsCap, $ReqVarsCap, $PkgVarsCap] = $RunMultipart("--{$b}", $varsFlood, 65_536);
+         $ReqVarsCap->clean();
+         Request::$maxMultipartFields = $oldMaxFields;
+
+         // TP-R9-3: tight-budget $heldCap piecewise transitions (7->8, 3_015->3_016, 3_040->3_041, 4_038->4_039) on a 600-field incomplete chunk (exact loop $projected = ~187_840 B vs ~171_584 B if $heldCap were broken/PHP_INT_MAX): MUST 503 at 186_000 B and Incomplete at 189_000 B!
+         $hcChunk = '';
+         for ($hi = 0; $hi < 600; $hi++) {
+            $hcChunk .= "--{$b}\r\nContent-Disposition: form-data; name=\"f{$hi}\"\r\n\r\nv\r\n";
+         }
+         $hcChunk .= "--{$b}\r\n";
+         $runHc = static function (int $budget) use ($b, $hcChunk, $MakePackage): States {
+            Bodies::$maxWorkerBodySize = $budget;
+            $ReqHc = new Request;
+            $ReqHc->reset();
+            $ReqHc->Body->length = strlen($hcChunk) + 64;
+            $ReqHc->Body->waiting = true;
+            $DecHc = new Decoder_Downloading;
+            $DecHc->init("--{$b}");
+            $DecHc->Request = $ReqHc;
+            $PkgHc = $MakePackage();
+            $PkgHc->Decoder = $DecHc;
+            $StHc = $DecHc->decode($PkgHc, $hcChunk, strlen($hcChunk));
+            $DecHc->disconnect();
+
+            return $StHc;
+         };
+         $hcRej = $runHc(186_000);
+         $hcInc = $runHc(189_000);
+         $heldCapTightOk = $hcRej === States::Rejected
+            && $hcInc === States::Incomplete;
+         Bodies::$maxWorkerBodySize = 64 * 1024 * 1024;
+
+         // TP-R9-5: verify all 6 hoisted fast-loop counters flush back onto $Decoder on chunk-boundary exit!
+         $ReqFlush = new Request;
+         $ReqFlush->reset();
+         $flushChunk = "--{$b}\r\nContent-Disposition: form-data; name=\"k1\"\r\n\r\nhello\r\n--{$b}\r\n";
+         $ReqFlush->Body->length = strlen($flushChunk) + 64;
+         $ReqFlush->Body->waiting = true;
+         $DecFlush = new Decoder_Downloading;
+         $DecFlush->init("--{$b}");
+         $DecFlush->Request = $ReqFlush;
+         $PkgFlush = $MakePackage();
+         $PkgFlush->Decoder = $DecFlush;
+         $StFlush = $DecFlush->decode($PkgFlush, $flushChunk, strlen($flushChunk));
+         $flSnap = [
+            $StFlush->name,
+            (new ReflectionProperty($DecFlush, 'fieldsCount'))->getValue($DecFlush),
+            (new ReflectionProperty($DecFlush, 'fieldsSize'))->getValue($DecFlush),
+            (new ReflectionProperty($DecFlush, 'fieldsBlocks'))->getValue($DecFlush),
+            (new ReflectionProperty($DecFlush, 'nodes'))->getValue($DecFlush),
+            (new ReflectionProperty($DecFlush, 'keysBlocks'))->getValue($DecFlush),
+         ];
+         $hoistedCountersFlushed = $flSnap === ['Incomplete', 1, 5, 64, 1, 64];
+         $DecFlush->disconnect();
+         // TP-R8-3: DELIMITER_INCOMPLETE handoff inside fused fast loop (chunk ends right after `\r\n--{$b}` and `\r\n--{$b}\r`)!
+         [$StDelimSplit1, $ReqDelimSplit1] = $RunMultipartChunks("--{$b}", [
+            "--{$b}\r\nContent-Disposition: form-data; name=\"k1\"\r\n\r\nv1\r\n--{$b}",
+            "\r\nContent-Disposition: form-data; name=\"k2\"\r\n\r\nv2\r\n--{$b}\r",
+            "\nContent-Disposition: form-data; name=\"k3\"\r\n\r\nv3\r\n--{$b}--\r\n",
+         ]);
+         // Invalid delimiter suffix inside fused fast loop MUST reject with 400 Bad Request
+         $badFastDelim = "--{$b}\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nval\r\n--{$b}INVALID\r\n";
+         [$StBadDelim, , $PkgBadDelim] = $RunMultipart("--{$b}", $badFastDelim, 0);
          $ledgerCleanAfter503 = TCP_Server_CLI::$pendingBytes === 0;
 
          yield new Assertion(
-            description: 'H-HSC-35: $singleSlice fast path enforces $maxBodySize (413), $maxMultipartFieldSize (413), and Bodies worker budget (503) on plain and escaped field names'
+            description: 'H-HSC-35: fused fast path enforces $maxBodySize (413), $maxMultipartFieldSize (413), $maxNesting/$maxVars+$filesCount (413), Bodies budget (503 + tight exact-fallback 200 + $filesContainers + $heldCap), hoisted counter flushes, DELIMITER_INCOMPLETE handoff, and invalid delimiter (400)',
+            fallback: json_encode([$hcRej->name, $hcInc->name, $flSnap])
          )
             ->expect([
                $StBodyCap === States::Rejected && str_starts_with($PkgBodyCap->rejectedRaw, 'HTTP/1.1 413'),
                $StFieldCap === States::Rejected && str_starts_with($PkgFieldCap->rejectedRaw, 'HTTP/1.1 413'),
                $St503Plain === States::Rejected && str_starts_with($Pkg503Plain->rejectedRaw, 'HTTP/1.1 503'),
                $St503Esc === States::Rejected && str_starts_with($Pkg503Esc->rejectedRaw, 'HTTP/1.1 503'),
+               $StTightOk === States::Complete && $ReqTightOk->fields === ['plain' => '0123456789abcdef'],
+               $StFilesCap === States::Rejected && str_starts_with($PkgFilesCap->rejectedRaw, 'HTTP/1.1 503'),
+               $StNestCap === States::Rejected && str_starts_with($PkgNestCap->rejectedRaw, 'HTTP/1.1 413'),
+               $StVarsCap === States::Rejected && str_starts_with($PkgVarsCap->rejectedRaw, 'HTTP/1.1 413'),
+               $heldCapTightOk && $hoistedCountersFlushed,
+               $StDelimSplit1 === States::Complete && $ReqDelimSplit1->fields === ['k1' => 'v1', 'k2' => 'v2', 'k3' => 'v3'],
+               $StBadDelim === States::Rejected && str_starts_with($PkgBadDelim->rejectedRaw, 'HTTP/1.1 400'),
                $ledgerCleanAfter503,
             ])
-            ->to->be([true, true, true, true, true])
+            ->to->be([true, true, true, true, true, true, true, true, true, true, true, true])
             ->assert();
 
          // @@ B1) Request JSON fast-skip boundary & bignum decode (H-HSC-36)
@@ -422,6 +564,7 @@ return new Test(
             ->to->be([true, true, true, true, true, true, []])
             ->assert();
          $ReqCut->reset();
+         $cutResetNulled = $ValidatedProp->getValue(null) === null;
 
          // @@ B2) Large JSON (> cutoff): caches verdict in WeakMap, honors cached verdict in input(),
          //        never pins 413-rejected bodies, releases automatically when Request leaves scope,
@@ -566,9 +709,80 @@ return new Test(
          $ReqLargeBad->reset();
          $resetCleared = $ValidatedProp->getValue(null) === null;
 
+         // TP-5: Verify ALL remaining 5 teardown paths (scrub, assume, $shape === null, $least > $share, walk() > $share)
+         //       drop an empty WeakMap back to null when removing the sole cached Request!
+         $PrimeSole = static function () use ($largeValid, $ValidatedProp): Request {
+            $Req = new Request;
+            $Req->reset();
+            $Req->Header->adopt(['content-type' => 'application/json']);
+            $Req->Body->raw = $largeValid;
+            $Req->Body->length = strlen($largeValid);
+            $Req->Body->downloaded = strlen($largeValid);
+            $Req->check();
+            return $Req;
+         };
+         $SoleScrub = $PrimeSole();
+         $SoleScrub->scrub();
+         $soleScrubNull = $ValidatedProp->getValue(null) === null;
+
+         $SoleAssume = $PrimeSole();
+         $pSoleA = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $ConnSoleA = new Connection($pSoleA[0], '127.0.0.1', 0, secure: false);
+         $SoleAssume->assume(new Request, $ConnSoleA);
+         $soleAssumeNull = $ValidatedProp->getValue(null) === null;
+         $ConnSoleA->close();
+         @fclose($pSoleA[1]);
+
+         $SolePcre = $PrimeSole();
+         $oldBacktrack = ini_get('pcre.backtrack_limit');
+         $SolePcre->Body->raw = '{"a":"' . str_repeat('x', 200_000) . '"}';
+         $SolePcre->Body->length = strlen($SolePcre->Body->raw);
+         $SolePcre->Body->downloaded = $SolePcre->Body->length;
+         ini_set('pcre.backtrack_limit', '1');
+         try {
+            $pcreRefused = $SolePcre->check() === false;
+         }
+         finally {
+            if ($oldBacktrack !== false) {
+               ini_set('pcre.backtrack_limit', $oldBacktrack);
+            }
+         }
+         $solePcreNull = $pcreRefused && $ValidatedProp->getValue(null) === null;
+
+         $SoleLeast = $PrimeSole();
+         $soleBomb = '[' . str_repeat('[0],', 199_999) . '[0]]';
+         $SoleLeast->Body->raw = $soleBomb;
+         $SoleLeast->Body->length = strlen($soleBomb);
+         $SoleLeast->Body->downloaded = strlen($soleBomb);
+         $soleLeastNull = $SoleLeast->check() === false && $ValidatedProp->getValue(null) === null;
+         unset($soleBomb);
+
+         $SoleWalk = $PrimeSole();
+         $soleWalkParts = '';
+         for ($k = 0; $k < 18_000; $k++) {
+            $soleWalkParts .= '"' . ($k * 1_000) . '":0,';
+         }
+         $soleWalkBomb = '{' . $soleWalkParts . '"z":0}';
+         $oldMaxWorkSole = TCP_Server_CLI::$maxWorkerPendingBytes;
+         TCP_Server_CLI::$maxWorkerPendingBytes = 1_500_000;
+         $SoleWalk->Body->raw = $soleWalkBomb;
+         $SoleWalk->Body->length = strlen($soleWalkBomb);
+         $SoleWalk->Body->downloaded = strlen($soleWalkBomb);
+         $soleWalkNull = $SoleWalk->check() === false && $ValidatedProp->getValue(null) === null;
+         TCP_Server_CLI::$maxWorkerPendingBytes = $oldMaxWorkSole;
+         unset($soleWalkParts, $soleWalkBomb, $SoleScrub, $SoleAssume, $SolePcre, $SoleLeast, $SoleWalk);
+
+         $allSixNullTeardowns = $cutResetNulled
+            && $resetCleared
+            && $soleScrubNull
+            && $soleAssumeNull
+            && $solePcreNull
+            && $soleLeastNull
+            && $soleWalkNull;
+
          yield new Assertion(
-            description: 'H-HSC-36: WeakMap JSON cache is honored by input(), auto-evicts on scope exit, drops stale entries on 413 ($least & walk()), un-checked 1.16 MB unterminated input() peaks < 1 MiB, and assume/clone/scrub/reset stay clean',
-            fallback: "untermPeak={$untermPeak} cachedFalse=" . json_encode($cachedFalseHonored) . ' bomb=' . json_encode([$bombRefused, $bombNotPinned, $scopeEvicted, $walkBombRefused, $walkBombDroppedStale, $assumeCleared])
+            description: 'H-HSC-36: WeakMap JSON cache is honored by input(), auto-evicts on scope exit, drops stale entries on 413 ($least & walk()), un-checked 1.16 MB unterminated input() peaks < 1 MiB, and all 6 teardown paths release empty WeakMap to null',
+            fallback: "untermPeak={$untermPeak} cachedFalse=" . json_encode($cachedFalseHonored) . ' bomb=' . json_encode([$bombRefused, $bombNotPinned, $scopeEvicted, $walkBombRefused, $walkBombDroppedStale, $assumeCleared]) . ' null6=' . json_encode([$cutResetNulled, $resetCleared, $soleScrubNull, $soleAssumeNull, $solePcreNull, $soleLeastNull, $soleWalkNull])
          )
             ->expect([
                $largeCheck,
@@ -587,7 +801,7 @@ return new Test(
                $largeBadInput,
                $cloneEmpty,
                $scrubCleared,
-               $resetCleared,
+               $allSixNullTeardowns,
             ])
             ->to->be([true, true, true, true, [], ['ok' => 42], true, true, true, true, true, true, true, [], true, true, true])
             ->assert();

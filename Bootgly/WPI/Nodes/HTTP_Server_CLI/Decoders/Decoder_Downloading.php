@@ -1007,15 +1007,22 @@ class Decoder_Downloading extends Decoders implements Disconnecting
          $data = '';
       }
 
-      // ! Hoist boundary invariants and scan `$data` in-place via an `$offset`
-      //   cursor instead of slicing `$data = substr($data, ...)` per part
-      //   (eliminates O(n^2) buffer copying on multi-part floods, H-HSC-35).
+      // ! Hoist boundary invariants and caps outside the loop and scan `$data`
+      //   in-place via an `$offset` cursor instead of slicing `$data` per part
+      //   (eliminates O(n^2) buffer copying and per-part static lookups, H-HSC-35).
       $dashBoundary = $this->boundary;
       $dashBoundaryLen = strlen($dashBoundary);
       $crlfBoundary = "\r\n{$dashBoundary}";
       $crlfBoundaryLen = $dashBoundaryLen + 2;
       $dataLength = strlen($data);
       $offset = 0;
+      $maxHead = Server\Request::$maxMultipartHeaderSize;
+      $maxFields = Server\Request::$maxMultipartFields;
+      $maxFieldSize = Server\Request::$maxMultipartFieldSize;
+      $maxBodySize = Server\Request::$maxBodySize;
+      $maxVars = $this->variables;
+      $maxNesting = $this->nesting;
+      $Bodies = $this->Bodies;
 
       // @@ Process data through state machine
       while ($offset < $dataLength) {
@@ -1084,30 +1091,43 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                break;
 
             case self::STATE_PART_HEADER:
-               $maxHead = Server\Request::$maxMultipartHeaderSize;
                // @ Search for end of headers (\r\n\r\n) in-place when starting a
                //   fresh part header (avoids copying the remaining buffer tail).
-               if ($this->headerBuffer === '') {
-                  $headerEnd = strpos($data, "\r\n\r\n", $offset);
-                  if ($headerEnd === false) {
-                     if (($dataLength - $offset) > $maxHead + 3) {
-                        $reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
-                        break 2;
-                     }
-
-                     // @ Need more data
-                     $this->headerBuffer = $offset === 0 ? $data : substr($data, $offset);
+                if ($this->headerBuffer === '') {
+                  $headersRaw = '';
+                  $fastStatus = $this->collect(
+                     $data,
+                     $dataLength,
+                     $offset,
+                     $crlfBoundary,
+                     $crlfBoundaryLen,
+                     $bodyComplete,
+                     $maxHead,
+                     $maxFields,
+                     $maxFieldSize,
+                     $maxBodySize,
+                     $maxVars,
+                     $maxNesting,
+                     $headersRaw
+                  );
+                  if ($fastStatus === 1) {
+                     break;
+                  }
+                  if ($fastStatus === 2) {
                      break 2;
                   }
-
-                  $headerLen = $headerEnd - $offset;
-                  if ($headerLen > $maxHead) {
+                  if ($fastStatus === 400) {
+                     $reject("HTTP/1.1 400 Bad Request\r\n\r\n");
+                     break 2;
+                  }
+                  if ($fastStatus === 413) {
                      $reject("HTTP/1.1 413 Request Entity Too Large\r\n\r\n");
                      break 2;
                   }
-
-                  $headersRaw = substr($data, $offset, $headerLen);
-                  $offset = $headerEnd + 4;
+                  if ($fastStatus === 503) {
+                     $reject("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+                     break 2;
+                  }
                }
                else {
                   $prevLen = strlen($this->headerBuffer);
@@ -1664,6 +1684,277 @@ class Decoder_Downloading extends Decoders implements Disconnecting
 
       $Package->consumed = $consumed;
       return States::Incomplete;
+   }
+
+   /**
+    * Fused RFC-exact fast loop for consecutive single-line
+    * `Content-Disposition: form-data; name="..."` text fields whose complete
+    * value and next delimiter lie in `$data`. Kept as a dedicated small method
+    * so PHP 8.5/8.6 tracing JIT compiles it with low register pressure and
+    * enforces byte-for-byte identical `Bodies::reserve()` accounting (H-HSC-35).
+    *
+    * Returns: `0` = non-fast header in `$headersRaw`, `1` = fast handled,
+    * `2` = exit outer loop (need more data or `DELIMITER_CLOSED`),
+    * `400`/`413`/`503` = HTTP error status for `$reject`.
+    */
+   private function collect (
+      string $data,
+      int $dataLength,
+      int &$offset,
+      string $crlfBoundary,
+      int $crlfBoundaryLen,
+      bool $bodyComplete,
+      int $maxHead,
+      int $maxFields,
+      int $maxFieldSize,
+      int $maxBodySize,
+      int $maxVars,
+      int $maxNesting,
+      string &$headersRaw
+   ): int
+   {
+      $Bodies = $this->Bodies;
+      $filesContainers = ($this->files === [] && $this->filesKeys === [])
+         ? 0
+         : (count($this->filesKeys) * self::ENTRY_OVERHEAD)
+            + (count($this->files) * (self::NODE_OVERHEAD + (self::RECORD_SLOTS * self::ENTRY_OVERHEAD)))
+            + ($this->filesKeys === [] ? 0 : self::MAP_OVERHEAD)
+            + ($this->files === [] ? 0 : self::MAP_OVERHEAD);
+      $held = strlen($this->fieldsEncoded);
+      $heldBlock = $held <= 7 ? 64 : self::block($held);
+      $heldCap = $held <= 3_015
+         ? $heldBlock - 57
+         : (
+            $held <= 3_040
+               ? 3_040
+               : min(
+                  ((intdiv($held + 57, 4_096) + 1) * 4_096) - 58,
+                  (intdiv($held + 4_127, 4_096) * 4_096) - 32
+               )
+         );
+      $cursor = $offset;
+      $index = count($this->fields);
+      $fieldsCount = $this->fieldsCount;
+      $filesCount = $this->filesCount;
+      $fieldsSize = $this->fieldsSize;
+      $fieldsBlocks = $this->fieldsBlocks;
+      $filesSize = $this->filesSize;
+      $nodesTotal = $this->nodes;
+      $keysBlocks = $this->keysBlocks;
+      $lastFieldName = null;
+      $reserved = 0;
+      $status = 0;
+
+      while ($cursor < $dataLength) {
+         $headerEnd = strpos($data, "\r\n\r\n", $cursor);
+         if ($headerEnd === false) {
+            if (($dataLength - $cursor) > $maxHead + 3) {
+               return 413;
+            }
+
+            // @ Need more data
+            $this->headerBuffer = $cursor === 0 ? $data : substr($data, $cursor);
+            $status = 2;
+            break;
+         }
+
+         $headerLen = $headerEnd - $cursor;
+         if ($headerLen > $maxHead) {
+            return 413;
+         }
+
+         $nameLen = $headerLen - 39;
+         $plain = false;
+         if (
+            $nameLen <= 0
+            || $data[$headerEnd - 1] !== '"'
+            || substr_compare($data, self::FAST_DISPOSITION_PREFIX, $cursor, 38) !== 0
+            || (
+               ($plain = strspn($data, self::PLAIN_NAME, $cursor + 38, $nameLen) === $nameLen) === false
+               && strcspn($data, self::FAST_NAME_FORBIDDEN, $cursor + 38, $nameLen) !== $nameLen
+            )
+         ) {
+            $headersRaw = substr($data, $cursor, $headerLen);
+            $cursor = $headerEnd + 4;
+            $status = 0;
+            break;
+         }
+
+         if ($fieldsCount >= $maxFields) {
+            return 413;
+         }
+         $fieldsCount++;
+
+         $fieldName = substr($data, $cursor + 38, $nameLen);
+         if (
+            $fieldsCount + $filesCount > $maxVars
+            || ($plain ? 0 : substr_count($fieldName, '[')) > $maxNesting
+         ) {
+            return 413;
+         }
+
+         $bodyOffset = $headerEnd + 4;
+         $pos = strpos($data, $crlfBoundary, $bodyOffset);
+         if ($pos === false) {
+            $lastFieldName = $fieldName;
+            $this->fieldBuffer = '';
+            $this->currentFieldSize = 0;
+            $this->state = self::STATE_PART_BODY_FIELD;
+            $cursor = $bodyOffset;
+            $status = 1;
+            break;
+         }
+
+         $afterBoundary = $pos + $crlfBoundaryLen;
+         if (
+            $afterBoundary + 1 < $dataLength
+            && $data[$afterBoundary] === "\r"
+            && $data[$afterBoundary + 1] === "\n"
+         ) {
+            $delimiter = $afterBoundary + 2;
+         }
+         else {
+            $delimiter = self::classify(
+               $data,
+               $afterBoundary,
+               $dataLength,
+               $bodyComplete
+            );
+            if ($delimiter === self::DELIMITER_INVALID) {
+               return 400;
+            }
+            if ($delimiter === self::DELIMITER_INCOMPLETE) {
+               $lastFieldName = $fieldName;
+               $this->fieldBuffer = '';
+               $this->currentFieldSize = 0;
+               $this->state = self::STATE_PART_BODY_FIELD;
+               $cursor = $bodyOffset;
+               $status = 1;
+               break;
+            }
+         }
+
+         $valLen = $pos - $bodyOffset;
+         if (
+            $valLen > $maxFieldSize
+            || $fieldsSize + $valLen > $maxBodySize
+         ) {
+            return 413;
+         }
+
+         if ($plain) {
+            $keys = $nameLen <= 7
+               ? 64
+               : ($nameLen <= 71 ? (($nameLen + 72) & ~15) : self::block($nameLen));
+            $nameBlock = $keys;
+            $nodes = 1;
+            $expanded = $nameLen;
+            $tempName = $nameLen;
+         }
+         else {
+            $keys = self::weigh($fieldName);
+            $nameBlock = $nameLen <= 7
+               ? 64
+               : ($nameLen <= 71 ? (($nameLen + 72) & ~15) : self::block($nameLen));
+            $nodes = 1 + substr_count($fieldName, '[');
+            $expanded = self::expand($fieldName);
+            $tempName = 3 * $nameLen;
+         }
+
+         $digits = $index < 10
+            ? 1
+            : ($index < 100 ? 2 : ($index < 1000 ? 3 : strlen((string) $index)));
+         $entry = $expanded + 2 + $digits;
+         $temporary = $tempName + 2 + $digits;
+         $valBlock = $valLen <= 7
+            ? 64
+            : ($valLen <= 71 ? (($valLen + 72) & ~15) : self::block($valLen));
+         $tempBlock = $temporary <= 7
+            ? 64
+            : ($temporary <= 71 ? (($temporary + 72) & ~15) : self::block($temporary));
+         $nextHeld = $held + $entry;
+         if ($nextHeld <= $heldCap) {
+            $nextHeldBlock = $heldBlock;
+         }
+         else {
+            $nextHeldBlock = $nextHeld <= 71
+               ? (($nextHeld + 72) & ~15)
+               : self::block($nextHeld);
+            $heldCap = $nextHeld <= 3_015
+               ? $nextHeldBlock - 57
+               : (
+                  $nextHeld <= 3_040
+                     ? 3_040
+                     : min(
+                        ((intdiv($nextHeld + 57, 4_096) + 1) * 4_096) - 58,
+                        (intdiv($nextHeld + 4_127, 4_096) * 4_096) - 32
+                     )
+               );
+         }
+
+         // ! `measure()` + `$growth` combine `$index === 0 ? 0 : MAP_OVERHEAD`
+         //   and `$index === 0 ? MAP_OVERHEAD : 0` to one `MAP_OVERHEAD`.
+         $projected = $fieldsBlocks
+            + 192 // 3 * self::block(0): empty fieldBuffer, tailBuffer, headerBuffer
+            + $filesSize
+            + $heldBlock
+            + $nameBlock
+            + (($index + $index + 1) * self::ENTRY_OVERHEAD)
+            + self::MAP_OVERHEAD
+            + $filesContainers
+            + $tempBlock
+            + $nextHeldBlock
+            + $valBlock
+            + $keys
+            + ($nodes * self::NODE_OVERHEAD);
+
+         if ($projected > $reserved) {
+            $batch = $projected + 65_536;
+            if ($Bodies->reserve($batch, $batch)) {
+               $reserved = $batch;
+            }
+            else if ($Bodies->reserve($projected, $projected)) {
+               $reserved = $projected;
+            }
+            else {
+               return 503;
+            }
+         }
+
+         $this->fields[] = $valLen > 0 ? substr($data, $bodyOffset, $valLen) : '';
+         $fieldsSize += $valLen;
+         $fieldsBlocks += $valBlock;
+         $encodedName = $plain ? $fieldName : urlencode($fieldName);
+         $this->fieldsEncoded .= "{$encodedName}={$index}&";
+         $nodesTotal += $nodes;
+         $keysBlocks += $keys;
+         $lastFieldName = $fieldName;
+
+         $index++;
+         $held = $nextHeld;
+         $heldBlock = $nextHeldBlock;
+
+         if ($delimiter === self::DELIMITER_CLOSED) {
+            $this->parsed = true;
+            $status = 2;
+            break;
+         }
+
+         $cursor = $delimiter;
+         $status = 1;
+      }
+
+      $offset = $cursor;
+      $this->fieldsCount = $fieldsCount;
+      $this->fieldsSize = $fieldsSize;
+      $this->fieldsBlocks = $fieldsBlocks;
+      $this->nodes = $nodesTotal;
+      $this->keysBlocks = $keysBlocks;
+      if ($lastFieldName !== null) {
+         $this->currentFieldName = $lastFieldName;
+      }
+
+      return $status;
    }
 
    /**

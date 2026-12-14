@@ -97,15 +97,13 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    private const int LARGE_WRITE_THRESHOLD = 4_096;
    private const int KERNEL_WRITE_TRACK = 32_768;
-   // ! Initial cumulative write threshold for tiny (< 4 KiB) keep-alive writes
-   //   so high-RPS small-response workloads (`baseline`, `limited-conn`,
-   //   `uneven-con`, `echo-ws-pipeline`) never churn `$Draining` / `SO_MEMINFO`,
-   //   while unpipelined `< 4 KiB` slow-read floods still enroll well before
-   //   filling kernel `SO_SNDBUF` (~212 KiB). Any write >= 4 KiB immediately
-   //   lowers `$drainingAt` to `KERNEL_WRITE_TRACK` (32 KiB).
-   private const int KERNEL_WRITE_TINY = 131_072;
+   // ! Retrack backoff after a confirmed drained `SO_MEMINFO` probe when live
+   //   connections are strictly below `Connections::RETRACK_MAX_CONNECTIONS` (512)
+   //   and unpressured: caps total unmonitored worker payload at < 32 MiB while
+   //   halving sweep probes on high-RPS keep-alive benchmarks (`baseline`,
+   //   `echo-ws-pipeline`, `json-comp`).
    /** @phpstan-ignore classConstant.unused (read via Closure::bind from Connection::examine()) */
-   private const int KERNEL_WRITE_RETRACK = 262_144;
+   private const int KERNEL_WRITE_RETRACK = 65_536;
    private const int LINGER_TIMEOUT_WINDOW = 60;
    private const int MAX_GRACEFUL_LINGER_TIMEOUTS = 4;
    /**
@@ -294,7 +292,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    //   in `Connections::$Draining` (`PHP_INT_MAX` while already tracked;
    //   H-HSC-37). Single int eliminates JIT trace splits on the fast lane and
    //   drops `Connection` to 90 backed properties (1,536 B bin, 0 B delta).
-   private int $drainingAt = self::KERNEL_WRITE_TINY;
+   private int $drainingAt = self::KERNEL_WRITE_TRACK;
    //   Worker-wide tumbling window of large-write linger timeouts without peer
    //   EOF: protects unpressured slow WAN downloads while bounding sub-pressure
    //   explicit `Connection: close` slow-read floods to `MAX_GRACEFUL_LINGER_TIMEOUTS`.
@@ -408,7 +406,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    private static null|Closure $Gauge = null;
    /** @var null|Closure(): bool */
    private static null|Closure $Throttle = null;
-   /** @var null|Closure(Connection, bool): void */
+   /** @var null|Closure(Connection, bool, null|array{0:int, 1:int, 2:int, 3:int}): (null|array{0:int, 1:int, 2:int, 3:int}) */
    private static null|Closure $Track = null;
    /** @var null|Closure(Connection, bool): void */
    private static null|Closure $Untrack = null;
@@ -1472,13 +1470,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             // ! Always-on: `expire()` activity signal (idle reaping).
             $this->Connection->writes++;
             $written = ($this->writtenTotal += $sent);
-            if ($sent >= self::LARGE_WRITE_THRESHOLD) {
-               $this->largeWrite = true;
-               if ($this->drainingAt === self::KERNEL_WRITE_TINY) {
-                  $this->drainingAt = self::KERNEL_WRITE_TRACK;
-               }
-            }
-            else if ($this->largeWrite === false && $written >= self::LARGE_WRITE_THRESHOLD) {
+            if ($this->largeWrite === false && $written >= self::LARGE_WRITE_THRESHOLD) {
                $this->largeWrite = true;
             }
             if (Connections::$stats) {
@@ -1491,8 +1483,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                $this->closeAfterDrain = false;
                $this->linger();
             }
-            else if ($written >= $this->drainingAt) {
-               $this->monitor();
+            else if ($written >= $this->drainingAt && $this->monitor() === false) {
+               return false;
             }
 
             // :
@@ -1589,13 +1581,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          if ($sent === $available) {
             $this->Connection->writes++;
             $written = ($this->writtenTotal += $sent);
-            if ($sent >= self::LARGE_WRITE_THRESHOLD) {
-               $this->largeWrite = true;
-               if ($this->drainingAt === self::KERNEL_WRITE_TINY) {
-                  $this->drainingAt = self::KERNEL_WRITE_TRACK;
-               }
-            }
-            else if ($this->largeWrite === false && $written >= self::LARGE_WRITE_THRESHOLD) {
+            if ($this->largeWrite === false && $written >= self::LARGE_WRITE_THRESHOLD) {
                $this->largeWrite = true;
             }
             if (Connections::$stats) {
@@ -1608,8 +1594,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                $this->closeAfterDrain = false;
                $this->linger();
             }
-            else if ($written >= $this->drainingAt) {
-               $this->monitor();
+            else if ($written >= $this->drainingAt && $this->monitor() === false) {
+               return false;
             }
 
             return true;
@@ -1886,6 +1872,23 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       // @ Only the terminal drain drops EVENT_WRITE/deadline. File cursor and
       //   response jobs are both empty here (or close=true discarded them).
       $wasPending = $this->pendingSince !== 0;
+      $carry = null;
+      if (
+         $wasPending
+         && $this->largeWrite
+         && $written < self::WRITE_PROGRESS_QUANTUM
+         && $this->pendingProgress < self::WRITE_PROGRESS_QUANTUM
+      ) {
+         // ? Carry the active stall epoch and write deadline into `$Draining`
+         //   so `< 16 KiB` `$Writing <-> $Draining` oscillation cannot reset
+         //   stall clocks or `maxWriteWallTime` (`SEC-R8-3`).
+         $carry = [
+            $this->pendingSince,
+            $this->pendingSinceNS,
+            max(0, $this->writtenTotal - $this->pendingProgress),
+            $this->writeDeadlineNS,
+         ];
+      }
       $this->reset($Socket);
       $this->account($written);
 
@@ -1895,22 +1898,21 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $this->linger();
       }
       else {
-         $monitored = false;
          if (
             $this->drainingAt !== PHP_INT_MAX
             && (
-               ($wasPending && $written >= self::LARGE_WRITE_THRESHOLD)
+               ($wasPending && $this->largeWrite)
                || $this->writtenTotal >= $this->drainingAt
             )
+            && $this->monitor($carry) === false
          ) {
-            $monitored = true;
-            $this->monitor();
+            return false;
          }
          if (
             $this->decoded instanceof Resuming
-            && ($monitored ? $this->idle : ($this->stagedUploading === [] && ! $this->uploadAwaiting && $this->gathered === '' && self::$relievingActive === false))
+            && $this->idle
             && $this->lingering === 0
-            && $this->closeAfterDrain === false
+            && $this->closeAfterDrain === false // @phpstan-ignore identical.alwaysTrue
             && (
                isSet($this->Connection) === false // @phpstan-ignore isset.initializedProperty
                || $this->Connection->status <= Connections::STATUS_ESTABLISHED
@@ -2005,13 +2007,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $written = $sent;
       if ($sent > 0) {
          $this->writtenTotal += $sent;
-         if ($sent >= self::LARGE_WRITE_THRESHOLD) {
-            $this->largeWrite = true;
-            if ($this->drainingAt === self::KERNEL_WRITE_TINY) {
-               $this->drainingAt = self::KERNEL_WRITE_TRACK;
-            }
-         }
-         else if ($this->largeWrite === false && $this->writtenTotal >= self::LARGE_WRITE_THRESHOLD) {
+         if ($this->largeWrite === false && $this->writtenTotal >= self::LARGE_WRITE_THRESHOLD) {
             $this->largeWrite = true;
          }
       }
@@ -2043,9 +2039,15 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    /** Advance deferred write progress and refresh `$pendingSince` per quantum. */
    private function advance (int $bytes): void
    {
-      $this->pendingProgress += $bytes;
-      if ($this->pendingProgress >= self::WRITE_PROGRESS_QUANTUM) {
-         $this->pendingProgress = 0;
+      // ! Keep `$pendingProgress` monotonic across the deferred spell so terminal
+      //   `drain()` carries `writeDeadlineNS` ONLY when total progress stayed
+      //   below `WRITE_PROGRESS_QUANTUM` (never chaining a completed response's
+      //   deadline onto subsequent keep-alive/HTTP/2 responses, `SEC-R9-1`).
+      $before = intdiv($this->pendingProgress, self::WRITE_PROGRESS_QUANTUM);
+      $this->pendingProgress = ($bytes > 0 && $this->pendingProgress > PHP_INT_MAX - $bytes)
+         ? PHP_INT_MAX
+         : $this->pendingProgress + $bytes;
+      if (intdiv($this->pendingProgress, self::WRITE_PROGRESS_QUANTUM) > $before) {
          $this->pendingSince = time();
          $this->pendingSinceNS = (int) hrtime(true);
       }
@@ -2103,25 +2105,60 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
       $this->pendingBuffer = $pending . $buffer;
       $this->pendingOffset = 0;
+      $carryDeadlineNS = 0;
       if ($this->pendingSince === 0) {
-         $this->pendingSince = time();
-         $this->pendingSinceNS = (int) hrtime(true);
-         $this->pendingProgress = 0;
-         $this->drainingAt = $this->writtenTotal + self::KERNEL_WRITE_TRACK;
-         if (isSet($this->Connection)) { // @phpstan-ignore isset.initializedProperty
-            self::track($this->Connection, true);
+         // ? Never drop an existing `$Draining` or large-write monitoring obligation
+         //   across `$Writing -> drain()` (H-HSC-37): `defer()` only runs after
+         //   kernel `SO_SNDBUF` filled (`EAGAIN`), so terminal drain must re-enroll
+         //   even when the final deferred tail is `< 4 KiB`.
+         if (
+            $this->drainingAt === PHP_INT_MAX
+            || $this->writtenTotal >= $this->drainingAt
+            || $this->largeWrite
+         ) {
+            $this->drainingAt = $this->writtenTotal;
+         }
+         else {
+            $this->drainingAt = min($this->drainingAt, $this->writtenTotal + self::KERNEL_WRITE_TRACK);
+         }
+         $carried = isSet($this->Connection) // @phpstan-ignore isset.initializedProperty
+            ? self::track($this->Connection, true)
+            : null;
+         if (
+            $carried !== null
+            && $carried[0] > 0
+            && ($this->writtenTotal - $carried[2]) < self::WRITE_PROGRESS_QUANTUM
+         ) {
+            // ? Preserve the prior `$Draining` / `$Writing` stall epoch and wall
+            //   deadline across `< 16 KiB` oscillation (`SEC-R8-3`).
+            $this->pendingSince = $carried[0];
+            $this->pendingSinceNS = $carried[1];
+            $this->pendingProgress = max(0, $this->writtenTotal - $carried[2]);
+            $carryDeadlineNS = $carried[3];
+         }
+         else {
+            $this->pendingSince = time();
+            $this->pendingSinceNS = (int) hrtime(true);
+            $this->pendingProgress = 0;
          }
       }
       $fresh = $this->writeDeadlineNS === 0;
       if ($fresh) {
-         $this->pendingDeadline = microtime(true) + (float) Server::$maxWriteWallTime;
+         if ($carryDeadlineNS > 0) {
+            $this->writeDeadlineNS = $carryDeadlineNS;
+            $remainingNS = max(0, $carryDeadlineNS - (int) hrtime(true));
+            $this->pendingDeadline = microtime(true) + ($remainingNS / 1_000_000_000);
+         }
+         else {
+            $this->pendingDeadline = microtime(true) + (float) Server::$maxWriteWallTime;
 
-         $nowNS = (int) hrtime(true);
-         $seconds = max(0, Server::$maxWriteWallTime);
-         $maximumSeconds = intdiv(PHP_INT_MAX - $nowNS, 1_000_000_000);
-         $this->writeDeadlineNS = $seconds > $maximumSeconds
-            ? PHP_INT_MAX
-            : $nowNS + ($seconds * 1_000_000_000);
+            $nowNS = (int) hrtime(true);
+            $seconds = max(0, Server::$maxWriteWallTime);
+            $maximumSeconds = intdiv(PHP_INT_MAX - $nowNS, 1_000_000_000);
+            $this->writeDeadlineNS = $seconds > $maximumSeconds
+               ? PHP_INT_MAX
+               : $nowNS + ($seconds * 1_000_000_000);
+         }
       }
 
       $Event = isset(Server::$Event) ? Server::$Event : null;
@@ -2563,7 +2600,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $this->pendingSince = 0;
       $this->pendingSinceNS = 0;
       $this->pendingProgress = 0;
-      $this->drainingAt = self::KERNEL_WRITE_TINY;
+      $this->drainingAt = self::KERNEL_WRITE_TRACK;
       if ($wasPending && isSet($this->Connection)) { // @phpstan-ignore isset.initializedProperty
          self::untrack($this->Connection, true);
       }
@@ -3816,32 +3853,44 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
       return (self::$Throttle)();
    }
-   /** Register this connection in `Connections::$Draining` after >= 32 KiB untracked writes (H-HSC-37). */
-   private function monitor (): void
+   /**
+    * Register this connection in `Connections::$Draining` after >= 32 KiB untracked writes (H-HSC-37).
+    *
+    * @param null|array{0:int, 1:int, 2:int, 3:int} $carry
+    */
+   private function monitor (null|array $carry = null): bool
    {
       if (
          isSet($this->Connection) === false // @phpstan-ignore isset.initializedProperty
          || $this->Connection->status > Connections::STATUS_ESTABLISHED
       ) {
-         return;
+         return true;
       }
 
       $this->drainingAt = PHP_INT_MAX;
 
-      self::track($this->Connection, false);
+      self::track($this->Connection, false, $carry);
+
+      return $this->Connection->status <= Connections::STATUS_ESTABLISHED; // @phpstan-ignore smallerOrEqual.alwaysTrue
    }
-   /** Register `$Connection` in `Connections::$Writing` or `Connections::$Draining`. */
-   private static function track (Connection $Connection, bool $pending): void
+   /**
+    * Register `$Connection` in `Connections::$Writing` or `Connections::$Draining`.
+    *
+    * @param null|array{0:int, 1:int, 2:int, 3:int} $carry
+    * @return null|array{0:int, 1:int, 2:int, 3:int}
+    */
+   private static function track (Connection $Connection, bool $pending, null|array $carry = null): null|array
    {
       self::$Track ??= Closure::bind(
-         static function (Connection $Connection, bool $pending): void {
-            Connections::track($Connection, $pending);
+         static function (Connection $Connection, bool $pending, null|array $carry): null|array {
+            /** @var null|array{0:int, 1:int, 2:int, 3:int} $carry */
+            return Connections::track($Connection, $pending, $carry);
          },
          null,
          Connections::class
       );
 
-      (self::$Track)($Connection, $pending);
+      return (self::$Track)($Connection, $pending, $carry);
    }
    /** Remove `$Connection` from `Connections::$Writing` or `Connections::$Draining`. */
    private static function untrack (Connection $Connection, bool $pending): void

@@ -13,6 +13,7 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Unit;
 
 use const AF_INET;
 use const BOOTGLY_ROOT_DIR;
+use const PHP_INT_MAX;
 use const PHP_OS_FAMILY;
 use const SO_RCVBUF;
 use const SO_SNDBUF;
@@ -137,6 +138,7 @@ return new Test(
          'pressured', 'memoryPressured', 'drainingPressured', 'drainingEvictions',
          'lastDrainProbeNS', 'overflowTimer', 'overflowToken', 'OverflowLoop',
          'overloaded', 'overloadSeconds', 'lastOverloadNS',
+         'stalledExhaustedAt', 'reclaimExhaustedAt',
       ];
       foreach ($connProps as $prop) {
          $Ref = new ReflectionProperty(Connections::class, $prop);
@@ -417,8 +419,9 @@ return new Test(
          $Evaluate();
          $resDrainClears = $MemPressuredProp->getValue() === false && $PressuredProp->getValue() === false;
 
-         // Inline track($Conn, true) latches $memoryPressured
-         $TransBuf->reserve(25 * 1024 * 1024);
+         // Inline track($Conn, true) latches $memoryPressured at exact budget/2 (32 MiB with resident = 0; TP-8)
+         $ResBuf->release();
+         $TransBuf->reserve(32 * 1024 * 1024);
          [$srvTrackMem] = $TcpPair();
          $ConnTrackMem = new Connection($srvTrackMem, '127.0.0.1', 0, secure: false);
          $Conns[] = $ConnTrackMem;
@@ -426,7 +429,6 @@ return new Test(
          $inlineMemLatch = $MemPressuredProp->getValue() === true && $PressuredProp->getValue() === true;
          $ConnTrackMem->close();
 
-         $ResBuf->release();
          $TransBuf->release();
          Buffers::reset();
          $Evaluate();
@@ -442,7 +444,7 @@ return new Test(
             ->to->be([true, false, true, true, false, true, true, true, true])
             ->assert();
 
-         // @@ B1) Fast drained client, sequential < 32 KiB writes, direct upload(), and $drainingMeta cleanup
+         // @@ B1) Fast drained client, sequential < 32 KiB writes, RETRACK_MAX_CONNECTIONS (512) backoff cap, direct upload(), and $drainingMeta cleanup
          [$srvFast, $cliFast] = $TcpPair();
          $ConnFast = new Connection($srvFast, '127.0.0.1', 0, secure: false);
          $Conns[] = $ConnFast;
@@ -450,48 +452,115 @@ return new Test(
          $ConnFast->writing($srvFast, null, str_repeat('F', 24_576));
          $notTrackedAt24k = isSet($DrainingProp->getValue()[$fastId]) === false;
          $ConnFast->writing($srvFast, null, str_repeat('F', 24_576));
-         $trackedAt48k = isSet($DrainingProp->getValue()[$fastId]) && isSet($DrainingMetaProp->getValue()[$fastId]);
+         $trackedAt48k = isSet($DrainingProp->getValue()[$fastId])
+            && isSet($DrainingMetaProp->getValue()[$fastId])
+            && $DrainingAtProp->getValue($ConnFast) === PHP_INT_MAX;
 
-         $got = 0;
-         for ($i = 0; $i < 50 && $got < 49_152; $i++) {
-            $chunk = @fread($cliFast, 65_536);
-            if (is_string($chunk) && $chunk !== '') {
-               $got += strlen($chunk);
+         $DrainPeer = static function ($PeerSock, int $need): int {
+            $read = 0;
+            for ($i = 0; $i < 60 && $read < $need; $i++) {
+               $chunk = @fread($PeerSock, 65_536);
+               if (is_string($chunk) && $chunk !== '') {
+                  $read += strlen($chunk);
+               }
+               else {
+                  usleep(2_000);
+               }
             }
-            else {
-               usleep(2_000);
-            }
-         }
+            return $read;
+         };
+         $got = $DrainPeer($cliFast, 49_152);
          usleep(10_000);
          Connections::sweep();
+         // Below RETRACK_MAX_CONNECTIONS (512) & unpressured: confirmed drain advances $drainingAt by +65_536 (KERNEL_WRITE_RETRACK)
+         $retrackMark = $GetWrittenTotal($ConnFast) + 65_536;
          $poppedFast = isSet($DrainingProp->getValue()[$fastId]) === false
             && isSet($DrainingMetaProp->getValue()[$fastId]) === false
-            && $DrainingAtProp->getValue($ConnFast) === $GetWrittenTotal($ConnFast) + 262_144;
+            && $DrainingAtProp->getValue($ConnFast) === $retrackMark;
+         // Next 49_152 B stays OUT of $Draining (< 65_536), then +24_576 B (73_728 >= 65_536) re-enrolls with PHP_INT_MAX (TP-3)
+         $ConnFast->writing($srvFast, null, str_repeat('F', 49_152));
+         $retrackSparedAt48k = isSet($DrainingProp->getValue()[$fastId]) === false
+            && $DrainingAtProp->getValue($ConnFast) === $retrackMark;
+         $ConnFast->writing($srvFast, null, str_repeat('F', 24_576));
+         $retrackEnrolledAt72k = isSet($DrainingProp->getValue()[$fastId]) === true
+            && $DrainingAtProp->getValue($ConnFast) === PHP_INT_MAX;
+         $DrainPeer($cliFast, 73_728);
+         usleep(10_000);
+
+         // Exact RETRACK_MAX_CONNECTIONS boundary: 511 -> +65_536, 512 -> +32_768;
+         // plus TP-R8-5: < 512 under $pressured=true or $drainingPressured=true MUST stay at strict +32_768!
+         $ConnsMapPropB1 = new ReflectionProperty(Connections::class, 'Connections');
+         $savedConnsB1 = $ConnsMapPropB1->getValue(null);
+         $at511 = [];
+         for ($k = 0; $k < 511; $k++) {
+            $at511[$k] = $ConnFast;
+         }
+         $ConnsMapPropB1->setValue(null, $at511);
+         Connections::sweep();
+         $retrackAt511Is64k = isSet($DrainingProp->getValue()[$fastId]) === false
+            && $DrainingAtProp->getValue($ConnFast) === $GetWrittenTotal($ConnFast) + 65_536;
+
+         $ConnFast->writing($srvFast, null, str_repeat('F', 73_728));
+         $DrainPeer($cliFast, 73_728);
+         usleep(10_000);
+         $at512 = $at511;
+         $at512[511] = $ConnFast;
+         $ConnsMapPropB1->setValue(null, $at512);
+         Connections::sweep();
+         $retrackAt512Strict32k = $retrackAt511Is64k
+            && isSet($DrainingProp->getValue()[$fastId]) === false
+            && $DrainingAtProp->getValue($ConnFast) === $GetWrittenTotal($ConnFast) + 32_768;
+
+         // < 512 conns with $pressured = true (via $overloaded so evaluate() keeps it latched) -> strict +32_768
+         $ConnsMapPropB1->setValue(null, $savedConnsB1);
+         $ConnFast->writing($srvFast, null, str_repeat('F', 40_960));
+         $DrainPeer($cliFast, 40_960);
+         usleep(10_000);
+         $OverloadedProp->setValue(null, true);
+         Connections::sweep();
+         $retrackUnderPressured32k = isSet($DrainingProp->getValue()[$fastId]) === false
+            && $DrainingAtProp->getValue($ConnFast) === $GetWrittenTotal($ConnFast) + 32_768;
+         $OverloadedProp->setValue(null, false);
+         $PressuredProp->setValue(null, false);
+
+         // < 512 conns with $drainingPressured = true (via $drainingEvictions so evaluate() keeps it latched) -> strict +32_768
+         $ConnFast->writing($srvFast, null, str_repeat('F', 40_960));
+         $DrainPeer($cliFast, 40_960);
+         usleep(10_000);
+         $DrainEvictionsProp->setValue(null, 1);
+         Connections::sweep();
+         $retrackUnderDrainPressured32k = isSet($DrainingProp->getValue()[$fastId]) === false
+            && $DrainingAtProp->getValue($ConnFast) === $GetWrittenTotal($ConnFast) + 32_768;
+         $DrainEvictionsProp->setValue(null, 0);
+         $DrainPressuredProp->setValue(null, false);
+         $PressuredProp->setValue(null, false);
+         $retrackAt512Strict32k = $retrackAt512Strict32k && $retrackUnderPressured32k && $retrackUnderDrainPressured32k;
          $aliveFast = $ConnFast->status === Connections::STATUS_ESTABLISHED;
 
-         // Tiny (< 4 KiB) keep-alive writes stay out of $Draining below KERNEL_WRITE_TINY (128 KiB),
-         // but still enroll at >= 128 KiB so unpipelined tiny slow-read floods cannot fill SO_SNDBUF!
+         // Tiny (< 4 KiB) keep-alive writes enroll at exact KERNEL_WRITE_TRACK (32,768 B; SEC-2 Scenario B)
          [$srvTiny, $cliTiny] = $TcpPair();
          $ConnTiny = new Connection($srvTiny, '127.0.0.1', 0, secure: false);
          $Conns[] = $ConnTiny;
          $tinyId = spl_object_id($ConnTiny);
          $tinyPayload = str_repeat('T', 66);
-         for ($ti = 0; $ti < 1_000; $ti++) {
+         // 496 * 66 = 32,736 B (< 32,768) -> still untracked; +1 more (32,802 >= 32,768) -> tracked!
+         for ($ti = 0; $ti < 496; $ti++) {
             $ConnTiny->writing($srvTiny, null, $tinyPayload);
             if (($ti & 63) === 63) {
                @fread($cliTiny, 65_536);
             }
          }
-         $tinyUnder128kUntracked = isSet($DrainingProp->getValue()[$tinyId]) === false;
-         for ($ti = 0; $ti < 1_000; $ti++) {
-            $ConnTiny->writing($srvTiny, null, $tinyPayload);
-            if (($ti & 63) === 63) {
-               @fread($cliTiny, 65_536);
-            }
-         }
-         $tinyOver128kTracked = isSet($DrainingProp->getValue()[$tinyId]) === true;
+         $tinyUnder32kUntracked = isSet($DrainingProp->getValue()[$tinyId]) === false;
+         $ConnTiny->writing($srvTiny, null, $tinyPayload);
+         $tinyAt32kTracked = isSet($DrainingProp->getValue()[$tinyId]) === true
+            && $DrainingAtProp->getValue($ConnTiny) === PHP_INT_MAX;
          $ConnTiny->close();
-         $poppedFast = $poppedFast && $tinyUnder128kUntracked && $tinyOver128kTracked;
+         $poppedFast = $poppedFast
+            && $retrackSparedAt48k
+            && $retrackEnrolledAt72k
+            && $retrackAt512Strict32k
+            && $tinyUnder32kUntracked
+            && $tinyAt32kTracked;
 
          // Direct Packages::upload() >= 32 KiB enrolls in $Draining and close() clears $drainingMeta
          [$srvUp] = $TcpPair();
@@ -710,9 +779,10 @@ return new Test(
                && $DrainPressuredProp->getValue() === false
                && $PressuredProp->getValue() === false;
 
-            // Above-DRAINING_CAP enrollment-time baselining (Connections.php:733-747):
-            // 1) Already-drained NEW TCP socket is dropped immediately without entering $Draining;
-            // 2) Stalled NEW TCP socket is enrolled with pre-stamped $drainingMeta[$id][1] > 0!
+            // Above-DRAINING_CAP enrollment-time baselining (Connections.php:840-906) + TP-R8-5 ($retrack under pressure) + PERF-R8-1 (head rotation at exact 384):
+            // 1) Already-drained NEW TCP socket is dropped immediately without entering $Draining (+65_536 unpressured vs +32_768 pressured);
+            // 2) Stalled NEW TCP socket is enrolled with pre-stamped $drainingMeta[$id][1] > 0;
+            // 3) At exact DRAINING_CAP (384) with already-drained head, enrolling hot socket pops stale head and takes the freed slot (PERF-R8-1)!
             [$srvEnFast, $cliEnFast] = $TcpPair();
             $ConnEnFast = new Connection($srvEnFast, '127.0.0.1', 0, secure: false);
             $Conns[] = $ConnEnFast;
@@ -728,8 +798,161 @@ return new Test(
             }
             usleep(10_000);
             $Untrack($ConnEnFast, false);
+            $PressuredProp->setValue(null, true);
             $Track($ConnEnFast, false);
-            $enrollFastDropped = isSet($DrainingProp->getValue()[spl_object_id($ConnEnFast)]) === false;
+            $PressuredProp->setValue(null, false);
+            $trackPressuredStrict32k = $DrainingAtProp->getValue($ConnEnFast) === $GetWrittenTotal($ConnEnFast) + 32_768;
+            $DrainPressuredProp->setValue(null, true);
+            $Track($ConnEnFast, false);
+            $DrainPressuredProp->setValue(null, false);
+            $trackPressuredStrict32k = $trackPressuredStrict32k
+               && $DrainingAtProp->getValue($ConnEnFast) === $GetWrittenTotal($ConnEnFast) + 32_768;
+            $Track($ConnEnFast, false);
+            $enrollFastDropped = isSet($DrainingProp->getValue()[spl_object_id($ConnEnFast)]) === false
+               && $trackPressuredStrict32k
+               && $DrainingAtProp->getValue($ConnEnFast) === $GetWrittenTotal($ConnEnFast) + 65_536;
+
+            // Save >512 $Draining/$SlowLingering fixture before drain() / PERF-R8-1 subtests mutate it
+            $savedSlPerf = $SlowLingeringProp->getValue(null);
+            $savedDrPerf = $DrainingProp->getValue(null);
+            $savedMetaPerf = $DrainingMetaProp->getValue(null);
+
+            // TP-R8-5: Connections::drain() also respects $retrack suppression under $pressured=true & $drainingPressured=true!
+            $DrainingProp->setValue(null, [spl_object_id($ConnEnFast) => $ConnEnFast] + $DrainingProp->getValue(null));
+            $DrainingMetaProp->setValue(null, [spl_object_id($ConnEnFast) => [0, 0, -1, 0, 0]] + $DrainingMetaProp->getValue(null));
+            $PressuredProp->setValue(null, true);
+            $DrainOverflow();
+            $PressuredProp->setValue(null, false);
+            $drainPressuredStrict32k = isSet($DrainingProp->getValue()[spl_object_id($ConnEnFast)]) === false
+               && $DrainingAtProp->getValue($ConnEnFast) === $GetWrittenTotal($ConnEnFast) + 32_768;
+            $DrainingProp->setValue(null, [spl_object_id($ConnEnFast) => $ConnEnFast] + $savedDrPerf);
+            $DrainingMetaProp->setValue(null, [spl_object_id($ConnEnFast) => [0, 0, -1, 0, 0]] + $savedMetaPerf);
+            $DrainPressuredProp->setValue(null, true);
+            $DrainOverflow();
+            $DrainPressuredProp->setValue(null, false);
+            $drainPressuredStrict32k = $drainPressuredStrict32k
+               && isSet($DrainingProp->getValue()[spl_object_id($ConnEnFast)]) === false
+               && $DrainingAtProp->getValue($ConnEnFast) === $GetWrittenTotal($ConnEnFast) + 32_768;
+            // TP-R9-6: unpressured drain() MUST relax retrack to +65_536!
+            $DrainingProp->setValue(null, [spl_object_id($ConnEnFast) => $ConnEnFast] + $savedDrPerf);
+            $DrainingMetaProp->setValue(null, [spl_object_id($ConnEnFast) => [0, 0, -1, 0, 0]] + $savedMetaPerf);
+            $DrainOverflow();
+            $drainPressuredStrict32k = $drainPressuredStrict32k
+               && isSet($DrainingProp->getValue()[spl_object_id($ConnEnFast)]) === false
+               && $DrainingAtProp->getValue($ConnEnFast) === $GetWrittenTotal($ConnEnFast) + 65_536;
+
+            // PERF-R8-1 + SEC-R9-2 + PERF-R9-1 + CL-R9-1 + CC-R9-4 + TP-R9-8:
+            // (a) At exact DRAINING_CAP (384) with already-drained head, enrolling hot conn pops stale head and enters $Draining at PHP_INT_MAX;
+            // (b) At exact 384 with a 100 ms WAN head (< 250 ms DRAINING_GRACE_NS), head is SPARED (SEC-R9-2);
+            // (c) At 385 (> DRAINING_CAP) with drained head, track() skips un-throttled head pop (PERF-R9-1);
+            // (d) At exact 384 with 300 ms stalled head ($hVerdict === 2), head is evicted, pressure latches via early-return evaluate(), AND re-entrant defer() on $Connection does NOT dual-enroll into $Draining (CL-R9-1 + TP-R9-8)!
+            $fakeSl127 = [];
+            for ($k = 0; $k < 127; $k++) {
+               $fakeSl127[910_000 + $k] = $padConns[$k];
+            }
+            $dr384 = [spl_object_id($ConnEnFast) => $ConnEnFast];
+            $meta384 = [spl_object_id($ConnEnFast) => [0, 0, -1, 0, 0]];
+            for ($k = 0; $k < 256; $k++) {
+               $poid = spl_object_id($padConns[$k]);
+               $dr384[$poid] = $padConns[$k];
+               $meta384[$poid] = [0, 0, -1, 0, 0];
+            }
+            $SlowLingeringProp->setValue(null, $fakeSl127); // 127 + 257 = 384 === DRAINING_CAP
+            $DrainingProp->setValue(null, $dr384);
+            $DrainingMetaProp->setValue(null, $meta384);
+            $LastProbeProp->setValue(null, (int) hrtime(true)); // suppress batch loop to isolate head-pop
+            [$srvHot] = $TcpPair();
+            $ConnHot = new Connection($srvHot, '127.0.0.1', 0, secure: false);
+            $Conns[] = $ConnHot;
+            $hotOid = spl_object_id($ConnHot);
+            $DrainingAtProp->setValue($ConnHot, PHP_INT_MAX);
+            $Track($ConnHot, false);
+            $perfHeadRotationOk = isSet($DrainingProp->getValue()[spl_object_id($ConnEnFast)]) === false
+               && isSet($DrainingProp->getValue()[$hotOid]) === true
+               && $DrainingAtProp->getValue($ConnHot) === PHP_INT_MAX;
+
+            // (b) SEC-R9-2: 100 ms aged stalled head at exact 384 MUST be spared (250 ms grace, NOT 50 ms)!
+            [$srvWan384] = $TcpPair(clientRcvBuf: 4_096, serverSndBuf: 1_048_576);
+            $ConnWan384 = new Connection($srvWan384, '127.0.0.1', 0, secure: false);
+            $Conns[] = $ConnWan384;
+            $ConnWan384->writing($srvWan384, null, str_repeat('W', 307_200));
+            $wan384Id = spl_object_id($ConnWan384);
+            $dr384Wan = [$wan384Id => $ConnWan384];
+            $meta384Wan = [$wan384Id => [time(), (int) hrtime(true) - 100_000_000, $Gauge($ConnWan384), $GetWrittenTotal($ConnWan384), 0]];
+            for ($k = 0; $k < 256; $k++) {
+               $poid = spl_object_id($padConns[$k]);
+               $dr384Wan[$poid] = $padConns[$k];
+               $meta384Wan[$poid] = [0, 0, -1, 0, 0];
+            }
+            $SlowLingeringProp->setValue(null, $fakeSl127);
+            $DrainingProp->setValue(null, $dr384Wan);
+            $DrainingMetaProp->setValue(null, $meta384Wan);
+            $LastProbeProp->setValue(null, (int) hrtime(true));
+            $Untrack($ConnHot, false);
+            $Track($ConnHot, false);
+            $wan384SparedOk = $ConnWan384->status === Connections::STATUS_ESTABLISHED
+               && $DrainPressuredProp->getValue() === false;
+
+            // (c) PERF-R9-1: at 385 (> DRAINING_CAP), head-pop is skipped (drained head stays untouched during cooldown)!
+            $fakeSl128 = $fakeSl127;
+            $fakeSl128[910_127] = $padConns[127]; // 128 + 257 = 385
+            $SlowLingeringProp->setValue(null, $fakeSl128);
+            $DrainingProp->setValue(null, $dr384);
+            $DrainingMetaProp->setValue(null, $meta384);
+            $LastProbeProp->setValue(null, (int) hrtime(true));
+            $Untrack($ConnHot, false);
+            $Track($ConnHot, false);
+            $overCap385SkipsHeadPop = isSet($DrainingProp->getValue()[spl_object_id($ConnEnFast)]) === true;
+
+            // (d) CL-R9-1 + TP-R9-8: 300 ms stalled head at exact 384 is evicted ($hVerdict===2), latches pressure on early return,
+            //     and re-entrant defer() on $ConnHot inside head's disconnect hook MUST NOT dual-enroll $ConnHot in $Draining!
+            $meta384Wan[$wan384Id] = [time(), (int) hrtime(true) - 300_000_000, $Gauge($ConnWan384), $GetWrittenTotal($ConnWan384), 0];
+            $SlowLingeringProp->setValue(null, $fakeSl127);
+            $DrainingProp->setValue(null, $dr384Wan);
+            $DrainingMetaProp->setValue(null, $meta384Wan);
+            $LastProbeProp->setValue(null, (int) hrtime(true));
+            $DrainEvictionsProp->setValue(null, 0);
+            $DrainPressuredProp->setValue(null, false);
+            $PressuredProp->setValue(null, false);
+            Ownership::attach($ConnWan384, new class ($ConnHot, $srvHot, $Defer) implements Disconnecting {
+               // * Data
+               private Connection $Target;
+               /** @var resource */
+               private $Sock;
+               private Closure $Defer;
+               /** @param resource $Sock */
+               public function __construct (Connection $Target, $Sock, Closure $Defer)
+               {
+                  $this->Target = $Target;
+                  $this->Sock = $Sock;
+                  $this->Defer = $Defer;
+               }
+               public function disconnect (): void
+               {
+                  ($this->Defer)($this->Target, $this->Sock, 'REENT');
+               }
+            });
+            $Untrack($ConnHot, false);
+            $Track($ConnHot, false);
+            $headEvictReentSafeOk = $ConnWan384->status > Connections::STATUS_ESTABLISHED
+               && $DrainPressuredProp->getValue() === true
+               && $PressuredProp->getValue() === true
+               && isSet($WritingProp->getValue()[$hotOid]) === true
+               && isSet($DrainingProp->getValue()[$hotOid]) === false;
+            $ConnWan384->close();
+            $ConnHot->close();
+            $DrainEvictionsProp->setValue(null, 0);
+            $DrainPressuredProp->setValue(null, false);
+            $PressuredProp->setValue(null, false);
+            $SlowLingeringProp->setValue(null, $savedSlPerf);
+            $DrainingProp->setValue(null, $savedDrPerf);
+            $DrainingMetaProp->setValue(null, $savedMetaPerf);
+            $enrollFastDropped = $enrollFastDropped
+               && $drainPressuredStrict32k
+               && $perfHeadRotationOk
+               && $wan384SparedOk
+               && $overCap385SkipsHeadPop
+               && $headEvictReentSafeOk;
 
             [$srvEnStall] = $TcpPair(clientRcvBuf: 4_096, serverSndBuf: 1_048_576);
             $ConnEnStall = new Connection($srvEnStall, '127.0.0.1', 0, secure: false);
@@ -923,8 +1146,13 @@ return new Test(
             $DrainingProp->setValue(null, [spl_object_id($ConnHwSpare) => $ConnHwSpare]);
             $DrainingMetaProp->setValue(null, [spl_object_id($ConnHwSpare) => [time() - 4, (int) hrtime(true) - 4_000_000_000, $qHwSpare, $GetWrittenTotal($ConnHwSpare)]]);
             $SlowLingeringProp->setValue(null, $slow256); // 1 + 256 = 257 (> DRAINING_HIGH_WATER) -> EVICTED at 4s >= RECLAIM_MIN_AGE!
+            $DrainPressuredProp->setValue(null, false);
+            $PressuredProp->setValue(null, false);
             Connections::sweep();
-            $hwAt257Evicted = $ConnHwSpare->status > Connections::STATUS_ESTABLISHED;
+            // TP-4: single evicting sweep MUST immediately latch $drainingPressured & $pressured via second evaluate()!
+            $hwAt257Evicted = $ConnHwSpare->status > Connections::STATUS_ESTABLISHED
+               && $DrainPressuredProp->getValue() === true
+               && $PressuredProp->getValue() === true;
             $sweepHighWaterOk = $hwAt256Spared && $hwAt257Evicted;
             $SlowLingeringProp->setValue(null, []);
 
@@ -992,7 +1220,6 @@ return new Test(
             $DrainingProp->setValue(null, []);
             $DrainingMetaProp->setValue(null, []);
             TCP_Server_CLI::$Event = $savedEvB3;
-            Connections::sweep();
 
             // Close B3 pad connections & peer FDs IMMEDIATELY (Test Proof #11)
             foreach ($padConns as $C) {
@@ -1003,6 +1230,10 @@ return new Test(
                   @fclose($ps);
                }
             }
+            // TP-4: with $Draining === [] and $drainingPressured === true, a SINGLE sweep MUST clear pressure via guarded second evaluate()!
+            $DrainEvictionsProp->setValue(null, 1);
+            $DrainPressuredProp->setValue(null, true);
+            $PressuredProp->setValue(null, true);
             Connections::sweep();
             $quietSweepCleared = $DrainPressuredProp->getValue() === false
                && $PressuredProp->getValue() === false
@@ -1105,6 +1336,15 @@ return new Test(
 
                $ConnTls->close();
                $rawClearedOnClose = isSet($RawSocketsProp->getValue(null)[$ConnTls]) === false;
+
+               // TP-8: Clean TLS close ($reset === false, $clearedRaw === false) MUST also drop $RawSockets[$ConnCleanTls]!
+               [$srvCleanTls] = $TcpPair(serverCtx: $sslCtx);
+               $ConnCleanTls = new Connection($srvCleanTls, '127.0.0.1', 0, secure: true);
+               $rawHadCleanTls = isSet($RawSocketsProp->getValue(null)[$ConnCleanTls]);
+               $ConnCleanTls->close();
+               $rawClearedOnClose = $rawClearedOnClose
+                  && $rawHadCleanTls
+                  && isSet($RawSocketsProp->getValue(null)[$ConnCleanTls]) === false;
 
                // Unclosed TLS Connection (NO close() call!) frees its WeakMap entry automatically when loop releases handshake timer & GC runs (Test Proof #5)
                $TempDropLoop = new Select($Connections);
@@ -1590,6 +1830,9 @@ return new Test(
                $H = $this->Handler;
                $oid = spl_object_id($this->Target);
 
+               // (0) $relievingActive MUST be true inside active rescue() (TP-1)
+               $this->results['activeInside'] = (new ReflectionProperty(Packages::class, 'relievingActive'))->getValue(null) === true;
+
                // (1) $idle hook MUST return false while relieving even with zero pending/gathered/uploading state
                $this->results['idle'] = ($this->IsIdle)($this->Target) === false;
 
@@ -1682,7 +1925,9 @@ return new Test(
             && $matrixDeferRet === false
             && $matrixWire === ''
             && $RelievingProp->getValue(null) === []
+            && $RelievingActiveProp->getValue(null) === false
             && $matrixResults === [
+               'activeInside' => true,
                'idle' => true,
                'write' => true,
                'flush' => true,
@@ -1704,6 +1949,138 @@ return new Test(
          $ConnMB->close();
          @fclose($pMA[1]);
          @fclose($pMB[1]);
+
+         // TP-1 + SEC-5/CL-2: Nested rescue() keeps $relievingActive === true for outer A after inner B exits,
+         // AND unrelated HTTP/2 Resuming Connection C draining < 4 KiB during A's rescue() STILL calls resume()!
+         Buffers::reset();
+         (new ReflectionProperty(Connections::class, 'stalledExhaustedAt'))->setValue(null, 0);
+         TCP_Server_CLI::$maxWorkerPendingBytes = 400_000;
+         TCP_Server_CLI::$maxPendingBytes = 400_000;
+         $pNestV1 = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $pNestV2 = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $pNestA = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $pNestB = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         [$srvNestC] = $TcpPair();
+         $ConnNestV1 = new Connection($pNestV1[0], '127.0.0.1', 0, secure: false);
+         $ConnNestV2 = new Connection($pNestV2[0], '127.0.0.1', 0, secure: false);
+         $ConnNestA = new Connection($pNestA[0], '127.0.0.1', 0, secure: false);
+         $ConnNestB = new Connection($pNestB[0], '127.0.0.1', 0, secure: false);
+         $ConnNestC = new Connection($srvNestC, '127.0.0.1', 0, secure: false);
+         $Conns[] = $ConnNestC;
+         $Defer($ConnNestC, $srvNestC, 'TINY_C');
+         $nestCResumed = 0;
+         $ConnNestC->decoded = new class ($nestCResumed) implements Resuming {
+            // * Data
+            private int $count;
+            public function __construct (int &$count)
+            {
+               $this->count = &$count;
+            }
+            public function resume (): void
+            {
+               $this->count++;
+            }
+         };
+         $Defer($ConnNestV1, $pNestV1[0], str_repeat('1', 220_000));
+         $Defer($ConnNestV2, $pNestV2[0], str_repeat('2', 150_000));
+         $AgePending($ConnNestV1, 5);
+         $AgePending($ConnNestV2, 5);
+         $nestedActiveAfterInner = false;
+         $nestedOuterStillBlocked = false;
+         Ownership::attach($ConnNestV1, new class (
+            $ConnNestA,
+            $pNestA[0],
+            $ConnNestB,
+            $pNestB[0],
+            $ConnNestC,
+            $srvNestC,
+            $Defer,
+            $RelievingActiveProp,
+            $nestedActiveAfterInner,
+            $nestedOuterStillBlocked
+         ) implements Disconnecting {
+            // * Data
+            private Connection $ConnA;
+            /** @var resource */
+            private $SockA;
+            private Connection $ConnB;
+            /** @var resource */
+            private $SockB;
+            private Connection $ConnC;
+            /** @var resource */
+            private $SockC;
+            private Closure $Defer;
+            private ReflectionProperty $ActiveProp;
+            private bool $activeAfterInner;
+            private bool $outerStillBlocked;
+            /** @param resource $SockA @param resource $SockB @param resource $SockC */
+            public function __construct (
+               Connection $ConnA,
+               $SockA,
+               Connection $ConnB,
+               $SockB,
+               Connection $ConnC,
+               $SockC,
+               Closure $Defer,
+               ReflectionProperty $ActiveProp,
+               bool &$activeAfterInner,
+               bool &$outerStillBlocked
+            )
+            {
+               $this->ConnA = $ConnA;
+               $this->SockA = $SockA;
+               $this->ConnB = $ConnB;
+               $this->SockB = $SockB;
+               $this->ConnC = $ConnC;
+               $this->SockC = $SockC;
+               $this->Defer = $Defer;
+               $this->ActiveProp = $ActiveProp;
+               $this->activeAfterInner = &$activeAfterInner;
+               $this->outerStillBlocked = &$outerStillBlocked;
+            }
+            public function disconnect (): void
+            {
+               // Unrelated HTTP/2 Connection C draining < 4 KiB during A's rescue() MUST still resume() (SEC-5/CL-2)!
+               $this->ConnC->writing($this->SockC, null, '');
+               // Trigger inner rescue() on sibling B (evicts V2), then verify $relievingActive stays true for outer A!
+               ($this->Defer)($this->ConnB, $this->SockB, str_repeat('B', 280_000));
+               $this->activeAfterInner = $this->ActiveProp->getValue(null) === true;
+               $this->outerStillBlocked = $this->ConnA->writing($this->SockA, null, 'BLOCKED') === false;
+            }
+         });
+         $Defer($ConnNestA, $pNestA[0], str_repeat('A', 220_000));
+         $nestedRescueOk = $nestedActiveAfterInner
+            && $nestedOuterStillBlocked
+            && $nestCResumed === 1
+            && $RelievingActiveProp->getValue(null) === false
+            && $RelievingProp->getValue(null) === [];
+         $ConnNestA->close();
+         $ConnNestB->close();
+         $ConnNestC->close();
+         @fclose($pNestV1[1]);
+         @fclose($pNestV2[1]);
+         @fclose($pNestA[1]);
+         @fclose($pNestB[1]);
+         $rescueMatrixOk = $rescueMatrixOk && $nestedRescueOk;
+
+         // CC-5: Standalone unadmitted Connection in $Writing holding >= 50% worker budget clears $memoryPressured/$pressured on a SINGLE sweep()!
+         Buffers::reset();
+         TCP_Server_CLI::$maxWorkerPendingBytes = 200_000;
+         TCP_Server_CLI::$maxPendingBytes = 200_000;
+         $DrainingProp->setValue(null, []);
+         $DrainPressuredProp->setValue(null, false);
+         $pStand = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         $ConnStand = new Connection($pStand[0], '127.0.0.1', 0, secure: false);
+         $Defer($ConnStand, $pStand[0], str_repeat('M', 120_000));
+         $standWasPressured = $MemPressuredProp->getValue() === true && $PressuredProp->getValue() === true;
+         $AgePending($ConnStand, 5);
+         Connections::sweep();
+         $standClearedOnSingleSweep = $standWasPressured
+            && $ConnStand->status > Connections::STATUS_ESTABLISHED
+            && $MemPressuredProp->getValue() === false
+            && $PressuredProp->getValue() === false;
+         @fclose($pStand[1]);
+         $rescueMatrixOk = $rescueMatrixOk && $standClearedOnSingleSweep;
 
          TCP_Server_CLI::$maxWorkerPendingBytes = 64 * 1024 * 1024;
          TCP_Server_CLI::$maxPendingBytes = 16 * 1024 * 1024;
@@ -1731,6 +2108,192 @@ return new Test(
          $drainHandedOff = isSet($WritingProp->getValue()[spl_object_id($ConnDr)]) === false
             && isSet($DrainingProp->getValue()[spl_object_id($ConnDr)])
             && $resumedCount === 1;
+
+         // SEC-1 / CC-1: Active $Draining socket (Path A) and large-write socket (Path B) deferring < 4 KiB tail
+         // MUST preserve $drainingAt <= $writtenTotal and re-enroll in $Draining on drain() (no SO_SNDBUF escape)!
+         [$srvEscA] = $TcpPair();
+         $ConnEscA = new Connection($srvEscA, '127.0.0.1', 0, secure: false);
+         $Conns[] = $ConnEscA;
+         $ConnEscA->writing($srvEscA, null, str_repeat('E', 49_152));
+         $escAId = spl_object_id($ConnEscA);
+         $escAWasDraining = isSet($DrainingProp->getValue()[$escAId])
+            && $DrainingAtProp->getValue($ConnEscA) === PHP_INT_MAX;
+         $Defer($ConnEscA, $srvEscA, str_repeat('t', 100));
+         $escAMarkPreserved = $DrainingAtProp->getValue($ConnEscA) === $GetWrittenTotal($ConnEscA);
+         $ConnEscA->writing($srvEscA, null, '');
+         $escAReenrolled = $escAWasDraining
+            && $escAMarkPreserved
+            && isSet($WritingProp->getValue()[$escAId]) === false
+            && isSet($DrainingProp->getValue()[$escAId]) === true;
+         $ConnEscA->close();
+
+         [$srvEscB] = $TcpPair();
+         $ConnEscB = new Connection($srvEscB, '127.0.0.1', 0, secure: false);
+         $Conns[] = $ConnEscB;
+         $escBId = spl_object_id($ConnEscB);
+         $ConnEscB->writing($srvEscB, null, str_repeat('L', 16_384)); // >= 4 KiB ($largeWrite=true), < 32 KiB
+         $Defer($ConnEscB, $srvEscB, str_repeat('s', 200));
+         // TP-R8-4: defer() MUST lower $drainingAt to $writtenTotal immediately on $largeWrite (kills deleting `|| $this->largeWrite`)!
+         $escBMarkLowered = $DrainingAtProp->getValue($ConnEscB) === $GetWrittenTotal($ConnEscB);
+         $ConnEscB->writing($srvEscB, null, '');
+         $escBEnrolled = $escBMarkLowered
+            && isSet($WritingProp->getValue()[$escBId]) === false
+            && isSet($DrainingProp->getValue()[$escBId]) === true;
+         $ConnEscB->close();
+
+         // TP-R8-4: fresh socket ($writtenTotal = 0, $drainingAt = 32_768) deferring 6 KiB, draining 5 KiB (latches $largeWrite=true)
+         // then draining a < 4 KiB tail (1 KiB, $writtenTotal < 32_768) MUST still enroll via `($wasPending && $this->largeWrite)`!
+         [$srvEscC] = $TcpPair();
+         $ConnEscC = new Connection($srvEscC, '127.0.0.1', 0, secure: false);
+         $Conns[] = $ConnEscC;
+         $escCId = spl_object_id($ConnEscC);
+         $LargeWriteProp = new ReflectionProperty(Packages::class, 'largeWrite');
+         $Defer($ConnEscC, $srvEscC, str_repeat('c', 1_024));
+         // Simulate step-1 drain having written >= 4_096 B ($largeWrite = true) while $drainingAt stays 32_768 (> $writtenTotal)
+         $LargeWriteProp->setValue($ConnEscC, true);
+         $DrainingAtProp->setValue($ConnEscC, 32_768);
+         $ConnEscC->writing($srvEscC, null, '');
+         $escCEnrolled = $GetWrittenTotal($ConnEscC) < 32_768
+            && isSet($WritingProp->getValue()[$escCId]) === false
+            && isSet($DrainingProp->getValue()[$escCId]) === true;
+         $ConnEscC->close();
+
+         // SEC-R8-3: oscillating $Writing <-> $Draining with < 16 KiB drain MUST preserve $pendingSince, $pendingSinceNS, and $writeDeadlineNS!
+         $PendingSinceProp = new ReflectionProperty(Packages::class, 'pendingSince');
+         $PendingSinceNSProp = new ReflectionProperty(Packages::class, 'pendingSinceNS');
+         $PendingProgressProp = new ReflectionProperty(Packages::class, 'pendingProgress');
+         $WriteDeadlineNSProp = new ReflectionProperty(Packages::class, 'writeDeadlineNS');
+         [$srvOsc] = $TcpPair();
+         $ConnOsc = new Connection($srvOsc, '127.0.0.1', 0, secure: false);
+         $Conns[] = $ConnOsc;
+         $oscId = spl_object_id($ConnOsc);
+         $ConnOsc->writing($srvOsc, null, str_repeat('O', 16_384));
+         $Defer($ConnOsc, $srvOsc, str_repeat('o', 200));
+         $oldSinceOsc = time() - 3;
+         $oldSinceNSOsc = (int) hrtime(true) - 3_000_000_000;
+         $oldDeadlineOsc = (int) hrtime(true) + 10_000_000_000;
+         $PendingSinceProp->setValue($ConnOsc, $oldSinceOsc);
+         $PendingSinceNSProp->setValue($ConnOsc, $oldSinceNSOsc);
+         $WriteDeadlineNSProp->setValue($ConnOsc, $oldDeadlineOsc);
+         $ConnOsc->writing($srvOsc, null, ''); // drains 200 B (< 16 KiB) -> carries clock & deadline into $Draining!
+         $oscCarriedInDraining = isSet($DrainingProp->getValue()[$oscId]) === true
+            && ($DrainingMetaProp->getValue()[$oscId][0] ?? 0) === $oldSinceOsc
+            && ($DrainingMetaProp->getValue()[$oscId][4] ?? 0) === $oldDeadlineOsc;
+         $Defer($ConnOsc, $srvOsc, str_repeat('p', 200)); // immediate re-defer (< 16 KiB progress) -> MUST preserve old clock & deadline!
+         $oscPreservedBackInWriting = $oscCarriedInDraining
+            && $PendingSinceProp->getValue($ConnOsc) === $oldSinceOsc
+            && $PendingSinceNSProp->getValue($ConnOsc) === $oldSinceNSOsc
+            && $WriteDeadlineNSProp->getValue($ConnOsc) === $oldDeadlineOsc
+            && $PendingProgressProp->getValue($ConnOsc) === 200;
+         // Conversely, draining >= 16 KiB in a single drain() OR across advance() quanta MUST NOT chain stale $writeDeadlineNS onto subsequent keep-alive responses (SEC-R9-1 / CC-R9-2 / TP-R9-7)!
+         $ConnOsc->writing($srvOsc, null, '');
+         // 20 KiB response hitting advance() past 16_384, finishing with a 2 KiB tail -> monotonic $pendingProgress >= 16_384 drops $carry!
+         $Defer($ConnOsc, $srvOsc, str_repeat('M', 2_000));
+         $oldDeadlineLong = (int) hrtime(true) + 5_000_000_000;
+         $WriteDeadlineNSProp->setValue($ConnOsc, $oldDeadlineLong);
+         $AdvanceOsc = Closure::bind(
+            static function (Connection $C, int $bytes): void {
+               $C->advance($bytes);
+            },
+            null,
+            Packages::class
+         );
+         $AdvanceOsc($ConnOsc, 18_000); // crosses 16_384 quantum -> monotonic pendingProgress === 18_000
+         $ConnOsc->writing($srvOsc, null, ''); // drains 2_000 B tail (< 16 KiB)
+         $oscLongRespNoStaleDeadline = isSet($DrainingProp->getValue()[$oscId]) === true
+            && ($DrainingMetaProp->getValue()[$oscId][4] ?? -1) === 0;
+         $Defer($ConnOsc, $srvOsc, 'NEXT');
+         $oscRefreshedOnQuantum = $oscLongRespNoStaleDeadline
+            && $PendingSinceProp->getValue($ConnOsc) > $oldSinceOsc
+            && $WriteDeadlineNSProp->getValue($ConnOsc) !== $oldDeadlineLong
+            && $WriteDeadlineNSProp->getValue($ConnOsc) !== $oldDeadlineOsc;
+         $ConnOsc->close();
+
+         // TP-R9-1 + CC-R9-1 + CL-R9-2: verify Connection::examine() on carried 5-tuple $meta (WAN spared on first inline probe, 2s floor evicted, expired wall deadline evicted, sweep evicted, >= 16 KiB drain clears $meta[4] === 0) AND drain() returns false when monitor() severs!
+         $examineCarryOk = true;
+         if (PHP_OS_FAMILY === 'Linux' && extension_loaded('sockets') && defined('SO_MEMINFO')) {
+            [$srvExC, $cliExC] = $TcpPair(clientRcvBuf: 4_096, serverSndBuf: 1_048_576);
+            $ConnExC = new Connection($srvExC, '127.0.0.1', 0, secure: false);
+            $Conns[] = $ConnExC;
+            $ConnExC->writing($srvExC, null, str_repeat('X', 307_200));
+            $wExC = $GetWrittenTotal($ConnExC);
+            $nowExC = time();
+            $nsExC = (int) hrtime(true);
+            // 1) CC-R9-1: 100 ms carried userspace $pendingSinceNS on first inline probe ($graceNS=50 ms) MUST spare WAN download (verdict=1, $meta[1] reset to $nowNS)!
+            $mWan = [$nowExC, $nsExC - 100_000_000, -1, $wExC, $nsExC + 20_000_000_000];
+            $vWan = $Examine($ConnExC, $mWan, $nowExC, $nsExC, 0, 50_000_000);
+            // 2) 2.5 s carried stall in inline mode -> verdict=2!
+            $mFloor = [$nowExC - 3, $nsExC - 2_500_000_000, -1, $wExC, $nsExC + 20_000_000_000];
+            $vFloor = $Examine($ConnExC, $mFloor, $nowExC, $nsExC, 0, 50_000_000);
+            // 3) Expired carried wall deadline ($meta[4] <= $nowNS) -> verdict=2!
+            $mWall = [$nowExC, $nsExC - 10_000_000, -1, $wExC, $nsExC - 1_000_000];
+            $vWall = $Examine($ConnExC, $mWall, $nowExC, $nsExC, 0, 50_000_000);
+            // 4) Sweep mode ($stallSeconds=2) on 3 s carried epoch -> verdict=2!
+            $mSw = [$nowExC - 3, $nsExC - 3_000_000_000, -1, $wExC, $nsExC + 20_000_000_000];
+            $vSw = $Examine($ConnExC, $mSw, $nowExC, $nsExC, 2, 0);
+            // 5) Draining >= 16 KiB on peer with carried $meta[4] > $nowNS clears $meta[4] === 0!
+            $mClr = [$nowExC, $nsExC, $Gauge($ConnExC), $wExC, $nsExC + 20_000_000_000];
+            $pulled = 0;
+            for ($pi = 0; $pi < 60 && $pulled < 32_768; $pi++) {
+               $ch = @fread($cliExC, 16_384);
+               if (is_string($ch) && $ch !== '') {
+                  $pulled += strlen($ch);
+               }
+               else {
+                  usleep(1_000);
+               }
+            }
+            usleep(10_000);
+            $vClr = $Examine($ConnExC, $mClr, time(), (int) hrtime(true), 2, 0);
+            $examineCarryOk = $vWan === 1 && $mWan[1] === $nsExC
+               && $vFloor === 2
+               && $vWall === 2
+               && $vSw === 2
+               && ($vClr === 0 || ($vClr === 1 && $mClr[4] === 0));
+            $ConnExC->close();
+         }
+
+         // CL-R9-2: drain() returns false when monitor($carry) severs $Connection at > DRAINING_CAP!
+         $drainSeverReturnsFalse = true;
+         if (PHP_OS_FAMILY === 'Linux' && extension_loaded('sockets') && defined('SO_MEMINFO')) {
+            [$srvSevD] = $TcpPair(clientRcvBuf: 4_096, serverSndBuf: 1_048_576);
+            $ConnSevD = new Connection($srvSevD, '127.0.0.1', 0, secure: false);
+            $Conns[] = $ConnSevD;
+            $ConnSevD->writing($srvSevD, null, str_repeat('Z', 307_200));
+            $Defer($ConnSevD, $srvSevD, 't');
+            $WriteDeadlineNSProp->setValue($ConnSevD, (int) hrtime(true) - 1_000_000);
+            $savedSlCl = $SlowLingeringProp->getValue(null);
+            $padCl = [];
+            for ($k = 0; $k < 390; $k++) {
+               $padCl[950_000 + $k] = $ConnSevD;
+            }
+            $SlowLingeringProp->setValue(null, $padCl);
+            $drainRet = $ConnSevD->writing($srvSevD, null, '');
+            $SlowLingeringProp->setValue(null, $savedSlCl);
+            $drainSeverReturnsFalse = $drainRet === false && $ConnSevD->status > Connections::STATUS_ESTABLISHED;
+            $ConnSevD->close();
+         }
+         $oscRefreshedOnQuantum = $oscRefreshedOnQuantum && $examineCarryOk && $drainSeverReturnsFalse;
+
+         // Connection::examine() with pendingBuffer !== '' preserves $drainingAt === $writtenTotal (CC-1)
+         [$srvExPend] = $TcpPair();
+         $ConnExPend = new Connection($srvExPend, '127.0.0.1', 0, secure: false);
+         $Conns[] = $ConnExPend;
+         $ConnExPend->writing($srvExPend, null, str_repeat('P', 16_384));
+         $Defer($ConnExPend, $srvExPend, 'PEND');
+         $DrainingAtProp->setValue($ConnExPend, PHP_INT_MAX);
+         $exMeta = [0, 0, -1, 0, 0];
+         $exPendV = $Examine($ConnExPend, $exMeta, time(), (int) hrtime(true), 0, 50_000_000);
+         $examinePendOk = $exPendV === 0
+            && $DrainingAtProp->getValue($ConnExPend) === $GetWrittenTotal($ConnExPend);
+         $ConnExPend->close();
+         $drainHandedOff = $drainHandedOff
+            && $escAReenrolled
+            && $escBEnrolled
+            && $escCEnrolled
+            && $oscPreservedBackInWriting
+            && $oscRefreshedOnQuantum
+            && $examinePendOk;
 
          // Negative resume() guard: if resume() re-entrantly defers 1 response during flush() of 5 gathered responses,
          // $owedResponses MUST equal 1 (NOT 5 or 6; Concurrency #8 / Test Proof #3)!
@@ -1763,7 +2326,9 @@ return new Test(
          $GatheredProp->setValue($ConnFl, 'G1|G2|G3|G4|G5');
          $GatheredCountProp->setValue($ConnFl, 5);
          $FlushPkg($ConnFl, $srvFl);
-         $flushOwedExact = $OwedProp->getValue($ConnFl) === 0; // deferred happened inside resume(), NOT flush()'s own 5 gathered responses!
+         // TP-1: assert BOTH owedResponses === 0 AND that resume() actually ran (non-vacuous)!
+         $flushOwedExact = $OwedProp->getValue($ConnFl) === 0
+            && $ConnFl->pendingBuffer === 'RESUMED_DEFERRED';
          $ConnFl->close();
 
          // Packages::writing($Socket, null, '') gathered-only drain $deferred guard (Test Proof #6, Packages.php:1341-1345)
@@ -1796,7 +2361,9 @@ return new Test(
          $GatheredProp->setValue($ConnWrG, 'W1|W2|W3');
          $GatheredCountProp->setValue($ConnWrG, 3);
          $ConnWrG->writing($srvWrG, null, '');
-         $writingGatherOwedExact = $OwedProp->getValue($ConnWrG) === 0;
+         // TP-1: assert BOTH owedResponses === 0 AND that resume() actually ran (non-vacuous)!
+         $writingGatherOwedExact = $OwedProp->getValue($ConnWrG) === 0
+            && $ConnWrG->pendingBuffer === 'RESUMED_FROM_WRITING';
          $ConnWrG->close();
 
          // Packages::flush() inlined fast-lane (complete + closeAfterDrain, TRUE partial write 0 < $sent < $available + $owedResponses, error abort; Test Proof #2 & #6)
@@ -1846,7 +2413,25 @@ return new Test(
             && $ConnFast3->status > Connections::STATUS_ESTABLISHED;
          $ConnFast3->close();
 
-         $flushFastLaneOk = $fastCompleteOk && $fastPartialOk && $fastErrOk;
+         // TP-3: complete fast-lane flush() crossing KERNEL_WRITE_TRACK (24 KiB + 24 KiB) MUST enroll in $Draining with PHP_INT_MAX!
+         [$srvFast4, $cliFast4] = $TcpPair();
+         $ConnFast4 = new Connection($srvFast4, '127.0.0.1', 0, secure: false);
+         $Conns[] = $ConnFast4;
+         $fast4Id = spl_object_id($ConnFast4);
+         $GatheredProp->setValue($ConnFast4, str_repeat('F', 24_576));
+         $GatheredCountProp->setValue($ConnFast4, 1);
+         $FlushPkg($ConnFast4, $srvFast4);
+         $fast4Before32k = isSet($DrainingProp->getValue()[$fast4Id]) === false;
+         $GatheredProp->setValue($ConnFast4, str_repeat('F', 24_576));
+         $GatheredCountProp->setValue($ConnFast4, 1);
+         $FlushPkg($ConnFast4, $srvFast4);
+         $fast4TrackOk = $fast4Before32k
+            && isSet($DrainingProp->getValue()[$fast4Id]) === true
+            && $DrainingAtProp->getValue($ConnFast4) === PHP_INT_MAX;
+         $ConnFast4->close();
+         @fclose($cliFast4);
+
+         $flushFastLaneOk = $fastCompleteOk && $fastPartialOk && $fastErrOk && $fast4TrackOk;
 
          // Negative resume() guard on re-entrant finish() -> linger() during monitor() (Concurrency #5)
          $resumeBlockedOnLinger = true;
@@ -1898,6 +2483,59 @@ return new Test(
             $resumeBlockedOnLinger = $ConnLingDr->lingering > 0 && $lingResumed === 0;
             $SlowLingeringProp->setValue(null, []);
             $ConnLingDr->close();
+
+            // TP-R8-4: negative $this->idle Resuming guard — if monitor() re-entrantly defers output
+            // ($pendingBuffer !== '' with $lingering === 0 && $closeAfterDrain === false), resume() MUST NOT run!
+            [$srvIdleDr] = $TcpPair();
+            $ConnIdleDr = new Connection($srvIdleDr, '127.0.0.1', 0, secure: false);
+            $Conns[] = $ConnIdleDr;
+            $idleResumed = 0;
+            $ConnIdleDr->decoded = new class ($idleResumed) implements Resuming {
+               private int $count;
+               public function __construct (int &$count)
+               {
+                  $this->count = &$count;
+               }
+               public function resume (): void
+               {
+                  $this->count++;
+               }
+            };
+            [$srvStallIdle] = $TcpPair(clientRcvBuf: 4_096, serverSndBuf: 1_048_576);
+            $ConnStallIdle = new Connection($srvStallIdle, '127.0.0.1', 0, secure: false);
+            $Conns[] = $ConnStallIdle;
+            $ConnStallIdle->writing($srvStallIdle, null, str_repeat('S', 307_200));
+            $qStIdle = $Gauge($ConnStallIdle);
+            Ownership::attach($ConnStallIdle, new class ($ConnIdleDr, $srvIdleDr, $Defer) implements Disconnecting {
+               // * Data
+               private Connection $Target;
+               /** @var resource */
+               private $Sock;
+               private Closure $Defer;
+               /** @param resource $Sock */
+               public function __construct (Connection $Target, $Sock, Closure $Defer)
+               {
+                  $this->Target = $Target;
+                  $this->Sock = $Sock;
+                  $this->Defer = $Defer;
+               }
+               public function disconnect (): void
+               {
+                  ($this->Defer)($this->Target, $this->Sock, 'REENTRANT_PENDING');
+               }
+            });
+            $SlowLingeringProp->setValue(null, $fakeSl);
+            $DrainingProp->setValue(null, [spl_object_id($ConnStallIdle) => $ConnStallIdle]);
+            $DrainingMetaProp->setValue(null, [spl_object_id($ConnStallIdle) => [time() - 5, (int) hrtime(true) - 5_000_000_000, $qStIdle, $GetWrittenTotal($ConnStallIdle), 0]]);
+            $LastProbeProp->setValue(null, 0);
+            $Defer($ConnIdleDr, $srvIdleDr, str_repeat('I', 49_152));
+            $ConnIdleDr->writing($srvIdleDr, null, '');
+            $resumeBlockedOnLinger = $resumeBlockedOnLinger
+               && $ConnIdleDr->lingering === 0
+               && $ConnIdleDr->pendingBuffer === 'REENTRANT_PENDING'
+               && $idleResumed === 0;
+            $SlowLingeringProp->setValue(null, []);
+            $ConnIdleDr->close();
          }
 
          // Teardown write during disconnect() MUST NOT re-insert closing connection into $Draining
@@ -1925,7 +2563,7 @@ return new Test(
                $w1SparedUnpressured, $w1ReapedPressured,
                $perConnRefused && $innocentsAlive, $fifoRotatedPast128,
                $rescueDeferOk && $rescueCoalesceOk && $rescueQueueOk,
-               [$deferReentrantBlocked, $matrixDeferRet, $matrixWire, $matrixResults], $queueReentrantBlocked, $coalesceReentrantBlocked,
+               [$deferReentrantBlocked, $matrixDeferRet, $matrixWire, $matrixResults, $nestedRescueOk, [$nestedActiveAfterInner, $nestedOuterStillBlocked, $nestCResumed], $standClearedOnSingleSweep, [$standWasPressured, $ConnStand->status, $MemPressuredProp->getValue(), $PressuredProp->getValue()]], $queueReentrantBlocked, $coalesceReentrantBlocked,
                $drainHandedOff, $flushOwedExact && $writingGatherOwedExact && $flushFastLaneOk,
                $resumeBlockedOnLinger, $closedNotInDraining,
             ])
@@ -2022,10 +2660,10 @@ return new Test(
             ->to->be([true, true, true])
             ->assert();
 
-         // @@ E) Connections::sweep() 2-second Poll::$overloadNS sustain hysteresis, OVERLOAD_MIN_CONNECTIONS=2048 floor, and non-vacuous negative delta
+         // @@ E) Connections::sweep() 2-second Poll::$overloadNS sustain hysteresis (active at ANY connection count; SEC-3) and non-vacuous negative delta
          if (class_exists(Context::class) === false) {
             yield (new Assertion(
-               description: 'H-HSC-38: Poll::$overloadNS 2-second sustain hysteresis & OVERLOAD_MIN_CONNECTIONS floor (skipped: Io\\Poll requires PHP 8.6)'
+               description: 'H-HSC-38: Poll::$overloadNS 2-second sustain hysteresis (skipped: Io\\Poll requires PHP 8.6)'
             ))->skip();
          }
          else {
@@ -2042,45 +2680,27 @@ return new Test(
             $DummyOver = new Connection($srvOver, '127.0.0.1', 0, secure: false);
             $Conns[] = $DummyOver;
             try {
-               // Below OVERLOAD_MIN_CONNECTIONS (1,000 conns/worker like uneven-con @64000): MUST NOT enter $overloaded/$pressured even after 3 consecutive >= 700 ms seconds!
-               $belowFloor = [];
-               for ($k = 0; $k < 1_000; $k++) {
-                  $belowFloor[$k] = $DummyOver;
+               // SEC-3: Even with a small connection table (10 conns << old 2,048 floor), 2 consecutive >= 700 ms seconds MUST latch $overloaded & $pressured!
+               $smallConns = [];
+               for ($k = 0; $k < 10; $k++) {
+                  $smallConns[$k] = $DummyOver;
                }
-               $ConnsMapProp->setValue(null, $belowFloor);
+               $ConnsMapProp->setValue(null, $smallConns);
                $OverloadNSProp->setValue($Poll, 0);
-               Connections::sweep();
-               $OverloadNSProp->setValue($Poll, 800_000_000);
-               Connections::sweep();
-               $OverloadNSProp->setValue($Poll, 1_600_000_000);
-               Connections::sweep();
-               $OverloadNSProp->setValue($Poll, 2_400_000_000);
-               Connections::sweep();
-               $oBelowFloorSpared = $OverloadedProp->getValue() === false && $PressuredProp->getValue() === false;
-
-               // At OVERLOAD_MIN_CONNECTIONS (2,048 conns/worker): 1st >= 700 ms stays false, 2nd consecutive latches $overloaded & $pressured!
-               $atFloor = $belowFloor;
-               for ($k = 1_000; $k < 2_048; $k++) {
-                  $atFloor[$k] = $DummyOver;
-               }
-               $ConnsMapProp->setValue(null, $atFloor);
-               $OverloadNSProp->setValue($Poll, 2_400_000_000);
                Connections::sweep();
                $o0 = $OverloadedProp->getValue() === false && $PressuredProp->getValue() === false;
 
                // 1st consecutive >= 700 ms -> stays unpressured
-               $OverloadNSProp->setValue($Poll, 3_150_000_000);
+               $OverloadNSProp->setValue($Poll, 750_000_000);
                Connections::sweep();
                $o1 = $OverloadedProp->getValue() === false && $PressuredProp->getValue() === false;
 
                // 2nd consecutive >= 700 ms -> latches $overloaded & $pressured
-               $OverloadNSProp->setValue($Poll, 3_900_000_000);
+               $OverloadNSProp->setValue($Poll, 1_500_000_000);
                Connections::sweep();
                $o2 = $OverloadedProp->getValue() === true && $PressuredProp->getValue() === true;
 
-               // Hysteresis while latched + non-vacuous negative delta: even if reaping drops conns < 2,048,
-               // 3,900M -> 800M (raw -3,100M, clamped to 800M >= 700M) STAYS overloaded until a quiet second!
-               $ConnsMapProp->setValue(null, $belowFloor);
+               // Non-vacuous negative delta: 1,500M -> 800M (raw -700M, clamped to 800M >= 700M) STAYS overloaded!
                $OverloadNSProp->setValue($Poll, 800_000_000);
                Connections::sweep();
                $oNegStays = $OverloadedProp->getValue() === true && $PressuredProp->getValue() === true;
@@ -2097,11 +2717,11 @@ return new Test(
             }
 
             yield new Assertion(
-               description: 'H-HSC-38: Connections::sweep() spares < 2048 conns/worker (uneven-con), latches $overloaded/$pressured at >= 2048 after 2 consecutive >= 700 ms seconds, holds hysteresis & clamps negative delta, and clears on quiet second',
-               fallback: json_encode([$oBelowFloorSpared, $o0, $o1, $o2, $oNegStays, $oQuietClears])
+               description: 'H-HSC-38: Connections::sweep() latches $overloaded/$pressured after 2 consecutive >= 700 ms seconds even at low connection count, clamps negative delta, and clears on quiet second',
+               fallback: json_encode([$o0, $o1, $o2, $oNegStays, $oQuietClears])
             )
-               ->expect([$oBelowFloorSpared, $o0, $o1, $o2, $oNegStays, $oQuietClears])
-               ->to->be([true, true, true, true, true, true])
+               ->expect([$o0, $o1, $o2, $oNegStays, $oQuietClears])
+               ->to->be([true, true, true, true, true])
                ->assert();
          }
       }

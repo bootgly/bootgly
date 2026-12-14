@@ -3394,7 +3394,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       if ($this->pumping === false && $this->hold() === false) {
          $this->controlWrote = true;
       }
-      return $Package->writing($Package->Connection->Socket, buffer: $raw);
+      return $Package->writing($Package->Connection->Socket, null, $raw);
    }
 
    /**

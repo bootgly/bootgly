@@ -166,13 +166,11 @@ class Connections implements WPI\Connections, Acceptor
    private static null|Scheduler $OverflowLoop = null;
    private const int OVERLOAD_THRESHOLD_NS = 700_000_000;
    private const int OVERLOAD_SUSTAIN_SECONDS = 2;
-   // ! Minimum live connections per worker before sustained wave overload may
-   //   enter `$overloaded` → `$pressured` (`Connection: close` shedding, H-HSC-38):
-   //   prevents legitimate saturated keep-alive fleets (`uneven-con` ~1k/worker,
-   //   `json-comp @16384` ~256–320/worker) from self-closing while still latching
-   //   at 2 s on 10k–16.3k/worker adversarial floods.
-   private const int OVERLOAD_MIN_CONNECTIONS = 2_048;
    // @ Kernel `SO_SNDBUF` & deferred-write slow-read bounds (H-HSC-37)
+   // ! Live-connection ceiling below which confirmed-drained sockets may use the
+   //   64 KiB `KERNEL_WRITE_RETRACK` backoff (caps total unmonitored worker bytes
+   //   at < 32 MiB; >= 512 conns or pressured always stays at 32 KiB).
+   private const int RETRACK_MAX_CONNECTIONS = 512;
    private const int DRAINING_HIGH_WATER = 256;
    private const int DRAINING_CAP = 384;
    private const int SLOW_LINGERING_CAP = 256;
@@ -200,11 +198,11 @@ class Connections implements WPI\Connections, Acceptor
    /** @var array<int,Connection> Connections with recent >= 32 KiB writes monitored for kernel `wmem_queued` stalls (H-HSC-37). */
    private static array $Draining = [];
    /**
-    * Per-connection drain-probe snapshot (`[since, sinceNS, queued, written]`),
+    * Per-connection drain-probe snapshot (`[since, sinceNS, queued, written, deadlineNS]`),
     * keyed by `spl_object_id($Connection)`, populated ONLY while enrolled in
     * `self::$Draining` (0 bytes on idle/small keep-alive connections; H-HSC-37).
     *
-    * @var array<int, array{0:int, 1:int, 2:int, 3:int}>
+    * @var array<int, array{0:int, 1:int, 2:int, 3:int, 4?:int}>
     */
    private static array $drainingMeta = [];
    //   Wall second of the last reclaim scan that found no eligible victim
@@ -231,7 +229,7 @@ class Connections implements WPI\Connections, Acceptor
    private static null|Closure $ReclaimProbe = null;
    /** @var null|Closure(Connection, int, int): int */
    private static null|Closure $LingerProbe = null;
-   /** @var null|Closure(Connection, array{0:int, 1:int, 2:int, 3:int}, int, int, int, int): int */
+   /** @var null|Closure(Connection, array{0:int, 1:int, 2:int, 3:int, 4?:int}, int, int, int, int, bool): int */
    private static null|Closure $DrainProbe = null;
    /** @var null|Closure(Connection, int, int, int): int */
    private static null|Closure $StallProbe = null;
@@ -741,6 +739,9 @@ class Connections implements WPI\Connections, Acceptor
       $now = time();
       $nowNS = (int) hrtime(true);
       self::$lastDrainProbeNS = $nowNS;
+      $retrack = self::$pressured === false
+         && self::$drainingPressured === false
+         && count(self::$Connections) < self::RETRACK_MAX_CONNECTIONS;
       $limit = min(count(self::$Draining), 256);
       $probed = 0;
 
@@ -755,15 +756,16 @@ class Connections implements WPI\Connections, Acceptor
          }
          $cid = array_key_first(self::$Draining);
          $Candidate = self::$Draining[$cid];
-         $meta = self::$drainingMeta[$cid] ?? [0, 0, -1, 0];
+         $meta = self::$drainingMeta[$cid] ?? [0, 0, -1, 0, 0];
          unset(self::$Draining[$cid], self::$drainingMeta[$cid]);
          $probed++;
          $graceNS = $unacked > self::DRAINING_CAP
             ? self::DRAINING_OVERFLOW_GRACE_NS
             : self::DRAINING_GRACE_NS;
-         $verdict = ($Examine)($Candidate, $meta, $now, $nowNS, 0, $graceNS);
+         $verdict = ($Examine)($Candidate, $meta, $now, $nowNS, 0, $graceNS, $retrack);
          if ($verdict === 2) {
             self::$drainingEvictions++;
+            $retrack = false;
             try {
                ($Sever)($Candidate);
             }
@@ -794,18 +796,32 @@ class Connections implements WPI\Connections, Acceptor
     * Track a deferred outbound writer (`$pending = true`) or a connection that
     * just pushed >= 32 KiB into kernel `SO_SNDBUF` (`$pending = false`),
     * bounding stalled kernel `sk_wmem_queued` inline above `DRAINING_HIGH_WATER`
-    * / `DRAINING_CAP` with monotonic probe rate-limiting and a coalesced 50 ms
-    * overflow timer (H-HSC-37).
+    * / `DRAINING_CAP` with monotonic probe rate-limiting, head-eviction rotation
+    * at `DRAINING_CAP` (`PERF-R8-1`), a coalesced 50 ms overflow timer, and
+    * stall-epoch carry across `$Writing <-> $Draining` transitions (`SEC-R8-3`).
+    *
+    * @param null|array{0:int, 1:int, 2:int, 3:int} $carry
+    * @return null|array{0:int, 1:int, 2:int, 3:int}
+    * @phpstan-ignore method.unused (invoked via Closure::bind from Packages)
     */
-   private static function track (Connection $Connection, bool $pending = false): void // @phpstan-ignore method.unused (invoked via Closure::bind from Packages)
+   private static function track (
+      Connection $Connection,
+      bool $pending = false,
+      null|array $carry = null
+   ): null|array
    {
       if ($Connection->status > self::STATUS_ESTABLISHED) {
-         return;
+         return null;
       }
       self::arm();
       $id = spl_object_id($Connection);
       if ($pending) {
+         $carried = null;
+         $meta = self::$drainingMeta[$id] ?? null;
          unset(self::$Draining[$id], self::$drainingMeta[$id]);
+         if ($meta !== null && $meta[0] > 0) {
+            $carried = [$meta[0], $meta[1], $meta[3], $meta[4] ?? 0];
+         }
          if (
             self::$overflowTimer > 0
             && (self::$Draining === [] || (count(self::$Draining) + count(self::$SlowLingering)) <= self::DRAINING_CAP)
@@ -826,38 +842,105 @@ class Connections implements WPI\Connections, Acceptor
             }
          }
 
-         return;
+         return $carried;
       }
 
       $now = 0;
       $nowNS = 0;
+      $initMeta = $carry !== null
+         ? [$carry[0], $carry[1], -1, $carry[2], $carry[3]]
+         : [0, 0, -1, 0, 0];
       if (isSet(self::$Draining[$id]) === false) {
-         // @ Above `DRAINING_CAP`, baseline immediately at enrollment (1 probe
-         //   instead of 2 rotations, and fast already-drained clients are
-         //   dropped without entering `$Draining`); below cap, zero syscalls.
-         if ((count(self::$Draining) + count(self::$SlowLingering)) >= self::DRAINING_CAP) {
+         // @ At exact `DRAINING_CAP` (384): probe the oldest head first with
+         //   non-overflow `DRAINING_GRACE_NS` (250 ms) so stale already-drained
+         //   warm connections rotate out and free a slot without trapping hot
+         //   connections in an inline `SO_MEMINFO` storm (`PERF-R8-1`, `SEC-R9-2`,
+         //   `PERF-R9-1`). Above `DRAINING_CAP` (`>= 385`), skip the un-throttled
+         //   head probe and baseline `$Connection` inline directly (overflow head
+         //   drainage stays in the rate-limited batch loop & 50 ms `drain()` timer).
+         $unackedInit = count(self::$Draining) + count(self::$SlowLingering);
+         if ($unackedInit >= self::DRAINING_CAP) {
             self::$DrainProbe ??= (Closure::bind(
                static fn (): Closure => Connection::examine(),
                null,
                Connection::class
             ))();
+            self::$Sever ??= Closure::bind(
+               static fn (Connection $Target): true => $Target->sever(),
+               null,
+               Connection::class
+            );
+            $ExamineInit = self::$DrainProbe;
+            $SeverInit = self::$Sever;
             $now = time();
             $nowNS = (int) hrtime(true);
-            $initMeta = [0, 0, -1, 0];
-            $verdict = (self::$DrainProbe)($Connection, $initMeta, $now, $nowNS, 0, self::DRAINING_OVERFLOW_GRACE_NS);
-            if ($verdict === 1 && $Connection->status <= self::STATUS_ESTABLISHED) { // @phpstan-ignore smallerOrEqual.alwaysTrue
-               self::$Draining[$id] = $Connection;
-               self::$drainingMeta[$id] = $initMeta;
+            $retrackInit = self::$pressured === false
+               && self::$drainingPressured === false
+               && count(self::$Connections) < self::RETRACK_MAX_CONNECTIONS;
+            $writesBefore = $Connection->writes;
+            $headSevered = false;
+
+            if ($unackedInit === self::DRAINING_CAP && self::$Draining !== []) {
+               $hid = array_key_first(self::$Draining);
+               $Head = self::$Draining[$hid];
+               $hMeta = self::$drainingMeta[$hid] ?? [0, 0, -1, 0, 0];
+               unset(self::$Draining[$hid], self::$drainingMeta[$hid]);
+               $hVerdict = ($ExamineInit)($Head, $hMeta, $now, $nowNS, 0, self::DRAINING_GRACE_NS, $retrackInit);
+               if ($hVerdict === 2) {
+                  self::$drainingEvictions++;
+                  $retrackInit = false;
+                  $headSevered = true;
+                  ($SeverInit)($Head);
+               }
+               else if ($hVerdict === 1 && $Head->status <= self::STATUS_ESTABLISHED) {
+                  self::$Draining[$hid] = $Head;
+                  self::$drainingMeta[$hid] = $hMeta;
+               }
+            }
+
+            if (
+               $Connection->status <= self::STATUS_ESTABLISHED // @phpstan-ignore smallerOrEqual.alwaysTrue
+               && $Connection->lingering === 0
+               && $Connection->pendingBuffer === ''
+               && isSet(self::$Draining[$id]) === false
+               && isSet(self::$Writing[$id]) === false
+            ) {
+               $unackedAfter = count(self::$Draining) + count(self::$SlowLingering);
+               if (
+                  ($headSevered === false || $Connection->writes === $writesBefore)
+                  && $unackedAfter < self::DRAINING_CAP
+               ) {
+                  self::$Draining[$id] = $Connection;
+                  self::$drainingMeta[$id] = $initMeta;
+               }
+               else {
+                  $initGraceNS = $unackedAfter > self::DRAINING_CAP
+                     ? self::DRAINING_OVERFLOW_GRACE_NS
+                     : self::DRAINING_GRACE_NS;
+                  $verdict = ($ExamineInit)($Connection, $initMeta, $now, $nowNS, 0, $initGraceNS, $retrackInit);
+                  if ($verdict === 2) {
+                     self::$drainingEvictions++;
+                     ($SeverInit)($Connection);
+                  }
+                  else if ($verdict === 1 && $Connection->status <= self::STATUS_ESTABLISHED) { // @phpstan-ignore smallerOrEqual.alwaysTrue
+                     self::$Draining[$id] = $Connection;
+                     self::$drainingMeta[$id] = $initMeta;
+                  }
+               }
             }
          }
          else {
             self::$Draining[$id] = $Connection;
-            self::$drainingMeta[$id] = [0, 0, -1, 0];
+            self::$drainingMeta[$id] = $initMeta;
          }
       }
       $unacked = count(self::$Draining) + count(self::$SlowLingering);
       if ($unacked <= self::DRAINING_HIGH_WATER) {
-         return;
+         if (self::$drainingPressured === false && self::$drainingEvictions > 0) {
+            self::evaluate();
+         }
+
+         return null;
       }
 
       if ($nowNS === 0) {
@@ -870,7 +953,11 @@ class Connections implements WPI\Connections, Acceptor
          ? self::DRAINING_OVERFLOW_INTERVAL_NS
          : self::DRAINING_PROBE_INTERVAL_NS;
       if (self::$lastDrainProbeNS > 0 && ($nowNS - self::$lastDrainProbeNS) < $intervalNS) {
-         return;
+         if (self::$drainingPressured === false && self::$drainingEvictions > 0) {
+            self::evaluate();
+         }
+
+         return null;
       }
       self::$lastDrainProbeNS = $nowNS;
 
@@ -889,6 +976,9 @@ class Connections implements WPI\Connections, Acceptor
       if ($now === 0) {
          $now = time();
       }
+      $retrack = self::$pressured === false
+         && self::$drainingPressured === false
+         && count(self::$Connections) < self::RETRACK_MAX_CONNECTIONS;
       $probed = 0;
 
       while (self::$Draining !== []) {
@@ -907,15 +997,16 @@ class Connections implements WPI\Connections, Acceptor
          if ($Candidate === $Connection) {
             break;
          }
-         $meta = self::$drainingMeta[$cid] ?? [0, 0, -1, 0];
+         $meta = self::$drainingMeta[$cid] ?? [0, 0, -1, 0, 0];
          unset(self::$Draining[$cid], self::$drainingMeta[$cid]);
          $probed++;
          $graceNS = $unacked > self::DRAINING_CAP
             ? self::DRAINING_OVERFLOW_GRACE_NS
             : self::DRAINING_GRACE_NS;
-         $verdict = ($Examine)($Candidate, $meta, $now, $nowNS, 0, $graceNS);
+         $verdict = ($Examine)($Candidate, $meta, $now, $nowNS, 0, $graceNS, $retrack);
          if ($verdict === 2) {
             self::$drainingEvictions++;
+            $retrack = false;
             ($Sever)($Candidate);
          }
          else if ($verdict === 1 && $Candidate->status <= self::STATUS_ESTABLISHED) {
@@ -933,6 +1024,8 @@ class Connections implements WPI\Connections, Acceptor
       ) {
          self::unarm();
       }
+
+      return null;
    }
    /**
     * Remove a connection from `$Writing` or `$Draining`.
@@ -1373,10 +1466,7 @@ class Connections implements WPI\Connections, Acceptor
          if ($deltaNS < 0) {
             $deltaNS = $overloadNS;
          }
-         if (
-            $deltaNS >= self::OVERLOAD_THRESHOLD_NS
-            && (self::$overloaded || count(self::$Connections) >= self::OVERLOAD_MIN_CONNECTIONS)
-         ) {
+         if ($deltaNS >= self::OVERLOAD_THRESHOLD_NS) {
             if (++self::$overloadSeconds >= self::OVERLOAD_SUSTAIN_SECONDS) {
                self::$overloaded = true;
             }
@@ -1420,6 +1510,7 @@ class Connections implements WPI\Connections, Acceptor
       //    1. Stalled userspace deferred writers (`$Writing`) under pressure or
       //       above `WRITING_HIGH_WATER` (unpressured isolated writers keep full
       //       `maxWriteWallTime` grace).
+      $evictedWriting = false;
       if (
          self::$Writing !== []
          && (self::$pressured || count(self::$Writing) > self::WRITING_HIGH_WATER)
@@ -1445,6 +1536,7 @@ class Connections implements WPI\Connections, Acceptor
             }
             if ($state === 1) {
                unset(self::$Writing[$id]);
+               $evictedWriting = true;
                try {
                   ($Sever)($Candidate);
                }
@@ -1476,6 +1568,9 @@ class Connections implements WPI\Connections, Acceptor
          $Examine = self::$DrainProbe;
          $Sever = self::$Sever;
          $nowNS = (int) hrtime(true);
+         $retrack = self::$pressured === false
+            && self::$drainingPressured === false
+            && count(self::$Connections) < self::RETRACK_MAX_CONNECTIONS;
          $stallSeconds = (self::$pressured || (count(self::$Draining) + count(self::$SlowLingering)) > self::DRAINING_HIGH_WATER)
             ? self::RECLAIM_MIN_AGE
             : max(self::RECLAIM_MIN_AGE, Server::$maxWriteWallTime);
@@ -1484,14 +1579,15 @@ class Connections implements WPI\Connections, Acceptor
             if (isSet(self::$Draining[$id]) === false) { // @phpstan-ignore isset.offset (re-entrant sever() may remove later entries)
                continue;
             }
-            $meta = self::$drainingMeta[$id] ?? [0, 0, -1, 0];
-            $verdict = ($Examine)($Candidate, $meta, $now, $nowNS, $stallSeconds, 0);
+            $meta = self::$drainingMeta[$id] ?? [0, 0, -1, 0, 0];
+            $verdict = ($Examine)($Candidate, $meta, $now, $nowNS, $stallSeconds, 0, $retrack);
             if ($verdict === 0) {
                unset(self::$Draining[$id], self::$drainingMeta[$id]);
             }
             else if ($verdict === 2) {
                unset(self::$Draining[$id], self::$drainingMeta[$id]);
                self::$drainingEvictions++;
+               $retrack = false;
                try {
                   ($Sever)($Candidate);
                }
@@ -1510,7 +1606,7 @@ class Connections implements WPI\Connections, Acceptor
       ) {
          self::unarm();
       }
-      if ($hadDraining || self::$drainingPressured) {
+      if ($hadDraining || self::$drainingPressured || $evictedWriting) {
          self::evaluate();
       }
 

@@ -16,6 +16,7 @@ use const SIGKILL;
 use const SIGSTOP;
 use function array_key_first;
 use function array_keys;
+use function array_slice;
 use function constant;
 use function count;
 use function current;
@@ -140,6 +141,12 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
    private const int SLICE_BATCH = 512;
    // ! Maximum synchronous client-read dispatch slice before interleaving (15 ms)
    private const int SLICE_NS = 15_000_000;
+   // ! Per-wave grace before excess duration accrues into `$overloadNS` (30 ms = 2 slices):
+   //   Combined with `Connections::OVERLOAD_THRESHOLD_NS` (700 ms/s), a worker enters
+   //   `$overloaded` iff sustained waves average >= 100 ms each (`(W - 30) / W >= 0.70`),
+   //   sparing fast saturated keep-alive fleets (`uneven-con` ~40-68 ms/wave) while
+   //   catching adversarial CPU/pipeline floods at any connection count.
+   private const int OVERLOAD_GRACE_NS = 30_000_000;
    // ! FIFO cap on newly admitted sockets given priority readiness probes per wave
    //   (strictly > FRESH_BUDGET * Connections::ACCEPTS = 192 so 3 consecutive
    //   64-connect bursts on a flooded sibling listener cannot FIFO-evict an
@@ -1421,6 +1428,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
       $Watcher = null;
       $collectGc = false;
       $read = [];
+      $remaining = [];
       $write = [];
       $ReadyListeners = [];
       $Socket = null;
@@ -1833,9 +1841,15 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
 
             // @ Hot-path zero-allocation read dispatch
             if ($read !== []) {
-               if (count($read) <= self::SLICE_BATCH) {
+               $waveReads = count($read);
+               if ($waveReads <= self::SLICE_BATCH) {
                   $multiListener = count($this->connecting) > 1;
+                  $waveMutations = $this->State->mutations;
+                  $consumed = 0;
+                  $served = 0;
+                  $slicedFallback = false;
                   foreach ($read as $id => $Socket) {
+                     $consumed++;
                      if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
                         break;
                      }
@@ -1918,10 +1932,44 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                            $Package = null;
                            $pidFresh = false;
                         }
+
+                        // ? Low-frequency overrun guard on `<= SLICE_BATCH` waves: 0 mid-wave
+                        //   `hrtime()` calls for <= 15 ready sockets, and any slow/pipelined
+                        //   wave exceeding `SLICE_NS` (15 ms) hands remaining sockets (or a
+                        //   deferred ready listener) to `slice()` for interleaving + overload.
+                        if (
+                           (++$served & 15) === 0
+                           && ($consumed < $waveReads || $ReadyListeners !== [])
+                           && ((int) hrtime(true) - $this->wakeNS) >= self::SLICE_NS
+                        ) {
+                           $slicedFallback = true;
+                           $remaining = $consumed < $waveReads
+                              ? array_slice($read, $consumed, null, true)
+                              : [];
+                           $this->slice(
+                              $remaining,
+                              $ReadyListeners,
+                              $Acceptor,
+                              $Connections,
+                              $wakeupGeneration,
+                              $wakeupPid,
+                              $pidFresh,
+                              true,
+                              $waveMutations,
+                           );
+                           $remaining = [];
+                           break;
+                        }
                      }
                   }
-                  if ($ReadyListeners !== [] && $this->loop && $this->generation === $wakeupGeneration) { // @phpstan-ignore booleanAnd.rightAlwaysTrue, identical.alwaysTrue
+                  if ($slicedFallback === false && $ReadyListeners !== [] && $this->loop && $this->generation === $wakeupGeneration) { // @phpstan-ignore booleanAnd.rightAlwaysTrue, identical.alwaysTrue
                      $this->accept($ReadyListeners, $Acceptor, $Connections, $wakeupGeneration, $wakeupPid, $pidFresh);
+                  }
+                  if ($slicedFallback === false && $served > 0 && $this->generation === $wakeupGeneration) { // @phpstan-ignore identical.alwaysTrue
+                     $waveElapsed = (int) hrtime(true) - $this->wakeNS;
+                     if ($waveElapsed > self::OVERLOAD_GRACE_NS) {
+                        $this->overloadNS += ($waveElapsed - self::OVERLOAD_GRACE_NS);
+                     }
                   }
                }
                else {
@@ -1930,6 +1978,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                if ($this->loop === false || $this->generation !== $wakeupGeneration || $Kernel->pid !== $wakeupPid) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
                   $Kernel->guard();
                   $Socket = null;
+                  $remaining = [];
                   $DrainFirst = null;
                   if ($ReadyListeners !== []) {
                      Guard::drain($ReadyListeners, $DrainFirst, $OnGuard);
@@ -1941,6 +1990,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                }
                else {
                   $Socket = null;
+                  $remaining = [];
                   $ReadyListeners = [];
                   $read = [];
                   while ($Kernel->open && $Kernel->pid !== getmypid()) {
@@ -2100,6 +2150,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          if ($ReadyListeners !== []) {
             Guard::drain($ReadyListeners, $DrainFirst, $OnGuard);
          }
+         $remaining = [];
          if ($read !== []) {
             Guard::drain($read, $DrainFirst, $OnGuard);
          }
@@ -2771,47 +2822,80 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
       Connections $Connections,
       int $wakeupGeneration,
       int $wakeupPid,
-      bool &$pidFresh,
+      bool $pidFresh,
+      bool $preOverran = false,
+      null|int $waveMutations = null,
    ): void
    {
       $Kernel = $this->Kernel;
       $Fibers = $this->Fibers;
       $OnGuard = $this->OnGuard;
+      $State = $this->State;
       $multiListener = count($this->connecting) > 1;
       $sliceStart = $this->wakeNS;
       $lastAccountedNS = $sliceStart;
-      $interleaved = false;
+      $overloadArmedAt = $sliceStart + self::OVERLOAD_GRACE_NS;
       /** @var array<int, true> $interleavedListeners */
       $interleavedListeners = [];
       $served = 0;
       $Socket = null;
       $Package = null;
+      // ! Snapshot `$State->mutations` before hoisting (or inherit the pre-wave
+      //   snapshot on `preOverran` handoffs) so per-socket FD-reuse lookups run
+      //   only after a real table mutation (0 hash lookups on clean waves).
+      $sliceMutations = $waveMutations ?? $State->mutations;
 
       $this->slicing = true;
       try {
          foreach ($this->connecting as $cid => $_) {
             if (
                isSet($read[$cid])
+               && ($State->mutations === $sliceMutations || ($this->reads[$cid] ?? null) === $read[$cid])
                && ($Fibers->awaited === 0 || isSet($Fibers->awaitingReads[$cid]) === false)
             ) {
-               $ReadyListeners[] = $read[$cid];
+               $ReadyListeners[$cid] = $read[$cid];
                unset($read[$cid]);
             }
          }
          if ($ReadyListeners !== []) {
-            $this->accept($ReadyListeners, $Acceptor, $Connections, $wakeupGeneration, $wakeupPid, $pidFresh);
+            $pidFresh = $this->accept($ReadyListeners, $Acceptor, $Connections, $wakeupGeneration, $wakeupPid, $pidFresh);
             $ReadyListeners = [];
-            $sliceStart = (int) hrtime(true);
-            $lastAccountedNS = $sliceStart;
+            if ($preOverran === false) {
+               $sliceStart = (int) hrtime(true);
+            }
+         }
+         if ($preOverran && $this->loop && $this->generation === $wakeupGeneration) { // @phpstan-ignore booleanAnd.rightAlwaysTrue, identical.alwaysTrue
+            $nowNS = (int) hrtime(true);
+            $fromNS = $lastAccountedNS > $overloadArmedAt ? $lastAccountedNS : $overloadArmedAt;
+            if ($nowNS > $fromNS) {
+               $this->overloadNS += ($nowNS - $fromNS);
+            }
+            $lastAccountedNS = $nowNS;
+            $pidFresh = $this->interleave(
+               $Acceptor,
+               $Connections,
+               $wakeupGeneration,
+               $wakeupPid,
+               $pidFresh,
+               $interleavedListeners,
+            );
+            if ($this->generation === $wakeupGeneration) { // @phpstan-ignore identical.alwaysTrue
+               $afterNS = (int) hrtime(true);
+               $fromNS = $lastAccountedNS > $overloadArmedAt ? $lastAccountedNS : $overloadArmedAt;
+               if ($afterNS > $fromNS) {
+                  $this->overloadNS += ($afterNS - $fromNS);
+               }
+               $lastAccountedNS = $afterNS;
+               $sliceStart = $afterNS;
+            }
          }
 
          foreach ($read as $id => $Socket) {
             if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
                break;
             }
-            // ? Guard against FD reuse if an earlier callback, hoisted `accept()`, or `interleave()`
-            //   closed `$Socket` and admitted a new connection onto `$id`.
-            if (($this->reads[$id] ?? null) !== $Socket) {
+            // ? Guard against FD reuse only once `$this->reads` / tables actually mutated.
+            if ($State->mutations !== $sliceMutations && ($this->reads[$id] ?? null) !== $Socket) {
                continue;
             }
 
@@ -2900,12 +2984,12 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                if ((++$served & 15) === 0) {
                   $nowNS = (int) hrtime(true);
                   if ($nowNS - $sliceStart >= self::SLICE_NS) {
-                     $interleaved = true;
-                     if ($nowNS > $lastAccountedNS) {
-                        $this->overloadNS += ($nowNS - $lastAccountedNS);
-                        $lastAccountedNS = $nowNS;
+                     $fromNS = $lastAccountedNS > $overloadArmedAt ? $lastAccountedNS : $overloadArmedAt;
+                     if ($nowNS > $fromNS) {
+                        $this->overloadNS += ($nowNS - $fromNS);
                      }
-                     $this->interleave(
+                     $lastAccountedNS = $nowNS;
+                     $pidFresh = $this->interleave(
                         $Acceptor,
                         $Connections,
                         $wakeupGeneration,
@@ -2917,10 +3001,11 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                         break;
                      }
                      $afterNS = (int) hrtime(true);
-                     if ($afterNS > $lastAccountedNS) {
-                        $this->overloadNS += ($afterNS - $lastAccountedNS);
-                        $lastAccountedNS = $afterNS;
+                     $fromNS = $lastAccountedNS > $overloadArmedAt ? $lastAccountedNS : $overloadArmedAt;
+                     if ($afterNS > $fromNS) {
+                        $this->overloadNS += ($afterNS - $fromNS);
                      }
+                     $lastAccountedNS = $afterNS;
                      if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
                         break;
                      }
@@ -2957,13 +3042,11 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          throw $Throwable;
       }
 
-      if (
-         $interleaved
-         && $this->generation === $wakeupGeneration // @phpstan-ignore identical.alwaysTrue
-      ) {
-         $tailNS = (int) hrtime(true) - $lastAccountedNS;
-         if ($tailNS > 0) {
-            $this->overloadNS += $tailNS;
+      if ($this->generation === $wakeupGeneration) { // @phpstan-ignore identical.alwaysTrue
+         $nowNS = (int) hrtime(true);
+         $fromNS = $lastAccountedNS > $overloadArmedAt ? $lastAccountedNS : $overloadArmedAt;
+         if ($nowNS > $fromNS) {
+            $this->overloadNS += ($nowNS - $fromNS);
          }
       }
       $this->slicing = false;
@@ -2996,8 +3079,8 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
       Connections $Connections,
       int $wakeupGeneration,
       int $wakeupPid,
-      bool &$pidFresh,
-   ): void
+      bool $pidFresh,
+   ): bool
    {
       $Kernel = $this->Kernel;
       $ActiveListeners = [];
@@ -3112,7 +3195,21 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          throw $Throwable;
       }
 
-      if ($this->loop === false || $this->generation !== $wakeupGeneration || $Kernel->pid !== $wakeupPid) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
+      $unpinned = false;
+      foreach ($ReadyListeners as $Listener) {
+         if (is_resource($Listener) === false || ($this->reads[(int) $Listener] ?? null) !== $Listener) {
+            $unpinned = true;
+            break;
+         }
+      }
+      $Listener = null;
+
+      if (
+         $unpinned
+         || $this->loop === false
+         || $this->generation !== $wakeupGeneration
+         || $Kernel->pid !== $wakeupPid
+      ) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
          $Kernel->guard();
          $DrainFirst = null;
          if ($ActiveListeners !== []) {
@@ -3132,6 +3229,8 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          $ActiveListeners = [];
          $ReadyListeners = [];
       }
+
+      return $pidFresh;
    }
 
    /**
@@ -3197,9 +3296,9 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
       Connections $Connections,
       int $wakeupGeneration,
       int $wakeupPid,
-      bool &$pidFresh,
+      bool $pidFresh,
       array &$interleavedListeners,
-   ): void
+   ): bool
    {
       $Kernel = $this->Kernel;
       $OnGuard = $this->OnGuard;
@@ -3222,7 +3321,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
             }
             $pidFresh = true;
             if ($this->loop === false || $this->generation !== $wakeupGeneration) {
-               return;
+               return $pidFresh;
             }
          }
 
@@ -3248,7 +3347,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
             }
          }
          if ($probe === []) {
-            return;
+            return $pidFresh;
          }
 
          $emptyWrites = [];
@@ -3258,7 +3357,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          }
          $pidFresh = true;
          if ($selected === false || $selected === 0 || $this->loop === false || $this->generation !== $wakeupGeneration) {
-            return;
+            return $pidFresh;
          }
 
          // Partition ready listeners vs ready freshly admitted sockets
@@ -3334,7 +3433,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          }
          $FreshSocket = null;
          if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
-            return;
+            return $pidFresh;
          }
 
          // 4. Admit ready listeners (newly accepted sockets join `$this->fresh`),
@@ -3355,10 +3454,12 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
             }
             $ReadySocket = null;
             if ($SliceListeners !== []) {
-               $this->accept($SliceListeners, $Acceptor, $Connections, $wakeupGeneration, $wakeupPid, $pidFresh);
+               $pidFresh = $this->accept($SliceListeners, $Acceptor, $Connections, $wakeupGeneration, $wakeupPid, $pidFresh);
                $SliceListeners = [];
             }
          }
+
+         return $pidFresh;
       }
       catch (Throwable $Throwable) {
          $primaryThrown = true;
