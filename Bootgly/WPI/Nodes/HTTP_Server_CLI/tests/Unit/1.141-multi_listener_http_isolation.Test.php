@@ -102,6 +102,7 @@ use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Modules\HTTP2\Frame;
 use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\Challenges;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs\Listener;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Downloading\Downloads;
@@ -1112,6 +1113,7 @@ return new Test(
          HTTP_Server_CLI::$modes = $oldModes;
          HTTP_Server_CLI::$enableHTTP2 = $oldHTTP2;
          HTTP_Server_CLI::$health = $oldHealth;
+         Challenges::configure(null);
          if ($OldRequest !== null) {
             HTTP_Server_CLI::$Request = $OldRequest;
          }

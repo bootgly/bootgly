@@ -155,9 +155,12 @@ return new Test(
                         if ($number === 1 && $stream === $skip) {
                            continue;
                         }
+                        // @ Record the answer BEFORE writing the TCP reply so
+                        //   non-blocking pipe reads after the client returns
+                        //   cannot outrun the report line.
+                        fwrite($Report, "answer {$number}:{$stream}\n");
                         // @ HEADERS :status 200 (indexed 0x88) + DATA "ok"
                         @socket_write($Socket, $Frame(1, 0x4, $stream, "\x88") . $Frame(0, 0x1, $stream, 'ok'));
-                        fwrite($Report, "answer {$number}:{$stream}\n");
                      }
                   }
                   $buffers[$number] = substr($buffer, $offset);

@@ -64,7 +64,12 @@ final class BarrierProbe extends TCP_Server_CLI
    {
       $report = (string) getenv('BARRIER_REPORT');
       $Workers = $this->Process->Children->PIDs;
-      file_put_contents("{$report}.open", (string) json_encode($Workers));
+      $writeAtomic = static function (string $target, string $payload): void {
+         $temporary = "{$target}.tmp";
+         file_put_contents($temporary, $payload);
+         rename($temporary, $target);
+      };
+      $writeAtomic("{$report}.open", (string) json_encode($Workers));
 
       $until = hrtime(true) + 4_000_000_000;
       $turn = (int) getenv('BARRIER_TURN');
@@ -73,13 +78,17 @@ final class BarrierProbe extends TCP_Server_CLI
          $this->heed();
          $Lost = $this->audit($Workers);
          if ($Lost !== []) {
-            file_put_contents($report, 'lost:' . json_encode($Lost));
+            $writeAtomic($report, 'lost:' . json_encode($Lost));
 
             return false;
          }
          usleep($turn);
       }
-      file_put_contents($report, 'crossed:' . json_encode($this->recycled));
+      // @ One final reap/heed pass after the last sleep: if SIGCHLD woke
+      //   usleep() right at or past $until, the loop exits before heeding.
+      pcntl_signal_dispatch();
+      $this->heed();
+      $writeAtomic($report, 'crossed:' . json_encode($this->recycled));
 
       return true;
    }
@@ -229,7 +238,9 @@ PHP;
             }
             $clean = $master > 0 && posix_kill(-$master, 0) === false;
             @unlink($report);
+            @unlink("{$report}.tmp");
             @unlink("{$report}.open");
+            @unlink("{$report}.open.tmp");
             foreach ((array) @scandir(BOOTGLY_STORAGE_DIR . 'pids') as $file) {
                if (str_starts_with((string) $file, "BarrierProbe.{$port}.")) {
                   @unlink(BOOTGLY_STORAGE_DIR . "pids/{$file}");
