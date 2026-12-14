@@ -57,8 +57,10 @@ use function rmdir;
 use function scandir;
 use function sort;
 use function str_contains;
+use function str_replace;
 use function str_starts_with;
 use function stream_get_contents;
+use function strtolower;
 use function symlink;
 use function trim;
 use function unlink;
@@ -232,6 +234,34 @@ return new Test(
          );
          file_put_contents("{$app}/tests/SuiteD/autoboot.php", $suiteBootstrap('SuiteD'));
 
+         $fdProbeCode = <<<'PHP'
+   $fdProbe = (string) getenv('FD_PROBE_FILE');
+   if ($fdProbe !== '') {
+      $environ = is_readable('/proc/self/environ') ? (string) @file_get_contents('/proc/self/environ') : '';
+      $hasTokenEnv = str_contains($environ, 'BOOTGLY_TEST_WORKER=');
+      $childCode = '$u=[];if(is_readable("/proc/net/unix")){foreach(file("/proc/net/unix",FILE_IGNORE_NEW_LINES)?:[] as $l){$p=preg_split("/\\s+/",trim($l));if(is_array($p)&&isset($p[6])&&ctype_digit($p[6])){$u[$p[6]]=$p[7]??"";}}}foreach(scandir("/proc/self/fd")?:[] as $f){if(ctype_digit($f)&&(int)$f>2){$t=(string)@readlink("/proc/self/fd/$f");if(str_starts_with($t,"socket:")||str_starts_with($t,"pipe:")){$in=preg_match("/^socket:\\[(\\d+)\\]$/",$t,$m)?$m[1]:"";echo $t."\t".($in!==""?($u[$in]??""):"")."\n";}}}';
+      $childTargets = [];
+      $unixPaths = [];
+      if (is_dir('/proc/self/fd')) {
+         $P = proc_open([PHP_BINARY, '-r', $childCode], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $p);
+         if (is_resource($P)) {
+            $raw = trim((string) stream_get_contents($p[1]));
+            foreach ($raw === '' ? [] : explode("\n", $raw) as $entry) {
+               $parts = explode("\t", $entry, 2);
+               $childTargets[] = $parts[0];
+               if (isset($parts[1]) && $parts[1] !== '') {
+                  $unixPaths[$parts[0]] = $parts[1];
+               }
+            }
+            fclose($p[1]); fclose($p[2]); proc_close($P);
+         }
+      }
+      file_put_contents($fdProbe, json_encode(['suite' => '__SUITE__', 'token_in_env' => $hasTokenEnv, 'child_targets' => $childTargets, 'unix_paths' => $unixPaths, 'depth' => (string) getenv('BOOTGLY_TEST_DEPTH')]) . "\n", FILE_APPEND | LOCK_EX);
+   }
+PHP;
+         $fdProbeA = str_replace('__SUITE__', 'SuiteA', $fdProbeCode);
+         $fdProbeB = str_replace('__SUITE__', 'SuiteB', $fdProbeCode);
+
          file_put_contents("{$app}/tests/SuiteA/1.1-case.Test.php", "<?php\n"
             . "use Bootgly\\ACI\\Tests\\Assertion;\n"
             . "use Bootgly\\ACI\\Tests\\Assertions;\n"
@@ -243,22 +273,7 @@ return new Test(
             . "      file_put_contents(\$storageProbe, getmypid() . ':' . BOOTGLY_STORAGE_DIR . \"\\n\", FILE_APPEND | LOCK_EX);\n"
             . "      usleep(60_000);\n"
             . "   }\n"
-            . "   \$fdProbe = (string) getenv('FD_PROBE_FILE');\n"
-            . "   if (\$fdProbe !== '') {\n"
-            . "      \$environ = is_readable('/proc/self/environ') ? (string) @file_get_contents('/proc/self/environ') : '';\n"
-            . "      \$hasTokenEnv = str_contains(\$environ, 'BOOTGLY_TEST_WORKER=');\n"
-            . "      \$childCode = 'foreach (scandir(\"/proc/self/fd\") ?: [] as \$f) { if (ctype_digit(\$f) && (int)\$f > 2) { \$t = (string) @readlink(\"/proc/self/fd/\$f\"); if (str_starts_with(\$t, \"socket:\") || str_starts_with(\$t, \"pipe:\")) { echo \$t . \"\\n\"; } } }';\n"
-            . "      \$childTargets = [];\n"
-            . "      if (is_dir('/proc/self/fd')) {\n"
-            . "         \$P = proc_open([PHP_BINARY, '-r', \$childCode], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], \$p);\n"
-            . "         if (is_resource(\$P)) {\n"
-            . "            \$raw = trim((string) stream_get_contents(\$p[1]));\n"
-            . "            \$childTargets = \$raw === '' ? [] : explode(\"\\n\", \$raw);\n"
-            . "            fclose(\$p[1]); fclose(\$p[2]); proc_close(\$P);\n"
-            . "         }\n"
-            . "      }\n"
-            . "      file_put_contents(\$fdProbe, json_encode(['suite' => 'SuiteA', 'token_in_env' => \$hasTokenEnv, 'child_targets' => \$childTargets, 'depth' => (string) getenv('BOOTGLY_TEST_DEPTH')]) . \"\\n\", FILE_APPEND | LOCK_EX);\n"
-            . "   }\n"
+            . $fdProbeA . "\n"
             . "   \$iniProbe = (string) getenv('CHECK_INI_FILE');\n"
             . "   if (\$iniProbe !== '') {\n"
             . "      file_put_contents(\$iniProbe, json_encode([\n"
@@ -305,22 +320,7 @@ return new Test(
             . "      file_put_contents(\$storageProbe, getmypid() . ':' . BOOTGLY_STORAGE_DIR . \"\\n\", FILE_APPEND | LOCK_EX);\n"
             . "      usleep(60_000);\n"
             . "   }\n"
-            . "   \$fdProbe = (string) getenv('FD_PROBE_FILE');\n"
-            . "   if (\$fdProbe !== '') {\n"
-            . "      \$environ = is_readable('/proc/self/environ') ? (string) @file_get_contents('/proc/self/environ') : '';\n"
-            . "      \$hasTokenEnv = str_contains(\$environ, 'BOOTGLY_TEST_WORKER=');\n"
-            . "      \$childCode = 'foreach (scandir(\"/proc/self/fd\") ?: [] as \$f) { if (ctype_digit(\$f) && (int)\$f > 2) { \$t = (string) @readlink(\"/proc/self/fd/\$f\"); if (str_starts_with(\$t, \"socket:\") || str_starts_with(\$t, \"pipe:\")) { echo \$t . \"\\n\"; } } }';\n"
-            . "      \$childTargets = [];\n"
-            . "      if (is_dir('/proc/self/fd')) {\n"
-            . "         \$P = proc_open([PHP_BINARY, '-r', \$childCode], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], \$p);\n"
-            . "         if (is_resource(\$P)) {\n"
-            . "            \$raw = trim((string) stream_get_contents(\$p[1]));\n"
-            . "            \$childTargets = \$raw === '' ? [] : explode(\"\\n\", \$raw);\n"
-            . "            fclose(\$p[1]); fclose(\$p[2]); proc_close(\$P);\n"
-            . "         }\n"
-            . "      }\n"
-            . "      file_put_contents(\$fdProbe, json_encode(['suite' => 'SuiteB', 'token_in_env' => \$hasTokenEnv, 'child_targets' => \$childTargets, 'depth' => (string) getenv('BOOTGLY_TEST_DEPTH')]) . \"\\n\", FILE_APPEND | LOCK_EX);\n"
-            . "   }\n"
+            . $fdProbeB . "\n"
             . "   if (getenv('TRIGGER_CRASH') === '1') {\n"
             . "      fwrite(STDOUT, 'PARTIAL_BEFORE_CRASH');\n"
             . "      exit(42);\n"
@@ -467,6 +467,7 @@ return new Test(
             }
          }
          $fdBothClean = isset($fdBySuite['SuiteA'], $fdBySuite['SuiteB']);
+         $hasXdebug = extension_loaded('xdebug');
          $leakedBySuite = [];
          foreach (['SuiteA', 'SuiteB'] as $probedSuite) {
             $row = $fdBySuite[$probedSuite] ?? null;
@@ -475,7 +476,31 @@ return new Test(
                $leakedBySuite[$probedSuite] = ['probe-missing'];
                continue;
             }
-            $leaked = array_values(array_diff($row['child_targets'], $hostTargets));
+            $unixPaths = is_array($row['unix_paths'] ?? null) ? $row['unix_paths'] : [];
+            $leaked = [];
+            foreach (array_diff($row['child_targets'], $hostTargets) as $target) {
+               if (is_string($target) === false) {
+                  continue;
+               }
+               $unixPath = is_string($unixPaths[$target] ?? null) ? $unixPaths[$target] : '';
+               // ? Workers control sockets live under the temporary parallel
+               //   workspace (ending in `/c.sock`) and pipes never belong here.
+               //   Xdebug 3.5+ opens an abstract Linux control socket
+               //   (`@xdebug-ctrl.<pid>`) per PHP process without SOCK_CLOEXEC;
+               //   filter only those explicitly identified Xdebug sockets.
+               if (
+                  $hasXdebug
+                  && str_starts_with($target, 'socket:')
+                  && $unixPath !== ''
+                  && str_contains(strtolower($unixPath), 'xdebug')
+                  && str_contains($unixPath, '/c.sock') === false
+                  && str_contains($unixPath, $directory) === false
+                  && str_contains($unixPath, 'bootgly-tests-') === false
+               ) {
+                  continue;
+               }
+               $leaked[] = $unixPath !== '' ? "{$target}({$unixPath})" : $target;
+            }
             $leakedBySuite[$probedSuite] = $leaked;
             if (($row['token_in_env'] ?? true) !== false || $leaked !== [] || ($row['depth'] ?? '') !== '1') {
                $fdBothClean = false;
