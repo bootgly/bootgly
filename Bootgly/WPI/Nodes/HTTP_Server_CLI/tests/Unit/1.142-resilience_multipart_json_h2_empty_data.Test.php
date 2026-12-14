@@ -1030,13 +1030,14 @@ return new Test(
          unset($FollowStreamClass::$EofOnEmpty[$uriEofF]);
          $ConnEofF->close();
 
-         // CONC-5: re-entrant stream_read() closing connection / clearing Decoder while returning non-empty bytes in follow()
+         // CONC-5: re-entrant stream_read() clearing Decoder OR closing status while returning non-empty bytes in follow()
+         //         (avoid calling fclose() on the actively-reading userland stream inside stream_read(), which triggers a PHP 8.4 streams.c NULL-readbuf SIGSEGV)
          [$ConnReentF, $SockReentF, $uriReentF] = $OpenMem('reentf', [substr($bFull, 0, 16_384)], 41440);
          $FollowStreamClass::$OnRead[$uriReentF] = static function (int $call) use ($ConnReentF): null|string {
             if ($call === 2) {
-               $ConnReentF->close();
+               $ConnReentF->Decoder = null;
 
-               return 'late-bytes-after-close';
+               return 'late-bytes-after-clear';
             }
 
             return null;
@@ -1048,11 +1049,38 @@ return new Test(
          catch (Throwable) {
             $reentCrash = true;
          }
-         $followReentOk = $reentCrash === false
+         $reentNullOk = $reentCrash === false
             && $FollowStreamClass::$ReadCalls[$uriReentF] === 2
-            && $ConnReentF->status === Connections::STATUS_CLOSED;
+            && $ConnReentF->Decoder === null;
          unset($FollowStreamClass::$OnRead[$uriReentF]);
          $ConnReentF->close();
+
+         $StatusProp = new ReflectionProperty(Connection::class, 'status');
+         [$ConnReentS, $SockReentS, $uriReentS] = $OpenMem('reents', [substr($bFull, 0, 16_384)], 41441);
+         $FollowStreamClass::$OnRead[$uriReentS] = static function (int $call) use ($ConnReentS, $StatusProp): null|string {
+            if ($call === 2) {
+               $StatusProp->setValue($ConnReentS, Connections::STATUS_CLOSED);
+
+               return 'late-bytes-after-status';
+            }
+
+            return null;
+         };
+         $reentStatusCrash = false;
+         try {
+            $ConnReentS->reading($SockReentS);
+         }
+         catch (Throwable) {
+            $reentStatusCrash = true;
+         }
+         $followReentOk = $reentNullOk
+            && $reentStatusCrash === false
+            && $FollowStreamClass::$ReadCalls[$uriReentS] === 2
+            && $ConnReentS->status === Connections::STATUS_CLOSED
+            && $ConnReentS->Decoder !== null;
+         unset($FollowStreamClass::$OnRead[$uriReentS]);
+         $StatusProp->setValue($ConnReentS, Connections::STATUS_ESTABLISHED);
+         $ConnReentS->close();
 
          $negGuardsOk = $negTimeoutOk
             && $negLenOk
