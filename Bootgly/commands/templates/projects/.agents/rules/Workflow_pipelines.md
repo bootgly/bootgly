@@ -69,7 +69,7 @@
 - **RECOMMEND** — Adversarially review significant or sensitive changes before committing: ask via
   the question tool for mode (read-only multi-agent workflow when supported for broad/sensitive
   diffs, or single reviewer), scope, model and effort per round; validate findings and loop until
-  zero `critical`/`high`.
+  zero `critical`/`high` outside test files (a test-only one is fixed, with no new round).
 - **SHOULD** — Commit only when asked; an approval covers that commit only; never push unless asked.
 - **RECOMMEND** — Follow the project's commit convention; with none, use Conventional Commits
   (`feat(cart): add item quantities`).
