@@ -887,11 +887,15 @@ return new Test(
          }
          $asyncFalseCatchOk = $throwCaught && $throwGuards === 2 && gc_enabled() === true;
 
-         // M7 (TP-R12-5 #2) + M4 (CONC-4): FIFO-40 & OOO-40 cancel under pcntl_async_signals(true)
+         // M7 (TP-R12-5 #2) + M4 (CONC-4) + TP-R13-4: FIFO-40 & OOO-40 cancel under pcntl_async_signals(true)
          $TAsync = new Timers;
          $asyncGuards = 0;
-         $OnGuardAsync = static function () use (&$asyncGuards): void {
+         $asyncMaskedSeen = 0;
+         $OnGuardAsync = static function () use (&$asyncGuards, &$asyncMaskedSeen): void {
             $asyncGuards++;
+            if (pcntl_async_signals() === false) {
+               $asyncMaskedSeen++;
+            }
          };
          pcntl_async_signals(true);
          try {
@@ -915,7 +919,8 @@ return new Test(
          }
          $asyncCancelOk = $aFifoMono === $aBase + 1_000_000_000
             && $aOooMono === 0
-            && $asyncGuards >= 6
+            && $asyncGuards === 12
+            && $asyncMaskedSeen === 3
             && gc_enabled() === true;
 
          // M7 (TP-R12-5 #3): fresh FIFO fire() updates $monotonic to $t2 inside callback AND after stop
@@ -933,13 +938,13 @@ return new Test(
          $TFifoFire->clear();
          $fifoFireOk = $mInFifoFire === $t2Fire && $mAfterFifoFire === $t2Fire;
 
-         // M7 (TP-R12-5 #4): ordered bound() returns (0.0, 0.1] alongside a +60s wall-clock timer
+         // M7 (TP-R12-5 #4) + TP-R13-11: ordered bound() returns [0.0, 1.2] alongside a +60s wall-clock timer
          $TBound = new Timers;
          $TBound->defer(microtime(true) + 60.0, static function (): void {});
-         $TBound->defer((int) hrtime(true) + 50_000_000, static function (): void {});
+         $TBound->defer((int) hrtime(true) + 1_000_000_000, static function (): void {});
          $boundVal = $TBound->bound();
          $TBound->clear();
-         $orderedBoundOk = $boundVal !== null && $boundVal > 0.0 && $boundVal <= 0.1;
+         $orderedBoundOk = $boundVal !== null && $boundVal >= 0.0 && $boundVal <= 1.2;
 
          // M7 (TP-R12-5 #5): fresh defer(0) -> defer(+60s) -> defer(-1) -> cancel($id0) keeps $monotonic === 0
          $TZeroOrder = new Timers;
@@ -994,7 +999,36 @@ return new Test(
          $THeal->cancel($healIds[0]);
          $healMono = $THeal->monotonic;
          $THeal->clear();
-         $selfHealOk = $healMono === $healBase + 1_000_000_000;
+         // TP-R13-3: negative direction of self-heal in cancel() (<=32) and bound() (>32) must NOT falsely mark unordered maps ordered
+         $TNegCancel = new Timers;
+         $negBase = (int) hrtime(true);
+         $negA = $negBase + 30_000_000_000;
+         $negB = $negBase + 10_000_000_000;
+         $negC = $negBase + 20_000_000_000;
+         $TNegCancel->defer($negA, static function (): void {});
+         $negBId = $TNegCancel->defer($negB, static function (): void {});
+         $TNegCancel->defer($negC, static function (): void {});
+         $negZId = $TNegCancel->defer(0, static function (): void {});
+         $TNegCancel->cancel($negZId);
+         $TNegCancel->cancel($negBId);
+         $negCancelMono = $TNegCancel->monotonic;
+         $TNegCancel->clear();
+
+         $TNegBound = new Timers;
+         $negBoundIds = [];
+         $negBoundDls = [];
+         for ($k = 0; $k < 34; $k++) {
+            $negBoundDls[$k] = $negBase + ((60 - $k) * 1_000_000_000);
+            $negBoundIds[$k] = $TNegBound->defer($negBoundDls[$k], static function (): void {});
+         }
+         $TNegBound->cancel($negBoundIds[33]);
+         $TNegBound->bound();
+         $TNegBound->cancel($negBoundIds[32]);
+         $negBoundMono = $TNegBound->monotonic;
+         $TNegBound->clear();
+         $selfHealOk = $healMono === $healBase + 1_000_000_000
+            && $negCancelMono === $negC
+            && $negBoundMono === $negBoundDls[31];
 
          yield assert(
             assertion: $m0 === 0

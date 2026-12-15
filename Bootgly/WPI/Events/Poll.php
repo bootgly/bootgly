@@ -179,6 +179,8 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
    private Closure $OnRunning;
    /** Reentrancy tripwire: a nested loop() is never legal. */
    private bool $entered = false;
+   /** Nested-Fiber wrapper guard keeping `try/finally` out of main-stack `loop()`. */
+   private bool $enclosing = false;
    // # Events
    /** @var array<int,mixed> */
    private array $connecting = [];
@@ -1430,6 +1432,26 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
    {
       if ($this->entered) {
          throw new LogicException('The event loop is not reentrant.');
+      }
+      if ($this->enclosing === false && Fiber::getCurrent() !== null) {
+         $this->enclosing = true;
+         try {
+            $this->loop();
+         }
+         finally {
+            $this->enclosing = false;
+            $this->Kernel->guard();
+            if ($this->entered) {
+               $this->slicing = false;
+               $this->freshPending = [];
+               $this->fresh = [];
+               $this->entered = false;
+               $this->State->entered = false;
+               $this->finished = microtime(true);
+            }
+         }
+
+         return;
       }
       $this->entered = true;
       $this->State->entered = true;

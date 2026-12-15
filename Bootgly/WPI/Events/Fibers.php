@@ -3205,18 +3205,23 @@ final class Fibers
                   $this->guard();
                }
                $dropMutations = $this->State->mutations;
-               try {
-                  $value = null;
+               if (Fiber::getCurrent() !== null) {
+                  $this->shed($value, $Fiber, $bindingId);
                }
-               catch (Throwable $ValueThrowable) { // @phpstan-ignore catch.neverThrown
+               else {
+                  try {
+                     $value = null;
+                  }
+                  catch (Throwable $ValueThrowable) { // @phpstan-ignore catch.neverThrown
+                     if ($this->State->open && $this->State->pid !== getmypid()) {
+                        $this->guard();
+                     }
+                     $this->contain($Fiber, $bindingId);
+                     throw $ValueThrowable;
+                  }
                   if ($this->State->open && $this->State->pid !== getmypid()) {
                      $this->guard();
                   }
-                  $this->contain($Fiber, $bindingId);
-                  throw $ValueThrowable;
-               }
-               if ($this->State->open && $this->State->pid !== getmypid()) {
-                  $this->guard();
                }
                if (
                   $this->State->generation !== $generation
@@ -3727,9 +3732,6 @@ final class Fibers
          $this->abort($Fiber, $ExpectedToken, $expectedGeneration, $expectedBinding, $reads, $writes, $connecting, $reading, $writing);
       }
       if ($LeaveError !== null) {
-         if ($Main !== null) {
-            Guard::discard($Main, $this->Guard);
-         }
          if ($result !== null) {
             try {
                $result = null;
@@ -3740,6 +3742,9 @@ final class Fibers
             if ($this->State->open && $this->State->pid !== getmypid()) {
                $this->guard();
             }
+         }
+         if ($Main !== null) {
+            $this->chain($Main, $LeaveError);
          }
 
          throw $LeaveError;
@@ -3764,6 +3769,44 @@ final class Fibers
       }
 
       return $result;
+   }
+
+   /**
+    * Chain `$Leave` onto `$Main` as `$previous` (matching `execute()`'s `finally`
+    * throw semantics) without placing `try/finally` inside main-stack `advance()`.
+    */
+   private function chain (Throwable $Main, Throwable $Leave): never
+   {
+      try {
+         throw $Main; // @phpstan-ignore finally.exitPoint
+      }
+      finally {
+         throw $Leave; // @phpstan-ignore finally.exitPoint
+      }
+   }
+
+   /**
+    * Drop a non-seated suspended value inside an enclosing Fiber so a `FiberExit`
+    * unwind from its destructor still runs fork guards and `contain()`.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param-out null $value
+    */
+   private function shed (mixed &$value, Fiber $Fiber, int $bindingId): void
+   {
+      $completed = false;
+      try {
+         $value = null;
+         $completed = true;
+      }
+      finally {
+         if ($this->State->open && $this->State->pid !== getmypid()) {
+            $this->guard();
+         }
+         if ($completed === false) { // @phpstan-ignore identical.alwaysFalse (destructor may throw or unwind via FiberExit)
+            $this->contain($Fiber, $bindingId);
+         }
+      }
    }
 
    /**

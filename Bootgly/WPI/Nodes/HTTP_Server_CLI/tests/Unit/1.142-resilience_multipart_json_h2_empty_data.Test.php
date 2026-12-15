@@ -1017,18 +1017,31 @@ return new Test(
          unset($FollowStreamClass::$OnRead[$uriThrowF]);
          $ConnThrowF->close();
 
-         // SEC-5: follow() draining empty read with feof() === true (TLS close_notify) closes dead connection via fail()
+         // SEC-5 + SEC-R13-1: follow() draining empty read with feof() === true closes dead connection when largeWrite === false,
+         //                    but defers to reading() linger()/spare() when largeWrite === true
          $eofHdr = "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: 100000\r\n\r\n";
          $eofChunk1 = $eofHdr . str_repeat('z', 16_384 - strlen($eofHdr));
          [$ConnEofF, $SockEofF, $uriEofF] = $OpenMem('eoff', [$eofChunk1], 41439);
          $FollowStreamClass::$EofOnEmpty[$uriEofF] = true;
          $ConnEofF->reading($SockEofF);
-         $followEofOk = $FollowStreamClass::$ReadCalls[$uriEofF] === 2
+         $followEofPlainOk = $FollowStreamClass::$ReadCalls[$uriEofF] === 2
             && $ConnEofF->status === Connections::STATUS_CLOSED
             && $ConnEofF->Decoder === null
             && TCP_Server_CLI::$pendingBytes === 0;
          unset($FollowStreamClass::$EofOnEmpty[$uriEofF]);
          $ConnEofF->close();
+
+         [$ConnEofLw, $SockEofLw, $uriEofLw] = $OpenMem('eoflw', [$eofChunk1], 41442);
+         $LargeWriteProp = new ReflectionProperty(Packages::class, 'largeWrite');
+         $LargeWriteProp->setValue($ConnEofLw, true);
+         $FollowStreamClass::$EofOnEmpty[$uriEofLw] = true;
+         $ConnEofLw->reading($SockEofLw);
+         $followEofOk = $followEofPlainOk
+            && $FollowStreamClass::$ReadCalls[$uriEofLw] === 2
+            && $ConnEofLw->status === Connections::STATUS_ESTABLISHED
+            && $ConnEofLw->Decoder !== null;
+         unset($FollowStreamClass::$EofOnEmpty[$uriEofLw]);
+         $ConnEofLw->close();
 
          // CONC-5: re-entrant stream_read() clearing Decoder OR closing status while returning non-empty bytes in follow()
          //         (avoid calling fclose() on the actively-reading userland stream inside stream_read(), which triggers a PHP 8.4 streams.c NULL-readbuf SIGSEGV)
@@ -1056,12 +1069,13 @@ return new Test(
          $ConnReentF->close();
 
          $StatusProp = new ReflectionProperty(Connection::class, 'status');
+         $bRest = substr($bFull, 16_384);
          [$ConnReentS, $SockReentS, $uriReentS] = $OpenMem('reents', [substr($bFull, 0, 16_384)], 41441);
-         $FollowStreamClass::$OnRead[$uriReentS] = static function (int $call) use ($ConnReentS, $StatusProp): null|string {
+         $FollowStreamClass::$OnRead[$uriReentS] = static function (int $call) use ($ConnReentS, $StatusProp, $bRest): null|string {
             if ($call === 2) {
                $StatusProp->setValue($ConnReentS, Connections::STATUS_CLOSED);
 
-               return 'late-bytes-after-status';
+               return $bRest;
             }
 
             return null;
@@ -1077,7 +1091,8 @@ return new Test(
             && $reentStatusCrash === false
             && $FollowStreamClass::$ReadCalls[$uriReentS] === 2
             && $ConnReentS->status === Connections::STATUS_CLOSED
-            && $ConnReentS->Decoder !== null;
+            && $ConnReentS->Decoder !== null
+            && ($FollowStreamClass::$Written[$uriReentS] ?? '') === '';
          unset($FollowStreamClass::$OnRead[$uriReentS]);
          $StatusProp->setValue($ConnReentS, Connections::STATUS_ESTABLISHED);
          $ConnReentS->close();

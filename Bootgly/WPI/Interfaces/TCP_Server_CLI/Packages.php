@@ -887,6 +887,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $extra = false;
       }
       if ($extra === false || $extra === '') {
+         if ($extra === '' && $this->largeWrite) {
+            return true;
+         }
          if ($this->Connection->status <= Connections::STATUS_ESTABLISHED) {
             $this->fail($Socket, 'read');
          }
@@ -906,7 +909,16 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
       $this->rejected = false;
       $Decoder = $this->Decoder;
-      if ($Decoder === null || $this->Connection->status > Connections::STATUS_ESTABLISHED) { // @phpstan-ignore identical.alwaysFalse (re-entrant stream_read() may clear Decoder)
+      if (
+         $Decoder === null // @phpstan-ignore identical.alwaysFalse (re-entrant stream_read() may clear Decoder)
+         || $Decoder !== $this->ReclaimableDecoder
+         || $this->reclaimIdle // @phpstan-ignore booleanOr.rightAlwaysFalse (re-entrant stream_read() may mutate state)
+         || $this->Connection->status > Connections::STATUS_ESTABLISHED
+         || $this->lingering > 0
+         || $this->closeAfterDrain // @phpstan-ignore booleanOr.rightAlwaysFalse (re-entrant stream_read() may mutate state)
+         || $this->carry !== '' // @phpstan-ignore notIdentical.alwaysFalse (re-entrant stream_read() may mutate state)
+         || $this->idle === false // @phpstan-ignore identical.alwaysFalse (re-entrant stream_read() may mutate state)
+      ) {
          return true;
       }
       $state = $Decoder->decode($this, $extra, $extraLength);

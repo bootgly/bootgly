@@ -31,6 +31,7 @@ use function register_shutdown_function;
 use function scandir;
 use function spl_object_id;
 use Closure;
+use Fiber;
 use LogicException;
 use StreamPollHandle;
 use Throwable;
@@ -1379,7 +1380,7 @@ final class Kernel
          return;
       }
 
-      if (pcntl_async_signals()) {
+      if (pcntl_async_signals() || Fiber::getCurrent() !== null) {
          $this->reconcile($reads, $writes, $running);
 
          return;
@@ -1410,6 +1411,7 @@ final class Kernel
          return;
       }
 
+      $dirty = [];
       $retry = [];
       $pass = 0;
       $verified = true;
@@ -1447,6 +1449,7 @@ final class Kernel
             $this->dirty = [];
 
             foreach ($dirty as $id => $_) {
+               unset($dirty[$id]);
                if ($verified === false) {
                   if ($this->verify() === false) {
                      if ($gc) {
@@ -1581,6 +1584,7 @@ final class Kernel
                   }
                }
             }
+            $dirty = [];
             $pass++;
          }
       }
@@ -1597,6 +1601,14 @@ final class Kernel
          }
          if ($this->open && $this->pid !== getmypid()) {
             $this->guard();
+         }
+         if ($this->open) {
+            if ($dirty !== []) {
+               $this->dirty += $dirty;
+            }
+            if ($retry !== []) {
+               $this->dirty += $retry;
+            }
          }
 
          throw $Throwable;
@@ -1735,6 +1747,8 @@ final class Kernel
       $async = false;
       $Watcher = null;
       $gc = false;
+      $dirty = [];
+      $retry = [];
       try {
          Guard::mask($async);
 
@@ -1763,7 +1777,6 @@ final class Kernel
             return;
          }
 
-         $retry = [];
          $pass = 0;
          $verified = true;
          $gc = gc_enabled();
@@ -1795,6 +1808,7 @@ final class Kernel
             $this->dirty = [];
 
             foreach ($dirty as $id => $_) {
+               unset($dirty[$id]);
                if ($verified === false) {
                   if ($this->verify() === false) {
                      if ($gc) {
@@ -1983,6 +1997,7 @@ final class Kernel
                   }
                }
             }
+            $dirty = [];
          }
          if ($gc) {
             $gc = false;
@@ -1995,6 +2010,7 @@ final class Kernel
          }
          if ($retry !== [] && $this->open) {
             $this->dirty += $retry;
+            $retry = [];
          }
       }
       finally {
@@ -2016,6 +2032,14 @@ final class Kernel
                if ($this->open && $this->pid !== getmypid()) {
                   $this->guard();
                }
+            }
+         }
+         if ($this->open) {
+            if ($dirty !== []) {
+               $this->dirty += $dirty;
+            }
+            if ($retry !== []) {
+               $this->dirty += $retry;
             }
          }
          if ($async) {
@@ -2040,6 +2064,8 @@ final class Kernel
       $async = false;
       $Watcher = null;
       $gc = false;
+      $dirty = [];
+      $retry = [];
       try {
          if (pcntl_async_signals()) {
             Guard::mask($async);
