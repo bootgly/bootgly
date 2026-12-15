@@ -19,6 +19,7 @@ use function gc_enable;
 use function gc_enabled;
 use function get_debug_type;
 use function getmypid;
+use function hrtime;
 use function in_array;
 use function is_array;
 use function is_finite;
@@ -39,9 +40,11 @@ use WeakMap;
 use WeakReference;
 
 use Bootgly\ABI\Events\Selector\Probe;
+use Bootgly\ACI\Events\Delay;
 use Bootgly\ACI\Events\Guard;
 use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Events\Scheduler;
+use Bootgly\ACI\Events\Timers;
 use Bootgly\WPI\Events;
 use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Events\Fibers\State;
@@ -87,6 +90,8 @@ final class Fibers
    private Closure $Evict;
    /** @var null|Closure(int,int,int&,bool):bool */
    private null|Closure $Confirm;
+   /** The host loop's timer engine: arms the one-shot that wakes a `Delay` sleeper. */
+   private null|Timers $Timers;
 
    // * Metadata
    // # Tick-based (resumed every iteration)
@@ -101,6 +106,12 @@ final class Fibers
    private null|WeakMap $Waits = null;
    /** @var null|WeakMap<Fiber<mixed,mixed,mixed,mixed>,array<int,true>> */
    private null|WeakMap $Ticks = null;
+   // # Asleep on a `Delay`: each Fiber with the one-shot timer that wakes it.
+   //   The timer's callback is what holds the Fiber; withdrawing the seat
+   //   cancels the timer, and with it that hold.
+   /** @var null|WeakMap<Fiber<mixed,mixed,mixed,mixed>,int> */
+   private null|WeakMap $Sleeps = null;
+   private int $sleeping = 0;
    // # Evicted generations awaiting release at the reactor safe point
    /** @var array<int,Fiber<mixed,mixed,mixed,mixed>> */
    private array $Graveyard = [];
@@ -144,6 +155,7 @@ final class Fibers
     * @param Closure():bool $Running Returns whether the host loop is still running (`$loop === true`).
     * @param Closure(Fiber<mixed,mixed,mixed,mixed>,Cancellation,int):void $Evict Invokes `evict()` with host I/O sets on token cancellation.
     * @param null|Closure(int,int,int&,bool):bool $Confirm Optional pure-C fast admission check (`$id`, `Events::EVENT_*`, `&$entryPid`, `$oppositeSet`) runnable under `gc_disable()`.
+    * @param null|Timers $Timers The host loop's timer engine; without one a `Delay` wait is refused.
     */
    public function __construct (
       State $State,
@@ -154,6 +166,7 @@ final class Fibers
       Closure $Running,
       Closure $Evict,
       null|Closure $Confirm = null,
+      null|Timers $Timers = null,
    )
    {
       $this->State = $State;
@@ -164,6 +177,7 @@ final class Fibers
       $this->Running = $Running;
       $this->Evict = $Evict;
       $this->Confirm = $Confirm;
+      $this->Timers = $Timers;
 
       $this->Bindings = new WeakMap;
       $this->Deadlines = new SplMinHeap;
@@ -289,6 +303,7 @@ final class Fibers
          && $entry[0] === $this->State->generation
          && ($this->awaited === 0 || $this->Waits === null || isSet($this->Waits[$Fiber]) === false)
          && ($this->queued === false || $this->Ticks === null || isSet($this->Ticks[$Fiber]) === false)
+         && ($this->sleeping === 0 || $this->Sleeps === null || isSet($this->Sleeps[$Fiber]) === false)
          && $Fiber->isSuspended()
       ) {
          $Binding = $this->Bindings[$Fiber] ?? null;
@@ -462,6 +477,7 @@ final class Fibers
             && ($bindingId !== 0 || $entry[2] === $entryDetach)
             && ($this->Waits === null || isSet($this->Waits[$Fiber]) === false)
             && ($this->Ticks === null || isSet($this->Ticks[$Fiber]) === false)
+            && ($this->sleeping === 0 || $this->Sleeps === null || isSet($this->Sleeps[$Fiber]) === false)
          ) {
             $admitted = true;
 
@@ -469,9 +485,13 @@ final class Fibers
          }
 
          // @ Tick-based wakeup: if the Fiber is already parked on an I/O wait
-         //   (e.g. a sibling completion edge calling `schedule($Fiber, null)`),
-         //   withdraw that seat first so it moves cleanly into `$Fibers`.
-         if ($this->Waits !== null && isSet($this->Waits[$Fiber])) {
+         //   or asleep (e.g. a sibling completion edge calling
+         //   `schedule($Fiber, null)`), withdraw that seat first so it moves
+         //   cleanly into `$Fibers`.
+         if (
+            ($this->Waits !== null && isSet($this->Waits[$Fiber]))
+            || ($this->sleeping !== 0 && $this->Sleeps !== null && isSet($this->Sleeps[$Fiber]))
+         ) {
             if ($this->State->open && $this->State->pid !== getmypid()) {
                $this->guard();
             }
@@ -803,6 +823,7 @@ final class Fibers
                   && (
                      ($this->Waits !== null && isSet($this->Waits[$Fiber]))
                      || ($this->Ticks !== null && isSet($this->Ticks[$Fiber]))
+                     || ($this->sleeping !== 0 && $this->Sleeps !== null && isSet($this->Sleeps[$Fiber]))
                   )
                )
                || ($this->graves && ($this->Graveyard[spl_object_id($Fiber)] ?? null) === $Fiber)
@@ -1490,6 +1511,7 @@ final class Fibers
                   && (
                      ($this->Waits !== null && isSet($this->Waits[$Fiber]))
                      || ($this->Ticks !== null && isSet($this->Ticks[$Fiber]))
+                     || ($this->sleeping !== 0 && $this->Sleeps !== null && isSet($this->Sleeps[$Fiber]))
                   )
                )
                || ($this->graves && ($this->Graveyard[spl_object_id($Fiber)] ?? null) === $Fiber)
@@ -2820,7 +2842,13 @@ final class Fibers
             }
          }
       }
-      unset($Fiber, $Queued, $Buckets);
+      // ! A sleeper's only hold is its timer's callback, dropped when the host
+      //   clears its timers: seated first, it is released by reap() instead
+      foreach ($this->Sleeps ?? [] as $Fiber => $timer) {
+         $this->Detaches[$Fiber] = ++$this->detach;
+         $this->Graveyard[spl_object_id($Fiber)] = $Fiber;
+      }
+      unset($Fiber, $Queued, $Buckets, $timer);
 
       $this->awaitingReads = [];
       $this->awaitingWrites = [];
@@ -2833,6 +2861,8 @@ final class Fibers
       $this->dispatched = [];
       $this->Waits = null;
       $this->Ticks = null;
+      $this->Sleeps = null;
+      $this->sleeping = 0;
       $this->parked = 0;
       $this->queued = false;
       $this->awaited = 0;
@@ -3128,6 +3158,7 @@ final class Fibers
          if (
             is_resource($value) === false
             && ($value instanceof Readiness) === false
+            && ($value instanceof Delay) === false
             && get_debug_type($value) !== 'resource (closed)'
          ) {
             $handled = true;
@@ -4023,6 +4054,11 @@ final class Fibers
       int &$entryPid = 0,
    ): null|bool
    {
+      // ? A timer wait: no descriptor, one monotonic one-shot
+      if ($value instanceof Delay) {
+         return $this->sleep($Fiber, $value, $generation, $bindingId, $detachEpoch);
+      }
+
       $deadline = 0.0;
       $readiness = $value instanceof Readiness;
       if ($readiness) {
@@ -4892,7 +4928,8 @@ final class Fibers
          $this->State->mutations++;
          unset($this->Bindings[$Fiber], $Binding);
          $hasSeats = ($this->Ticks !== null && isSet($this->Ticks[$Fiber]))
-            || ($this->Waits !== null && isSet($this->Waits[$Fiber]));
+            || ($this->Waits !== null && isSet($this->Waits[$Fiber]))
+            || ($this->Sleeps !== null && isSet($this->Sleeps[$Fiber]));
          if ($gc) {
             gc_enable();
          }
@@ -5009,7 +5046,8 @@ final class Fibers
          }
          unset($Binding);
          $hasSeats = ($this->Ticks !== null && isSet($this->Ticks[$Fiber]))
-            || ($this->Waits !== null && isSet($this->Waits[$Fiber]));
+            || ($this->Waits !== null && isSet($this->Waits[$Fiber]))
+            || ($this->Sleeps !== null && isSet($this->Sleeps[$Fiber]));
          if ($gc) {
             $gc = false;
             gc_enable();
@@ -5267,7 +5305,8 @@ final class Fibers
             }
             unset($Binding);
             $hasSeats = ($this->Ticks !== null && isSet($this->Ticks[$Fiber]))
-               || ($this->Waits !== null && isSet($this->Waits[$Fiber]));
+               || ($this->Waits !== null && isSet($this->Waits[$Fiber]))
+               || ($this->Sleeps !== null && isSet($this->Sleeps[$Fiber]));
             if ($gc) {
                $gc = false;
                gc_enable();
@@ -5462,15 +5501,28 @@ final class Fibers
       ) {
          return false;
       }
+      // ? Asleep: the timer goes with the seat — its callback is the hold, and
+      //   the caller still holds the Fiber, so no destructor runs here
+      $slept = false;
+      if ($this->sleeping !== 0 && $this->Sleeps !== null) {
+         $timer = $this->Sleeps[$Fiber] ?? null;
+         if ($timer !== null) {
+            unset($this->Sleeps[$Fiber]);
+            $this->sleeping--;
+            $this->State->mutations++;
+            $this->Timers?->cancel($timer, $this->Guard);
+            $slept = true;
+         }
+      }
       // ! Pure-C empty-seat fast exit (avoids gc_disable()/try/finally on normal Fiber completion, R31-L2)
       if (
          ($this->Ticks === null || isSet($this->Ticks[$Fiber]) === false)
          && ($this->Waits === null || isSet($this->Waits[$Fiber]) === false)
       ) {
-         return false;
+         return $slept;
       }
 
-      $removed = false;
+      $removed = $slept;
       $Drops = [];
       $dropIds = [];
       $First = null;
@@ -6033,6 +6085,75 @@ final class Fibers
    }
 
    /**
+    * Seat one Fiber asleep on its `Delay`: one monotonic one-shot timer on the
+    * host loop, whose callback holds the Fiber until it fires or the seat is
+    * withdrawn. A Fiber already asleep keeps its first timer.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    *
+    * @return bool `true` seated, `false` refused (no timer engine).
+    */
+   private function sleep (Fiber $Fiber, Delay $Delay, int $generation, int $bindingId, int $detachEpoch): bool
+   {
+      $Timers = $this->Timers;
+      // ? No timer engine to wake it: refused like an unsupported I/O wait
+      if ($Timers === null) {
+         return false;
+      }
+      $Sleeps = $this->Sleeps ??= new WeakMap;
+      if (isSet($Sleeps[$Fiber])) {
+         return true;
+      }
+
+      $Wake = function () use ($Fiber, $generation, $bindingId, $detachEpoch): void {
+         $this->wake($Fiber, $generation, $bindingId, $detachEpoch);
+      };
+      $this->State->mutations++;
+      $Sleeps[$Fiber] = $Timers->defer($Delay->offset((int) hrtime(true)), $Wake);
+      $this->sleeping++;
+      $this->weigh();
+
+      return true;
+   }
+
+   /**
+    * Move one sleeper whose `Delay` elapsed onto the tick queue — the pass
+    * that fired its timer resumes it — unless its generation moved on since
+    * it fell asleep, which leaves it contained instead.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    */
+   private function wake (Fiber $Fiber, int $generation, int $bindingId, int $detachEpoch): void
+   {
+      // ? Withdrawn since it fell asleep: the seat went with the timer
+      $Sleeps = $this->Sleeps;
+      if ($Sleeps === null || isSet($Sleeps[$Fiber]) === false) {
+         return;
+      }
+      unset($Sleeps[$Fiber]);
+      $this->sleeping--;
+      $this->State->mutations++;
+
+      if ($this->State->open && $this->State->pid !== getmypid()) {
+         $this->guard();
+      }
+      // ? Re-generated, rebound, detached or no longer parked: never resumed
+      if (
+         $this->State->generation !== $generation
+         || ($this->Bindings[$Fiber]['id'] ?? 0) !== $bindingId
+         || $this->detect($Fiber, $bindingId, $detachEpoch)
+         || $Fiber->isSuspended() === false
+      ) {
+         $this->contain($Fiber, $bindingId);
+
+         return;
+      }
+
+      // @
+      $this->park($Fiber);
+   }
+
+   /**
     * Park a Fiber on the tick queue.
     *
     * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
@@ -6171,7 +6292,7 @@ final class Fibers
    }
 
    /**
-    * Whether `$Fiber` currently occupies a live tick or awaiting-I/O seat.
+    * Whether `$Fiber` currently occupies a live tick, awaiting-I/O or sleep seat.
     *
     * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
     *
@@ -6179,6 +6300,9 @@ final class Fibers
     */
    private function locate (Fiber $Fiber): bool
    {
+      if ($this->sleeping !== 0 && $this->Sleeps !== null && isset($this->Sleeps[$Fiber])) {
+         return true;
+      }
       if ($this->queued && $this->Ticks !== null && isset($this->Ticks[$Fiber])) {
          foreach ($this->Ticks[$Fiber] as $tickIndex => $_) {
             if (($this->Fibers[$tickIndex] ?? null) === $Fiber) {
@@ -6355,7 +6479,8 @@ final class Fibers
    {
       $parked = count($this->Fibers)
          + count($this->awaitingReads)
-         + count($this->awaitingWrites);
+         + count($this->awaitingWrites)
+         + $this->sleeping;
 
       if ($parked > $this->parked) {
          $this->parked = $parked;

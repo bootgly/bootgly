@@ -11,6 +11,9 @@
 namespace Bootgly\WPI\Interfaces\TCP_Server_CLI\tests;
 
 
+use ReflectionProperty;
+
+use Bootgly\ACI\Events\Timers;
 use Bootgly\WPI\Events\Select;
 
 
@@ -35,7 +38,12 @@ final class Loop extends Select
    public array $removed = [];
 
 
-   public function __construct () {}
+   public function __construct ()
+   {
+      // ! The real timer engine — the one piece of Select::__construct() the
+      //   gathered-write paths (linger, write deadline) arm and cancel
+      new ReflectionProperty(Select::class, 'Timers')->setValue($this, new Timers);
+   }
 
    public function add ($Socket, int $flag, mixed $payload): bool
    {

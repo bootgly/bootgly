@@ -98,11 +98,11 @@ return new Test(
          $name = $Loop === Poll::class ? 'Poll' : 'Select';
          $Reflection = new ReflectionClass($Loop);
          $tick = $Reflection->getMethod('tick');
-         $TimersProp = $Loop === Poll::class ? $Reflection->getProperty('Timers') : null;
-         $TimersReflection = $Loop === Poll::class ? new ReflectionClass(Timers::class) : $Reflection;
-         $RepeatersProp = $TimersReflection->getProperty('Repeaters');
+         // ! Both loops keep their timers in one `Timers` engine
+         $TimersProp = $Reflection->getProperty('Timers');
+         $RepeatersProp = new ReflectionProperty(Timers::class, 'Repeaters');
          $repeatersOf = static fn (Select|Poll $Target): array => $RepeatersProp->getValue(
-            $TimersProp !== null ? $TimersProp->getValue($Target) : $Target
+            $TimersProp->getValue($Target)
          );
 
          try {

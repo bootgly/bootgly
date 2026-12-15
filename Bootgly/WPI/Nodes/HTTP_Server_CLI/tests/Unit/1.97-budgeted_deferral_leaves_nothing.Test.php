@@ -146,7 +146,8 @@ return new Test(
       };
       // ! Expiries armed on the reactor's monotonic clock — deadlines only;
       //   the run slices above use the wall-clock bucket
-      $timers = static fn (Select $Select): int => count((fn (): array => $this->MonotonicTimers)->call($Select)); // @phpstan-ignore-line
+      $Engine = new ReflectionProperty(Select::class, 'Timers');
+      $timers = static fn (Select $Select): int => count((fn (): array => $this->MonotonicTimers)->call($Engine->getValue($Select))); // @phpstan-ignore-line
 
       try {
          $Peers = new class implements Connections {

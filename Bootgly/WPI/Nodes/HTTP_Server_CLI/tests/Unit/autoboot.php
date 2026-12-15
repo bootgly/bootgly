@@ -293,5 +293,7 @@ return new Suite(
       '1.143-resilience_slow_read_and_pressure',
       // # 1.5.0: Self-contained Modes::Test suites preserve Encoder_ and skip eager E2E boot in loading()
       '1.144-loading_self_contained_test_mode',
+      // # 1.5.0: Delay sleeper seat on the Select reactor (Response::sleep())
+      '1.145-select_delay_seat',
    ]
 );

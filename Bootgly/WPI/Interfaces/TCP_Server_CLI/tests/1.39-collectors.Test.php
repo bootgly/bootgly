@@ -13,6 +13,7 @@ use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Observability;
 use Bootgly\ACI\Events\Loops;
 use Bootgly\ACI\Events\Scheduler;
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\WPI\Endpoints\Servers\Encoder;
@@ -174,11 +175,13 @@ return new Test(
          TCP_Server_CLI::$Event = $Select;
          $Observe->invoke($Server);
          $Observe->invoke($Server);
-         $Repeaters = new ReflectionProperty(Select::class, 'Repeaters');
+         // ! The loop's recurring timers live in the timer engine it composes
+         $Store = new ReflectionProperty(Select::class, 'Timers')->getValue($Select);
+         $Repeaters = new ReflectionProperty(Timers::class, 'Repeaters');
          $Instance = Observability::$Instance;
          $metrics = $Instance instanceof Observability ? $Instance->Metrics->read() : [];
          yield assert(
-            assertion: Connections::$stats === true && count($Repeaters->getValue($Select)) === 1,
+            assertion: Connections::$stats === true && count($Repeaters->getValue($Store)) === 1,
             description: 'collectors on: stats on, one loop-lag timer'
          );
          yield assert(

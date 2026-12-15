@@ -36,8 +36,8 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\SSE;
  *
  * Driven on a real Select, then on a real Poll where PHP ships `Io\Poll`:
  * the loop's private `tick()` is what `loop()` calls on every pass, invoked
- * by hand here against the real clock, and its private `Repeaters` hold each
- * timer's interval and next deadline.
+ * by hand here against the real clock, and the private `Repeaters` of its
+ * `Timers` engine hold each timer's interval and next deadline.
  */
 return new Test(
    description: 'SSE timers should come due on at most 16 instants per period, so the streams of a worker share their loop wakeups, never running before their interval',
@@ -56,11 +56,11 @@ return new Test(
          $name = $Loop === Poll::class ? 'Poll' : 'Select';
          $Reflection = new ReflectionClass($Loop);
          $tick = $Reflection->getMethod('tick');
-         $TimersProp = $Loop === Poll::class ? $Reflection->getProperty('Timers') : null;
-         $TimersReflection = $Loop === Poll::class ? new ReflectionClass(Timers::class) : $Reflection;
-         $RepeatersProp = $TimersReflection->getProperty('Repeaters');
+         // ! Both loops keep their timers in one `Timers` engine
+         $TimersProp = $Reflection->getProperty('Timers');
+         $RepeatersProp = new ReflectionProperty(Timers::class, 'Repeaters');
          $Repeaters = static fn (Select|Poll $Target): array => $RepeatersProp->getValue(
-            $TimersProp !== null ? $TimersProp->getValue($Target) : $Target
+            $TimersProp->getValue($Target)
          );
          $Ticker = new ReflectionProperty(SSE::class, 'ticker');
          $Supervisor = new ReflectionProperty(SSE::class, 'timer');

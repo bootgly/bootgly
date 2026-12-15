@@ -31,7 +31,10 @@ return new Suite(
       '2.2-watcher-timers',
       '2.3-watcher-signals',
       '2.4-watcher-fibers',
+      '2.5-watcher-delay',
       // # 1.5.0: backend-agnostic Guard and Timers primitives
       '3.1-guard-and-timers',
+      // # 1.5.0: min-heap one-shots and the Delay scheduler token
+      '3.2-timers-heap',
    ]
 );

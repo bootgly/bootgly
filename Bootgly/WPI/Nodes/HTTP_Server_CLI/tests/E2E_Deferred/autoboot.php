@@ -181,6 +181,8 @@ return new Suite(
       '12.2-errored_seal_is_bounded',
       // 1.4.0: the guard bound ends with its generation — a chain parked on
       //   an application Fiber past it is never interrupted (appended last)
-      '10.7-authentication_mode_bound_ends_with_its_generation'
+      '10.7-authentication_mode_bound_ends_with_its_generation',
+      // # Response::sleep(): a timer-parked deferral never blocks the worker
+      '13.1-sleep_parks_without_blocking'
    ]
 );

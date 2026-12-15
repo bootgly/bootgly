@@ -361,7 +361,8 @@ return new Test(
 
          // # 7. R29-H1 / R30-H2 / R30-M3 / R30-M6 / R31-M3 / R31-M4: bounded-FD single-signal throw torture
          // across Poll::schedule()/del(), direct unmasked Fibers::schedule()/retract(), Poll::DETACH, and Timers::cancel()/fire()
-         // must never leak gc_enabled() === false, desync $Fibers->awaited, or orphan active watchers
+         // must never leak gc_enabled() === false, desync $Fibers->awaited, or orphan active watchers;
+         // Timers runs no handler at all while the collector is off
          $LoopH1 = new Poll($Connections);
          $PBaseH1 = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
          if ($PBaseH1 === false) {
@@ -370,6 +371,7 @@ return new Test(
          $gcMaskedThrowsH1 = 0;
          $throwsCaughtH1 = 0;
          $cancelThrowsH1 = 0;
+         $armedRunsH1 = 0;
          $gcLeakH1 = false;
          $desyncH1 = false;
          $orphanWatchH1 = false;
@@ -378,7 +380,10 @@ return new Test(
          try {
             $LoopH1->add($PBaseH1[0], Poll::EVENT_READ, null);
             $armModeH1 = 0; // 0=off, 1=throw once if gc disabled, 2=throw once unconditionally
-            pcntl_signal(SIGUSR1, static function () use (&$armModeH1): void {
+            pcntl_signal(SIGUSR1, static function () use (&$armModeH1, &$armedRunsH1): void {
+               if ($armModeH1 === 1) {
+                  $armedRunsH1++;
+               }
                if ($armModeH1 === 2 || ($armModeH1 === 1 && gc_enabled() === false)) {
                   $armModeH1 = 0;
                   throw new RuntimeException('ASYNC_GC_ABORT');
@@ -529,8 +534,10 @@ return new Test(
                }
             }
             // (c) R30-M3 / R31-M4 / R32-L5: Timers::cancel() (wall, monotonic, repeater) & fire() (multi-entry scan + unlink)
-            // pre-FAST_CALL gc_enable() prevent gc_enabled() === false leak under single throwing SIGUSR1
-            for ($iter = 0; $iter < 60000 && $cancelThrowsH1 < 80; $iter++) {
+            // defer asynchronous signals across every heap change, so a handler never runs while the collector is off
+            // (counted: signals dispatched inside the armed calls prove the window was hit)
+            $armedRunsH1 = 0;
+            for ($iter = 0; $iter < 60000 && $cancelThrowsH1 < 80 && $armedRunsH1 < 400; $iter++) {
                $modeC = $iter & 3;
                $tid = 0;
                $extraTids = [];
@@ -595,13 +602,14 @@ return new Test(
          yield assert(
             assertion: $gcMaskedThrowsH1 === 0
                && $throwsCaughtH1 >= 10
-               && $cancelThrowsH1 >= 20
+               && $cancelThrowsH1 === 0
+               && $armedRunsH1 >= 100
                && $gcLeakH1 === false
                && $desyncH1 === false
                && $orphanWatchH1 === false
                && gc_enabled() === true,
-            description: 'Fibers::queue()/retract()/evict()/withdraw(), Poll::del(), and Timers::cancel()/fire() stay GC-safe, synced, and orphan-free under throwing SIGUSR1 with bounded FDs — observed: '
-               . json_encode([$gcMaskedThrowsH1, $throwsCaughtH1, $cancelThrowsH1, $gcLeakH1, $desyncH1, $orphanWatchH1, gc_enabled()])
+            description: 'Fibers::queue()/retract()/evict()/withdraw() and Poll::del() stay GC-safe, synced, and orphan-free under throwing SIGUSR1 with bounded FDs, and no SIGUSR1 handler runs with the collector off inside Timers::cancel()/fire() — observed: '
+               . json_encode([$gcMaskedThrowsH1, $throwsCaughtH1, $cancelThrowsH1, $armedRunsH1, $gcLeakH1, $desyncH1, $orphanWatchH1, gc_enabled()])
          );
 
          // # 8. R28-M1 (R30-M4): async SIGUSR1 firing on Poll::loop()'s post-flush getmypid()

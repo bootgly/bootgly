@@ -11,6 +11,7 @@
 
 use const Bootgly\WPI;
 use Bootgly\ABI\Data\Language;
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Connections;
@@ -116,7 +117,9 @@ return new Test(
       $WPI = WPI;
       $Parked = new ReflectionProperty(Response::class, 'Pool');
       $Contexts = new ReflectionProperty(Language::class, 'Contexts');
-      $Timers = new ReflectionProperty(Select::class, 'MonotonicTimers');
+      // ! The loop keeps its timers in one `Timers` engine
+      $Store = new ReflectionProperty(Select::class, 'Timers');
+      $Timers = new ReflectionProperty(Timers::class, 'MonotonicTimers');
       $LingerTimer = new ReflectionProperty(TCPPackages::class, 'lingerTimer');
 
       // ! Statics this case writes — directly, or through defer() and the
@@ -193,8 +196,8 @@ return new Test(
       $Compose = static fn (string $path): string => "GET {$path} HTTP/1.1\r\nHost: localhost\r\n\r\n";
       // ! Whether the one-shot timers left on the loop are exactly the
       //   lingering deadline of `$Connection` — anything due already ran
-      $Settled = static function (Select $Select, Connection $Connection) use ($Timers, $LingerTimer): bool {
-         $Set = $Timers->getValue($Select);
+      $Settled = static function (Select $Select, Connection $Connection) use ($Store, $Timers, $LingerTimer): bool {
+         $Set = $Timers->getValue($Store->getValue($Select));
 
          return is_array($Set) && array_keys($Set) === [$LingerTimer->getValue($Connection)];
       };

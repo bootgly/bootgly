@@ -918,7 +918,7 @@ return new Test(
             pcntl_async_signals(false);
          }
          $asyncCancelOk = $aFifoMono === $aBase + 1_000_000_000
-            && $aOooMono === 0
+            && $aOooMono === $aBase + 1_000_000_000
             && $asyncGuards === 12
             && $asyncMaskedSeen === 3
             && gc_enabled() === true;
@@ -1041,13 +1041,13 @@ return new Test(
                && $mAfterCancelRep === $lateNs
                && $mWithWall === 0
                && $mAfterCancelWall === $lateNs
-               && $dueMonoFired === true && $mInDueCb === 0 && $mAfterDueStop === 0 && $mAfterDueFire === $lateNs
+               && $dueMonoFired === true && $mInDueCb === $lateNs && $mAfterDueStop === $lateNs && $mAfterDueFire === $lateNs
                && $mWithZero === 0 && $mAfterZeroPlusPos === 0
                && $mAfterCancelZero === $lateNs
                && $mAfterCancelLast === 0 && $mAfterFresh === $freshNs
                && $mFifo40AfterCancel0 === $fifoBase + 1_000_000_000
                && $mOooBeforeCancel === $fifoBase - 5_000_000_000
-               && $mOoo40AfterCancelMin === 0
+               && $mOoo40AfterCancelMin === $fifoBase + 1_000_000_000
                && $monoInMonoDtor === 0 && $tickInMonoDtor === null
                && $monoInClearDtor === 0
                && $mAfterClear === 0
@@ -1063,6 +1063,72 @@ return new Test(
                && $selfHealOk,
             description: 'Timers::$monotonic tracks min(repeater, monotonic one-shot) across defer/cancel/fire/wall/zero/stale-top/FIFO-40/OOO-40/clear/async/FiberExit/self-heal while $next stays repeater-only — observed: '
                . json_encode([$m0, $mRepOnly, $nRepOnly, $mWithEarly, $nWithEarly, $mWithLate, $monoTickWait, $mAfterCancelEarly, $nAfterCancelEarly, $mWithStaleRepTop, $mAfterCancelRep, $mWithWall, $mAfterCancelWall, $dueMonoFired, $mInDueCb, $mAfterDueStop, $mAfterDueFire, $mWithZero, $mAfterZeroPlusPos, $mAfterCancelZero, $mAfterCancelLast, $mAfterFresh, $mFifo40AfterCancel0 === $fifoBase + 1_000_000_000, $mOooBeforeCancel === $fifoBase - 5_000_000_000, $mOoo40AfterCancelMin, $monoInMonoDtor, $tickInMonoDtor, $monoInClearDtor, $mAfterClear, $itemUnsetOk, $clearOooOk, $fiberExitGuardOk, $asyncFalseCatchOk, $asyncCancelOk, $fifoFireOk, $orderedBoundOk, $zeroOrderOk, $fireOuterFinallyOk, $selfHealOk])
+         );
+
+         // # A wall one-shot and a repeater cancelled in a Fiber keep their guard through FiberExit,
+         //   and a repeater cancelled under async signals is masked and leaves $next exact
+         $exits = [];
+         foreach (['wall', 'repeater'] as $kind) {
+            $TExit = new Timers;
+            $exitGuards = 0;
+            $SuspendingDtor = new class {
+               public function __destruct ()
+               {
+                  Fiber::suspend('dtor-suspend');
+               }
+            };
+            $Holder = static function (int $due = 0) use ($SuspendingDtor): void {
+               $_ = $SuspendingDtor;
+            };
+            $exitId = $kind === 'wall'
+               ? $TExit->defer(microtime(true) + 30.0, $Holder)
+               : $TExit->repeat(30.0, $Holder);
+            unset($SuspendingDtor, $Holder);
+            $ExitFiber = new Fiber(static function () use ($TExit, $exitId, &$exitGuards): void {
+               $TExit->cancel($exitId, static function () use (&$exitGuards): void {
+                  $exitGuards++;
+               });
+            });
+            $exitSuspended = $ExitFiber->start();
+            // @ Destroy the suspended Fiber: the release unwinds through `finally` only
+            $ExitFiber = null;
+            $exits[$kind] = ['suspended' => $exitSuspended, 'guards' => $exitGuards, 'pending' => $TExit->pending];
+         }
+
+         $TRep = new Timers;
+         $repGuards = 0;
+         $repMasked = 0;
+         $previousRepAsync = pcntl_async_signals(true);
+         try {
+            $repSlow = $TRep->repeat(60.0, static function (int $due): void {});
+            $repFast = $TRep->repeat(10.0, static function (int $due): void {});
+            $repNextBefore = $TRep->next;
+            $TRep->cancel($repFast, static function () use (&$repGuards, &$repMasked): void {
+               $repGuards++;
+               if (pcntl_async_signals() === false) {
+                  $repMasked++;
+               }
+            });
+            $repNextAfter = $TRep->next;
+         }
+         finally {
+            pcntl_async_signals($previousRepAsync);
+         }
+         /** @var array<int,array{deadline:int}> $RepeatersLeft */
+         $RepeatersLeft = new ReflectionProperty(Timers::class, 'Repeaters')->getValue($TRep);
+         $repSlowDeadline = $RepeatersLeft[$repSlow]['deadline'] ?? -1;
+
+         yield assert(
+            assertion: $exits['wall'] === ['suspended' => 'dtor-suspend', 'guards' => 2, 'pending' => 0]
+               && $exits['repeater'] === ['suspended' => 'dtor-suspend', 'guards' => 2, 'pending' => 0]
+               && $repGuards === 4
+               && $repMasked === 1
+               && $repNextBefore < $repSlowDeadline
+               // ! Never the cancelled repeater's deadline: the next live one, or 0 (unknown)
+               && in_array($repNextAfter, [0, $repSlowDeadline], true)
+               && gc_enabled() === true,
+            description: 'Timers::cancel() of a wall one-shot and of a repeater runs its guard through a FiberExit unwind, and a repeater cancelled under async signals is masked and drops its deadline from $next — observed: '
+               . json_encode(['exits' => $exits, 'guards' => $repGuards, 'masked' => $repMasked, 'next' => $repNextAfter === $repNextBefore ? 'stale' : $repNextAfter])
          );
       }
       finally {

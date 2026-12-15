@@ -52,6 +52,7 @@ use Bootgly\ABI\Events\Selector\Interests;
 use Bootgly\ABI\Events\Selector\Reasons;
 use Bootgly\ABI\Events\Selector\Refusal;
 use Bootgly\ACI\Events;
+use Bootgly\ACI\Events\Delay;
 use Bootgly\ACI\Events\Loops;
 use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Events\Repeating;
@@ -144,6 +145,10 @@ class Watcher implements Events, Loops, Scheduler, Repeating, Signalling
    private array $awaitingReadDeadlines = [];
    /** @var array<int,array<int,float>> */
    private array $awaitingWriteDeadlines = [];
+   /** @var array<int,Fiber<mixed,mixed,mixed,mixed>> Fibers sleeping on a `Delay`, by Fiber object id. */
+   private array $Sleepers = [];
+   /** @var array<int,int> Fiber object id => the one-shot timer that wakes it. */
+   private array $sleeps = [];
    private int $parkSeq = 0;
    /** @var array<int,int> Fiber object id => monotonic park generation. */
    private array $fiberSeq = [];
@@ -500,7 +505,7 @@ class Watcher implements Events, Loops, Scheduler, Repeating, Signalling
     * Schedule a suspended Fiber for resumption on this loop.
     *
     * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
-    * @param mixed $value Suspended value: stream resource, `Readiness`, `DETACH`, or tick value.
+    * @param mixed $value Suspended value: stream resource, `Readiness`, `Delay`, `DETACH`, or tick value.
     * @param int $flag `SCHEDULE_READ` or `SCHEDULE_WRITE` for stream resources.
     */
    public function schedule (Fiber $Fiber, mixed $value = null, int $flag = self::SCHEDULE_READ): bool
@@ -722,8 +727,13 @@ class Watcher implements Events, Loops, Scheduler, Repeating, Signalling
             $Parked[] = $Fiber;
          }
       }
+      foreach ($this->Sleepers as $Fiber) {
+         $Parked[] = $Fiber;
+      }
 
       $this->Fibers = [];
+      $this->Sleepers = [];
+      $this->sleeps = [];
       $this->AwaitingReads = [];
       $this->AwaitingWrites = [];
       $this->awaitingReadDeadlines = [];
@@ -1226,15 +1236,21 @@ class Watcher implements Events, Loops, Scheduler, Repeating, Signalling
    }
 
    /**
-    * Register a Fiber for I/O readiness when `$value` is a stream or `Readiness`.
+    * Register a Fiber for I/O readiness when `$value` is a stream or `Readiness`,
+    * or for a timer wait when it is a `Delay`.
     *
     * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
     *
-    * @return null|bool `true` when queued on I/O, `false` when I/O admission was
-    *    refused, `null` when `$value` is not an I/O request (tick-based).
+    * @return null|bool `true` when queued on I/O or asleep, `false` when I/O
+    *    admission was refused, `null` when `$value` is neither (tick-based).
     */
    private function queue (Fiber $Fiber, mixed $value, int $flag = self::SCHEDULE_READ): null|bool
    {
+      // ? A timer wait, armed on this loop's own monotonic clock
+      if ($value instanceof Delay) {
+         return $this->sleep($Fiber, $value);
+      }
+
       $Socket = null;
       $deadline = 0.0;
       $readiness = $value instanceof Readiness;
@@ -1310,6 +1326,49 @@ class Watcher implements Events, Loops, Scheduler, Repeating, Signalling
    }
 
    /**
+    * Park a Fiber until its `Delay` elapses on this loop's monotonic clock.
+    *
+    * The sleeper seat holds the Fiber; the one-shot timer only carries its
+    * id and park generation, so a withdrawn sleeper leaves nothing behind.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    */
+   private function sleep (Fiber $Fiber, Delay $Delay): bool
+   {
+      $FiberID = spl_object_id($Fiber);
+      $seq = ++$this->parkSeq;
+
+      $this->Sleepers[$FiberID] = $Fiber;
+      $this->fiberSeq[$FiberID] = $seq;
+      $this->sleeps[$FiberID] = $this->defer(
+         $Delay->offset($this->Clock->tick),
+         function () use ($FiberID, $seq): void {
+            $this->wake($FiberID, $seq);
+         }
+      );
+
+      // :
+      return true;
+   }
+
+   /**
+    * Move a sleeper whose `Delay` elapsed onto the tick queue: the pass that
+    * fired its timer resumes it.
+    */
+   private function wake (int $FiberID, int $seq): void
+   {
+      // ? Withdrawn, interrupted or seated elsewhere since it fell asleep
+      $Fiber = $this->Sleepers[$FiberID] ?? null;
+      if ($Fiber === null || ($this->fiberSeq[$FiberID] ?? null) !== $seq) {
+         return;
+      }
+
+      unset($this->Sleepers[$FiberID], $this->sleeps[$FiberID]);
+      $this->Fibers[$FiberID] = $Fiber;
+      $this->fiberSeq[$FiberID] = ++$this->parkSeq;
+   }
+
+   /**
     * Remove a Fiber from every wait seat it occupies.
     *
     * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
@@ -1323,6 +1382,14 @@ class Watcher implements Events, Loops, Scheduler, Repeating, Signalling
 
       if (isset($this->Fibers[$FiberID])) {
          unset($this->Fibers[$FiberID]);
+         $found = true;
+      }
+
+      // ? A sleeper: its timer goes with its seat
+      if (isset($this->Sleepers[$FiberID])) {
+         $timer = $this->sleeps[$FiberID];
+         unset($this->Sleepers[$FiberID], $this->sleeps[$FiberID]);
+         $this->cancel($timer);
          $found = true;
       }
 

@@ -9,6 +9,7 @@
  */
 
 
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Observability;
 use Bootgly\ACI\Observability\Metrics\Counter;
 use Bootgly\ACI\Tests\Suite\Test;
@@ -41,7 +42,9 @@ return new Test(
          TCP_Server_CLI::$collectors = true;
 
          $Observe = new ReflectionMethod(TCP_Server_CLI::class, 'observe');
-         $Repeaters = new ReflectionProperty(Select::class, 'Repeaters');
+         // ! A loop's recurring timers live in the timer engine it composes
+         $Timers = new ReflectionProperty(Select::class, 'Timers');
+         $Repeaters = new ReflectionProperty(Timers::class, 'Repeaters');
          $Make = static fn (string $class): object => new ReflectionClass($class)->newInstanceWithoutConstructor();
          $Count = static function (Observability $Registry, string $name): int {
             $count = 0;
@@ -56,7 +59,7 @@ return new Test(
          $First = new Select($Collection);
          TCP_Server_CLI::$Event = $First;
          $Observe->invoke($Make(TCP_Server_CLI::class));
-         $armed = count($Repeaters->getValue($First));
+         $armed = count($Repeaters->getValue($Timers->getValue($First)));
 
          // @ Second server, second loop, same registry
          $Collection = $Make(Connections::class);
@@ -65,7 +68,7 @@ return new Test(
          $Observe->invoke($Make(TCP_Server_CLI::class));
 
          yield assert(
-            assertion: $armed === 1 && count($Repeaters->getValue($Second)) === 1,
+            assertion: $armed === 1 && count($Repeaters->getValue($Timers->getValue($Second))) === 1,
             description: 'each boot arms one lag timer on its own loop — the second loop has its timer'
          );
          yield assert(
@@ -87,7 +90,7 @@ return new Test(
          // @ A boot on the second loop again: still one timer there
          $Observe->invoke($Make(TCP_Server_CLI::class));
          yield assert(
-            assertion: count($Repeaters->getValue($Second)) === 1
+            assertion: count($Repeaters->getValue($Timers->getValue($Second))) === 1
                && $Count($Registry, 'event_loop_lag_seconds') === 1,
             description: 'a re-boot on the same loop replaces its lag timer, never adds one'
          );

@@ -85,14 +85,11 @@ $Recurring = static function (): null|array {
       return [-1];
    }
 
-   if ($Loop instanceof Poll) {
-      $Store = new ReflectionProperty(Poll::class, 'Timers')->getValue($Loop);
-
-      return array_keys(new ReflectionProperty(Timers::class, 'Repeaters')->getValue($Store));
-   }
+   // ! Both loops keep their timers in one `Timers` engine
+   $Store = new ReflectionProperty($Loop instanceof Poll ? Poll::class : Select::class, 'Timers')->getValue($Loop);
 
    // :
-   return array_keys(new ReflectionProperty(Select::class, 'Repeaters')->getValue($Loop));
+   return array_keys(new ReflectionProperty(Timers::class, 'Repeaters')->getValue($Store));
 };
 
 $Snapshot = static function (Response $Response) use ($Recurring): array {

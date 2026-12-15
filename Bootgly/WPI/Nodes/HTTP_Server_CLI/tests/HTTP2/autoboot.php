@@ -541,6 +541,24 @@ return new Suite(
                return $Response->send((string) json_encode($Report));
             }
 
+            // @ Timer park (8.9): the work sleeps on the loop's timers, so the
+            //   streams it shares a connection with go on meanwhile
+            if ($Request->URI === '/sleep/deferred') {
+               return $Response->defer(static function (Response $Response): void {
+                  $Response->sleep(0.3);
+
+                  $Response->send('slept');
+               });
+            }
+            // ! ... and its budget keeps running while it sleeps
+            if ($Request->URI === '/sleep/budget') {
+               return $Response->defer(static function (Response $Response): void {
+                  $Response->sleep(5);
+
+                  $Response->send('late');
+               }, timeout: 0.3);
+            }
+
             // @ Deferred interleave (8.7): the work parks, so the streams after
             //   this one are answered first, then answers what the live
             //   Request it captured reads now and what its own snapshot reads
@@ -691,5 +709,8 @@ return new Suite(
       '8.6-retained_request_head',
       '8.7-deferred_interleave_head',
       '8.8-decompression_middleware',
+      // # 1.5.0: Response::sleep() parks deferred work on the loop's timers,
+      //   multiplexed across the streams of one connection
+      '8.9-deferred_sleep_multiplex',
    ]
 );

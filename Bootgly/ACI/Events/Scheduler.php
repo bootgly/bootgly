@@ -38,6 +38,9 @@ interface Scheduler
     * it will only resume when stream_select() signals read readiness.
     * When $value is a Readiness object, the Fiber becomes read/write I/O-bound
     * according to Readiness::$flag.
+    * When $value is a Delay, the Fiber sleeps: one monotonic one-shot timer,
+    * armed at admission for `Delay::$nanoseconds`, resumes it (no value).
+    * An interruption or the eviction of its generation withdraws the timer.
     * Other suspended values are tick-based: resumed every iteration.
     *
     * @param Fiber<mixed, mixed, mixed, mixed> $Fiber

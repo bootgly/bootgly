@@ -9,6 +9,7 @@
  */
 
 
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
@@ -219,6 +220,9 @@ return new Test(
          TCP_Server_CLI::$Decoder = new Decoder_;
          TCP_Server_CLI::$Encoder = new Encoder_Testing;
          TCP_Server_CLI::$Event = new ReflectionClass(Select::class)->newInstanceWithoutConstructor();
+         // ! A reactor with no loop: only the timer engine its constructor
+         //   composes
+         new ReflectionProperty(Select::class, 'Timers')->setValue(TCP_Server_CLI::$Event, new Timers);
          HTTP_Server_CLI::$protocols = Protocols::Auto;
          HTTP_Server_CLI::$enableHTTP2 = true;
          HTTP_Server_CLI::$Response = new Response;

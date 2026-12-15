@@ -12,6 +12,7 @@ use Bootgly\ACI\Events\Loops;
 use Bootgly\ACI\Events\Scheduler;
 use Bootgly\ACI\Events\Timer;
 use Bootgly\ACI\Events\Timer\Registry;
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Events;
 use Bootgly\WPI\Events\Select;
@@ -39,7 +40,9 @@ return new Test(
    test: function () {
       $Reflection = new ReflectionClass(Select::class);
       $tick = $Reflection->getMethod('tick');
-      $Repeaters = $Reflection->getProperty('Repeaters');
+      // ! The loop keeps its timers in one `Timers` engine
+      $Timers = $Reflection->getProperty('Timers');
+      $Repeaters = new ReflectionProperty(Timers::class, 'Repeaters');
       // ! A loop with no timers of its own: the session stays on the static Timer
       $Legacy = new class implements Events, Loops, Scheduler {
          /** @var array<int> */
@@ -102,7 +105,7 @@ return new Test(
 
             return [$Connection, $Session, $Pair[1]];
          };
-         $Intervals = static fn (): array => array_values(array_column($Repeaters->getValue($Loop), 'interval'));
+         $Intervals = static fn (): array => array_values(array_column($Repeaters->getValue($Timers->getValue($Loop)), 'interval'));
          $Supervised = new ReflectionProperty(Connections::class, 'Supervised');
          $supervised = static fn (Connection $Connection): bool
             => isset($Supervised->getValue()[spl_object_id($Connection)]);

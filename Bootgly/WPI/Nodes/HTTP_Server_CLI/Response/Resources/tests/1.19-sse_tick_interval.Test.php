@@ -3,6 +3,7 @@
 use Bootgly\ACI\Events\Loops;
 use Bootgly\ACI\Events\Scheduler;
 use Bootgly\ACI\Events\Timer;
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Connections as Dialing;
 use Bootgly\WPI\Events;
@@ -40,7 +41,9 @@ return new Test(
       pcntl_signal(SIGALRM, static function (): void {});
 
       $Ticker = new ReflectionMethod(Select::class, 'tick');
-      $Repeaters = new ReflectionProperty(Select::class, 'Repeaters');
+      // ! The loop keeps its timers in one `Timers` engine
+      $Timers = new ReflectionProperty(Select::class, 'Timers');
+      $Repeaters = new ReflectionProperty(Timers::class, 'Repeaters');
       $Tasks = new ReflectionProperty(Timer::class, 'tasks');
       $Ticked = new ReflectionProperty(SSE::class, 'ticked');
       $Wrote = new ReflectionProperty(SSE::class, 'wrote');
@@ -118,9 +121,9 @@ return new Test(
       };
       // @ The intervals a stream registered on the loop, in seconds and in
       //   registration order: the Tick's own timer, then the supervisor's
-      $cadence = static function (Select $Select) use ($Repeaters): array {
+      $cadence = static function (Select $Select) use ($Timers, $Repeaters): array {
          $Intervals = [];
-         foreach ($Repeaters->getValue($Select) as $Repeater) {
+         foreach ($Repeaters->getValue($Timers->getValue($Select)) as $Repeater) {
             $Intervals[] = (float) ($Repeater['interval'] / 1_000_000_000);
          }
 
@@ -146,7 +149,7 @@ return new Test(
          TCP_Server_CLI::$Event = $Select;
 
          $Probe = $open(['interval' => 0.1]);
-         $Set = $Repeaters->getValue($Select);
+         $Set = $Repeaters->getValue($Timers->getValue($Select));
          $ID = array_key_first($Set);
          $first = $Set[$ID]['deadline'] ?? 0;
 
@@ -182,7 +185,7 @@ return new Test(
          // @@ B) A late run never swallows the next period, a stall never replays
          // ! 30 ms late, then on time: only 70 ms separate the two runs, and
          //   both are due — the Tick keeps its own grid
-         $next = $Repeaters->getValue($Select)[$ID]['deadline'];
+         $next = $Repeaters->getValue($Timers->getValue($Select))[$ID]['deadline'];
          $wait($next + 30 * $MS);
          $Ticker->invoke($Select);
          $wait($next + 100 * $MS + 1 * $MS);
@@ -201,10 +204,10 @@ return new Test(
          // ! A run 150 ms late — more than a period — and then the loop's
          //   next grid point, 50 ms after it: the Tick follows the loop's
          //   grid, so that point is a Tick too
-         $next = $Repeaters->getValue($Select)[$ID]['deadline'];
+         $next = $Repeaters->getValue($Timers->getValue($Select))[$ID]['deadline'];
          $wait($next + 150 * $MS);
          $Ticker->invoke($Select);
-         $regrid = $Repeaters->getValue($Select)[$ID]['deadline'] - $next;
+         $regrid = $Repeaters->getValue($Timers->getValue($Select))[$ID]['deadline'] - $next;
          $wait($next + 200 * $MS + 1 * $MS);
          $Ticker->invoke($Select);
          $late = $Probe->ticks - $ticks - $jitter - $stall;
@@ -222,10 +225,10 @@ return new Test(
          $Ticker->invoke($Select);
 
          yield assert(
-            assertion: $Repeaters->getValue($Select) === [] && $Probe->ticks === $ticks
+            assertion: $Repeaters->getValue($Timers->getValue($Select)) === [] && $Probe->ticks === $ticks
                && $Ticker->invoke($Select) === null,
             description: 'close() cancels the recurring timer: the loop holds none and has no deadline left — observed: '
-               . json_encode(['repeaters' => count($Repeaters->getValue($Select)), 'ticks_after' => $Probe->ticks - $ticks])
+               . json_encode(['repeaters' => count($Repeaters->getValue($Timers->getValue($Select))), 'ticks_after' => $Probe->ticks - $ticks])
          );
 
          // @@ C) The timers registered on the loop
@@ -254,7 +257,7 @@ return new Test(
             $Stream = $open($arguments, $options);
             $Cadences[$name] = $cadence($Select);
             $Stream->SSE->disconnect();
-            $Left[$name] = count($Repeaters->getValue($Select));
+            $Left[$name] = count($Repeaters->getValue($Timers->getValue($Select)));
          }
 
          yield assert(
@@ -284,7 +287,7 @@ return new Test(
          // @@ C'') The Tick's own timer supervises: with no other timer, a
          //     Tick that sends nothing still gets the heartbeat out
          $Quiet = $open(['interval' => 0.25], ['heartbeat' => 1]);
-         $Set = $Repeaters->getValue($Select);
+         $Set = $Repeaters->getValue($Timers->getValue($Select));
          $lone = count($Set);
          $due = $Set[array_key_first($Set)]['deadline'] ?? 0;
          $writes = $Quiet->Connection->writes;
@@ -347,12 +350,12 @@ return new Test(
          }
 
          yield assert(
-            assertion: $Repeaters->getValue($Select) === []
+            assertion: $Repeaters->getValue($Timers->getValue($Select)) === []
                && count($Tenth->Connection->timers) === 1 && count($Half->Connection->timers) === 1
                && ($Intervals[$Tenth->Connection->timers[0]] ?? null) === 1
                && ($Intervals[$Half->Connection->timers[0]] ?? null) === 2,
             description: 'without recurring timers the supervisor is a static Timer task listed in the connection timer ids, its interval rounded up to whole seconds — observed: '
-               . json_encode(['intervals' => $Intervals, 'repeaters' => count($Repeaters->getValue($Select))])
+               . json_encode(['intervals' => $Intervals, 'repeaters' => count($Repeaters->getValue($Timers->getValue($Select)))])
          );
 
          $Observed = [];

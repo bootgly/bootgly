@@ -71,6 +71,7 @@ use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\IO\FS\File;
 use Bootgly\ACI\Events\Cancelling;
 use Bootgly\ACI\Events\Contextualizing;
+use Bootgly\ACI\Events\Delay;
 use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Events\Scheduler;
 use Bootgly\ACI\Logs\Logger;
@@ -3340,9 +3341,13 @@ class Response extends Server\Response
     * - `resource` (stream): read I/O-bound — resumes when `stream_select()` detects readability on the stream.
     * - `Readiness`: explicit read/write I/O-bound — resumes when `stream_select()` detects the requested readiness.
     *
+    * A timed pause is `sleep()`, never a `Delay` handed here.
+    *
     * @param Readiness|resource|null $value A readiness request, stream resource, or null for tick-based.
     *
     * @return Response The Response instance, for chaining.
+    *
+    * @throws InvalidArgumentException When `$value` is none of these.
     */
    public function wait (mixed $value = null): self
    {
@@ -3365,6 +3370,48 @@ class Response extends Server\Response
       // @ Suspend current Fiber until resumed by deferred work
       Fiber::suspend($value);
 
+      return $this;
+   }
+
+   /**
+    * Pause the deferred work for `$seconds` without blocking the worker.
+    *
+    * Parks the work's Fiber on one monotonic one-shot timer (a `Delay`) and
+    * returns once it fires: the worker serves every other connection
+    * meanwhile. The deferral budget keeps running while it sleeps — a
+    * `Response\Timeout` is thrown from this call, and the generation's
+    * cancellation (the client going away) ends the work here, running only
+    * its `finally` blocks. Outside work started by `defer()`, and for `0`,
+    * it returns at once.
+    *
+    * @param int|float $seconds Seconds to pause: finite, zero or more.
+    *
+    * @return Response The Response instance, for chaining.
+    *
+    * @throws InvalidArgumentException When `$seconds` is negative, `NAN` or infinite.
+    */
+   public function sleep (int|float $seconds): self
+   {
+      // ! Validated wherever it runs: a bad duration is a bug in or out of a Fiber
+      $Delay = new Delay($seconds);
+
+      // ? Nothing to wait for, or no Fiber created by defer() to park
+      $Current = Fiber::getCurrent();
+      if (
+         $Delay->nanoseconds === 0
+         || $Current === null
+         || $this->Fibers->offsetExists($Current) === false
+      ) {
+         return $this;
+      }
+      // ! Released before parking, as wait() does: kept across the suspension
+      //   the parked stack would reference its own Fiber
+      unset($Current);
+
+      // @
+      Fiber::suspend($Delay);
+
+      // :
       return $this;
    }
 

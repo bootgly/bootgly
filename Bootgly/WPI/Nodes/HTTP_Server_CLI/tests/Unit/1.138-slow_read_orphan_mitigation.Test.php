@@ -11,6 +11,7 @@
 
 use const Bootgly\WPI;
 use Bootgly\ACI\Events\Timer;
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
@@ -924,7 +925,9 @@ return new Test(
          // (C2b) Non-Disconnecting Decoder_Streaming (real SSE), Decoder_Framing (real WS Session),
          //       and Decoder_Holding on peer SHUT_WR linger without RST-truncating 32 KiB AND disconnect
          //       independent Disconnecting $decoded units synchronously on linger entry (R3-M1, R4-H1)
-         $MonotonicTimers = new ReflectionProperty(Select::class, 'MonotonicTimers');
+         // ! The loop keeps its timers in one `Timers` engine
+         $Store = new ReflectionProperty(Select::class, 'Timers');
+         $MonotonicTimers = new ReflectionProperty(Timers::class, 'MonotonicTimers');
          $decPayload = str_repeat('M', 32_768);
 
          // Real HTTP/1.1 SSE ($Decoder = Decoder_Streaming, $decoded = SSE)
@@ -1124,7 +1127,7 @@ return new Test(
             && isSet($getStatic(Connections::class, 'SlowLingering')[spl_object_id($ConnC5sip)])
             && $getProp($ConnC5sip, TCPPackages::class, 'lingerTimer') !== 0
             && $getProp($ConnC5sip, TCPPackages::class, 'lingerTimer') !== $origTimer
-            && ! isSet($MonotonicTimers->getValue($Select)[$origTimer])
+            && ! isSet($MonotonicTimers->getValue($Store->getValue($Select))[$origTimer])
             && $getProp($ConnC5sip, TCPPackages::class, 'lingerQueued') < $origQueued
             && $getStatic(TCPPackages::class, 'lingerTimeouts') === 4
             && $countOrphans($port) === 0;
@@ -1535,11 +1538,11 @@ return new Test(
          $SSES = (new SSE(new Response))->bind($ConnD3sseS, $ReqSSES);
          $SSES->open();
          $SSES->send('tiny');
-         $timersBeforeS = count($MonotonicTimers->getValue($Select));
+         $timersBeforeS = count($MonotonicTimers->getValue($Store->getValue($Select)));
          $SSES->close();
          $sseSmallSync = $ConnD3sseS->status === Connections::STATUS_CLOSED
             && $ConnD3sseS->lingering === 0
-            && count($MonotonicTimers->getValue($Select)) === $timersBeforeS;
+            && count($MonotonicTimers->getValue($Store->getValue($Select))) === $timersBeforeS;
          fclose($cD3sseS);
 
          // In-flight 32 KiB SSE::close() lingers -> delivers intact for fast client, and leaves 0 orphans on pressured slow-read

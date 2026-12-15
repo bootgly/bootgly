@@ -11,7 +11,6 @@
 namespace Bootgly\WPI\Events;
 
 
-use const PHP_INT_MAX;
 use const SIG_DFL;
 use const SIGKILL;
 use const SIGSTOP;
@@ -27,9 +26,7 @@ use function gc_enabled;
 use function get_debug_type;
 use function hrtime;
 use function in_array;
-use function intdiv;
 use function is_array;
-use function is_finite;
 use function is_int;
 use function is_resource;
 use function is_string;
@@ -46,13 +43,11 @@ use function str_starts_with;
 use function stream_select;
 use function strtolower;
 use function usleep;
-use function var_export;
 use Closure;
 use Fiber;
 use InvalidArgumentException;
 use LogicException;
 use RuntimeException;
-use SplMinHeap;
 use Throwable;
 use TypeError;
 use WeakMap;
@@ -60,12 +55,14 @@ use WeakReference;
 
 use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ACI\Events\Cancelling;
+use Bootgly\ACI\Events\Delay;
 use Bootgly\ACI\Events\Loops;
 use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Events\Repeating;
 use Bootgly\ACI\Events\Scheduler;
 use Bootgly\ACI\Events\Signalling;
 use Bootgly\ACI\Events\Signalling\Trampolines;
+use Bootgly\ACI\Events\Timers;
 use Bootgly\WPI\Connections;
 use Bootgly\WPI\Connections\Acceptor;
 use Bootgly\WPI\Events;
@@ -80,17 +77,13 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
     */
    public const int CAPACITY = 1000;
    /**
-    * Shortest recurring interval, in seconds: `repeat()` raises a shorter one
-    * up to it, so no interval can turn the reactor into a busy loop.
+    * Shortest recurring interval, in seconds (`Timers::RESOLUTION`).
     */
-   public const float RESOLUTION = 0.001;
+   public const float RESOLUTION = Timers::RESOLUTION;
    /**
-    * Longest recurring interval, in seconds (about 31 years): `repeat()`
-    * refuses a longer one — its nanosecond deadline must stay an integer.
+    * Longest recurring interval, in seconds (`Timers::HORIZON`).
     */
-   public const float HORIZON = 1_000_000_000.0;
-   // ! Leftover heap entries tolerated before a rebuild is worth its walk
-   private const int SLACK = 64;
+   public const float HORIZON = Timers::HORIZON;
 
    // * Config
    public Connections $Connections;
@@ -136,6 +129,11 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
    private null|WeakMap $Waits = null;
    /** @var null|WeakMap<Fiber<mixed,mixed,mixed,mixed>,array<int,true>> */
    private null|WeakMap $Ticks = null;
+   // # Fibers asleep on a `Delay`, each with the one-shot timer that wakes it.
+   //   The timer's callback is what holds the Fiber: withdrawing the seat
+   //   cancels the timer, and with it that hold.
+   /** @var null|WeakMap<Fiber<mixed,mixed,mixed,mixed>,int> */
+   private null|WeakMap $Sleeps = null;
    // # Evicted generations awaiting release outside every queue walk. A
    //   parked Fiber whose last reference drops is destroyed on the spot and
    //   PHP unwinds it through its finally blocks right there — user code in
@@ -163,23 +161,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
     * waits); only the peak states which regime a workload actually reached.
     */
    public private(set) int $parked = 0;
-   /** @var array<int,array{deadline:float,Callback:Closure}> */
-   private array $Timers = [];
-   /** @var array<int,array{deadline:int,Callback:Closure}> */
-   private array $MonotonicTimers = [];
-   // # Recurring callbacks (monotonic nanoseconds). Each one keeps the next
-   //   point of its own grid; `$Schedule` orders those points as a min-heap
-   //   of `[deadline, id]`, so a pass pops what is due instead of walking the
-   //   set — its cost follows the timers that run, never the ones that wait.
-   //   A stopped timer leaves its entry behind, dropped when it surfaces;
-   //   `$stale` counts those, and the heap is rebuilt once they outnumber
-   //   the timers alive.
-   /** @var array<int,array{deadline:int,interval:int,Callback:Closure}> */
-   private array $Repeaters = [];
-   /** @var SplMinHeap<array{int,int}> */
-   private SplMinHeap $Schedule;
-   private int $stale = 0;
-   private int $timer = 0;
+   private Timers $Timers;
    // # Signals trapped on this loop. One trampoline, created by the first
    //   `trap()`, is what the process holds for each of them: it looks the
    //   handler up when the signal is dispatched, so a handler replaced or
@@ -216,7 +198,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
    public function __construct (Connections &$Connections)
    {
       $this->Connections = $Connections;
-      $this->Schedule = new SplMinHeap;
+      $this->Timers = new Timers;
    }
 
    /**
@@ -412,24 +394,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
     */
    public function defer (float|int $deadline, Closure $Callback): int
    {
-      $ID = ++$this->timer;
-
-      // ?: Monotonic deadlines are integer nanoseconds; wall-clock are float seconds.
-      if (is_int($deadline)) {
-         $this->MonotonicTimers[$ID] = [
-            'deadline' => $deadline,
-            'Callback' => $Callback
-         ];
-
-         return $ID;
-      }
-
-      $this->Timers[$ID] = [
-         'deadline' => $deadline,
-         'Callback' => $Callback
-      ];
-
-      return $ID;
+      return $this->Timers->defer($deadline, $Callback);
    }
 
    /**
@@ -474,76 +439,13 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
     */
    public function repeat (float $interval, Closure $Callback, float $slack = 0.0): int
    {
-      // ? `is_finite()` refuses NAN and both infinities
-      if (is_finite($interval) === false || $interval <= 0.0 || $interval > self::HORIZON) {
-         // ! `var_export()`: PHP 8.5 warns when NAN is coerced to a string
-         $given = var_export($interval, true);
-
-         throw new InvalidArgumentException(
-            "A recurring interval must be a positive, finite number of seconds up to the horizon: {$given} given."
-         );
-      }
-
-      if (is_finite($slack) === false || $slack < 0.0) {
-         $given = var_export($slack, true);
-
-         throw new InvalidArgumentException(
-            "A recurring slack must be a finite number of seconds, zero or more: {$given} given."
-         );
-      }
-
-      // ! Whole nanoseconds from here on: the grid is integer arithmetic
-      $period = max(self::RESOLUTION, $interval);
-      $interval = (int) ($period * 1_000_000_000);
-      $deadline = (int) hrtime(true) + $interval;
-      // ? Slack: the grid starts on the next point every timer of the same
-      //   slack shares, so they come due together. Bounded by the interval
-      //   before it becomes an integer: no finite slack overflows one
-      if ($slack > 0.0) {
-         $quantum = (int) (min($period, max(self::RESOLUTION, $slack)) * 1_000_000_000);
-         $deadline += ($quantum - $deadline % $quantum) % $quantum;
-      }
-
-      $ID = ++$this->timer;
-      $this->Repeaters[$ID] = [
-         'deadline' => $deadline,
-         'interval' => $interval,
-         'Callback' => $Callback
-      ];
-      $this->Schedule->insert([$deadline, $ID]);
-
-      return $ID;
+      return $this->Timers->repeat($interval, $Callback, $slack);
    }
 
    /** Cancel a one-shot callback before it fires, or stop a recurring one. */
    public function cancel (int $ID): bool
    {
-      if (
-         isset($this->Timers[$ID]) === false
-         && isset($this->MonotonicTimers[$ID]) === false
-         && isset($this->Repeaters[$ID]) === false
-      ) {
-         return false;
-      }
-      unset($this->Timers[$ID]);
-      unset($this->MonotonicTimers[$ID]);
-      // ? A recurring timer leaves its heap entry behind: `peek()` and
-      //   `pulse()` drop it when it surfaces, so the reactor never wakes for
-      //   it. The leftovers are bounded — gone with the last timer, rebuilt
-      //   away once they outnumber the timers alive.
-      if (isset($this->Repeaters[$ID])) {
-         unset($this->Repeaters[$ID]);
-
-         if ($this->Repeaters === []) {
-            $this->Schedule = new SplMinHeap;
-            $this->stale = 0;
-         }
-         else if (++$this->stale > self::SLACK && $this->stale > count($this->Repeaters)) {
-            $this->compact();
-         }
-      }
-
-      return true;
+      return $this->Timers->cancel($ID);
    }
 
    /**
@@ -1326,6 +1228,20 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
          return false;
       }
 
+      // ? Woken from its sleep by another edge (e.g. a sibling's completion
+      //   calling `schedule($Fiber, null)`): the sleep seat and its timer go
+      //   first, so the stale timer can neither resume it at a later wait nor
+      //   stand in for a later `Delay`
+      if (
+         $this->Sleeps !== null
+         && $value instanceof Delay === false
+         && isset($this->Sleeps[$Fiber])
+      ) {
+         $timer = $this->Sleeps[$Fiber];
+         unset($this->Sleeps[$Fiber]);
+         $this->Timers->cancel($timer);
+      }
+
       // @ I/O-bound: register socket in stream_select + map to Fiber
       $queued = $this->queue($Fiber, $value, $flag);
       // ? A handler delivered inside the admission may settle the captured token.
@@ -1457,9 +1373,69 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
    }
 
    /**
+    * Park one Fiber until its `Delay` elapses on the monotonic clock.
+    *
+    * The one-shot timer's callback holds the Fiber; its seat in `$Sleeps`
+    * records the timer, so withdrawal cancels both at once. A Fiber already
+    * asleep keeps its first timer.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    */
+   private function sleep (Fiber $Fiber, Delay $Delay): void
+   {
+      $Sleeps = $this->Sleeps ??= new WeakMap;
+      // ?
+      if (isset($Sleeps[$Fiber])) {
+         return;
+      }
+
+      // @
+      $timer = 0;
+      $timer = $this->Timers->defer(
+         $Delay->offset((int) hrtime(true)),
+         function () use ($Fiber, &$timer): void {
+            $this->wake($Fiber, $timer);
+         }
+      );
+      $Sleeps[$Fiber] = $timer;
+      $this->weigh();
+   }
+
+   /**
+    * Move one Fiber whose `Delay` elapsed onto the tick queue: the pass that
+    * fired its timer resumes it.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param int $timer The firing timer: only the seat it armed is woken.
+    */
+   private function wake (Fiber $Fiber, int $timer): void
+   {
+      // ? Withdrawn since it fell asleep, or seated again by a newer timer
+      $Sleeps = $this->Sleeps;
+      if ($Sleeps === null || ($Sleeps[$Fiber] ?? null) !== $timer) {
+         return;
+      }
+      unset($Sleeps[$Fiber]);
+
+      // ? A terminal generation is never resumed
+      $Token = $this->Bindings[spl_object_id($Fiber)]['Token'] ?? null;
+      if ($Token?->check() === true) {
+         $this->evict($Fiber, $Token);
+
+         return;
+      }
+      if ($Fiber->isSuspended() === false) {
+         return;
+      }
+
+      // @
+      $this->park($Fiber);
+   }
+
+   /**
     * Raise the scheduled-waiter high-water mark to the current occupancy.
     *
-    * Three O(1) counts on the admission path only. A worker that defers
+    * O(1) counts on the admission path only. A worker that defers
     * nothing never reaches it — `schedule()` is the sole caller's caller —
     * so the plaintext path pays nothing for it.
     */
@@ -1467,7 +1443,8 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
    {
       $parked = count($this->Fibers)
          + count($this->awaitingReads)
-         + count($this->awaitingWrites);
+         + count($this->awaitingWrites)
+         + ($this->Sleeps === null ? 0 : count($this->Sleeps));
 
       if ($parked > $this->parked) {
          $this->parked = $parked;
@@ -1582,6 +1559,15 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
    {
       $removed = false;
 
+      // ? Asleep: the timer goes with the seat (its callback is the hold)
+      $Sleeps = $this->Sleeps;
+      $timer = $Sleeps === null ? null : ($Sleeps[$Fiber] ?? null);
+      if ($timer !== null) {
+         unset($Sleeps[$Fiber]);
+         $this->Timers->cancel($timer);
+         $removed = true;
+      }
+
       $Ticks = $this->Ticks;
       $indexes = $Ticks === null ? null : ($Ticks[$Fiber] ?? null);
       if ($indexes !== null) {
@@ -1677,6 +1663,13 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
     */
    private function queue (Fiber $Fiber, mixed $value = null, int $flag = self::SCHEDULE_READ): null|bool
    {
+      // ? A timer wait: no descriptor, one monotonic one-shot
+      if ($value instanceof Delay) {
+         $this->sleep($Fiber, $value);
+
+         return true;
+      }
+
       $deadline = 0.0;
       $readiness = $value instanceof Readiness;
 
@@ -1772,251 +1765,71 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
     */
    private function tick (): null|float
    {
+      $hasTimers = $this->Timers->pending !== 0;
+      $hasDeadlines = $this->awaitingReadDeadlines !== [] || $this->awaitingWriteDeadlines !== [];
+
       // ? Empty-set fast return — an ordinary HTTP worker has no timers or
-      //   timed Fiber waits, yet tick() runs on every reactor iteration:
-      //   skip the four clock reads and seven map traversals.
+      //   timed Fiber waits, yet tick() runs on every reactor iteration.
       //   `null` means "no deadline" (indefinite select block) — never
       //   return 0.0 here, which would busy-poll.
-      if (
-         $this->Timers === [] && $this->MonotonicTimers === []
-         && $this->Repeaters === []
-         && $this->awaitingReadDeadlines === [] && $this->awaitingWriteDeadlines === []
-      ) {
+      if ($hasTimers === false && $hasDeadlines === false) {
          return null;
       }
 
-      // ? Recurring timers only, none due — the shape of every worker whose
-      //   watchdog and idle reapers ride the loop: one clock read and the
-      //   heap's top bound the wait, with no set walked. A due timer, or a
-      //   stopped one on top, takes the full pass below.
-      if (
-         $this->Timers === [] && $this->MonotonicTimers === []
-         && $this->awaitingReadDeadlines === [] && $this->awaitingWriteDeadlines === []
-      ) {
-         [$deadline, $ID] = $this->Schedule->top();
+      // ? Pure monotonic timers (repeaters and/or monotonic one-shots) and no
+      //   timed I/O Fibers, none due: O(1) single clock read.
+      if ($hasDeadlines === false && $this->Timers->monotonic > 0) {
          $nowMonotonic = (int) hrtime(true);
-         if ($deadline > $nowMonotonic && isset($this->Repeaters[$ID])) {
-            return ($deadline - $nowMonotonic) / 1_000_000_000;
+         if ($nowMonotonic < $this->Timers->monotonic) {
+            return ($this->Timers->monotonic - $nowMonotonic) / 1_000_000_000;
          }
       }
 
-      // ! Read each clock only for its consumers: the wall clock serves the
-      //   Timers set plus the awaiting-I/O deadlines, the monotonic clock
-      //   serves MonotonicTimers and the recurring ones. A lone monotonic
-      //   deadline (the common benchmark-worker shape) then costs one clock
-      //   read per wakeup.
-      $wall = $this->Timers !== []
-         || $this->awaitingReadDeadlines !== []
-         || $this->awaitingWriteDeadlines !== [];
-      $now = $wall ? microtime(true) : 0.0;
-      $nowMonotonic = $this->MonotonicTimers !== [] || $this->Repeaters !== []
-         ? (int) hrtime(true)
-         : 0;
       $wait = null;
-      $fired = false;
-
-      // ! What is due is listed first: a callback may cancel a one-shot
-      //   that is due in this very pass, and that one must not run
-      $due = [];
-      foreach ($this->Timers as $ID => $Timer) {
-         if ($Timer['deadline'] <= $now) {
-            $due[] = $ID;
-         }
-      }
-      foreach ($due as $ID) {
-         $Timer = $this->Timers[$ID] ?? null;
-         // ? Cancelled by a callback of this very pass
-         if ($Timer === null) {
-            continue;
-         }
-
-         unset($this->Timers[$ID]);
-         $fired = true;
-         try {
-            ($Timer['Callback'])();
-         }
-         catch (Throwable) {
-            // One failed timeout callback must not tear down the event loop.
-         }
+      if ($hasTimers) {
+         $wait = $this->Timers->tick();
       }
 
-      $due = [];
-      foreach ($this->MonotonicTimers as $ID => $Timer) {
-         if ($Timer['deadline'] <= $nowMonotonic) {
-            $due[] = $ID;
-         }
-      }
-      foreach ($due as $ID) {
-         $Timer = $this->MonotonicTimers[$ID] ?? null;
-         // ? Cancelled by a callback of this very pass
-         if ($Timer === null) {
-            continue;
-         }
-
-         unset($this->MonotonicTimers[$ID]);
-         $fired = true;
-         try {
-            ($Timer['Callback'])();
-         }
-         catch (Throwable) {
-            // One failed timeout callback must not tear down the event loop.
-         }
-      }
-
-      // @ Recurring callbacks — only the due ones are visited
-      if ($this->Repeaters !== []) {
-         $fired = $this->pulse($nowMonotonic) || $fired;
-      }
-
-      // @ Callbacks may cancel or register timers. Compute the next wait from
-      //   the post-callback sets so a newly-nearest timer is never overslept.
-      //   Without a fired callback the sets are unchanged and the elapsed time
-      //   is nanoseconds — reuse the first reads instead of two more.
-      if ($fired) {
-         $now = $this->Timers !== []
-            || $this->awaitingReadDeadlines !== []
-            || $this->awaitingWriteDeadlines !== []
-            ? microtime(true)
-            : $now;
-         $nowMonotonic = $this->MonotonicTimers !== [] || $this->Repeaters !== []
-            ? (int) hrtime(true)
-            : $nowMonotonic;
-      }
-      foreach ($this->Timers as $Timer) {
-         $this->bound(max(0.0, $Timer['deadline'] - $now), $wait);
-      }
-      foreach ($this->MonotonicTimers as $Timer) {
-         $this->bound(
-            max(0.0, ($Timer['deadline'] - $nowMonotonic) / 1_000_000_000),
-            $wait
+      // ? Read again: a timer callback may have just seated a timed I/O wait
+      if ($this->awaitingReadDeadlines !== [] || $this->awaitingWriteDeadlines !== []) {
+         $now = microtime(true);
+         $expired = $this->expire(
+            $this->awaitingReads,
+            $this->reads,
+            $this->awaitingReadDeadlines,
+            $now,
+            self::SCHEDULE_READ,
          );
-      }
-      if ($this->Repeaters !== []) {
-         $this->bound(
-            max(0.0, ($this->peek() - $nowMonotonic) / 1_000_000_000),
-            $wait
-         );
-      }
+         $expired = $this->expire(
+            $this->awaitingWrites,
+            $this->writes,
+            $this->awaitingWriteDeadlines,
+            $now,
+            self::SCHEDULE_WRITE,
+         ) || $expired;
+         $this->limit($this->awaitingReadDeadlines, $now, $wait);
+         $this->limit($this->awaitingWriteDeadlines, $now, $wait);
 
-      $this->expire(
-         $this->awaitingReads,
-         $this->reads,
-         $this->awaitingReadDeadlines,
-         $now,
-         self::SCHEDULE_READ,
-      );
-      $this->expire(
-         $this->awaitingWrites,
-         $this->writes,
-         $this->awaitingWriteDeadlines,
-         $now,
-         self::SCHEDULE_WRITE,
-      );
-      $this->limit($this->awaitingReadDeadlines, $now, $wait);
-      $this->limit($this->awaitingWriteDeadlines, $now, $wait);
+         // ? An expired I/O Fiber may have registered a new timer via defer()/repeat()
+         if ($expired && $this->Timers->pending !== 0) {
+            $timerWait = $this->Timers->bound();
+            if ($timerWait !== null) {
+               $this->bound($timerWait, $wait);
+            }
+         }
+      }
 
       return $wait;
    }
 
    /**
-    * Run every recurring callback due at `$now` once and move it to the first
-    * point of its grid after `$now`. Only the due timers are visited.
-    *
-    * @return bool True when at least one callback ran.
-    */
-   private function pulse (int $now): bool
-   {
-      $fired = false;
-
-      // @@ Read the heap from the property on every turn: a callback may
-      //    replace it (`destroy()`, a `cancel()` that empties or compacts it)
-      while ($this->Schedule->isEmpty() === false) {
-         [$deadline, $ID] = $this->Schedule->top();
-         // ? Nothing else is due. A timer moved or registered by this pass
-         //   sits after `$now`: one run per timer per pass.
-         if ($deadline > $now) {
-            break;
-         }
-         $this->Schedule->extract();
-
-         // ? Stopped before its turn — by `cancel()` earlier, or by a
-         //   callback of this very pass
-         $Repeater = $this->Repeaters[$ID] ?? null;
-         if ($Repeater === null) {
-            $this->stale--;
-            continue;
-         }
-
-         // ! The grid point this run was due at, handed to the callback
-         $due = $deadline;
-
-         // @ Next grid point — committed before the callback runs, so a
-         //   callback that throws or re-enters keeps its schedule
-         $interval = $Repeater['interval'];
-         $deadline += $interval;
-         // ? Missed periods are skipped, never replayed as a burst
-         if ($deadline <= $now) {
-            $deadline += $interval * (intdiv($now - $deadline, $interval) + 1);
-         }
-         $this->Repeaters[$ID]['deadline'] = $deadline;
-         $this->Schedule->insert([$deadline, $ID]);
-
-         $fired = true;
-         try {
-            ($Repeater['Callback'])($due);
-         }
-         catch (Throwable $Throwable) {
-            // @ Reported, and the schedule is kept: one failing callback
-            //   must not tear down the event loop (`notify()` contains
-            //   its own reporters)
-            Throwables::notify($Throwable, ['origin' => 'loop.repeat', 'id' => $ID]);
-         }
-      }
-
-      return $fired;
-   }
-
-   /**
-    * Read the nearest recurring deadline, dropping the entries of stopped
-    * timers that surfaced. `PHP_INT_MAX` when no timer is scheduled.
-    */
-   private function peek (): int
-   {
-      // @@
-      while ($this->Schedule->isEmpty() === false) {
-         [$deadline, $ID] = $this->Schedule->top();
-         // ?:
-         if (isset($this->Repeaters[$ID])) {
-            return $deadline;
-         }
-
-         $this->Schedule->extract();
-         $this->stale--;
-      }
-
-      // :
-      return PHP_INT_MAX;
-   }
-
-   /**
-    * Rebuild the heap from the timers alive, shedding every leftover entry.
-    */
-   private function compact (): void
-   {
-      $this->Schedule = new SplMinHeap;
-      $this->stale = 0;
-      // @@
-      foreach ($this->Repeaters as $ID => $Repeater) {
-         $this->Schedule->insert([$Repeater['deadline'], $ID]);
-      }
-   }
-
-   /**
     * Expire timed I/O Fibers.
     *
-   * @param array<int,array<int,Fiber<mixed,mixed,mixed,mixed>>> $Fibers
+    * @param array<int,array<int,Fiber<mixed,mixed,mixed,mixed>>> $Fibers
     * @param array<int,resource> $sockets
     * @param array<int,float> $deadlines
+    *
+    * @return bool True when a wait expired — its Fibers ran user code.
     */
    private function expire (
       array &$Fibers,
@@ -2024,7 +1837,8 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       array &$deadlines,
       float $now,
       int $flag,
-   ): void {
+   ): bool {
+      $expired = false;
       foreach ($deadlines as $id => $deadline) {
          if ($deadline <= 0.0) {
             continue;
@@ -2049,6 +1863,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
             unset($sockets[$id]);
          }
 
+         $expired = true;
          foreach ($this->capture($Queued) as $Generation) {
             $this->resume(
                $Generation['Fiber'],
@@ -2056,6 +1871,8 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
             );
          }
       }
+
+      return $expired;
    }
 
    /**
@@ -2391,10 +2208,15 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
             }
          }
       }
+      // ! A sleeper's only hold is its timer's callback, dropped with the
+      //   timers below: seated first, it is released by reap() instead
+      foreach ($this->Sleeps ?? [] as $Fiber => $timer) {
+         $this->Graveyard[] = $Fiber;
+      }
       // ! Loop variables outlive their loops: held here, the last reference
       //   of a grave would drop at this method's return — outside reap()'s
       //   containment — instead of inside it.
-      unset($Fiber, $Queued, $Buckets);
+      unset($Fiber, $Queued, $Buckets, $timer);
 
       $this->reads = [];
       $this->writes = [];
@@ -2413,6 +2235,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       $this->Fibers = [];
       $this->Waits = null;
       $this->Ticks = null;
+      $this->Sleeps = null;
       // ! An observation of the drain that just ended, not a retained
       //   reference: a reused reactor must report its own peak, not inherit one.
       $this->parked = 0;
@@ -2437,11 +2260,8 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       //   this method's return — outside the containment.
       unset($Binding, $Token);
       $Bindings = [];
-      $this->Timers = [];
-      $this->MonotonicTimers = [];
-      $this->Repeaters = [];
-      $this->Schedule = new SplMinHeap;
-      $this->stale = 0;
+      $First = null;
+      $this->Timers->clear($First);
 
       // # Signals — each one back to what it did before this loop trapped
       //   it; a loop that trapped none touches no disposition
@@ -2455,5 +2275,9 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       // @ The queues are empty: a finally that re-enters the reactor finds
       //   nothing to corrupt, and a deferred timer lands in a clean reactor
       $this->reap();
+
+      if ($First !== null) {
+         throw $First;
+      }
    }
 }

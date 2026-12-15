@@ -56,9 +56,10 @@ return new Test(
             $waiter = $Loop === Poll::class ? 'Io\Poll' : 'stream_select()';
             $Reflection = new ReflectionClass($Loop);
             $tick = $Reflection->getMethod('tick');
-            $TimersProp = $Loop === Poll::class ? $Reflection->getProperty('Timers') : null;
-            $TimersReflection = $Loop === Poll::class ? new ReflectionClass(Timers::class) : $Reflection;
-            $timersOf = static fn (Select|Poll $Target): object => $TimersProp !== null ? $TimersProp->getValue($Target) : $Target;
+            // ! Both loops keep their timers in one `Timers` engine
+            $TimersProp = $Reflection->getProperty('Timers');
+            $TimersReflection = new ReflectionClass(Timers::class);
+            $timersOf = static fn (Select|Poll $Target): Timers => $TimersProp->getValue($Target);
             $RepeatersProp = $TimersReflection->getProperty('Repeaters');
             $ScheduleProp = $TimersReflection->getProperty('Schedule');
             $StaleProp = $TimersReflection->getProperty('stale');

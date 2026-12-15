@@ -298,6 +298,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
             }
          },
          Confirm: $this->Kernel->confirm(...),
+         Timers: $this->Timers,
       );
    }
 

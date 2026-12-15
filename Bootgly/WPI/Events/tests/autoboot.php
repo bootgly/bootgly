@@ -36,5 +36,7 @@ return new Suite(
       '1.17-poll_teardown_and_wrappers',
       '1.18-poll_async_signals',
       '1.19-poll_wave_fairness',
+      // # 1.5.0: Delay sleeper seat (Response::sleep())
+      '1.20-poll_delay_seat',
    ]
 );

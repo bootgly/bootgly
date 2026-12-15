@@ -116,15 +116,11 @@ return new Test(
          $Loop = HTTP_Server_CLI::$Event;
          $Linger = new ReflectionMethod(Packages::class, 'linger');
          $pending = 0;
-         if ($Loop instanceof Poll) {
-            $Store = new ReflectionProperty(Poll::class, 'Timers')->getValue($Loop);
+         $Timers = [];
+         if ($Loop instanceof Poll || $Loop instanceof Select) {
+            // ! Both loops keep their timers in one `Timers` engine
+            $Store = new ReflectionProperty($Loop instanceof Poll ? Poll::class : Select::class, 'Timers')->getValue($Loop);
             $Timers = new ReflectionProperty(Timers::class, 'MonotonicTimers')->getValue($Store);
-         }
-         else if ($Loop instanceof Select) {
-            $Timers = new ReflectionProperty(Select::class, 'MonotonicTimers')->getValue($Loop);
-         }
-         else {
-            $Timers = [];
          }
          foreach ($Timers as $Timer) {
             $Callback = new ReflectionFunction($Timer['Callback']);
