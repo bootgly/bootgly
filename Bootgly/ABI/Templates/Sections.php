@@ -81,9 +81,8 @@ class Sections
       // @
       $frame = self::$frames[$index];
       // Discard unfinished section captures
-      $captures = count($frame['captures']);
-      while ($captures-- > 0) {
-         @ob_end_clean();
+      if ($frame['captures'] !== []) {
+         self::purge(count($frame['captures']));
       }
       // Discard a pending component buffer
       if ($frame['buffered']) {
@@ -92,6 +91,17 @@ class Sections
 
       array_pop(self::$frames);
       self::$depth = count(self::$frames);
+   }
+
+   /**
+    * Drain unfinished section output buffers (cold helper keeping `close()`
+    * free of a 0-iteration `while` loop for OPcache tracing JIT).
+    */
+   private static function purge (int $captures): void
+   {
+      while ($captures-- > 0) {
+         @ob_end_clean();
+      }
    }
 
    /**

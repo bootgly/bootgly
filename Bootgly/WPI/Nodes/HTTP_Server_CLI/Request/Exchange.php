@@ -88,23 +88,9 @@ final class Exchange implements Disconnecting
 
       $Owners = self::$Owners ??= new WeakMap;
 
-      // ! Drain a displaced owner before publishing the requested exchange.
-      //   A terminal observer may re-enter admission; looping ensures that an
-      //   intervening token cannot be silently orphaned or replace the caller's
-      //   final binding.
-      while (true) {
-         $Previous = $Owners[$Owner] ?? null;
-         if ($Previous === null || $Previous === $Exchange) {
-            break;
-         }
-
-         unset($Owners[$Owner]);
-         if ($Previous->Aliases !== null) {
-            unset($Previous->Aliases[$Owner]);
-            if (count($Previous->Aliases) === 0) {
-               $Previous->finish(null);
-            }
-         }
+      $Previous = $Owners[$Owner] ?? null;
+      if ($Previous !== null && $Previous !== $Exchange) {
+         self::evict($Owners, $Owner, $Exchange, $Previous);
       }
 
       if ($Exchange->finished) { // @phpstan-ignore if.alwaysFalse
@@ -114,6 +100,34 @@ final class Exchange implements Disconnecting
       $Owners[$Owner] = $Exchange;
       $Aliases = $Exchange->Aliases ??= new WeakMap;
       $Aliases[$Owner] = true;
+   }
+
+   /**
+    * Drain displaced exchanges on `$Owner` before admitting `$Exchange`
+    * (cold helper keeping `admit()` free of a 0-iteration `while` loop for JIT).
+    *
+    * @param WeakMap<Request,self> $Owners
+    */
+   private static function evict (WeakMap $Owners, Request $Owner, self $Exchange, self $Previous): void
+   {
+      // ! Drain a displaced owner before publishing the requested exchange.
+      //   A terminal observer may re-enter admission; looping ensures that an
+      //   intervening token cannot be silently orphaned or replace the caller's
+      //   final binding.
+      while (true) {
+         unset($Owners[$Owner]);
+         if ($Previous->Aliases !== null) {
+            unset($Previous->Aliases[$Owner]);
+            if (count($Previous->Aliases) === 0) {
+               $Previous->finish(null);
+            }
+         }
+
+         $Previous = $Owners[$Owner] ?? null;
+         if ($Previous === null || $Previous === $Exchange) {
+            break;
+         }
+      }
    }
 
    /**
@@ -143,9 +157,37 @@ final class Exchange implements Disconnecting
          return null;
       }
 
-      $Released = null;
+      $Exchange = $Owners[$Owner] ?? null;
+      if ($Exchange === null) {
+         return null;
+      }
+
+      $Released = $Exchange;
+      unset($Owners[$Owner]);
+      $Aliases = $Exchange->Aliases;
+      if ($Aliases !== null) {
+         unset($Aliases[$Owner]);
+         if (count($Aliases) === 0) {
+            $Exchange->finish(null);
+         }
+      }
+
+      if (isSet($Owners[$Owner])) {
+         self::drain($Owners, $Owner);
+      }
+
+      return $Released;
+   }
+
+   /**
+    * Drain any intervening exchange re-admitted by a terminal observer during
+    * `release()` (cold helper keeping `release()` free of a 1-iteration loop for JIT).
+    *
+    * @param WeakMap<Request,self> $Owners
+    */
+   private static function drain (WeakMap $Owners, Request $Owner): void
+   {
       while (($Exchange = $Owners[$Owner] ?? null) !== null) {
-         $Released ??= $Exchange;
          unset($Owners[$Owner]);
          $Aliases = $Exchange->Aliases;
          if ($Aliases !== null) {
@@ -158,8 +200,6 @@ final class Exchange implements Disconnecting
             }
          }
       }
-
-      return $Released;
    }
 
    /**

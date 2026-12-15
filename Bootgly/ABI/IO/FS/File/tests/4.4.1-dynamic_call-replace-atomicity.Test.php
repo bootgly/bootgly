@@ -68,6 +68,19 @@ return new Test(
             assertion: $stale === 65_536 && $File->size === 12 && $File->exists === true,
             description: 'Invalid File #1.3 replace(): the cached metadata still describes the old file!'
          );
+
+         // @ Backdated mtime is stamped atomically before the rename and refreshes cached metadata
+         $targetMtime = time() - 300;
+         $replacedMtime = $File->replace('{"mtime":true}', 0600, true, $targetMtime);
+         clearstatcache(true, $path);
+         yield assert(
+            assertion: $replacedMtime === true
+               && file_get_contents($path) === '{"mtime":true}'
+               && filemtime($path) === $targetMtime
+               && $File->modified === $targetMtime
+               && $siblings($root, 'settings.json') === [],
+            description: 'Invalid File #1.4 replace(): optional mtime was not stamped atomically before rename!'
+         );
          file_put_contents($path, $old);
 
          // @ Never observed partial — a reader racing 40 replaces sees only whole files

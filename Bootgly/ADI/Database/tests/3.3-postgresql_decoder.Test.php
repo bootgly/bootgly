@@ -97,5 +97,104 @@ return new Test(
             && ($Messages[3]->fields['payload'] ?? null) === 'payload',
          description: 'Decoder reads NoticeResponse and NotificationResponse'
       );
+
+      // @ Streaming feed()/pull()/cast() contract: NULL cells, scalar casts, no-op
+      //   tag skipping (2/s/3), discard mode, split frames, and malformed lengths
+      $Stream = new Decoder;
+      $nullLen = pack('N', 0xFFFFFFFF);
+      $row1Payload = pack('n', 6)
+         . $nullLen
+         . $nullLen
+         . pack('N', 2) . '42'
+         . pack('N', 1) . 't'
+         . pack('N', 3) . '3.5'
+         . pack('N', 6) . '\x6869';
+      $row1 = 'D' . pack('N', strlen($row1Payload) + 4) . $row1Payload;
+      $bindComplete = '2' . pack('N', 4);
+      $portalSuspended = 's' . pack('N', 4);
+      $closeComplete = '3' . pack('N', 4);
+      $cmdTag = "SELECT 1\0";
+      $cmdComplete = 'C' . pack('N', strlen($cmdTag) + 4) . $cmdTag;
+      $readyMsg = 'Z' . pack('N', 5) . 'I';
+
+      $cols = ['null_int', 'null_text', 'num', 'flag', 'ratio', 'bin'];
+      $types = [23, 25, 23, 16, 701, 17];
+      $rows = [];
+
+      // Split the DataRow mid-frame across two feed() calls
+      $wire = "{$bindComplete}{$portalSuspended}{$closeComplete}{$row1}{$cmdComplete}{$readyMsg}";
+      $split = strlen($bindComplete . $portalSuspended . $closeComplete) + 10;
+      $Stream->feed(substr($wire, 0, $split));
+
+      yield assert(
+         assertion: $Stream->pull($rows, $cols, $types) === null && $rows === [],
+         description: 'Decoder::pull() returns null and buffers partial DataRow across split feeds'
+      );
+
+      $Stream->feed(substr($wire, $split));
+      $Complete = $Stream->pull($rows, $cols, $types);
+      $Ready = $Stream->pull($rows, $cols, $types);
+
+      yield assert(
+         assertion: $Complete instanceof Message && $Complete->type === 'C'
+            && $Ready instanceof Message && $Ready->type === 'Z'
+            && count($rows) === 1
+            && $rows[0]['null_int'] === null
+            && $rows[0]['null_text'] === null
+            && $rows[0]['num'] === 42
+            && $rows[0]['flag'] === true
+            && $rows[0]['ratio'] === 3.5
+            && $rows[0]['bin'] === 'hi',
+         description: 'Decoder::pull() skips 2/s/3, preserves NULL cells, and casts scalars + bytea'
+      );
+
+      // Discard mode drains DataRows without appending to $rows
+      $discarded = [];
+      $Stream->feed("{$row1}{$cmdComplete}");
+      $DiscardedComplete = $Stream->pull($discarded, $cols, $types, discard: true);
+
+      yield assert(
+         assertion: $DiscardedComplete instanceof Message && $DiscardedComplete->type === 'C'
+            && $discarded === [],
+         description: 'Decoder::pull(discard: true) drains DataRow frames without storing rows'
+      );
+
+      // Cold-path bytea escape, temporal DateTimeImmutable, and invalid temporal fallback via pull()
+      $coldPayload = pack('n', 4)
+         . pack('N', 6) . 'hi\041'
+         . pack('N', 10) . '2026-01-02'
+         . pack('N', 9) . 'not-a-dt!'
+         . pack('N', 5) . 'plain';
+      $coldRow = 'D' . pack('N', strlen($coldPayload) + 4) . $coldPayload;
+      $coldRows = [];
+      $Stream->feed("{$coldRow}{$cmdComplete}");
+      $ColdComplete = $Stream->pull($coldRows, ['esc', 'dt', 'bad_dt', 'txt'], [17, 1082, 1082, 25]);
+
+      yield assert(
+         assertion: $ColdComplete instanceof Message && $ColdComplete->type === 'C'
+            && count($coldRows) === 1
+            && $coldRows[0]['esc'] === 'hi!'
+            && $coldRows[0]['dt'] instanceof DateTimeImmutable
+            && $coldRows[0]['bad_dt'] === 'not-a-dt!'
+            && $coldRows[0]['txt'] === 'plain',
+         description: 'Decoder::pull() converts bytea escape, temporal OIDs, and preserves fallback strings'
+      );
+
+      // Malformed frame length (< 4) throws and resets buffer
+      $badLengthThrown = false;
+      $Stream->feed('D' . pack('N', 3));
+      try {
+         $Stream->pull($rows, $cols, $types);
+      }
+      catch (InvalidArgumentException) {
+         $badLengthThrown = true;
+      }
+      $Stream->feed($readyMsg);
+      $Recovered = $Stream->pull($rows, $cols, $types);
+
+      yield assert(
+         assertion: $badLengthThrown === true && $Recovered instanceof Message && $Recovered->type === 'Z',
+         description: 'Decoder::pull() rejects declared lengths < 4 and resets its buffer'
+      );
    }
 );

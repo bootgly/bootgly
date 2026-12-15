@@ -279,15 +279,24 @@ class Resources
       $this->resources[$name] = $Attached;
 
       if ($Previous !== null && $Previous !== $Attached) {
-         try {
-            $this->detach($Previous, $clean);
-         }
-         finally {
-            $this->refresh();
-         }
+         $this->eject($Previous, $clean);
       }
 
       return $Attached;
+   }
+
+   /**
+    * Detach a replaced resource and refresh lifecycle flags (kept out of
+    * `replace()` so OPcache tracing JIT compiles `replace()` and `fork()`).
+    */
+   private function eject (Resource $Previous, bool $clean): void
+   {
+      try {
+         $this->detach($Previous, $clean);
+      }
+      finally {
+         $this->refresh();
+      }
    }
 
    /**
@@ -494,10 +503,11 @@ class Resources
       }
 
       unset($this->resources[$name]);
-      try {
-         $this->detach($Resource, $clean);
+      if ($clean) {
+         $this->eject($Resource, true);
       }
-      finally {
+      else {
+         $this->detach($Resource, false);
          $this->refresh();
       }
    }

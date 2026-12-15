@@ -264,7 +264,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                $this->Kernel->drop($id, $this->reads, $this->writes);
             }
             finally {
-               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                   $this->Kernel->guard();
                }
             }
@@ -284,10 +284,15 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   $this->writing,
                );
             }
-            finally {
-               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+            catch (Throwable $Throwable) {
+               if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                   $this->Kernel->guard();
                }
+
+               throw $Throwable;
+            }
+            if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               $this->Kernel->guard();
             }
          },
          Confirm: $this->Kernel->confirm(...),
@@ -518,7 +523,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                      Guard::discard($Dtor, $this->OnGuard);
                   }
                   finally {
-                     while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                     if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                         $this->Kernel->guard();
                      }
                   }
@@ -533,7 +538,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
 
          if ($Old !== null) {
             if ($admitted) {
-               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                   $this->Kernel->guard();
                }
             }
@@ -541,7 +546,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                unset($Old);
             }
             finally {
-               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                   $this->Kernel->guard();
                }
             }
@@ -759,7 +764,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                Guard::discard($Dtor, $this->OnGuard);
             }
             finally {
-               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                   $this->Kernel->guard();
                }
             }
@@ -809,7 +814,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                || ($flag === self::EVENT_CONNECT && isSet($this->connecting[$id]) === false)
             )
          ) {
-            while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+            if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                $this->Kernel->guard();
             }
 
@@ -857,10 +862,15 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                try {
                   unset($Old);
                }
-               finally {
-                  while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown
+                  if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                      $this->Kernel->guard();
                   }
+
+                  throw $Throwable;
+               }
+               if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  $this->Kernel->guard();
                }
             }
 
@@ -883,7 +893,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
             }
 
             // ? Drop inherited parent context before releasing waiters or payload destructors
-            while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+            if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                $this->Kernel->guard();
             }
             $generation = $this->generation;
@@ -953,7 +963,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   $this->Kernel->drop($id, $this->reads, $this->writes);
                }
                finally {
-                  while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                      $this->Kernel->guard();
                   }
                }
@@ -985,7 +995,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                         Guard::discard($Throwable, $this->OnGuard);
                      }
                      finally {
-                        while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                        if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                            $this->Kernel->guard();
                         }
                      }
@@ -1003,7 +1013,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                            Guard::discard($Throwable, $this->OnGuard);
                         }
                         finally {
-                           while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                           if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                               $this->Kernel->guard();
                            }
                         }
@@ -1022,7 +1032,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                      Guard::discard($Throwable, $this->OnGuard);
                   }
                   finally {
-                     while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                     if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                         $this->Kernel->guard();
                      }
                   }
@@ -1043,7 +1053,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                      );
                   }
                   finally {
-                     while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                     if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                         $this->Kernel->guard();
                      }
                   }
@@ -1064,7 +1074,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                );
             }
             finally {
-               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                   $this->Kernel->guard();
                }
             }
@@ -1133,7 +1143,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          throw new InvalidArgumentException("Signal {$signal} cannot be trapped.");
       }
 
-      while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+      if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
          $this->Kernel->guard();
       }
       if (isset($this->untrapping[$signal])) {
@@ -1176,7 +1186,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   }
                }
             }
-            while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+            if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                $this->Kernel->guard();
             }
 
@@ -1231,56 +1241,56 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
             }
          }
          finally {
-            while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+            if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                $this->Kernel->guard();
             }
             try {
                $Retry = null;
             }
             finally {
-               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                   $this->Kernel->guard();
                }
                try {
                   $Validated = null;
                }
                finally {
-                  while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                      $this->Kernel->guard();
                   }
                   try {
                      $Installed = null;
                   }
                   finally {
-                     while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                     if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                         $this->Kernel->guard();
                      }
                      try {
                         $current = null;
                      }
                      finally {
-                        while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                        if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                            $this->Kernel->guard();
                         }
                         try {
                            $saved = SIG_DFL;
                         }
                         finally {
-                           while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                           if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                               $this->Kernel->guard();
                            }
                            try {
                               $OldDisposition = null;
                            }
                            finally {
-                              while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                              if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                                  $this->Kernel->guard();
                               }
                               try {
                                  $OldHandler = null;
                               }
                               finally {
-                                 while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                                 if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                                     $this->Kernel->guard();
                                  }
                               }
@@ -1305,7 +1315,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
     */
    public function untrap (int $signal): bool
    {
-      while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+      if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
          $this->Kernel->guard();
       }
       if (isset($this->Handlers[$signal]) === false || isset($this->untrapping[$signal])) {
@@ -1381,28 +1391,28 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          }
       }
       finally {
-         while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+         if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
             $this->Kernel->guard();
          }
          try {
             $Installed = null;
          }
          finally {
-            while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+            if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                $this->Kernel->guard();
             }
             try {
                $OldHandler = null;
             }
             finally {
-               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                   $this->Kernel->guard();
                }
                try {
                   $OldDisposition = null;
                }
                finally {
-                  while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                      $this->Kernel->guard();
                   }
                }
@@ -1504,7 +1514,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   $this->reading,
                   $this->writing,
                );
-               while ($Kernel->open && $Kernel->pid !== getmypid()) {
+               if ($Kernel->open && $Kernel->pid !== getmypid()) {
                   $Kernel->guard();
                }
                if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
@@ -1549,51 +1559,11 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
             }
 
             // @ Safe point: release evicted Fibers outside every queue walk
-            while ($Fibers->graves) {
-               $reapMutations = $this->State->mutations;
-               $unwound = $Fibers->reap();
-               while ($Kernel->open && $Kernel->pid !== getmypid()) {
-                  $Kernel->guard();
-               }
+            if ($Fibers->graves) {
+               $wait = $this->reap($wait);
                if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
                   break;
                }
-               if (($unwound || $this->State->mutations !== $reapMutations) && ($Timers->pending !== 0 || $Fibers->timed)) {
-                  $timerWait = null;
-                  $timerDue = false;
-                  if ($Timers->pending !== 0) {
-                     if ($Timers->monotonic > 0 && ($nowNs = (int) hrtime(true)) < $Timers->monotonic) {
-                        $timerWait = ($Timers->monotonic - $nowNs) / 1_000_000_000;
-                     }
-                     else {
-                        $timerDue = true;
-                     }
-                  }
-                  if (
-                     $timerDue === false
-                     && (
-                        $Fibers->timed === false
-                        || ($Fibers->nextDeadline > 0.0 && ($nowWall = microtime(true)) < $Fibers->nextDeadline)
-                     )
-                  ) {
-                     if ($Fibers->timed) {
-                        $fiberWait = $Fibers->nextDeadline - $nowWall;
-                        $wait = ($timerWait === null || $fiberWait < $timerWait) ? $fiberWait : $timerWait;
-                     }
-                     else {
-                        $wait = $timerWait;
-                     }
-                  }
-                  else {
-                     $wait = $this->tick();
-                  }
-                  if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
-                     break;
-                  }
-               }
-            }
-            if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
-               break;
             }
 
             // @ Closed descriptors: awaited ones checked via inspect(), incremental sweep every SWEEP passes
@@ -1690,13 +1660,13 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                if ($Kernel->dirty !== []) {
                   $Kernel->flush($this->reads, $this->writes, $this->loop);
                   if (pcntl_async_signals() === false) {
-                     while ($Kernel->open && $Kernel->pid !== ($flushedPid = (int) getmypid())) {
+                     if ($Kernel->open && $Kernel->pid !== ($flushedPid = (int) getmypid())) {
                         $Kernel->guard();
                         $flushedPid = 0;
                      }
                   }
                   else {
-                     while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                     if ($Kernel->open && $Kernel->pid !== getmypid()) {
                         $Kernel->guard();
                      }
                   }
@@ -1756,7 +1726,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                if ($Kernel->dirty !== []) {
                   $mutations = $this->State->mutations;
                   $Kernel->flush($this->reads, $this->writes, $this->loop);
-                  while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                  if ($Kernel->open && $Kernel->pid !== getmypid()) {
                      $Kernel->guard();
                   }
                   if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
@@ -1802,7 +1772,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                if ($this->reads || $this->writes) { // @phpstan-ignore booleanOr.rightAlwaysTrue
                   if ($Kernel->dirty !== []) {
                      $Kernel->flush($this->reads, $this->writes, $this->loop);
-                     while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                     if ($Kernel->open && $Kernel->pid !== getmypid()) {
                         $Kernel->guard();
                      }
                      if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
@@ -1855,7 +1825,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                      : ($Kernel->open && $Kernel->pid !== getmypid())
                )
             ) {
-               while ($Kernel->open && $Kernel->pid !== getmypid()) {
+               if ($Kernel->open && $Kernel->pid !== getmypid()) {
                   $Kernel->guard();
                }
                if ($Ready !== []) {
@@ -1865,7 +1835,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                      Guard::discard($DrainFirst, $OnGuard);
                   }
                }
-               while ($Kernel->open && $Kernel->pid !== getmypid()) {
+               if ($Kernel->open && $Kernel->pid !== getmypid()) {
                   $Kernel->guard();
                }
                if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
@@ -1933,7 +1903,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   || $Kernel->pid !== getmypid()
                )
             ) {
-               while ($Kernel->open && $Kernel->pid !== getmypid()) {
+               if ($Kernel->open && $Kernel->pid !== getmypid()) { // @phpstan-ignore booleanAnd.leftAlwaysTrue
                   $Kernel->guard();
                }
                if ($read !== []) {
@@ -1950,7 +1920,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                      Guard::discard($DrainFirst, $OnGuard);
                   }
                }
-               while ($Kernel->open && $Kernel->pid !== getmypid()) {
+               if ($Kernel->open && $Kernel->pid !== getmypid()) {
                   $Kernel->guard();
                }
                if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
@@ -1991,7 +1961,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                            $pidFresh ? $wakeupPid : 0,
                            true,
                         );
-                        while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                        if ($Kernel->open && $Kernel->pid !== getmypid()) {
                            $Kernel->guard();
                         }
                         $pidFresh = true;
@@ -2044,11 +2014,11 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                            }
                         }
                         else if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
-                           while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                           if ($Kernel->open && $Kernel->pid !== getmypid()) {
                               $Kernel->guard();
                            }
                            $Package = null;
-                           while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                           if ($Kernel->open && $Kernel->pid !== getmypid()) {
                               $Kernel->guard();
                            }
                            break;
@@ -2118,7 +2088,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   $remaining = [];
                   $ReadyListeners = [];
                   $read = [];
-                  while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                  if ($Kernel->open && $Kernel->pid !== getmypid()) {
                      $Kernel->guard();
                   }
                   $pidFresh = true;
@@ -2144,7 +2114,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                         $pidFresh ? $wakeupPid : 0,
                         true,
                      );
-                     while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                     if ($Kernel->open && $Kernel->pid !== getmypid()) {
                         $Kernel->guard();
                      }
                      $pidFresh = true;
@@ -2174,11 +2144,11 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                         }
                      }
                      else if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
-                        while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                        if ($Kernel->open && $Kernel->pid !== getmypid()) {
                            $Kernel->guard();
                         }
                         $Package = null;
-                        while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                        if ($Kernel->open && $Kernel->pid !== getmypid()) {
                            $Kernel->guard();
                         }
                         break;
@@ -2201,7 +2171,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                else {
                   $Socket = null;
                   $write = [];
-                  while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                  if ($Kernel->open && $Kernel->pid !== getmypid()) {
                      $Kernel->guard();
                   }
                }
@@ -2217,13 +2187,13 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          }
 
          while ($Fibers->graves) {
-            $Fibers->reap();
+            $Fibers->reap(false);
          }
          // ? Abandon inherited parent context BEFORE flush() so a stopped forked child never calls renew()
          $Kernel->guard();
          if ($Kernel->dirty !== []) {
             $Kernel->flush($this->reads, $this->writes, $this->loop);
-            while ($Kernel->open && $Kernel->pid !== getmypid()) {
+            if ($Kernel->open && $Kernel->pid !== getmypid()) {
                $Kernel->guard();
             }
          }
@@ -2304,6 +2274,10 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
     */
    public function schedule (Fiber $Fiber, mixed $value = null, int $flag = self::SCHEDULE_READ): bool
    {
+      if ($value === null && $this->Fibers->bypass($Fiber)) {
+         return true;
+      }
+
       try {
          $result = $this->Fibers->schedule(
             $Fiber,
@@ -2317,14 +2291,14 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          );
       }
       catch (Throwable $Throwable) {
-         while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+         if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
             $this->Kernel->guard();
          }
 
          throw $Throwable;
       }
 
-      while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+      if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
          $this->Kernel->guard();
       }
 
@@ -2360,7 +2334,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          );
       }
       finally {
-         while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+         if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
             $this->Kernel->guard();
          }
       }
@@ -2426,7 +2400,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
       $this->loop = false;
 
       // 6. Safe-point reap on clean queues
-      $this->Fibers->reap();
+      $this->Fibers->reap(false);
       $this->Kernel->guard();
 
       if ($First !== null) {
@@ -2483,6 +2457,63 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
    }
 
    /**
+    * Drain evicted Fibers at the safe point outside every queue walk
+    * (cold helper keeping `loop()` free of a 0-iteration `while` loop for JIT).
+    */
+   private function reap (null|float $wait): null|float
+   {
+      $Kernel = $this->Kernel;
+      $Timers = $this->Timers;
+      $Fibers = $this->Fibers;
+
+      while ($Fibers->graves) {
+         $reapMutations = $this->State->mutations;
+         $unwound = $Fibers->reap(false);
+         if ($Kernel->open && $Kernel->pid !== getmypid()) {
+            $Kernel->guard();
+         }
+         if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+            break;
+         }
+         if (($unwound || $this->State->mutations !== $reapMutations) && ($Timers->pending !== 0 || $Fibers->timed)) {
+            $timerWait = null;
+            $timerDue = false;
+            if ($Timers->pending !== 0) {
+               if ($Timers->monotonic > 0 && ($nowNs = (int) hrtime(true)) < $Timers->monotonic) {
+                  $timerWait = ($Timers->monotonic - $nowNs) / 1_000_000_000;
+               }
+               else {
+                  $timerDue = true;
+               }
+            }
+            if (
+               $timerDue === false
+               && (
+                  $Fibers->timed === false
+                  || ($Fibers->nextDeadline > 0.0 && ($nowWall = microtime(true)) < $Fibers->nextDeadline)
+               )
+            ) {
+               if ($Fibers->timed) {
+                  $fiberWait = $Fibers->nextDeadline - $nowWall;
+                  $wait = ($timerWait === null || $fiberWait < $timerWait) ? $fiberWait : $timerWait;
+               }
+               else {
+                  $wait = $timerWait;
+               }
+            }
+            else {
+               $wait = $this->tick();
+            }
+            if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+               break;
+            }
+         }
+      }
+
+      return $wait;
+   }
+
+   /**
     * Tick timers and timed I/O Fibers and return the nearest remaining wait in seconds.
     */
    private function tick (): null|float
@@ -2494,7 +2525,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          }
          else {
             $wait = $Timers->tick($this->OnRunning, $this->OnGuard);
-            while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+            if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                $this->Kernel->guard();
             }
             if ($this->loop === false) {
@@ -2525,7 +2556,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                $this->reading,
                $this->writing,
             );
-            while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+            if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                $this->Kernel->guard();
             }
             if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
@@ -2533,7 +2564,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
             }
             if ($expired && $Timers->pending !== 0) {
                $timerWait = $Timers->bound();
-               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                   $this->Kernel->guard();
                }
                if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
@@ -2541,14 +2572,14 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                }
                if ($timerWait !== null && $timerWait <= 0.0) {
                   $timerWait = $Timers->tick($this->OnRunning, $this->OnGuard);
-                  while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                      $this->Kernel->guard();
                   }
                   if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
                      return null;
                   }
                   $wait = $Fibers->bound(microtime(true));
-                  while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                      $this->Kernel->guard();
                   }
                   if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
@@ -2836,13 +2867,81 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
    }
 
    /**
-    * Admit a descriptor through `Kernel::check()` with `try/finally` fork-guard
-    * around return frame teardown and bounded retry if a return-teardown GC
-    * callback mutated loop state (`PHP-1`). Fails closed when retries exhaust.
+    * Admit a descriptor through `Kernel::check()` with fork-guard around
+    * return frame teardown and bounded retry if a return-teardown GC callback
+    * mutated loop state (`PHP-1`). Fails closed when retries exhaust.
+    *
+    * Main-stack fast path avoids `try/finally` so OPcache tracing JIT compiles
+    * `admit()`; nested Fibers, async signals, throws, and exhaustion delegate
+    * to `verify()` / `revert()`.
     *
     * @param resource $Socket
     */
    private function admit (
+      mixed $Socket,
+      int $flag,
+      int $entryGeneration,
+      int $entryMutations,
+      bool &$async = false,
+   ): bool
+   {
+      if (Fiber::getCurrent() !== null || pcntl_async_signals()) {
+         return $this->verify($Socket, $flag, $entryGeneration, $entryMutations, $async);
+      }
+
+      $callerMasked = $async;
+      $reMasked = false;
+      try {
+         for ($pass = 0; $pass < 8; $pass++) {
+            try {
+               $ok = $this->Kernel->check($Socket, $flag, $this->reads, $this->writes, $entryGeneration);
+            }
+            catch (Throwable $CheckThrowable) {
+               if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  $this->Kernel->guard();
+               }
+
+               throw $CheckThrowable;
+            }
+            if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               $this->Kernel->guard();
+            }
+            if ($ok === false || $this->generation !== $entryGeneration || $this->Kernel->open === false) {
+               return false;
+            }
+            if ($this->State->mutations === $entryMutations) {
+               // ? If `stream_cast()` enabled async signals inside `Kernel::check()`, mask
+               //   BEFORE returning `true` so caller's table commit cannot be torn or orphaned (R32-H3)
+               if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse (stream_cast() may enable async signals)
+                  $reMasked = false;
+                  Guard::mask($reMasked);
+                  if ($reMasked) {
+                     $async = true;
+                  }
+               }
+
+               return true;
+            }
+            $entryMutations = $this->State->mutations;
+         }
+      }
+      catch (Throwable $Throwable) {
+         $this->revert($Socket, $callerMasked, $reMasked, true);
+
+         throw $Throwable;
+      }
+
+      $this->revert($Socket, $callerMasked, false, false);
+
+      return false;
+   }
+
+   /**
+    * Nested-Fiber / async-signal admission path using `try/finally` (`PHP-1`).
+    *
+    * @param resource $Socket
+    */
+   private function verify (
       mixed $Socket,
       int $flag,
       int $entryGeneration,
@@ -2858,7 +2957,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                $ok = $this->Kernel->check($Socket, $flag, $this->reads, $this->writes, $entryGeneration);
             }
             finally {
-               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                   $this->Kernel->guard();
                }
             }
@@ -2866,8 +2965,6 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                return false;
             }
             if ($this->State->mutations === $entryMutations) {
-               // ? If `stream_cast()` enabled async signals inside `Kernel::check()`, mask
-               //   BEFORE returning `true` so caller's table commit cannot be torn or orphaned (R32-H3)
                if (pcntl_async_signals()) {
                   $reMasked = false;
                   Guard::mask($reMasked);
@@ -2882,53 +2979,34 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          }
       }
       catch (Throwable $Throwable) {
-         // ? Clean up any watcher admitted before an async-signal/wrapper throw (R31-H4, R32-M1)
-         $id = (int) $Socket;
-         $asyncDrop = false;
-         $gcDrop = false;
-         try {
-            if (pcntl_async_signals()) {
-               Guard::mask($asyncDrop);
-            }
-            $gcDrop = gc_enabled();
-            if ($gcDrop) {
-               gc_disable();
-            }
-            $this->Kernel->mark($id);
-            $this->State->mutations++;
-            if ($gcDrop) {
-               $gcDrop = false;
-               gc_enable();
-            }
-            if ($this->entered === false && isSet($this->reads[$id]) === false && isSet($this->writes[$id]) === false) {
-               try {
-                  $this->Kernel->drop($id, $this->reads, $this->writes);
-               }
-               finally {
-                  while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
-                     $this->Kernel->guard();
-                  }
-               }
-            }
-         }
-         finally {
-            if ($gcDrop) {
-               gc_enable();
-            }
-            if ($callerMasked === false && ($asyncDrop || $reMasked)) {
-               Guard::sync(true, false, $this->OnGuard);
-            }
-         }
+         $this->revert($Socket, $callerMasked, $reMasked, true);
 
          throw $Throwable;
       }
 
+      $this->revert($Socket, $callerMasked, false, false);
+
+      return false;
+   }
+
+   /**
+    * Cold rollback for `admit()` / `verify()` after a throw or retry exhaustion.
+    *
+    * @param resource $Socket
+    */
+   private function revert (
+      mixed $Socket,
+      bool $callerMasked,
+      bool $reMasked,
+      bool $throwing,
+   ): void
+   {
       $id = (int) $Socket;
-      $asyncFail = false;
+      $asyncDrop = false;
       $gc = false;
       try {
          if (pcntl_async_signals()) {
-            Guard::mask($asyncFail);
+            Guard::mask($asyncDrop);
          }
          $gc = gc_enabled();
          if ($gc) {
@@ -2945,7 +3023,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                $this->Kernel->drop($id, $this->reads, $this->writes);
             }
             finally {
-               while ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+               if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
                   $this->Kernel->guard();
                }
             }
@@ -2955,12 +3033,15 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          if ($gc) {
             gc_enable();
          }
-         if ($callerMasked === false && $asyncFail) {
-            Guard::sync($asyncFail, true, $this->OnGuard);
+         if ($callerMasked === false) {
+            if ($throwing && ($asyncDrop || $reMasked)) {
+               Guard::sync(true, false, $this->OnGuard);
+            }
+            else if ($throwing === false && $asyncDrop) {
+               Guard::sync($asyncDrop, true, $this->OnGuard);
+            }
          }
       }
-
-      return false;
    }
 
    /**
@@ -3072,7 +3153,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   $pidFresh ? $wakeupPid : 0,
                   true,
                );
-               while ($Kernel->open && $Kernel->pid !== getmypid()) {
+               if ($Kernel->open && $Kernel->pid !== getmypid()) {
                   $Kernel->guard();
                }
                $pidFresh = true;
@@ -3128,11 +3209,11 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   }
                }
                else if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
-                  while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                  if ($Kernel->open && $Kernel->pid !== getmypid()) {
                      $Kernel->guard();
                   }
                   $Package = null;
-                  while ($Kernel->open && $Kernel->pid !== getmypid()) {
+                  if ($Kernel->open && $Kernel->pid !== getmypid()) {
                      $Kernel->guard();
                   }
                   break;
@@ -3347,7 +3428,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          if ($ReadyListeners !== []) {
             Guard::drain($ReadyListeners, $DrainFirst, $OnGuard);
          }
-         while ($Kernel->open && $Kernel->pid !== getmypid()) {
+         if ($Kernel->open && $Kernel->pid !== getmypid()) {
             $Kernel->guard();
          }
          if ($DrainFirst !== null) {
@@ -3379,7 +3460,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          if ($ReadyListeners !== []) {
             Guard::drain($ReadyListeners, $DrainFirst, $OnGuard);
          }
-         while ($Kernel->open && $Kernel->pid !== getmypid()) {
+         if ($Kernel->open && $Kernel->pid !== getmypid()) {
             $Kernel->guard();
          }
          if ($DrainFirst !== null) {
@@ -3477,7 +3558,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
             || ($this->Fibers->timed && ($this->Fibers->nextDeadline <= 0.0 || microtime(true) >= $this->Fibers->nextDeadline))
          ) {
             $this->tick();
-            while ($Kernel->open && $Kernel->pid !== getmypid()) {
+            if ($Kernel->open && $Kernel->pid !== getmypid()) {
                $Kernel->guard();
             }
             $pidFresh = true;
@@ -3513,7 +3594,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
 
          $emptyWrites = [];
          $selected = Selector::poll($probe, $emptyWrites, 0, 0);
-         while ($Kernel->open && $Kernel->pid !== getmypid()) {
+         if ($Kernel->open && $Kernel->pid !== getmypid()) {
             $Kernel->guard();
          }
          $pidFresh = true;
@@ -3680,7 +3761,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
             /** @var array<int, resource> $probe */
             Guard::drain($probe, $DrainFirst, $OnGuard);
          }
-         while ($Kernel->open && $Kernel->pid !== getmypid()) {
+         if ($Kernel->open && $Kernel->pid !== getmypid()) {
             $Kernel->guard();
          }
          if ($DrainFirst !== null) {

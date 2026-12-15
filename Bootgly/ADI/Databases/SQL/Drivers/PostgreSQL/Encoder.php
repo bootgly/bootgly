@@ -52,6 +52,8 @@ class Encoder
 
    /** Precomputed Sync packet — its 5-byte wire form is constant. */
    public const string SYNC_BYTES = "S\x00\x00\x00\x04";
+   /** Precomputed Execute packet for the unnamed portal (unlimited rows). */
+   public const string EXECUTE_BYTES = "E\x00\x00\x00\x09\x00\x00\x00\x00\x00";
 
    // * Config
    // ...
@@ -269,42 +271,40 @@ class Encoder
       $statement = $payload['statement'];
       $parameters = is_array($payload['parameters'] ?? null) ? $payload['parameters'] : [];
       $types = is_array($payload['types'] ?? null) ? $payload['types'] : [];
-      $formats = [];
       $formatBytes = '';
-      $formatted = [];
+      $parameterBytes = '';
+      $binary = false;
       $position = 0;
 
+      // @@ Single pass: resolve parameter format and wire bytes together
       foreach ($parameters as $parameter) {
          $type = is_scalar($types[$position] ?? null) ? (int) $types[$position] : 0;
          $format = $this->select($type, $parameter);
-         $formats[] = $format;
-         $formatted[] = $this->format($parameter, $type, $format);
+         if ($format === 1) {
+            $binary = true;
+            $formatBytes .= "\x00\x01";
+         }
+         else {
+            $formatBytes .= "\x00\x00";
+         }
+
+         $encoded = $this->format($parameter, $type, $format);
+         if ($encoded === null) {
+            $parameterBytes .= "\xFF\xFF\xFF\xFF";
+         }
+         else {
+            $parameterLength = pack('N', strlen($encoded));
+            $parameterBytes .= "{$parameterLength}{$encoded}";
+         }
+
          $position++;
       }
 
-      foreach ($formats as $format) {
-         $formatBytes .= pack('n', $format);
-      }
-
-      $formatCount = $formatBytes === '' || $this->check($formats)
-         ? pack('n', 0)
-         : pack('n', count($formats)) . $formatBytes;
-      $parameterCount = pack('n', count($parameters));
-      $parameterBytes = '';
-
-      foreach ($formatted as $parameter) {
-         if ($parameter === null) {
-            $parameterBytes .= pack('N', 0xFFFFFFFF);
-
-            continue;
-         }
-
-         $parameterLength = pack('N', strlen($parameter));
-         $parameterBytes .= "{$parameterLength}{$parameter}";
-      }
-
-      $resultFormatCount = pack('n', 0);
-      $body = "{$portal}\0{$statement}\0{$formatCount}{$parameterCount}{$parameterBytes}{$resultFormatCount}";
+      $formatCount = $binary === false
+         ? "\x00\x00"
+         : pack('n', $position) . $formatBytes;
+      $parameterCount = pack('n', $position);
+      $body = "{$portal}\0{$statement}\0{$formatCount}{$parameterCount}{$parameterBytes}\x00\x00";
       $length = pack('N', strlen($body) + 4);
 
       return "B{$length}{$body}";
@@ -346,6 +346,10 @@ class Encoder
    {
       if (is_string($payload) === false) {
          throw new InvalidArgumentException('PostgreSQL Execute payload must be a portal string.');
+      }
+
+      if ($payload === '') {
+         return self::EXECUTE_BYTES;
       }
 
       $rows = pack('N', 0);
@@ -452,22 +456,6 @@ class Encoder
          700, 701 => is_float($value) ? 1 : 0,
          default => 0,
       };
-   }
-
-   /**
-    * Check whether all parameter formats are text.
-    *
-    * @param array<int,int> $formats
-    */
-   private function check (array $formats): bool
-   {
-      foreach ($formats as $format) {
-         if ($format !== 0) {
-            return false;
-         }
-      }
-
-      return true;
    }
 
    /**

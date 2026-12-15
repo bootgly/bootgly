@@ -104,6 +104,12 @@ class PostgreSQL extends Driver
     * answered batch larger than this still looks running.
     */
    private const int READS = 128;
+   /**
+    * Maximum non-blocking reads drained per wakeup (64 KiB each) so a
+    * multi-chunk reply completes without extra reactor round-trips while
+    * bounding work on a streaming result set.
+    */
+   private const int DRAIN = 8;
 
    // * Config
    public Authentication $Authentication;
@@ -130,6 +136,8 @@ class PostgreSQL extends Driver
    private array $Completed = [];
    // @ True when the current stream completed TLS here or arrived encrypted.
    private bool $encrypted = false;
+   // @ Resource ID of the last socket whose TLS metadata was inspected.
+   private null|int $inspected = null;
    /**
     * Whether the configured host is `localhost` or a loopback literal
     * (127.0.0.0/8, `::1`, bracketed or not): no on-path attacker stands
@@ -335,8 +343,8 @@ class PostgreSQL extends Driver
             'parameters' => $Operation->parameters,
             'types' => is_array($cached) ? $cached : [],
          ]);
-         $describe = $Encoder->describe($Operation->portal);
-         $execute = $Encoder->execute($Operation->portal);
+         // ! Unnamed portal (`$Operation->portal = ''` above): reuse precomputed Execute bytes
+         $execute = Encoder::EXECUTE_BYTES;
          $sync = Encoder::SYNC_BYTES;
 
          if ($Operation->prepared) {
@@ -362,6 +370,7 @@ class PostgreSQL extends Driver
                $Operation->write = "{$bind}{$execute}{$sync}";
             }
             else {
+               $describe = $Encoder->describe($Operation->portal);
                $Operation->write = "{$bind}{$describe}{$execute}{$sync}";
             }
 
@@ -389,6 +398,7 @@ class PostgreSQL extends Driver
             'type' => 'S',
             'name' => $Operation->statement,
          ]);
+         $describe = $Encoder->describe($Operation->portal);
          $Operation->write = "{$parse}{$describeStatement}{$bind}{$describe}{$execute}{$sync}";
 
          // ! Mark the name in flight here, where the Parse is composed — not
@@ -440,8 +450,12 @@ class PostgreSQL extends Driver
             }
          }
 
-         $metadata = stream_get_meta_data($this->Connection->socket);
-         $this->encrypted = is_array($metadata['crypto'] ?? null);
+         $socketId = (int) $this->Connection->socket;
+         if ($this->inspected !== $socketId) {
+            $metadata = stream_get_meta_data($this->Connection->socket);
+            $this->encrypted = is_array($metadata['crypto'] ?? null);
+            $this->inspected = $socketId;
+         }
          $Operation->state = OperationStates::Querying;
       }
 
@@ -460,6 +474,7 @@ class PostgreSQL extends Driver
          }
 
          $this->encrypted = false;
+         $this->inspected = (int) $this->Connection->socket;
          $mode = $this->Config->secure['mode'];
 
          if ($mode === Config::SECURE_DISABLE) {
@@ -503,6 +518,7 @@ class PostgreSQL extends Driver
 
          if ($encrypted === true) {
             $this->encrypted = true;
+            $this->inspected = (int) $this->Connection->socket;
             $this->Connection->transition(ConnectionStates::Startup);
             $this->Authentication->authenticated = false;
             $Operation->write = $this->Encoder->encode(Encoder::STARTUP, $this->SQLConfig);
@@ -1121,6 +1137,10 @@ class PostgreSQL extends Driver
       //    not work in flight either: nobody waits for its answer, and the next
       //    operation handed this connection queues behind it and drains it —
       //    counting it pinned the connection busy with nobody left to pump it.
+      if ($this->Pipeline === []) {
+         return false;
+      }
+
       if ($this->abandoned === []) {
          foreach ($this->Pipeline as $Queued) {
             if ($Queued->finished === false) {
@@ -1193,6 +1213,7 @@ class PostgreSQL extends Driver
       $this->Reset = null;
       $this->wrote = 0;
       $this->carrying = [];
+      $this->inspected = null;
       $this->Decoder = new Decoder;
 
       // ! So does the half-written batch. An operation joins the pipeline only
@@ -1686,45 +1707,90 @@ class PostgreSQL extends Driver
          $this->deliver($Operation, $Backlog);
       }
 
-      $bytes = @fread($socket, 8192);
+      $Decoder = $this->Decoder;
 
-      if ($bytes === false || $bytes === '') {
-         // ? Nothing yet on a socket that is still open
-         if ($bytes === '' && feof($socket) === false) {
+      // @@ Bounded non-blocking drain: pull up to 64 KiB per read so multi-chunk
+      //    replies finish in a single wakeup without extra reactor round-trips.
+      for ($reads = 0; $reads < self::DRAIN; $reads++) {
+         $bytes = @fread($socket, 65536);
+
+         if ($bytes === false || $bytes === '') {
+            // ? Nothing yet on a socket that is still open
+            if ($bytes === '' && feof($socket) === false) {
+               return $Operation->state;
+            }
+
+            // ? Gone during startup before a byte of an answer — no SSLRequest
+            //   reply, no ErrorResponse, which a running server sends before
+            //   hanging up: the same dropped connection, closed or reset, a
+            //   published Docker port makes while the server is not listening yet.
+            if ($Operation->state === OperationStates::Authenticating && $this->answered === false) {
+               $this->abort(
+                  $Operation,
+                  "PostgreSQL connection failed: {$this->Config->host}:{$this->Config->port} closed the connection during startup; the server may still be starting."
+               );
+            }
+            else {
+               $this->abort($Operation, $bytes === false ? 'PostgreSQL socket read failed.' : 'PostgreSQL socket closed.');
+            }
+
             return $Operation->state;
          }
 
-         // ? Gone during startup before a byte of an answer — no SSLRequest
-         //   reply, no ErrorResponse, which a running server sends before
-         //   hanging up: the same dropped connection, closed or reset, a
-         //   published Docker port makes while the server is not listening yet.
-         if ($Operation->state === OperationStates::Authenticating && $this->answered === false) {
-            $this->abort(
-               $Operation,
-               "PostgreSQL connection failed: {$this->Config->host}:{$this->Config->port} closed the connection during startup; the server may still be starting."
-            );
+         $this->answered = true;
+         $readLength = strlen($bytes);
+         $this->received += $readLength;
+
+         $Decoder->feed($bytes);
+
+         try {
+            while (true) {
+               $Active = $this->Pipeline[0] ?? ($Operation->finished ? null : $Operation);
+
+               if (
+                  $Active === null
+                  || ($this->abandoned !== [] && isSet($this->abandoned[spl_object_id($Active)]))
+               ) {
+                  $discarded = [];
+                  $Message = $Decoder->pull($discarded, discard: true);
+               }
+               else {
+                  $Message = $Decoder->pull($Active->rows, $Active->columns, $Active->types);
+               }
+
+               if ($Message === null) {
+                  break;
+               }
+
+               if ($Active === null) {
+                  if ($Message->type === 'K' || $Message->type === 'S' || $Message->type === 'N' || $Message->type === 'A') {
+                     $this->apply($Operation, $Message);
+                  }
+
+                  continue;
+               }
+
+               $this->apply($Active, $Message);
+               $this->retire($Active, $Message);
+            }
          }
-         else {
-            $this->abort($Operation, $bytes === false ? 'PostgreSQL socket read failed.' : 'PostgreSQL socket closed.');
+         catch (Throwable $Throwable) {
+            // ? Framing corruption cannot be resynchronized — kill the session.
+            $this->abort($Operation, $Throwable->getMessage());
+
+            return $Operation->state;
          }
 
-         return $Operation->state;
+         if (
+            $this->aborted
+            || $Operation->finished
+            || $Operation->state !== OperationStates::Reading
+            || $readLength < ($this->encrypted ? 8192 : 65536)
+            || is_resource($socket) === false
+         ) {
+            break;
+         }
       }
-
-      $this->answered = true;
-      $this->received += strlen($bytes);
-
-      try {
-         $Messages = $this->Decoder->decode($bytes);
-      }
-      catch (Throwable $Throwable) {
-         // ? Framing corruption cannot be resynchronized — kill the session.
-         $this->abort($Operation, $Throwable->getMessage());
-
-         return $Operation->state;
-      }
-
-      $this->deliver($Operation, $Messages);
 
       return $Operation->state;
    }

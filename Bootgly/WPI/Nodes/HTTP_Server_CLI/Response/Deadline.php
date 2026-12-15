@@ -58,13 +58,13 @@ final class Deadline
 
 
    /**
-    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber The work's Fiber.
+    * @param Fiber<mixed,mixed,mixed,mixed>|WeakReference<Fiber<mixed,mixed,mixed,mixed>> $Fiber The work's Fiber (or an existing weak reference to it).
     * @param null|Cancellation $Cancellation The generation's token; `null` when the owner stops the deadline itself.
     * @param Closure(int|float):Throwable $Interruption Builds the Throwable each expiry delivers.
     */
    public function __construct (
       Scheduler $Scheduler,
-      Fiber $Fiber,
+      Fiber|WeakReference $Fiber,
       null|Cancellation $Cancellation,
       int|float $budget,
       Closure $Interruption
@@ -76,7 +76,7 @@ final class Deadline
 
       // * Data
       $this->Cancellation = $Cancellation;
-      $this->Reference = WeakReference::create($Fiber);
+      $this->Reference = $Fiber instanceof WeakReference ? $Fiber : WeakReference::create($Fiber);
       $this->Interruption = $Interruption;
    }
 

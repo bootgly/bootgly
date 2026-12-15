@@ -372,14 +372,7 @@ final class Kernel
 
                return true;
             }
-            try {
-               $Dead = null;
-            }
-            finally {
-               while ($this->open && $this->pid !== getmypid()) {
-                  $this->abandon();
-               }
-            }
+            $this->retire($Dead);
             if ($this->State->generation !== $entryGeneration || $this->verify() === false) {
                $this->guard();
 
@@ -477,30 +470,7 @@ final class Kernel
             return false;
          }
          catch (Throwable $Throwable) {
-            // ? Unconditionally abandon the potentially poisoned Context so C never retains an untracked Watcher
-            //   even when a one-shot signal handler disabled async signals before throwing, without using stale
-            //   by-value `$reads`/`$writes` snapshots (R32-H1, R33-H2, R33-H3)
-            $rethrow = pcntl_async_signals();
-            $asyncFix = false;
-            try {
-               if ($rethrow) { // @phpstan-ignore if.alwaysFalse
-                  Guard::mask($asyncFix);
-               }
-               if (
-                  $this->State->generation === $entryGeneration
-                  && $this->verify()
-                  && spl_object_id($this->Context) === $contextId
-               ) {
-                  $this->abandon();
-               }
-               $this->guard();
-            }
-            finally {
-               if ($asyncFix) { // @phpstan-ignore if.alwaysFalse
-                  Guard::sync($asyncFix, false, $this->OnGuard);
-               }
-            }
-            if ($rethrow) { // @phpstan-ignore if.alwaysFalse
+            if ($this->poison($entryGeneration, $contextId)) {
                throw $Throwable;
             }
             unset($Throwable);
@@ -547,14 +517,7 @@ final class Kernel
                   }
                }
                $this->guard();
-               try {
-                  unset($Watcher);
-               }
-               finally {
-                  while ($this->open && $this->pid !== getmypid()) {
-                     $this->abandon();
-                  }
-               }
+               $this->retire($Watcher);
 
                return false;
             }
@@ -586,17 +549,10 @@ final class Kernel
                   catch (Throwable $Throwable) {
                      Guard::discard($Throwable, $this->OnGuard);
                   }
-                  while ($this->open && $this->pid !== getmypid()) {
-                     $this->abandon();
+                  if ($this->open && $this->pid !== getmypid()) {
+                     $this->guard();
                   }
-                  try {
-                     unset($Watcher);
-                  }
-                  finally {
-                     while ($this->open && $this->pid !== getmypid()) {
-                        $this->abandon();
-                     }
-                  }
+                  $this->retire($Watcher);
                   if ($this->State->generation !== $entryGeneration || $this->verify() === false) {
                      $this->guard();
 
@@ -635,72 +591,7 @@ final class Kernel
             $this->Watchers[$id] = $Watcher;
          }
          catch (Throwable $Throwable) {
-            // ? Never orphan an active untracked Watcher in `$Context` on post-add signal throw,
-            //   and never run cyclic GC while signals are masked or let GC hijack `$Throwable` (R32-H1, R33-M1)
-            $asyncAbort = false;
-            $gcAbort = false;
-            try {
-               if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse
-                  Guard::mask($asyncAbort);
-               }
-               $gcAbort = gc_enabled();
-               if ($gcAbort) {
-                  gc_disable();
-               }
-               if (
-                  isset($Watcher)
-                  && $this->State->generation === $entryGeneration
-                  && $this->verify()
-                  && spl_object_id($this->Context) === $contextId
-                  && ($this->Watchers[$id] ?? null) !== $Watcher
-               ) {
-                  try {
-                     if ($Watcher->isActive()) {
-                        $Watcher->remove();
-                     }
-                  }
-                  catch (Throwable $DropError) {
-                     if ($gcAbort) {
-                        $gcAbort = false;
-                        gc_enable();
-                     }
-                     Guard::discard($DropError, $this->OnGuard);
-                     $gcAbort = gc_enabled();
-                     if ($gcAbort) {
-                        gc_disable();
-                     }
-                  }
-                  while ($this->open && $this->pid !== getmypid()) {
-                     $this->abandon();
-                  }
-               }
-               if ($gcAbort) {
-                  $gcAbort = false;
-                  gc_enable();
-               }
-            }
-            finally {
-               if ($gcAbort) {
-                  gc_enable();
-               }
-               if ($asyncAbort) { // @phpstan-ignore if.alwaysFalse
-                  Guard::sync($asyncAbort, false, $this->OnGuard);
-               }
-               else {
-                  $this->guard();
-               }
-               try {
-                  unset($Watcher);
-               }
-               catch (Throwable $DropError) { // @phpstan-ignore catch.neverThrown
-                  Guard::discard($DropError, $this->OnGuard);
-               }
-               finally {
-                  while ($this->open && $this->pid !== getmypid()) {
-                     $this->abandon();
-                  }
-               }
-            }
+            $this->revert($Watcher, $id, $entryGeneration, $contextId);
 
             throw $Throwable;
          }
@@ -715,6 +606,158 @@ final class Kernel
          return true;
       }
 
+      return $this->enroll($Socket, $flag, $reads, $writes, $entryGeneration, $unsupported, $entryPid);
+   }
+
+   /**
+    * Abandon a potentially poisoned `Context` when `Context::add()` threw
+    * (cold helper keeping `check()` free of `finally` opcodes for JIT).
+    */
+   private function poison (int $entryGeneration, int $contextId): bool
+   {
+      $rethrow = pcntl_async_signals();
+      $asyncFix = false;
+      try {
+         if ($rethrow) {
+            Guard::mask($asyncFix);
+         }
+         if (
+            $this->State->generation === $entryGeneration
+            && $this->verify()
+            && spl_object_id($this->Context) === $contextId
+         ) {
+            $this->abandon();
+         }
+         $this->guard();
+      }
+      finally {
+         if ($asyncFix) {
+            Guard::sync($asyncFix, false, $this->OnGuard);
+         }
+      }
+
+      return $rethrow;
+   }
+
+   /**
+    * Drop a closed `Watcher` under `try/finally` fork guard (cold helper
+    * keeping `check()` free of `finally` opcodes for OPcache tracing JIT).
+    *
+    * @param null|Watcher $Watcher
+    * @param-out null $Watcher
+    */
+   private function retire (null|Watcher &$Watcher): void
+   {
+      try {
+         $Watcher = null;
+      }
+      finally {
+         if ($this->open && $this->pid !== getmypid()) {
+            $this->guard();
+         }
+      }
+   }
+
+   /**
+    * Cold rollback for `check()`'s fast path on a post-add signal/exception
+    * (kept out of `check()` so OPcache tracing JIT compiles `check()`).
+    *
+    * @param null|Watcher $Watcher
+    * @param-out null $Watcher
+    */
+   private function revert (
+      null|Watcher &$Watcher,
+      int $id,
+      int $entryGeneration,
+      int $contextId,
+   ): void
+   {
+      // ? Never orphan an active untracked Watcher in `$Context` on post-add signal throw,
+      //   and never run cyclic GC while signals are masked or let GC hijack `$Throwable` (R32-H1, R33-M1)
+      $asyncAbort = false;
+      $gcAbort = false;
+      try {
+         if (pcntl_async_signals()) {
+            Guard::mask($asyncAbort);
+         }
+         $gcAbort = gc_enabled();
+         if ($gcAbort) {
+            gc_disable();
+         }
+         if (
+            $Watcher !== null
+            && $this->State->generation === $entryGeneration
+            && $this->verify()
+            && spl_object_id($this->Context) === $contextId
+            && ($this->Watchers[$id] ?? null) !== $Watcher
+         ) {
+            try {
+               if ($Watcher->isActive()) {
+                  $Watcher->remove();
+               }
+            }
+            catch (Throwable $DropError) {
+               if ($gcAbort) {
+                  $gcAbort = false;
+                  gc_enable();
+               }
+               Guard::discard($DropError, $this->OnGuard);
+               $gcAbort = gc_enabled();
+               if ($gcAbort) {
+                  gc_disable();
+               }
+            }
+            if ($this->open && $this->pid !== getmypid()) {
+               $this->guard();
+            }
+         }
+         if ($gcAbort) {
+            $gcAbort = false;
+            gc_enable();
+         }
+      }
+      finally {
+         if ($gcAbort) {
+            gc_enable();
+         }
+         if ($asyncAbort) {
+            Guard::sync($asyncAbort, false, $this->OnGuard);
+         }
+         else {
+            $this->guard();
+         }
+         try {
+            $Watcher = null;
+         }
+         catch (Throwable $DropError) { // @phpstan-ignore catch.neverThrown
+            Guard::discard($DropError, $this->OnGuard);
+         }
+         finally {
+            if ($this->open && $this->pid !== getmypid()) {
+               $this->guard();
+            }
+         }
+      }
+   }
+
+   /**
+    * Slow-path descriptor admission when async signals are enabled, the kernel
+    * context is unopened, or the process forked (`PHP-1`).
+    *
+    * @param resource $Socket
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    */
+   private function enroll (
+      mixed $Socket,
+      int $flag,
+      array $reads,
+      array $writes,
+      int $entryGeneration,
+      bool &$unsupported = false,
+      int &$entryPid = 0,
+   ): bool
+   {
       $async = false;
       try {
          if ($entryPid === 0) {
@@ -769,15 +812,15 @@ final class Kernel
 
                throw $Throwable;
             }
-            while ($this->open && $this->pid !== getmypid()) {
-               $this->abandon();
+            if ($this->open && $this->pid !== getmypid()) {
+               $this->guard();
             }
             try {
                unset($Watcher);
             }
             finally {
-               while ($this->open && $this->pid !== getmypid()) {
-                  $this->abandon();
+               if ($this->open && $this->pid !== getmypid()) {
+                  $this->guard();
                }
             }
             if ($this->State->generation !== $entryGeneration || $this->verify() === false) {
@@ -981,14 +1024,7 @@ final class Kernel
                   }
                }
                $this->guard();
-               try {
-                  unset($Watcher);
-               }
-               finally {
-                  while ($this->open && $this->pid !== getmypid()) {
-                     $this->abandon();
-                  }
-               }
+               $this->retire($Watcher);
 
                return false;
             }
@@ -1021,17 +1057,10 @@ final class Kernel
                   catch (Throwable $Throwable) {
                      Guard::discard($Throwable, $this->OnGuard);
                   }
-                  while ($this->open && $this->pid !== getmypid()) {
-                     $this->abandon();
+                  if ($this->open && $this->pid !== getmypid()) {
+                     $this->guard();
                   }
-                  try {
-                     unset($Watcher);
-                  }
-                  finally {
-                     while ($this->open && $this->pid !== getmypid()) {
-                        $this->abandon();
-                     }
-                  }
+                  $this->retire($Watcher);
                   if ($this->State->generation !== $entryGeneration || $this->verify() === false) {
                      $this->guard();
 
@@ -1105,8 +1134,8 @@ final class Kernel
                         gc_disable();
                      }
                   }
-                  while ($this->open && $this->pid !== getmypid()) {
-                     $this->abandon();
+                  if ($this->open && $this->pid !== getmypid()) {
+                     $this->guard();
                   }
                }
                if ($async) {
@@ -1126,8 +1155,8 @@ final class Kernel
                         gc_disable();
                      }
                   }
-                  while ($this->open && $this->pid !== getmypid()) {
-                     $this->abandon();
+                  if ($this->open && $this->pid !== getmypid()) {
+                     $this->guard();
                   }
                }
                if ($gcAbort) {
@@ -1153,8 +1182,8 @@ final class Kernel
                      Guard::discard($DropError, $this->OnGuard);
                   }
                   finally {
-                     while ($this->open && $this->pid !== getmypid()) {
-                        $this->abandon();
+                     if ($this->open && $this->pid !== getmypid()) {
+                        $this->guard();
                      }
                   }
                }
@@ -1350,58 +1379,95 @@ final class Kernel
          return;
       }
 
-      if (pcntl_async_signals() === false) {
-         if ($this->Context === null) {
+      if (pcntl_async_signals()) {
+         $this->reconcile($reads, $writes, $running);
+
+         return;
+      }
+
+      if ($this->Context === null) {
+         $this->dirty = [];
+
+         return;
+      }
+
+      // ? A child forked inside a callback that returns into a running loop
+      //   still holds the parent's kernel instance: drop if stopped, else renew
+      if ($this->pid !== getmypid()) {
+         if ($running === false) {
+            $this->abandon();
+
+            return;
+         }
+         try {
+            $this->renew($reads, $writes);
+         }
+         catch (Throwable $Throwable) {
+            $this->abandon();
+            Guard::discard($Throwable, $this->OnGuard);
+         }
+
+         return;
+      }
+
+      $retry = [];
+      $pass = 0;
+      $verified = true;
+      $handoff = false;
+      $mutations = $this->State->mutations;
+      $Watcher = null;
+      $gc = false;
+      try {
+         $gc = gc_enabled();
+         if ($gc) {
+            gc_disable();
+         }
+         while ($this->dirty !== []) {
+            if ($pass > 0 && $verified === false) {
+               if ($this->verify() === false) {
+                  if ($gc) {
+                     $gc = false;
+                     gc_enable();
+                  }
+                  if ($this->open && $this->pid !== getmypid()) {
+                     $this->guard();
+                  }
+
+                  return;
+               }
+               $verified = true;
+            }
+            if ($gc === false) {
+               $gc = gc_enabled();
+               if ($gc) {
+                  gc_disable();
+               }
+            }
+            $dirty = $this->dirty;
             $this->dirty = [];
 
-            return;
-         }
-
-         // ? A child forked inside a callback that returns into a running loop
-         //   still holds the parent's kernel instance: drop if stopped, else renew
-         if ($this->pid !== getmypid()) {
-            if ($running === false) {
-               $this->abandon();
-
-               return;
-            }
-            try {
-               $this->renew($reads, $writes);
-            }
-            catch (Throwable $Throwable) {
-               $this->abandon();
-               Guard::discard($Throwable, $this->OnGuard);
-            }
-
-            return;
-         }
-
-         $retry = [];
-         $pass = 0;
-         $verified = true;
-         $handoff = false;
-         $mutations = $this->State->mutations;
-         $Watcher = null;
-         $gc = false;
-         try {
-            $gc = gc_enabled();
-            if ($gc) {
-               gc_disable();
-            }
-            while ($this->dirty !== []) {
-               if ($pass > 0 && $verified === false) {
+            foreach ($dirty as $id => $_) {
+               if ($verified === false) {
                   if ($this->verify() === false) {
                      if ($gc) {
                         $gc = false;
                         gc_enable();
                      }
-                     while ($this->open && $this->pid !== getmypid()) {
-                        $this->abandon();
+                     if ($this->open && $this->pid !== getmypid()) {
+                        $this->guard();
                      }
 
                      return;
                   }
                   $verified = true;
+               }
+               else if ($this->Context === null) {
+                  if ($gc) {
+                     $gc = false;
+                     gc_enable();
+                  }
+
+                  return;
                }
                if ($gc === false) {
                   $gc = gc_enabled();
@@ -1409,25 +1475,77 @@ final class Kernel
                      gc_disable();
                   }
                }
-               $dirty = $this->dirty;
-               $this->dirty = [];
 
-               foreach ($dirty as $id => $_) {
-                  if ($verified === false) {
-                     if ($this->verify() === false) {
-                        if ($gc) {
-                           $gc = false;
-                           gc_enable();
-                        }
-                        while ($this->open && $this->pid !== getmypid()) {
-                           $this->abandon();
-                        }
+               if (isSet($this->Watchers[$id]) === false) {
+                  continue;
+               }
+               if ($this->Watchers[$id]->isActive() === false) {
+                  $verified = false;
+                  $Watcher = $this->Watchers[$id];
+                  unset($this->Watchers[$id], $this->masks[$id]);
+                  if ($gc) {
+                     $gc = false;
+                     gc_enable();
+                  }
+                  $this->discard($Watcher);
+                  if ($this->Context === null) { // @phpstan-ignore identical.alwaysFalse (stream_close() may destroy Context)
+                     return;
+                  }
+                  if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse (stream_close() may enable async signals)
+                     $this->dirty += $dirty;
+                     if ($retry !== []) {
+                        $this->dirty += $retry;
+                     }
+                     $handoff = true;
 
+                     break 2;
+                  }
+                  $verified = true;
+
+                  continue;
+               }
+
+               $mask = ($pass === 0 && $this->State->mutations === $mutations)
+                  ? ((isSet($reads[$id]) ? 1 : 0) | (isSet($writes[$id]) ? 2 : 0))
+                  : ($this->Mask)($id);
+               if ($mask === ($this->masks[$id] ?? 0)) {
+                  continue;
+               }
+
+               try {
+                  if ($mask === 0) {
+                     $Watcher = $this->Watchers[$id];
+                     $Watcher->remove();
+                     $verified = false;
+                     if (($this->Watchers[$id] ?? null) === $Watcher) {
+                        unset($this->Watchers[$id], $this->masks[$id]);
+                     }
+                     if ($gc) {
+                        $gc = false;
+                        gc_enable();
+                     }
+                     $this->discard($Watcher);
+                     if ($this->Context === null) {
                         return;
                      }
+                     if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse (stream_close() may enable async signals)
+                        $this->dirty += $dirty;
+                        if ($retry !== []) {
+                           $this->dirty += $retry;
+                        }
+                        $handoff = true;
+
+                        break 2;
+                     }
                      $verified = true;
+
+                     continue;
                   }
-                  else if ($this->Context === null) {
+
+                  // ! Pure C epoll_ctl(MOD) under gc_disable() with no local Watcher copy:
+                  //   zero userland hooks and zero GC root push, keeping $verified === true
+                  $this->Watchers[$id]->modifyEvents($this->Interests[$mask]);
+                  if ($this->Context === null) {
                      if ($gc) {
                         $gc = false;
                         gc_enable();
@@ -1435,263 +1553,185 @@ final class Kernel
 
                      return;
                   }
-                  if ($gc === false) {
-                     $gc = gc_enabled();
-                     if ($gc) {
-                        gc_disable();
-                     }
-                  }
-
-                  if (isSet($this->Watchers[$id]) === false) {
-                     continue;
-                  }
-                  if ($this->Watchers[$id]->isActive() === false) {
-                     $verified = false;
-                     $Watcher = $this->Watchers[$id];
-                     unset($this->Watchers[$id], $this->masks[$id]);
-                     if ($gc) {
-                        $gc = false;
-                        gc_enable();
-                     }
-                     try {
-                        $Watcher = null;
-                     }
-                     catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
-                        Guard::discard($Dtor, $this->OnGuard);
-                     }
-                     finally {
-                        while ($this->open && $this->pid !== getmypid()) {
-                           $this->abandon();
+                  if (isSet($this->Watchers[$id])) {
+                     $this->masks[$id] = $mask;
+                     if ($pass > 0 || $this->State->mutations !== $mutations) {
+                        $current = ($this->Mask)($id);
+                        if ($current !== $mask) {
+                           $this->dirty[$id] = true;
                         }
-                     }
-                     if ($this->Context === null) { // @phpstan-ignore identical.alwaysFalse (stream_close() may destroy Context)
-                        return;
-                     }
-                     if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse (stream_close() may enable async signals)
-                        $this->dirty += $dirty;
-                        if ($retry !== []) {
-                           $this->dirty += $retry;
-                        }
-                        $handoff = true;
-
-                        break 2;
-                     }
-                     $verified = true;
-
-                     continue;
-                  }
-
-                  $mask = ($pass === 0 && $this->State->mutations === $mutations)
-                     ? ((isSet($reads[$id]) ? 1 : 0) | (isSet($writes[$id]) ? 2 : 0))
-                     : ($this->Mask)($id);
-                  if ($mask === ($this->masks[$id] ?? 0)) {
-                     continue;
-                  }
-
-                  try {
-                     if ($mask === 0) {
-                        $Watcher = $this->Watchers[$id];
-                        $Watcher->remove();
-                        $verified = false;
-                        if (($this->Watchers[$id] ?? null) === $Watcher) {
-                           unset($this->Watchers[$id], $this->masks[$id]);
-                        }
-                        if ($gc) {
-                           $gc = false;
-                           gc_enable();
-                        }
-                        try {
-                           $Watcher = null;
-                        }
-                        catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
-                           Guard::discard($Dtor, $this->OnGuard);
-                        }
-                        finally {
-                           while ($this->open && $this->pid !== getmypid()) {
-                              $this->abandon();
-                           }
-                        }
-                        if ($this->Context === null) {
-                           return;
-                        }
-                        if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse (stream_close() may enable async signals)
-                           $this->dirty += $dirty;
-                           if ($retry !== []) {
-                              $this->dirty += $retry;
-                           }
-                           $handoff = true;
-
-                           break 2;
-                        }
-                        $verified = true;
-
-                        continue;
-                     }
-
-                     // ! Pure C epoll_ctl(MOD) under gc_disable() with no local Watcher copy:
-                     //   zero userland hooks and zero GC root push, keeping $verified === true
-                     $this->Watchers[$id]->modifyEvents($this->Interests[$mask]);
-                     if ($this->Context === null) {
-                        if ($gc) {
-                           $gc = false;
-                           gc_enable();
-                        }
-
-                        return;
-                     }
-                     if (isSet($this->Watchers[$id])) {
-                        $this->masks[$id] = $mask;
-                        if ($pass > 0 || $this->State->mutations !== $mutations) {
-                           $current = ($this->Mask)($id);
-                           if ($current !== $mask) {
-                              $this->dirty[$id] = true;
-                           }
-                        }
-                     }
-                  }
-                  catch (Throwable $Throwable) {
-                     if ($gc) {
-                        $gc = false;
-                        gc_enable();
-                     }
-                     $verified = false;
-                     Guard::discard($Throwable, $this->OnGuard);
-                     try {
-                        if ($Watcher !== null) {
-                           if ($this->verify()) {
-                              $gc = gc_enabled();
-                              $stillActive = false;
-                              try {
-                                 if ($gc) {
-                                    gc_disable();
-                                 }
-                                 if (($this->Watchers[$id] ?? null) === $Watcher) {
-                                    if ($Watcher->isActive() === false) {
-                                       unset($this->Watchers[$id], $this->masks[$id]);
-                                    }
-                                    else {
-                                       $stillActive = true;
-                                    }
-                                 }
-                              }
-                              finally {
-                                 if ($gc) {
-                                    $gc = false;
-                                    gc_enable();
-                                 }
-                              }
-                              if ($stillActive) {
-                                 $retry[$id] = true;
-                              }
-                           }
-                           while ($this->open && $this->pid !== getmypid()) {
-                              $this->abandon();
-                           }
-                           $Watcher = null;
-                        }
-                        else if ($this->verify()) {
-                           $gc = gc_enabled();
-                           $stillActive = false;
-                           try {
-                              if ($gc) {
-                                 gc_disable();
-                              }
-                              $Dead = $this->Watchers[$id] ?? null;
-                              if ($Dead !== null) {
-                                 if ($Dead->isActive() === false) {
-                                    $Watcher = $Dead;
-                                    unset($this->Watchers[$id], $this->masks[$id]);
-                                 }
-                                 else {
-                                    $stillActive = true;
-                                 }
-                              }
-                              $Dead = null;
-                           }
-                           finally {
-                              if ($gc) {
-                                 $gc = false;
-                                 gc_enable();
-                              }
-                           }
-                           if ($Watcher !== null) {
-                              while ($this->open && $this->pid !== getmypid()) {
-                                 $this->abandon();
-                              }
-                              $Watcher = null;
-                           }
-                           else if ($stillActive) {
-                              $retry[$id] = true;
-                           }
-                        }
-                     }
-                     catch (Throwable $Dtor) {
-                        Guard::discard($Dtor, $this->OnGuard);
-                     }
-                     finally {
-                        while ($this->open && $this->pid !== getmypid()) {
-                           $this->abandon();
-                        }
-                     }
-                     if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse (stream_close() may enable async signals)
-                        $this->dirty += $dirty;
-                        if ($retry !== []) {
-                           $this->dirty += $retry;
-                        }
-                        $handoff = true;
-
-                        break 2;
                      }
                   }
                }
-               $pass++;
+               catch (Throwable $Throwable) {
+                  if ($gc) {
+                     $gc = false;
+                     gc_enable();
+                  }
+                  $verified = false;
+                  $this->recover($id, $Watcher, $retry, $Throwable);
+                  if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse (stream_close() may enable async signals)
+                     $this->dirty += $dirty;
+                     if ($retry !== []) {
+                        $this->dirty += $retry;
+                     }
+                     $handoff = true;
+
+                     break 2;
+                  }
+               }
             }
+            $pass++;
          }
-         catch (Throwable $Throwable) {
-            if ($gc) {
-               $gc = false;
-               gc_enable();
-            }
-            if ($Watcher !== null) {
-               while ($this->open && $this->pid !== getmypid()) {
-                  $this->abandon();
-               }
-               try {
-                  $Watcher = null;
-               }
-               catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
-                  Guard::discard($Dtor, $this->OnGuard);
-               }
-               finally {
-                  while ($this->open && $this->pid !== getmypid()) {
-                     $this->abandon();
-                  }
-               }
-            }
-            while ($this->open && $this->pid !== getmypid()) {
-               $this->abandon();
-            }
-
-            throw $Throwable;
-         }
+      }
+      catch (Throwable $Throwable) {
          if ($gc) {
             $gc = false;
             gc_enable();
          }
-         if ($verified === false) {
-            while ($this->open && $this->pid !== getmypid()) {
-               $this->abandon();
+         if ($Watcher !== null) {
+            if ($this->open && $this->pid !== getmypid()) {
+               $this->guard();
             }
+            $this->discard($Watcher);
          }
-         if ($handoff === false) { // @phpstan-ignore identical.alwaysTrue (handoff set when async signals enabled mid-flush)
-            if ($retry !== [] && $this->open) {
-               $this->dirty += $retry;
-            }
+         if ($this->open && $this->pid !== getmypid()) {
+            $this->guard();
+         }
 
-            return;
+         throw $Throwable;
+      }
+      if ($gc) {
+         $gc = false;
+         gc_enable();
+      }
+      if ($verified === false) {
+         if ($this->open && $this->pid !== getmypid()) {
+            $this->guard();
          }
       }
+      if ($handoff) { // @phpstan-ignore if.alwaysFalse (handoff set when async signals enabled mid-flush)
+         $this->reconcile($reads, $writes, $running);
 
+         return;
+      }
+      if ($retry !== [] && $this->open) {
+         $this->dirty += $retry;
+      }
+   }
+
+   /**
+    * Drop one local Watcher reference and run the fork guard (cold helper so
+    * `flush()` stays free of `try/finally` opcodes for OPcache tracing JIT).
+    *
+    * @param-out null $Watcher
+    */
+   private function discard (null|Watcher &$Watcher): void
+   {
+      try {
+         $Watcher = null;
+      }
+      catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+         Guard::discard($Dtor, $this->OnGuard);
+      }
+      if ($this->open && $this->pid !== getmypid()) {
+         $this->guard();
+      }
+   }
+
+   /**
+    * Recover from a watcher mutation failure during synchronous `flush()`.
+    *
+    * @param array<int,true> $retry
+    */
+   private function recover (int $id, null|Watcher &$Watcher, array &$retry, Throwable $Throwable): void
+   {
+      Guard::discard($Throwable, $this->OnGuard);
+      try {
+         if ($Watcher !== null) {
+            if ($this->verify()) {
+               $gc = gc_enabled();
+               $stillActive = false;
+               try {
+                  if ($gc) {
+                     gc_disable();
+                  }
+                  if (($this->Watchers[$id] ?? null) === $Watcher) {
+                     if ($Watcher->isActive() === false) {
+                        unset($this->Watchers[$id], $this->masks[$id]);
+                     }
+                     else {
+                        $stillActive = true;
+                     }
+                  }
+               }
+               finally {
+                  if ($gc) {
+                     gc_enable();
+                  }
+               }
+               if ($stillActive) {
+                  $retry[$id] = true;
+               }
+            }
+            if ($this->open && $this->pid !== getmypid()) {
+               $this->guard();
+            }
+            $Watcher = null;
+         }
+         else if ($this->verify()) {
+            $gc = gc_enabled();
+            $stillActive = false;
+            try {
+               if ($gc) {
+                  gc_disable();
+               }
+               $Dead = $this->Watchers[$id] ?? null;
+               if ($Dead !== null) {
+                  if ($Dead->isActive() === false) {
+                     $Watcher = $Dead;
+                     unset($this->Watchers[$id], $this->masks[$id]);
+                  }
+                  else {
+                     $stillActive = true;
+                  }
+               }
+               $Dead = null;
+            }
+            finally {
+               if ($gc) {
+                  gc_enable();
+               }
+            }
+            if ($Watcher !== null) {
+               if ($this->open && $this->pid !== getmypid()) {
+                  $this->guard();
+               }
+               $Watcher = null;
+            }
+            else if ($stillActive) {
+               $retry[$id] = true;
+            }
+         }
+      }
+      catch (Throwable $Dtor) {
+         Guard::discard($Dtor, $this->OnGuard);
+      }
+      finally {
+         if ($this->open && $this->pid !== getmypid()) {
+            $this->guard();
+         }
+      }
+   }
+
+   /**
+    * Reconcile dirty watchers with asynchronous signal masking enabled.
+    *
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    */
+   private function reconcile (array $reads, array $writes, bool $running): void
+   {
       $async = false;
       $Watcher = null;
       $gc = false;
@@ -1737,8 +1777,8 @@ final class Kernel
                      $gc = false;
                      gc_enable();
                   }
-                  while ($this->open && $this->pid !== getmypid()) {
-                     $this->abandon();
+                  if ($this->open && $this->pid !== getmypid()) {
+                     $this->guard();
                   }
 
                   return;
@@ -1761,8 +1801,8 @@ final class Kernel
                         $gc = false;
                         gc_enable();
                      }
-                     while ($this->open && $this->pid !== getmypid()) {
-                        $this->abandon();
+                     if ($this->open && $this->pid !== getmypid()) {
+                        $this->guard();
                      }
 
                      return;
@@ -1797,8 +1837,8 @@ final class Kernel
                      Guard::discard($Dtor, $this->OnGuard);
                   }
                   finally {
-                     while ($this->open && $this->pid !== getmypid()) {
-                        $this->abandon();
+                     if ($this->open && $this->pid !== getmypid()) {
+                        $this->guard();
                      }
                   }
                   if ($this->Context === null) { // @phpstan-ignore identical.alwaysFalse (stream_close() may destroy Context)
@@ -1833,8 +1873,8 @@ final class Kernel
                         Guard::discard($Dtor, $this->OnGuard);
                      }
                      finally {
-                        while ($this->open && $this->pid !== getmypid()) {
-                           $this->abandon();
+                        if ($this->open && $this->pid !== getmypid()) {
+                           $this->guard();
                         }
                      }
                      if ($this->Context === null) {
@@ -1892,8 +1932,8 @@ final class Kernel
                               $retry[$id] = true;
                            }
                         }
-                        while ($this->open && $this->pid !== getmypid()) {
-                           $this->abandon();
+                        if ($this->open && $this->pid !== getmypid()) {
+                           $this->guard();
                         }
                         $Watcher = null;
                      }
@@ -1923,8 +1963,8 @@ final class Kernel
                            }
                         }
                         if ($Watcher !== null) {
-                           while ($this->open && $this->pid !== getmypid()) {
-                              $this->abandon();
+                           if ($this->open && $this->pid !== getmypid()) {
+                              $this->guard();
                            }
                            $Watcher = null;
                         }
@@ -1937,8 +1977,8 @@ final class Kernel
                      Guard::discard($Dtor, $this->OnGuard);
                   }
                   finally {
-                     while ($this->open && $this->pid !== getmypid()) {
-                        $this->abandon();
+                     if ($this->open && $this->pid !== getmypid()) {
+                        $this->guard();
                      }
                   }
                }
@@ -1949,8 +1989,8 @@ final class Kernel
             gc_enable();
          }
          if ($verified === false) {
-            while ($this->open && $this->pid !== getmypid()) {
-               $this->abandon();
+            if ($this->open && $this->pid !== getmypid()) {
+               $this->guard();
             }
          }
          if ($retry !== [] && $this->open) {
@@ -1963,8 +2003,8 @@ final class Kernel
             gc_enable();
          }
          if ($Watcher !== null) {
-            while ($this->open && $this->pid !== getmypid()) {
-               $this->abandon();
+            if ($this->open && $this->pid !== getmypid()) {
+               $this->guard();
             }
             try {
                $Watcher = null;
@@ -1973,8 +2013,8 @@ final class Kernel
                Guard::discard($Throwable, $this->OnGuard);
             }
             finally {
-               while ($this->open && $this->pid !== getmypid()) {
-                  $this->abandon();
+               if ($this->open && $this->pid !== getmypid()) {
+                  $this->guard();
                }
             }
          }
@@ -2056,8 +2096,8 @@ final class Kernel
             $gc = false;
             gc_enable();
          }
-         while ($this->open && $this->pid !== getmypid()) {
-            $this->abandon();
+         if ($this->open && $this->pid !== getmypid()) {
+            $this->guard();
          }
          if ($Watcher !== null) {
             try {
@@ -2067,8 +2107,8 @@ final class Kernel
                Guard::discard($Throwable, $this->OnGuard);
             }
             finally {
-               while ($this->open && $this->pid !== getmypid()) {
-                  $this->abandon();
+               if ($this->open && $this->pid !== getmypid()) {
+                  $this->guard();
                }
             }
          }

@@ -72,20 +72,9 @@ final class Cancellation implements Disconnecting
 
       $Owners = self::$Owners ??= new WeakMap;
 
-      // ! Cancel and fully drain a previous generation before publishing the
-      //   requested one. Its observers may re-enter link(); the loop removes
-      //   every intervening generation without letting a stale callback win.
-      while (true) {
-         $Previous = $Owners[$Owner] ?? null;
-         if ($Previous === null || $Previous === $Token) {
-            break;
-         }
-
-         unset($Owners[$Owner]);
-         if ($Previous->Aliases !== null) {
-            unset($Previous->Aliases[$Owner]);
-         }
-         $Previous->cancel();
+      $Previous = $Owners[$Owner] ?? null;
+      if ($Previous !== null && $Previous !== $Token) {
+         self::drain($Owners, $Owner, $Token, $Previous);
       }
 
       if ($Token->state !== self::ACTIVE) { // @phpstan-ignore notIdentical.alwaysFalse
@@ -95,6 +84,31 @@ final class Cancellation implements Disconnecting
       $Owners[$Owner] = $Token;
       $Aliases = $Token->Aliases ??= new WeakMap;
       $Aliases[$Owner] = true;
+   }
+
+   /**
+    * Cancel and fully drain any previous generation linked to `$Owner`
+    * (cold helper keeping `link()` free of a 0-iteration `while` loop for JIT).
+    *
+    * @param WeakMap<object,self> $Owners
+    */
+   private static function drain (WeakMap $Owners, object $Owner, self $Token, self $Previous): void
+   {
+      // ! Cancel and fully drain a previous generation before publishing the
+      //   requested one. Its observers may re-enter link(); the loop removes
+      //   every intervening generation without letting a stale callback win.
+      while (true) {
+         unset($Owners[$Owner]);
+         if ($Previous->Aliases !== null) {
+            unset($Previous->Aliases[$Owner]);
+         }
+         $Previous->cancel();
+
+         $Previous = $Owners[$Owner] ?? null;
+         if ($Previous === null || $Previous === $Token) {
+            break;
+         }
+      }
    }
 
    /**

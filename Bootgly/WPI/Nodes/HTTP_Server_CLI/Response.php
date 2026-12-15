@@ -2146,7 +2146,7 @@ class Response extends Server\Response
     *    5:null|Exchange,
     *    6:bool,
     *    7:int|float,
-    *    8:Deadline
+    *    8:null|Deadline
     * } $job
     */
    private static function loop (array $job): void
@@ -2291,7 +2291,7 @@ class Response extends Server\Response
                //   before the answer is encoded (or once nothing is to be
                //   sent); a generation without a budget stays bounded by
                //   transport teardown only.
-               $Deadline->stop();
+               $Deadline?->stop();
                $Walk = $budget > 0 ? self::bound($budget) : null;
 
                // @ Error boundaries — the route onion has already unwound, so
@@ -2576,7 +2576,7 @@ class Response extends Server\Response
           *    5:null|Exchange,
           *    6:bool,
           *    7:int|float,
-          *    8:Deadline
+          *    8:null|Deadline
           * } $job
           */
          $job = Fiber::suspend(Scheduler::DETACH);
@@ -2812,20 +2812,21 @@ class Response extends Server\Response
       $PreviousLease = null;
       $detachedParent = false;
       $DetachedStream = null;
-      $State = new class {
-         // * Data
-         public bool $terminal = false;
-         public bool $cancelled = false;
-      };
+      /** @var null|Deadline $Deadline */
+      $Deadline = null;
+      $observedExchange = false;
 
       try {
          $this->capturing = true;
          try {
             $Response = clone $this;
          }
-         finally {
+         catch (Throwable $CloneError) { // @phpstan-ignore catch.neverThrown (__clone() may throw)
             $this->capturing = false;
+
+            throw $CloneError;
          }
+         $this->capturing = false;
          // ! The source flag denotes handoff to this job. The private work
          //   clone starts clear so nested defer/SSE can signal a NEW handoff.
          $Response->deferred = false;
@@ -2861,13 +2862,18 @@ class Response extends Server\Response
          //   it) or an optional one typed to accept a Request. An untyped,
          //   `mixed` or variadic optional parameter keeps the default its
          //   author wrote for the one-argument call.
-         $Parameter = $Reflection->getParameters()[1] ?? null;
-         $wants = $Parameter !== null
-            && $Parameter->isVariadic() === false
-            && (
-               $Parameter->isOptional() === false
-               || self::accept($Parameter->getType())
-            );
+         if ($Reflection->getNumberOfParameters() >= 2) {
+            $Parameter = $Reflection->getParameters()[1] ?? null;
+            $wants = $Parameter !== null
+               && $Parameter->isVariadic() === false
+               && (
+                  $Parameter->isOptional() === false
+                  || self::accept($Parameter->getType())
+               );
+         }
+         else {
+            $wants = false;
+         }
 
          $Fiber = array_pop(self::$Pool);
          if ($Fiber === null) {
@@ -2896,9 +2902,9 @@ class Response extends Server\Response
          $Cancellation->observe(static function (
             Cancellation $Observed,
             bool $cancelled,
-         ) use ($Reference, $Response, $State): void {
-            $State->terminal = true;
-            $State->cancelled = $cancelled;
+         ) use ($Reference, $Response, &$Deadline): void {
+            // ! Disarm any armed deadline timer on every terminal transition
+            $Deadline?->stop();
 
             // ! Every terminal transition revokes this generation's wait()
             //   capability. In a nested handoff the parent finishes normally
@@ -2957,16 +2963,17 @@ class Response extends Server\Response
          //   bounds the boundary walk with it once the work's own deadline
          //   was spent, whatever Throwable the work ended on.
          $budget = $timeout > 0 ? $timeout : self::$deferredTimeout;
-         // ! The generation's deadline: re-armed on every expiry while the
-         //   work runs, stopped by the loop once a Throwable reaches the
-         //   boundary walk (bound() takes it from there)
-         $Deadline = new Deadline(
-            $Event,
-            $Fiber,
-            $Cancellation,
-            $budget,
-            static fn (int|float $budget): Timeout => new Timeout($budget)
-         );
+         // ! The generation's deadline: only allocated when a positive budget
+         //   is active (`$deferredTimeout === 0` is unbounded and never armed).
+         $Deadline = $budget > 0
+            ? new Deadline(
+               $Event,
+               $Reference,
+               $Cancellation,
+               $budget,
+               static fn (int|float $budget): Timeout => new Timeout($budget)
+            )
+            : null;
          $job = [
             $work,
             $Response,
@@ -2998,14 +3005,22 @@ class Response extends Server\Response
             }
             $detachedParent = true;
          }
-         $Response->bind();
-         try {
-            $suspendedValue = $fresh
-               ? $Fiber->start($job)
-               : $Fiber->resume($job);
-         }
-         finally {
+         if ($Current === null) {
+            $Response->bind();
+            try {
+               $suspendedValue = $fresh
+                  ? $Fiber->start($job)
+                  : $Fiber->resume($job);
+            }
+            catch (Throwable $RunError) {
+               $Response->unbind();
+
+               throw $RunError;
+            }
             $Response->unbind();
+         }
+         else {
+            $suspendedValue = self::launch($Fiber, $Response, $job, $fresh);
          }
 
          if ($Fiber->isSuspended() && $suspendedValue !== Scheduler::DETACH) {
@@ -3058,15 +3073,10 @@ class Response extends Server\Response
             // @ Deadline — a parked deferral is bounded by the per-call budget
             //   or the server default, on every suspension: each expiry
             //   delivers a `Timeout` and re-arms the same budget, so work that
-            //   catches one and parks again is interrupted again.
-            if ($budget > 0) {
+            //   catches one and parks again is interrupted again. Terminal
+            //   disarming runs inside the primary `$Cancellation` observer above.
+            if ($Deadline !== null) {
                $Deadline->arm();
-               // ! Every terminal transition disarms the deadline. The token
-               //   settles only after the Fiber left its suspension point, so
-               //   a firing deadline always finds the generation still active.
-               $Cancellation->observe(static function () use ($Deadline): void {
-                  $Deadline->stop();
-               });
             }
 
             // @ Hold — an HTTP/1.1 connection answers in request order (RFC
@@ -3082,10 +3092,11 @@ class Response extends Server\Response
                $Hold = new Decoder_Holding;
                $Package->Decoder = $Hold;
                $close = $Request->closeConnection;
+               $observedExchange = true;
                $Exchange->observe(static function (
                   Exchange $Finished,
                   null|int $code,
-               ) use ($Event, $Package, $Hold, $close): void {
+               ) use ($Event, $Package, $Hold, $close, $Cancellation): void {
                   // ? Fast path: answered non-closing HTTP/1.1 request with no
                   //   pipelined tail carried behind it. The response writes
                   //   synchronously before control returns to the reactor, so
@@ -3106,62 +3117,75 @@ class Response extends Server\Response
                      && $Package->Connection->lingering === 0
                   ) {
                      $Package->Decoder = null;
+                  }
+                  else {
+                     // ! Observers run before the parked response is written:
+                     //   release the hold on the next tick, behind it
+                     try {
+                        $Event->defer((int) hrtime(true), static function () use (
+                           $Package,
+                           $Hold,
+                           $code,
+                           $close,
+                        ): void {
+                           $Connection = $Package->Connection;
+                           $Socket = $Connection->Socket;
+                           // ? Closed, or lingering after a close that shut the
+                           //   write side: nothing held can be answered
+                           if (
+                              $Connection->status > Connections::STATUS_ESTABLISHED
+                              || $Connection->lingering > 0
+                           ) {
+                              return;
+                           }
+                           // ? The slot changed hands (an SSE stream): its decoder
+                           //   takes the held bytes, so their charge is not kept
+                           //   for the life of the stream
+                           if ($Package->Decoder !== $Hold) {
+                              if ($Package->carry !== '') {
+                                 try {
+                                    $Package->reading($Socket);
+                                 }
+                                 catch (Throwable) {
+                                    $Connection->close();
+                                 }
+                              }
 
-                     return;
+                              return;
+                           }
+                           // ? Unanswered, or asked to close: nothing may follow
+                           if ($code === null || $close) {
+                              $Package->closeAfterDrain = true;
+                              $Package->writing($Socket);
+
+                              return;
+                           }
+
+                           // @ Decode the held requests, in order
+                           $Package->Decoder = null;
+                           if ($Package->carry !== '') {
+                              try {
+                                 $Package->reading($Socket);
+                              }
+                              catch (Throwable) {
+                                 $Connection->close();
+                              }
+                           }
+                        });
+                     }
+                     catch (Throwable) {
+                        // Keep exchange cancellation settlement isolated from defer() failures.
+                     }
                   }
 
-                  // ! Observers run before the parked response is written:
-                  //   release the hold on the next tick, behind it
-                  $Event->defer((int) hrtime(true), static function () use (
-                     $Package,
-                     $Hold,
-                     $code,
-                     $close,
-                  ): void {
-                     $Connection = $Package->Connection;
-                     $Socket = $Connection->Socket;
-                     // ? Closed, or lingering after a close that shut the
-                     //   write side: nothing held can be answered
-                     if (
-                        $Connection->status > Connections::STATUS_ESTABLISHED
-                        || $Connection->lingering > 0
-                     ) {
-                        return;
+                  if ($Cancellation->check() === false) { // @phpstan-ignore identical.alwaysTrue
+                     if ($code !== null && Cancellation::fetch($Finished) !== $Cancellation) {
+                        $Cancellation->finish();
                      }
-                     // ? The slot changed hands (an SSE stream): its decoder
-                     //   takes the held bytes, so their charge is not kept
-                     //   for the life of the stream
-                     if ($Package->Decoder !== $Hold) {
-                        if ($Package->carry !== '') {
-                           try {
-                              $Package->reading($Socket);
-                           }
-                           catch (Throwable) {
-                              $Connection->close();
-                           }
-                        }
-
-                        return;
+                     else {
+                        $Cancellation->cancel();
                      }
-                     // ? Unanswered, or asked to close: nothing may follow
-                     if ($code === null || $close) {
-                        $Package->closeAfterDrain = true;
-                        $Package->writing($Socket);
-
-                        return;
-                     }
-
-                     // @ Decode the held requests, in order
-                     $Package->Decoder = null;
-                     if ($Package->carry !== '') {
-                        try {
-                           $Package->reading($Socket);
-                        }
-                        catch (Throwable) {
-                           $Connection->close();
-                        }
-                     }
-                  });
+                  }
                });
             }
          }
@@ -3177,7 +3201,7 @@ class Response extends Server\Response
                $Exchange?->finish(null);
             }
          });
-         if ($Exchange !== null) {
+         if ($Exchange !== null && $observedExchange === false) {
             $Exchange->observe(static function (
                Exchange $Finished,
                null|int $code,
@@ -3210,8 +3234,9 @@ class Response extends Server\Response
          // ? A synchronously completed child/SSE already selected the wire.
          //   Orchestration errors after that boundary cannot append a 500.
          if (
-            $State->terminal
-            && $State->cancelled === false
+            $Cancellation !== null
+            && $Cancellation->check()
+            && $Cancellation->cancelled === false
             && ($Exchange?->check() ?? false)
          ) {
             $Parent?->finish();
@@ -3284,6 +3309,27 @@ class Response extends Server\Response
          }
 
          throw $Throwable;
+      }
+   }
+
+   /**
+    * Start or resume a deferred Fiber inside a nested Fiber using `try/finally`
+    * so `FiberExit` unwind still restores the outer Response binding (kept out
+    * of `defer()` so OPcache tracing JIT compiles `defer()` on the main stack).
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param array<int,mixed> $job
+    */
+   private static function launch (Fiber $Fiber, self $Response, array $job, bool $fresh): mixed
+   {
+      $Response->bind();
+      try {
+         return $fresh
+            ? $Fiber->start($job)
+            : $Fiber->resume($job);
+      }
+      finally {
+         $Response->unbind();
       }
    }
    /**

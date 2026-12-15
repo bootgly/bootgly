@@ -292,6 +292,28 @@ return new Test(
                   $Config->secure['mode'] = Config::SECURE_DISABLE;
                   $Config->secure['verify'] = false;
                   $Config->secure['name'] = false;
+
+                  // @ Re-attaching a fresh plaintext stream to the same encrypted
+                  //   driver in Queued state (without Connecting) must re-inspect
+                  //   and clear `$encrypted` (pinning `$inspected` resource-id cache).
+                  $ReattachPair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+                  if ($ReattachPair === false) {
+                     throw new RuntimeException('Plaintext reattach socketpair failed.');
+                  }
+                  [$reattachClient, $reattachServer] = $ReattachPair;
+                  stream_set_blocking($reattachClient, false);
+                  stream_set_blocking($reattachServer, false);
+                  try {
+                     $Connection->attach($reattachClient);
+                     $ReattachOp = $PostgreSQL->query('SELECT 0');
+                     $PostgreSQL->advance($ReattachOp);
+                     $reattachEncrypted = $Peek($PostgreSQL, 'encrypted');
+                  }
+                  finally {
+                     fclose($reattachServer);
+                     $Connection->disconnect();
+                  }
+
                   $Connection->attach($plainClient);
                   $Reconnect = $PostgreSQL->query('SELECT 0');
                   $Reconnect->state = OperationStates::Connecting;
@@ -324,6 +346,7 @@ return new Test(
 
                   $PostgreSQL->advance($PlainNext);
                   $Result['reset'] = [
+                     'reattachEncrypted' => $reattachEncrypted,
                      'startup' => $startupLength,
                      'blocked' => $blocked,
                      'withdrawn' => $withdrawn,
@@ -662,6 +685,7 @@ return new Test(
 
       yield assert(
          assertion: ($Reset['exception'] ?? null) === null
+            && ($Reset['reset']['reattachEncrypted'] ?? null) === false
             && ($Reset['reset']['startup'] ?? null) >= 8
             && ($Reset['reset']['blocked'] ?? null) === ['owner' => true, 'wrote' => 0]
             && ($Reset['reset']['withdrawn'] ?? null) === [

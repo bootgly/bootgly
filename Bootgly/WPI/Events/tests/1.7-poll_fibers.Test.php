@@ -3,6 +3,7 @@
 use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Connections;
+use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Events\Poll;
 use Io\Poll\Context;
 
@@ -424,6 +425,135 @@ return new Test(
          yield assert(
             assertion: $reRuns === 4 && $reTerminated === true && $tickTurns >= 1 && max($seenPasses) >= 1,
             description: "Fiber re-suspending with a past deadline advances across passes without spinning — runs={$reRuns}, terminated=" . var_export($reTerminated, true) . ", tickTurns={$tickTurns}, passes=" . json_encode($seenPasses)
+         );
+
+         // @ Same-wave sibling wake (`Fibers::bypass()` / `schedule()` fast path):
+         //   (a) normal sibling resumes exactly once in the same wave;
+         //   (b) cancelled sibling returns `false` and never resumes;
+         //   (c) `$Loop->loop = false` mid-wave retains sibling for the next `loop()`.
+         // (a) Normal sibling
+         $Loop = new Poll($Connections);
+         [$wRead, $wWrite] = $pair();
+         $sibScheduled = null;
+         $sibRuns = 0;
+         $F2 = new Fiber(function () use ($wRead, $Loop, &$sibRuns): void {
+            Fiber::suspend(Readiness::read($wRead));
+            $sibRuns++;
+            $Loop->loop = false;
+         });
+         $F1 = new Fiber(function () use ($wRead, $Loop, $F2, &$sibScheduled): void {
+            Fiber::suspend(Readiness::read($wRead));
+            $sibScheduled = $Loop->schedule($F2, null);
+         });
+         $Loop->schedule($F1, $F1->start());
+         $Loop->schedule($F2, $F2->start());
+         fwrite($wWrite, 'x');
+         $Loop->defer(microtime(true) + 0.5, fn () => $Loop->destroy());
+         $Loop->loop();
+         $Loop->destroy();
+
+         yield assert(
+            assertion: $sibScheduled === true && $sibRuns === 1,
+            description: "Same-wave schedule() via bypass() resumes sibling exactly once — scheduled=" . var_export($sibScheduled, true) . ", runs={$sibRuns}"
+         );
+
+         // (b) Cancelled sibling: observer running before evict() sees cancelled Token -> returns false;
+         //     and evict() + Gen-2 rebind mid-wave must NOT lose the Gen-2 wakeup to the Gen-1 wave entry
+         $Loop = new Poll($Connections);
+         [$cRead, $cWrite] = $pair();
+         $canScheduled = null;
+         $canRuns = 0;
+         $FC2 = new Fiber(function () use ($cRead, &$canRuns): void {
+            Fiber::suspend(Readiness::read($cRead));
+            $canRuns++;
+         });
+         $FC2->start();
+         $TokC2 = Cancellation::open($FC2);
+         // ! Registered BEFORE bind() so it runs while `$Bindings[$FC2]` is still live and `$TokC2->check() === true`
+         $TokC2->observe(static function () use ($Loop, $FC2, &$canScheduled): void {
+            $canScheduled = $Loop->schedule($FC2, null);
+         });
+         $Loop->bind($FC2, static function (): void {}, static function (): void {});
+         $FC1 = new Fiber(function () use ($cRead, $Loop, $TokC2): void {
+            Fiber::suspend(Readiness::read($cRead));
+            $TokC2->cancel();
+            $Loop->loop = false;
+         });
+         $Loop->schedule($FC1, $FC1->start());
+         $Loop->schedule($FC2, Readiness::read($cRead));
+         fwrite($cWrite, 'y');
+         $Loop->defer(microtime(true) + 0.5, fn () => $Loop->destroy());
+         $Loop->loop();
+         $Loop->destroy();
+
+         yield assert(
+            assertion: $canScheduled === false && $canRuns === 0,
+            description: "Same-wave schedule() via bypass() refuses cancelled sibling — scheduled=" . var_export($canScheduled, true) . ", runs={$canRuns}"
+         );
+
+         // (b2) Gen-1 evicted and rebound to Gen-2 mid-wave: bypass() must reject the stale Gen-1
+         //      dispatched entry so Gen-2 parks on ticks and resumes cleanly (never silently lost)
+         $Loop = new Poll($Connections);
+         [$gRead, $gWrite] = $pair();
+         $gen2Scheduled = null;
+         $gen2Runs = 0;
+         $TokG2 = null;
+         $FG2 = new Fiber(function () use ($gRead, $Loop, &$gen2Runs): void {
+            Fiber::suspend(Readiness::read($gRead));
+            $gen2Runs++;
+            $Loop->loop = false;
+         });
+         $FG2->start();
+         $TokG1 = Cancellation::open($FG2);
+         $Loop->bind($FG2, static function (): void {}, static function (): void {});
+         $FG1 = new Fiber(function () use ($gRead, $Loop, $FG2, $TokG1, &$TokG2, &$gen2Scheduled): void {
+            Fiber::suspend(Readiness::read($gRead));
+            $TokG1->cancel();
+            $TokG2 = Cancellation::open($FG2);
+            $Loop->bind($FG2, static function (): void {}, static function (): void {});
+            $gen2Scheduled = $Loop->schedule($FG2, null);
+         });
+         $Loop->schedule($FG1, $FG1->start());
+         $Loop->schedule($FG2, Readiness::read($gRead));
+         fwrite($gWrite, 'g');
+         $Loop->defer(microtime(true) + 0.5, fn () => $Loop->destroy());
+         $Loop->loop();
+         $Loop->destroy();
+
+         yield assert(
+            assertion: $gen2Scheduled === true && $gen2Runs === 1,
+            description: "Same-wave Gen-1 eviction + Gen-2 rebind does not lose Gen-2 wakeup — scheduled=" . var_export($gen2Scheduled, true) . ", runs={$gen2Runs}"
+         );
+
+         // (c) Mid-wave stop retains sibling for the next loop()
+         $Loop = new Poll($Connections);
+         [$sRead, $sWrite] = $pair();
+         $stopScheduled = null;
+         $stopRuns = 0;
+         $FS2 = new Fiber(function () use ($sRead, $Loop, &$stopRuns): void {
+            Fiber::suspend(Readiness::read($sRead));
+            $stopRuns++;
+            $Loop->loop = false;
+         });
+         $FS1 = new Fiber(function () use ($sRead, $Loop, $FS2, &$stopScheduled): void {
+            Fiber::suspend(Readiness::read($sRead));
+            $stopScheduled = $Loop->schedule($FS2, null);
+            $Loop->loop = false;
+         });
+         $Loop->schedule($FS1, $FS1->start());
+         $Loop->schedule($FS2, $FS2->start());
+         fwrite($sWrite, 'z');
+         $Loop->defer(microtime(true) + 0.5, fn () => $Loop->destroy());
+         $Loop->loop();
+         $runsAfterFirst = $stopRuns;
+         $Loop->loop = true;
+         $Loop->loop();
+         $runsAfterSecond = $stopRuns;
+         $Loop->destroy();
+
+         yield assert(
+            assertion: $stopScheduled === true && $runsAfterFirst === 0 && $runsAfterSecond === 1,
+            description: "Same-wave schedule() followed by loop=false parks sibling for next loop() — scheduled=" . var_export($stopScheduled, true) . ", first={$runsAfterFirst}, second={$runsAfterSecond}"
          );
       }
       finally {
