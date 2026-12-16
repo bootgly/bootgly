@@ -14,7 +14,8 @@ return new Suite(
       Display::show(Display::NONE);
 
       HTTP_Client_CLI::pretest($Suite, 'E2E_SSL');
-      HTTP_Client_CLI::test(9993, secure: [
+      // ! A free port: no other listener can hold it
+      HTTP_Client_CLI::test(0, secure: [
          'local_cert' => __DIR__ . '/localhost.cert.pem',
          'local_pk'   => __DIR__ . '/localhost.key.pem',
       ]);
