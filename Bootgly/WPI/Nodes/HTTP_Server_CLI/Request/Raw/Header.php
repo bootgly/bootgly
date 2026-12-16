@@ -26,6 +26,7 @@ use function trim;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\WPI\Modules\HTTP;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Header\Cookies;
 
 
@@ -61,6 +62,16 @@ class Header
       . "\x7F";
 
    // * Data
+   /**
+    * The ledger token of the deferred request snapshot this head belongs to
+    * (`Request::capture()`): the cookie jar built from this head is handed
+    * it, so the cookies the deferred work parses are charged to the
+    * snapshot. Kept here, and not on a jar built only to carry it, so a
+    * deferral that never reads a cookie builds no jar. `null` on any other
+    * head, and once the head is cleared (`clear()`), re-assumed (`assume()`)
+    * or its snapshot cleaned (`revoke()`).
+    */
+   public null|Bodies $Bodies = null;
    // ! `final`: `Request::assume()` resets this via `unset()` on every reused
    //   request — final guarantees no subclass hook can observe that unset.
    protected final Cookies $Cookies;
@@ -101,17 +112,26 @@ class Header
    /**
     * A copy (a cloned or captured Request) parses its own cookies: the lazily
     * created `Cookies` reads the Header it was bound to, and that is still the
-    * live one — which the connection's next request re-defines.
+    * live one — which the connection's next request re-defines. A copy is
+    * charged to no ledger until `Request::capture()` hands it one.
     */
    public function __clone ()
    {
       unset($this->Cookies);
+      $this->Bodies = null;
    }
    public function __get (string $name): mixed
    {
       switch ($name) {
          case 'Cookies':
-            return $this->Cookies ??= new Cookies($this);
+            if (isSet($this->Cookies) === false) {
+               // ! A deferred snapshot's jar is charged what it parses
+               $Cookies = new Cookies($this);
+               $Cookies->Bodies = $this->Bodies;
+               $this->Cookies = $Cookies;
+            }
+
+            return $this->Cookies;
 
          // * Config
          // ..
@@ -159,6 +179,8 @@ class Header
       }
       $this->fields = $Template->fields;
       $this->raw = $Template->raw;
+      // ! A live head is charged to no ledger (only a snapshot's is)
+      $this->Bodies = null;
 
       // * Metadata
       $this->length = $Template->length;
@@ -170,7 +192,8 @@ class Header
 
    /**
     * Clear the head this Header holds — its raw block, its field map and the
-    * cookies parsed from it — once the response no longer needs it.
+    * cookies parsed from it — once the response no longer needs it. A jar
+    * built after it is charged to no ledger.
     *
     * !! KEEP THIS STRAIGHT-LINE — it runs at the end of every response cycle
     *   that owns its head (see `Request::shed()`).
@@ -182,6 +205,7 @@ class Header
       $this->length = 0;
       // ! `built` stays: an empty block builds to the same empty map
       unset($this->Cookies);
+      $this->Bodies = null;
    }
 
    /**
@@ -337,6 +361,34 @@ class Header
    }
 
    /**
+    * Revoke the ledger token a deferred snapshot handed this head
+    * (`Request::capture()`), once the snapshot is cleaned
+    * (`Request::clean()`): no cookie parse is charged to it any more.
+    *
+    * The cookie jar charged to it is dropped too — even one still held
+    * elsewhere charges it nothing more. A jar refers back to its head, so
+    * the pair would otherwise outlive the snapshot as garbage, left to the
+    * cycle collector. A later read parses the cookies anew, charged to
+    * nothing. A token this head was not handed is left untouched, and so is
+    * a jar charged to another one.
+    *
+    * @param Bodies $Bodies The snapshot's own ledger token.
+    */
+   public function revoke (Bodies $Bodies): void
+   {
+      // ? This head hands it to the next jar
+      if ($this->Bodies === $Bodies) {
+         $this->Bodies = null;
+      }
+
+      // ? The jar built from this head is charged to it
+      if (isSet($this->Cookies) && $this->Cookies->Bodies === $Bodies) {
+         $this->Cookies->Bodies = null;
+         unset($this->Cookies);
+      }
+   }
+
+   /**
     * Drop the parsed cookies once the `Cookie` field changed: the next read
     * parses the field anew — still charged to the ledger a deferred snapshot
     * handed the parser (`Request::capture()`), never to none.
@@ -348,7 +400,9 @@ class Header
 
       // @
       unset($this->Cookies);
-      if ($Bodies !== null) {
+      // ? A ledger this head does not hand out itself (`$Bodies`) goes to the
+      //   next jar now; this head's own reaches the next one when it is built
+      if ($Bodies !== null && $Bodies !== $this->Bodies) {
          $this->Cookies = new Cookies($this);
          $this->Cookies->Bodies = $Bodies;
       }

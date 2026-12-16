@@ -10,6 +10,7 @@
 
 
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Authentications\Basic;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Header;
@@ -183,10 +184,13 @@ return new Test(
       sort($headers, SORT_STRING | SORT_FLAG_CASE);
       $Header = new Header;
       $Header->define("x-poison: 1\r\n");
+      // ! A deferred snapshot's head: its ledger token goes to its jar
+      $Header->Bodies = new Bodies;
       $Poisoned = $Header->Cookies;
       $Header->clear();
       $Cookies = $HeaderReflection->getProperty('Cookies');
       $cleared = [
+         'Bodies' => $Header->Bodies,
          'Cookies' => $Cookies->isInitialized($Header) ? 'initialized' : 'unset',
          'fields' => $Header->fields,
          'length' => $Header->length,
@@ -196,8 +200,9 @@ return new Test(
 
       yield assert(
          assertion: $headers === array_keys($cleared)
-            && $cleared === ['Cookies' => 'unset', 'fields' => [], 'length' => 0, 'raw' => '']
-            && $Poisoned instanceof Header\Cookies,
+            && $cleared === ['Bodies' => null, 'Cookies' => 'unset', 'fields' => [], 'length' => 0, 'raw' => '']
+            && $Poisoned instanceof Header\Cookies
+            && $Poisoned->Bodies instanceof Bodies,
          description: "Header::clear() resets every backed Header property: {$clearedJSON}",
       );
 

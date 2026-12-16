@@ -963,7 +963,10 @@ class Request
          throw new Refusal(Bodies::REFUSAL);
       }
       $Captured->Bodies = $Bodies;
-      $Captured->Header->Cookies->Bodies = $Bodies;
+      //   Its head hands the token to the cookie jar when the deferred work
+      //   builds one: a jar built here only to carry it would refer back to
+      //   the head, a cycle every deferral left to the collector
+      $Captured->Header->Bodies = $Bodies;
 
       return $Captured;
    }
@@ -2718,26 +2721,21 @@ class Request
          $Bodies->release();
          $this->Bodies = null;
 
-         // ! Both strong edges to the token must drop — this Request's and
-         //   the one `capture()` gave the snapshot's own `Cookies` — so the
-         //   token and its `Buffers` are freed by refcount here, outside the
-         //   cycle collector: the snapshot's Header and Cookies refer to each
-         //   other, and their destructors would make a collector run take a
-         //   second pass.
-         //   - The identity check leaves a token that is not this snapshot's
-         //     own untouched.
+         // ! Every strong edge to the token drops — this Request's, the one
+         //   `capture()` gave the snapshot's head and the one the head gave
+         //   the cookie jar the deferred work built — so the token and its
+         //   `Buffers` are freed by refcount here, outside the cycle
+         //   collector. That jar goes with it: it refers back to the head,
+         //   and the pair would outlive the snapshot as garbage.
+         //   - Only the snapshot's own token is revoked: one the head or its
+         //     jar came to hold in its place is left untouched.
          //   - Released, the token charges nothing more: a cookie parse after
          //     this point stays free either way, and the destructors remain
          //     the safety net of a snapshot dropped without `clean()`, which
          //     credit nothing twice (`release()` is idempotent).
-         //   - Only a snapshot reaches this read — a live Request (cleaned for
-         //     its uploads) never builds its Cookies here. A snapshot whose
-         //     head was cleared (`Header::clear()`) builds a fresh one with no
-         //     token: the identity check fails and nothing else changes.
-         $Cookies = $this->Header->Cookies;
-         if ($Cookies->Bodies === $Bodies) {
-            $Cookies->Bodies = null;
-         }
+         //   - Only a snapshot reaches this branch: a live Request (cleaned
+         //     for its uploads) never builds its jar here.
+         $this->Header->revoke($Bodies);
       }
 
       // ? No uploads — fast path (callers gate on $this->hasFiles)

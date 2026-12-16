@@ -18,6 +18,7 @@ use const ZLIB_ENCODING_GZIP;
 use const ZLIB_ENCODING_RAW;
 use function array_key_exists;
 use function array_pop;
+use function array_splice;
 use function clearstatcache;
 use function count;
 use function defined;
@@ -31,10 +32,12 @@ use function gzcompress;
 use function gzdeflate;
 use function gzencode;
 use function hrtime;
+use function intdiv;
 use function is_a;
 use function is_array;
 use function is_resource;
 use function is_string;
+use function min;
 use function preg_match;
 use function preg_match_all;
 use function realpath;
@@ -260,16 +263,48 @@ class Response extends Server\Response
     * Parked worker Fibers, shared per worker process.
     *
     * A full Fiber lifecycle (construct + start + destroy) costs ~8.5µs on the
-    * reference machine, while resuming a parked one costs ~150ns — pooled
-    * Fibers loop over deferred jobs instead of being constructed per request.
+    * reference machine — 36–41 µs in a loaded worker, with the stack's
+    * `mmap`/`munmap` and page faults — while resuming a parked one costs
+    * ~150ns: pooled Fibers loop over deferred jobs instead of being
+    * constructed per request.
+    *
+    * The pool follows the most deferrals the worker ran at once: a finishing
+    * Fiber parks unless the pool is at its ceiling (`POOL_FLOOR`, or one per
+    * `POOL_SHARE` bytes of the worker budget when that is more), so a wave of
+    * deferrals finds the Fibers the previous one left. A trim armed on the
+    * worker loop (`arm()`, `shrink()`) returns, slowly, those no deferral took
+    * for a whole window, down to `POOL_FLOOR`.
     *
     * @var array<int,Fiber<mixed,mixed,mixed,mixed>>
     */
    private static array $Pool = [];
    /**
-    * Pool ceiling — beyond it a finishing Fiber terminates instead of parking.
+    * Idle Fibers the pool always keeps: a finishing Fiber parks while the pool
+    * holds fewer, and a trim never goes below them.
     */
-   private const int POOL_LIMIT = 256;
+   private const int POOL_FLOOR = 256;
+   /**
+    * Bytes of the worker memory budget (`TCP_Server_CLI::$maxWorkerPendingBytes`)
+    * per idle Fiber the pool may keep above `POOL_FLOOR`: 1,024 for the default
+    * 64 MiB. A deferral parks only once its snapshot is charged at least 38 KiB
+    * to the budget's Inbound half (`Request::capture()`), so one per 64 KiB of
+    * the whole budget covers every wave the budget admits, while a burst
+    * cannot pin more than ~25–40 KiB (heap plus touched stack) per one.
+    */
+   private const int POOL_SHARE = 65_536;
+   /**
+    * Nanoseconds between two trims of the idle pool (1 s).
+    */
+   private const int POOL_TRIM = 1_000_000_000;
+   /**
+    * The fewest Fibers the pool held since the trim was armed: those below
+    * it, at the bottom of the stack, no deferral took for the whole window.
+    */
+   private static int $low = 0;
+   /**
+    * Whether a trim of the idle pool is armed on the worker loop.
+    */
+   private static bool $trimming = false;
    /** Lazy: only a deferral that outlived its budget ever logs. */
    private static null|Logger $Logger = null;
    /**
@@ -2132,6 +2167,49 @@ class Response extends Server\Response
    }
 
    /**
+    * Arm the next trim of the idle Fiber pool on the worker loop, one window
+    * (`POOL_TRIM`) from now, and start that window's low-water mark.
+    */
+   private static function arm (): void
+   {
+      // ? No worker loop to run it on
+      if (isSet(TCP_Server_CLI::$Event) === false) {
+         return;
+      }
+
+      // @
+      self::$low = count(self::$Pool);
+      self::$trimming = true;
+      TCP_Server_CLI::$Event->defer((int) hrtime(true) + self::POOL_TRIM, static function (): void {
+         self::shrink();
+      });
+   }
+   /**
+    * Trim the idle Fiber pool: free half of the Fibers no deferral took for
+    * the whole window — the bottom of the stack, below its low-water mark —
+    * never going below `POOL_FLOOR`, and arm the next trim while the pool
+    * stays above it. A suspended pooled Fiber holds nothing but its parked
+    * `loop()` frame, so freeing it runs no work.
+    */
+   private static function shrink (): void
+   {
+      self::$trimming = false;
+
+      // ! Untaken for the whole window, above the floor
+      $idle = min(self::$low, count(self::$Pool) - self::POOL_FLOOR);
+
+      // @ Slowly: half of them per window
+      if ($idle > 0) {
+         array_splice(self::$Pool, 0, intdiv($idle + 1, 2));
+      }
+
+      // ? Still above the floor
+      if (count(self::$Pool) > self::POOL_FLOOR) {
+         self::arm();
+      }
+   }
+
+   /**
     * Persistent deferred-job loop run by pooled Fibers.
     *
     * Executes one job, clears every request reference, parks itself back
@@ -2554,9 +2632,16 @@ class Response extends Server\Response
          $Unsealed = $Unsaved = $Unreleased = null;
 
          $Self = Fiber::getCurrent();
+         $pooled = count(self::$Pool);
 
-         // ? Pool at capacity (or not inside a Fiber) — terminate instead
-         if ($Self === null || count(self::$Pool) >= self::POOL_LIMIT) {
+         // ? Pool at its ceiling (or not inside a Fiber) — terminate instead
+         if (
+            $Self === null
+            || (
+               $pooled >= self::POOL_FLOOR
+               && $pooled >= intdiv(TCP_Server_CLI::$maxWorkerPendingBytes, self::POOL_SHARE)
+            )
+         ) {
             return;
          }
 
@@ -2567,6 +2652,10 @@ class Response extends Server\Response
          //   the Fiber here would rebuild the self-cycle for every reused
          //   pooled Fiber.
          $Self = null;
+         // ? Above the floor: a trim returns what later waves leave idle
+         if ($pooled >= self::POOL_FLOOR && self::$trimming === false) {
+            self::arm();
+         }
 
          /** @var array{
           *    0:Closure,
@@ -2883,6 +2972,11 @@ class Response extends Server\Response
          }
          else {
             $fresh = false;
+         }
+         // ! The pool's low-water mark: what stays below it went untaken
+         $pooled = count(self::$Pool);
+         if ($pooled < self::$low) {
+            self::$low = $pooled;
          }
 
          $Cancellation = Cancellation::open($Response);

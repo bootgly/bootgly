@@ -297,5 +297,9 @@ return new Suite(
       '1.145-select_delay_seat',
       // # 1.5.0 (OL-POLL-1): Edge-triggered HTTP/1.1 >64 KiB pipeline burst & MAX_PIPELINE parity
       '1.146-edge_pipeline_burst',
+      // # 1.5.0 (OL-DEFER-1): a finished deferral leaves no snapshot head to the cycle collector
+      '1.147-deferred_snapshot_head_refcount',
+      // # 1.5.0 (OL-DEFER-2): the deferral Fiber pool follows the wave, bounded and trimmed
+      '1.148-deferred_fiber_pool_wave',
    ]
 );
