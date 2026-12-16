@@ -205,6 +205,7 @@ use function usleep;
 use ArgumentCountError;
 use BackedEnum;
 use Closure;
+use Exception;
 use InvalidArgumentException;
 use LogicException;
 use RuntimeException;
@@ -566,6 +567,8 @@ class TCP_Server_CLI implements Servers
    private array $streaks = [];
    /** Consecutive `pcntl_fork()` refusals in revive(); 0 once a fork succeeds. */
    private int $refusals = 0;
+   /** Whether the persisted process state lags behind: a supervision save failed (`publish()`), and each turn retries it. */
+   private bool $stale = false;
 
    public static Events & Loops & Scheduler $Event;
 
@@ -2579,7 +2582,39 @@ class TCP_Server_CLI implements Servers
 
          $this->Logger->log(notice: "Worker #{$deadIndex} recovered (new PID: {$newPID})@.;");
 
+         $this->publish();
+      }
+   }
+   /**
+    * Publish the process state from a supervision turn (`revive()`,
+    * `heed()`). A save that fails — the master out of descriptors, a full
+    * disk, a refused state directory — never ends the master and every
+    * serving worker: it is reported once and retried on each turn
+    * (`heed()`) until it lands. Meanwhile the persisted state lags behind;
+    * its readers prove each PID against the master before they signal it
+    * (`States::locate()`), so a stale worker PID is never signalled.
+    */
+   private function publish (): void
+   {
+      try {
          $this->Process->State->save($this->describe());
+      }
+      catch (Exception $Exception) {
+         // ? Reported once per outage, not on every turn
+         if ($this->stale === false) {
+            $this->Logger->log(
+               error: "The process state could not be saved ({$Exception->getMessage()}); retrying every turn...@.;"
+            );
+         }
+         $this->stale = true;
+
+         return;
+      }
+
+      // ? Saved again after a turn that could not
+      if ($this->stale) {
+         $this->stale = false;
+         $this->Logger->log(notice: 'The process state is saved again.@.;');
       }
    }
    /**
@@ -2605,9 +2640,10 @@ class TCP_Server_CLI implements Servers
          $left = $this->classify();
          $left = $this->expire() || $left;
          // @ The retirees that left, out of the persisted state — once per
-         //   turn. `check()` keeps a stop race from resurrecting a tombstone.
-         if ($left && $this->Process->State->check()) {
-            $this->Process->State->save($this->describe());
+         //   turn — and a save an earlier turn could not make (`publish()`).
+         //   `check()` keeps a stop race from resurrecting a tombstone.
+         if (($left || $this->stale) && $this->Process->State->check()) {
+            $this->publish();
          }
 
          $this->poll();

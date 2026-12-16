@@ -118,5 +118,7 @@ return new Suite(
       '1.65-edge-fin-with-data',
       '1.66-edge-accept-backlog',
       '1.67-edge-tls-records',
+      // # 1.5.0: a master outlives a process-state save it cannot make — reported, then saved by a later turn
+      '1.68-revive-state-refusal',
    ]
 );
