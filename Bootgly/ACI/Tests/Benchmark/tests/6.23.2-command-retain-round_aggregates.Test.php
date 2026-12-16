@@ -132,6 +132,7 @@ return new Test(
       $exit = null;
       $STDOUT = '';
       $STDERR = '';
+      $failure = '';
       $Document = [];
       $heap = [];
       $sidecars = 0;
@@ -181,6 +182,27 @@ return new Test(
             ? "{$run['path_base']}/{$run['directory']}"
             : null;
 
+         // ! A failed sweep's own account — the isolated harness's exit status and
+         //   the tails of its output — read before the run tree is erased
+         if ($exit !== 0 || isset($Document['error'])) {
+            $Tail = static function (mixed $relative) use ($run): string {
+               $path = is_string($relative) && is_string($run['path_base'] ?? null)
+                  ? "{$run['path_base']}/{$relative}"
+                  : '';
+               $output = $path !== '' && is_file($path) ? (string) file_get_contents($path) : '';
+               $output = trim((string) preg_replace('/\e\[[0-9;]*[A-Za-z]/', '', $output));
+
+               return strlen($output) > 600 ? '…' . substr($output, -600) : $output;
+            };
+            $isolated = var_export($run['exit_code'] ?? null, true);
+            $error = is_array($Document['error'] ?? null) ? (string) ($Document['error']['message'] ?? '') : '';
+            $output = $Tail($run['stdout'] ?? null);
+            $errors = $Tail($run['stderr'] ?? null);
+            $tail = substr($STDERR, -400);
+            $failure = "isolated harness exit {$isolated}, \"{$error}\"; its stdout: \"{$output}\"; "
+               . "its stderr: \"{$errors}\"; supervisor stderr: \"{$tail}\"";
+         }
+
          // ! Heap at each round start (one line per round)
          $lines = is_file("{$case}/memory.log")
             ? file("{$case}/memory.log", FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES)
@@ -220,10 +242,12 @@ return new Test(
          }
       }
       $artifacts = is_array($Document['artifacts'] ?? null) ? $Document['artifacts'] : [];
+      // ! The sweep's own account, or its raw output when it gave none
+      $account = $failure !== '' ? $failure : substr($STDOUT . $STDERR, 0, 400);
 
       yield new Assertion(
          description: 'The supervised sweep completes every round under a 64M memory limit',
-         fallback: "Retention sweep failed (exit {$exit}): " . substr($STDOUT . $STDERR, 0, 400)
+         fallback: "Retention sweep failed (exit {$exit}): {$account}"
       )
          ->expect(
             $exit === 0
