@@ -42,8 +42,7 @@ if ($Session === false || $Session === -1) {
 
 require getenv('BEACONLESS_AUTOBOOT');
 
-use Bootgly\ABI\Events\Emitter;
-use Bootgly\ACI\Process\Events as Worker;
+use Bootgly\ACI\Process;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Configs;
@@ -57,15 +56,27 @@ function ceiling (): int
    return $hard === 'unlimited' ? 65_536 : (int) $hard;
 }
 
-// ! Every worker takes its descriptors back before it serves
-Emitter::$Instance->listen(Worker::Boot, static function (): void {
-   posix_setrlimit(POSIX_RLIMIT_NOFILE, ceiling(), ceiling());
-});
-
 final class BeaconlessProbe extends TCP_Server_CLI
 {
+   /** The descriptor that fills the last free number while a refork starves; false otherwise. */
+   private mixed $Plug = false;
+
    public static function boot (mixed $Environment): void
    {
+   }
+
+   // # A refork inherits the starved table: it takes its descriptors back
+   //   before it loads anything — without OPcache each include opens its
+   //   file — so only the master's pair and save meet the starvation
+   protected function work (Process $Process, int $index): void
+   {
+      if (is_resource($this->Plug)) {
+         fclose($this->Plug);
+      }
+      $this->Plug = false;
+      posix_setrlimit(POSIX_RLIMIT_NOFILE, ceiling(), ceiling());
+
+      parent::work($Process, $index);
    }
 
    // # While the flag file exists, each refork runs with no descriptor
@@ -78,7 +89,7 @@ final class BeaconlessProbe extends TCP_Server_CLI
       $starve = is_file((string) getenv('BEACONLESS_FLAG'));
       $soft = posix_getrlimit()['soft openfiles'] ?? 'unlimited';
       $soft = $soft === 'unlimited' ? ceiling() : (int) $soft;
-      $Plug = false;
+      $this->Plug = false;
       if ($starve) {
          // ! The limit bounds the descriptor NUMBER: just above the lowest
          //   free one — which the listing holds as scandir()'s own — and
@@ -89,15 +100,16 @@ final class BeaconlessProbe extends TCP_Server_CLI
             $free++;
          }
          posix_setrlimit(POSIX_RLIMIT_NOFILE, $free, ceiling());
-         $Plug = @fopen('/dev/null', 'r');
+         $this->Plug = @fopen('/dev/null', 'r');
       }
       try {
          parent::revive();
       }
       finally {
-         if (is_resource($Plug)) {
-            fclose($Plug);
+         if (is_resource($this->Plug)) {
+            fclose($this->Plug);
          }
+         $this->Plug = false;
          if ($starve) {
             posix_setrlimit(POSIX_RLIMIT_NOFILE, $soft, ceiling());
          }
