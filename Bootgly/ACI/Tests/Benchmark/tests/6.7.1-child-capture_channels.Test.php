@@ -42,15 +42,31 @@ return new Test(
       $descendantBytes = filesize($descendantOutput);
       usleep(300_000);
       clearstatcache(true, $descendantOutput);
+      // ! The 0.1 s timeout counts from the moment run() has written the input,
+      //   and the child reads its stdin only once it ignores SIGTERM, has forked
+      //   its descendant and has written its evidence: an input larger than any
+      //   pipe holds keeps the clock from starting before then, however slowly
+      //   the interpreter starts (TERM's default action would end it first)
+      $gate = str_repeat('G', 4 * 1024 * 1024);
+      // ! The descendant writes only after publication: a descendant the
+      //   escalation spared mutates published evidence, one it reaped never
+      //   writes — however late the escalation comes
+      $published = var_export("{$root}/timeout-published", true);
       $timeoutResult = $Child->run([
          PHP_BINARY,
          '-r',
          'pcntl_async_signals(true); pcntl_signal(SIGTERM, SIG_IGN);'
             . '$PID = pcntl_fork();'
-            . 'if ($PID === 0) { usleep(800000); fwrite(STDOUT, "forbidden-late"); exit(0); }'
+            . 'if ($PID === 0) {'
+            . '   $until = microtime(true) + 10;'
+            . "   while (!is_file({$published}) && microtime(true) < \$until) { usleep(10000); }"
+            . "   if (is_file({$published})) { fwrite(STDOUT, \"forbidden-late\"); }"
+            . '   exit(0);'
+            . '}'
             . 'fwrite(STDOUT, "timeout-proof"); fwrite(STDERR, "descendant={$PID}\n");'
+            . 'stream_get_contents(STDIN);'
             . 'usleep(5000000);',
-      ], 'timeout-output', timeout: 0.1, grace: 0.1);
+      ], 'timeout-output', input: $gate, timeout: 0.1, grace: 0.1);
       $timeoutStatus = json_decode(
          (string) file_get_contents(
             $Artifacts->directory . '/'
@@ -66,8 +82,21 @@ return new Test(
       preg_match('/descendant=(\d+)/', (string) file_get_contents($timeoutError), $matches);
       $descendantPID = isset($matches[1]) ? (int) $matches[1] : 0;
       $timeoutBytes = filesize($timeoutOutput);
+      // @ Published: a surviving descendant would write now
+      touch("{$root}/timeout-published");
       usleep(900_000);
       clearstatcache(true, $timeoutOutput);
+      // ! Every observation the leg asserts, as observed (a failure shows each one)
+      $timeoutObserved = [
+         'exit' => $timeoutResult['exit'],
+         'state' => $timeoutStatus['state'] ?? null,
+         'timed-out' => $timeoutStatus['timed-out'] ?? null,
+         'isolation' => $timeoutStatus['isolation'] ?? null,
+         'descendant reported' => $descendantPID > 0,
+         'descendant reaped' => $descendantPID > 0 && !@posix_kill($descendantPID, 0),
+         'stdout' => (string) file_get_contents($timeoutOutput),
+         'stdout unchanged after publication' => filesize($timeoutOutput) === $timeoutBytes,
+      ];
 
       $childrenBeforeInvalid = count(glob($Artifacts->directory . '/children/*') ?: []);
       $invalidRejected = false;
@@ -111,18 +140,16 @@ return new Test(
          description: 'Timeout escalation reaps the child and retains partial output',
          fallback: 'Child timeout was not enforced or lost its output evidence!'
       )
-         ->expect(
-            $timeoutResult['exit'] === 124
-               && $timeoutStatus['state'] === 'killed'
-               && $timeoutStatus['timed-out'] === true
-               && ($timeoutStatus['isolation'] ?? null) === 'session-process-group'
-               && $descendantPID > 0
-               && !@posix_kill($descendantPID, 0)
-               && file_get_contents($timeoutOutput) === 'timeout-proof'
-               && filesize($timeoutOutput) === $timeoutBytes,
-            Op::Identical,
-            true
-         )
+         ->expect($timeoutObserved, Op::Identical, [
+            'exit' => 124,
+            'state' => 'killed',
+            'timed-out' => true,
+            'isolation' => 'session-process-group',
+            'descendant reported' => true,
+            'descendant reaped' => true,
+            'stdout' => 'timeout-proof',
+            'stdout unchanged after publication' => true,
+         ])
          ->assert();
 
       yield new Assertion(

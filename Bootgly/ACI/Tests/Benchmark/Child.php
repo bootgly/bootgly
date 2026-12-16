@@ -100,6 +100,10 @@ PHP;
     *
     * @param array<int,string> $command
     * @param array<string,string>|null $environment Null inherits the current environment.
+    * @param null|string $input Written whole to the child's stdin, which is then closed.
+    * @param null|float $timeout Seconds the child may run, counted once its process group is
+    *    established and its input written; past them the group gets SIGTERM. Null: no limit.
+    * @param float $grace Seconds between that SIGTERM and the SIGKILL of the group.
     *
     * @return array{
     *    exit:int,
