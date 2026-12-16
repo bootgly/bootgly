@@ -83,6 +83,7 @@ projects/**/configs/**/.env.*
 /storage/pids/*
 /storage/locks/*
 /storage/logs/*
+/storage/observability/*
 /storage/queues/*
 /storage/schedule/*
 /storage/security/*

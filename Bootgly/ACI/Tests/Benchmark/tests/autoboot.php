@@ -87,5 +87,7 @@ return new Suite(
       '6.23.1-result-strip-raw_telemetry',
       '6.23.2-command-retain-round_aggregates',
       '6.15.3-manifest-redact-credential_uris',
+      // Provenance — runtime storage never counts as source
+      '6.3.2-provenance-inspect_runtime_storage',
    ],
 );
