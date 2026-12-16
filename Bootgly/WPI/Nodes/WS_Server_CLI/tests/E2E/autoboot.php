@@ -75,6 +75,8 @@ return new Suite(
       '3.1-validation',
       '4.1-channels',
       // # H-WS-1 — permessage-deflate without context takeover
-      '5.1-compression'
+      '5.1-compression',
+      // # 1.5.0 (OL-POLL-1): >64 KiB WebSocket frame burst under edge-triggered Poll
+      '5.2-edge_frame_burst',
    ]
 );

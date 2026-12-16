@@ -12,6 +12,7 @@ namespace Bootgly\WPI\Events\Poll;
 
 
 use const PHP_INT_MAX;
+use function assert;
 use function class_exists;
 use function count;
 use function gc_disable;
@@ -30,6 +31,7 @@ use function posix_getrlimit;
 use function register_shutdown_function;
 use function scandir;
 use function spl_object_id;
+use AssertionError;
 use Closure;
 use Fiber;
 use LogicException;
@@ -90,9 +92,21 @@ final class Kernel
    // ! Descriptors whose interest changed since the last wait (public read for O(1) loop check)
    /** @var array<int,true> */
    public private(set) array $dirty = [];
-   // ! Interest lists per mask (1 read, 2 write, 3 both), built past the PHP 8.6 guard
+   // ! Descriptors forced to receive modifyEvents() before the next wait even on an unchanged mask (ET harvest rearm)
+   /** @var array<int,true> */
+   public private(set) array $forced = [];
+   // ! Whether the open Context uses edge-triggered read interests (Backend::Epoll)
+   public private(set) bool $edge = false;
+   // ! Userland mirror of PHP 8.6's sticky buffered_readers scan flag (cleared only by new Context)
+   public private(set) bool $scanning = false;
+   // ! Telemetry counter: total forced same-mask modifyEvents() rearms performed
+   public private(set) int $rearms = 0;
+   // ! Interest lists per mask (1 read, 2 write, 3 both), chosen per backend in renew()
    /** @var array<int,list<Event>> */
    private array $Interests = [];
+   // ! Per mask, whether `$Interests[$mask]` carries level `Event::Read` (PHP 8.6's scan trigger), set with it
+   /** @var array<int,bool> */
+   private array $scans = [];
    private null|Duration $Instant = null;
    // ! `$capacity`, measured on its first read
    private null|int $ceiling = null;
@@ -140,11 +154,64 @@ final class Kernel
       $this->Mask = $Mask;
       $this->State = $State;
       $this->OnGuard = $this->guard(...);
-      $this->Interests = [
-         1 => [Event::Read],
-         2 => [Event::Write],
-         3 => [Event::Read, Event::Write],
+   }
+
+   /**
+    * Select the kernel interest lists for the active backend right after
+    * `new Context`.
+    *
+    * Edge-triggered read readiness (`EdgeTriggered` + `ReadHangUp`) is armed
+    * only on `Backend::Epoll`: kqueue's `EV_CLEAR`/`EV_EOF` mapping to
+    * `ReadHangUp` stays level until verified on BSD/macOS. Write-only
+    * registrations (`mask = 2`) stay level (`[Write]`), which never activates
+    * PHP 8.6's per-wait `buffered_readers` scan.
+    */
+   private function configure (Backend $Backend): void
+   {
+      $this->edge = $Backend === Backend::Epoll;
+      $this->scanning = false;
+      $this->Interests = $this->edge
+         ? [
+            1 => [Event::Read, Event::ReadHangUp, Event::EdgeTriggered],
+            2 => [Event::Write],
+            3 => [Event::Read, Event::Write, Event::ReadHangUp, Event::EdgeTriggered],
+         ]
+         : [
+            1 => [Event::Read],
+            2 => [Event::Write],
+            3 => [Event::Read, Event::Write],
+         ];
+      $this->scans = [
+         1 => $this->inspect(1),
+         2 => $this->inspect(2),
+         3 => $this->inspect(3),
       ];
+   }
+
+   /**
+    * Whether `$this->Interests[$mask]` contains level-triggered `Event::Read`
+    * (carries `Event::Read` without `Event::EdgeTriggered`).
+    *
+    * Runs in `configure()` (to fill `$scans`) and inside the `assert()` guard of
+    * every add/MOD site, so production pays one array read per site instead.
+    * Uses indexed access (`for`) with zero array refcount churn so `Kernel::check()`
+    * never pushes a GC root into PHP's cycle collector buffer around `Context::add()`.
+    */
+   private function inspect (int $mask): bool
+   {
+      $read = false;
+      for ($i = 0, $n = count($this->Interests[$mask]); $i < $n; $i++) {
+         $Event = $this->Interests[$mask][$i];
+         if ($Event === Event::EdgeTriggered) {
+            return false;
+         }
+         if ($Event === Event::Read) {
+            $read = true;
+         }
+      }
+
+      // :
+      return $read;
    }
 
    /**
@@ -153,6 +220,35 @@ final class Kernel
    public function mark (int $id): void
    {
       $this->dirty[$id] = true;
+   }
+
+   /**
+    * Force `modifyEvents()` re-arming for a batch of harvested descriptor ids
+    * before the next wait, even when their interest mask is unchanged.
+    *
+    * @param array<int,true> $ids
+    */
+   public function force (array $ids): void
+   {
+      if ($ids === []) {
+         return;
+      }
+
+      if ($this->forced === []) {
+         $this->forced = $ids;
+      }
+      else {
+         $this->forced += $ids;
+      }
+   }
+
+   /**
+    * Exempt a descriptor id from its pending forced rearm after its owner
+    * proved the socket drained.
+    */
+   public function spare (int $id): void
+   {
+      unset($this->forced[$id]);
    }
 
    /**
@@ -194,6 +290,8 @@ final class Kernel
          $this->ceiling = null;
          $this->open = false;
          $this->pid = 0;
+         $this->edge = false;
+         $this->scanning = false;
          $this->State->open = false;
          $this->State->pid = 0;
 
@@ -207,6 +305,9 @@ final class Kernel
          $this->Watchers = [];
          $this->masks = [];
          $this->dirty = [];
+         $this->forced = [];
+         $this->Interests = [];
+         $this->scans = [];
       }
       finally {
          if ($gc) {
@@ -294,6 +395,8 @@ final class Kernel
       $mask = $flag === Events::EVENT_WRITE ? 2 : 1;
       $target = $mask | ($oppositeSet ? ($mask === 1 ? 2 : 1) : 0);
       if (($this->masks[$id] ?? 0) === $target) {
+         // ! Clear `$dirty[$id]` while keeping any `$forced[$id]` intact:
+         //   `flush()` and `Poll::loop()` both honour `$forced` independently.
          unset($this->dirty[$id]);
       }
       else {
@@ -367,7 +470,7 @@ final class Kernel
                throw $Throwable;
             }
             if ($active) {
-               if ((($this->masks[$id] ?? 0) & $mask) === 0) {
+               if ((($this->masks[$id] ?? 0) & $mask) === 0 || isSet($this->forced[$id])) {
                   $this->dirty[$id] = true;
                }
 
@@ -417,9 +520,17 @@ final class Kernel
 
             return false;
          }
+         $levelRead = $this->scans[$mask];
+         assert(
+            $this->edge === false || $this->inspect($mask) === false,
+            'Level Event::Read interest must never reach an Epoll Io\\Poll\\Context.'
+         );
          try {
             // ! `@`: an unrepresentable stream (e.g. php://memory) warns before throwing (`.docs/PHP/IMPROVEMENTS.md` `PHP-2`)
             $Watcher = @$this->Context->add($Handle, $this->Interests[$mask], $id);
+            if ($levelRead) {
+               $this->scanning = true;
+            }
          }
          catch (HandleAlreadyWatchedException) {
             if (
@@ -597,6 +708,7 @@ final class Kernel
             throw $Throwable;
          }
          $this->masks[$id] = $mask;
+         unset($this->forced[$id]);
          if (
             $this->State->mutations !== $mutationsBefore
             || ($mask === 1 ? isSet($writes[$id]) : isSet($reads[$id]))
@@ -901,9 +1013,17 @@ final class Kernel
 
          // ! Track Context identity by object id — never pin `$this->Context` in a local
          $contextId = spl_object_id($this->Context);
+         $levelRead = $this->scans[$mask];
+         assert(
+            $this->edge === false || $this->inspect($mask) === false,
+            'Level Event::Read interest must never reach an Epoll Io\\Poll\\Context.'
+         );
          try {
             // ! `@`: an unrepresentable stream (e.g. php://memory) warns before throwing (`.docs/PHP/IMPROVEMENTS.md` `PHP-2`)
             $Watcher = @$this->Context->add($Handle, $this->Interests[$mask], $id);
+            if ($levelRead) {
+               $this->scanning = true;
+            }
          }
          catch (HandleAlreadyWatchedException) {
             if (
@@ -1194,6 +1314,7 @@ final class Kernel
          }
 
          $this->masks[$id] = $mask;
+         unset($this->forced[$id]);
          if (
             $this->State->mutations !== $mutationsBefore
             || ($mask === 1 ? isSet($writes[$id]) : isSet($reads[$id]))
@@ -1241,6 +1362,8 @@ final class Kernel
          try {
             $owner = (int) getmypid();
             $this->Context = new Context;
+            $contextId = spl_object_id($this->Context);
+            $this->configure($this->Context->getBackend());
             $this->pid = $owner;
             $this->open = true;
             $this->State->pid = $owner;
@@ -1271,7 +1394,6 @@ final class Kernel
             });
          }
 
-         $contextId = spl_object_id($this->Context);
          foreach ($reads + $writes as $id => $Socket) {
             if (
                ($entryGeneration !== null && $this->State->generation !== $entryGeneration)
@@ -1304,7 +1426,15 @@ final class Kernel
                   continue;
                }
 
+               $levelRead = $this->scans[$mask];
+               assert(
+                  $this->edge === false || $this->inspect($mask) === false,
+                  'Level Event::Read interest must never reach an Epoll Io\\Poll\\Context.'
+               );
                $Watcher = @$this->Context->add($Handle, $this->Interests[$mask], $id);
+               if ($levelRead) {
+                  $this->scanning = true;
+               }
                if (
                   ($entryGeneration !== null && $this->State->generation !== $entryGeneration)
                   || $this->verify() === false
@@ -1352,6 +1482,9 @@ final class Kernel
                   $this->dirty[$id] = true;
                }
             }
+            catch (AssertionError $Error) {
+               throw $Error;
+            }
             catch (Throwable $Throwable) {
                Guard::discard($Throwable, $this->OnGuard);
                // Sweep drops descriptors that cannot be watched any more.
@@ -1376,7 +1509,7 @@ final class Kernel
     */
    public function flush (array $reads, array $writes, bool $running): void
    {
-      if ($this->dirty === []) {
+      if ($this->dirty === [] && $this->forced === []) {
          return;
       }
 
@@ -1388,6 +1521,7 @@ final class Kernel
 
       if ($this->Context === null) {
          $this->dirty = [];
+         $this->forced = [];
 
          return;
       }
@@ -1413,6 +1547,8 @@ final class Kernel
 
       $dirty = [];
       $retry = [];
+      $forced = [];
+      $retryForced = [];
       $pass = 0;
       $verified = true;
       $handoff = false;
@@ -1424,7 +1560,7 @@ final class Kernel
          if ($gc) {
             gc_disable();
          }
-         while ($this->dirty !== []) {
+         while ($this->dirty !== [] || $this->forced !== []) {
             if ($pass > 0 && $verified === false) {
                if ($this->verify() === false) {
                   if ($gc) {
@@ -1445,11 +1581,17 @@ final class Kernel
                   gc_disable();
                }
             }
-            $dirty = $this->dirty;
+            $forced = $this->forced;
+            $this->forced = [];
+            $dirty = $this->dirty === []
+               ? $forced
+               : ($forced === [] ? $this->dirty : ($this->dirty + $forced));
             $this->dirty = [];
 
             foreach ($dirty as $id => $_) {
                unset($dirty[$id]);
+               $force = isSet($forced[$id]);
+               unset($forced[$id]);
                if ($verified === false) {
                   if ($this->verify() === false) {
                      if ($gc) {
@@ -1499,6 +1641,12 @@ final class Kernel
                      if ($retry !== []) {
                         $this->dirty += $retry;
                      }
+                     if ($forced !== []) {
+                        $this->forced += $forced;
+                     }
+                     if ($retryForced !== []) {
+                        $this->forced += $retryForced;
+                     }
                      $handoff = true;
 
                      break 2;
@@ -1511,8 +1659,19 @@ final class Kernel
                $mask = ($pass === 0 && $this->State->mutations === $mutations)
                   ? ((isSet($reads[$id]) ? 1 : 0) | (isSet($writes[$id]) ? 2 : 0))
                   : ($this->Mask)($id);
-               if ($mask === ($this->masks[$id] ?? 0)) {
+               $same = $mask === ($this->masks[$id] ?? 0);
+               // ? A write-only mask stays level on every backend: epoll re-reports it
+               //   by itself, so a forced same-mask MOD would only cost a syscall
+               if ($same && ($force === false || $mask === 2)) {
                   continue;
+               }
+               $levelRead = false;
+               if ($mask !== 0) {
+                  $levelRead = $this->scans[$mask];
+                  assert(
+                     $this->edge === false || $this->inspect($mask) === false,
+                     'Level Event::Read interest must never reach an Epoll Io\\Poll\\Context.'
+                  );
                }
 
                try {
@@ -1536,6 +1695,12 @@ final class Kernel
                         if ($retry !== []) {
                            $this->dirty += $retry;
                         }
+                        if ($forced !== []) {
+                           $this->forced += $forced;
+                        }
+                        if ($retryForced !== []) {
+                           $this->forced += $retryForced;
+                        }
                         $handoff = true;
 
                         break 2;
@@ -1548,6 +1713,12 @@ final class Kernel
                   // ! Pure C epoll_ctl(MOD) under gc_disable() with no local Watcher copy:
                   //   zero userland hooks and zero GC root push, keeping $verified === true
                   $this->Watchers[$id]->modifyEvents($this->Interests[$mask]);
+                  if ($levelRead) {
+                     $this->scanning = true;
+                  }
+                  if ($same) {
+                     $this->rearms++;
+                  }
                   if ($this->Context === null) {
                      if ($gc) {
                         $gc = false;
@@ -1573,10 +1744,19 @@ final class Kernel
                   }
                   $verified = false;
                   $this->recover($id, $Watcher, $retry, $Throwable);
+                  if ($force && isSet($retry[$id])) {
+                     $retryForced[$id] = true;
+                  }
                   if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse (stream_close() may enable async signals)
                      $this->dirty += $dirty;
                      if ($retry !== []) {
                         $this->dirty += $retry;
+                     }
+                     if ($forced !== []) {
+                        $this->forced += $forced;
+                     }
+                     if ($retryForced !== []) {
+                        $this->forced += $retryForced;
                      }
                      $handoff = true;
 
@@ -1585,6 +1765,7 @@ final class Kernel
                }
             }
             $dirty = [];
+            $forced = [];
             $pass++;
          }
       }
@@ -1609,6 +1790,12 @@ final class Kernel
             if ($retry !== []) {
                $this->dirty += $retry;
             }
+            if ($forced !== []) {
+               $this->forced += $forced;
+            }
+            if ($retryForced !== []) {
+               $this->forced += $retryForced;
+            }
          }
 
          throw $Throwable;
@@ -1629,6 +1816,9 @@ final class Kernel
       }
       if ($retry !== [] && $this->open) {
          $this->dirty += $retry;
+      }
+      if ($retryForced !== [] && $this->open) {
+         $this->forced += $retryForced;
       }
    }
 
@@ -1749,11 +1939,14 @@ final class Kernel
       $gc = false;
       $dirty = [];
       $retry = [];
+      $forced = [];
+      $retryForced = [];
       try {
          Guard::mask($async);
 
          if ($this->Context === null) {
             $this->dirty = [];
+            $this->forced = [];
 
             return;
          }
@@ -1783,7 +1976,7 @@ final class Kernel
          if ($gc) {
             gc_disable();
          }
-         while ($this->dirty !== []) {
+         while ($this->dirty !== [] || $this->forced !== []) {
             if ($pass++ > 0 && $verified === false) {
                if ($this->verify() === false) {
                   if ($gc) {
@@ -1804,11 +1997,17 @@ final class Kernel
                   gc_disable();
                }
             }
-            $dirty = $this->dirty;
+            $forced = $this->forced;
+            $this->forced = [];
+            $dirty = $this->dirty === []
+               ? $forced
+               : ($forced === [] ? $this->dirty : ($this->dirty + $forced));
             $this->dirty = [];
 
             foreach ($dirty as $id => $_) {
                unset($dirty[$id]);
+               $force = isSet($forced[$id]);
+               unset($forced[$id]);
                if ($verified === false) {
                   if ($this->verify() === false) {
                      if ($gc) {
@@ -1864,8 +2063,19 @@ final class Kernel
                }
 
                $mask = ($this->Mask)($id);
-               if ($mask === ($this->masks[$id] ?? 0)) {
+               $same = $mask === ($this->masks[$id] ?? 0);
+               // ? A write-only mask stays level on every backend: epoll re-reports it
+               //   by itself, so a forced same-mask MOD would only cost a syscall
+               if ($same && ($force === false || $mask === 2)) {
                   continue;
+               }
+               $levelRead = false;
+               if ($mask !== 0) {
+                  $levelRead = $this->scans[$mask];
+                  assert(
+                     $this->edge === false || $this->inspect($mask) === false,
+                     'Level Event::Read interest must never reach an Epoll Io\\Poll\\Context.'
+                  );
                }
 
                try {
@@ -1900,6 +2110,12 @@ final class Kernel
                   }
 
                   $this->Watchers[$id]->modifyEvents($this->Interests[$mask]);
+                  if ($levelRead) {
+                     $this->scanning = true;
+                  }
+                  if ($same) {
+                     $this->rearms++;
+                  }
                   if ($this->Context === null) {
                      return;
                   }
@@ -1944,6 +2160,9 @@ final class Kernel
                            }
                            if ($stillActive) {
                               $retry[$id] = true;
+                              if ($force) {
+                                 $retryForced[$id] = true;
+                              }
                            }
                         }
                         if ($this->open && $this->pid !== getmypid()) {
@@ -1984,6 +2203,9 @@ final class Kernel
                         }
                         else if ($stillActive) {
                            $retry[$id] = true;
+                           if ($force) {
+                              $retryForced[$id] = true;
+                           }
                         }
                      }
                   }
@@ -1998,6 +2220,7 @@ final class Kernel
                }
             }
             $dirty = [];
+            $forced = [];
          }
          if ($gc) {
             $gc = false;
@@ -2011,6 +2234,10 @@ final class Kernel
          if ($retry !== [] && $this->open) {
             $this->dirty += $retry;
             $retry = [];
+         }
+         if ($retryForced !== [] && $this->open) {
+            $this->forced += $retryForced;
+            $retryForced = [];
          }
       }
       finally {
@@ -2040,6 +2267,12 @@ final class Kernel
             }
             if ($retry !== []) {
                $this->dirty += $retry;
+            }
+            if ($forced !== []) {
+               $this->forced += $forced;
+            }
+            if ($retryForced !== []) {
+               $this->forced += $retryForced;
             }
          }
          if ($async) {
@@ -2072,7 +2305,7 @@ final class Kernel
          }
 
          if ($this->Context === null) {
-            unset($this->dirty[$id]);
+            unset($this->dirty[$id], $this->forced[$id]);
 
             return;
          }
@@ -2091,7 +2324,7 @@ final class Kernel
 
          $Watcher = $this->Watchers[$id] ?? null;
          if ($Watcher === null) {
-            unset($this->dirty[$id]);
+            unset($this->dirty[$id], $this->forced[$id]);
 
             return;
          }
@@ -2114,7 +2347,7 @@ final class Kernel
          }
 
          if ($this->verify() && ($this->Watchers[$id] ?? null) === $Watcher && $Watcher->isActive() === false) {
-            unset($this->Watchers[$id], $this->masks[$id], $this->dirty[$id]);
+            unset($this->Watchers[$id], $this->masks[$id], $this->dirty[$id], $this->forced[$id]);
          }
       }
       finally {
@@ -2159,7 +2392,8 @@ final class Kernel
       }
 
       try {
-         // ! `maxEvents` stays null: a cap lets PHP-buffered watchers starve others
+         // ! `maxEvents` stays null: level-triggered backends keep PHP-buffered watchers;
+         //   capping under edge-triggered epoll is optional and measurement-gated
          return $this->Context->wait($Timeout);
       }
       catch (FailedPollWaitException $Exception) {
@@ -2228,7 +2462,8 @@ final class Kernel
       // @ Hot path: steady-state workers run with `pcntl_async_signals(false)`
       if (pcntl_async_signals() === false) {
          try {
-            // ! `maxEvents` stays null: a cap lets PHP-buffered watchers starve others
+            // ! `maxEvents` stays null: level-triggered backends keep PHP-buffered watchers;
+            //   capping under edge-triggered epoll is optional and measurement-gated
             return $this->Context->wait($Timeout);
          }
          catch (FailedPollWaitException $Exception) {

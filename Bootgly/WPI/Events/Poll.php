@@ -30,6 +30,7 @@ use function in_array;
 use function is_array;
 use function is_finite;
 use function is_int;
+use function is_object;
 use function is_resource;
 use function is_string;
 use function key;
@@ -43,8 +44,10 @@ use function pcntl_signal_dispatch;
 use function pcntl_signal_get_handler;
 use function reset;
 use function sleep;
+use function spl_object_id;
 use function str_contains;
 use function str_starts_with;
+use function stream_get_meta_data;
 use function strtolower;
 use function usleep;
 use Closure;
@@ -57,6 +60,7 @@ use TypeError;
 
 use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ABI\Events\Selector;
+use Bootgly\ABI\Events\Selector\Probe;
 use Bootgly\ACI\Events\Cancelling;
 use Bootgly\ACI\Events\Guard;
 use Bootgly\ACI\Events\Loops;
@@ -65,8 +69,10 @@ use Bootgly\ACI\Events\Scheduler;
 use Bootgly\ACI\Events\Signalling;
 use Bootgly\ACI\Events\Signalling\Trampolines;
 use Bootgly\ACI\Events\Timers;
+use Bootgly\ACI\Logs\Logger;
 use Bootgly\WPI\Connections;
 use Bootgly\WPI\Connections\Acceptor;
+use Bootgly\WPI\Connections\Drain;
 use Bootgly\WPI\Events;
 use Bootgly\WPI\Events\Capacity;
 use Bootgly\WPI\Events\Fibers;
@@ -104,9 +110,19 @@ use Time\Duration;
  *   that forks and returns with `$loop === true` into a sibling ready socket
  *   of the same wakeup batch remain kernel-hook limits (avoiding a per-socket
  *   `SYS_getpid` syscall on every steady-state HTTP request).
+ * - **Edge-triggered Epoll** (`Backend::Epoll`): every Read-carrying watcher is
+ *   registered with `Event::EdgeTriggered` + `Event::ReadHangUp` so PHP 8.6's
+ *   per-wait `buffered_readers` scan stays off (`$scanning === false`). Level
+ *   semantics are preserved via harvest-time forced `modifyEvents()` rearming,
+ *   exempted for plain TCP owners that prove draining through `Connections\Drain`.
  * - **TLS** (`.docs/PHP/BUGS.md` `PHP-2`): awaited Fiber reads surface
- *   `SSL_pending()` via `Probe::surface()`; persistent `add()` owners must
- *   read at least one whole TLS record (16 KiB) per wakeup with read buffer 0.
+ *   `SSL_pending()` via `Probe::surface()` and resume via the tick queue when
+ *   `unread_bytes > 0`; persistent core `add()` owners (`Connections\Drain`)
+ *   must read at least one whole TLS record (16 KiB) per wakeup with read
+ *   buffer 0 — kept as the guard of harvest-rearm equivalence (non-core owners
+ *   fall back to `Probe::surface()` + `$revisit`, both after each read
+ *   dispatch and when `add()` seats them on a stream that already buffers
+ *   bytes, which no edge will report).
  * - **Asynchronous signals** (`.docs/PHP/BUGS.md` `PHP-3`): per `Signalling`,
  *   signals are dispatched synchronously via `pcntl_signal_dispatch()` between
  *   callbacks. `Kernel` wraps kernel mutations in a single-level `Guard`
@@ -210,8 +226,16 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
    private array $freshPending = [];
    /** @var array<int,int> Newly admitted read socket ids with remaining priority-probe budget during a sliced wave. */
    private array $fresh = [];
+   /** @var array<int,int> Non-core persistent read owner ids (`fdId => spl_object_id(owner)`) with unread PHP-buffered bytes. */
+   private array $revisit = [];
+   // ! PID that already logged the one-time ET scan-fallback warning
+   private int $scanWarned = 0;
    /** Monotonic nanoseconds spent inside sliced (`> SLICE_BATCH`) waves that overran `SLICE_NS`. */
    public private(set) int $overloadNS = 0;
+   /** Telemetry counter: read dispatches exempted from forced rearm via `Drain`. */
+   public private(set) int $exemptions = 0;
+   /** Telemetry counter: non-core read dispatches queued into `$revisit` for buffered bytes. */
+   public private(set) int $revisits = 0;
    // ! Reusable reactor: assigned on every loop() entry/exit (never readonly)
    public private(set) float $started = 0.0;
    public private(set) float $finished = 0.0;
@@ -231,6 +255,24 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
     */
    public null|Backend $Backend {
       get => $this->Kernel->Backend;
+   }
+   /**
+    * Whether the open kernel context uses edge-triggered read interests (`Backend::Epoll`).
+    */
+   public bool $edge {
+      get => $this->Kernel->edge;
+   }
+   /**
+    * Userland mirror of PHP 8.6's sticky `buffered_readers` scan flag on the open context.
+    */
+   public bool $scanning {
+      get => $this->Kernel->scanning;
+   }
+   /**
+    * Telemetry counter: total forced same-mask `modifyEvents()` rearms performed.
+    */
+   public int $rearms {
+      get => $this->Kernel->rearms;
    }
    /**
     * Descriptors this loop can watch at once (see `Kernel::$capacity`).
@@ -395,6 +437,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   if (isSet($this->reads[$id]) === false && isSet($this->reading[$id]) === false) {
                      $this->reads[$id] = $Socket;
                      $this->reading[$id] = $payload;
+                     unset($this->revisit[$id]);
                      $this->State->mutations++;
                      if ($this->slicing) {
                         $this->track($id);
@@ -410,6 +453,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                         $this->reads[$id] = $Socket;
                         $Old = $this->reading[$id] ?? null;
                         $this->reading[$id] = $payload;
+                        unset($this->revisit[$id]);
                         if ($Old === $payload) {
                            $Old = null;
                         }
@@ -438,6 +482,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   $this->reads[$id] = $Socket;
                   $Old = $this->reading[$id] ?? null;
                   $this->reading[$id] = $payload;
+                  unset($this->revisit[$id]);
                   if ($Old === $payload) {
                      $Old = null;
                   }
@@ -505,6 +550,20 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                break;
          }
 
+         // ? Edge-triggered seat of a non-`Drain` reader on a stream that already
+         //   buffers bytes (PHP or OpenSSL): no edge reports them, level did
+         if (
+            $flag === self::EVENT_READ
+            && $this->Kernel->edge
+            && is_object($payload)
+            && ($payload instanceof Drain) === false
+            && ($this->reading[$id] ?? null) === $payload
+            && ($this->reads[$id] ?? null) === $Socket
+            && is_resource($Socket)
+         ) {
+            $this->revisit($id, $Socket, spl_object_id($payload));
+         }
+
          if ($async) {
             if ($Old !== null) {
                $thrown = false;
@@ -553,6 +612,10 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   $this->Kernel->guard();
                }
             }
+         }
+
+         if ($this->Kernel->edge && $this->Kernel->scanning) {
+            $this->warn();
          }
 
          return true;
@@ -641,6 +704,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                         $this->reads[$id] = $Socket;
                         $Old = $this->reading[$id] ?? null;
                         $this->reading[$id] = $payload;
+                        unset($this->revisit[$id]);
                         if ($Old === $payload) {
                            $Old = null;
                         }
@@ -669,6 +733,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                         $this->reads[$id] = $Socket;
                         $Old = $this->reading[$id] ?? null;
                         $this->reading[$id] = $payload;
+                        unset($this->revisit[$id]);
                         if ($Old === $payload) {
                            $Old = null;
                         }
@@ -744,6 +809,20 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
 
                   break;
             }
+
+            // ? Edge-triggered seat of a non-`Drain` reader on a stream that
+            //   already buffers bytes (PHP or OpenSSL): no edge reports them
+            if (
+               $flag === self::EVENT_READ
+               && $this->Kernel->edge
+               && is_object($payload)
+               && ($payload instanceof Drain) === false
+               && ($this->reading[$id] ?? null) === $payload
+               && ($this->reads[$id] ?? null) === $Socket
+               && is_resource($Socket)
+            ) {
+               $this->revisit($id, $Socket, spl_object_id($payload));
+            }
          }
          finally {
             if ($async) {
@@ -772,6 +851,10 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                }
             }
          }
+      }
+
+      if ($this->Kernel->edge && $this->Kernel->scanning) {
+         $this->warn();
       }
 
       return $admitted;
@@ -843,7 +926,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   break;
                case self::EVENT_READ:
                   $Old = $this->reading[$id] ?? null;
-                  unset($this->reading[$id], $this->reads[$id]);
+                  unset($this->reading[$id], $this->reads[$id], $this->revisit[$id]);
                   if ($this->slicing) {
                      unset($this->fresh[$id], $this->freshPending[$id]);
                   }
@@ -923,7 +1006,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                      if (isSet($this->reads[$id]) && $this->reads[$id] !== $Socket) {
                         $Pinned = $this->reads[$id];
                      }
-                     unset($this->reading[$id], $this->reads[$id]);
+                     unset($this->reading[$id], $this->reads[$id], $this->revisit[$id]);
                      if ($this->slicing) {
                         unset($this->fresh[$id], $this->freshPending[$id]);
                      }
@@ -1476,6 +1559,9 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          // ? Entered in a child (or with descriptors awaiting first context): renew now
          if ($this->loop && ($this->reads || $this->writes) && $Kernel->verify() === false) {
             $Kernel->renew($this->reads, $this->writes);
+            if ($Kernel->edge && $Kernel->scanning) {
+               $this->warn();
+            }
          }
 
          $this->started = microtime(true);
@@ -1680,7 +1766,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
             if ($this->reads || $this->writes) {
                $mutations = $this->State->mutations;
                $flushedPid = 0;
-               if ($Kernel->dirty !== []) {
+               if ($Kernel->dirty !== [] || $Kernel->forced !== []) {
                   $Kernel->flush($this->reads, $this->writes, $this->loop);
                   if (pcntl_async_signals() === false) {
                      if ($Kernel->open && $Kernel->pid !== ($flushedPid = (int) getmypid())) {
@@ -1692,6 +1778,9 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                      if ($Kernel->open && $Kernel->pid !== getmypid()) {
                         $Kernel->guard();
                      }
+                  }
+                  if ($Kernel->edge && $Kernel->scanning) {
+                     $this->warn();
                   }
                   if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
                      break;
@@ -1712,7 +1801,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   && pcntl_async_signals() === false
                   && ($flushedPid === $wakeupPid || $wakeupPid === getmypid())
                ) {
-                  if ($Fibers->queued) {
+                  if ($Fibers->queued || $this->revisit !== []) {
                      $Ready = $Kernel->poll($Instant ??= Duration::fromNanoseconds(0));
                   }
                   else if ($wait !== null) {
@@ -1737,7 +1826,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   };
                   $Ready = $Kernel->await(
                      $wait,
-                     $Fibers->queued,
+                     $Fibers->queued || $this->revisit !== [],
                      $this->reads,
                      $this->writes,
                      $this->loop,
@@ -1746,11 +1835,15 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                }
             }
             else {
-               if ($Kernel->dirty !== []) {
+               $this->revisit = [];
+               if ($Kernel->dirty !== [] || $Kernel->forced !== []) {
                   $mutations = $this->State->mutations;
                   $Kernel->flush($this->reads, $this->writes, $this->loop);
                   if ($Kernel->open && $Kernel->pid !== getmypid()) {
                      $Kernel->guard();
+                  }
+                  if ($Kernel->edge && $Kernel->scanning) {
+                     $this->warn();
                   }
                   if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
                      break;
@@ -1793,10 +1886,13 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                }
 
                if ($this->reads || $this->writes) { // @phpstan-ignore booleanOr.rightAlwaysTrue
-                  if ($Kernel->dirty !== []) {
+                  if ($Kernel->dirty !== [] || $Kernel->forced !== []) {
                      $Kernel->flush($this->reads, $this->writes, $this->loop);
                      if ($Kernel->open && $Kernel->pid !== getmypid()) {
                         $Kernel->guard();
+                     }
+                     if ($Kernel->edge && $Kernel->scanning) {
+                        $this->warn();
                      }
                      if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
                         break;
@@ -1852,6 +1948,22 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   $Kernel->guard();
                }
                if ($Ready !== []) {
+                  if (
+                     $Kernel->edge
+                     && $Kernel->open
+                     && $Kernel->pid === $wakeupPid
+                     && $this->generation === $wakeupGeneration // @phpstan-ignore identical.alwaysTrue
+                     && $wakeupPid === getmypid()
+                  ) {
+                     $dropped = [];
+                     foreach ($Ready as $DroppedWatcher) {
+                        /** @var int $did */
+                        $did = $DroppedWatcher->getData();
+                        $dropped[$did] = true;
+                     }
+                     $DroppedWatcher = null;
+                     $Kernel->force($dropped);
+                  }
                   $DrainFirst = null;
                   Guard::drain($Ready, $DrainFirst, $OnGuard);
                   if ($DrainFirst !== null) {
@@ -1867,7 +1979,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                continue;
             }
 
-            if ($Ready === []) {
+            if ($Ready === [] && $this->revisit === []) {
                if (
                   ($Timers->pending !== 0 && ($Timers->monotonic <= 0 || (int) hrtime(true) >= $Timers->monotonic))
                   || ($Fibers->timed && ($Fibers->nextDeadline <= 0.0 || microtime(true) >= $Fibers->nextDeadline))
@@ -1884,72 +1996,148 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
             //   that could fire GC after gc_enable()
             $read = [];
             $write = [];
-            $collectGc = gc_enabled();
-            if ($collectGc) {
-               gc_disable();
-            }
-            foreach ($Ready as $Watcher) {
-               /** @var int $id */
-               $id = $Watcher->getData();
+            $hangups = [];
+            $edge = $Kernel->edge;
+            if ($Ready !== []) {
+               $harvested = [];
+               $collectGc = gc_enabled();
+               if ($collectGc) {
+                  gc_disable();
+               }
+               foreach ($Ready as $Watcher) {
+                  /** @var int $id */
+                  $id = $Watcher->getData();
+                  if ($edge) {
+                     $harvested[$id] = true;
+                  }
 
-               $readable = $Watcher->hasTriggered(Event::Read);
-               $writes = isSet($this->writes[$id]);
-               $writable = $writes && $Watcher->hasTriggered(Event::Write);
+                  $readable = $Watcher->hasTriggered(Event::Read);
+                  $writes = isSet($this->writes[$id]);
+                  $writable = $writes && $Watcher->hasTriggered(Event::Write);
+                  if ($edge) {
+                     $rdhup = $Watcher->hasTriggered(Event::ReadHangUp);
+                     $errHup = $Watcher->hasTriggered(Event::HangUp) || $Watcher->hasTriggered(Event::Error);
+                     if ($rdhup || $errHup) {
+                        $hangups[$id] = true;
+                        $readable = true;
+                        if ($errHup) {
+                           $writable = $writes;
+                        }
+                     }
+                  }
+                  else if (
+                     ($readable === false || ($writes && $writable === false))
+                     && ($Watcher->hasTriggered(Event::HangUp) || $Watcher->hasTriggered(Event::Error))
+                  ) {
+                     $readable = true;
+                     $writable = $writes;
+                  }
+
+                  if ($readable && isSet($this->reads[$id])) {
+                     $read[$id] = $this->reads[$id];
+                  }
+                  if ($writable) {
+                     $write[$id] = $this->writes[$id];
+                  }
+               }
+               $Watcher = null;
+               $Ready = [];
+               if ($edge) {
+                  // ! Hand harvested ids to Kernel BEFORE the `$collectAsync` drop branch
+                  //   so a signal stopping the loop never loses harvested ET readiness;
+                  //   then drop the local reference so `spare()` unsets in place
+                  //   instead of duplicating the shared array
+                  $Kernel->force($harvested);
+                  $harvested = [];
+               }
+               if ($collectGc) {
+                  $collectGc = false;
+                  gc_enable();
+               }
                if (
-                  ($readable === false || ($writes && $writable === false))
-                  && ($Watcher->hasTriggered(Event::HangUp) || $Watcher->hasTriggered(Event::Error))
+                  $collectAsync
+                  && (
+                     $this->loop === false // @phpstan-ignore identical.alwaysFalse
+                     || $this->generation !== $wakeupGeneration // @phpstan-ignore notIdentical.alwaysFalse
+                     || $Kernel->open === false // @phpstan-ignore identical.alwaysFalse
+                     || $Kernel->pid !== $wakeupPid
+                     || $Kernel->pid !== getmypid()
+                  )
                ) {
-                  $readable = true;
-                  $writable = $writes;
+                  if ($Kernel->open && $Kernel->pid !== getmypid()) { // @phpstan-ignore booleanAnd.leftAlwaysTrue
+                     $Kernel->guard();
+                  }
+                  if ($read !== []) {
+                     $DrainFirst = null;
+                     Guard::drain($read, $DrainFirst, $OnGuard);
+                     if ($DrainFirst !== null) {
+                        Guard::discard($DrainFirst, $OnGuard);
+                     }
+                  }
+                  if ($write !== []) {
+                     $DrainFirst = null;
+                     Guard::drain($write, $DrainFirst, $OnGuard);
+                     if ($DrainFirst !== null) {
+                        Guard::discard($DrainFirst, $OnGuard);
+                     }
+                  }
+                  if ($Kernel->open && $Kernel->pid !== getmypid()) {
+                     $Kernel->guard();
+                  }
+                  if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
+                     break;
+                  }
+                  continue;
                }
+            }
 
-               if ($readable && isSet($this->reads[$id])) {
-                  $read[$id] = $this->reads[$id];
-               }
-               if ($writable) {
-                  $write[$id] = $this->writes[$id];
-               }
-            }
-            $Watcher = null;
-            $Ready = [];
-            if ($collectGc) {
-               $collectGc = false;
-               gc_enable();
-            }
-            if (
-               $collectAsync
-               && (
-                  $this->loop === false // @phpstan-ignore identical.alwaysFalse
-                  || $this->generation !== $wakeupGeneration // @phpstan-ignore notIdentical.alwaysFalse
-                  || $Kernel->open === false // @phpstan-ignore identical.alwaysFalse
-                  || $Kernel->pid !== $wakeupPid
-                  || $Kernel->pid !== getmypid()
-               )
-            ) {
-               if ($Kernel->open && $Kernel->pid !== getmypid()) { // @phpstan-ignore booleanAnd.leftAlwaysTrue
-                  $Kernel->guard();
-               }
-               if ($read !== []) {
-                  $DrainFirst = null;
-                  Guard::drain($read, $DrainFirst, $OnGuard);
-                  if ($DrainFirst !== null) {
-                     Guard::discard($DrainFirst, $OnGuard);
+            // @ Merge non-core persistent owners with buffered `unread_bytes > 0`
+            if ($this->revisit !== []) {
+               foreach ($this->revisit as $rid => $ownerOid) {
+                  $RevisitPackage = $this->reading[$rid] ?? null;
+                  if (
+                     is_object($RevisitPackage)
+                     && spl_object_id($RevisitPackage) === $ownerOid
+                     && isSet($this->reads[$rid])
+                     && is_resource($this->reads[$rid])
+                  ) {
+                     if (isSet($read[$rid]) === false) {
+                        // ? Bytes a timer, Fiber or sibling owner consumed since the
+                        //   revisit leave nothing to report (level semantics); a
+                        //   crypto stream stays queued, as OpenSSL may still hold some
+                        $gc = gc_enabled();
+                        if ($gc) {
+                           gc_disable();
+                        }
+                        $meta = @stream_get_meta_data($this->reads[$rid]);
+                        $buffered = $meta['unread_bytes'] > 0 || isSet($meta['crypto']);
+                        unset($meta);
+                        if ($gc) {
+                           gc_enable();
+                        }
+                        if ($buffered) {
+                           $read[$rid] = $this->reads[$rid];
+                        }
+                        else {
+                           unset($this->revisit[$rid]);
+                        }
+                     }
+                  }
+                  else {
+                     unset($this->revisit[$rid]);
                   }
                }
-               if ($write !== []) {
-                  $DrainFirst = null;
-                  Guard::drain($write, $DrainFirst, $OnGuard);
-                  if ($DrainFirst !== null) {
-                     Guard::discard($DrainFirst, $OnGuard);
+               $RevisitPackage = null;
+               if ($read === [] && $write === []) {
+                  if (
+                     ($Timers->pending !== 0 && ($Timers->monotonic <= 0 || (int) hrtime(true) >= $Timers->monotonic))
+                     || ($Fibers->timed && ($Fibers->nextDeadline <= 0.0 || microtime(true) >= $Fibers->nextDeadline))
+                  ) {
+                     $this->tick();
                   }
+
+                  continue;
                }
-               if ($Kernel->open && $Kernel->pid !== getmypid()) {
-                  $Kernel->guard();
-               }
-               if ($this->loop === false) { // @phpstan-ignore identical.alwaysFalse
-                  break;
-               }
-               continue;
             }
 
             // ! One monotonic wakeup stamp and active PID for the whole dispatch pass
@@ -2022,6 +2210,9 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                      /** @var null|Connections\Packages $Package */
                      $Package = $this->reading[$id] ?? null;
                      if ($Package !== null) {
+                        if ($this->revisit !== []) {
+                           unset($this->revisit[$id]);
+                        }
                         $Package->reading($Socket);
                         if (($this->reading[$id] ?? null) !== $Package) {
                            if ($wakeupPid !== getmypid()) {
@@ -2047,6 +2238,27 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                            break;
                         }
                         else {
+                           if ($edge) {
+                              if ($Package instanceof Drain) {
+                                 if (
+                                    $Package->drained
+                                    && isSet($hangups[$id]) === false
+                                    && isSet($this->writes[$id]) === false
+                                    && ($Fibers->awaited === 0 || isSet($Fibers->awaitingReads[$id]) === false)
+                                    && isSet($Kernel->forced[$id])
+                                 ) {
+                                    $Kernel->spare($id);
+                                    $this->exemptions++;
+                                 }
+                              }
+                              else if (is_resource($Socket) && ($this->reads[$id] ?? null) === $Socket) {
+                                 $this->revisit($id, $Socket, spl_object_id($Package));
+                                 if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
+                                    $Package = null;
+                                    break;
+                                 }
+                              }
+                           }
                            $Package = null;
                            $pidFresh = false;
                         }
@@ -2390,6 +2602,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
       $this->slicing = false;
       $this->freshPending = [];
       $this->fresh = [];
+      $this->revisit = [];
       $this->overloadNS = 0;
 
       // 3. Payload maps
@@ -2799,7 +3012,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
       else {
          $First = $this->reading[$id] ?? null;
          $Second = $this->connecting[$id] ?? null;
-         unset($this->reads[$id], $this->reading[$id], $this->connecting[$id]);
+         unset($this->reads[$id], $this->reading[$id], $this->connecting[$id], $this->revisit[$id]);
          $Queued = $this->Fibers->awaited !== 0
             ? $this->Fibers->extract($id, self::SCHEDULE_READ)
             : [];
@@ -3217,6 +3430,9 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
             /** @var null|Connections\Packages $Package */
             $Package = $this->reading[$id] ?? null;
             if ($Package !== null) {
+               if ($this->revisit !== []) {
+                  unset($this->revisit[$id]);
+               }
                $Package->reading($Socket);
                if (($this->reading[$id] ?? null) !== $Package) {
                   if ($wakeupPid !== getmypid()) {
@@ -3242,6 +3458,18 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   break;
                }
                else {
+                  if (
+                     $Kernel->edge
+                     && ($Package instanceof Drain) === false
+                     && is_resource($Socket)
+                     && ($this->reads[$id] ?? null) === $Socket
+                  ) {
+                     $this->revisit($id, $Socket, spl_object_id($Package));
+                     if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
+                        $Package = null;
+                        break;
+                     }
+                  }
                   $Package = null;
                   $pidFresh = false;
                }
@@ -3672,9 +3900,23 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
             if ($remaining > 0) {
                $this->fresh[$fid] = $remaining;
             }
+            if ($this->revisit !== []) {
+               unset($this->revisit[$fid]);
+            }
             $FreshPackage->reading($FreshSocket);
             if ($wakeupPid !== getmypid()) {
                $Kernel->guard();
+            }
+            if (
+               $Kernel->edge
+               && $this->loop // @phpstan-ignore booleanAnd.rightAlwaysTrue (reading() may stop loop)
+               && $this->generation === $wakeupGeneration // @phpstan-ignore identical.alwaysTrue
+               && ($FreshPackage instanceof Drain) === false
+               && is_resource($FreshSocket)
+               && ($this->reads[$fid] ?? null) === $FreshSocket // @phpstan-ignore nullCoalesce.offset (reading() may del())
+               && ($this->reading[$fid] ?? null) === $FreshPackage
+            ) {
+               $this->revisit($fid, $FreshSocket, spl_object_id($FreshPackage));
             }
             $FreshPackage = null;
             if ($wakeupPid !== getmypid()) {
@@ -3794,6 +4036,87 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
             else {
                throw $DrainFirst;
             }
+         }
+      }
+   }
+
+   /**
+    * Check whether a non-core persistent read owner left bytes buffered in PHP
+    * (or decrypted inside OpenSSL), queueing `$id` in `$this->revisit` so the
+    * next pass dispatches it without blocking on edge-triggered epoll.
+    *
+    * @param resource $Socket
+    */
+   private function revisit (int $id, mixed $Socket, int $ownerOid): void
+   {
+      $gc = gc_enabled();
+      if ($gc) {
+         gc_disable();
+      }
+      $meta = @stream_get_meta_data($Socket);
+      $unread = $meta['unread_bytes'];
+      $crypto = $unread === 0 && isSet($meta['crypto']);
+      unset($meta);
+      if ($gc) {
+         gc_enable();
+      }
+
+      if ($crypto) {
+         Probe::surface($Socket);
+         if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+            $this->Kernel->guard();
+         }
+         $Current = $this->reading[$id] ?? null;
+         if (
+            is_resource($Socket)
+            && ($this->reads[$id] ?? null) === $Socket
+            && is_object($Current)
+            && spl_object_id($Current) === $ownerOid
+         ) {
+            $gc = gc_enabled();
+            if ($gc) {
+               gc_disable();
+            }
+            $meta = @stream_get_meta_data($Socket);
+            $unread = $meta['unread_bytes'];
+            unset($meta);
+            if ($gc) {
+               gc_enable();
+            }
+         }
+         $Current = null;
+      }
+
+      if ($unread > 0) {
+         $this->revisit[$id] = $ownerOid;
+         $this->revisits++;
+      }
+   }
+
+   /**
+    * Log, once per worker process, when PHP 8.6's per-wait buffered-reader scan
+    * became active on an edge-triggered `Io\Poll` context.
+    */
+   private function warn (): void
+   {
+      $process = (int) getmypid();
+      if ($this->scanWarned === $process) {
+         return;
+      }
+      $this->scanWarned = $process;
+
+      try {
+         $Logger = new Logger(channel: 'WPI.Events.Poll', global: true);
+         $Logger->log(
+            warning: '@\;Io\Poll buffered-reader scan became active on an edge-triggered Epoll context (logged once per worker).@\;'
+         );
+      }
+      catch (Throwable $Throwable) {
+         Guard::discard($Throwable, $this->OnGuard);
+      }
+      finally {
+         if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+            $this->Kernel->guard();
          }
       }
    }

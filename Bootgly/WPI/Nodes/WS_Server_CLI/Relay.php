@@ -25,6 +25,7 @@ use function substr;
 use function unpack;
 
 use Bootgly\ACI\Logs\Logger;
+use Bootgly\WPI\Connections\Drain;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Nodes\WS_Server_CLI\Channels;
 
@@ -52,7 +53,7 @@ use Bootgly\WPI\Nodes\WS_Server_CLI\Channels;
  * to) and leaves it when it drains for a recycle (`detach()`), so its slot's
  * mailbox is read by the replacement.
  */
-class Relay
+class Relay implements Drain
 {
    // * Config
    public static int $maxDatagram = 65536;     // 64 KiB — envelope cap per worker hop
@@ -76,6 +77,10 @@ class Relay
     * mailbox, or longer than `$maxDatagram`.
     */
    public private(set) int $dropped = 0;
+   /**
+    * Whether the `reading()` dispatch that just ended drained the datagram mailbox.
+    */
+   public private(set) bool $drained = false;
 
 
    /**
@@ -214,9 +219,13 @@ class Relay
     */
    public function reading ($Socket): void
    {
+      $this->drained = false;
       while (true) {
          $datagram = @fread($Socket, max(1, self::$maxDatagram));
          if ($datagram === '' || $datagram === false) {
+            // ! Only an empty read proves the mailbox empty: a failed read
+            //   keeps the rearm so queued envelopes are reported again
+            $this->drained = $datagram === '';
             break;
          }
          if (strlen($datagram) < 4) {

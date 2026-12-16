@@ -40,7 +40,7 @@ use Bootgly\WPI\Interfaces\TCP_Client_CLI\Connections\Connection;
  * The wire bytes of a client connection carry its credential headers, so a
  * debug dump masks them.
  */
-class Packages implements WPI\Connections\Packages
+class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
 {
    use Redactable;
 
@@ -75,6 +75,16 @@ class Packages implements WPI\Connections\Packages
    public array $errors;
    // # Expiration
    public bool $expired;
+   /**
+    * Whether the `reading()` dispatch that just ended proved the socket drained.
+    */
+   public private(set) bool $drained = false;
+   /**
+    * Whether `Connections::connect()` proved PHP's stream read buffer is `0` on
+    * this socket. Stamped by `Connections::connect()` through a closure bound
+    * to `Connection`'s scope.
+    */
+   protected bool $unbuffered = false;
 
    public Connection $Connection;
 
@@ -327,6 +337,8 @@ class Packages implements WPI\Connections\Packages
       &$Socket, null|int $length = null, null|int|float $timeout = null
    ): bool
    {
+      $this->drained = false;
+
       // ? Reactor fast lane: an ordinary plain TCP dispatch is unsized and
       //   untimed. Adopt its one nonblocking read directly; TLS retains the
       //   generic drain because OpenSSL may hold decrypted bytes outside the
@@ -347,6 +359,9 @@ class Packages implements WPI\Connections\Packages
          $received = $buffer === false ? 0 : strlen($buffer);
          if ($buffer === '' && @feof($Socket) === false) {
             $this->expired = true;
+         }
+         if ($buffer !== false && $this->unbuffered && $received < 65535) {
+            $this->drained = true;
          }
       }
       else {

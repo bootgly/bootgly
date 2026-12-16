@@ -70,7 +70,7 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 
 
-abstract class Packages extends Server_Packages implements WPI\Connections\Packages
+abstract class Packages extends Server_Packages implements WPI\Connections\Packages, WPI\Connections\Drain
 {
    /**
     * Bytes one transport read asks for. PHP allocates them whole and keeps the
@@ -374,6 +374,18 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    //   arbitrary byte of a promised segment, so best-effort raw teardown
    //   writes (HTTP/2 GOAWAY) must not append to a truncated stream.
    public private(set) bool $truncated = false;
+   /**
+    * Whether the `reading()` dispatch that just ended proved the socket drained.
+    */
+   public private(set) bool $drained = false;
+   /**
+    * Whether `Connections::accept()` proved PHP's stream read buffer is `0` on
+    * this socket. Only unbuffered accepted plain TCP connections may claim
+    * `$drained = true` on a short read; adopted or direct test connections stay
+    * `false` and re-arm. Stamped by `Connections::admit()` through a closure
+    * bound to `Connection`'s scope.
+    */
+   protected bool $unbuffered = false;
    // # Receive carry (per-connection request reassembly)
    //   Unconsumed inbound bytes retained at the end of a receive event —
    //   an incomplete request head or frame fragment. The next event
@@ -484,6 +496,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       &$Socket, null|int $length = null, null|int $timeout = null
    ): bool
    {
+      $this->drained = false;
+
       if (self::$relievingActive) {
          $oid = spl_object_id($this);
          if (isSet(self::$relieving[$oid])) {
@@ -571,6 +585,13 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             $received = strlen($buffer);
             if ($buffer === '') {
                $this->expired = true;
+            }
+            if (
+               $this->unbuffered
+               && $this->Connection->encrypted === false
+               && $received < self::READ
+            ) {
+               $this->drained = true;
             }
          }
       }
@@ -880,6 +901,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
 
       $this->carried = false;
+      $this->drained = false;
       try {
          $extra = @fread($Socket, self::READ); // @phpstan-ignore-line
       }
@@ -887,6 +909,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $extra = false;
       }
       if ($extra === false || $extra === '') {
+         if ($extra === '' && $this->unbuffered && $this->Connection->encrypted === false) {
+            $this->drained = true;
+         }
          if ($extra === '' && $this->largeWrite) {
             return true;
          }
@@ -898,6 +923,13 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
 
       $extraLength = strlen($extra);
+      if (
+         $this->unbuffered
+         && $this->Connection->encrypted === false
+         && $extraLength < self::READ
+      ) {
+         $this->drained = true;
+      }
       $this->readCount++;
       $this->readBytes += $extraLength;
 
@@ -1036,6 +1068,10 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $this->OffsetDecoder = null;
       }
       if ($state === States::Incomplete) {
+         // ? Incomplete framing keeps the edge re-arm, so a read that stopped at
+         //   a TCP urgent mark mid-request is re-reported at once (a mark right
+         //   after a complete request still waits for the next edge: `TCP-94`)
+         $this->drained = false;
          // ? A stateful protocol/body decoder took over on Incomplete (e.g.
          //   h2c switch): drop any prior HTTP/1.1 head-read deadline/carry set.
          if ($this->Decoder !== null && $this->carryStarted !== 0) {
@@ -1172,6 +1208,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                   }
 
                   if ($decoded === States::Incomplete) {
+                     // ? Incomplete framing keeps the edge re-arm (TCP urgent mark
+                     //   mid-request; see `settle()`)
+                     $this->drained = false;
                      if ($this->Decoder !== null && $this->carryStarted !== 0) { // @phpstan-ignore booleanAnd.alwaysFalse, notIdentical.alwaysFalse
                         $this->carryStarted = 0;
                         $this->carryDeadline = 0;
@@ -1477,8 +1516,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
 
       if ($this->Connection->handshaking) {
-         // ! EVENT_WRITE is level-triggered for an ordinary TCP socket. Keep
-         //   it strictly one-shot during negotiation; read readiness remains
+         // ! EVENT_WRITE is level-triggered when read is not registered (and
+         //   re-armed on harvest when read is also registered on edge epoll).
+         //   Keep it strictly one-shot during negotiation; read readiness remains
          //   registered for the next fragmented handshake record.
          //   Cleared through reset() so the watcher and its tracking flag can
          //   never disagree (audit M5).
@@ -3727,11 +3767,20 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    private function discard ($Socket): bool
    {
+      $this->drained = false;
       try {
          $buffer = @fread($Socket, self::READ);
       }
       catch (Throwable) {
          $buffer = false;
+      }
+      if (
+         $buffer !== false
+         && $this->unbuffered
+         && $this->Connection->encrypted === false
+         && strlen($buffer) < self::READ
+      ) {
+         $this->drained = true;
       }
 
       // ? Peer EOF while owed output drains: stop reading, the drain closes

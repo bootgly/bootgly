@@ -83,6 +83,8 @@ class Connections implements WPI\Connections
    public int $read;
 
    public Packages $Packages;
+   /** @var null|Closure(Connection):void */
+   private static null|Closure $StampUnbuffered = null;
 
 
    public function __construct (null|Client &$Client = null)
@@ -159,12 +161,13 @@ class Connections implements WPI\Connections
 
       $Client->Event->del($Socket, $Client->Event::EVENT_CONNECT);
 
+      $unbuffered = false;
       try {
          // @ Set blocking
          stream_set_blocking($Socket, $this->blocking);
 
          // @ Set Buffer sizes
-         stream_set_read_buffer($Socket, 0);
+         $unbuffered = stream_set_read_buffer($Socket, 0) === 0;
          #stream_set_write_buffer($Socket, 65535);
 
          // @ Set Chunk size
@@ -298,6 +301,16 @@ class Connections implements WPI\Connections
          $deadline,
          $monotonicDeadline
       );
+      if ($unbuffered) {
+         self::$StampUnbuffered ??= Closure::bind(
+            static function (Connection $Connection): void {
+               $Connection->unbuffered = true;
+            },
+            null,
+            Connection::class
+         );
+         (self::$StampUnbuffered)($Connection);
+      }
       if ($Connection->status !== Connection::STATUS_ESTABLISHED || ($secure && $Connection->encrypted === false)) {
          // ! The peer vanished before its name could be read, or the handshake failed. Past
          //   both, the connect hook ran and closed the connection: a local outcome, never the

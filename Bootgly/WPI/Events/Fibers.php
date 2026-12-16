@@ -14,6 +14,7 @@ namespace Bootgly\WPI\Events;
 use function array_key_last;
 use function array_keys;
 use function count;
+use function ftell;
 use function gc_disable;
 use function gc_enable;
 use function gc_enabled;
@@ -45,6 +46,7 @@ use Bootgly\ACI\Events\Guard;
 use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Events\Scheduler;
 use Bootgly\ACI\Events\Timers;
+use Bootgly\ACI\Logs\Logger;
 use Bootgly\WPI\Events;
 use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Events\Fibers\State;
@@ -73,6 +75,9 @@ final class Fibers
 {
    // ! Leftover deadline-heap entries tolerated before a rebuild is worth its walk
    private const int SLACK = 64;
+   // ! Consecutive immediate unread-bytes resumes of one Fiber without consuming
+   //   any byte before falling back to normal parking and logging once
+   private const int UNREAD_SPIN_LIMIT = 16;
 
    // * Data
    private State $State;
@@ -138,6 +143,11 @@ final class Fibers
    private int $staleDeadlines = 0;
    /** @var array<int,array<int,true>> */
    private array $expiring = [];
+   // # Consecutive unconsumed unread_bytes resumes per Fiber (`[fdId, lastUnread, streak, lastPosition]`)
+   /** @var null|WeakMap<Fiber<mixed,mixed,mixed,mixed>,array{0:int,1:int,2:int,3:false|int}> */
+   private null|WeakMap $UnreadSpins = null;
+   // ! PID that already logged the one-time unread-spin warning
+   private int $spinWarned = 0;
    // # Fast O(1) occupancy markers for the host loop's hot path
    public private(set) int $parked = 0;
    public private(set) bool $queued = false;
@@ -2882,6 +2892,7 @@ final class Fibers
          $Bindings[] = $Binding;
       }
       $this->Bindings = new WeakMap;
+      $this->UnreadSpins = null;
       unset($Binding);
 
       foreach ($Bindings as $Binding) {
@@ -4394,6 +4405,7 @@ final class Fibers
       }
 
       $rolledBack = false;
+      $unread = 0;
       if ($write === false && is_resource($Socket)) {
          $meta = null;
          try {
@@ -4414,7 +4426,8 @@ final class Fibers
             throw $Throwable;
          }
 
-         if (isSet($meta['crypto']) || $meta['stream_type'] === 'user-space') {
+         $crypto = isSet($meta['crypto']);
+         if ($crypto || $meta['stream_type'] === 'user-space') {
             if ($this->State->open && $this->State->pid !== getmypid()) {
                $this->guard();
             }
@@ -4432,10 +4445,81 @@ final class Fibers
                }
                $rolledBack = true;
             }
+            else if ($crypto && is_resource($Socket)) {
+               // ! Re-read after Probe::surface(): pre-surface metadata was stale for OpenSSL
+               $meta = @stream_get_meta_data($Socket);
+            }
+         }
+
+         if ($rolledBack === false && is_resource($Socket)) {
+            $unread = $meta['unread_bytes'];
          }
       }
 
-      return $rolledBack === false;
+      if ($rolledBack) {
+         return false;
+      }
+
+      // ? Bytes already buffered in PHP (default read buffer, user-space wrapper,
+      //   or OpenSSL plaintext surfaced above) are invisible to edge-triggered epoll:
+      //   retract the I/O seat and resume on the tick queue, bounding non-consuming spins.
+      if ($unread > 0) {
+         // ! A chunked read refills PHP's buffer to the same level, so a
+         //   resume consumed bytes when the position moved OR unread dropped
+         $position = @ftell($Socket);
+         $prev = $this->UnreadSpins[$Fiber] ?? null;
+         $streak = (
+            $prev !== null
+            && $prev[0] === $id
+            && $unread >= $prev[1]
+            && $position === $prev[3]
+         )
+            ? $prev[2] + 1
+            : 1;
+         if ($streak <= self::UNREAD_SPIN_LIMIT) {
+            $this->UnreadSpins ??= new WeakMap;
+            $this->UnreadSpins[$Fiber] = [$id, $unread, $streak, $position];
+            $this->retract($Fiber, $id, Scheduler::SCHEDULE_READ, $seatIndex, $reads, $writes, $connecting, $reading, $writing);
+
+            return null;
+         }
+
+         unset($this->UnreadSpins[$Fiber]);
+         $this->warn($id, $unread);
+      }
+      else if ($this->UnreadSpins !== null && isSet($this->UnreadSpins[$Fiber])) {
+         unset($this->UnreadSpins[$Fiber]);
+      }
+
+      return true;
+   }
+
+   /**
+    * Log, once per worker process, when a Fiber re-awaited unread stream bytes
+    * past `UNREAD_SPIN_LIMIT` without consuming them.
+    */
+   private function warn (int $id, int $unread): void
+   {
+      $process = (int) getmypid();
+      if ($this->spinWarned === $process) {
+         return;
+      }
+      $this->spinWarned = $process;
+
+      try {
+         $Logger = new Logger(channel: 'WPI.Events.Fibers', global: true);
+         $Logger->log(
+            warning: "@\\;Fiber re-awaited stream #{$id} with {$unread} unread buffered bytes without consuming them; parking on I/O readiness (logged once per worker).@\\;"
+         );
+      }
+      catch (Throwable $Throwable) {
+         Guard::discard($Throwable, $this->Guard);
+      }
+      finally {
+         if ($this->State->open && $this->State->pid !== getmypid()) {
+            $this->guard();
+         }
+      }
    }
 
    /**

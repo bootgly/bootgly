@@ -41,7 +41,12 @@ final class Probe
 {
    /**
     * Move bytes OpenSSL already decrypted for one or more crypto streams into
-    * PHP's read buffer so `Io\Poll`'s level-triggered scan reports them.
+    * PHP's read buffer so the Fiber queue and non-core `Poll` owners observe
+    * them in `unread_bytes`, and level-triggered `Io\Poll` backends report
+    * them. An edge-triggered loop resumes a Fiber on them without parking
+    * only for a bounded run of consecutive awaits that consume none of them;
+    * past it the Fiber parks until new peer bytes arrive or its deadline, if
+    * any, passes.
     *
     * Absorbs `stream_select()`'s `FD_SETSIZE` warning and closed-stream
     * `ValueError`/`TypeError` chains (PHP 8.6 `PHP-4`), while allowing

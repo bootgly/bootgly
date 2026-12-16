@@ -236,6 +236,8 @@ use Bootgly\ACI\Logs\Handlers\Pipe as PipeHandler;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Observability;
 use Bootgly\ACI\Observability\Metric;
+use Bootgly\ACI\Observability\Metrics\Counter;
+use Bootgly\ACI\Observability\Metrics\Gauge;
 use Bootgly\ACI\Observability\Probes\Lag;
 use Bootgly\ACI\Observability\Probes\Transport;
 use Bootgly\ACI\Process;
@@ -1876,6 +1878,31 @@ class TCP_Server_CLI implements Servers
             $Loop->cancel($Previous->timer);
          }
          self::$Lags[$Loop] = new Lag($Observability->Metrics, $Loop);
+      }
+
+      // @ Poll readiness telemetry — observable scalars on PHP 8.6's `Io\Poll` loop
+      if ($Loop instanceof Poll) {
+         $Observability->Metrics
+            ->push(new Gauge(
+               name: 'event_loop_poll_scanning',
+               help: 'Whether PHP 8.6 Io\\Poll buffered-reader per-wait scan is active on this worker (1 = scanning, 0 = edge-clean).',
+               observe: static fn (): int => $Loop->scanning ? 1 : 0
+            ))
+            ->push(new Counter(
+               name: 'event_loop_poll_forced_rearms_total',
+               help: 'Forced same-mask modifyEvents() rearms performed by the Io\\Poll loop.',
+               observe: static fn (): int => $Loop->rearms
+            ))
+            ->push(new Counter(
+               name: 'event_loop_poll_exemptions_total',
+               help: 'Read dispatches exempted from forced rearm via the Drain contract.',
+               observe: static fn (): int => $Loop->exemptions
+            ))
+            ->push(new Counter(
+               name: 'event_loop_poll_revisits_total',
+               help: 'Non-core read dispatches queued for buffered unread bytes.',
+               observe: static fn (): int => $Loop->revisits
+            ));
       }
 
       // ! What the probes registered stays with this boot's registry

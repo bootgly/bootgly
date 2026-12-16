@@ -272,10 +272,59 @@ return new Test(
             return [$Socket, static function (): void {}];
          }, Poll::EVENT_WRITE);
          $observed = json_encode($Narrowed);
+         $expectedRead = $after === Backend::Epoll
+            ? ['Read', 'ReadHangUp', 'EdgeTriggered']
+            : ['Read'];
 
          yield assert(
-            assertion: $Narrowed['Watchers'] === 2 && $Narrowed['watched'] === ['Read'] && $Narrowed['spent'] < 0.04,
-            description: "EVENT_WRITE deleted from a socket still read narrows its watcher to Read: the writable socket does not spin the loop — observed: {$observed}"
+            assertion: $Narrowed['Watchers'] === 2 && $Narrowed['watched'] === $expectedRead && $Narrowed['spent'] < 0.04,
+            description: "EVENT_WRITE deleted from a socket still read narrows its watcher to the backend Read interest list: the writable socket does not spin the loop — observed: {$observed}"
+         );
+
+         // @ Interests pin per backend: Epoll arms Read masks (1, 3) with EdgeTriggered +
+         //   ReadHangUp while Write-only (2) stays level; non-Epoll backends keep level lists
+         $InterestsLoop = new Poll($Connections);
+         [$InterestSock] = $pair();
+         $InterestsLoop->add($InterestSock, Poll::EVENT_READ, $Live);
+         $InterestKernel = (fn () => $this->Kernel)->call($InterestsLoop);
+         $epInterests = (fn () => $this->Interests)->call($InterestKernel);
+         $names = static fn (array $Events): array => array_map(
+            static fn (Event $Event): string => $Event->name,
+            $Events
+         );
+         $epNames = [
+            1 => $names($epInterests[1] ?? []),
+            2 => $names($epInterests[2] ?? []),
+            3 => $names($epInterests[3] ?? []),
+         ];
+         $expectedInterests = $InterestsLoop->Backend === Backend::Epoll
+            ? [
+               1 => ['Read', 'ReadHangUp', 'EdgeTriggered'],
+               2 => ['Write'],
+               3 => ['Read', 'Write', 'ReadHangUp', 'EdgeTriggered'],
+            ]
+            : [
+               1 => ['Read'],
+               2 => ['Write'],
+               3 => ['Read', 'Write'],
+            ];
+         // ! Verify non-Epoll backend selection through Kernel::configure(Backend::Poll)
+         (fn () => $this->configure(Backend::Poll))->call($InterestKernel);
+         $nonEtInterests = (fn () => $this->Interests)->call($InterestKernel);
+         $nonEtNames = [
+            1 => $names($nonEtInterests[1] ?? []),
+            2 => $names($nonEtInterests[2] ?? []),
+            3 => $names($nonEtInterests[3] ?? []),
+         ];
+         $nonEtEdge = $InterestKernel->edge;
+         $InterestsLoop->destroy();
+
+         yield assert(
+            assertion: $epNames === $expectedInterests
+               && $nonEtEdge === false
+               && $nonEtNames === [1 => ['Read'], 2 => ['Write'], 3 => ['Read', 'Write']],
+            description: 'Kernel selects ET+ReadHangUp Interests on Epoll (masks 1, 3), level Write (mask 2), and level lists on non-Epoll backends — observed: '
+               . json_encode(['active' => $epNames, 'nonEt' => $nonEtNames, 'nonEtEdge' => $nonEtEdge])
          );
 
          // @ Empty-set flush inside a running loop: deleting the ONLY watched

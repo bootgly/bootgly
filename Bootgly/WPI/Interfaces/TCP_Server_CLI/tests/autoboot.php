@@ -113,5 +113,10 @@ return new Suite(
       '1.61-multi-listener-configs',
       '1.62-multi-listener-transport',
       '1.63-multi-listener-lifecycle',
+      // # 1.5.0 (OL-POLL-1): Edge-triggered epoll Drain contract, FIN+data ReadHangUp, accept backlog & TLS records
+      '1.64-edge-drained-flag',
+      '1.65-edge-fin-with-data',
+      '1.66-edge-accept-backlog',
+      '1.67-edge-tls-records',
    ]
 );

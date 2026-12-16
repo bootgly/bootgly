@@ -15,11 +15,13 @@ use Io\Poll\Context;
  * the rest inside OpenSSL with the kernel socket drained, and `Io\Poll` does
  * not ask OpenSSL. A Fiber that reads 8 KiB per await (the database-driver
  * pattern) must still get every byte without stalling until its deadline: the
- * loop moves the decrypted bytes into PHP's buffer when it admits the wait.
+ * loop surfaces decrypted bytes into PHP's buffer and resumes the Fiber from
+ * `unread_bytes` without parking on edge-triggered epoll.
  *
  * The server's own connections need no probe: they read `Packages::READ`
  * bytes per readiness with PHP's read buffer off — one read drains a whole
- * record (16 KiB at most) — which the pin below keeps true.
+ * record (16 KiB at most), keeping subsequent records kernel-visible for
+ * harvest rearm — which the pin below guards.
  */
 return new Test(
    description: 'Poll: a Fiber reading 8 KiB per await from TLS gets an 80 KiB body without stalling',

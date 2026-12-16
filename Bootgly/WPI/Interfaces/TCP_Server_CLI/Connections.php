@@ -289,6 +289,10 @@ class Connections implements WPI\Connections, Acceptor
    private int $waveRemaining = 0;
    private int $secureServed = 0;
    private bool $inConnect = false;
+   // ! Whether the last `accept()` proved `stream_set_read_buffer($Socket, 0)` succeeded
+   private bool $unbuffered = false;
+   /** @var null|Closure(Connection):void */
+   private static null|Closure $StampUnbuffered = null;
 
 
    public function __construct (Server &$Server)
@@ -1960,12 +1964,15 @@ class Connections implements WPI\Connections, Acceptor
     */
    protected function accept (bool $reported)
    {
+      $this->unbuffered = false;
       $Socket = false;
       $Target = is_resource($this->accepting) ? $this->accepting : $this->Server->Socket;
 
       try {
+         // ! Always non-blocking timeout 0 (`TCP-93`): an empty backlog never blocks
+         //   for `default_socket_timeout` even if readiness was raced or re-armed
          /** @var resource|false $Socket */
-         $Socket = @stream_socket_accept($Target, $reported ? null : 0);
+         $Socket = @stream_socket_accept($Target, 0);
          if ($Socket === false) {
             if ($reported) {
                self::$errors['connection']++;
@@ -1979,7 +1986,7 @@ class Connections implements WPI\Connections, Acceptor
 
          stream_set_blocking($Socket, false); // +15% performance
 
-         stream_set_read_buffer($Socket, 0);
+         $this->unbuffered = stream_set_read_buffer($Socket, 0) === 0;
 
          #stream_set_chunk_size($Socket, 65535);
 
@@ -2019,6 +2026,9 @@ class Connections implements WPI\Connections, Acceptor
     */
    protected function admit ($Socket): null|string
    {
+      $unbuffered = $this->unbuffered;
+      $this->unbuffered = false;
+
       // ! Resolve the kernel-owned peer identity before constructing a
       //   Connection. A reset socket can still be returned by accept() after
       //   getpeername has become unavailable; no partially initialized object
@@ -2051,6 +2061,16 @@ class Connections implements WPI\Connections, Acceptor
          @fclose($Socket);
 
          return 'accept';
+      }
+      if ($unbuffered) {
+         self::$StampUnbuffered ??= Closure::bind(
+            static function (Connection $Connection): void {
+               $Connection->unbuffered = true;
+            },
+            null,
+            Connection::class
+         );
+         (self::$StampUnbuffered)($Connection);
       }
 
       // @ Check connection

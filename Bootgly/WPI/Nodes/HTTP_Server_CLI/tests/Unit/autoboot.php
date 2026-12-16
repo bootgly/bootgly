@@ -295,5 +295,7 @@ return new Suite(
       '1.144-loading_self_contained_test_mode',
       // # 1.5.0: Delay sleeper seat on the Select reactor (Response::sleep())
       '1.145-select_delay_seat',
+      // # 1.5.0 (OL-POLL-1): Edge-triggered HTTP/1.1 >64 KiB pipeline burst & MAX_PIPELINE parity
+      '1.146-edge_pipeline_burst',
    ]
 );

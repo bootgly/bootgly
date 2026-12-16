@@ -18,6 +18,7 @@ use ReflectionObject;
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Tests\Suite;
 use Bootgly\API\Endpoints\Server\Modes;
+use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
@@ -74,6 +75,17 @@ return new Suite(
       $HTTP_Server_CLI->on(
          Events::RequestReceived,
          function ($Request, Response $Response): Response {
+            if ($Request->URI === '/edge-state') {
+               $Loop = HTTP_Server_CLI::$Event;
+               $JSON = json_encode([
+                  'poll' => $Loop instanceof Poll,
+                  'edge' => $Loop instanceof Poll ? $Loop->edge : false,
+                  'scanning' => $Loop instanceof Poll ? $Loop->scanning : false,
+               ]);
+
+               return $Response->send($JSON === false ? '{}' : $JSON);
+            }
+
             if ($Request->URI === '/h4-state') {
                $Reflection = new ReflectionObject(HTTP_Server_CLI::$Event);
                $streams = [];
@@ -166,5 +178,7 @@ return new Suite(
       // # 1.5.0: 16 streams read from one TLS write → whole responses, in
       //   stream order, also when they span more than one TLS record
       '3.2-read_batch_tls',
+      // # 1.5.0 (OL-POLL-1): h2 preface + HEADERS in TLS 1.3 Finished flight + scanning=false
+      '3.3-edge_preface_with_finished',
    ]
 );

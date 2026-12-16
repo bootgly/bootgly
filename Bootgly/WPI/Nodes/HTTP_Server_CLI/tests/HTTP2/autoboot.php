@@ -712,5 +712,7 @@ return new Suite(
       // # 1.5.0: Response::sleep() parks deferred work on the loop's timers,
       //   multiplexed across the streams of one connection
       '8.9-deferred_sleep_multiplex',
+      // # 1.5.0 (OL-POLL-1): HTTP/2 DATA upload bursts > 64 KiB under edge-triggered Poll
+      '8.10-edge_upload_burst',
    ]
 );
