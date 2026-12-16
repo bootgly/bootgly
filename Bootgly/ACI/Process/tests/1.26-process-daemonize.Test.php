@@ -129,25 +129,47 @@ return new Test(
             'fdsAfterGC' => $fdsAfterGC,
             'probe' => (string) @file_get_contents("{$dir}/echo-probe.txt"),
          ]);
-         file_put_contents($reportFile, (string) $payload);
+         // ! Published whole: the report's name never holds a half-written document
+         file_put_contents("{$reportFile}.tmp", (string) $payload);
+         rename("{$reportFile}.tmp", $reportFile);
          usleep(500_000);
          exit(0);
       }
 
       $aliveAfterReady = Process::check($daemonPID);
-      // Wait briefly for daemon to write its post-GC report
-      $waitUntil = hrtime(true) + 2_000_000_000;
-      while (is_file($reportFile) === false && hrtime(true) < $waitUntil) {
-         usleep(10_000);
-      }
-      @posix_kill($daemonPID, SIGKILL);
-      pcntl_waitpid($daemonPID, $status);
+      // @@ Wait for the daemon's post-GC report until it decodes — its file existing is
+      //    not enough — or until the daemon is gone without one
+      $raw = '';
+      $report = null;
+      $reaped = false;
+      $waiting = hrtime(true);
+      $waitUntil = $waiting + 2_000_000_000;
+      do {
+         // ! Reaped before the read: a report renamed in before the exit is still seen
+         $reaped = pcntl_waitpid($daemonPID, $status, WNOHANG) === $daemonPID;
+         $raw = (string) @file_get_contents($reportFile);
+         $report = json_decode($raw, true);
+         if (is_array($report) || $reaped) {
+            break;
+         }
 
-      $report = json_decode((string) @file_get_contents($reportFile), true);
+         usleep(10_000);
+      } while (hrtime(true) < $waitUntil);
+      $waited = (int) ((hrtime(true) - $waiting) / 1_000_000);
+      // ? Still running: stopped only now (a reaped PID may already name another process)
+      if ($reaped === false) {
+         @posix_kill($daemonPID, SIGKILL);
+         pcntl_waitpid($daemonPID, $status);
+      }
+
       $realDir = realpath($dir);
       $devNull3 = ['/dev/null', '/dev/null', '/dev/null'];
+      $excerpt = var_export(substr($raw, 0, 300), true);
 
-      yield new Assertion(description: 'daemonize() + announce() enforces guards, redirects FDs 0-2 onto /dev/null across GC and confirms readiness')
+      yield new Assertion(
+         description: 'daemonize() + announce() enforces guards, redirects FDs 0-2 onto /dev/null across GC and confirms readiness',
+         fallback: "The daemon's report as read after {$waited} ms: {$excerpt}"
+      )
          ->expect([
             'invalidTimeout' => $invalidTimeout,
             'overHorizon' => $overHorizon,
