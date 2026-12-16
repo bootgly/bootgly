@@ -14,6 +14,7 @@ use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 
 
 /**
@@ -30,8 +31,9 @@ return new Test(
    skip: function_exists('pcntl_fork') === false || function_exists('posix_kill') === false,
    test: new Assertions(Case: function (): Generator {
       $Process = new Process('SignalsSendTest', (string) getmypid());
-      $marks = BOOTGLY_STORAGE_DIR . 'signals-send-' . getmypid();
-      @mkdir($marks, 0700);
+      // ! Outside the checkout: a directory the suites leave in storage/ changes
+      //   its source state while other suites run (a benchmark rejects its round)
+      $marks = Temporaries::reserve('signals-send');
 
       // @ Two children that note every SIGUSR1 they receive
       $Process->fork(2, static function (Process $Worker, int $index) use ($marks): void {
