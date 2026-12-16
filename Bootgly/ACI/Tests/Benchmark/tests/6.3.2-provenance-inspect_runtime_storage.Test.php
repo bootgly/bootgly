@@ -30,7 +30,8 @@ exec('git --version 2>/dev/null', $version, $available);
  * the round when it moved. A server writing its metrics snapshots into
  * `storage/observability/` beside a sweep — a suite doing so beside another in a
  * parallel run — made every boundary capture after it differ: the snapshots
- * were not ignored, so they counted as untracked source.
+ * were not ignored, so they counted as untracked source. So did the dot-less
+ * markers specs leave at the storage root, until the whole storage was ignored.
  */
 return new Test(
    description: 'It should keep the source identity of a checkout while the framework writes its runtime storage',
@@ -61,6 +62,9 @@ return new Test(
          'storage/pids/HTTP_Server_CLI.8080.json',
          'storage/pids/HTTP_Server_CLI.8080.lock',
          'storage/logs/server.log',
+         // # Dot-less markers at the storage root: a file and a directory's file
+         'storage/tcp-revive-backoff-8080',
+         'storage/console-arm-1001-123456789/armed',
       ];
       foreach ($files as $file) {
          @mkdir(dirname("{$directory}/{$file}"), 0o700, true);
