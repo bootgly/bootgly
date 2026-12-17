@@ -88,6 +88,7 @@ class DatabaseConfig
          'password' => 'Password',
          'timeout' => 'Timeout',
          'statements' => 'Statements',
+         'datetime' => 'DateTime',
       ] as $key => $name) {
          $value = $this->resolve($Connection, $name);
 

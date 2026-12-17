@@ -16,8 +16,10 @@ use BackedEnum;
 use InvalidArgumentException;
 use Stringable;
 
+use Bootgly\ADI\Databases\SQL\Builder\Dialect as QueryDialect;
 use Bootgly\ADI\Databases\SQL\Builder\Expression;
 use Bootgly\ADI\Databases\SQL\Builder\Query;
+use Bootgly\ADI\Databases\SQL\Config;
 use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\Capabilities;
 use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\Types;
 use Bootgly\ADI\Databases\SQL\Schema\Blueprint;
@@ -34,7 +36,11 @@ use Bootgly\ADI\Databases\SQL\Schema\Dialect;
 class MySQL extends Dialect
 {
    // * Config
-   // ...
+   /**
+    * Compile portable `Types::Timestamp` columns as `DATETIME` instead of
+    * `TIMESTAMP` (`Types::Timestamptz` keeps `TIMESTAMP`).
+    */
+   public private(set) bool $datetime;
 
    // * Data
    // ...
@@ -42,6 +48,17 @@ class MySQL extends Dialect
    // * Metadata
    // ...
 
+
+   /**
+    * Create a MySQL DDL dialect compiler.
+    */
+   public function __construct (QueryDialect $Dialect, bool $datetime = Config::DEFAULT_DATETIME)
+   {
+      parent::__construct($Dialect);
+
+      // * Config
+      $this->datetime = $datetime;
+   }
 
    /**
     * Check if MySQL supports one schema feature capability.
@@ -458,7 +475,7 @@ class MySQL extends Dialect
          Types::String => "VARCHAR({$Column->length})",
          Types::Text => 'LONGTEXT',
          Types::Time => 'TIME',
-         Types::Timestamp => 'TIMESTAMP',
+         Types::Timestamp => $this->datetime ? 'DATETIME' : 'TIMESTAMP',
          Types::Timestamptz => 'TIMESTAMP',
          Types::Uuid => 'CHAR(36)',
       };

@@ -28,5 +28,7 @@ return new Suite(
       '10.10-schema_timestamptz',
       '10.11-schema_identity_resync',
       '10.12-schema_mysql_inline_reference',
+      '10.13-schema_mysql_datetime',
+      '10.14-schema_mysql_datetime_live',
    ]
 );

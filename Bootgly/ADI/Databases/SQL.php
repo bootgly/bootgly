@@ -185,7 +185,7 @@ class SQL extends Database implements Awaiting, Querying
    public function structure (): Schema
    {
       if ($this->Schema === null) {
-         $this->Schema = new Schema($this->Dialect);
+         $this->Schema = new Schema($this->Dialect, $this->SQLConfig);
       }
 
       return $this->Schema;

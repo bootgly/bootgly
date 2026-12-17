@@ -18,6 +18,7 @@ use Stringable;
 use Bootgly\ADI\Databases\SQL\Builder\Dialect as QueryDialect;
 use Bootgly\ADI\Databases\SQL\Builder\Dialects\PostgreSQL as SQLPostgreSQL;
 use Bootgly\ADI\Databases\SQL\Builder\Query;
+use Bootgly\ADI\Databases\SQL\Config;
 use Bootgly\ADI\Databases\SQL\Schema\Blueprint;
 use Bootgly\ADI\Databases\SQL\Schema\Dialect as SchemaDialect;
 use Bootgly\ADI\Databases\SQL\Schema\Dialects;
@@ -39,7 +40,14 @@ class Schema implements Migrating
    private static null|Dialects $Dialects = null;
 
 
-   public function __construct (null|QueryDialect|SchemaDialect $Dialect = null)
+   /**
+    * Create a SQL schema builder.
+    *
+    * When `$Dialect` is already a schema dialect it is used as given; when it
+    * is `null` or a query builder dialect, `$Config` supplies dialect options
+    * such as MySQL's `datetime` setting.
+    */
+   public function __construct (null|QueryDialect|SchemaDialect $Dialect = null, null|Config $Config = null)
    {
       // * Config
       if ($Dialect instanceof SchemaDialect) {
@@ -51,7 +59,7 @@ class Schema implements Migrating
       $Dialect ??= new SQLPostgreSQL;
 
       self::$Dialects ??= new Dialects;
-      $this->Dialect = self::$Dialects->fetch($Dialect);
+      $this->Dialect = self::$Dialects->fetch($Dialect, $Config);
    }
 
    /**

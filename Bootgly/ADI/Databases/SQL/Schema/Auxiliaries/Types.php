@@ -27,6 +27,7 @@ enum Types
    case String;
    case Text;
    case Time;
+   /** Zoneless timestamp (PostgreSQL `TIMESTAMP`; MySQL `TIMESTAMP` by default, or `DATETIME` when `datetime` is enabled; SQLite `TEXT`). */
    case Timestamp;
    /** Timestamp with time zone (PostgreSQL `TIMESTAMPTZ`; MySQL `TIMESTAMP`, stored as UTC; SQLite `TEXT`). */
    case Timestamptz;

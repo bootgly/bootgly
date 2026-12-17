@@ -25,7 +25,7 @@ return new Config(scope: 'database')
          ->up()
       ->up();
 ```
-- **MySQL:** a `->MySQL` block with `->Driver` (`'mysql'`), `->Host`, `->Port` (3306, `cast: Types::Integer`), `->Database`, `->Username`, `->Password` bound to `DB_HOST DB_PORT DB_NAME DB_USER DB_PASS`, and `Default` `'mysql'`. **PostgreSQL:** same keys in a `->PostgreSQL` block, driver `'pgsql'`, port 5432.
+- **MySQL:** a `->MySQL` block with `->Driver` (`'mysql'`), `->Host`, `->Port` (3306, `cast: Types::Integer`), `->Database`, `->Username`, `->Password` bound to `DB_HOST DB_PORT DB_NAME DB_USER DB_PASS`, and `Default` `'mysql'`. Add `->DateTime->bind(key: 'DB_DATETIME', default: true, cast: Types::Boolean)` when MySQL `Types::Timestamp` columns need dates outside 1970–2038 (compiles them to `DATETIME`; `Types::Timestamptz` stays `TIMESTAMP`). **PostgreSQL:** same keys in a `->PostgreSQL` block, driver `'pgsql'`, port 5432.
 - `Default` must name a declared block, or the config throws `…missing the selected connection scope…`. TLS goes in
   the block: `->Secure->Mode->bind(key: 'DB_SSLMODE', default: 'prefer')->up()` (a local Docker MySQL on kits ≤ 1.0.2
   needs `'disable'`; see the Shop cookbook). A PostgreSQL server or PgBouncer without TLS that asks for a
