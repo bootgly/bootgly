@@ -301,5 +301,7 @@ return new Suite(
       '1.147-deferred_snapshot_head_refcount',
       // # 1.5.0 (OL-DEFER-2): the deferral Fiber pool follows the wave, bounded and trimmed
       '1.148-deferred_fiber_pool_wave',
+      // # 1.5.0: Auto-TLS ready() and supervise() route state republishes through guarded publish()
+      '1.149-autotls-state-refusal',
    ]
 );

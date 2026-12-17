@@ -1644,7 +1644,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          // Publish the replacement immediately rather than leaving stale
          // topology until the 15-second watchdog tick.
          if ($this->Process->State->check()) {
-            $this->Process->State->save($this->describe());
+            $this->publish();
          }
       }
 
@@ -2870,7 +2870,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          // Refresh the exported local helper PID/readiness after watchdog
          // recovery. The initial state is saved later by start().
          if ($this->Process->State->check()) {
-            $this->Process->State->save($this->describe());
+            $this->publish();
          }
 
          // @ Manifest watch — generation identity, not a reusable pathname,

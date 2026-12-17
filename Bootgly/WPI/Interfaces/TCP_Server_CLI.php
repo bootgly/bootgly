@@ -2587,14 +2587,16 @@ class TCP_Server_CLI implements Servers
    }
    /**
     * Publish the process state from a supervision turn (`revive()`,
-    * `heed()`). A save that fails — the master out of descriptors, a full
-    * disk, a refused state directory — never ends the master and every
-    * serving worker: it is reported once and retried on each turn
-    * (`heed()`) until it lands. Meanwhile the persisted state lags behind;
-    * its readers prove each PID against the master before they signal it
-    * (`States::locate()`), so a stale worker PID is never signalled.
+    * `heed()`, `pause()`, `resume()`, and node overrides such as Auto-TLS
+    * `ready()` / `supervise()`). A save that fails — the master out of
+    * descriptors, a full disk, a refused state directory — never ends the
+    * master and every serving worker: it is reported once and retried on
+    * each turn (`heed()`) until it lands. Meanwhile the persisted state
+    * lags behind; its readers prove each PID against the master before
+    * they signal it (`States::locate()`), so a stale worker PID is never
+    * signalled.
     */
-   private function publish (): void
+   protected function publish (): void
    {
       try {
          $this->Process->State->save($this->describe());
@@ -4595,7 +4597,7 @@ class TCP_Server_CLI implements Servers
          // @ Republish the state so `project show` stops reporting the pause.
          //   `check()` keeps a shutdown race from resurrecting a tombstone.
          if ($this->Process->State->check()) {
-            $this->Process->State->save($this->describe());
+            $this->publish();
          }
       }
 
@@ -4650,7 +4652,7 @@ class TCP_Server_CLI implements Servers
          // @ Republish the state so `project show` reports the pause.
          //   `check()` keeps a shutdown race from resurrecting a tombstone.
          if ($this->Process->State->check()) {
-            $this->Process->State->save($this->describe());
+            $this->publish();
          }
       }
 

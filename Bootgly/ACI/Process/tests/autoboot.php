@@ -46,5 +46,7 @@ return new Suite(
       '1.25-process-demote',
       '1.26-process-daemonize',
       '1.27-supervisor-lifecycle',
+      // # 1.5.0: state save cleans up temporary files on rename refusal, rolls back partial in-place rewrites, and guards check() if rollback fails
+      '1.28-state-save-resilience',
    ]
 );

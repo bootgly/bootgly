@@ -30,6 +30,7 @@ use function flock;
 use function fopen;
 use function fstat;
 use function fsync;
+use function ftell;
 use function ftruncate;
 use function function_exists;
 use function fwrite;
@@ -44,6 +45,8 @@ use function json_encode;
 use function lchgrp;
 use function lchown;
 use function lstat;
+use function max;
+use function min;
 use function mkdir;
 use function opendir;
 use function posix_geteuid;
@@ -66,6 +69,7 @@ use function time;
 use function umask;
 use function unlink;
 use RuntimeException;
+use Throwable;
 use WeakReference;
 
 
@@ -96,6 +100,8 @@ class State
    private bool $locked = false;
    /** PID that acquired or adopted the local lock descriptor. */
    private null|int $ownerPID = null;
+   /** Whether an in-place `rewrite()` dirtied the state file and its rollback also failed. */
+   private bool $torn = false;
    /**
     * The instance locks this process acquired or adopted, by lock file: the
     * State holding each one. A forked child inherits the map, never the
@@ -177,6 +183,7 @@ class State
       $this->pidLockFile = "{$this->pidsDir}$id.lock";
       $this->commandFile = "{$this->pidsDir}$id.command";
       $this->tapFile     = "{$this->pidsDir}$id.logs.sock";
+      $this->torn        = false;
    }
 
    /**
@@ -195,6 +202,7 @@ class State
          if ($this->lockHandle === null) {
             $this->locked = false;
             $this->ownerPID = null;
+            $this->torn = false;
             return true;
          }
          // ! A worker inherits the master's open-file-description. It may
@@ -208,6 +216,7 @@ class State
          $this->lockHandle = null;
          $this->locked = false;
          $this->ownerPID = null;
+         $this->torn = false;
          // ? The claim goes with this descriptor
          if ((self::$holders[$file] ?? null)?->get() === $this) {
             unset(self::$holders[$file]);
@@ -258,6 +267,9 @@ class State
       // shared/read lock must never be promoted into serving authority.
       $this->locked = $locked && ($flag & LOCK_EX) === LOCK_EX;
       $this->ownerPID = $locked ? $currentPID : null;
+      if ($locked) {
+         $this->torn = false;
+      }
       // @ Claim the instance lock for this process
       if ($this->locked) {
          self::$holders[$file] = WeakReference::create($this);
@@ -288,6 +300,7 @@ class State
       }
       $this->locked = false;
       $this->ownerPID = null;
+      $this->torn = false;
    }
 
    /**
@@ -341,6 +354,7 @@ class State
       $this->lockHandle = $Handle;
       $this->locked = true;
       $this->ownerPID = posix_getpid();
+      $this->torn = false;
       self::$holders[$this->pidLockFile] = WeakReference::create($this);
 
       return true;
@@ -357,10 +371,10 @@ class State
    {
       $JSON = json_encode($data);
       if ($JSON === false || is_link($this->pidFile)) {
-         throw new RuntimeException('Can not save process state to ' . $this->pidFile);
+         throw new RuntimeException("Can not save process state to {$this->pidFile}");
       }
 
-      $temporary = $this->pidFile . '.' . bin2hex(random_bytes(8)) . '.tmp';
+      $temporary = "{$this->pidFile}." . bin2hex(random_bytes(8)) . '.tmp';
       $previousMask = umask(0022);
       try {
          $Handle = @fopen($temporary, 'x+b');
@@ -369,41 +383,52 @@ class State
          umask($previousMask);
       }
       if ($Handle === false) {
-         if ($this->rewrite($this->pidFile, $JSON)) {
+         if ($this->rewrite($this->pidFile, $JSON, track: true)) {
             return;
          }
-         throw new RuntimeException('Can not safely update process state at ' . $this->pidFile);
+         throw new RuntimeException("Can not safely update process state at {$this->pidFile}");
       }
 
       $written = false;
+      $renamed = false;
       try {
-         $length = strlen($JSON);
-         $offset = 0;
-         while ($offset < $length) {
-            $bytes = fwrite($Handle, substr($JSON, $offset));
-            if ($bytes === false || $bytes === 0) {
-               break;
+         try {
+            $length = strlen($JSON);
+            $offset = 0;
+            while ($offset < $length) {
+               $bytes = @fwrite($Handle, substr($JSON, $offset));
+               if ($bytes === false || $bytes === 0) {
+                  break;
+               }
+               $offset += $bytes;
             }
-            $offset += $bytes;
+            $written = $offset === $length
+               && @fflush($Handle)
+               && (!function_exists('fsync') || @fsync($Handle));
          }
-         $written = $offset === $length
-            && fflush($Handle)
-            && (!function_exists('fsync') || fsync($Handle));
+         finally {
+            fclose($Handle);
+         }
+
+         if ($written) {
+            $renamed = @rename($temporary, $this->pidFile);
+         }
       }
       finally {
-         fclose($Handle);
-         if ($written === false) {
+         if ($renamed === false) {
             @unlink($temporary);
          }
       }
 
-      if ($written === false || rename($temporary, $this->pidFile) === false) {
-         @unlink($temporary);
-         if ($written && $this->rewrite($this->pidFile, $JSON)) {
-            return;
-         }
-         throw new RuntimeException('Can not commit process state to ' . $this->pidFile);
+      if ($renamed) {
+         $this->torn = false;
+         return;
       }
+
+      if ($written && $this->rewrite($this->pidFile, $JSON, track: true)) {
+         return;
+      }
+      throw new RuntimeException("Can not commit process state to {$this->pidFile}");
    }
 
    /**
@@ -473,7 +498,15 @@ class State
       //   protected, storage-admin-owned `pids/` directory. Empty/invalid
       //   content is the tombstone, so pathname existence alone must never
       //   advertise a live process.
-      return $this->read() !== null;
+      if ($this->read() !== null) {
+         return true;
+      }
+
+      // ? A torn in-place rewrite whose rollback also failed left partial
+      //   bytes on disk rather than a tombstone from `clean()`: while this
+      //   process still holds the instance lock, keep `check()` true so
+      //   guarded republishes retry until a save lands.
+      return $this->torn && $this->held;
    }
 
    /**
@@ -914,6 +947,8 @@ class State
          return false;
       }
 
+      $this->torn = false;
+
       $command = $this->tombstone($this->commandFile);
       $PID = $this->tombstone($this->pidFile);
       $unlocked = $this->lock(LOCK_UN);
@@ -1151,8 +1186,21 @@ class State
          && $after['ino'] === $opened['ino'];
    }
 
-   /** Rewrite an existing state inode when its directory is not writable. */
-   private function rewrite (string $file, string $contents): bool
+   /**
+    * Rewrite an existing state inode in place when its directory is not writable.
+    *
+    * Tombstones (`$contents === ''`) truncate directly without reading prior
+    * bytes or attempting rollback. Non-empty writes never pre-truncate: they
+    * snapshot up to 64 KiB under the exclusive lock, overwrite from offset 0,
+    * and truncate to the new length only after the full payload is written. A
+    * failed write rolls back only the overwritten prefix (and shrinks back only
+    * if the file grew), so the untouched tail stays intact even under
+    * `RLIMIT_FSIZE`. When `$track` is true, rollback fails on a non-empty prior
+    * document and this process holds the lock, `$this->torn` is set so
+    * `check()` on the lock holder does not confuse a torn save with a tombstone
+    * from `clean()`.
+    */
+   private function rewrite (string $file, string $contents, bool $track = false): bool
    {
       $Handle = $this->open($file);
       if ($Handle === null || flock($Handle, LOCK_EX) === false) {
@@ -1161,26 +1209,140 @@ class State
       }
 
       $written = false;
+      $previous = null;
+      $dirty = 0;
+      $truncated = false;
+      $attempted = false;
+      $length = strlen($contents);
       try {
-         if (ftruncate($Handle, 0) === false || rewind($Handle) === false) {
+         // ? Tombstone (`clean()`): truncate directly without reading prior
+         //   bytes or attempting rollback if flush/sync fails.
+         if ($contents === '') {
+            $written = @ftruncate($Handle, 0)
+               && @fflush($Handle)
+               && (!function_exists('fsync') || @fsync($Handle));
+            if ($written && $track) {
+               $this->torn = false;
+            }
+
+            return $written;
+         }
+
+         // @ Read the existing bytes (capped to `read()`'s 64 KiB limit) before
+         //   touching offset 0 so a short write can roll back the overwritten prefix.
+         if (@rewind($Handle) === false) {
             return false;
          }
-         $length = strlen($contents);
+         $existing = @stream_get_contents($Handle, 65537);
+         if ($existing === false) {
+            return false;
+         }
+         $previous = strlen($existing) <= 65536 ? $existing : null;
+
+         if (@rewind($Handle) === false) {
+            return false;
+         }
+
          $offset = 0;
          while ($offset < $length) {
-            $bytes = fwrite($Handle, substr($contents, $offset));
+            $attempted = true;
+            $bytes = @fwrite($Handle, substr($contents, $offset));
             if ($bytes === false || $bytes === 0) {
                break;
             }
             $offset += $bytes;
+            $dirty = $offset;
          }
-         $written = $offset === $length
-            && fflush($Handle)
-            && (!function_exists('fsync') || fsync($Handle));
+
+         // @ Truncate only after the full payload is written and flushed
+         if ($offset === $length && @fflush($Handle)) {
+            $sized = @ftruncate($Handle, $length);
+            $truncated = $sized && ($previous === null || $length < strlen($previous));
+            $written = $sized
+               && @fflush($Handle)
+               && (!function_exists('fsync') || @fsync($Handle));
+         }
       }
       finally {
-         flock($Handle, LOCK_UN);
-         fclose($Handle);
+         try {
+            // ! Measure how far the stream actually advanced in case a failing or
+            //   throwing fwrite() moved the kernel offset before aborting.
+            if ($written === false && $attempted) {
+               try {
+                  $position = @ftell($Handle);
+                  if ($position === false) {
+                     $dirty = max($dirty, $length);
+                  }
+                  else if ($position > $dirty) {
+                     $dirty = $position;
+                  }
+               }
+               catch (Throwable) {
+                  $dirty = max($dirty, $length);
+               }
+            }
+
+            // @ Surgical rollback on an incomplete or un-synced write: restore
+            //   only the overwritten prefix so bytes past $dirty stay untouched
+            //   (survives RLIMIT_FSIZE), unless a shrink already removed the tail.
+            if ($written === false && $previous !== null && ($dirty > 0 || $truncated)) {
+               $previousLength = strlen($previous);
+               $restoreLength = $truncated ? $previousLength : min($dirty, $previousLength);
+               $restored = false;
+               try {
+                  $restored = @rewind($Handle);
+
+                  if ($restored && $restoreLength > 0) {
+                     $restore = substr($previous, 0, $restoreLength);
+                     $restoredOffset = 0;
+                     while ($restoredOffset < $restoreLength) {
+                        $bytes = @fwrite($Handle, substr($restore, $restoredOffset));
+                        if ($bytes === false || $bytes === 0) {
+                           break;
+                        }
+                        $restoredOffset += $bytes;
+                     }
+                     $restored = $restoredOffset === $restoreLength;
+                  }
+
+                  // ? Shrink back only if the failed write grew the file past its
+                  //   previous length — never call ftruncate($previousLength) when
+                  //   the tail is still intact (ftruncate past RLIMIT_FSIZE fails).
+                  if ($restored) {
+                     $restored = @fflush($Handle);
+                     if ($restored) {
+                        $stat = @fstat($Handle);
+                        if (is_array($stat) === false) {
+                           $restored = false;
+                        }
+                        else if ((int) $stat['size'] > $previousLength) {
+                           $restored = @ftruncate($Handle, $previousLength);
+                        }
+                     }
+                  }
+
+                  if ($restored) {
+                     $restored = @fflush($Handle)
+                        && (!function_exists('fsync') || @fsync($Handle));
+                  }
+               }
+               catch (Throwable) {
+                  $restored = false;
+               }
+
+               if ($restored === false && $track && $this->held && $previousLength > 0) {
+                  $this->torn = true;
+               }
+            }
+         }
+         finally {
+            flock($Handle, LOCK_UN);
+            fclose($Handle);
+         }
+      }
+
+      if ($written && $track) {
+         $this->torn = false;
       }
 
       return $written;

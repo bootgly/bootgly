@@ -83,5 +83,7 @@ return new Suite(
       '1.31-collectors',
       // # 1.4.x: a second boot in one process re-arms the probes on its own loop
       '1.32-collectors-reboot',
+      // # 1.5.0: UDP master outlives refused state saves in revive/pause/resume and retries across all 4 master loops
+      '1.33-revive-state-refusal',
    ]
 );
