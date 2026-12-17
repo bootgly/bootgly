@@ -63,6 +63,16 @@ else if ($APCu === '1') {
    }
 }
 
+// ? Io\Poll: PHP 8.6+ cells must expose the native Io\Poll extension so Poll
+//   suites never silently fall back to Select or skip (TEST-89)
+$requirePoll = (string) getenv('BOOTGLY_REQUIRE_IO_POLL');
+if (in_array($requirePoll, ['', '0', '1'], true) === false) {
+   $failures[] = "BOOTGLY_REQUIRE_IO_POLL is '{$requirePoll}', not 0 or 1";
+}
+else if (($requirePoll === '1' || PHP_VERSION_ID >= 80600 || ($claimed !== '' && version_compare($claimed, '8.6', '>='))) && class_exists('Io\\Poll\\Context') === false) {
+   $failures[] = 'Io\\Poll\\Context is unavailable on a cell that requires Io\\Poll (PHP 8.6+ / BOOTGLY_REQUIRE_IO_POLL=1)';
+}
+
 // ? php.ini parity with setup-php `ini-file: development` + `disable_functions=""`
 if (error_reporting() !== E_ALL) {
    $failures[] = 'error_reporting is not E_ALL';

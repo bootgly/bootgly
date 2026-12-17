@@ -21,6 +21,7 @@ use function is_file;
 use function is_link;
 use function is_string;
 use function realpath;
+use function str_contains;
 use function strcspn;
 use function strtolower;
 use function substr;
@@ -95,12 +96,13 @@ class MIME extends Condition
 
       // ! The declared `type` is a client hint: only the received bytes count
       $path = $value['tmp_name'] ?? null;
-      if (is_string($path) === false) {
+      if (is_string($path) === false || str_contains($path, "\0")) {
          return false;
       }
 
-      // ? Only a regular file the server wrote — checked before `realpath()`,
-      //   which throws on a NUL byte
+      // ? Only a regular file the server wrote — checked before `realpath()`
+      //   (and after the NUL guard above, since `is_link()`/`is_file()` throw
+      //   `ValueError` on NUL bytes on PHP 8.6+)
       $directory = realpath(BOOTGLY_UPLOADS_DIR);
       if ($directory === false || is_link($path) || is_file($path) === false) {
          return false;

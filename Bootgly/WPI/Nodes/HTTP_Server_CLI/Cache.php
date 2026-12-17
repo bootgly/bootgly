@@ -96,8 +96,8 @@ class Cache
     *
     * Public: the encoder's hot path reads `Cache::$entries !== []` directly
     * (a method frame there would tax every request of every server). Treat as
-    * read-only — mutate only through store()/flush(). (PHP 8.4 does not allow
-    * asymmetric visibility on static properties.)
+    * read-only — mutate only through store()/flush(). (Kept publicly writable
+    * until 2.0 for 1.x SemVer compatibility.)
     *
     * @var array<array-key,array{0:string,1:int,2:int,3:int}>
     */
@@ -567,8 +567,8 @@ class Cache
       $wireSize = strlen($wire);
 
       // ! Reconcile before every mutation. Cache misses/stores are outside the
-      //   hit hot path, and this preserves exact accounting even though PHP 8.4
-      //   requires the encoder-visible static entries map to remain mutable.
+      //   hit hot path, and this preserves exact accounting while the
+      //   encoder-visible static entries map remains publicly mutable until 2.0.
       self::synchronize();
 
       // ?

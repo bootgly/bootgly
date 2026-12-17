@@ -36,9 +36,9 @@ concurrency:
 
 jobs:
   # One leg per supported PHP minor, each on its own runtime. @/phpstan.neon
-  # pins phpVersion to the floor (80400), so a local run on any PHP matches
+  # pins phpVersion to the floor (80500), so a local run on any PHP matches
   # the required leg. Each leg re-pins it to its own target, because a
-  # {min: 80400, max: 80599} range does not report the newer minor's
+  # {min: 80500, max: 80699} range does not report the newer minor's
   # deprecations.
   phpstan:
     name: phpstan (php ${{ matrix.php }}${{ matrix.experimental && ', experimental' || '' }})
@@ -50,11 +50,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - php: '8.4'
-            target: 80400
-            experimental: false
           - php: '8.5'
             target: 80500
+            experimental: false
+          - php: '8.6'
+            target: 80600
             experimental: false
 
     steps:

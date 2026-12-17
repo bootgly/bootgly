@@ -50,10 +50,10 @@ final class Buffers
 {
    /**
     * The slots PHP's variable parser (`parse_str()`) starts each nested
-    * array with: one since PHP 8.4.27 and 8.5.12 (`array_init_singleton()`),
-    * the 8-slot minimum before.
+    * array with: one since PHP 8.5.12 (`array_init_singleton()`), the
+    * 8-slot minimum before.
     */
-   public const int NESTED = PHP_VERSION_ID >= 80512 || (PHP_VERSION_ID >= 80427 && PHP_VERSION_ID < 80500) ? 1 : 8;
+   public const int NESTED = PHP_VERSION_ID >= 80512 ? 1 : 8;
    /** Zend MM small-allocation bin sizes, in bytes. */
    private const array BINS = [
       8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256,

@@ -70,7 +70,7 @@ jobs:
       - name: Set up PHP for canonical source provenance
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.4'
+          php-version: '8.5'
           coverage: none
 
       - name: Resolve source provenance

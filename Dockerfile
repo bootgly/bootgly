@@ -2,7 +2,7 @@
 # ============================================================================
 # Bootgly PHP Framework — multi-stage image
 #
-#   base      → PHP 8.4 + required/recommended extensions + opcache/JIT tuning
+#   base      → PHP 8.5 + required/recommended extensions + opcache/JIT tuning
 #   framework → base + the framework source.
 #
 # This is the FRAMEWORK image: the ingredient, not the product. It is what the
@@ -20,7 +20,7 @@
 #     -f Dockerfile --target framework -t bootgly:framework .
 # ============================================================================
 
-ARG PHP_IMAGE=php:8.4-cli-bookworm
+ARG PHP_IMAGE=php:8.5-cli-bookworm
 ARG BOOTGLY_VERSION=1.5.0-alpha.11
 ARG BOOTGLY_FRAMEWORK_SHA=unknown
 ARG BOOTGLY_FRAMEWORK_DIRTY=unknown
@@ -34,12 +34,12 @@ ARG BOOTGLY_FRAMEWORK_UNTRACKED_MANIFEST_SHA256=unknown
 FROM ${PHP_IMAGE} AS base
 
 # ! Install Git, build + enable native extensions, then drop build-only libs.
-#   Bundled & enabled already in the official image: openssl, posix, readline.
+#   Bundled & enabled already in the official image: opcache, openssl, posix, readline.
 #   libonig-dev is needed to build mbstring; its runtime lib (libonig5) is kept.
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends git libonig-dev; \
-    docker-php-ext-install -j"$(nproc)" pcntl sockets shmop sysvshm sysvsem opcache mbstring; \
+    docker-php-ext-install -j"$(nproc)" pcntl sockets shmop sysvshm sysvsem mbstring; \
     apt-get purge -y libonig-dev; \
     rm -rf /var/lib/apt/lists/*
 

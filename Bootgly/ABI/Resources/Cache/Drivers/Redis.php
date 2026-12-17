@@ -52,7 +52,7 @@ use Bootgly\ABI\Resources\Cache\Driver;
  * Blocking Redis cache driver.
  *
  * Native by default: a blocking socket speaking RESP via the shared
- * ABI\Data\RESP codec — zero dependencies, works on any PHP 8.4 install. When
+ * ABI\Data\RESP codec — zero dependencies, works on any PHP 8.5+ install. When
  * ext-redis is loaded it is used as a faster C-path transport behind the same
  * command() interface (via Redis::rawCommand), so command semantics stay
  * identical. TTL and expiry are native (SET ... EX, TTL); tags use Redis sets.

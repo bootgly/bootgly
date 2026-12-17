@@ -11,7 +11,7 @@
 #    usage: install.sh <distro> <php>
 #      distro  debian-13 | alpine-3.24 | fedora-44 | almalinux-9 | docker-image
 #              ubuntu-24.04 | ubuntu-26.04 (local stand-ins for the runner cells)
-#      php     8.4 | 8.5
+#      php     8.5 | 8.6
 #    env    BOOTGLY_CI_UID, BOOTGLY_CI_GID: owner of the bind-mounted checkout
 #           (default 1000:1000; the workflow passes the runner's own ids).
 #
@@ -26,8 +26,8 @@ CI_GID=${BOOTGLY_CI_GID:-1000}
 
 # ? Guards
 case "$PHP" in
-   8.4|8.5) ;;
-   *) echo "install.sh: unsupported PHP '$PHP' (8.4 or 8.5)" >&2; exit 2 ;;
+   8.5|8.6) ;;
+   *) echo "install.sh: unsupported PHP '$PHP' (8.5 or 8.6)" >&2; exit 2 ;;
 esac
 if [ "$CI_UID" = 0 ]; then
    echo 'install.sh: the CI user must not be root' >&2
@@ -64,12 +64,8 @@ repo_sury () {
 }
 php_deb () {
    # ! php$PHP-common carries ctype, fileinfo, iconv, posix, sockets, sysv*,
-   #   tokenizer; -cli carries pcntl; openssl and zlib are built in.
-   set -- "php$PHP-cli" "php$PHP-mbstring" "php$PHP-readline" "php$PHP-sqlite3" "php$PHP-xml"
-   if [ "$PHP" = 8.4 ]; then
-      set -- "$@" "php$PHP-opcache"   # built into PHP 8.5
-   fi
-   install_apt "$@"
+   #   tokenizer; -cli carries pcntl; opcache, openssl and zlib are built in.
+   install_apt "php$PHP-cli" "php$PHP-mbstring" "php$PHP-readline" "php$PHP-sqlite3" "php$PHP-xml"
 }
 tools_deb () {
    install_apt bash ca-certificates curl git iproute2 ncurses-bin openssl procps util-linux
@@ -85,13 +81,10 @@ repo_remi () {
    dnf -y module enable "php:remi-$PHP"
 }
 php_rpm () {
-   # ! php-common carries ctype, fileinfo, iconv, openssl, sockets, tokenizer,
-   #   zlib; -cli pcntl and readline; -process posix and sysv*; -pdo sqlite3.
-   set -- php-cli php-mbstring php-pdo php-process php-xml
-   if [ "$PHP" = 8.4 ]; then
-      set -- "$@" php-opcache   # built into PHP 8.5
-   fi
-   install_dnf "$@"
+   # ! php-common carries ctype, fileinfo, iconv, opcache, openssl, sockets,
+   #   tokenizer, zlib; -cli pcntl and readline; -process posix and sysv*;
+   #   -pdo sqlite3.
+   install_dnf php-cli php-mbstring php-pdo php-process php-xml
 }
 tools_rpm () {
    # ! The images ship curl or curl-minimal: installing the other conflicts.
@@ -105,14 +98,12 @@ tools_rpm () {
 # # Alpine (apk, musl)
 php_apk () {
    p="php$(echo "$PHP" | tr -d .)"
-   # ! readline (libedit) and zlib are built into the php8x binary; session is
-   #   NOT (Debian, Fedora and the php images build it in): Alpine splits it out.
+   # ! opcache, readline (libedit) and zlib are built into the php8x binary;
+   #   session is NOT (Debian, Fedora and the php images build it in):
+   #   Alpine splits it out.
    set -- "$p" "$p-ctype" "$p-dom" "$p-fileinfo" "$p-iconv" "$p-mbstring" "$p-openssl" \
       "$p-pcntl" "$p-pdo_sqlite" "$p-posix" "$p-session" "$p-shmop" "$p-simplexml" "$p-sockets" \
       "$p-sqlite3" "$p-sysvsem" "$p-sysvshm" "$p-tokenizer" "$p-xml"
-   if [ "$PHP" = 8.4 ]; then
-      set -- "$@" "$p-opcache"   # built into PHP 8.5 (no php85-opcache package)
-   fi
    retry apk add --no-cache "$@"
    # ! Only the newest php8x package owns /usr/bin/php.
    if [ ! -e /usr/bin/php ]; then
@@ -132,9 +123,7 @@ case "$DISTRO" in
    debian-13)
       retry apt-get update
       tools_deb
-      if [ "$PHP" = 8.5 ]; then
-         repo_sury trixie   # trixie ships PHP 8.4 only
-      fi
+      repo_sury trixie   # trixie ships PHP 8.4 only
       php_deb
       ;;
    ubuntu-24.04|ubuntu-26.04)
@@ -155,7 +144,7 @@ case "$DISTRO" in
       ;;
    fedora-44)
       tools_rpm
-      if [ "$PHP" = 8.4 ]; then
+      if [ "$PHP" = 8.6 ]; then
          install_dnf https://rpms.remirepo.net/fedora/remi-release-44.rpm
          repo_remi   # Fedora 44 ships PHP 8.5 only
       fi
@@ -170,6 +159,10 @@ case "$DISTRO" in
       php_rpm
       ;;
    alpine-3.24)
+      if [ "$PHP" = 8.6 ]; then
+         echo 'install.sh: alpine-3.24 does not ship php86 yet' >&2
+         exit 2
+      fi
       tools_apk
       php_apk
       ;;

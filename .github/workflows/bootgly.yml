@@ -66,7 +66,7 @@ jobs:
         name: Set up PHP
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.4'
+          php-version: '8.5'
           ini-file: 'development'
           ini-values: disable_functions=""
           extensions: mbstring, pcntl
@@ -99,9 +99,11 @@ jobs:
     #   report but never block. Promote a cell (`experimental: false`) once the
     #   known failures noted on its row are fixed and it has a green streak.
     #   Every blocking cell (and `lint`, `coverage`, both `phpstan` legs) is a
-    #   required check of `main` by its job name: adding, renaming, pausing or
-    #   promoting one updates the branch protection in the same change, or
-    #   pull requests into `main` wait forever on a check that never reports.
+    #   required check of `main` by its job name: a change to `main`'s own
+    #   blocking matrix updates branch protection in the same work, whereas a
+    #   `dev`-only MINOR matrix transition keeps `main` aligned with its
+    #   shipped release until Step 4 of the MINOR release cutover (otherwise
+    #   pull requests into `main` wait forever on a check that never reports).
     continue-on-error: ${{ matrix.experimental }}
 
     strategy:
@@ -120,13 +122,15 @@ jobs:
           # - almalinux-9
           - docker-image
           # - macos-15
-        php: ['8.4', '8.5']
-        # ! ./Dockerfile does not build on PHP 8.5 (`docker-php-ext-install
-        #   opcache` exits 2: OPcache is built into 8.5), and the published
-        #   image ships 8.4 only. Add the cell back with that Dockerfile fix.
+        php: ['8.5', '8.6']
+        # ! ./Dockerfile pins PHP 8.5 (`ARG PHP_IMAGE=php:8.5-cli-bookworm`):
+        #   no published Bootgly image ships PHP 8.6 yet.
         exclude:
           - os: docker-image
-            php: '8.5'
+            php: '8.6'
+          # ! Keep excluded if alpine-3.24 is unpaused before Alpine ships php86:
+          # - os: alpine-3.24
+          #   php: '8.6'
         include:
           # # Runner cells (coverage: the Xdebug state; preflight asserts it)
           # ! 1200s on every cell since 2026-11-30: full runs reached 850-921s
@@ -145,7 +149,7 @@ jobs:
           #   600s (504s green, 506s at 9b2b958f) — too close to tell a stall
           #   (1200s since 2026-11-30, above).
           - os: ubuntu-24.04
-            php: '8.4'
+            php: '8.5'
             coverage: xdebug
             budget: 1200
             experimental: false
@@ -178,7 +182,7 @@ jobs:
           #   experimental: true
           # # Container cells (image: the cell's base; mirrors avoid Docker Hub's anonymous pull limit)
           # ! docker-init is PID 1: the suite takes its non-systemd branches.
-          - os: debian-13            # glibc · deb · 8.4 native, 8.5 deb.sury.org
+          - os: debian-13            # glibc · deb · 8.5 and 8.6 deb.sury.org
             kind: container
             runner: ubuntu-24.04
             image: public.ecr.aws/docker/library/debian:13
@@ -189,13 +193,13 @@ jobs:
           #   suite and the global wrapper keep to what all of them share.
           #   Still experimental: one green run, and WS_Client 5.6
           #   (pong_coalescing, lock-step under backpressure) has flaked once.
-          # - os: alpine-3.24          # musl · BusyBox · apk · 8.4 and 8.5 native
+          # - os: alpine-3.24          # musl · BusyBox · apk · 8.5 native (no php86 package yet)
           #   kind: container
           #   runner: ubuntu-24.04
           #   image: public.ecr.aws/docker/library/alpine:3.24
           #   budget: 900
           #   experimental: true
-          - os: fedora-44            # glibc · rpm · 8.5 native, 8.4 Remi
+          - os: fedora-44            # glibc · rpm · 8.5 native, 8.6 Remi
             kind: container
             runner: ubuntu-24.04
             image: quay.io/fedora/fedora:44
@@ -222,6 +226,24 @@ jobs:
             image: bootgly-matrix-base
             budget: 1200
             experimental: false
+          # # PHP 8.6 cells: experimental until the three open PHP 8.6 test
+          #   failures (EV-7 35/24, TEST-84 81/6, TEST-92 54/13) are fixed and
+          #   each cell achieves the 3-run green streak required above.
+          - os: ubuntu-24.04
+            php: '8.6'
+            experimental: true
+          - os: ubuntu-24.04-arm
+            php: '8.6'
+            experimental: true
+          - os: ubuntu-26.04
+            php: '8.6'
+            experimental: true
+          - os: debian-13
+            php: '8.6'
+            experimental: true
+          - os: fedora-44
+            php: '8.6'
+            experimental: true
 
     steps:
       -
@@ -341,6 +363,7 @@ jobs:
           BOOTGLY_TEST_TRACE: 1
           BOOTGLY_CI_BUDGET: ${{ matrix.budget }}
           BOOTGLY_CI_PHP: ${{ matrix.php }}
+          BOOTGLY_REQUIRE_IO_POLL: ${{ matrix.php != '8.5' && '1' || '0' }}
           BOOTGLY_CI_XDEBUG: ${{ matrix.coverage == 'xdebug' && '1' || '0' }}
           BOOTGLY_CI_APCU: ${{ runner.os == 'Linux' && '1' || '0' }}
           BOOTGLY_CI_PARALLEL: ${{ runner.os == 'Linux' && '4' || '2' }}
@@ -468,6 +491,7 @@ jobs:
           BOOTGLY_TEST_TRACE: 1
           BOOTGLY_CI_BUDGET: ${{ matrix.budget }}
           BOOTGLY_CI_PHP: ${{ matrix.php }}
+          BOOTGLY_REQUIRE_IO_POLL: ${{ matrix.php != '8.5' && '1' || '0' }}
           BOOTGLY_CI_PARALLEL: 4
           BOOTGLY_CI_DURATIONS_TOP: 15
           BOOTGLY_CI_DURATIONS_IN: /run/bootgly-ci/bootgly-durations.json
@@ -492,6 +516,7 @@ jobs:
             --add-host redis.ci:host-gateway \
             --env REDIS_HOST=redis.ci --env REDIS_PORT=6379 \
             --env BOOTGLY_TEST_TRACE --env BOOTGLY_CI_BUDGET --env BOOTGLY_CI_PHP \
+            --env BOOTGLY_REQUIRE_IO_POLL \
             --env BOOTGLY_CI_PARALLEL --env BOOTGLY_CI_DURATIONS_TOP \
             --env BOOTGLY_CI_DURATIONS_IN --env BOOTGLY_CI_DURATIONS_OUT \
             --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
@@ -544,7 +569,7 @@ jobs:
   #   release       — the tree gate on the tag; its clover is attached to the
   #                   release as bootgly-<tag>-coverage.clover.xml.
   coverage:
-    name: coverage (pcov, php 8.4)
+    name: coverage (pcov, php 8.5)
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -577,7 +602,7 @@ jobs:
         name: Set up PHP
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.4'
+          php-version: '8.5'
           ini-file: 'development'
           # ! pcov.enabled=1: a PCOV that is loaded but disabled stops the run
           #   (it would measure nothing). The directory is the checkout, so
@@ -591,9 +616,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
-          key: durations-v1-coverage-8.4-${{ hashFiles('tests/autoboot.php') }}
+          key: durations-v1-coverage-8.5-${{ hashFiles('tests/autoboot.php') }}
           restore-keys: |
-            durations-v1-coverage-8.4-
+            durations-v1-coverage-8.5-
             durations-v1-
       -
         name: Restore suite durations (internal PR)
@@ -601,9 +626,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
-          key: durations-v1-coverage-8.4-${{ hashFiles('tests/autoboot.php') }}
+          key: durations-v1-coverage-8.5-${{ hashFiles('tests/autoboot.php') }}
           restore-keys: |
-            durations-v1-coverage-8.4-
+            durations-v1-coverage-8.5-
             durations-v1-
       -
         name: Run Bootgly Test command under coverage
@@ -611,7 +636,7 @@ jobs:
           BOOTGLY_TEST_TRACE: 1
           # ! The Xdebug lane takes ~10 minutes; collection adds to it.
           BOOTGLY_CI_BUDGET: 1500
-          BOOTGLY_CI_PHP: '8.4'
+          BOOTGLY_CI_PHP: '8.5'
           BOOTGLY_CI_XDEBUG: 0
           BOOTGLY_CI_PARALLEL: 4
           BOOTGLY_CI_DURATIONS_TOP: 15

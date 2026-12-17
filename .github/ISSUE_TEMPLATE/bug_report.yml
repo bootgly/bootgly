@@ -41,7 +41,7 @@ body:
     id: environment
     attributes:
       label: PHP version and OS
-      placeholder: "PHP 8.4.12 (Opcache + JIT on), Fedora 44 / Docker bootgly/bootgly:1.0.0-full"
+      placeholder: "PHP 8.5.13 (Opcache + JIT on), Fedora 44 / Docker bootgly/bootgly.kit:1.5.0"
     validations:
       required: true
   - type: textarea

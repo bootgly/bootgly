@@ -82,7 +82,7 @@ CLI tooling runs natively — use Docker for everything else.
 
 ### ⚙️ Dependencies
 
-- PHP 8.4+ ⚠️
+- PHP 8.5+ ⚠️
 - Opcache + JIT enabled (+50% performance) 👍
 
 > 🐳 **Docker:** `docker run -it bootgly/bootgly.kit` gives you the whole kit — framework, Console and Web — ready to create and run projects. `latest` and the `1` / `1.<minor>` aliases follow the highest stable they cover (a maintenance release moves only the aliases it is still the highest for); pin an exact version (`bootgly/bootgly.kit:<version>`) for a build that never moves. This repository publishes `bootgly/bootgly`, the framework image you build your own on — it is always pulled by an explicit tag (`<version>`, `1.<minor>`, `1`; never `latest`); see the [`Dockerfile`](Dockerfile) and the [Docker guide][DOCKER_GUIDE].
@@ -266,7 +266,7 @@ Bootgly follows [Semantic Versioning 2.0.0][SEMANTIC_VERSIONING] and commits fol
   never authorizes a removal in the next minor — the deprecated way keeps working until `2.0.0`.
 - Internal migrations preserve public entry points and wire/storage compatibility. Runtime
   behavior that is not documented, or is marked `@internal`, is not covered.
-- Each minor tracks the two newest PHP minors (`8.4+` today).
+- Each minor tracks the two newest PHP minors (`8.5+` today).
 
 The full rules, the deprecation policy and what counts as public API live in the
 [Versioning guide][VERSIONING_GUIDE].

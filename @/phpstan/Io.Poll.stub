@@ -9,10 +9,11 @@
  */
 
 // The PHP 8.6 readiness API (`Io\Poll`) as `Bootgly\WPI\Events\Poll` uses it, for an
-// analysis pinned to PHP 8.4/8.5. Signatures read by reflection on PHP 8.6.0.
+// analysis pinned to PHP 8.5 (and for level-9 list shapes on PHP 8.6). Signatures read
+// by reflection on PHP 8.6.0.
 //
 // PHPStan's bundled stubs mark `StreamPollHandle` and `Time\Duration` `@since 8.6`, so
-// the 8.4 and 8.5 targets do not know them; they also declare `Context::add()`,
+// the 8.5 target does not know them; they also declare `Context::add()`,
 // `Context::wait()` and the `Watcher` event lists as bare arrays, and `Context`'s
 // default backend as `Epoll` (PHP 8.6.0: `Auto`).
 
