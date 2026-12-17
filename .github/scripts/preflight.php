@@ -90,6 +90,36 @@ if (ini_get('memory_limit') !== '-1') {
    $failures[] = 'memory_limit is not -1';
 }
 
+// ? JIT override: both BOOTGLY_CI_JIT=0 (blocking docker-image) and
+//   BOOTGLY_CI_JIT=1 (tracing-JIT canary) verify that the image's shipped
+//   zz-bootgly.ini actually activates OPcache CLI and tracing JIT; then
+//   BOOTGLY_CI_JIT=0 runs `bootgly test` with `-d opcache.jit=disable`
+//   (disabling the JIT buffer at startup so no suite can re-enable it) to
+//   avoid PHP 8.5 tracing-JIT SIGSEGVs (PHP-7).
+$CIJIT = (string) getenv('BOOTGLY_CI_JIT');
+if (in_array($CIJIT, ['', '0', '1'], true) === false) {
+   $failures[] = "BOOTGLY_CI_JIT is '{$CIJIT}', not 0 or 1";
+}
+else if ($CIJIT === '0' || $CIJIT === '1') {
+   if (filter_var(ini_get('opcache.enable'), FILTER_VALIDATE_BOOL) === false) {
+      $failures[] = "opcache.enable is not enabled in shipped php.ini (BOOTGLY_CI_JIT={$CIJIT})";
+   }
+   if (filter_var(ini_get('opcache.enable_cli'), FILTER_VALIDATE_BOOL) === false) {
+      $failures[] = "opcache.enable_cli is not enabled in shipped php.ini (BOOTGLY_CI_JIT={$CIJIT})";
+   }
+   $opcacheStatus = function_exists('opcache_get_status') ? @opcache_get_status(false) : false;
+   $jitStatus = is_array($opcacheStatus) && is_array($opcacheStatus['jit'] ?? null)
+      ? $opcacheStatus['jit']
+      : null;
+   if (
+      $jitStatus === null
+      || ($jitStatus['on'] ?? false) !== true
+      || (int) ($jitStatus['buffer_size'] ?? 0) <= 0
+   ) {
+      $failures[] = "OPcache JIT is not active in shipped php.ini (BOOTGLY_CI_JIT={$CIJIT})";
+   }
+}
+
 // ? Xdebug: what the cell declares (BOOTGLY_CI_XDEBUG=1: loaded in coverage
 //   mode; 0 or unset: absent). It slows every case and switches branches of
 //   the suite, so an image must not add or drop it unnoticed.
@@ -163,6 +193,7 @@ $INI = php_ini_loaded_file() ?: '(none)';
 $scanned = str_replace(["\n", ' '], '', (string) php_ini_scanned_files());
 $CLI = ini_get('opcache.enable_cli') ?: '0';
 $JIT = ini_get('opcache.jit') ?: 'unset';
+$JITNote = $CIJIT === '0' ? ' (test run: opcache.jit=disable)' : '';
 $enabled = implode(',', $modes) ?: 'off';
 $xdebug = extension_loaded('xdebug') ? $enabled : 'absent';
 $readline = defined('READLINE_LIB') ? READLINE_LIB : 'unknown';
@@ -172,7 +203,7 @@ echo <<<REPORT
 preflight: {$system} · {$libc} · kernel {$kernel} · {$machine}
 preflight: PHP {$version} · user {$account} ({$UID}) · PID 1 {$init} · nofile {$files}
 preflight: php.ini {$INI} · scanned {$scanned}
-preflight: opcache.enable_cli={$CLI} opcache.jit={$JIT} · xdebug {$xdebug} · readline {$readline} · iconv {$iconv}
+preflight: opcache.enable_cli={$CLI} opcache.jit={$JIT}{$JITNote} · xdebug {$xdebug} · readline {$readline} · iconv {$iconv}
 
 REPORT;
 

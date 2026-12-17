@@ -48,6 +48,8 @@ if (
    && getenv('BOOTGLY_AGENT_STDOUT_REDIRECTED') !== '1'
    && (string) getenv('BOOTGLY_TEST_WORKER') === ''
    && (string) getenv('BOOTGLY_TEST_WORKER_SOCKET') === ''
+   && (string) getenv('BOOTGLY_TEST_ISOLATE_DIR') === ''
+   && (string) getenv('BOOTGLY_TEST_ISOLATE_TOKEN') === ''
 ) {
    // ! This list mirrors Bootgly\API\Environment\Agent::detect(), which the
    // child uses to decide whether to emit the JSON document. It is duplicated

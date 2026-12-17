@@ -30,7 +30,10 @@ use const PHP_BINARY;
 use const PHP_EOL;
 use const SIG_IGN;
 use const SIG_UNBLOCK;
+use const SIGINT;
+use const SIGKILL;
 use const SIGPIPE;
+use const SIGTERM;
 use const STDERR;
 use const STDIN;
 use const STDOUT;
@@ -53,6 +56,7 @@ use function chr;
 use function clearstatcache;
 use function cli_get_process_title;
 use function cli_set_process_title;
+use function closedir;
 use function constant;
 use function count;
 use function defined;
@@ -62,12 +66,14 @@ use function escapeshellarg;
 use function explode;
 use function extension_loaded;
 use function fclose;
+use function feof;
 use function fflush;
 use function fgets;
 use function file_get_contents;
 use function file_put_contents;
 use function filter_var;
 use function fopen;
+use function fread;
 use function function_exists;
 use function fwrite;
 use function gc_collect_cycles;
@@ -83,10 +89,13 @@ use function hash_equals;
 use function implode;
 use function in_array;
 use function ini_get;
+use function ini_parse_quantity;
 use function ini_set;
 use function is_array;
+use function is_bool;
 use function is_dir;
 use function is_file;
+use function is_int;
 use function is_link;
 use function is_resource;
 use function is_scalar;
@@ -102,13 +111,18 @@ use function microtime;
 use function min;
 use function ob_end_clean;
 use function ob_start;
+use function opcache_get_status;
+use function opendir;
 use function passthru;
 use function pcntl_alarm;
 use function pcntl_async_signals;
 use function pcntl_exec;
 use function pcntl_signal;
+use function pcntl_signal_dispatch;
 use function pcntl_signal_get_handler;
 use function pcntl_sigprocmask;
+use function posix_geteuid;
+use function posix_getpgid;
 use function posix_getppid;
 use function posix_kill;
 use function posix_setpgid;
@@ -116,12 +130,16 @@ use function preg_match;
 use function preg_replace;
 use function printf;
 use function proc_close;
+use function proc_get_status;
 use function proc_open;
+use function proc_terminate;
 use function putenv;
 use function random_bytes;
+use function readdir;
 use function realpath;
 use function register_shutdown_function;
 use function rename;
+use function rmdir;
 use function round;
 use function rtrim;
 use function scandir;
@@ -136,17 +154,23 @@ use function str_replace;
 use function str_starts_with;
 use function stream_get_meta_data;
 use function stream_isatty;
+use function stream_select;
+use function stream_set_blocking;
 use function stream_set_timeout;
 use function stream_socket_accept;
 use function stream_socket_server;
 use function strlen;
 use function strpos;
+use function strrpos;
 use function strtolower;
 use function substr;
 use function substr_count;
+use function sys_get_temp_dir;
+use function tempnam;
 use function trim;
 use function umask;
 use function unlink;
+use function usleep;
 use Closure;
 use InvalidArgumentException;
 use LogicException;
@@ -229,6 +253,7 @@ class TestCommand extends Command
     */
    private const array SETTINGS = [
       'memory_limit',
+      'opcache.enable',
       'opcache.enable_cli',
       'opcache.jit',
       'opcache.jit_buffer_size',
@@ -301,7 +326,35 @@ class TestCommand extends Command
    /** Set once the sweep reached its own end — an abrupt end leaves it false */
    private bool $completed = false;
    /** True when this process runs as an internal parallel worker subprocess */
-   private bool $worker = false;
+   public private(set) bool $worker = false;
+   /** True when this process runs as an isolated `JIT: false` child subprocess */
+   public private(set) bool $isolated = false;
+   /** Active scope flag (`bootgly`, `console`, `web`) forwarded to isolated children */
+   private null|string $scopeFlag = null;
+   /** Active working directory forwarded to isolated children */
+   private null|string $workerCwd = null;
+   /** Active coverage driver name forwarded to isolated children */
+   private null|string $coverageDriver = null;
+   /** Active native coverage mode forwarded to isolated children */
+   private string $coverageNativeMode = Native::MODE_STRICT;
+   /** Active coverage instance (serial run or parallel worker) for merging isolated snapshots */
+   private null|Coverage $Coverage = null;
+   /**
+    * Raw coverage snapshots collected from isolated `JIT: false` child runs.
+    *
+    * @var array<int, Snapshot>
+    */
+   private array $IsolatedSnapshots = [];
+   /**
+    * Coverage collection errors encountered in isolated `JIT: false` child runs.
+    *
+    * @var array<int, string>
+    */
+   private array $isolatedCoverageErrors = [];
+   /** True when a serial run was halted early by a `--fail-fast` isolated child */
+   private bool $isolatedFailFastAborted = false;
+   /** Coordinator parent PID recorded at parallel worker startup */
+   private int $parentPid = 0;
    /** True when this run executes standalone `--coverage-merge` without suites */
    private bool $merged = false;
    /** The running sweep — the verdict handler reads its tally after an abrupt end */
@@ -424,6 +477,43 @@ class TestCommand extends Command
          );
       }
 
+      // ! Isolated child detection — a `JIT: false` Suite runs in a fresh child
+      //   PHP process started with `-d opcache.jit=0`, authenticated via a
+      //   parent-owned one-use `0600` claim inside its `0700` workspace and
+      //   counted in `BOOTGLY_TEST_DEPTH`. Clear markers immediately so nested
+      //   test invocations inside the suite never inherit isolation mode.
+      $isolatedDir = getenv('BOOTGLY_TEST_ISOLATE_DIR');
+      $isolatedToken = getenv('BOOTGLY_TEST_ISOLATE_TOKEN');
+      $hasIsolatedMarkers = (is_string($isolatedDir) && $isolatedDir !== '')
+         || (is_string($isolatedToken) && $isolatedToken !== '');
+      if ($hasIsolatedMarkers) {
+         foreach (['BOOTGLY_TEST_ISOLATE_DIR', 'BOOTGLY_TEST_ISOLATE_TOKEN'] as $variable) {
+            putenv($variable);
+            unset($_ENV[$variable], $_SERVER[$variable]);
+         }
+      }
+
+      // ? Mutual exclusion — never allow worker mode and isolated mode together
+      if ($this->worker && $hasIsolatedMarkers) {
+         fwrite(STDERR, '[test] Cannot combine parallel worker mode and isolated suite mode.' . PHP_EOL);
+
+         return false;
+      }
+
+      $isolatedClaim = null;
+      if ($hasIsolatedMarkers) {
+         $isolatedClaim = $this->claim(
+            is_string($isolatedDir) ? $isolatedDir : '',
+            is_string($isolatedToken) ? $isolatedToken : ''
+         );
+         if ($isolatedClaim === null) {
+            fwrite(STDERR, '[test] Invalid or missing isolated suite claim.' . PHP_EOL);
+
+            return false;
+         }
+         $this->isolated = true;
+      }
+
       // ? A suite may re-exec `bootgly test` to get a process of its own (the
       //   E2E pattern). Nothing in that child stops it from re-entering the
       //   same suite — same working directory, same scope, same index — so
@@ -492,6 +582,13 @@ class TestCommand extends Command
             Results::$agent = 'worker';
          }
       }
+      else if ($this->isolated && $isolatedClaim !== null) {
+         if ($isolatedClaim['mode'] === 'agent') {
+            Display::show(Display::NONE);
+            Results::$enabled = true;
+            Results::$agent = 'isolated';
+         }
+      }
       else {
          $Agent = Agent::detect();
          if ($Agent->detected) {
@@ -508,9 +605,10 @@ class TestCommand extends Command
       // subcommand branch, so a measurement run is never touched.
       $owner = getmypid();
       register_shutdown_function(function () use ($owner): void {
-         // ? Forked children (E2E server workers) and parallel workers never
-         //   emit the top-level verdict — the coordinating runner owns it
-         if (getmypid() !== $owner || $this->worker) {
+         // ? Forked children (E2E server workers), parallel workers, and
+         //   isolated `JIT: false` children never emit the top-level verdict —
+         //   the coordinating runner owns it
+         if (getmypid() !== $owner || $this->worker || $this->isolated) {
             return;
          }
 
@@ -720,7 +818,7 @@ class TestCommand extends Command
       // ! Reap temporaries orphaned by interrupted past runs (age- and
       //   ownership-guarded; production surfaces are never matched). Silent:
       //   a shared-/tmp permission race must never break a test run.
-      if ($this->worker === false) {
+      if ($this->worker === false && $this->isolated === false) {
          try {
             Temporaries::sweep();
          }
@@ -772,148 +870,157 @@ class TestCommand extends Command
       $scope = '';
       $selector = BOOTGLY_ROOT_DIR === BOOTGLY_WORKING_DIR ? 'Bootgly (author)' : 'workspace';
       $Suites = null;
-      foreach (['bootgly' => 'Bootgly/', 'console' => 'Console/', 'web' => 'Web/'] as $flag => $folder) {
-         if (isSet($options[$flag]) === false) {
-            continue;
-         }
-
-         // ? The author context already runs its own registry natively
-         if ($flag === 'bootgly' && BOOTGLY_ROOT_DIR === BOOTGLY_WORKING_DIR) {
-            break;
-         }
-
-         $file = BOOTGLY_WORKING_DIR . "{$folder}tests/" . BOOTSTRAP_FILENAME;
-         if (is_file($file) === false) {
-            // ? STDERR — immune to the test wrapper's stdout draining
-            $platform = rtrim($folder, '/');
-            fwrite(
-               STDERR,
-               "No {$folder} test registry found — initialize the platform first "
-               . "(project wizard or `git submodule update --init {$platform}`)." . PHP_EOL
-            );
-
-            return false;
-         }
-
-         $registry = $file;
-         $prefix = $folder;
-         $scope = "--{$flag}";
-         $selector = $scope;
-
-         break;
-      }
-
-      // ? Platform checkouts (bootgly-web / bootgly-console developing
-      //   themselves) are consumer contexts whose working registry IS the
-      //   platform registry — the kit contract below must not swallow them
+      $this->scopeFlag = null;
       $workerCwd = null;
-      $checkout = Workspaces::detect() === Workspaces::Platform;
-      if ($registry === null && BOOTGLY_ROOT_DIR !== BOOTGLY_WORKING_DIR && $checkout === true) {
-         $registry = BOOTGLY_WORKING_DIR . 'tests/' . BOOTSTRAP_FILENAME;
-      }
-      elseif ($registry === null && BOOTGLY_ROOT_DIR !== BOOTGLY_WORKING_DIR) {
-         // # Kit — the working directory decides the scope
-         $paths = $this->survey();
-         // ? A registry that exists but cannot be read was already reported:
-         //   situating against an empty list would blame the registration
-         if ($paths === null) {
-            return false;
-         }
-         $situation = $this->situate($paths);
-
-         // ? Standing outside projects/ — ask on a terminal, instruct headless
-         if ($situation === null) {
-            if (BOOTGLY_TTY === true && Results::$enabled === false) {
-               $situation = $this->pick($paths);
+      $isolatedCustomSuite = $this->isolated
+         && $isolatedClaim !== null
+         && $isolatedClaim['registered'] === false;
+      if ($isolatedCustomSuite === false) {
+         foreach (['bootgly' => 'Bootgly/', 'console' => 'Console/', 'web' => 'Web/'] as $flag => $folder) {
+            if (isSet($options[$flag]) === false) {
+               continue;
             }
 
-            if ($situation === null) {
-               $this->instruct($paths);
+            $this->scopeFlag = $flag;
 
-               return false;
-            }
-         }
-         // ? Under projects/ but owned by no registered project — running
-         //   EVERYTHING from inside something that looks like a project would
-         //   hide a registration problem
-         if ($situation === false) {
-            fwrite(
-               STDERR,
-               '[test] ' . (string) getcwd() . ' is under projects/ but no registered project owns it'
-               . ' — register it in projects/Bootgly.projects.php (bootgly projects create/import).' . PHP_EOL
-            );
-
-            return false;
-         }
-
-         if ($situation === '') {
-            // # Every registered project, one merged run
-            $workerCwd = BOOTGLY_WORKING_DIR . 'projects';
-            [$Suites, $executed, $missing, $broken] = $this->merge($paths);
-            Tests::$registry = '';
-            $scope = 'projects/';
-            $selector = 'projects/ (all projects)';
-
-            // ?
-            if ($Suites === null) {
-               fwrite(
-                  STDERR,
-                  '[test] no registered project carries a tests/' . BOOTSTRAP_FILENAME
-                  . ' — scaffold one with `bootgly projects create <Name> --yes`.' . PHP_EOL
-               );
-
-               return false;
+            // ? The author context already runs its own registry natively
+            if ($flag === 'bootgly' && BOOTGLY_ROOT_DIR === BOOTGLY_WORKING_DIR) {
+               break;
             }
 
-            // ! The set, before anything runs — totals say registered vs
-            //   executed, so a partial merge can never read as the whole.
-            //   Agents consume the JSON document on stdout, so their copy of
-            //   the same fact goes to stderr: `suites.total` counts what RAN,
-            //   and a run that silently drops a registered project reads as
-            //   a complete one otherwise.
-            if ($this->worker === false) {
-               $stream = Results::$enabled === true ? STDERR : STDOUT;
-
-               fwrite($stream, "[test] scope: {$selector}" . PHP_EOL);
-               fwrite($stream, '[test] projects: ' . count($paths) . ' registered, ' . count($executed) . ' executed' . PHP_EOL);
-
-               if (Results::$enabled === false) {
-                  $index = 1;
-                  foreach ($executed as $path => $suites) {
-                     $last = $index + $suites - 1;
-                     $range = $suites === 1 ? "suite {$index}" : "suites {$index}-{$last}";
-                     fwrite(STDOUT, "   projects/{$path} — {$range}" . PHP_EOL);
-                     $index = $last + 1;
-                  }
-               }
-               foreach ($missing as $path) {
-                  fwrite($stream, "   projects/{$path} — no tests/" . BOOTSTRAP_FILENAME . ' (not executed)' . PHP_EOL);
-               }
-               foreach ($broken as $path) {
-                  fwrite($stream, "   projects/{$path} — registry unreadable (not executed)" . PHP_EOL);
-               }
-            }
-         }
-         else {
-            // # One project
-            $workerCwd = BOOTGLY_WORKING_DIR . "projects/{$situation}";
-            $file = BOOTGLY_WORKING_DIR . "projects/{$situation}/tests/" . BOOTSTRAP_FILENAME;
+            $file = BOOTGLY_WORKING_DIR . "{$folder}tests/" . BOOTSTRAP_FILENAME;
             if (is_file($file) === false) {
+               // ? STDERR — immune to the test wrapper's stdout draining
+               $platform = rtrim($folder, '/');
                fwrite(
                   STDERR,
-                  "[test] projects/{$situation} carries no tests/" . BOOTSTRAP_FILENAME
-                  . ' — scaffold one (see any `bootgly projects create` project) and register its suites.' . PHP_EOL
+                  "No {$folder} test registry found — initialize the platform first "
+                  . "(project wizard or `git submodule update --init {$platform}`)." . PHP_EOL
                );
 
                return false;
             }
 
             $registry = $file;
-            $prefix = "projects/{$situation}/";
-            $scope = $prefix;
-            $selector = $prefix;
+            $prefix = $folder;
+            $scope = "--{$flag}";
+            $selector = $scope;
+
+            break;
+         }
+
+         // ? Platform checkouts (bootgly-web / bootgly-console developing
+         //   themselves) are consumer contexts whose working registry IS the
+         //   platform registry — the kit contract below must not swallow them
+         $checkout = Workspaces::detect() === Workspaces::Platform;
+         if ($registry === null && BOOTGLY_ROOT_DIR !== BOOTGLY_WORKING_DIR && $checkout === true) {
+            $registry = BOOTGLY_WORKING_DIR . 'tests/' . BOOTSTRAP_FILENAME;
+         }
+         elseif ($registry === null && BOOTGLY_ROOT_DIR !== BOOTGLY_WORKING_DIR) {
+            // # Kit — the working directory decides the scope
+            $paths = $this->survey();
+            // ? A registry that exists but cannot be read was already reported:
+            //   situating against an empty list would blame the registration
+            if ($paths === null) {
+               return false;
+            }
+            $situation = $this->situate($paths);
+
+            // ? Standing outside projects/ — ask on a terminal, instruct headless
+            if ($situation === null) {
+               if (BOOTGLY_TTY === true && Results::$enabled === false) {
+                  $situation = $this->pick($paths);
+               }
+
+               if ($situation === null) {
+                  $this->instruct($paths);
+
+                  return false;
+               }
+            }
+            // ? Under projects/ but owned by no registered project — running
+            //   EVERYTHING from inside something that looks like a project would
+            //   hide a registration problem
+            if ($situation === false) {
+               fwrite(
+                  STDERR,
+                  '[test] ' . (string) getcwd() . ' is under projects/ but no registered project owns it'
+                  . ' — register it in projects/Bootgly.projects.php (bootgly projects create/import).' . PHP_EOL
+               );
+
+               return false;
+            }
+
+            if ($situation === '') {
+               // # Every registered project, one merged run
+               $workerCwd = BOOTGLY_WORKING_DIR . 'projects';
+               [$Suites, $executed, $missing, $broken] = $this->merge($paths);
+               Tests::$registry = '';
+               $scope = 'projects/';
+               $selector = 'projects/ (all projects)';
+
+               // ?
+               if ($Suites === null) {
+                  fwrite(
+                     STDERR,
+                     '[test] no registered project carries a tests/' . BOOTSTRAP_FILENAME
+                     . ' — scaffold one with `bootgly projects create <Name> --yes`.' . PHP_EOL
+                  );
+
+                  return false;
+               }
+
+               // ! The set, before anything runs — totals say registered vs
+               //   executed, so a partial merge can never read as the whole.
+               //   Agents consume the JSON document on stdout, so their copy of
+               //   the same fact goes to stderr: `suites.total` counts what RAN,
+               //   and a run that silently drops a registered project reads as
+               //   a complete one otherwise.
+               if ($this->worker === false && $this->isolated === false) {
+                  $stream = Results::$enabled === true ? STDERR : STDOUT;
+
+                  fwrite($stream, "[test] scope: {$selector}" . PHP_EOL);
+                  fwrite($stream, '[test] projects: ' . count($paths) . ' registered, ' . count($executed) . ' executed' . PHP_EOL);
+
+                  if (Results::$enabled === false) {
+                     $index = 1;
+                     foreach ($executed as $path => $suites) {
+                        $last = $index + $suites - 1;
+                        $range = $suites === 1 ? "suite {$index}" : "suites {$index}-{$last}";
+                        fwrite(STDOUT, "   projects/{$path} — {$range}" . PHP_EOL);
+                        $index = $last + 1;
+                     }
+                  }
+                  foreach ($missing as $path) {
+                     fwrite($stream, "   projects/{$path} — no tests/" . BOOTSTRAP_FILENAME . ' (not executed)' . PHP_EOL);
+                  }
+                  foreach ($broken as $path) {
+                     fwrite($stream, "   projects/{$path} — registry unreadable (not executed)" . PHP_EOL);
+                  }
+               }
+            }
+            else {
+               // # One project
+               $workerCwd = BOOTGLY_WORKING_DIR . "projects/{$situation}";
+               $file = BOOTGLY_WORKING_DIR . "projects/{$situation}/tests/" . BOOTSTRAP_FILENAME;
+               if (is_file($file) === false) {
+                  fwrite(
+                     STDERR,
+                     "[test] projects/{$situation} carries no tests/" . BOOTSTRAP_FILENAME
+                     . ' — scaffold one (see any `bootgly projects create` project) and register its suites.' . PHP_EOL
+                  );
+
+                  return false;
+               }
+
+               $registry = $file;
+               $prefix = "projects/{$situation}/";
+               $scope = $prefix;
+               $selector = $prefix;
+            }
          }
       }
+      $this->workerCwd = $workerCwd;
 
       // ! The scope line — the first line of every human run (agents read the
       //   pure-JSON results document instead; the merged branch printed its
@@ -921,7 +1028,7 @@ class TestCommand extends Command
       //   does: `echo` goes through PHP's output layer and marks the headers
       //   as sent, which breaks every `ini_set('session.*')` in the suites
       //   that follow.
-      if ($this->worker === false && Results::$enabled === false && $Suites === null) {
+      if ($this->worker === false && $this->isolated === false && Results::$enabled === false && $Suites === null) {
          $where = $registry ?? BOOTGLY_ROOT_DIR . 'tests/' . BOOTSTRAP_FILENAME;
          $where = str_replace([BOOTGLY_WORKING_DIR, BOOTGLY_ROOT_DIR], '', $where);
          fwrite(STDOUT, "[test] scope: {$selector} — {$where}" . PHP_EOL);
@@ -1271,7 +1378,7 @@ class TestCommand extends Command
       // @ Build Coverage instance when requested
       $gated = true;
       $Coverage = null;
-      $parallelMode = $this->worker === false && $parallel > 1;
+      $parallelMode = $this->worker === false && $this->isolated === false && $parallel > 1;
       if (
          $coverageEnabled || $coverageDriver !== null || $coverageReport !== null || $coverageDiff
          || $coveragePaths !== [] || $Gate !== null
@@ -1333,12 +1440,12 @@ class TestCommand extends Command
                return false;
             }
 
-            if ($this->worker === false) {
+            if ($this->worker === false && $this->isolated === false) {
                fwrite(STDERR, '[test] Coverage: the nothing driver measures nothing — the report is empty.' . PHP_EOL);
             }
          }
 
-         if ($this->worker === false && $Coverage->Driver instanceof Native && ! Results::$enabled) {
+         if ($this->worker === false && $this->isolated === false && $Coverage->Driver instanceof Native && ! Results::$enabled) {
             echo "Coverage (native): only files loaded after start() are instrumented." . PHP_EOL;
             echo "Coverage (native): ensure opcache.enable_cli=0 for accurate results." . PHP_EOL;
          }
@@ -1366,16 +1473,25 @@ class TestCommand extends Command
       }
 
 
+      $this->Coverage = $Coverage;
+      $this->coverageDriver = $coverageDriver;
+      $this->coverageNativeMode = $coverageNativeMode;
+      $this->IsolatedSnapshots = [];
+      $this->isolatedCoverageErrors = [];
+      $this->isolatedFailFastAborted = false;
+
       // @
-      if ($Suites === null) {
-         $Tests = new Tests($registry, $prefix);
-         $Suites = $Tests->Suites;
+      if ($isolatedCustomSuite === false) {
+         if ($Suites === null) {
+            $Tests = new Tests($registry, $prefix);
+            $Suites = $Tests->Suites;
+         }
+         $this->Suites = $Suites;
+         // ? A fail-fast run also stops at the END of a failed suite: the
+         //   case-level stop never fires in a suite that manages its own cases
+         $Suites->sweeping = $this->sweeping;
+         Tests::$scope = $scope;
       }
-      $this->Suites = $Suites;
-      // ? A fail-fast run also stops at the END of a failed suite: the
-      //   case-level stop never fires in a suite that manages its own cases
-      $Suites->sweeping = $this->sweeping;
-      Tests::$scope = $scope;
 
       // @ Internal parallel worker loop — executes suites assigned over control channel
       if ($this->worker) {
@@ -1406,6 +1522,59 @@ class TestCommand extends Command
          $this->completed = true;
 
          return true;
+      }
+
+      // @ Isolated `JIT: false` child run — executes one Suite with `-d opcache.jit=0`
+      //   and persists its structured report (and optional coverage snapshot)
+      if ($isolatedClaim !== null) {
+         $targetSuiteDir = $isolatedCustomSuite
+            ? $isolatedClaim['suiteDir']
+            : ($suite_index > 0 ? ($Suites->directories[$suite_index - 1] ?? '') : '');
+         $targetCase = $isolatedCustomSuite ? $isolatedClaim['caseIndex'] : $case_index;
+         $targetIndex = $isolatedCustomSuite ? $isolatedClaim['suiteIndex'] : $suite_index;
+
+         if ($targetSuiteDir === '' || str_contains($targetSuiteDir, "\0")) {
+            fwrite(STDERR, "[test] Isolated suite index {$targetIndex} does not exist." . PHP_EOL);
+            $this->completed = true;
+
+            return false;
+         }
+
+         $previousExit = Suite::$exitOnFailure;
+         $previousQuiet = Suite::$quiet;
+         $previousOutput = Suite::$output;
+         $previousSegments = Display::$segments;
+         $previousOwner = $this->owner;
+         $this->owner = $owner ?: 0;
+         Suite::$exitOnFailure = $this->sweeping === false;
+         Suite::$quiet = $isolatedClaim['quiet'];
+         $resolvedOutput = Outputs::tryFrom($isolatedClaim['output']) ?? $Level;
+         Suite::$output = $resolvedOutput;
+         $this->Level = $resolvedOutput;
+         Display::$segments = $isolatedClaim['segments'];
+
+         $passed = false;
+         try {
+            $passed = $this->execute(
+               suiteDir: $targetSuiteDir,
+               caseIndex: $targetCase,
+               suiteIndex: $targetIndex,
+               Coverage: $Coverage,
+               reportFile: $isolatedClaim['report'],
+               coverageFile: $isolatedClaim['coverage']
+            );
+         }
+         finally {
+            Display::$segments = $previousSegments;
+            Suite::$exitOnFailure = $previousExit;
+            Suite::$quiet = $previousQuiet;
+            Suite::$output = $previousOutput;
+            $this->owner = $previousOwner;
+         }
+
+         $this->completed = true;
+
+         return $passed;
       }
 
       // ! How many suites this run is ACCOUNTABLE for — a fact of the run, not
@@ -1580,29 +1749,63 @@ class TestCommand extends Command
             }
          }
          else {
-            // ? Serial empty shard (e.g. --shard=200/200): stop the driver without
-            //   compiling runner/vendor bootstrap hits so serial and parallel match
-            $SerialSnapshot = null;
-            if ($plan === []) {
-               if ($Coverage->Driver->running) {
-                  $Coverage->Driver->stop();
-               }
-               $SerialSnapshot = new Snapshot(driver: Snapshot::identify($Coverage->Driver), base: BOOTGLY_WORKING_DIR);
+            if ($this->isolatedFailFastAborted) {
+               fwrite(STDERR, '[test] Coverage: skipped because an isolated suite was aborted by --fail-fast.' . PHP_EOL);
             }
+            else if ($this->isolatedCoverageErrors !== []) {
+               $gated = false;
+               foreach ($this->isolatedCoverageErrors as $error) {
+                  fwrite(STDERR, '[test] Coverage: ' . $this->clean($error) . PHP_EOL);
+               }
+               Results::$coverage = ['gate' => 'failed', 'failures' => $this->isolatedCoverageErrors];
+            }
+            else {
+               // ? Serial empty shard (e.g. --shard=200/200): stop the driver without
+               //   compiling runner/vendor bootstrap hits so serial and parallel match
+               $SerialSnapshot = null;
+               if ($plan === []) {
+                  if ($Coverage->Driver->running) {
+                     $Coverage->Driver->stop();
+                  }
+                  $SerialSnapshot = new Snapshot(driver: Snapshot::identify($Coverage->Driver), base: BOOTGLY_WORKING_DIR);
+               }
+               else if ($this->IsolatedSnapshots !== []) {
+                  if ($Coverage->Driver->running) {
+                     $Coverage->Driver->stop();
+                  }
+                  $raw = $Coverage->Driver->collect();
+                  $included = $Coverage->Driver instanceof Native ? get_included_files() : [];
+                  $ParentSnapshot = Snapshot::capture($Coverage->Driver, $raw, $included, BOOTGLY_WORKING_DIR);
+                  try {
+                     $SerialSnapshot = Snapshot::merge(
+                        [$ParentSnapshot, ...$this->IsolatedSnapshots],
+                        BOOTGLY_WORKING_DIR
+                     );
+                  }
+                  catch (InvalidArgumentException | RuntimeException $Exception) {
+                     $gated = false;
+                     $message = $this->clean($Exception->getMessage());
+                     fwrite(STDERR, "[test] Coverage: {$message}" . PHP_EOL);
+                     Results::$coverage = ['gate' => 'failed', 'failures' => [$Exception->getMessage()]];
+                  }
+               }
 
-            $gated = $this->cover(
-               Coverage: $Coverage,
-               Suites: $Suites,
-               suiteIndex: $suite_index,
-               plan: $plan,
-               coveragePaths: $coveragePaths,
-               coverageReport: $coverageReport,
-               coverageExport: $coverageExport,
-               coverageRange: $coverageRange,
-               coverageChanges: $coverageChanges,
-               Gate: $Gate,
-               Snapshot: $SerialSnapshot
-            );
+               if ($gated) {
+                  $gated = $this->cover(
+                     Coverage: $Coverage,
+                     Suites: $Suites,
+                     suiteIndex: $suite_index,
+                     plan: $plan,
+                     coveragePaths: $coveragePaths,
+                     coverageReport: $coverageReport,
+                     coverageExport: $coverageExport,
+                     coverageRange: $coverageRange,
+                     coverageChanges: $coverageChanges,
+                     Gate: $Gate,
+                     Snapshot: $SerialSnapshot
+                  );
+               }
+            }
          }
 
          // * Metadata
@@ -1738,6 +1941,7 @@ class TestCommand extends Command
       //   the 0700 slot directory and close BOTH server and client handles
       //   BEFORE executing the suite so zero control FDs leak to child processes.
       $parentPid = function_exists('posix_getppid') ? posix_getppid() : 0;
+      $this->parentPid = $parentPid;
       while (true) {
          if ($controlSocket !== '') {
             @unlink($controlSocket);
@@ -1909,11 +2113,17 @@ class TestCommand extends Command
       }
 
       // @ Export raw driver coverage snapshot once on clean worker shutdown
-      if ($Coverage !== null && $coverageFile !== '') {
+      if ($Coverage !== null && $coverageFile !== '' && $this->isolatedCoverageErrors === []) {
          $Coverage->Driver->stop();
          $raw = $Coverage->Driver->collect();
          $included = $Coverage->Driver instanceof Native ? get_included_files() : [];
          $Snapshot = Snapshot::capture($Coverage->Driver, $raw, $included, BOOTGLY_WORKING_DIR);
+         if ($this->IsolatedSnapshots !== []) {
+            $Snapshot = Snapshot::merge(
+               [$Snapshot, ...$this->IsolatedSnapshots],
+               BOOTGLY_WORKING_DIR
+            );
+         }
          $Snapshot->write($coverageFile);
       }
    }
@@ -1999,6 +2209,1062 @@ class TestCommand extends Command
       }
 
       return true;
+   }
+
+   /**
+    * Check whether OPcache JIT is currently active in this PHP process.
+    */
+   private function probe (): bool
+   {
+      if (extension_loaded('Zend OPcache') === false) {
+         return false;
+      }
+      if (
+         filter_var(ini_get('opcache.enable'), FILTER_VALIDATE_BOOL) === false
+         || filter_var(ini_get('opcache.enable_cli'), FILTER_VALIDATE_BOOL) === false
+      ) {
+         return false;
+      }
+      if (function_exists('opcache_get_status')) {
+         $status = @opcache_get_status(false);
+         if (is_array($status) && is_array($status['jit'] ?? null)) {
+            return ($status['jit']['on'] ?? false) === true;
+         }
+      }
+
+      $mode = strtolower(trim((string) ini_get('opcache.jit')));
+      if (
+         $mode === ''
+         || trim($mode, '0') === ''
+         || in_array($mode, ['off', 'disable', 'disabled', 'false', 'no'], true)
+      ) {
+         return false;
+      }
+      $buffer = trim((string) ini_get('opcache.jit_buffer_size'));
+
+      return $buffer !== '' && @ini_parse_quantity($buffer) > 0;
+   }
+
+   /**
+    * Verify and atomically consume the parent-owned one-use claim file for an
+    * isolated `JIT: false` child subprocess.
+    *
+    * @return null|array{
+    *    report: string,
+    *    coverage: string,
+    *    registered: bool,
+    *    suiteDir: string,
+    *    caseIndex: int,
+    *    suiteIndex: int,
+    *    mode: string,
+    *    quiet: bool,
+    *    output: string,
+    *    segments: int
+    * }
+    */
+   private function claim (string $directory, #[SensitiveParameter] string $token): null|array
+   {
+      if (
+         $directory === ''
+         || $token === ''
+         || str_contains($directory, "\0")
+         || str_contains($token, "\0")
+         || str_ends_with($directory, '/')
+         || str_ends_with($directory, '\\')
+      ) {
+         return null;
+      }
+
+      if (DIRECTORY_SEPARATOR !== '\\') {
+         if (str_starts_with($directory, '/') === false) {
+            return null;
+         }
+         foreach (explode('/', $directory) as $segment) {
+            if ($segment === '.' || $segment === '..') {
+               return null;
+            }
+         }
+      }
+
+      $owner = self::identify();
+      if (DIRECTORY_SEPARATOR !== '\\' && $owner === null) {
+         return null;
+      }
+
+      clearstatcache(true, $directory);
+      $dirState = @lstat($directory);
+      if (is_array($dirState) === false) {
+         return null;
+      }
+      $dirMode = (int) $dirState['mode'];
+      if (($dirMode & 0o170000) !== 0o040000 || ($dirMode & 0o077) !== 0) {
+         return null;
+      }
+      if ($owner !== null && (int) $dirState['uid'] !== $owner) {
+         return null;
+      }
+
+      $canonicalDir = realpath($directory);
+      if ($canonicalDir === false || $canonicalDir !== $directory) {
+         return null;
+      }
+
+      clearstatcache(true, $canonicalDir);
+      $recheck = @lstat($canonicalDir);
+      if (
+         is_array($recheck) === false
+         || (((int) $recheck['mode']) & 0o170000) !== 0o040000
+         || (((int) $recheck['mode']) & 0o077) !== 0
+         || ($owner !== null && (int) $recheck['uid'] !== $owner)
+         || $recheck['dev'] !== $dirState['dev']
+         || $recheck['ino'] !== $dirState['ino']
+      ) {
+         return null;
+      }
+
+      // ? Ancestor hardening — every ancestor must be owned by root or this
+      //   user, and any group/world-writable ancestor must carry the sticky bit
+      $cursor = dirname($canonicalDir);
+      while (true) {
+         clearstatcache(true, $cursor);
+         $ancestor = @lstat($cursor);
+         if (is_array($ancestor) === false) {
+            return null;
+         }
+         $ancestorMode = (int) $ancestor['mode'];
+         if (($ancestorMode & 0o170000) !== 0o040000) {
+            return null;
+         }
+         if ($owner !== null) {
+            $ancestorUid = (int) $ancestor['uid'];
+            if ($ancestorUid !== 0 && $ancestorUid !== $owner) {
+               return null;
+            }
+         }
+         if (($ancestorMode & 0o022) !== 0 && ($ancestorMode & 0o1000) === 0) {
+            return null;
+         }
+         $parent = dirname($cursor);
+         if ($parent === $cursor) {
+            break;
+         }
+         $cursor = $parent;
+      }
+
+      $claimFile = "{$canonicalDir}/.isolate.claim";
+      clearstatcache(true, $claimFile);
+      $claimState = @lstat($claimFile);
+      if (is_array($claimState) === false) {
+         return null;
+      }
+      $claimMode = (int) $claimState['mode'];
+      if (($claimMode & 0o170000) !== 0o100000 || ($claimMode & 0o077) !== 0) {
+         return null;
+      }
+      if ($owner !== null && (int) $claimState['uid'] !== $owner) {
+         return null;
+      }
+
+      $raw = @file_get_contents($claimFile);
+      if (is_string($raw) === false || $raw === '') {
+         return null;
+      }
+      $decoded = json_decode($raw, true);
+      if (is_array($decoded) === false) {
+         return null;
+      }
+      $expectedHash = $decoded['hash'] ?? null;
+      if (
+         is_string($expectedHash) === false
+         || hash_equals($expectedHash, hash('sha256', $token)) === false
+      ) {
+         return null;
+      }
+
+      $consumed = "{$canonicalDir}/.isolate.claimed-" . bin2hex(random_bytes(16));
+      if (@rename($claimFile, $consumed) === false) {
+         return null;
+      }
+      @unlink($consumed);
+
+      $registered = ($decoded['registered'] ?? false) === true;
+      $suiteDir = is_string($decoded['suiteDir'] ?? null) ? $decoded['suiteDir'] : '';
+      if (str_contains($suiteDir, "\0") || ($registered === false && $suiteDir === '')) {
+         return null;
+      }
+      $mode = ($decoded['mode'] ?? null) === 'agent' ? 'agent' : 'human';
+      $output = is_string($decoded['output'] ?? null) ? $decoded['output'] : Outputs::Case->value;
+      $segments = is_int($decoded['segments'] ?? null) && $decoded['segments'] >= 0
+         ? $decoded['segments']
+         : Display::$segments;
+
+      return [
+         'report' => "{$canonicalDir}/report.json",
+         'coverage' => ($decoded['coverage'] ?? false) === true ? "{$canonicalDir}/coverage.json" : '',
+         'registered' => $registered,
+         'suiteDir' => $suiteDir,
+         'caseIndex' => is_int($decoded['caseIndex'] ?? null) ? $decoded['caseIndex'] : 0,
+         'suiteIndex' => is_int($decoded['suiteIndex'] ?? null) ? $decoded['suiteIndex'] : 0,
+         'mode' => $mode,
+         'quiet' => ($decoded['quiet'] ?? false) === true,
+         'output' => $output,
+         'segments' => $segments,
+      ];
+   }
+
+   /**
+    * Resolve the current POSIX effective UID (preferring `posix_geteuid()`,
+    * then Linux `/proc/self/status` without disk I/O or `TMPDIR` trust, and
+    * falling back to `tempnam()` + `lstat()` on non-Linux POSIX).
+    */
+   private static function identify (): null|int
+   {
+      if (function_exists('posix_geteuid')) {
+         return posix_geteuid();
+      }
+      if (DIRECTORY_SEPARATOR === '\\') {
+         return null;
+      }
+
+      $status = @file_get_contents('/proc/self/status');
+      if (is_string($status) && preg_match('/^Uid:\s+\d+\s+(\d+)/m', $status, $matches) === 1) {
+         return (int) $matches[1];
+      }
+
+      $probe = @tempnam(sys_get_temp_dir(), 'bootgly-owner-');
+      if ($probe === false) {
+         return null;
+      }
+      clearstatcache(true, $probe);
+      $state = @lstat($probe);
+      @unlink($probe);
+
+      return is_array($state) ? (int) $state['uid'] : null;
+   }
+
+   /**
+    * Execute one isolated `JIT: false` suite inside a `-d opcache.jit=0` child
+    * process and persist its structured report (and optional coverage snapshot).
+    */
+   private function execute (
+      string $suiteDir,
+      int $caseIndex,
+      int $suiteIndex,
+      null|Coverage $Coverage,
+      string $reportFile,
+      string $coverageFile = ''
+   ): bool
+   {
+      // ! Own process group so the parent can cleanly reap any forked server
+      //   descendants if this isolated child crashes or is interrupted
+      if (function_exists('posix_setpgid')) {
+         @posix_setpgid(0, 0);
+      }
+
+      $childOwner = getmypid();
+      $casesBefore = count(Results::$cases);
+      $assertionsBefore = Assertions::$count;
+      $started = microtime(true);
+      /** @var null|true $inflight */
+      $inflight = true;
+
+      // ! Salvage partial report on abrupt exit (e.g. --fail-fast or fatal error)
+      register_shutdown_function(function () use (
+         $childOwner,
+         &$inflight,
+         $suiteDir,
+         $casesBefore,
+         $assertionsBefore,
+         $started,
+         $reportFile
+      ): void {
+         if (getmypid() !== $childOwner || $inflight === null) {
+            return;
+         }
+
+         $Suite = $this->Suite;
+         $suiteFailed = $Suite instanceof Suite && $Suite->failed > 0;
+         $cases = array_slice(Results::$cases, $casesBefore);
+         $hasFailure = $suiteFailed;
+         if ($hasFailure === false) {
+            foreach ($cases as $entry) {
+               if ($entry['status'] === 'failed') {
+                  $hasFailure = true;
+                  break;
+               }
+            }
+         }
+
+         $fatal = error_get_last();
+         $isFatal = is_array($fatal) && in_array(
+            $fatal['type'],
+            [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR, E_RECOVERABLE_ERROR],
+            true
+         );
+
+         $crashed = $isFatal || $hasFailure === false || $this->sweeping === true;
+         $failures = [];
+         if ($crashed) {
+            $message = $isFatal
+               ? "Isolated JIT: false child terminated with fatal error in {$fatal['file']}:{$fatal['line']}: {$fatal['message']}"
+               : "Isolated JIT: false child exited abruptly while running {$suiteDir}.";
+            $failures[] = "(suite): {$message}";
+         }
+         else if ($suiteFailed && $this->tallied === false) {
+            // ? Deliberate --fail-fast exit inside Tester::fail(): surface any
+            //   muted failures and emit the suite line once before returning
+            $quiet = Suite::$quiet;
+            $this->replay($Suite, $this->segments, $quiet, $this->Level);
+            Display::$segments = $this->segments;
+            Suite::$quiet = $quiet;
+            Suite::$output = $this->Level;
+            if (isSet($Suite->finished) === false && $this->Level === Outputs::Suite && $quiet === false) {
+               $Suite->summarize();
+            }
+            $this->tally($Suite, $this->suite, $this->title);
+         }
+
+         $payload = [
+            'passed' => $Suite instanceof Suite ? $Suite->passed : 0,
+            'failed' => $Suite instanceof Suite
+               ? ($crashed ? $Suite->failed : max(1, $Suite->failed))
+               : ($crashed ? 0 : 1),
+            'skipped' => $Suite instanceof Suite ? $Suite->skipped : 0,
+            'case' => $Suite instanceof Suite ? $Suite->case : 0,
+            'started' => $Suite instanceof Suite ? $Suite->started : $started,
+            'finished' => ($Suite instanceof Suite && isSet($Suite->finished)) ? $Suite->finished : microtime(true),
+            'assertions' => Assertions::$count - $assertionsBefore,
+            'records' => $Suite instanceof Suite ? $Suite->records : [],
+            'cases' => $cases,
+            'tallied' => $crashed ? false : $this->tallied,
+            'thrown' => null,
+            'aborted' => true,
+            'fail_fast_exit' => $crashed === false,
+            'crashed' => $crashed,
+            'failures' => $failures,
+         ];
+         $encoded = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+         if (is_string($encoded)) {
+            $this->persist($reportFile, $encoded);
+         }
+         @fflush(STDOUT);
+      });
+
+      $Suite = null;
+      $thrown = null;
+      try {
+         $Suite = $this->test(
+            $suiteDir,
+            $caseIndex > 0 ? $caseIndex : null,
+            $suiteIndex > 0 ? $suiteIndex : null
+         );
+      }
+      catch (Throwable $Throwable) {
+         $thrown = [
+            'class' => $Throwable::class,
+            'message' => $Throwable->getMessage(),
+            'file' => $Throwable->getFile(),
+            'line' => $Throwable->getLine(),
+         ];
+      }
+
+      $Resolved = $Suite ?? $this->Suite;
+      $payload = [
+         'passed' => $Resolved instanceof Suite ? $Resolved->passed : 0,
+         'failed' => $Resolved instanceof Suite ? $Resolved->failed : 0,
+         'skipped' => $Resolved instanceof Suite ? $Resolved->skipped : 0,
+         'case' => $Resolved instanceof Suite ? $Resolved->case : 0,
+         'started' => $Resolved instanceof Suite ? $Resolved->started : $started,
+         'finished' => ($Resolved instanceof Suite && isSet($Resolved->finished)) ? $Resolved->finished : microtime(true),
+         'assertions' => Assertions::$count - $assertionsBefore,
+         'records' => $Resolved instanceof Suite ? $Resolved->records : [],
+         'cases' => array_slice(Results::$cases, $casesBefore),
+         'tallied' => $this->tallied,
+         'thrown' => $thrown,
+         'aborted' => false,
+         'fail_fast_exit' => false,
+         'crashed' => false,
+         'failures' => [],
+      ];
+      $encoded = json_encode(
+         $payload,
+         JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR
+      );
+      $this->persist($reportFile, $encoded);
+      $inflight = null;
+
+      if ($Coverage !== null && $coverageFile !== '' && $this->isolatedCoverageErrors === []) {
+         if ($Coverage->Driver->running) {
+            $Coverage->Driver->stop();
+         }
+         $raw = $Coverage->Driver->collect();
+         $included = $Coverage->Driver instanceof Native ? get_included_files() : [];
+         $Snapshot = Snapshot::capture($Coverage->Driver, $raw, $included, BOOTGLY_WORKING_DIR);
+         if ($this->IsolatedSnapshots !== []) {
+            $Snapshot = Snapshot::merge(
+               [$Snapshot, ...$this->IsolatedSnapshots],
+               BOOTGLY_WORKING_DIR
+            );
+         }
+         $Snapshot->write($coverageFile);
+      }
+
+      @fflush(STDOUT);
+
+      return $thrown === null && $Suite->failed === 0;
+   }
+
+   /**
+    * Run a `JIT: false` Suite in a fresh child PHP process started with
+    * `-d opcache.jit=0` and fold its report, records, agent cases, assertions,
+    * heatmap, and optional coverage snapshot back into this run.
+    */
+   private function isolate (
+      Suite $Suite,
+      string $suiteDir,
+      null|int $index,
+      null|int $suite,
+      string $title,
+      int $assertionsBefore,
+      null|Meter $Meter,
+      null|Heatmap $Heatmap,
+      int $segments,
+      bool $quiet,
+      Outputs $Output
+   ): Suite
+   {
+      $parentPid = $this->worker ? $this->parentPid : 0;
+      if ($parentPid > 1 && function_exists('posix_getppid') && posix_getppid() !== $parentPid) {
+         exit(1);
+      }
+
+      $workspace = Temporaries::reserve('jit-isolate');
+      $canonicalWorkspace = realpath($workspace);
+      if ($canonicalWorkspace !== false) {
+         $workspace = $canonicalWorkspace;
+      }
+      $reportFile = "{$workspace}/report.json";
+      $coverageFile = $this->Coverage !== null ? "{$workspace}/coverage.json" : '';
+
+      $sigterm = defined('SIGTERM') ? (int) SIGTERM : 15;
+      $sigkill = defined('SIGKILL') ? (int) SIGKILL : 9;
+
+      $interrupted = 0;
+      $previousAsync = null;
+      /** @var array<int, int|callable> $previousHandlers */
+      $previousHandlers = [];
+      $Process = null;
+      /** @var array<int, resource> $pipes */
+      $pipes = [];
+      $PID = 0;
+      $group = false;
+      $reapedGroup = false;
+      $stderr = '';
+      $exitCode = -1;
+      $termsig = 0;
+      $report = null;
+      $Snapshot = null;
+      $coverageReadFailed = false;
+      $parentGone = false;
+
+      try {
+         $entry = BOOTGLY_WORKING_DIR . 'bootgly';
+         if (is_file($entry) === false) {
+            $entry = BOOTGLY_ROOT_DIR . 'bootgly';
+         }
+         $canonicalEntry = realpath($entry);
+         if ($canonicalEntry !== false) {
+            $entry = $canonicalEntry;
+         }
+
+         // ! Build child PHP command: carry every startup setting with opcache.jit=0
+         $command = [PHP_BINARY, '-d', 'zend.assertions=1', '-d', 'bootgly.assertions=1'];
+         foreach (self::SETTINGS as $setting) {
+            if ($setting === 'opcache.jit') {
+               $command[] = '-d';
+               $command[] = 'opcache.jit=0';
+               continue;
+            }
+            $value = ini_get($setting);
+            if ($value === false) {
+               continue;
+            }
+            $forwarded = ($value === '' && str_starts_with($setting, 'opcache.'))
+               ? '0'
+               : $value;
+            $command[] = '-d';
+            $command[] = "{$setting}={$forwarded}";
+         }
+         $command[] = $entry;
+         $command[] = 'test';
+
+         $registered = $suite !== null && $suite > 0 && $this->Suites !== null;
+         if ($registered && $this->scopeFlag !== null) {
+            $command[] = "--{$this->scopeFlag}";
+         }
+         if ($this->verbosity > 0) {
+            $command[] = '-' . str_repeat('v', $this->verbosity);
+         }
+         if ($this->sweeping === false) {
+            $command[] = '--fail-fast';
+         }
+         if (Results::$enabled === false) {
+            $command[] = '--view=list';
+            $command[] = "--output={$Output->value}";
+         }
+         if ($this->Coverage !== null) {
+            $command[] = '--coverage';
+            $driver = ($this->coverageDriver !== null && $this->coverageDriver !== '')
+               ? $this->coverageDriver
+               : Snapshot::identify($this->Coverage->Driver);
+            $command[] = "--coverage-driver={$driver}";
+            if ($driver === 'native') {
+               $command[] = "--coverage-native-mode={$this->coverageNativeMode}";
+            }
+         }
+         if ($registered) {
+            $command[] = (string) $suite;
+            if ($index !== null && $index > 0) {
+               $command[] = (string) $index;
+            }
+         }
+
+         // ! Write authenticated one-use 0600 claim inside the 0700 workspace
+         $token = bin2hex(random_bytes(32));
+         $claimPayload = json_encode([
+            'hash' => hash('sha256', $token),
+            'registered' => $registered,
+            'suiteDir' => $registered ? '' : $suiteDir,
+            'caseIndex' => $registered ? 0 : ($index ?? 0),
+            'suiteIndex' => $registered ? 0 : ($suite ?? 0),
+            'mode' => Results::$enabled ? 'agent' : 'human',
+            'quiet' => $quiet || $this->view === 'heatmap',
+            'output' => $Output->value,
+            'segments' => $segments,
+            'coverage' => $coverageFile !== '',
+         ], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+         if ($this->persist("{$workspace}/.isolate.claim", $claimPayload) === false) {
+            throw new RuntimeException("Could not persist isolated JIT: false claim for {$suiteDir}.");
+         }
+
+         // ! Sanitize environment: keep BOOTGLY_TEST_DEPTH and BOOTGLY_STORAGE_DIR,
+         //   strip agent auto-wrappers and parallel worker markers
+         /** @var array<string, string> $environment */
+         $environment = getenv();
+         foreach ([
+            ...array_merge(...array_values(Agent::MARKERS)),
+            'AI_AGENT',
+            'BOOTGLY_AGENT_STDOUT_REDIRECTED',
+            'BOOTGLY_TTY',
+            'BOOTGLY_TEST_WORKER',
+            'BOOTGLY_TEST_WORKER_SOCKET',
+            'BOOTGLY_TEST_WORKER_MODE',
+            'BOOTGLY_TEST_WORKER_COVERAGE',
+            'BOOTGLY_TEST_ISOLATE_DIR',
+            'BOOTGLY_TEST_ISOLATE_TOKEN',
+         ] as $variable) {
+            unset($environment[$variable]);
+         }
+         $environment['BOOTGLY_TTY'] = '0';
+         $environment['BOOTGLY_TEST_ISOLATE_DIR'] = $workspace;
+         $environment['BOOTGLY_TEST_ISOLATE_TOKEN'] = $token;
+
+         if ($this->workerCwd !== null && is_dir($this->workerCwd)) {
+            $working = $this->workerCwd;
+         }
+         else {
+            $cwd = getcwd();
+            $working = is_string($cwd) ? $cwd : BOOTGLY_WORKING_DIR;
+         }
+
+         $passthrough = $this->view === 'list' && Results::$enabled === false && $quiet === false;
+         $descriptors = [
+            0 => ['file', '/dev/null', 'r'],
+            1 => ['pipe', 'w'],
+            2 => ['pipe', 'w'],
+         ];
+
+         // ! Trap SIGINT/SIGTERM while the isolated child runs so Ctrl+C, CI
+         //   budget timeouts, or parallel Workers::abort() reap the child's
+         //   separate process group cleanly instead of stranding orphan servers
+         if (
+            function_exists('pcntl_signal')
+            && function_exists('pcntl_signal_get_handler')
+            && function_exists('pcntl_async_signals')
+         ) {
+            $previousAsync = pcntl_async_signals();
+            pcntl_async_signals(true);
+            foreach ([SIGINT, SIGTERM] as $sig) {
+               $previousHandlers[$sig] = pcntl_signal_get_handler($sig);
+               pcntl_signal($sig, static function (int $received) use (&$interrupted): void {
+                  $interrupted = $received;
+               });
+            }
+         }
+
+         $opened = @proc_open($command, $descriptors, $pipes, $working, $environment);
+         if (is_resource($opened) === false) {
+            throw new RuntimeException("Could not spawn isolated JIT: false child for {$suiteDir}.");
+         }
+         $Process = $opened;
+
+         stream_set_blocking($pipes[1], false);
+         stream_set_blocking($pipes[2], false);
+
+         $status = proc_get_status($Process);
+         $PID = (int) $status['pid'];
+         $running = $status['running'];
+         $final = $status;
+         if ($running) {
+            if (function_exists('posix_setpgid')) {
+               @posix_setpgid($PID, $PID);
+            }
+            if (function_exists('posix_getpgid')) {
+               $group = @posix_getpgid($PID) === $PID;
+            }
+         }
+
+         $drain = static function (array &$open) use ($passthrough, &$stderr): void {
+            foreach ($open as $fd => $Pipe) {
+               while (true) {
+                  $chunk = @fread($Pipe, 65_536);
+                  if ($chunk === false || $chunk === '') {
+                     break;
+                  }
+                  if ($fd === 1) {
+                     if ($passthrough) {
+                        fwrite(STDOUT, $chunk);
+                     }
+                  }
+                  else {
+                     if ($passthrough) {
+                        fwrite(STDERR, $chunk);
+                     }
+                     if (strlen($stderr) < 8_192) {
+                        $stderr .= substr($chunk, 0, 8_192 - strlen($stderr));
+                     }
+                  }
+               }
+               if (feof($Pipe)) {
+                  @fclose($Pipe);
+                  unset($open[$fd]);
+               }
+            }
+         };
+
+         // @@ Drive loop by child liveness (`$running`): handles stdio-closing
+         //    children without blocking in `proc_close()`, avoids pipe-EOF
+         //    deadlocks on surviving grandchildren, and checks signals/ppid
+         $open = [1 => $pipes[1], 2 => $pipes[2]];
+         $preSignaled = false;
+         $intercept = static function () use (&$interrupted): int {
+            if (function_exists('pcntl_signal_dispatch')) {
+               pcntl_signal_dispatch();
+            }
+
+            return $interrupted;
+         };
+         if ($running === false) {
+            $drain($open);
+         }
+         while ($running) {
+            if ($intercept() !== 0) {
+               break;
+            }
+            if ($parentPid > 1 && function_exists('posix_getppid') && posix_getppid() !== $parentPid) {
+               $parentGone = true;
+               break;
+            }
+
+            if ($open !== []) {
+               $read = array_values($open);
+               $write = null;
+               $except = null;
+               $ready = @stream_select($read, $write, $except, 0, 50_000);
+               if ($ready !== false && $ready > 0) {
+                  $drain($open);
+               }
+            }
+            else {
+               usleep(10_000);
+            }
+
+            if ($intercept() !== 0) {
+               break;
+            }
+
+            if ($group === false && function_exists('posix_getpgid') && @posix_getpgid($PID) === $PID) {
+               $group = true;
+            }
+
+            // ! On Linux, if the child leader is already a zombie (`Z`), its
+            //   PID is kernel-pinned against reuse — signal any lingering PGID
+            //   descendants before `proc_get_status()` reaps the zombie
+            if ($group && $preSignaled === false && function_exists('posix_kill')) {
+               $procStat = @file_get_contents("/proc/{$PID}/stat");
+               if (is_string($procStat)) {
+                  $rparen = strrpos($procStat, ')');
+                  if ($rparen !== false && ($procStat[$rparen + 2] ?? '') === 'Z') {
+                     @posix_kill(-$PID, $sigterm);
+                     $preSignaled = true;
+                  }
+               }
+            }
+
+            $state = proc_get_status($Process);
+            if ($state['running'] === false) {
+               $running = false;
+               $final = $state;
+               $drain($open);
+               break;
+            }
+         }
+
+         if ($interrupted !== 0 || $parentGone) {
+            // @ Abort isolated child subtree cleanly within Workers::abort()'s
+            //   grace window (SIGTERM -> brief grace -> SIGKILL before proc_close)
+            if ($running) {
+               if ($group === false && function_exists('posix_getpgid') && @posix_getpgid($PID) === $PID) {
+                  $group = true;
+               }
+               if ($group && function_exists('posix_kill')) {
+                  @posix_kill(-$PID, $sigterm);
+               }
+               @proc_terminate($Process, $sigterm);
+
+               $deadline = microtime(true) + 0.35;
+               while (microtime(true) < $deadline) {
+                  if ($group === false && function_exists('posix_getpgid') && @posix_getpgid($PID) === $PID) {
+                     $group = true;
+                  }
+                  $state = proc_get_status($Process);
+                  if ($state['running'] === false) {
+                     $running = false;
+                     break;
+                  }
+                  usleep(20_000);
+               }
+               if ($running) {
+                  if ($group && function_exists('posix_kill')) {
+                     @posix_kill(-$PID, $sigkill);
+                  }
+                  @proc_terminate($Process, $sigkill);
+               }
+               else if ($group && function_exists('posix_kill') && @posix_kill(-$PID, 0)) {
+                  @posix_kill(-$PID, $sigkill);
+               }
+            }
+            else if ($group && function_exists('posix_kill') && @posix_kill(-$PID, 0)) {
+               @posix_kill(-$PID, $sigkill);
+            }
+
+            foreach ($pipes as $Pipe) {
+               if (is_resource($Pipe)) {
+                  @fclose($Pipe);
+               }
+            }
+            @proc_close($Process);
+            $Process = null;
+            $reapedGroup = true;
+         }
+         else {
+            foreach ($pipes as $Pipe) {
+               if (is_resource($Pipe)) {
+                  @fclose($Pipe);
+               }
+            }
+
+            // @ Reap any lingering descendants in the owned process group
+            //   (0ms overhead when empty; never SIGKILL after empty-group break)
+            if ($group && function_exists('posix_kill') && @posix_kill(-$PID, 0)) {
+               if ($preSignaled === false) {
+                  @posix_kill(-$PID, $sigterm);
+               }
+               $alive = true;
+               $deadline = microtime(true) + 0.15;
+               $probe = 'posix_kill';
+               while (microtime(true) < $deadline) {
+                  usleep(10_000);
+                  if (@$probe(-$PID, 0) === false) {
+                     $alive = false;
+                     break;
+                  }
+               }
+               if ($alive) {
+                  @posix_kill(-$PID, $sigkill);
+               }
+            }
+            $reapedGroup = true;
+
+            $termsig = $final['signaled'] ? (int) $final['termsig'] : 0;
+            $exitCode = (int) $final['exitcode'];
+            $closed = proc_close($Process);
+            $Process = null;
+            if ($exitCode === -1 && $closed >= 0) {
+               $exitCode = $closed;
+            }
+
+            if (is_file($reportFile)) {
+               $raw = @file_get_contents($reportFile);
+               if (is_string($raw) && $raw !== '') {
+                  $decoded = json_decode($raw, true);
+                  if (is_array($decoded)) {
+                     $report = $decoded;
+                  }
+               }
+            }
+            if ($coverageFile !== '' && is_file($coverageFile)) {
+               try {
+                  $Snapshot = Snapshot::read($coverageFile);
+               }
+               catch (Throwable $Throwable) {
+                  $coverageReadFailed = true;
+                  $this->isolatedCoverageErrors[] = "Isolated JIT: false child coverage snapshot invalid for {$suiteDir}: {$Throwable->getMessage()}";
+               }
+            }
+         }
+      }
+      finally {
+         foreach ($pipes as $Pipe) {
+            if (is_resource($Pipe)) {
+               @fclose($Pipe);
+            }
+         }
+         if (is_resource($Process)) {
+            $state = proc_get_status($Process);
+            if ($state['running']) {
+               if ($group && $PID > 0 && function_exists('posix_kill')) {
+                  @posix_kill(-$PID, $sigkill);
+               }
+               @proc_terminate($Process, $sigkill);
+            }
+            else if ($reapedGroup === false && $group && $PID > 0 && function_exists('posix_kill') && @posix_kill(-$PID, 0)) {
+               @posix_kill(-$PID, $sigkill);
+            }
+            @proc_close($Process);
+            $Process = null;
+            $reapedGroup = true;
+         }
+         if ($previousAsync !== null) {
+            foreach ($previousHandlers as $sig => $handler) {
+               pcntl_signal($sig, $handler);
+            }
+            pcntl_async_signals($previousAsync);
+         }
+         self::reclaim($workspace);
+      }
+
+      if ($interrupted !== 0) {
+         if ($this->worker) {
+            exit(128 + $interrupted);
+         }
+         $this->interrupted = $interrupted;
+         $this->completed = true;
+         exit(128 + $interrupted);
+      }
+      if ($parentGone) {
+         exit(1);
+      }
+
+      if ($report === null) {
+         if ($coverageFile !== '') {
+            $this->isolatedCoverageErrors[] = "Isolated JIT: false child produced no coverage snapshot for {$suiteDir}.";
+         }
+         $detail = trim($stderr);
+         if ($termsig > 0) {
+            $message = "Isolated JIT: false child killed by signal {$termsig} while running {$suiteDir}.";
+         }
+         else if ($detail !== '') {
+            $message = "Isolated JIT: false child exited {$exitCode} while running {$suiteDir}: {$detail}";
+         }
+         else {
+            $message = "Isolated JIT: false child exited {$exitCode} without writing a report for {$suiteDir}.";
+         }
+
+         throw new RuntimeException($message);
+      }
+
+      // @ Fold suite stats, records, assertions, agent cases, and coverage
+      $Suite->passed = is_scalar($report['passed'] ?? null) ? (int) $report['passed'] : 0;
+      $Suite->failed = is_scalar($report['failed'] ?? null) ? (int) $report['failed'] : 0;
+      $Suite->skipped = is_scalar($report['skipped'] ?? null) ? (int) $report['skipped'] : 0;
+      $Suite->case = is_scalar($report['case'] ?? null) ? (int) $report['case'] : 0;
+      if (is_scalar($report['started'] ?? null)) {
+         $Suite->started = (float) $report['started'];
+      }
+      if (is_scalar($report['finished'] ?? null)) {
+         $Suite->finished = (float) $report['finished'];
+         $Suite->elapsed = $Suite->finished - $Suite->started;
+      }
+
+      /** @var array<int, array{case:int,file:string,status:string,results:array<int,bool|null>,description:null|string,message:null|string,debug:null|string,elapsed:null|string}> $records */
+      $records = [];
+      if (is_array($report['records'] ?? null)) {
+         foreach ($report['records'] as $entry) {
+            if (is_array($entry) === false) {
+               continue;
+            }
+            $results = [];
+            if (is_array($entry['results'] ?? null)) {
+               foreach ($entry['results'] as $item) {
+                  $results[] = is_bool($item) ? $item : null;
+               }
+            }
+            $records[] = [
+               'case' => is_int($entry['case'] ?? null) ? $entry['case'] : 0,
+               'file' => is_string($entry['file'] ?? null) ? $entry['file'] : '',
+               'status' => is_string($entry['status'] ?? null) ? $entry['status'] : 'skipped',
+               'results' => $results,
+               'description' => is_string($entry['description'] ?? null) ? $entry['description'] : null,
+               'message' => is_string($entry['message'] ?? null) ? $entry['message'] : null,
+               'debug' => is_string($entry['debug'] ?? null) ? $entry['debug'] : null,
+               'elapsed' => is_string($entry['elapsed'] ?? null) ? $entry['elapsed'] : null,
+            ];
+         }
+      }
+      $Suite->records = $records;
+
+      $childAssertions = is_scalar($report['assertions'] ?? null)
+         ? (int) $report['assertions']
+         : $Suite->assertions;
+      Assertions::$count = $assertionsBefore + $childAssertions;
+
+      if (is_array($report['cases'] ?? null)) {
+         foreach ($report['cases'] as $entry) {
+            if (is_array($entry)) {
+               /** @var array{suite:string,case:int,file:string,status:string,message:?string,elapsed_ms:float,skips:array<int,string>} $entry */
+               Results::$cases[] = $entry;
+            }
+         }
+      }
+
+      $failFastExit = ($report['fail_fast_exit'] ?? false) === true;
+      if ($failFastExit) {
+         $this->isolatedFailFastAborted = true;
+      }
+
+      if ($Snapshot !== null) {
+         $this->IsolatedSnapshots[] = $Snapshot;
+      }
+      else if ($coverageFile !== '' && $failFastExit === false && $coverageReadFailed === false) {
+         $this->isolatedCoverageErrors[] = "Isolated JIT: false child produced no coverage snapshot for {$suiteDir}.";
+      }
+
+      $this->tallied = ($report['tallied'] ?? false) === true;
+
+      if (is_array($report['thrown'] ?? null)) {
+         $thrownClass = is_string($report['thrown']['class'] ?? null) ? $report['thrown']['class'] : RuntimeException::class;
+         $thrownMessage = is_string($report['thrown']['message'] ?? null) ? $report['thrown']['message'] : '';
+         $thrownFile = is_string($report['thrown']['file'] ?? null) ? $report['thrown']['file'] : '';
+         $thrownLine = is_int($report['thrown']['line'] ?? null) ? $report['thrown']['line'] : 0;
+         $location = $thrownFile !== '' ? " (at {$thrownFile}:{$thrownLine})" : '';
+         $detail = "{$thrownMessage}{$location}";
+         throw match ($thrownClass) {
+            LogicException::class => new LogicException($detail),
+            InvalidArgumentException::class => new InvalidArgumentException($detail),
+            RuntimeException::class => new RuntimeException($detail),
+            default => new RuntimeException("{$thrownClass}: {$detail}"),
+         };
+      }
+
+      if (($report['crashed'] ?? false) === true) {
+         $crashDetail = '';
+         if (is_array($report['failures'] ?? null) && is_string($report['failures'][0] ?? null)) {
+            $crashDetail = $report['failures'][0];
+            if (str_starts_with($crashDetail, '(suite): ')) {
+               $crashDetail = substr($crashDetail, 9);
+            }
+         }
+         if ($crashDetail === '') {
+            $crashDetail = "Isolated JIT: false child exited abruptly while running {$suiteDir}.";
+         }
+         $this->tallied = false;
+
+         throw new RuntimeException($crashDetail);
+      }
+
+      // @ Mirror Suite::summarize()'s incremental Results accounting so an
+      //   in-process --fail-fast exit in a later suite never miscounts this
+      //   isolated suite as skipped (Suites::summarize() overwrites on normal end)
+      if (Results::$enabled) {
+         if ($Suite->failed > 0) {
+            Results::$suitesFailed++;
+         }
+         else if ($Suite->passed === 0 && $Suite->skipped > 0) {
+            Results::$suitesSkipped++;
+         }
+         else {
+            Results::$suitesPassed++;
+         }
+         Results::$assertions += $childAssertions;
+         $finished = isSet($Suite->finished) ? $Suite->finished : microtime(true);
+         Results::$durationMs += max(0.0, ($finished - $Suite->started) * 1000.0);
+      }
+
+      if ($Meter !== null && $Heatmap !== null) {
+         if ($Suite->records !== []) {
+            $this->plot($Suite, $Meter, $Heatmap, $title);
+         }
+         else {
+            $this->failures += $Suite->failed;
+         }
+      }
+
+      return $Suite;
+   }
+
+   /**
+    * Best-effort recursive removal of a temporary isolated suite workspace
+    * without following symlinks or descending into foreign-owned directories.
+    */
+   private static function reclaim (string $path, null|int $owner = null): void
+   {
+      $path = rtrim($path, '/\\');
+      $name = basename($path);
+      if ($name === '' || $name === '.' || $name === '..') {
+         return;
+      }
+
+      if ($owner === null) {
+         $owner = self::identify();
+         if (DIRECTORY_SEPARATOR !== '\\' && $owner === null) {
+            return;
+         }
+      }
+
+      clearstatcache(true, $path);
+      $state = @lstat($path);
+      if (is_array($state) === false) {
+         return;
+      }
+      if ($owner !== null && (int) $state['uid'] !== $owner) {
+         return;
+      }
+      if (((int) $state['mode'] & 0o170000) !== 0o040000) {
+         @unlink($path);
+
+         return;
+      }
+
+      if (@chmod($path, 0o700) === false) {
+         return;
+      }
+      $Directory = @opendir($path);
+      if ($Directory !== false) {
+         try {
+            while (($entry = readdir($Directory)) !== false) {
+               if ($entry === '.' || $entry === '..') {
+                  continue;
+               }
+               self::reclaim("{$path}/{$entry}", $owner);
+            }
+         }
+         finally {
+            closedir($Directory);
+         }
+      }
+
+      @rmdir($path);
    }
 
    /**
@@ -2089,7 +3355,14 @@ class TestCommand extends Command
       //   launcher never wraps workers in a second stdout-capturing process
       /** @var array<string, string> $environment */
       $environment = getenv();
-      foreach ([...array_merge(...array_values(Agent::MARKERS)), 'AI_AGENT', 'BOOTGLY_AGENT_STDOUT_REDIRECTED', 'BOOTGLY_TTY'] as $variable) {
+      foreach ([
+         ...array_merge(...array_values(Agent::MARKERS)),
+         'AI_AGENT',
+         'BOOTGLY_AGENT_STDOUT_REDIRECTED',
+         'BOOTGLY_TTY',
+         'BOOTGLY_TEST_ISOLATE_DIR',
+         'BOOTGLY_TEST_ISOLATE_TOKEN',
+      ] as $variable) {
          unset($environment[$variable]);
       }
       $environment['BOOTGLY_TEST_WORKER_MODE'] = Results::$enabled ? 'agent' : 'human';
@@ -2846,6 +4119,7 @@ class TestCommand extends Command
          : BOOTGLY_ROOT_DIR . $bootstrap_file;
 
       $JIT = false;
+      $assertionsBefore = Assertions::$count;
       // ? Whether the suite returned — one that threw gets tallied by record()
       //   after Suite::abort() settles its unreached cases
       $returned = false;
@@ -2859,7 +4133,7 @@ class TestCommand extends Command
 
          // ? Trace each suite boundary to STDERR (immune to Display muting) — set
          //   BOOTGLY_TEST_TRACE=1 to locate a stall in otherwise-silent suites.
-         if (Environment::get('BOOTGLY_TEST_TRACE')) {
+         if ($this->isolated === false && Environment::get('BOOTGLY_TEST_TRACE')) {
             fwrite(STDERR, "[test-trace] suite {$suite}: {$suite_dir}" . PHP_EOL);
          }
 
@@ -2951,9 +4225,37 @@ class TestCommand extends Command
             $Suite->target = $index;
          }
 
-         // ! JIT — a Suite an engine defect crashes under the JIT runs with it off
-         //   (`@`: a JIT disabled at startup cannot change at runtime — the call
-         //   warns and returns false, and the Suite runs as the process does)
+         // ! JIT isolation (TSUITE-16) — when a `JIT: false` Suite meets an active
+         //   JIT, run it in a fresh child PHP process started with `-d opcache.jit=0`
+         //   so neither its `autoBoot` closure, its cases, nor classes compiled
+         //   by earlier suites execute JIT code.
+         if (
+            $Suite->JIT === false
+            && $this->isolated === false
+            && $this->probe()
+            && function_exists('proc_open')
+         ) {
+            $Suite = $this->isolate(
+               Suite: $Suite,
+               suiteDir: $suite_dir,
+               index: $index,
+               suite: $suite,
+               title: $title,
+               assertionsBefore: $assertionsBefore,
+               Meter: $Meter,
+               Heatmap: $Heatmap,
+               segments: $segments,
+               quiet: $quiet,
+               Output: $output
+            );
+            $returned = true;
+
+            return $Suite;
+         }
+
+         // ! JIT fallback — when `proc_open` is unavailable or the JIT is already
+         //   off/disabled at startup (`@`: a JIT disabled at startup cannot change
+         //   at runtime — the call warns and returns false)
          $JIT = $Suite->JIT ? false : @ini_set('opcache.jit', '0');
 
          $autoBoot = $Suite->autoBoot ?? false;

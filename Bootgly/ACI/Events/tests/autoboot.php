@@ -19,6 +19,9 @@ return new Suite(
    autoReport: true,
    autoSummarize: true,
    exitOnFailure: true,
+   // ! PHP 8.5's tracing JIT crashes this suite with SIGSEGV (PHP-7 / EVENTS-8
+   //   engine defect): run this suite isolated with the JIT off until fixed
+   JIT: false,
    // * Data
    suiteName: __NAMESPACE__,
    tests: [
