@@ -88,6 +88,14 @@ class Decoder_ extends Decoders
          return States::Rejected;
       }
 
+      // ? Enforce the configured Origin allowlist BEFORE authentication guards
+      //   (H-WS-6): refuse cross-site browser handshakes with 403 before any
+      //   guard runs.
+      if (Handshake::admit($Frame->fields) === false) {
+         $Package->reject(Handshake::deny(403));
+         return States::Rejected;
+      }
+
       // ? Authenticate the handshake against the configured guards, if any.
       $Authenticated = null;
       if (Handshake::$Guards !== []) {
@@ -99,8 +107,8 @@ class Decoder_ extends Decoders
          }
       }
 
-      // ? Custom upgrade predicate (Events::HandshakeRequested), e.g. an Origin
-      //   allowlist; a `false` return rejects the upgrade with 403.
+      // ? Custom upgrade predicate (Events::HandshakeRequested);
+      //   a `false` return rejects the upgrade with 403.
       if (Handshake::permit($Frame->fields) === false) {
          $Package->reject(Handshake::deny(403));
          return States::Rejected;

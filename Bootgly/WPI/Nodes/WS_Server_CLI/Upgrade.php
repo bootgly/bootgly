@@ -12,11 +12,10 @@ namespace Bootgly\WPI\Nodes\WS_Server_CLI;
 
 
 use function getmypid;
+use function in_array;
 use function is_array;
 use function is_string;
 use function max;
-use function preg_match;
-use function str_contains;
 use function strtolower;
 use Closure;
 use InvalidArgumentException;
@@ -24,6 +23,7 @@ use SensitiveParameter;
 
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
+use Bootgly\WPI\Modules\HTTP\Origin;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Protocol;
@@ -154,7 +154,7 @@ class Upgrade implements Protocol
       // * Config
       // # Access
       $this->anonymous = $anonymous;
-      $this->origins = self::validate($origins);
+      $this->origins = Origin::normalize($origins, wildcard: true, label: 'Upgrade origin');
       // # Limits
       $this->heartbeatInterval = $heartbeatInterval;
       $this->idleTimeout = $idleTimeout;
@@ -402,11 +402,11 @@ class Upgrade implements Protocol
          return false;
       }
       // ? The opaque origin (a sandboxed frame, a file, a redirect chain)
-      if ($origin === 'null') {
+      if (strtolower($origin) === 'null') {
          return false;
       }
 
-      $Parts = self::parse($origin);
+      $Parts = Origin::parse($origin);
       if ($Parts === null) {
          return false;
       }
@@ -416,152 +416,23 @@ class Upgrade implements Protocol
       if ($this->origins === ['*']) {
          return true;
       }
-      $serialized = self::serialize($scheme, $host, $port);
-      foreach ($this->origins as $allowed) {
-         if ($allowed === $serialized) {
-            return true;
-         }
+      if (in_array(Origin::serialize($scheme, $host, $port), $this->origins, true)) {
+         return true;
       }
 
       // ? Same origin: the Origin authority is the request's Host. The scheme
-      //   is ignored on plaintext (a proxy may terminate TLS before it); a
-      //   TLS request refuses a plaintext page.
-      if ($Request->secure && $scheme !== 'https') {
+      //   is constrained to `https` on TLS and `http`/`https` on plaintext
+      //   (a proxy may terminate TLS before it).
+      if ($Request->secure ? $scheme !== 'https' : ($scheme !== 'http' && $scheme !== 'https')) {
          return false;
       }
-      if (preg_match('/^(\[[0-9a-f:.]+\]|[^:\[\]\/\s]+)(?::(\d{1,5}))?$/', strtolower($Request->host), $Host) !== 1) {
+      $HostParts = Origin::parse("{$scheme}://{$Request->host}");
+      if ($HostParts === null) {
          return false;
       }
-      $authority = isSet($Host[2])
-         ? (int) $Host[2]
-         : self::locate($scheme);
 
       // :
-      return $Host[1] === $host && $authority !== 0 && $authority === $port;
-   }
-
-   /**
-    * Split a serialized origin into its lowercase scheme, host and port (the
-    * scheme's default when absent; `0` when the scheme has none).
-    *
-    * @param bool $strict Read a configured entry: its host must be ASCII
-    *        letters, digits, hyphens and underscores in dot-separated labels
-    *        that neither start nor end with a hyphen, or a bracketed IPv6
-    *        address. Without it (an incoming `Origin`), any host a browser may
-    *        send passes; one that is not matches no listed entry, and an
-    *        `['*']` endpoint admits it like any other origin.
-    *
-    * @return null|array{string,string,int} `null` when `$origin` is not a
-    *         serialized origin (a path, a trailing slash, userinfo, a query,
-    *         or a host the mode refuses).
-    */
-   private static function parse (string $origin, bool $strict = false): null|array
-   {
-      // ?
-      $matched = preg_match(
-         $strict
-            ? '/^([a-z][a-z0-9+.\-]*):\/\/(\[[0-9a-f:.]+\]|[a-z0-9_](?:[a-z0-9_\-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_\-]*[a-z0-9_])?)*\.?)(?::(\d{1,5}))?$/'
-            : '/^([a-z][a-z0-9+.\-]*):\/\/(\[[0-9a-f:.]+\]|[^\/?#@:\[\]\s]+)(?::(\d{1,5}))?$/',
-         strtolower($origin),
-         $Parts
-      );
-      if ($matched !== 1) {
-         return null;
-      }
-
-      // !
-      $scheme = $Parts[1];
-      $host = $Parts[2];
-      $port = isSet($Parts[3])
-         ? (int) $Parts[3]
-         : self::locate($scheme);
-      if (isSet($Parts[3]) && ($port < 1 || $port > 65535)) {
-         return null;
-      }
-
-      // :
-      return [$scheme, $host, $port];
-   }
-
-   /**
-    * The default port of an origin scheme, or `0` when it has none.
-    */
-   private static function locate (string $scheme): int
-   {
-      return match ($scheme) {
-         'http' => 80,
-         'https' => 443,
-         default => 0,
-      };
-   }
-
-   /**
-    * Serialize an origin with its port made explicit.
-    */
-   private static function serialize (string $scheme, string $host, int $port): string
-   {
-      // :
-      return $port === 0
-         ? "{$scheme}://{$host}"
-         : "{$scheme}://{$host}:{$port}";
-   }
-
-   /**
-    * Normalize the configured cross-origin list.
-    *
-    * @param array<mixed> $origins
-    *
-    * @return array<int,string>
-    *
-    * @throws InvalidArgumentException On an entry that is not a serialized origin.
-    */
-   private static function validate (array $origins): array
-   {
-      // ? Every origin, alone
-      if ($origins === ['*']) {
-         return ['*'];
-      }
-
-      // @@
-      $normalized = [];
-      foreach ($origins as $origin) {
-         if (is_string($origin) === false) {
-            throw new InvalidArgumentException('An Upgrade origin must be a string.');
-         }
-         if ($origin === '*') {
-            throw new InvalidArgumentException("The Upgrade origin '*' must be the only entry.");
-         }
-         if (strtolower($origin) === 'null') {
-            throw new InvalidArgumentException("The opaque origin 'null' is always refused: it cannot be allowed.");
-         }
-         if (str_contains($origin, '*')) {
-            throw new InvalidArgumentException(
-               "The Upgrade origin '{$origin}' has a wildcard: list each origin (scheme://host[:port]); only ['*'] alone allows every origin."
-            );
-         }
-         if (preg_match('/[\x00-\x20\x7f]/', $origin) === 1) {
-            throw new InvalidArgumentException(
-               "The Upgrade origin '{$origin}' has whitespace or a control character: write scheme://host[:port] alone."
-            );
-         }
-         if (preg_match('/[\x80-\xff]/', $origin) === 1) {
-            throw new InvalidArgumentException(
-               "The Upgrade origin '{$origin}' is not ASCII: write its host as a browser sends it (an IDN in punycode, xn--…)."
-            );
-         }
-
-         $Parts = self::parse($origin, strict: true);
-         if ($Parts === null) {
-            throw new InvalidArgumentException(
-               "The Upgrade origin '{$origin}' is not a serialized origin: write scheme://host[:port], with no path, trailing slash or userinfo."
-            );
-         }
-
-         $normalized[] = self::serialize(...$Parts);
-      }
-
-      // :
-      return $normalized;
+      return $HostParts[1] === $host && $HostParts[2] !== 0 && $HostParts[2] === $port;
    }
 
    /**

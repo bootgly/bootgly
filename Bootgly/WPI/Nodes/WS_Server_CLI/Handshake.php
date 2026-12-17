@@ -29,6 +29,7 @@ use function trim;
 use Closure;
 use SensitiveParameter;
 
+use Bootgly\WPI\Modules\HTTP\Origin;
 use Bootgly\WPI\Modules\WS;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authenticating\Guard;
 use Bootgly\WPI\Nodes\WS_Server_CLI\Handshake\Request;
@@ -44,7 +45,9 @@ class Handshake
    public static bool $compression = true;
    /** @var array<object> */
    public static array $Guards = [];
-   // @ Custom upgrade predicate (Events::HandshakeRequested) — e.g. Origin allowlist.
+   /** @var array<int,string> Normalized allowed origins (`Origin::normalize()`); empty keeps the check off. */
+   public static array $origins = [];
+   // @ Custom upgrade predicate (Events::HandshakeRequested).
    public static null|Closure $predicate = null;
    /**
     * HTTP fallback for plain (non-upgrade) requests — lets the server hand
@@ -297,6 +300,28 @@ class Handshake
    }
 
    /**
+    * Enforce the configured `Origin` allowlist (`$origins`), if any.
+    *
+    * When `$origins` is empty, the check is inactive and every upgrade passes
+    * (dedicated servers are cross-origin by default). When non-empty, a request
+    * carrying no `Origin` header (non-browser client) is admitted; a request
+    * carrying an unlisted, malformed, empty, opaque (`null`) or repeated
+    * `Origin` is refused so callers answer `403` before running guards.
+    *
+    * @param array<string, mixed> $fields Lowercased header map from Frame::parse().
+    */
+   public static function admit (#[SensitiveParameter] array $fields): bool
+   {
+      // ? Allowlist inactive when empty
+      if (self::$origins === []) {
+         return true;
+      }
+
+      // :
+      return Origin::admit($fields['origin'] ?? null, self::$origins);
+   }
+
+   /**
     * Run handshake authentication guards against the upgrade request.
     *
     * @param array<string, mixed> $fields Lowercased header map from Frame::parse().
@@ -351,8 +376,9 @@ class Handshake
 
    /**
     * Run the custom upgrade predicate (Events::HandshakeRequested) against the
-    * parsed request — e.g. an Origin allowlist or a rate-limit gate. Returns
-    * true when no predicate is configured.
+    * parsed request — e.g. a post-auth policy, a rate-limit gate, or rejecting
+    * non-browser clients that omit `Origin`. Returns true when no predicate is
+    * configured.
     *
     * @param array<string, mixed> $fields Lowercased header map from Frame::parse().
     */

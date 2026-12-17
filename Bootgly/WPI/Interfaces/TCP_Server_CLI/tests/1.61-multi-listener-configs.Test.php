@@ -284,6 +284,7 @@ return new Test(
       $oldSubprotocols = Handshake::$subprotocols;
       $oldCompression = Handshake::$compression;
       $OldGuards = Handshake::$Guards;
+      $oldOrigins = Handshake::$origins;
       $OldFallback = Handshake::$fallback;
       $OldFraming = WSDecoders::$Framing;
       $oldHeartbeatInterval = Session::$heartbeatInterval;
@@ -328,6 +329,7 @@ return new Test(
          Handshake::$subprotocols = $oldSubprotocols;
          Handshake::$compression = $oldCompression;
          Handshake::$Guards = $OldGuards;
+         Handshake::$origins = $oldOrigins;
          Handshake::$fallback = $OldFallback;
          WSDecoders::$Framing = $OldFraming;
          Session::$heartbeatInterval = $oldHeartbeatInterval;

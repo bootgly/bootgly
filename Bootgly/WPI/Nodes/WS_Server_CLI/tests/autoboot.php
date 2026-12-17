@@ -67,6 +67,9 @@ return new Suite(
       '8.20-ping_flood_and_coalescing',
       // # 1.4.16: H-WS-8 — 0-byte fragment deadline/cap, unsolicited PONG cap, zero-copy offset pipeline
       '8.21-zero_byte_and_pong_hardening',
+      // # 1.5.0: H-WS-6 — Allowed origins on the dedicated WebSocket server (canonical Origin, Configs::$origins, ordering, startup warning, live E2E)
+      '8.22-allowed_origins',
+      '8.23-allowed_origins_live',
       // # Keep last: the suite leaves no upgrade registry, relay or drain state behind
       '8.17-upgrade_state_clean'
    ]
