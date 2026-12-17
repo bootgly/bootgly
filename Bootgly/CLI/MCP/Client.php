@@ -383,6 +383,7 @@ final class Client extends Transport
       if ($this->process === null) {
          $this->launch();
       }
+      $Process = $this->process;
       $stateless = in_array($Exchange->revision, MCP::STATELESS, true);
       $this->queue .= "{$Exchange->message}\n";
       // ! How many queued bytes end the message: the notification is sent once they are written
@@ -391,34 +392,45 @@ final class Client extends Transport
       // @@
       while (true) {
          // @@ The whole lines read so far
-         try {
-            while (($line = $this->next()) !== null) {
-               $Reply = $this->handle($line, $Exchange, $stateless);
-               if ($Reply !== null) {
-                  return $Reply;
+         if ($this->process === $Process) {
+            try {
+               while (($line = $this->next()) !== null) {
+                  $Reply = $this->handle($line, $Exchange, $stateless);
+                  if ($Reply !== null) {
+                     return $Reply;
+                  }
+                  if ($this->process !== $Process) {
+                     break;
+                  }
                }
             }
-         }
-         catch (Failure $Failure) {
-            // ? A line refused before this message was written: the server never gets it
-            $length = strlen($Exchange->message) + 1;
-            if ($end >= $length) {
-               $this->queue = substr($this->queue, 0, $end - $length) . substr($this->queue, $end);
-            }
-            // ? Partly written: only a new process keeps it from running
-            else if ($end > 0) {
-               $this->discard();
-            }
-            // ? Written whole: its answer — or a refusal naming none — may still come
-            else if ($Exchange->id !== null) {
-               $this->abandon($Exchange->id);
-            }
+            catch (Failure $Failure) {
+               if ($this->process === $Process) {
+                  // ? A line refused before this message was written: the server never gets it
+                  $length = strlen($Exchange->message) + 1;
+                  if ($end >= $length) {
+                     $this->queue = substr($this->queue, 0, $end - $length) . substr($this->queue, $end);
+                  }
+                  // ? Partly written: only a new process keeps it from running
+                  else if ($end > 0) {
+                     $this->discard();
+                  }
+                  // ? Written whole: its answer — or a refusal naming none — may still come
+                  else if ($Exchange->id !== null) {
+                     $this->abandon($Exchange->id);
+                  }
+               }
 
-            throw $Failure;
+               throw $Failure;
+            }
          }
          // ?: A notification is done once written
          if ($Exchange->id === null && $end <= 0) {
             return new Reply;
+         }
+         // ? A Sink or Reporter closed or replaced the child during this call
+         if ($this->process !== $Process) {
+            throw new Failure(Kinds::Transport, 'MCP stdio client: the server process was closed.');
          }
 
          // ? Past the deadline: the request (written, or still queued) may still be answered — or refused naming no id
@@ -480,12 +492,44 @@ final class Client extends Transport
          }
 
          // @ Write what stdin takes now
-         if ($Writable !== [] && $this->input !== null) {
+         if ($Writable !== [] && $this->input !== null && $Writable[0] === $this->input) {
             $written = @fwrite($this->input, $this->queue);
             if ($written === false) {
-               $this->discard();
+               $exited = $this->confirm($deadline, $Exchange->id !== null);
+               if ($Exchange->id !== null && $this->buffer !== '') {
+                  try {
+                     while (($line = $this->next()) !== null) {
+                        $Reply = $this->handle($line, $Exchange, $stateless);
+                        if ($Reply !== null) {
+                           if ($this->process === $Process) {
+                              $this->discard();
+                           }
 
-               throw new Failure(Kinds::Transport, 'MCP stdio client: the server process closed its input.');
+                           return $Reply;
+                        }
+                        if ($this->process !== $Process) {
+                           throw new Failure(Kinds::Transport, 'MCP stdio client: the server process was closed.');
+                        }
+                     }
+                  }
+                  catch (Failure $Failure) {
+                     if ($this->process === $Process) {
+                        $this->discard();
+                     }
+
+                     throw $Failure;
+                  }
+               }
+               if ($this->process === $Process) {
+                  $this->discard();
+               }
+
+               throw new Failure(
+                  Kinds::Transport,
+                  $exited
+                     ? 'MCP stdio client: the server process exited.'
+                     : 'MCP stdio client: the server process closed its input.'
+               );
             }
             $this->queue = (string) substr($this->queue, $written);
             $end -= $written;
@@ -493,6 +537,10 @@ final class Client extends Transport
 
          // @@ Read what stdout and stderr hold, apart
          foreach ($Readable as $Pipe) {
+            if ($Pipe !== $this->output && $Pipe !== $this->error) {
+               continue;
+            }
+
             $chunk = fread($Pipe, 65_536);
             $chunk = $chunk === false ? '' : $chunk;
 
@@ -510,7 +558,9 @@ final class Client extends Transport
 
             // ? stdout ended: the child is gone
             if ($chunk === '' && feof($Pipe)) {
-               $this->discard();
+               if ($this->process === $Process) {
+                  $this->discard();
+               }
 
                throw new Failure(Kinds::Transport, 'MCP stdio client: the server process exited.');
             }
@@ -838,7 +888,105 @@ final class Client extends Transport
    }
 
    /**
-    * Whether the child still runs.
+    * Confirm, after stdin failed with EPIPE, whether the child actually exited
+    * (or closed stdout while exiting) rather than closing only stdin while alive.
+    * When `$collect` is true, appends up to 1 MiB of unread stdout bytes into
+    * `$this->buffer` so an already-sent Reply or `id: null` refusal is preserved.
+    */
+   private function confirm (int $deadline, bool $collect = false): bool
+   {
+      $Output = $this->output;
+      $read = 0;
+
+      // ?: Already exited / reapable — drain any unread reply bytes left in stdout first
+      if ($this->check() === false) {
+         if ($collect && $Output !== null) {
+            while ($read < 1_048_576) {
+               $chunk = @fread($Output, 65_536);
+               if ($chunk === false || $chunk === '') {
+                  break;
+               }
+               $this->buffer .= $chunk;
+               $read += strlen($chunk);
+            }
+         }
+
+         return true;
+      }
+      if ($Output === null) {
+         return false;
+      }
+
+      // @ A dying child closes fd 0 (stdin) before fd 1 (stdout) and exit
+      //   reapability: watch stdout briefly (wakes at once on EOF) without
+      //   exceeding the call deadline.
+      $now = (int) hrtime(true);
+      $limit = min($deadline, $now <= PHP_INT_MAX - 50_000_000 ? $now + 50_000_000 : PHP_INT_MAX);
+      $errors = 0;
+      $once = true;
+      while ($once || (int) hrtime(true) < $limit) {
+         $once = false;
+         $remaining = $limit - (int) hrtime(true);
+         $seconds = $remaining > 0 ? intdiv($remaining, 1_000_000_000) : 0;
+         $microseconds = $remaining > 0 ? intdiv($remaining % 1_000_000_000, 1_000) : 0;
+         $Check = [$Output];
+         $Write = null;
+         $Except = null;
+         $ready = @stream_select($Check, $Write, $Except, $seconds, $microseconds);
+         if ($ready === false) {
+            if ($this->check() === false) {
+               break;
+            }
+            if (++$errors >= 3) {
+               break;
+            }
+            usleep(1_000);
+
+            continue;
+         }
+         if ($ready > 0) {
+            $chunk = @fread($Output, 65_536);
+            if (($chunk === false || $chunk === '') && feof($Output)) {
+               return true;
+            }
+            if (is_string($chunk) && $chunk !== '') {
+               if ($collect) {
+                  $this->buffer .= $chunk;
+               }
+               $read += strlen($chunk);
+               if ($read >= 1_048_576) {
+                  break;
+               }
+            }
+            if ($this->check() === false) {
+               break;
+            }
+
+            continue;
+         }
+
+         break;
+      }
+
+      $exited = $this->check() === false;
+      if ($exited && $collect) {
+         while ($read < 1_048_576) {
+            $chunk = @fread($Output, 65_536);
+            if ($chunk === false || $chunk === '') {
+               break;
+            }
+            $this->buffer .= $chunk;
+            $read += strlen($chunk);
+         }
+      }
+
+      // :
+      return $exited;
+   }
+   /**
+    * Whether the child process is still running.
+    *
+    * @phpstan-impure
     */
    private function check (): bool
    {
@@ -903,11 +1051,12 @@ final class Client extends Transport
             @fclose($Pipe);
          }
       }
-      if ($this->process !== null) {
+      $Process = $this->process;
+      if ($Process !== null) {
          if ($this->check()) {
-            @proc_terminate($this->process, 9);
+            @proc_terminate($Process, 9);
          }
-         @proc_close($this->process);
+         @proc_close($Process);
       }
 
       $this->process = null;

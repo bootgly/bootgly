@@ -53,7 +53,7 @@ class Configs extends TCPConfigs
    /** Backoff cap in seconds. */
    public private(set) int $reconnectMaxDelay;
    /**
-    * Total wall-clock budget in seconds for the whole reconnect campaign
+    * Total monotonic time budget in seconds for the whole reconnect campaign
     * (`0` = unbounded). Guarantees the loop terminates even with unlimited
     * attempts, so a permanently dead port cannot re-dial forever.
     */
