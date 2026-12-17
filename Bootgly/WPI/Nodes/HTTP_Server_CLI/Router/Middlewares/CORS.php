@@ -19,9 +19,13 @@ use Closure;
 use InvalidArgumentException;
 
 use Bootgly\API\Workables\Server\Middleware;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middleware\Refusal;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Sealing;
 
 
-class CORS implements Middleware
+class CORS implements Middleware, Sealing
 {
    // * Config
    /** @var array<string> */
@@ -42,6 +46,17 @@ class CORS implements Middleware
     * @var array<int,string>
     */
    public private(set) array $expose;
+   /**
+    * Optional custom refusal callback invoked when a cross-origin request is rejected.
+    *
+    * Receives `($Request, $Response)` after `Vary: Origin` has been set (with
+    * no `Access-Control-Allow-*` headers) and the response status has been
+    * primed to `403`. Returning a response keeps `403`; throwing (e.g. a
+    * `Web\API\Problem`) propagates cleanly with `Vary: Origin` intact.
+    *
+    * @var null|Closure(Request,Response):object
+    */
+   public private(set) null|Closure $Fallback;
 
    // * Data
    // ...
@@ -65,6 +80,11 @@ class CORS implements Middleware
     * @param array<int|string,mixed> $expose Response header names the browser may
     *        expose to the calling script (e.g. `Mcp-Session-Id`,
     *        `WWW-Authenticate`). Each must be an RFC 9110 token.
+    * @param null|Closure(Request,Response):object $Fallback Optional custom
+    *        refusal callback invoked on `403` after `Vary: Origin` has been
+    *        stamped (with no `Access-Control-Allow-*` headers). When null, the
+    *        refusal answers `application/problem+json` if `Accept` prefers JSON
+    *        (with `Vary: Origin, Accept`) and `'Origin not allowed'` otherwise.
     *
     * @throws InvalidArgumentException When an exposed header name is not an RFC 9110 token.
     */
@@ -74,7 +94,8 @@ class CORS implements Middleware
       array $headers = ['Content-Type', 'Authorization'],
       int $maxAge = 86400,
       bool $credentials = false,
-      array $expose = []
+      array $expose = [],
+      null|Closure $Fallback = null
    )
    {
       // ? Exposed header names are RFC 9110 tokens (field-name syntax).
@@ -99,6 +120,7 @@ class CORS implements Middleware
       $this->maxAge = $maxAge;
       $this->credentials = $credentials;
       $this->expose = $names;
+      $this->Fallback = $Fallback;
    }
 
    public function process (object $Request, object $Response, Closure $next): object
@@ -121,7 +143,15 @@ class CORS implements Middleware
       //   configured.
       if ($origin !== null && $wildcard === false) {
          if (in_array($origin, $this->origins, true) === false) {
-            return $Response(code: 403, body: 'Origin not allowed'); // @phpstan-ignore-line
+            return Refusal::respond(
+               $Request,
+               $Response,
+               code: 403,
+               body: 'Origin not allowed',
+               detail: 'Origin not allowed',
+               Fallback: $this->Fallback,
+               vary: ['Origin']
+            );
          }
       }
 
@@ -162,5 +192,14 @@ class CORS implements Middleware
 
       // :
       return $next($Request, $Response);
+   }
+
+   /**
+    * Seal a deferred `403` refusal produced by a custom `$Fallback` so `Vary: Origin`
+    * stays attached and an accidental 2xx/3xx status is normalized back to `403`.
+    */
+   public function seal (Request $Request, Response $Response): void
+   {
+      Refusal::seal($Request, $Response, 403);
    }
 }

@@ -58,5 +58,8 @@ return new Suite(
       // # 1.5.0: bounded request Content-Encoding decompression
       '14.1-decompression',
       '14.2-decompression_security_and_limits',
+      // # 1.5.0: RFC 9457 problem+json refusals and Fallback on CORS and RateLimit
+      '1.4-cors_problem_refusal',
+      '2.8-rate_limit_problem_refusal',
    ]
 );

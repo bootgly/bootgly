@@ -621,6 +621,7 @@ return new Suite(
          '1.2-middleware-cors_preflight',
          '1.3-middleware-cors_expose_headers',
          '1.4-middleware-cors_expose_disallowed',
+         '1.5-middleware-cors_problem_refusal',
          // SecureHeaders
          '2.1-middleware-secure_headers',
          // RequestId
@@ -636,6 +637,7 @@ return new Suite(
          '6.2-middleware-body_parser_413',
          // RateLimit
          '7.1-middleware-rate_limit',
+         '7.2-middleware-rate_limit_problem_refusal',
          // TrustedProxy
          '8.1-middleware-trusted_proxy',
          '8.2-middleware-trusted_proxy_header',

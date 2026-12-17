@@ -36,7 +36,11 @@ use InvalidArgumentException;
 use Bootgly\ABI\Clock;
 use Bootgly\ABI\Resources\Cache;
 use Bootgly\API\Workables\Server\Middleware;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middleware\Refusal;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit\Algorithms;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Sealing;
 
 
 /**
@@ -60,7 +64,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit\Algorithms;
  *    create independent policies must pass explicit scopes. A shared global
  *    scope is intended for route-disjoint policies, so one request is counted once.
  */
-class RateLimit implements Middleware
+class RateLimit implements Middleware, Sealing
 {
    // * Config
    public private(set) int $limit;
@@ -88,6 +92,17 @@ class RateLimit implements Middleware
    public private(set) string $scope;
    /** Stable identity for its optional aggregate counter. */
    public private(set) string $globalScope;
+   /**
+    * Optional custom refusal callback invoked when a request exceeds the limit.
+    *
+    * Receives `($Request, $Response)` after `X-RateLimit-*` and `Retry-After`
+    * have been set and the response status has been primed to `429`. Returning
+    * a response keeps `429`; throwing (e.g. a `Web\API\Problem`) propagates
+    * cleanly with the rate-limit headers intact.
+    *
+    * @var null|Closure(Request,Response):object
+    */
+   public private(set) null|Closure $Fallback;
 
    // * Data
    protected Cache $Cache;
@@ -112,6 +127,12 @@ class RateLimit implements Middleware
     *    window below 1 would keep them forever, and the sliding algorithm
     *    keeps its counters two windows, which must fit `Cache::HORIZON`.
     *
+    * @param null|Closure(Request,Response):object $Fallback Optional custom
+    *    refusal callback invoked on `429` after `X-RateLimit-*` and
+    *    `Retry-After` have been stamped. When null, the refusal answers
+    *    `application/problem+json` if `Accept` prefers JSON (with
+    *    `Vary: Accept`) and `'Too Many Requests'` otherwise.
+    *
     * @throws InvalidArgumentException When `$window` is below 1 or above half of `Cache::HORIZON`.
     */
    public function __construct (
@@ -125,7 +146,8 @@ class RateLimit implements Middleware
       null|Clock|Closure $clock = null,
       null|Cache $Cache = null,
       null|string $scope = null,
-      null|string $globalScope = null
+      null|string $globalScope = null,
+      null|Closure $Fallback = null
    )
    {
       // ?
@@ -177,6 +199,7 @@ class RateLimit implements Middleware
       $this->globalScope = $globalScope === null
          ? $this->scope
          : self::validate($globalScope, 'globalScope');
+      $this->Fallback = $Fallback;
 
       // @ Version and domain separation prevent a custom principal named
       //   `__global__` from reaching the aggregate counter. Window/algorithm
@@ -239,15 +262,31 @@ class RateLimit implements Middleware
       $remaining = $this->limit - $count;
 
       // @ Set rate limit headers
-      $Response->Header->set('X-RateLimit-Limit', (string) $this->limit); // @phpstan-ignore-line
-      $Response->Header->set('X-RateLimit-Remaining', (string) max(0, (int) floor($remaining))); // @phpstan-ignore-line
-      $Response->Header->set('X-RateLimit-Reset', (string) $reset); // @phpstan-ignore-line
+      $limitHeader = (string) $this->limit;
+      $remainingHeader = (string) max(0, (int) floor($remaining));
+      $resetHeader = (string) $reset;
+      $Response->Header->set('X-RateLimit-Limit', $limitHeader); // @phpstan-ignore-line
+      $Response->Header->set('X-RateLimit-Remaining', $remainingHeader); // @phpstan-ignore-line
+      $Response->Header->set('X-RateLimit-Reset', $resetHeader); // @phpstan-ignore-line
 
       // ? Per-key limit exceeded
       if ($remaining < 0) {
-         $Response->Header->set('Retry-After', (string) max(1, $reset - $now)); // @phpstan-ignore-line
+         $retryHeader = (string) max(1, $reset - $now);
+         $Response->Header->set('Retry-After', $retryHeader); // @phpstan-ignore-line
 
-         return $Response(code: 429, body: 'Too Many Requests'); // @phpstan-ignore-line
+         return Refusal::respond(
+            $Request,
+            $Response,
+            code: 429,
+            body: 'Too Many Requests',
+            Fallback: $this->Fallback,
+            headers: [
+               'X-RateLimit-Limit' => $limitHeader,
+               'X-RateLimit-Remaining' => $remainingHeader,
+               'X-RateLimit-Reset' => $resetHeader,
+               'Retry-After' => $retryHeader,
+            ]
+         );
       }
 
       // ? Optional global ceiling (audit F-4): an aggregate cross-worker cap a
@@ -259,14 +298,37 @@ class RateLimit implements Middleware
          if ($globalCount > $this->globalLimit) {
             $globalTTL = $this->Cache->remain($globalKey);
             $retry = $globalTTL > 0 ? $globalTTL : $this->window;
-            $Response->Header->set('Retry-After', (string) max(1, $retry)); // @phpstan-ignore-line
+            $retryHeader = (string) max(1, $retry);
+            $Response->Header->set('Retry-After', $retryHeader); // @phpstan-ignore-line
 
-            return $Response(code: 429, body: 'Too Many Requests'); // @phpstan-ignore-line
+            return Refusal::respond(
+               $Request,
+               $Response,
+               code: 429,
+               body: 'Too Many Requests',
+               Fallback: $this->Fallback,
+               headers: [
+                  'X-RateLimit-Limit' => $limitHeader,
+                  'X-RateLimit-Remaining' => $remainingHeader,
+                  'X-RateLimit-Reset' => $resetHeader,
+                  'Retry-After' => $retryHeader,
+               ]
+            );
          }
       }
 
       // :
       return $next($Request, $Response);
+   }
+
+   /**
+    * Seal a deferred `429` refusal produced by a custom `$Fallback` so
+    * `X-RateLimit-*` and `Retry-After` stay attached and an accidental 2xx/3xx
+    * status is normalized back to `429`.
+    */
+   public function seal (Request $Request, Response $Response): void
+   {
+      Refusal::seal($Request, $Response, 429);
    }
 
    /**
