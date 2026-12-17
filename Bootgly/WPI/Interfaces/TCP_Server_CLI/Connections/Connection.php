@@ -118,7 +118,7 @@ class Connection extends Packages
    private static null|Closure $Evaluate = null;
    /** @var null|Closure(self): void */
    private static null|Closure $StampStart = null;
-   /** @var null|Closure(self, int): bool */
+   /** @var null|Closure(self, int, bool): int */
    private static null|Closure $InspectPackage = null;
    /** @var null|Closure(self, int, int, int): int */
    private static null|Closure $ReclaimProbe = null;
@@ -404,6 +404,66 @@ class Connection extends Packages
       return true;
    }
    /**
+    * Sync inbound read progress (`READ_PROGRESS_QUANTUM`) and check any
+    * protocol-armed HTTP/1.1 header-read deadline via private `Packages` scope
+    * (keeps `Connection`'s protected property surface unchanged for subclasses).
+    *
+    * Closure returns:
+    *   `0` — no renewal and no header deadline expiry
+    *   `1` — `>= READ_PROGRESS_QUANTUM` inbound progress eligible to renew idle `$used`
+    *   `2` — protocol-armed header-read deadline reached
+    *
+    * @return Closure(self, int, bool): int
+    */
+   private static function scan (): Closure
+   {
+      return self::$InspectPackage ??= Closure::bind(
+         static function (Connection $Connection, int $now, bool $defaultIdle): int {
+            $renewed = 0;
+            if ($Connection->readBytes - $Connection->expiredReadBytes >= Packages::READ_PROGRESS_QUANTUM) {
+               $Connection->expiredReadBytes = $Connection->readBytes;
+               $Connection->expiredReads = $Connection->readCount;
+               $Connection->readAt = $now;
+               $Connection->readAtNS = (int) hrtime(true);
+
+               if (
+                  $defaultIdle
+                  && $Connection->carryDeadline === 0
+                  && $Connection->lingering === 0
+                  && $Connection->closeAfterDrain === false
+                  && $Connection->rejected === false
+                  && (
+                     $Connection->Decoder === null
+                     || ($Connection->Decoder === $Connection->ReclaimableDecoder && $Connection->reclaimIdle === false)
+                  )
+               ) {
+                  $renewed = 1;
+               }
+            }
+            else if ($Connection->Decoder === null && $Connection->expiredReads !== $Connection->readCount) {
+               $Connection->expiredReads = $Connection->readCount;
+               $Connection->readAt = $now;
+               $Connection->readAtNS = (int) hrtime(true);
+            }
+
+            if (
+               $Connection->carryDeadline !== 0
+               && $Connection->Decoder === null
+               && $Connection->lingering === 0
+               && $Connection->closeAfterDrain === false
+               && $now >= $Connection->carryDeadline
+            ) {
+               return 2;
+            }
+
+            return $renewed;
+         },
+         null,
+         Packages::class
+      );
+   }
+
+   /**
     * Run this connection's periodic check when it is due, sync read/write
     * activity between ticks, poll body-decoder deadlines, and enforce any
     * protocol-armed header-read deadline — called once a second by
@@ -418,40 +478,26 @@ class Connection extends Packages
          return;
       }
 
-      // @ Sync read activity and check protocol-armed HTTP/1.1 header-read
-      //   deadline via private Packages scope (keeps Connection's protected
-      //   property surface unchanged for subclasses).
-      self::$InspectPackage ??= Closure::bind(
-         static function (Packages $Connection, int $now): bool {
-            if ($Connection->readBytes - $Connection->expiredReadBytes >= Packages::READ_PROGRESS_QUANTUM) {
-               $Connection->expiredReadBytes = $Connection->readBytes;
-               $Connection->expiredReads = $Connection->readCount;
-               $Connection->readAt = $now;
-               $Connection->readAtNS = (int) hrtime(true);
-            }
-            else if ($Connection->Decoder === null && $Connection->expiredReads !== $Connection->readCount) {
-               $Connection->expiredReads = $Connection->readCount;
-               $Connection->readAt = $now;
-               $Connection->readAtNS = (int) hrtime(true);
-            }
+      // @ Sync read activity (`>= READ_PROGRESS_QUANTUM`) and check any
+      //   protocol-armed HTTP/1.1 header-read deadline.
+      $signal = (self::scan())($this, $now, $this->Watcher === null);
 
-            return $Connection->carryDeadline !== 0
-               && $Connection->Decoder === null
-               && $Connection->lingering === 0
-               && $Connection->closeAfterDrain === false
-               && $now >= $Connection->carryDeadline;
-         },
-         null,
-         Packages::class
-      );
-      $headerExpired = (self::$InspectPackage)($this, $now);
-
-      // ? Poll stateful body-decoder expiration on silent peers (e.g. chunked
-      //   body / trailer deadlines when the peer stops sending bytes).
+      // ? Poll stateful body-decoder expiration on silent peers (chunked
+      //   body/trailer and Content-Length/multipart body deadlines when the
+      //   peer stops sending bytes). Decoders that emit their own rejection
+      //   (e.g. HTTP 408 via `reject()`) linger/drain cleanly; legacy decoders
+      //   that return true without rejecting fall back to `$this->close()`.
       if ($this->Decoder !== null) {
          $expire = [$this->Decoder, 'expire'];
-         if (is_callable($expire) && $expire()) {
-            $this->close();
+         if (is_callable($expire) && $expire($this)) {
+            if (
+               $this->rejected === false
+               && $this->lingering === 0
+               && $this->closeAfterDrain === false
+               && $this->status <= Connections::STATUS_ESTABLISHED
+            ) {
+               $this->close();
+            }
 
             return;
          }
@@ -460,10 +506,21 @@ class Connection extends Packages
       // ? Protocol-armed header-read deadline (HTTP/1.1 slow-header / CRLF
       //   drips): enforced even when `connectionIdleTimeout === 0`, while
       //   never firing on raw TCP, custom decoders, or draining/lingering closes.
-      if ($headerExpired) {
+      if ($signal === 2) {
          $this->close();
 
          return;
+      }
+
+      // @ TCP-91: renew idle `$used` (and slide `$due`) on `>= 4 KiB` inbound
+      //   progress for raw TCP and active HTTP/1.1 body uploads, never on
+      //   incomplete HTTP/1.1 headers (`carryDeadline !== 0`), discard decoders,
+      //   or idle HTTP/2 connections.
+      if ($signal === 1) {
+         $this->used = $now;
+         if ($this->due !== 0 && $this->cadence > 0) {
+            $this->due = $now + $this->cadence;
+         }
       }
 
       // ? Unsupervised connection (`connectionIdleTimeout === 0`): still sync
@@ -475,6 +532,18 @@ class Connection extends Packages
          }
 
          return;
+      }
+
+      // @ Slide `$due` forward when protocol-level activity (e.g. HTTP/2 DATA
+      //   quantum) refreshed `$this->used` between sweeps so idle expiry stays
+      //   exact 1× (`TCP-92`) without premature reaping.
+      if (
+         $this->Watcher === null
+         && $this->cadence > 0
+         && $this->expiredWrites === $this->writes
+         && $this->used + $this->cadence > $this->due
+      ) {
+         $this->due = $this->used + $this->cadence;
       }
 
       if ($now < $this->due) {
@@ -509,9 +578,18 @@ class Connection extends Packages
          // ! Re-armed from the clock once the check ran, as a timer would be:
          //   the sweep read `$now` once, and the wall second may have moved
          //   on since — earlier checks of the walk, or this one, took time.
-         //   A check that stopped itself (closed, `watch(0)`) stays stopped
+         //   A check that stopped itself (closed, `watch(0)`) stays stopped.
+         //   For default idle supervision, honor `$used + $cadence` when ahead
+         //   of `$clock` so a spared socket never drifts to 2× `cadence`.
          if ($this->due !== 0) {
-            $this->due = time() + $this->cadence;
+            $clock = time();
+            if ($this->Watcher === null) {
+               $next = $this->used + $this->cadence;
+               $this->due = $next > $clock ? $next : $clock + $this->cadence;
+            }
+            else {
+               $this->due = $clock + $this->cadence;
+            }
          }
       }
    }
@@ -531,17 +609,20 @@ class Connection extends Packages
       // ! Per-instance snapshot (was a per-method `static` shared by every
       //   Connection in the worker — one busy connection masked the
       //   idleness of all others).
-      // @ Activity since the previous tick: a completed write, or pending
+      // @ Activity since the previous tick: a completed write, >= 4 KiB
+      //   inbound upload progress (`READ_PROGRESS_QUANTUM`), or pending
       //   work still owned by this transport — a deferred exchange parked on
-      //   the reactor writes nothing until it settles. Either renews the
-      //   lease; neither is permanent: once the owner detaches and the reply
-      //   is flushed, the following silent ticks reap it like any idle peer.
-      if ($this->expiredWrites !== $this->writes || Ownership::check($this)) {
+      //   the reactor writes nothing until it settles. Any of these renews the
+      //   lease; none is permanent: once the owner detaches or progress stops,
+      //   the following silent ticks reap it like any idle peer.
+      $now = time();
+      $progressed = (self::scan())($this, $now, $this->Watcher === null) === 1;
+      if ($this->expiredWrites !== $this->writes || $progressed || Ownership::check($this)) {
          $this->expiredWrites = $this->writes;
-         $this->used = time();
+         $this->used = $now;
       }
 
-      if ((time() - $this->used) >= $timeout) {
+      if (($now - $this->used) >= $timeout) {
          return $this->close();
       }
 

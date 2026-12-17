@@ -80,6 +80,8 @@ return new Suite(
       '1.8-client_leaves_mid_park',
       '1.9-deferred_timeout_disarmed',
       // # 1.3.x: the worker loop owns the one-second ticker (watchdog + supervision sweep) — no static Timer task
-      '1.10-worker_timer_owner'
+      '1.10-worker_timer_owner',
+      // # 1.5.0 (TCP-91): >= 4 KiB active uploads renew idle across HTTP/1.1 CL/chunked/multipart & h2c DATA while silent/drip peers reap
+      '1.11-upload_progress_renews_idle',
    ]
 );

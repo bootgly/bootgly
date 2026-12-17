@@ -29,6 +29,7 @@ use function fstat;
 use function fwrite;
 use function ini_get;
 use function intdiv;
+use function is_callable;
 use function is_dir;
 use function is_file;
 use function is_numeric;
@@ -71,6 +72,11 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 
 class Decoder_Downloading extends Decoders implements Disconnecting
 {
+   // * Config
+   //   Absolute multipart body decode deadline in seconds (H-HSC-19):
+   //   anchored to `$decoded` (set once in `init()`), never refreshed per packet.
+   private const int BODY_DEADLINE = 60;
+
    /**
     * Conservative allowance, in bytes, for ONE node of a map `parse_str()`
     * materializes. Multipart names keep PHP bracket semantics, so a single
@@ -167,7 +173,6 @@ class Decoder_Downloading extends Decoders implements Disconnecting
    //   on. `$fieldsSize` is their exact retained total.
    public protected(set) Bodies $Bodies;
    private int $decoded = 0;
-   private int $read = 0;
    private int $state = self::STATE_BOUNDARY_START;
    private int $downloaded = 0;
    private int $currentFileSize = 0;
@@ -260,7 +265,6 @@ class Decoder_Downloading extends Decoders implements Disconnecting
 
       // * Metadata
       $this->decoded = time();
-      $this->read = 0;
       $this->state = self::STATE_BOUNDARY_START;
       $this->downloaded = 0;
       $this->currentFileSize = 0;
@@ -314,7 +318,6 @@ class Decoder_Downloading extends Decoders implements Disconnecting
       }
 
       $this->downloaded += $length;
-      $this->read = $this->downloaded;
    }
 
    /**
@@ -860,6 +863,50 @@ class Decoder_Downloading extends Decoders implements Disconnecting
       $this->abort();
    }
 
+   /**
+    * Has the absolute multipart body decode deadline been reached? (H-HSC-19)
+    *
+    * Anchored to `$decoded` (`BODY_DEADLINE` = 60 s, set once in `init()`), so
+    * slow drips cannot push the deadline back. Polled once a second by
+    * `Connection::inspect()` so silent peers release worker `Bodies` memory,
+    * `Downloads` disk quota, open file handles, and temporary files while
+    * receiving `408 Request Timeout` even when `connectionIdleTimeout === 0`.
+    */
+   public function expire (null|Packages $Package = null): bool
+   {
+      if ($this->decoded === 0 || (time() - $this->decoded) < self::BODY_DEADLINE) {
+         return false;
+      }
+
+      if ($Package !== null) {
+         $this->abort();
+
+         if (isSet($this->Request)) {
+            $this->Request->Body->waiting = false;
+         }
+
+         $Package->Decoder = null;
+         $Package->consumed = 0;
+
+         if ($Package->rejected === false) {
+            if ($Package instanceof TCP_Packages) {
+               $Package->reject("HTTP/1.1 408 Request Timeout\r\n\r\n");
+            }
+            else {
+               $reject = [$Package, 'reject'];
+               if (is_callable($reject)) {
+                  $reject("HTTP/1.1 408 Request Timeout\r\n\r\n");
+               }
+               else {
+                  $Package->rejected = true;
+               }
+            }
+         }
+      }
+
+      return true;
+   }
+
    public function __destruct ()
    {
       $this->abort();
@@ -971,11 +1018,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
       }
 
       // ?: Valid HTTP Client Body Timeout
-      $elapsed = time() - $this->decoded;
-      if ($elapsed >= 60 && $this->read === $this->downloaded) {
-         $reject("HTTP/1.1 408 Request Timeout\r\n\r\n");
-         $Package->Decoder = null;
-         $Package->consumed = 0;
+      if ($this->expire($Package)) {
          return States::Rejected;
       }
 
@@ -987,7 +1030,6 @@ class Decoder_Downloading extends Decoders implements Disconnecting
       $remaining = $length - $this->downloaded;
       $consumed = $remaining > 0 ? min($size, $remaining) : 0;
       $this->downloaded += $consumed;
-      $this->read = $this->downloaded;
 
       // @ Prepend tail buffer from previous chunk
       $data = $this->tailBuffer;

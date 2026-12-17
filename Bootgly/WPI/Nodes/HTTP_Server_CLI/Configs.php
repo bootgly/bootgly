@@ -60,7 +60,13 @@ class Configs extends TCPConfigs
    public private(set) null|int $maxConnectionsPerIP;
    /** Selector entries each worker keeps free for its own dependency I/O (see `TCP_Server_CLI::$headroom`). */
    public private(set) null|int $headroom;
-   /** Seconds of transport silence before a connection is closed (`0` disables). */
+   /**
+    * Seconds an established connection may stay idle (no completed write, no
+    * >= 4 KiB inbound body/DATA progress, and no retained deferred work) before
+    * it is closed (`0` disables idle expiration; HTTP/1.1 5 s header, 30 s
+    * chunked / 5 s trailer, and 60 s Content-Length / multipart body deadlines
+    * remain enforced).
+    */
    public private(set) null|int $connectionIdleTimeout;
    // # Memory budget
    /**

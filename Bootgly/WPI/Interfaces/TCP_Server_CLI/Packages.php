@@ -3514,6 +3514,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       //   per-decoder boolean flag. Cleared at the start of each `reading()`
       //   cycle.
       $this->rejected = true;
+      $this->ReclaimableDecoder = null;
+      $this->reclaimIdle = false;
       if ($this->carryStarted !== 0 || $this->carryDeadline !== 0) {
          $this->carryStarted = 0;
          $this->carryDeadline = 0;

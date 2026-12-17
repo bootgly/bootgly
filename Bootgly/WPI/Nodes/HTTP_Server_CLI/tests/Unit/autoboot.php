@@ -303,5 +303,7 @@ return new Suite(
       '1.148-deferred_fiber_pool_wave',
       // # 1.5.0: Auto-TLS ready() and supervise() route state republishes through guarded publish()
       '1.149-autotls-state-refusal',
+      // # 1.5.0 (TCP-91 & H-HSC-19): 4 KiB inbound upload idle renewal and sweep-polled 408 body deadlines
+      '1.150-upload_idle_and_body_deadlines',
    ]
 );

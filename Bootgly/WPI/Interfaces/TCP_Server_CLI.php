@@ -462,14 +462,17 @@ class TCP_Server_CLI implements Servers
    //   0 disables it.
    public static int $headroom = 32;
    // # Idle connections
-   //   Seconds an established connection may stay silent — no completed write
-   //   since the previous supervisor tick and no pending work retained on it
-   //   (see Ownership) — before the worker closes it. Whole seconds: the
-   //   supervisor runs once a second — the worker's sweep on the event loop's
-   //   recurring timers, or the static Timer's SIGALRM wheel on a loop
-   //   without them — and checks each connection every N seconds, so a reap
-   //   lands between N and N+1 seconds after the check that last saw
-   //   activity. 0 disables it.
+   //   Seconds an established connection may stay idle — no completed write,
+   //   no >= 4 KiB inbound progress (`Packages::READ_PROGRESS_QUANTUM`,
+   //   excluding incomplete HTTP/1.1 headers and discard/idle decoders), and
+   //   no pending work retained on it (see Ownership) — before the worker
+   //   closes it. Whole seconds: the supervisor runs once a second — the
+   //   worker's sweep on the event loop's recurring timers, or the static
+   //   Timer's SIGALRM wheel on a loop without them — so a reap lands between
+   //   N and N+1 seconds after the last observed activity. 0 disables idle
+   //   expiration (protocol-level deadlines such as HTTP/1.1 5 s headers,
+   //   30 s chunked / 5 s trailer, and 60 s Content-Length / multipart body
+   //   deadlines remain enforced).
    public static int $connectionIdleTimeout = 15;
    // # TLS admission
    //   Absolute wall-time budget for a nonblocking TLS handshake. The

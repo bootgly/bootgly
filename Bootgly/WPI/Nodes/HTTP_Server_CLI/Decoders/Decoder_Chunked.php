@@ -16,6 +16,7 @@ use function ctype_xdigit;
 use function explode;
 use function hexdec;
 use function intdiv;
+use function is_callable;
 use function ltrim;
 use function max;
 use function min;
@@ -124,7 +125,7 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
    private int $chunkCount = 0;
    private int $tinyChunks = 0;
    private int $extensionBytes = 0;
-   private int $totalSize = 0;
+   public private(set) int $totalSize = 0;
    //   Whether this decoder draws on the worker budget: set by `charge()` once
    //   it stays installed past the read that carried the request head. Until
    //   then `decode()` runs inline in `Request::decode()` and holds nothing
@@ -349,20 +350,52 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
 
    /**
     * Has the absolute body or trailer decode deadline been reached? (audit F-6,
-    * H-HSC-14)
+    * H-HSC-14, H-HSC-19)
     *
     * Anchored to `$decoded` (`BODY_DEADLINE` = 30 s, set once in `init()`) and
     * `$trailerStarted` (`TRAILER_DEADLINE` = 5 s, set once on the terminal zero
-    * chunk), so slow drips cannot push either deadline back. Also polled once a
-    * second by `Connection::inspect()` so silent peers time out without sending
-    * another byte.
+    * chunk), so slow drips cannot push either deadline back. Polled once a
+    * second by `Connection::inspect()` so silent peers release worker `Bodies`
+    * memory and receive `408 Request Timeout` without sending another byte.
     */
-   public function expire (): bool
+   public function expire (null|Packages $Package = null): bool
    {
       $now = time();
-
-      return ($now - $this->decoded) >= self::BODY_DEADLINE
+      $expired = ($this->decoded !== 0 && ($now - $this->decoded) >= self::BODY_DEADLINE)
          || ($this->trailerStarted !== 0 && ($now - $this->trailerStarted) >= self::TRAILER_DEADLINE);
+
+      if ($expired === false) {
+         return false;
+      }
+
+      if ($Package !== null) {
+         $this->reset();
+
+         if (isSet($this->Request)) {
+            $this->Request->Body->waiting = false;
+            unset($this->Request);
+         }
+
+         $Package->Decoder = null;
+         $Package->consumed = 0;
+
+         if ($Package->rejected === false) {
+            if ($Package instanceof TCP_Packages) {
+               $Package->reject("HTTP/1.1 408 Request Timeout\r\n\r\n");
+            }
+            else {
+               $reject = [$Package, 'reject'];
+               if (is_callable($reject)) {
+                  $reject("HTTP/1.1 408 Request Timeout\r\n\r\n");
+               }
+               else {
+                  $Package->rejected = true;
+               }
+            }
+         }
+      }
+
+      return true;
    }
 
    public function decode (Packages $Package, string $buffer, int $size): States
@@ -383,14 +416,7 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
       // ? Absolute decode deadline (audit F-6): anchored to the decode start,
       //   NOT refreshed per packet, so a slow drip cannot hold the worker
       //   buffer/connection indefinitely.
-      if ($this->expire()) {
-         $Body->waiting = false;
-
-         $this->reset();
-
-         $Package->Decoder = null;
-         $Package->consumed = 0;
-         $Package->reject("HTTP/1.1 408 Request Timeout\r\n\r\n");
+      if ($this->expire($Package)) {
          return States::Rejected;
       }
 

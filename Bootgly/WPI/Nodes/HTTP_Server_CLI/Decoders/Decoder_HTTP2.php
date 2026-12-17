@@ -672,6 +672,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                      ) {
                         $dataQuantumHit = true;
                         $this->incompleteSince = $now;
+                        $Package->Connection->used = $now;
                         if ($this->stalledSince === 0) {
                            $this->idleDeadline = 0;
                            $this->guardDeferred = false;

@@ -852,7 +852,7 @@ class Request
     * @var null|WeakMap<self, array{0: string, 1: bool}>
     */
    private static null|WeakMap $ValidatedJson = null;
-   /** @var null|Closure(Packages, Decoder): void */
+   /** @var null|Closure(Packages, Decoder, int): void */
    private static null|Closure $MarkBody = null;
 
 
@@ -1872,7 +1872,7 @@ class Request
                   }
 
                   $Package->Decoder = $Decoder;
-                  self::mark($Package, $Decoder);
+                  self::mark($Package, $Decoder, $initialLength);
                }
             }
             else {
@@ -1901,7 +1901,7 @@ class Request
                      return States::Rejected;
                   }
                   $Package->Decoder = $Waiting;
-                  self::mark($Package, $Waiting);
+                  self::mark($Package, $Waiting, $initialLength);
                }
             }
          }
@@ -1995,7 +1995,7 @@ class Request
          // @ Decoder_Chunked implements Feeding, so TCP_Server_CLI pipelines
          //   every later byte into it exactly once.
          $Package->Decoder = $Chunked;
-         self::mark($Package, $Chunked);
+         self::mark($Package, $Chunked, $Chunked->totalSize);
       }
 
       return States::Complete;
@@ -2759,20 +2759,30 @@ class Request
    }
 
    /** Mark an installed HTTP/1.1 body decoder eligible for Tier 2(d) reclaim. */
-   private static function mark (Packages $Package, Decoder $Decoder): void
+   private static function mark (Packages $Package, Decoder $Decoder, int $bodyBytes = 0): void
    {
       self::$MarkBody ??= Closure::bind(
-         static function (Packages $Package, Decoder $Decoder): void {
+         static function (Packages $Package, Decoder $Decoder, int $bodyBytes): void {
+            $now = time();
             $Package->ReclaimableDecoder = $Decoder;
             $Package->reclaimIdle = false;
-            $Package->readAt = time();
+            $Package->readAt = $now;
             $Package->readAtNS = (int) hrtime(true);
             $Package->expiredReadBytes = $Package->readBytes;
             $Package->expiredReads = $Package->readCount;
+            if (
+               $bodyBytes >= Packages::READ_PROGRESS_QUANTUM
+               && $Package->lingering === 0
+               && $Package->closeAfterDrain === false
+               && $Package->rejected === false
+               && isSet($Package->Connection)
+            ) {
+               $Package->Connection->used = $now;
+            }
          },
          null,
          Packages::class
       );
-      (self::$MarkBody)($Package, $Decoder);
+      (self::$MarkBody)($Package, $Decoder, $bodyBytes);
    }
 }
