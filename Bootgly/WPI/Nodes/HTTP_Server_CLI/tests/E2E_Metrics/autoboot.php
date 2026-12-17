@@ -247,6 +247,9 @@ return new Suite(
    autoReport: true,
    suiteName: __NAMESPACE__,
    exitOnFailure: false,
+   // ! PHP 8.5's tracing JIT crashes the worker after ~20 scrapes with SIGSEGV
+   //   (PHP-7 engine defect): run this suite with the JIT off until fixed
+   JIT: false,
    // * Data
    tests: [
       '1.1-scrape_merges_workers',

@@ -303,6 +303,9 @@ return new Suite(
       return true;
    },
    suiteName: __NAMESPACE__,
+   // ! PHP 8.5's tracing JIT crashes the forked E2E worker with SIGSEGV around
+   //   1.13.9 (PHP-7 engine defect): run this suite with the JIT off until fixed
+   JIT: false,
    // * Data
    tests: [
       'Request/' => [
