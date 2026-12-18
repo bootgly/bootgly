@@ -1475,6 +1475,32 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          }
       }
 
+      // ? Empty encode (e.g. a parked deferred/SSE/HTTP2 response) when the
+      //   ordered writer is fully idle and nothing needs draining, closing,
+      //   monitoring or resuming: skip writing() → drain() → reset().
+      if (
+         $buffer === ''
+         && ($length === null || $length === 0)
+         && $this->gathered === ''
+         && ! $this->Connection->handshaking
+         && $this->pendingBuffer === ''
+         && $this->uploading === []
+         && $this->pendingResponses === []
+         && $this->stagedUploading === []
+         && $this->directUploadRemaining === 0
+         && ! $this->uploadAwaiting
+         && ! $this->writeRegistered
+         && $this->writeDeadlineNS === 0
+         && $this->writeTimer === 0
+         && $this->pendingSince === 0
+         && ! $this->closeAfterDrain
+         && $this->writtenTotal < $this->drainingAt
+         && ! ($this->decoded instanceof Resuming)
+         && (self::$relievingActive === false || isSet(self::$relieving[spl_object_id($this)]) === false)
+      ) {
+         return true;
+      }
+
       // : Positional — named arguments dispatch zend_handle_named_arg() per
       //   call, and this is the per-request write boundary.
       return $this->writing($Socket, $length, $buffer);
@@ -3540,7 +3566,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       //   error bytes drain BEHIND any owed tail and queued heads instead of
       //   splicing into an advertised body — or vanishing on a full socket.
       // ? `false` means abort() already closed and accounted the connection.
-      if ($this->writing($this->Connection->Socket, buffer: $raw) === false) {
+      if ($this->writing($this->Connection->Socket, null, $raw) === false) {
          return;
       }
       // ? The write completed a deferred `closeAfterDrain` (an earlier

@@ -35,7 +35,6 @@ use Bootgly\ABI\Events\Emitter;
 use Bootgly\API\Workables\Server as SAPI;
 use Bootgly\API\Workables\Server\Middlewares;
 use Bootgly\WPI\Endpoints\Servers\Packages;
-use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCPPackages;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI as Server;
@@ -883,7 +882,7 @@ class Encoder_ extends Encoders
             $Request->Session?->save();
          }
          catch (Throwable $Throwable) {
-            if ($Exchange?->check()) {
+            if ($Exchange?->finished) {
                // ! Inline defer/SSE already selected its wire. Report the
                //   persistence failure, but never kill the worker or append a
                //   second response after that irreversible boundary.
@@ -946,8 +945,8 @@ class Encoder_ extends Encoders
             //   wire. Terminalize its exchange with this 500: the registered
             //   observer cancels the pending generation so it cannot later
             //   emit the stale success response or Session cookie.
-            $Cancellation = $Exchange === null ? null : Cancellation::fetch($Exchange);
-            if ($Cancellation !== null) {
+            $Cancellation = $Exchange?->Lease;
+            if ($Cancellation !== null && $Cancellation->settled === false) {
                $Exchange->finish($Errored->code);
                $Exchange = null;
             }
@@ -960,7 +959,7 @@ class Encoder_ extends Encoders
       // ?: A cloned Response or SSE resource may have selected and emitted the
       //   final wire inside routing. Persist the session first, then suppress
       //   the stale synchronous representation.
-      if ($Exchange?->check()) {
+      if ($Exchange?->finished) {
          if ($Request->hasFiles) {
             $Request->clean();
          }
@@ -976,7 +975,10 @@ class Encoder_ extends Encoders
 
       // ?: A deferred flag covers the selected Response; the generation lease
       //   also covers sibling clones that handed output to asynchronous work.
-      $Cancellation = $Exchange === null ? null : Cancellation::fetch($Exchange);
+      $Cancellation = $Exchange?->Lease;
+      if ($Cancellation !== null && $Cancellation->settled) {
+         $Cancellation = null;
+      }
       if ($Response->deferred && $Cancellation === null) {
          // ! With an admitted/promoted exchange, the public compatibility flag
          //   is not proof that a scheduler owns completion. Unobserved unbound
@@ -985,7 +987,7 @@ class Encoder_ extends Encoders
       }
       if (
          $Response->deferred
-         || ($Exchange?->check() ?? false)
+         || $Exchange?->finished === true
          || $Cancellation !== null
       ) {
          if ($Request->hasFiles) {
@@ -1060,10 +1062,13 @@ class Encoder_ extends Encoders
             ) {
                $Exchange = self::resolve($Response, $Injected, $Request);
             }
-            $Cancellation = $Exchange === null ? null : Cancellation::fetch($Exchange);
+            $Cancellation = $Exchange?->Lease;
+            if ($Cancellation !== null && $Cancellation->settled) {
+               $Cancellation = null;
+            }
             if (
                $Response->deferred
-               || ($Exchange?->check() ?? false)
+               || $Exchange?->finished === true
                || $Cancellation !== null
             ) {
                // ! A listener already selected out-of-band output. That wire
@@ -1147,13 +1152,16 @@ class Encoder_ extends Encoders
       ) {
          $Exchange = self::resolve($Response, $Injected, $Request);
       }
-      $Cancellation = $Exchange === null ? null : Cancellation::fetch($Exchange);
+      $Cancellation = $Exchange?->Lease;
+      if ($Cancellation !== null && $Cancellation->settled) {
+         $Cancellation = null;
+      }
       if ($Response->deferred && $Cancellation === null) {
          $Exchange?->finish(null);
       }
       if (
          $Response->deferred
-         || ($Exchange?->check() ?? false)
+         || $Exchange?->finished === true
          || $Cancellation !== null
       ) {
          if ($Request->hasFiles) {

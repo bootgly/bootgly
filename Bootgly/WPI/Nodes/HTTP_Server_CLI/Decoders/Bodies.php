@@ -165,6 +165,10 @@ final class Bodies
     */
    public function release (): void
    {
+      if ($this->released && $this->head === 0 && $this->footprint === 0 && $this->retained === 0) {
+         return;
+      }
+
       // ! A token never charged has no footprint to return
       $this->Buffers?->release();
       $this->footprint = 0;
@@ -183,6 +187,8 @@ final class Bodies
 
    public function __destruct ()
    {
-      $this->release();
+      if ($this->released === false || $this->head !== 0 || $this->footprint !== 0 || $this->retained !== 0) {
+         $this->release();
+      }
    }
 }

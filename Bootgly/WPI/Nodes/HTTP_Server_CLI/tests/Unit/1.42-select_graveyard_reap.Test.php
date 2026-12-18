@@ -48,7 +48,7 @@ return new Test(
          $Reads = $Reflection->getProperty('reads');
          $Ticks = $FibersReflection->getProperty('Fibers');
          $Graveyard = $FibersReflection->getProperty('Graveyard');
-         $Seats = new ReflectionProperty(Response::class, 'Fibers');
+         $Seat = new ReflectionProperty(Response::class, 'Fiber');
 
          $Sockets = [];
          $Selects = [];
@@ -407,7 +407,6 @@ return new Test(
             $log = [];
             [$socket] = $pair();
             $HTTPResponse = new Response;
-            $Storage = $Seats->getValue($HTTPResponse);
             $Waiter = new Fiber(static function () use ($HTTPResponse, $socket, &$log): void {
                try {
                   $HTTPResponse->wait(Readiness::read($socket));
@@ -417,15 +416,15 @@ return new Test(
                   $log[] = 'wait-finally';
                }
             });
-            $Storage->offsetSet($Waiter, true);
+            $Seat->setValue($HTTPResponse, $Waiter);
             $suspended = $Waiter->start();
             $waiterToken = $park($Select, $Waiter, $suspended);
             $Weak = WeakReference::create($Waiter);
             // ! Unseat weakly on settle, as defer() does
-            $waiterToken->observe(static function () use ($Storage, $Weak): void {
+            $waiterToken->observe(static function () use ($Seat, $HTTPResponse, $Weak): void {
                $Parked = $Weak->get();
-               if ($Parked !== null && $Storage->offsetExists($Parked)) {
-                  $Storage->offsetUnset($Parked);
+               if ($Parked !== null && $Seat->getValue($HTTPResponse) === $Parked) {
+                  $Seat->setValue($HTTPResponse, null);
                }
             });
             unset($Waiter);

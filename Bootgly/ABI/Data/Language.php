@@ -94,7 +94,9 @@ class Language
     * of the request that scheduled it, immune to interleaved requests
     * reassigning `Language::$locale` while the Fiber is suspended.
     *
-    * @var null|WeakMap<object,string> Keys are the bound Fibers.
+    * @var null|WeakMap<object,null|string> Keys are the bound Fibers; unbound
+    *    pooled Fibers keep a `null` slot so repeated `bind()`/`unbind()` reuse
+    *    the entry without weakref hash churn (`isset()` stays `false`).
     */
    private static null|WeakMap $Contexts = null;
 
@@ -146,13 +148,21 @@ class Language
    public static function unbind (): void
    {
       // ?
+      if (self::$Contexts === null) {
+         return;
+      }
       $Fiber = Fiber::getCurrent();
-      if ($Fiber === null || self::$Contexts === null) {
+      if ($Fiber === null) {
          return;
       }
 
-      // @
-      unset(self::$Contexts[$Fiber]);
+      // @ Keep a null slot on reused Fibers so pooled jobs skip weakref
+      //   unregister/re-register churn; `isset()` and `?? self::$locale`
+      //   both treat `null` identically to an absent key, and the WeakMap
+      //   reclaims the slot automatically when the Fiber is collected.
+      if (isset(self::$Contexts[$Fiber])) {
+         self::$Contexts[$Fiber] = null;
+      }
    }
 
    /**
@@ -162,9 +172,11 @@ class Language
    public static function resolve (): string
    {
       // ?:
-      $Fiber = Fiber::getCurrent();
-      if ($Fiber !== null && self::$Contexts !== null && isSet(self::$Contexts[$Fiber]) === true) {
-         return self::$Contexts[$Fiber];
+      if (self::$Contexts !== null) {
+         $Fiber = Fiber::getCurrent();
+         if ($Fiber !== null && isSet(self::$Contexts[$Fiber]) === true) {
+            return self::$Contexts[$Fiber];
+         }
       }
 
       // :

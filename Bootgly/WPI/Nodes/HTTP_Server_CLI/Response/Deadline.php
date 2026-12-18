@@ -87,7 +87,7 @@ final class Deadline
    public function arm (): void
    {
       // ?
-      if ($this->stopped || $this->Cancellation?->check() === true) {
+      if ($this->stopped || $this->Cancellation?->settled === true) {
          return;
       }
 
@@ -133,7 +133,7 @@ final class Deadline
 
       // ? Settled meanwhile — completion, handoff or teardown — or the
       //   boundary walk owns the budget now
-      if ($this->stopped || $this->Cancellation?->check() === true) {
+      if ($this->stopped || $this->Cancellation?->settled === true) {
          return;
       }
       $Fiber = $this->Reference->get();

@@ -142,7 +142,6 @@ return new Test(
       }
       // ! The lifecycle registries the encoders and Telemetry fill
       $Registries = [
-         new ReflectionProperty(Exchange::class, 'Owners'),
          new ReflectionProperty(Exchange::class, 'Snapshots'),
          new ReflectionProperty(Exchange::class, 'Context'),
          new ReflectionProperty(Exchange::class, 'Package'),

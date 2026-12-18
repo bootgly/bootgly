@@ -27,6 +27,7 @@ use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\WPI\Modules\HTTP;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Frame;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Header\Cookies;
 
 
@@ -117,8 +118,12 @@ class Header
     */
    public function __clone ()
    {
-      unset($this->Cookies);
-      $this->Bodies = null;
+      if (isSet($this->Cookies)) {
+         unset($this->Cookies);
+      }
+      if ($this->Bodies !== null) {
+         $this->Bodies = null;
+      }
    }
    public function __get (string $name): mixed
    {
@@ -150,6 +155,19 @@ class Header
       }
 
       return null;
+   }
+
+   /**
+    * Measure the allocator footprint of this header's raw block and parsed
+    * field map (`Frame::weigh()`), building the map first if lazy.
+    */
+   public function weigh (): int
+   {
+      if ($this->built === false) {
+         $this->build();
+      }
+
+      return Frame::weigh($this->raw, $this->fields);
    }
 
    public function define (string $raw): void

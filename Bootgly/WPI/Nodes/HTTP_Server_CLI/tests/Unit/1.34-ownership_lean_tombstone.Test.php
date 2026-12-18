@@ -5,6 +5,7 @@ use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Endpoints\Servers\Disconnecting;
 use Bootgly\WPI\Endpoints\Servers\Ownership;
+use Bootgly\WPI\Endpoints\Servers\Ownership\Scope;
 
 
 /**
@@ -55,17 +56,17 @@ return new Test(
          $State = $Scopes->getValue()[$Untouched] ?? null;
 
          yield assert(
-            assertion: $State !== null && ($State['closed'] ?? null) === true,
+            assertion: $State instanceof Scope && $State->closed === true,
             description: 'a closed scope keeps its terminal tombstone — observed: '
-               . var_export($State === null ? null : ($State['closed'] ?? null), true)
+               . var_export($State instanceof Scope ? $State->closed : null, true)
          );
 
          yield assert(
-            assertion: ($State['Owners'] ?? null) === null
-               && ($State['Notified'] ?? null) === null,
+            assertion: $State->Owners === []
+               && $State->Notified === null,
             description: 'closing an owner-less scope allocates no owner bookkeeping — Owners: '
-               . get_debug_type($State['Owners'] ?? null)
-               . ', Notified: ' . get_debug_type($State['Notified'] ?? null)
+               . count($State->Owners)
+               . ', Notified: ' . get_debug_type($State->Notified)
          );
 
          // @@ B) That lean tombstone must still serve a LATE attachment

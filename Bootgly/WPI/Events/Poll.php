@@ -62,6 +62,7 @@ use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ABI\Events\Selector;
 use Bootgly\ABI\Events\Selector\Probe;
 use Bootgly\ACI\Events\Cancelling;
+use Bootgly\ACI\Events\Delay;
 use Bootgly\ACI\Events\Guard;
 use Bootgly\ACI\Events\Loops;
 use Bootgly\ACI\Events\Repeating;
@@ -317,6 +318,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          Running: $this->OnRunning,
          Evict: function (Fiber $Target, Cancellation $Token, int $bindingId): void {
             try {
+               // ! `Fibers::evict()` guards on entry and after every user drop/withdraw
                $this->Fibers->evict(
                   $Target,
                   $Token,
@@ -334,9 +336,6 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                }
 
                throw $Throwable;
-            }
-            if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
-               $this->Kernel->guard();
             }
          },
          Confirm: $this->Kernel->confirm(...),
@@ -1546,6 +1545,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
       $read = [];
       $remaining = [];
       $write = [];
+      $harvested = [];
       $ReadyListeners = [];
       $Socket = null;
       $Package = null;
@@ -1554,6 +1554,8 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
       $Fibers = $this->Fibers;
       $OnGuard = $this->OnGuard;
       $Instant = null;
+      $wakeupGeneration = 0;
+      $wakeupPid = 0;
 
       try {
          // ? Entered in a child (or with descriptors awaiting first context): renew now
@@ -2042,14 +2044,6 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                }
                $Watcher = null;
                $Ready = [];
-               if ($edge) {
-                  // ! Hand harvested ids to Kernel BEFORE the `$collectAsync` drop branch
-                  //   so a signal stopping the loop never loses harvested ET readiness;
-                  //   then drop the local reference so `spare()` unsets in place
-                  //   instead of duplicating the shared array
-                  $Kernel->force($harvested);
-                  $harvested = [];
-               }
                if ($collectGc) {
                   $collectGc = false;
                   gc_enable();
@@ -2064,6 +2058,16 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                      || $Kernel->pid !== getmypid()
                   )
                ) {
+                  if (
+                     $harvested !== []
+                     && $Kernel->open // @phpstan-ignore booleanAnd.rightAlwaysTrue
+                     && $Kernel->pid === $wakeupPid
+                     && $this->generation === $wakeupGeneration // @phpstan-ignore identical.alwaysTrue
+                     && $wakeupPid === getmypid()
+                  ) {
+                     $Kernel->force($harvested);
+                  }
+                  $harvested = [];
                   if ($Kernel->open && $Kernel->pid !== getmypid()) { // @phpstan-ignore booleanAnd.leftAlwaysTrue
                      $Kernel->guard();
                   }
@@ -2129,6 +2133,17 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                }
                $RevisitPackage = null;
                if ($read === [] && $write === []) {
+                  if ($harvested !== []) {
+                     if (
+                        $Kernel->open // @phpstan-ignore booleanAnd.leftAlwaysTrue
+                        && $Kernel->pid === $wakeupPid
+                        && $this->generation === $wakeupGeneration // @phpstan-ignore identical.alwaysTrue
+                        && $wakeupPid === getmypid()
+                     ) {
+                        $Kernel->force($harvested);
+                     }
+                     $harvested = [];
+                  }
                   if (
                      ($Timers->pending !== 0 && ($Timers->monotonic <= 0 || (int) hrtime(true) >= $Timers->monotonic))
                      || ($Fibers->timed && ($Fibers->nextDeadline <= 0.0 || microtime(true) >= $Fibers->nextDeadline))
@@ -2245,10 +2260,15 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                                     && isSet($hangups[$id]) === false
                                     && isSet($this->writes[$id]) === false
                                     && ($Fibers->awaited === 0 || isSet($Fibers->awaitingReads[$id]) === false)
-                                    && isSet($Kernel->forced[$id])
                                  ) {
-                                    $Kernel->spare($id);
-                                    $this->exemptions++;
+                                    if (isSet($harvested[$id])) {
+                                       unset($harvested[$id]);
+                                       $this->exemptions++;
+                                    }
+                                    else if ($Kernel->forced !== [] && isSet($Kernel->forced[$id])) {
+                                       $Kernel->spare($id);
+                                       $this->exemptions++;
+                                    }
                                  }
                               }
                               else if (is_resource($Socket) && ($this->reads[$id] ?? null) === $Socket) {
@@ -2279,6 +2299,8 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                            $this->slice(
                               $remaining,
                               $ReadyListeners,
+                              $harvested,
+                              $hangups,
                               $Acceptor,
                               $Connections,
                               $wakeupGeneration,
@@ -2303,7 +2325,17 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   }
                }
                else {
-                  $this->slice($read, $ReadyListeners, $Acceptor, $Connections, $wakeupGeneration, $wakeupPid, $pidFresh);
+                  $this->slice(
+                     $read,
+                     $ReadyListeners,
+                     $harvested,
+                     $hangups,
+                     $Acceptor,
+                     $Connections,
+                     $wakeupGeneration,
+                     $wakeupPid,
+                     $pidFresh,
+                  );
                }
                if ($this->loop === false || $this->generation !== $wakeupGeneration || $Kernel->pid !== $wakeupPid) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
                   $Kernel->guard();
@@ -2328,6 +2360,19 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   }
                   $pidFresh = true;
                }
+            }
+
+            // ! Hand any unspared ET harvested ids to Kernel once per pass
+            if ($harvested !== []) {
+               if (
+                  $Kernel->open
+                  && $Kernel->pid === $wakeupPid
+                  && $this->generation === $wakeupGeneration // @phpstan-ignore identical.alwaysTrue
+                  && $wakeupPid === getmypid()
+               ) {
+                  $Kernel->force($harvested);
+               }
+               $harvested = [];
             }
 
             // @ Hot-path zero-allocation write dispatch
@@ -2447,6 +2492,12 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                gc_enable();
             }
             $Kernel->guard();
+            if ($harvested !== []) {
+               if ($Kernel->open && $Kernel->pid === $wakeupPid && $this->generation === $wakeupGeneration) {
+                  $Kernel->force($harvested);
+               }
+               $harvested = [];
+            }
             $DrainFirst = null;
             if ($Watcher !== null) {
                try {
@@ -2513,6 +2564,43 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          return true;
       }
 
+      if ($value instanceof Delay) {
+         // ! Guard before Delay admission so a child forked prior to `sleep()`
+         //   never stamps its timer onto the parent's generation or retains
+         //   the parent's epoll FD (`PHP-1`).
+         if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+            $this->Kernel->guard();
+         }
+         if (pcntl_async_signals() === false) {
+            // ! Hold GC off across `Fibers::delay()` AND its callee parameter
+            //   teardown so cyclic GC cannot run a forking destructor mid-call.
+            $gc = gc_enabled();
+            try {
+               if ($gc) {
+                  gc_disable();
+               }
+               $delayed = $this->Fibers->delay($Fiber, $value);
+               if ($gc) {
+                  $gc = false;
+                  gc_enable();
+               }
+            }
+            catch (Throwable $DelayError) { // @phpstan-ignore catch.neverThrown
+               if ($gc) {
+                  gc_enable();
+               }
+               if ($this->Kernel->open && $this->Kernel->pid !== getmypid()) {
+                  $this->Kernel->guard();
+               }
+
+               throw $DelayError;
+            }
+            if ($delayed) {
+               return true;
+            }
+         }
+      }
+
       try {
          $result = $this->Fibers->schedule(
             $Fiber,
@@ -2548,6 +2636,28 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
    public function bind (Fiber $Fiber, Closure $Enter, Closure $Leave): void
    {
       $this->Fibers->bind($Fiber, $Enter, $Leave);
+   }
+
+   /**
+    * Bind a framework-pure execution-segment context and worker-shared
+    * Enter/Leave trampolines around a Fiber without allocating per-request
+    * closures.
+    *
+    * @internal
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param Closure(object):void $Enter
+    * @param Closure(object,Fiber<mixed,mixed,mixed,mixed>,null|Cancellation):void $Leave
+    */
+   public function attach (
+      Fiber $Fiber,
+      object $Context,
+      Closure $Enter,
+      Closure $Leave,
+      null|Cancellation $Token = null,
+      null|object $Parked = null,
+   ): void
+   {
+      $this->Fibers->attach($Fiber, $Context, $Enter, $Leave, $Token, $Parked);
    }
 
    /**
@@ -3292,10 +3402,14 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
     *
     * @param array<int, resource> $read
     * @param array<int, resource> $ReadyListeners
+    * @param array<int, true> $harvested
+    * @param array<int, true> $hangups
     */
    private function slice (
       array &$read,
       array &$ReadyListeners,
+      array &$harvested,
+      array $hangups,
       null|Acceptor $Acceptor,
       Connections $Connections,
       int $wakeupGeneration,
@@ -3458,16 +3572,30 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   break;
                }
                else {
-                  if (
-                     $Kernel->edge
-                     && ($Package instanceof Drain) === false
-                     && is_resource($Socket)
-                     && ($this->reads[$id] ?? null) === $Socket
-                  ) {
-                     $this->revisit($id, $Socket, spl_object_id($Package));
-                     if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
-                        $Package = null;
-                        break;
+                  if ($Kernel->edge) {
+                     if ($Package instanceof Drain) {
+                        if (
+                           $Package->drained
+                           && isSet($hangups[$id]) === false
+                           && isSet($this->writes[$id]) === false
+                           && ($Fibers->awaited === 0 || isSet($Fibers->awaitingReads[$id]) === false)
+                        ) {
+                           if (isSet($harvested[$id])) {
+                              unset($harvested[$id]);
+                              $this->exemptions++;
+                           }
+                           else if ($Kernel->forced !== [] && isSet($Kernel->forced[$id])) {
+                              $Kernel->spare($id);
+                              $this->exemptions++;
+                           }
+                        }
+                     }
+                     else if (is_resource($Socket) && ($this->reads[$id] ?? null) === $Socket) {
+                        $this->revisit($id, $Socket, spl_object_id($Package));
+                        if ($this->loop === false || $this->generation !== $wakeupGeneration) { // @phpstan-ignore identical.alwaysFalse, notIdentical.alwaysFalse
+                           $Package = null;
+                           break;
+                        }
                      }
                   }
                   $Package = null;

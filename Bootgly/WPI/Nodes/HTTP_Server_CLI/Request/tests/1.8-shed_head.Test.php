@@ -147,9 +147,9 @@ return new Test(
       //   (`scrub()` empties them), files, attributes
       $keeps = [
          'Header', 'Body', 'base', 'address', 'peer', 'port', 'scheme', 'method',
-         'protocol', 'sessioned', 'Session', 'Bodies', '_fields', '_files',
-         'hasFiles', '_on', '_at', 'time', 'attributes', 'closeConnection',
-         'stream', 'pinned',
+         'protocol', 'sessioned', 'Session', 'Bodies', 'Cancellation', 'Exchange',
+         '_fields', '_files', 'hasFiles', '_on', '_at', 'time', 'attributes',
+         'closeConnection', 'stream', 'pinned',
       ];
       $backed = [];
       foreach ($Reflection->getProperties() as $Property) {

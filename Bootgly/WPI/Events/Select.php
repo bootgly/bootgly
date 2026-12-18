@@ -116,8 +116,10 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
    // Tick-based (resumed every iteration)
    /** @var array<int,Fiber<mixed,mixed,mixed,mixed>> */
    private array $Fibers = [];
-   /** @var array<int,array{Enter:Closure,Leave:Closure,Token:null|Cancellation}> */
+   /** @var array<int,array{Enter:Closure,Leave:Closure,Token:null|Cancellation,Context?:object}> */
    private array $Bindings = [];
+   /** @var null|Closure(Fiber<mixed,mixed,mixed,mixed>,Cancellation,int):void */
+   private null|Closure $Evict = null;
    // # Where each Fiber entered the queues below, so evicting one generation
    //   costs its own entries instead of a sweep of every parked waiter.
    //   Deliberately a SUPERSET: an entry consumed by readiness dispatch,
@@ -837,7 +839,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
 
                // ! The binding owns one exact pooled-Fiber generation. A
                //   terminal generation must never execute or be requeued.
-               if ($Token?->check() === true) {
+               if ($Token?->settled === true) {
                   $this->evict($Fiber, $Token);
 
                   continue;
@@ -849,7 +851,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
                      : $this->advance($Fiber);
 
                   // ? Resumed user code may have settled the captured token.
-                  if ($Token?->check() === true) { // @phpstan-ignore identical.alwaysFalse
+                  if ($Token?->settled === true) { // @phpstan-ignore identical.alwaysFalse
                      $this->evict($Fiber, $Token);
 
                      continue;
@@ -868,7 +870,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
                   if (!$Fiber->isTerminated()) {
                      $queued = $this->queue($Fiber, $value);
                      // ? A handler delivered inside the admission may settle the token.
-                     if ($Token?->check() === true) { // @phpstan-ignore identical.alwaysFalse
+                     if ($Token?->settled === true) { // @phpstan-ignore identical.alwaysFalse
                         $this->evict($Fiber, $Token);
 
                         continue;
@@ -1213,7 +1215,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       $Binding = $this->Bindings[$FiberID] ?? null;
       $Token = $Binding['Token'] ?? null;
 
-      if ($Token?->check() === true) {
+      if ($Token?->settled === true) {
          $this->evict($Fiber, $Token);
 
          return false;
@@ -1245,7 +1247,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       // @ I/O-bound: register socket in stream_select + map to Fiber
       $queued = $this->queue($Fiber, $value, $flag);
       // ? A handler delivered inside the admission may settle the captured token.
-      if ($Token?->check() === true) { // @phpstan-ignore identical.alwaysFalse
+      if ($Token?->settled === true) { // @phpstan-ignore identical.alwaysFalse
          $this->evict($Fiber, $Token);
 
          return false;
@@ -1283,23 +1285,59 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
          return;
       }
 
-      // ! Keep the token observer from retaining a pooled Fiber after every
-      //   external owner alias is gone. Identity is checked again by evict()
-      //   so a late old-generation observer cannot remove a reused Fiber.
-      $Reference = WeakReference::create($Fiber);
-      $Token->observe(function (
-         Cancellation $Observed,
-         bool $cancelled,
-      ) use ($Reference, $Token): void {
-         if ($Observed !== $Token) {
-            return;
-         }
+      // ! Keep the token eviction slot from retaining a pooled Fiber or pinning
+      //   `$this` in a self-cycle, while avoiding a per-binding closure alloc.
+      $Evict = $this->Evict;
+      if ($Evict === null) {
+         $Self = WeakReference::create($this);
+         $Evict = static function (Fiber $Target, Cancellation $Observed, int $binding) use ($Self): void {
+            $Self->get()?->evict($Target, $Observed);
+         };
+         $this->Evict = $Evict;
+      }
+      $Token->evict($Fiber, $Evict);
+   }
 
-         $Fiber = $Reference->get();
-         if ($Fiber !== null) {
-            $this->evict($Fiber, $Token);
-         }
-      });
+   /**
+    * Bind a framework-pure execution-segment context and worker-shared
+    * Enter/Leave trampolines around a Fiber without allocating per-request
+    * closures.
+    *
+    * @internal
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param Closure(object):void $Enter
+    * @param Closure(object,Fiber<mixed,mixed,mixed,mixed>,null|Cancellation):void $Leave
+    */
+   public function attach (
+      Fiber $Fiber,
+      object $Context,
+      Closure $Enter,
+      Closure $Leave,
+      null|Cancellation $Token = null,
+   ): void
+   {
+      $FiberID = spl_object_id($Fiber);
+      $Token ??= Cancellation::fetch($Fiber);
+      $this->Bindings[$FiberID] = [
+         'Enter' => $Enter,
+         'Leave' => $Leave,
+         'Token' => $Token,
+         'Context' => $Context,
+      ];
+
+      if ($Token === null) {
+         return;
+      }
+
+      $Evict = $this->Evict;
+      if ($Evict === null) {
+         $Self = WeakReference::create($this);
+         $Evict = static function (Fiber $Target, Cancellation $Observed, int $binding) use ($Self): void {
+            $Self->get()?->evict($Target, $Observed);
+         };
+         $this->Evict = $Evict;
+      }
+      $Token->evict($Fiber, $Evict);
    }
 
    /**
@@ -1337,7 +1375,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       $Token = $Binding['Token'] ?? null;
 
       // ? A terminal generation is never resumed — evict instead of delivering
-      if ($Token?->check() === true) {
+      if ($Token?->settled === true) {
          $this->evict($Fiber, $Token);
 
          return false;
@@ -1419,7 +1457,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
 
       // ? A terminal generation is never resumed
       $Token = $this->Bindings[spl_object_id($Fiber)]['Token'] ?? null;
-      if ($Token?->check() === true) {
+      if ($Token?->settled === true) {
          $this->evict($Fiber, $Token);
 
          return;
@@ -1479,7 +1517,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
          $Current = Cancellation::fetch($Fiber);
          if (
             ($Current !== null && $Current !== $Token)
-            || ($Current === null && $Token->check() === false)
+            || ($Current === null && $Token->settled === false)
          ) {
             return false;
          }
@@ -1921,7 +1959,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       foreach ($Queued as $Fiber) {
          $Binding = $this->Bindings[spl_object_id($Fiber)] ?? null;
          $Token = $Binding['Token'] ?? null;
-         if ($Token?->check() === true) {
+         if ($Token?->settled === true) {
             $this->evict($Fiber, $Token);
 
             continue;
@@ -1980,7 +2018,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
 
          return;
       }
-      if ($Token?->check() === true) {
+      if ($Token?->settled === true) {
          $this->evict($Fiber, $Token);
 
          return;
@@ -1994,7 +2032,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
          : $this->advance($Fiber);
 
       // ? Resumed user code may have settled the captured token.
-      if ($Token?->check() === true) { // @phpstan-ignore identical.alwaysFalse
+      if ($Token?->settled === true) { // @phpstan-ignore identical.alwaysFalse
          $this->evict($Fiber, $Token);
 
          return;
@@ -2014,7 +2052,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
 
       $queued = $this->queue($Fiber, $value);
       // ? A handler delivered inside the admission may settle the captured token.
-      if ($Token?->check() === true) { // @phpstan-ignore identical.alwaysFalse
+      if ($Token?->settled === true) { // @phpstan-ignore identical.alwaysFalse
          $this->evict($Fiber, $Token);
 
          return;
@@ -2046,7 +2084,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       $Binding = $this->Bindings[$FiberID] ?? null;
       $Token = $Binding['Token'] ?? null;
 
-      if ($Token?->check() === true) {
+      if ($Token?->settled === true) {
          $this->evict($Fiber, $Token);
 
          return false;
@@ -2090,7 +2128,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       }
 
       // ? Rejected user code may have settled the captured token.
-      if ($Token?->check() === true) { // @phpstan-ignore identical.alwaysFalse
+      if ($Token?->settled === true) { // @phpstan-ignore identical.alwaysFalse
          $this->evict($Fiber, $Token);
 
          return false;
@@ -2109,7 +2147,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
 
       $queued = $this->queue($Fiber, $value);
       // ? A handler delivered inside the admission may settle the captured token.
-      if ($Token?->check() === true) { // @phpstan-ignore identical.alwaysFalse
+      if ($Token?->settled === true) { // @phpstan-ignore identical.alwaysFalse
          $this->evict($Fiber, $Token);
 
          return false;
@@ -2140,7 +2178,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       $Binding = $this->Bindings[$FiberID] ?? null;
       $Token = $Binding['Token'] ?? null;
 
-      if ($Token?->check() === true) {
+      if ($Token?->settled === true) {
          $this->evict($Fiber, $Token);
 
          return self::DETACH;
@@ -2152,11 +2190,17 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
             : $Fiber->throw($Throwable);
       }
 
+      $Context = $Binding['Context'] ?? null;
       $failed = false;
       try {
-         ($Binding['Enter'])();
+         if ($Context !== null) {
+            ($Binding['Enter'])($Context);
+         }
+         else {
+            ($Binding['Enter'])();
+         }
          // ? The context-enter callback may settle the captured token.
-         if ($Token?->check() === true) { // @phpstan-ignore identical.alwaysFalse
+         if ($Token?->settled === true) { // @phpstan-ignore identical.alwaysFalse
             return self::DETACH;
          }
 
@@ -2170,7 +2214,12 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       }
       finally {
          try {
-            ($Binding['Leave'])();
+            if ($Context !== null) {
+               ($Binding['Leave'])($Context, $Fiber, $Token);
+            }
+            else {
+               ($Binding['Leave'])();
+            }
          }
          catch (Throwable $Throwable) {
             $failed = true;
@@ -2182,7 +2231,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
                $this->evict($Fiber, $Token);
             }
             // ? Executed user code may have settled the captured token.
-            else if ($Token?->check() === true) { // @phpstan-ignore identical.alwaysFalse
+            else if ($Token?->settled === true) { // @phpstan-ignore identical.alwaysFalse
                $this->evict($Fiber, $Token);
             }
          }
@@ -2243,7 +2292,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       $this->Bindings = [];
       foreach ($Bindings as $Binding) {
          $Token = $Binding['Token'];
-         if ($Token === null || $Token->check()) {
+         if ($Token === null || $Token->settled) {
             continue;
          }
 

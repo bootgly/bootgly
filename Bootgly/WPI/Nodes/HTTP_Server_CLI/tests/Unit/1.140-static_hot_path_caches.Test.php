@@ -626,6 +626,122 @@ return new Test(
                && $rolloverCount === 1,
             description: 'Encoder_HTTP2::frame() caches and replays rotating public HPACK blocks up to 128 entries, flushes on rollover, and excludes secrets and >2048B headers'
          );
+
+         // @ 5: Header::$type NUL collision guard and Response\Raw::$sharedWire secret/size exclusion
+         $HeaderBlocksProp->setValue(null, []);
+         $HeaderSecondProp->setValue(null, 0);
+         $RouteA = new Header;
+         $RouteA->type = 'text/plain';
+         $RouteA->set('X-Role', 'admin');
+         $RouteA->build();
+
+         $RouteB = new Header;
+         $RouteB->type = "text/plain\x00X-Role\x01admin";
+         $RouteB->build();
+         $nulCollisionInjected = str_contains($RouteB->raw, 'X-Role: admin');
+
+         $SharedWire = new ReflectionProperty(Response::class, 'sharedWire');
+         $SharedStatus = new ReflectionProperty(Response::class, 'sharedWireStatus');
+         $SharedHeader = new ReflectionProperty(Response::class, 'sharedWireHeader');
+         $SharedBody = new ReflectionProperty(Response::class, 'sharedWireBody');
+         $OldSW = [
+            $SharedWire->getValue(),
+            $SharedStatus->getValue(),
+            $SharedHeader->getValue(),
+            $SharedBody->getValue(),
+         ];
+         try {
+            $populatedShared = false;
+            $hitShared = false;
+            $secretExcluded = false;
+            $oversizeExcluded = false;
+            $Req11 = new Request;
+            $Req11->protocol = 'HTTP/1.1';
+            $Req11->method = 'GET';
+            $ReqProp = new ReflectionProperty(Response::class, 'Request');
+
+            for ($attempt = 0; $attempt < 3; $attempt++) {
+               $secStart = time();
+               $SharedWire->setValue(null, '');
+               $SharedStatus->setValue(null, '');
+               $SharedHeader->setValue(null, '');
+               $SharedBody->setValue(null, '');
+
+               $R1 = new Response(code: 200, body: 'ok-shared');
+               $ReqProp->setValue($R1, $Req11);
+               $R1->Header->type = 'text/plain; charset=UTF-8';
+               $R1->Header->build();
+               $len1 = 0;
+               $wire1 = $R1->encode($Connection, $len1);
+               $populatedShared = $SharedWire->getValue() === $wire1 && $SharedBody->getValue() === 'ok-shared';
+
+               // Prove the read fast-path actually returns $sharedWire (not a fresh rebuild)
+               $SharedWire->setValue(null, 'SENTINEL-SHARED-WIRE');
+               $R2 = new Response(code: 200, body: 'ok-shared');
+               $ReqProp->setValue($R2, $Req11);
+               $R2->Header->type = 'text/plain; charset=UTF-8';
+               $R2->Header->build();
+               $len2 = 0;
+               $wire2 = $R2->encode($Connection, $len2);
+               $hitShared = $wire2 === 'SENTINEL-SHARED-WIRE';
+
+               // Secret response must neither hit nor overwrite sharedWire (read + write guards on fresh Responses)
+               $RSecretRead = new Response(code: 200, body: 'secret-body');
+               $ReqProp->setValue($RSecretRead, $Req11);
+               $RSecretRead->Header->set('X-Api-Key', 'synth-raw-secret-1140');
+               $RSecretRead->Header->build();
+               $SharedWire->setValue(null, 'SENTINEL-SECRET-READ');
+               $SharedHeader->setValue(null, $RSecretRead->Header->raw);
+               $SharedBody->setValue(null, 'secret-body');
+               $lenS = 0;
+               $wireS = $RSecretRead->encode($Connection, $lenS);
+               $secretReadBlocked = $wireS !== 'SENTINEL-SECRET-READ'
+                  && $SharedWire->getValue() === 'SENTINEL-SECRET-READ';
+
+               // Fresh Response (empty $this->wire) proving write-side secret exclusion
+               $SharedWire->setValue(null, $wire1);
+               $SharedHeader->setValue(null, $R1->Header->raw);
+               $SharedBody->setValue(null, 'ok-shared');
+               $RSecretWrite = new Response(code: 200, body: 'secret-body');
+               $ReqProp->setValue($RSecretWrite, $Req11);
+               $RSecretWrite->Header->set('X-Api-Key', 'synth-raw-secret-1140');
+               $RSecretWrite->Header->build();
+               $lenS2 = 0;
+               $wireS2 = $RSecretWrite->encode($Connection, $lenS2);
+               $secretExcluded = $secretReadBlocked
+                  && str_contains($wireS2, 'synth-raw-secret-1140')
+                  && str_contains((string) $SharedWire->getValue(), 'synth-raw-secret-1140') === false
+                  && $SharedBody->getValue() === 'ok-shared';
+
+               // Body > 256 bytes must not replace sharedWire
+               $RBig = new Response(code: 200, body: str_repeat('B', 257));
+               $ReqProp->setValue($RBig, $Req11);
+               $RBig->Header->type = 'text/plain; charset=UTF-8';
+               $RBig->Header->build();
+               $lenB = 0;
+               $RBig->encode($Connection, $lenB);
+               $oversizeExcluded = $SharedBody->getValue() === 'ok-shared';
+
+               if (time() === $secStart) {
+                  break;
+               }
+            }
+         }
+         finally {
+            $SharedWire->setValue(null, $OldSW[0]);
+            $SharedStatus->setValue(null, $OldSW[1]);
+            $SharedHeader->setValue(null, $OldSW[2]);
+            $SharedBody->setValue(null, $OldSW[3]);
+         }
+
+         yield assert(
+            assertion: $nulCollisionInjected === false
+               && $populatedShared === true
+               && $hitShared === true
+               && $secretExcluded === true
+               && $oversizeExcluded === true,
+            description: 'Header::build() blocks NUL cache-key collisions and Response::encode() static sharedWire caches small public wires while excluding secrets and >256B bodies'
+         );
       }
       finally {
          try {

@@ -71,6 +71,7 @@ use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\Resources\Storage\Driver;
 use Bootgly\WPI\Endpoints\Servers\Decoder;
 use Bootgly\WPI\Endpoints\Servers\Decoder\States;
+use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers\Table;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
@@ -86,6 +87,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Downloading\Downloads;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Waiting;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Authentications\Basic;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Frame;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Header;
@@ -516,6 +518,27 @@ class Request
     */
    private null|Bodies $Bodies = null;
    /**
+    * Deferred generation owning a captured Request snapshot (`Response::defer()`).
+    *
+    * Stored directly instead of inserting short-lived clones into
+    * `Cancellation::$Owners`; read by `Cancellation::fetch()` through the
+    * class-level reader while the token remains unsettled.
+    *
+    * @phpstan-ignore property.unusedType (written via Response::initialize() bound closure)
+    */
+   private null|Cancellation $Cancellation = null;
+   /**
+    * Admitted exchange currently bound to this Request alias (`Exchange::admit()`).
+    *
+    * Stored directly instead of inserting short-lived Request snapshots into
+    * a static `WeakMap`. Released by `reset()` / `assume()` when the reusable
+    * connection Request moves to a new message, cleared unconditionally by
+    * `__clone()`, and cleared by `Exchange::finish()` and `clean()`.
+    *
+    * @phpstan-ignore property.unusedType (written via Exchange bound closures)
+    */
+   private null|Exchange $Exchange = null;
+   /**
     * @internal Backing storage for $fields.
     *
     * @var array<string, array<string>|bool|float|int|string>
@@ -854,6 +877,10 @@ class Request
    private static null|WeakMap $ValidatedJson = null;
    /** @var null|Closure(Packages, Decoder, int): void */
    private static null|Closure $MarkBody = null;
+   /**
+    * Whether the immediately following `clone $this` originated in `capture()`.
+    */
+   private static bool $capturing = false;
 
 
    public function __construct ()
@@ -909,31 +936,25 @@ class Request
     */
    public function capture (): self
    {
-      $Captured = clone $this;
+      self::$capturing = true;
+      try {
+         $Captured = clone $this;
+      }
+      catch (Throwable $Error) { // @phpstan-ignore catch.neverThrown (__clone() may throw)
+         self::$capturing = false;
+
+         throw $Error;
+      }
+      self::$capturing = false;
 
       // @ Carry the admitted exchange into this private deferred snapshot.
       //   The live per-connection Request may be reused while the captured
       //   alias keeps the earlier exchange independently reachable.
-      Request\Exchange::share($this, $Captured);
-
-      $Captured->_fields = $this->_fields;
-      $Captured->_files = $this->_files;
-      $Captured->hasFiles = $this->hasFiles;
-      $Captured->authUsername = $this->authUsername;
-      $Captured->authPassword = $this->authPassword;
-      $Captured->authParsed = $this->authParsed;
-      $Captured->AuthCredentials = $this->AuthCredentials;
-      $Captured->authToken = $this->authToken;
-      $Captured->authTokenParsed = $this->authTokenParsed;
-      $Captured->identity = $this->identity;
-      $Captured->claims = $this->claims;
-      $Captured->tokenHeaders = $this->tokenHeaders;
-      $Captured->exclusions = $this->exclusions;
-      $Captured->attributes = $this->attributes;
-      $Captured->stream = $this->stream;
-      if ($this->sessioned) {
-         $Captured->Session = $this->Session;
-         $Captured->sessioned = true;
+      if ($this->Exchange !== null) {
+         Exchange::admit($Captured, $this->Exchange);
+      }
+      else {
+         Exchange::share($this, $Captured);
       }
 
       // @ This snapshot is the ONE body retainer a scrub cannot cover:
@@ -945,22 +966,25 @@ class Request
       //   can see. Released by `clean()` (and by the reservation's own
       //   destructor if the snapshot is simply dropped).
       $Bodies = new Bodies;
-      //   A body of half a transport read or more may be that read, adopted
-      //   whole (`Packages::READ`).
-      $held = strlen($this->Body->raw);
-      $footprint = Buffers::weigh(
-         $held >= intdiv(Packages::READ, 2) ? max($held, Packages::READ) : $held
-      );
       //   It also keeps its own copy of the head — the live Request drops
       //   its copy once answered (`shed()`) — and what was parsed from it;
       //   what the deferred work parses later (body fields, cookies, query
       //   vars, refused languages, credentials) is charged when it is built
       //   (`charge()`).
-      if (
-         $Bodies->hold($Captured->weigh()) === false
-         || $Bodies->reserve($held, $footprint) === false
-      ) {
+      if ($Bodies->hold($Captured->weigh()) === false) {
          throw new Refusal(Bodies::REFUSAL);
+      }
+      //   A body of half a transport read or more may be that read, adopted
+      //   whole (`Packages::READ`). Skip the redundant reserve(0, 0) on
+      //   body-less requests.
+      $held = strlen($this->Body->raw);
+      if ($held > 0) {
+         $footprint = Buffers::weigh(
+            $held >= intdiv(Packages::READ, 2) ? max($held, Packages::READ) : $held
+         );
+         if ($Bodies->reserve($held, $footprint) === false) {
+            throw new Refusal(Bodies::REFUSAL);
+         }
       }
       $Captured->Bodies = $Bodies;
       //   Its head hands the token to the cookie jar when the deferred work
@@ -1000,23 +1024,47 @@ class Request
 
       // @ The head and the URI (HTTP/1 only)
       if ($this->stream === 0) {
-         $bytes += Frame::weigh($this->Header->raw, $this->Header->fields)
+         $bytes += $this->Header->weigh()
             + Buffers::weigh(strlen($this->URI));
       }
 
-      // @ What was parsed from the request
-      $bytes += Buffers::weigh(strlen($this->_URL ?? ''))
-         + Buffers::weigh(strlen($this->_URN ?? ''))
-         + Buffers::weigh(strlen($this->_query ?? ''))
-         + Buffers::weigh(strlen($this->authToken))
-         + Buffers::weigh(strlen($this->authUsername))
-         + Buffers::weigh(strlen($this->authPassword))
-         + Buffers::tally($this->_queries ?? [], Buffers::NESTED)
-         + Buffers::tally($this->exclusions)
-         + Buffers::tally($this->_fields)
-         + Buffers::tally($this->_files)
-         + Buffers::tally($this->claims)
-         + Buffers::tally($this->tokenHeaders);
+      // @ What was parsed from the request — skip empty slots (0 bytes)
+      if ($this->_URL !== null && $this->_URL !== '') {
+         $bytes += Buffers::weigh(strlen($this->_URL));
+      }
+      if ($this->_URN !== null && $this->_URN !== '') {
+         $bytes += Buffers::weigh(strlen($this->_URN));
+      }
+      if ($this->_query !== null && $this->_query !== '') {
+         $bytes += Buffers::weigh(strlen($this->_query));
+      }
+      if ($this->authToken !== '') {
+         $bytes += Buffers::weigh(strlen($this->authToken));
+      }
+      if ($this->authUsername !== '') {
+         $bytes += Buffers::weigh(strlen($this->authUsername));
+      }
+      if ($this->authPassword !== '') {
+         $bytes += Buffers::weigh(strlen($this->authPassword));
+      }
+      if ($this->_queries !== null && $this->_queries !== []) {
+         $bytes += Buffers::tally($this->_queries, Buffers::NESTED);
+      }
+      if ($this->exclusions !== []) {
+         $bytes += Buffers::tally($this->exclusions);
+      }
+      if ($this->_fields !== []) {
+         $bytes += Buffers::tally($this->_fields);
+      }
+      if ($this->_files !== []) {
+         $bytes += Buffers::tally($this->_files);
+      }
+      if ($this->claims !== []) {
+         $bytes += Buffers::tally($this->claims);
+      }
+      if ($this->tokenHeaders !== []) {
+         $bytes += Buffers::tally($this->tokenHeaders);
+      }
 
       // :
       return $bytes;
@@ -1024,6 +1072,27 @@ class Request
 
    public function __clone ()
    {
+      if (self::$capturing) {
+         self::$capturing = false;
+
+         // @ Deferred snapshot (`capture()`): keep admitted per-request state
+         //   (fields, files, auth, claims, attributes, stream, Session) while
+         //   detaching per-instance lifecycle handles and deep-cloning mutable
+         //   Body/Header sub-objects.
+         $this->Bodies = null;
+         $this->Cancellation = null;
+         $this->Exchange = null;
+         $this->pinned = false;
+         if ($this->sessioned === false) {
+            $this->Session = null;
+         }
+
+         $this->Body = clone $this->Body;
+         $this->Header = clone $this->Header;
+
+         return;
+      }
+
       // @ Per-request data: never bleed across cached connections.
       //   Required by tests/Security/03.01 (cross-connection state leak) and
       //   Router/Middlewares/tests/11.1 (auth metadata reset on clone).
@@ -1039,6 +1108,8 @@ class Request
       //   keep the trace JIT-compiled. See docs/reports/implementations/
       //   Profile.WPI_HTTP_Server_CLI.HotPath.md §10.
       $this->Bodies = null;
+      $this->Cancellation = null;
+      $this->Exchange = null;
       $this->_fields = [];
       $this->_files = [];
       $this->hasFiles = false;
@@ -1094,6 +1165,10 @@ class Request
    {
       // @ Per-request data (mirror of the __clone / assume lists).
       $this->Bodies = null;
+      $this->Cancellation = null;
+      if ($this->Exchange !== null) {
+         Exchange::release($this);
+      }
       $this->_fields = [];
       $this->_files = [];
       $this->hasFiles = false;
@@ -1522,6 +1597,10 @@ class Request
 
       // @ Per-request state — scrub (mirror of __clone / reset lists).
       $this->Bodies = null;
+      $this->Cancellation = null;
+      if ($this->Exchange !== null) {
+         Exchange::release($this);
+      }
       $this->_fields = [];
       $this->_files = [];
       $this->hasFiles = false;
@@ -2736,6 +2815,13 @@ class Request
          //   - Only a snapshot reaches this branch: a live Request (cleaned
          //     for its uploads) never builds its jar here.
          $this->Header->revoke($Bodies);
+      }
+
+      if ($this->Cancellation !== null && $this->Cancellation->settled) {
+         $this->Cancellation = null;
+      }
+      if ($this->Exchange !== null && $this->Exchange->finished) {
+         $this->Exchange = null;
       }
 
       // ? No uploads — fast path (callers gate on $this->hasFiles)

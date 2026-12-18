@@ -90,10 +90,25 @@ final class Timers
    // ! Never above the nearest live wall-clock deadline: lowered by `defer()`
    //   and `restore()`, made exact by `bound()`
    private float $wallFloor = 0.0;
-   /** @var array<int,array{deadline:int,Callback:Closure}> */
+   /** @var array<int,array{deadline:int,Callback:Closure}|array{deadline:int,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true}> */
    private array $MonotonicTimers = [];
    /** @var SplMinHeap<array{int,int}> */
    private SplMinHeap $MonotonicSchedule;
+   /**
+    * O(1) FIFO fast-lane for non-decreasing `sleep()` deadlines. Stays active
+    * alongside `$MonotonicSchedule` (which holds `defer()` timers such as pool
+    * trims or budgets and any out-of-order sleeps); `step()`, `bound()`, and
+    * `align()` merge both sources in exact `(deadline, ID)` order.
+    *
+    * @var array<int,int>
+    */
+   private array $sleepQueueDeadlines = [];
+   /** @var array<int,int> */
+   private array $sleepQueueIds = [];
+   private int $sleepQueueHead = 0;
+   private int $sleepQueueTail = 0;
+   private int $sleepQueueLast = 0;
+   private int $staleSleep = 0;
    private int $staleMonotonic = 0;
    /** @var list<array{int,int}> */
    private array $MonotonicHeld = [];
@@ -162,6 +177,52 @@ final class Timers
             gc_disable();
          }
          $ID = $this->place($deadline, $Callback);
+      }
+      catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown
+         if ($gc) {
+            gc_enable();
+         }
+
+         throw $Throwable;
+      }
+      if ($gc) {
+         gc_enable();
+      }
+
+      return $ID;
+   }
+
+   /**
+    * Register a monotonic one-shot sleep timer for a Fiber without allocating
+    * a per-sleep closure. The caller supplies a worker-shared `$Wake`
+    * trampoline invoked with `($Owner, $Fiber, $generation, $binding, $detach, $ID)`
+    * and returning `true` when `$Fiber` remains strongly pinned (`refcount >= 2`).
+    *
+    * @internal
+    * @param Closure(object,Fiber<mixed,mixed,mixed,mixed>,int,int,int,int):bool $Wake
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    */
+   public function sleep (
+      int $deadline,
+      Closure $Wake,
+      object $Owner,
+      Fiber $Fiber,
+      int $generation,
+      int $binding,
+      int $detach,
+   ): int
+   {
+      // ? An asynchronous signal handler may re-enter between two heap writes
+      if (pcntl_async_signals()) {
+         return $this->seat($deadline, $Wake, $Owner, $Fiber, $generation, $binding, $detach);
+      }
+
+      $gc = gc_enabled();
+      try {
+         if ($gc) {
+            gc_disable();
+         }
+         $ID = $this->insert($deadline, $Wake, $Owner, $Fiber, $generation, $binding, $detach);
       }
       catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown
          if ($gc) {
@@ -271,18 +332,38 @@ final class Timers
             unset($this->MonotonicTimers[$ID]);
             if ($this->MonotonicTimers === []) {
                $this->MonotonicTimers = [];
+               $this->sleepQueueDeadlines = [];
+               $this->sleepQueueIds = [];
+               $this->sleepQueueHead = 0;
+               $this->sleepQueueTail = 0;
+               $this->sleepQueueLast = 0;
+               $this->staleSleep = 0;
                // ? Only the cancelled entry left: dropping it beats a new heap
-               if ($this->MonotonicSchedule->count() === 1) {
-                  $this->MonotonicSchedule->extract();
-               }
-               else {
-                  $this->MonotonicSchedule = new SplMinHeap;
+               if ($this->MonotonicSchedule->isEmpty() === false) {
+                  if ($this->MonotonicSchedule->count() === 1) {
+                     $this->MonotonicSchedule->extract();
+                  }
+                  else {
+                     $this->MonotonicSchedule = new SplMinHeap;
+                  }
                }
                $this->staleMonotonic = 0;
                $this->MonotonicHeld = [];
                $this->MonotonicShadow = null;
                $this->monotonicNext = 0;
                $this->combine();
+            }
+            else if (isset($Entry['queued'])) {
+               $this->staleSleep++;
+               if ($this->monotonicNext === 0 || $Entry['deadline'] <= $this->monotonicNext) {
+                  $this->align();
+               }
+               if (
+                  $this->staleSleep > self::SLACK
+                  && $this->staleSleep > ($this->sleepQueueTail - $this->sleepQueueHead - $this->staleSleep)
+               ) {
+                  $this->prune();
+               }
             }
             else {
                $this->staleMonotonic++;
@@ -297,6 +378,9 @@ final class Timers
                      && $this->staleMonotonic > count($this->MonotonicTimers)
                   )
                ) {
+                  if ($this->MonotonicShadow === null && $this->sleepQueueHead < $this->sleepQueueTail) {
+                     $this->spill();
+                  }
                   $swapped = $this->compact(
                      $this->MonotonicTimers,
                      $this->MonotonicSchedule,
@@ -645,7 +729,39 @@ final class Timers
          if ($this->MonotonicTimers !== [] || $this->Repeaters !== []) {
             $nowMonotonic ??= (int) hrtime(true);
             if ($this->MonotonicTimers !== []) {
-               $nextMono = $this->peek($this->MonotonicTimers, $this->MonotonicSchedule, $this->staleMonotonic);
+               $nextQueue = null;
+               if ($this->sleepQueueHead < $this->sleepQueueTail) {
+                  while ($this->sleepQueueHead < $this->sleepQueueTail) {
+                     $qID = $this->sleepQueueIds[$this->sleepQueueHead];
+                     if (isset($this->MonotonicTimers[$qID])) {
+                        $nextQueue = $this->sleepQueueDeadlines[$this->sleepQueueHead];
+                        break;
+                     }
+                     unset(
+                        $this->sleepQueueDeadlines[$this->sleepQueueHead],
+                        $this->sleepQueueIds[$this->sleepQueueHead],
+                     );
+                     $this->sleepQueueHead++;
+                     $this->staleSleep--;
+                  }
+                  if ($this->sleepQueueHead >= $this->sleepQueueTail) {
+                     $this->sleepQueueDeadlines = [];
+                     $this->sleepQueueIds = [];
+                     $this->sleepQueueHead = 0;
+                     $this->sleepQueueTail = 0;
+                     $this->sleepQueueLast = 0;
+                     $this->staleSleep = 0;
+                  }
+               }
+               $nextHeap = $this->MonotonicSchedule->isEmpty() === false
+                  ? $this->peek($this->MonotonicTimers, $this->MonotonicSchedule, $this->staleMonotonic)
+                  : null;
+               if ($nextQueue !== null && ($nextHeap === null || $nextQueue <= $nextHeap)) {
+                  $nextMono = $nextQueue;
+               }
+               else {
+                  $nextMono = $nextHeap;
+               }
                $this->monotonicNext = ($nextMono !== null && $nextMono > 0) ? $nextMono : 0;
                if ($nextMono !== null) {
                   $remaining = max(0.0, ($nextMono - $nowMonotonic) / 1_000_000_000);
@@ -695,6 +811,12 @@ final class Timers
       $this->monotonic = 0;
       Guard::drain($this->Timers, $First, $OnGuard);
       $this->MonotonicSchedule = new SplMinHeap;
+      $this->sleepQueueDeadlines = [];
+      $this->sleepQueueIds = [];
+      $this->sleepQueueHead = 0;
+      $this->sleepQueueTail = 0;
+      $this->sleepQueueLast = 0;
+      $this->staleSleep = 0;
       $this->staleMonotonic = 0;
       $this->MonotonicHeld = [];
       $this->MonotonicShadow = null;
@@ -721,6 +843,17 @@ final class Timers
             $this->WallShadow = null;
          }
          if ($this->MonotonicTimers !== []) {
+            $this->sleepQueueDeadlines = [];
+            $this->sleepQueueIds = [];
+            $this->sleepQueueHead = 0;
+            $this->sleepQueueTail = 0;
+            $this->sleepQueueLast = 0;
+            $this->staleSleep = 0;
+            foreach ($this->MonotonicTimers as $monoID => $MonoEntry) {
+               if (isset($MonoEntry['queued'])) {
+                  unset($this->MonotonicTimers[$monoID]['queued']);
+               }
+            }
             $this->rebuild($this->MonotonicTimers, $this->MonotonicSchedule, $this->staleMonotonic);
             $this->MonotonicHeld = [];
             $this->MonotonicShadow = null;
@@ -803,18 +936,38 @@ final class Timers
                   unset($this->MonotonicTimers[$ID]);
                   if ($this->MonotonicTimers === []) {
                      $this->MonotonicTimers = [];
+                     $this->sleepQueueDeadlines = [];
+                     $this->sleepQueueIds = [];
+                     $this->sleepQueueHead = 0;
+                     $this->sleepQueueTail = 0;
+                     $this->sleepQueueLast = 0;
+                     $this->staleSleep = 0;
                      // ? Only the cancelled entry left: dropping it beats a new heap
-                     if ($this->MonotonicSchedule->count() === 1) {
-                        $this->MonotonicSchedule->extract();
-                     }
-                     else {
-                        $this->MonotonicSchedule = new SplMinHeap;
+                     if ($this->MonotonicSchedule->isEmpty() === false) {
+                        if ($this->MonotonicSchedule->count() === 1) {
+                           $this->MonotonicSchedule->extract();
+                        }
+                        else {
+                           $this->MonotonicSchedule = new SplMinHeap;
+                        }
                      }
                      $this->staleMonotonic = 0;
                      $this->MonotonicHeld = [];
                      $this->MonotonicShadow = null;
                      $this->monotonicNext = 0;
                      $this->combine();
+                  }
+                  else if (isset($Entry['queued'])) {
+                     $this->staleSleep++;
+                     if ($this->monotonicNext === 0 || $Entry['deadline'] <= $this->monotonicNext) {
+                        $this->align();
+                     }
+                     if (
+                        $this->staleSleep > self::SLACK
+                        && $this->staleSleep > ($this->sleepQueueTail - $this->sleepQueueHead - $this->staleSleep)
+                     ) {
+                        $this->prune();
+                     }
                   }
                   else {
                      $this->staleMonotonic++;
@@ -829,6 +982,9 @@ final class Timers
                            && $this->staleMonotonic > count($this->MonotonicTimers)
                         )
                      ) {
+                        if ($this->MonotonicShadow === null && $this->sleepQueueHead < $this->sleepQueueTail) {
+                           $this->spill();
+                        }
                         $swapped = $this->compact(
                            $this->MonotonicTimers,
                            $this->MonotonicSchedule,
@@ -937,6 +1093,190 @@ final class Timers
    }
 
    /**
+    * Register one Fiber sleep one-shot while asynchronous signals are active.
+    *
+    * @param Closure(object,Fiber<mixed,mixed,mixed,mixed>,int,int,int,int):bool $Wake
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    */
+   private function seat (
+      int $deadline,
+      Closure $Wake,
+      object $Owner,
+      Fiber $Fiber,
+      int $generation,
+      int $binding,
+      int $detach,
+   ): int
+   {
+      $async = false;
+      $gc = false;
+      $ID = 0;
+      try {
+         self::enter($async, $gc);
+         $ID = $this->insert($deadline, $Wake, $Owner, $Fiber, $generation, $binding, $detach);
+      }
+      finally {
+         $this->settle($async, $gc, $ID);
+      }
+
+      return $ID;
+   }
+
+   /**
+    * Insert one Fiber sleep one-shot into the monotonic map and heap under the
+    * caller's re-entry masks.
+    *
+    * @param Closure(object,Fiber<mixed,mixed,mixed,mixed>,int,int,int,int):bool $Wake
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    */
+   private function insert (
+      int $deadline,
+      Closure $Wake,
+      object $Owner,
+      Fiber $Fiber,
+      int $generation,
+      int $binding,
+      int $detach,
+   ): int
+   {
+      $ID = ++$this->timer;
+      if (
+         $this->MonotonicShadow === null
+         && $this->MonotonicHeld === []
+         && ($this->sleepQueueHead === $this->sleepQueueTail || $deadline >= $this->sleepQueueLast)
+      ) {
+         $this->MonotonicTimers[$ID] = [
+            'deadline' => $deadline,
+            'Callback' => $Wake,
+            'Owner' => $Owner,
+            'Fiber' => $Fiber,
+            'generation' => $generation,
+            'binding' => $binding,
+            'detach' => $detach,
+            'queued' => true,
+         ];
+         $tail = $this->sleepQueueTail;
+         $this->sleepQueueDeadlines[$tail] = $deadline;
+         $this->sleepQueueIds[$tail] = $ID;
+         $this->sleepQueueTail = $tail + 1;
+         $this->sleepQueueLast = $deadline;
+      }
+      else {
+         $this->MonotonicTimers[$ID] = [
+            'deadline' => $deadline,
+            'Callback' => $Wake,
+            'Owner' => $Owner,
+            'Fiber' => $Fiber,
+            'generation' => $generation,
+            'binding' => $binding,
+            'detach' => $detach,
+         ];
+         $Entry = [$deadline, $ID];
+         // ? A rebuild in progress copies only the entries older than it
+         if ($this->MonotonicShadow !== null) {
+            $this->MonotonicShadow->insert($Entry);
+         }
+         $this->MonotonicSchedule->insert($Entry);
+      }
+      $this->pending++;
+      if ($this->MonotonicHeld === [] && $deadline > 0) {
+         if ($this->monotonicNext > 0) {
+            if ($deadline < $this->monotonicNext) {
+               $this->monotonicNext = $deadline;
+               $this->combine();
+            }
+         }
+         else if (count($this->MonotonicTimers) === 1) {
+            $this->monotonicNext = $deadline;
+            $this->combine();
+         }
+         else {
+            $this->align();
+         }
+      }
+      else {
+         $this->align();
+      }
+
+      return $ID;
+   }
+
+   /**
+    * Compact cancelled slots out of the `sleep()` FIFO fast-lane in place.
+    */
+   private function prune (): void
+   {
+      $head = $this->sleepQueueHead;
+      $tail = $this->sleepQueueTail;
+      if ($head >= $tail) {
+         $this->sleepQueueDeadlines = [];
+         $this->sleepQueueIds = [];
+         $this->sleepQueueHead = 0;
+         $this->sleepQueueTail = 0;
+         $this->sleepQueueLast = 0;
+         $this->staleSleep = 0;
+
+         return;
+      }
+
+      $Deadlines = [];
+      $Ids = [];
+      $nextTail = 0;
+      $last = 0;
+      for ($i = $head; $i < $tail; $i++) {
+         $ID = $this->sleepQueueIds[$i];
+         if (isset($this->MonotonicTimers[$ID])) {
+            $deadline = $this->sleepQueueDeadlines[$i];
+            $Deadlines[$nextTail] = $deadline;
+            $Ids[$nextTail] = $ID;
+            $nextTail++;
+            $last = $deadline;
+         }
+      }
+
+      $this->sleepQueueDeadlines = $Deadlines;
+      $this->sleepQueueIds = $Ids;
+      $this->sleepQueueHead = 0;
+      $this->sleepQueueTail = $nextTail;
+      $this->sleepQueueLast = $last;
+      $this->staleSleep = 0;
+   }
+
+   /**
+    * Spill live entries from the `sleep()` FIFO fast-lane into
+    * `$MonotonicSchedule` (and `$MonotonicShadow` if rebuilding).
+    */
+   private function spill (): void
+   {
+      $head = $this->sleepQueueHead;
+      $tail = $this->sleepQueueTail;
+      if ($head >= $tail) {
+         return;
+      }
+
+      $Deadlines = $this->sleepQueueDeadlines;
+      $Ids = $this->sleepQueueIds;
+      $this->sleepQueueDeadlines = [];
+      $this->sleepQueueIds = [];
+      $this->sleepQueueHead = 0;
+      $this->sleepQueueTail = 0;
+      $this->sleepQueueLast = 0;
+      $this->staleSleep = 0;
+
+      for ($i = $head; $i < $tail; $i++) {
+         $ID = $Ids[$i];
+         if (isset($this->MonotonicTimers[$ID])) {
+            unset($this->MonotonicTimers[$ID]['queued']);
+            $Entry = [$Deadlines[$i], $ID];
+            if ($this->MonotonicShadow !== null) {
+               $this->MonotonicShadow->insert($Entry);
+            }
+            $this->MonotonicSchedule->insert($Entry);
+         }
+      }
+   }
+
+   /**
     * Register one one-shot in its map and heap, and in the rebuilt heap when
     * one is being built. The caller holds the re-entry masks.
     */
@@ -957,7 +1297,24 @@ final class Timers
          }
          $this->MonotonicSchedule->insert($Entry);
          $this->pending++;
-         $this->align();
+         if ($this->MonotonicHeld === [] && $deadline > 0) {
+            if ($this->monotonicNext > 0) {
+               if ($deadline < $this->monotonicNext) {
+                  $this->monotonicNext = $deadline;
+                  $this->combine();
+               }
+            }
+            else if (count($this->MonotonicTimers) === 1) {
+               $this->monotonicNext = $deadline;
+               $this->combine();
+            }
+            else {
+               $this->align();
+            }
+         }
+         else {
+            $this->align();
+         }
 
          return $ID;
       }
@@ -993,7 +1350,8 @@ final class Timers
     * takes over that pass's held entries first — they are due to it.
     *
     * @template T of float|int
-    * @param array<int,array{deadline:T,Callback:Closure}> $Timers
+    * @template E of array{deadline:T,Callback:Closure}|array{deadline:T,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true}
+    * @param array<int,E> $Timers
     * @param SplMinHeap<array{T,int}> $Schedule
     * @param list<array{T,int}> $Held
     * @param null|SplMinHeap<array{T,int}> $Shadow
@@ -1039,7 +1397,8 @@ final class Timers
     * restore any newly deferred past/zero-deadline entries.
     *
     * @template T of float|int
-    * @param array<int,array{deadline:T,Callback:Closure}> $Timers
+    * @template E of array{deadline:T,Callback:Closure}|array{deadline:T,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true}
+    * @param array<int,E> $Timers
     * @param SplMinHeap<array{T,int}> $Schedule
     * @param list<array{T,int}> $Held
     * @param null|SplMinHeap<array{T,int}> $Shadow
@@ -1070,8 +1429,13 @@ final class Timers
    /**
     * Drain due one-shot timers up to `$now` in min-heap order.
     *
+    * Kept free of `finally` blocks on the main-stack synchronous path so PHP's
+    * OPcache tracing JIT compiles hot timer waves and batches consecutive
+    * internal Fiber sleep wakeups under a single GC mask and `align()`.
+    *
     * @template T of float|int
-    * @param array<int,array{deadline:T,Callback:Closure}> $Timers
+    * @template E of array{deadline:T,Callback:Closure}|array{deadline:T,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true}
+    * @param array<int,E> $Timers
     * @param SplMinHeap<array{T,int}> $Schedule
     * @param list<array{T,int}> $Held
     * @param null|SplMinHeap<array{T,int}> $Shadow
@@ -1092,12 +1456,495 @@ final class Timers
       bool $inFiber,
    ): bool
    {
+      if ($inFiber || pcntl_async_signals()) {
+         return $this->drain($Timers, $Schedule, $stale, $Held, $Shadow, $now, $Running, $OnGuard, $monotonic, $inFiber);
+      }
+
       $watermark = $this->timer;
+      $fired = false;
+      $sleepGuarded = false;
+
+      // @@ Read `$Schedule` on every turn: a callback may replace it via `clear()` or `compact()`
+      while (true) {
+         $Timer = null;
+         $more = false;
+         $needGuard = false;
+         $sleepDrop = false;
+         $sleepBatch = false;
+         $gc = gc_enabled();
+         try {
+            if ($gc) {
+               gc_disable();
+            }
+            do {
+               $rescan = false;
+               $hasSleep = $monotonic && $this->sleepQueueHead < $this->sleepQueueTail;
+               $heapDueDeadline = null;
+               $heapDueId = 0;
+               if ($hasSleep) {
+                  while ($Schedule->isEmpty() === false) {
+                     [$hDeadline, $hID] = $Schedule->top();
+                     if ($hDeadline > $now) {
+                        break;
+                     }
+                     if (isset($Timers[$hID]) === false) {
+                        $Schedule->extract();
+                        $stale--;
+                        continue;
+                     }
+                     $heapDueDeadline = $hDeadline;
+                     $heapDueId = $hID;
+                     break;
+                  }
+                  while ($this->sleepQueueHead < $this->sleepQueueTail) {
+                     $head = $this->sleepQueueHead;
+                     $deadline = $this->sleepQueueDeadlines[$head];
+                     if ($deadline > $now) {
+                        break;
+                     }
+                     $ID = $this->sleepQueueIds[$head];
+                     if (isset($Timers[$ID]) === false) {
+                        unset(
+                           $this->sleepQueueDeadlines[$head],
+                           $this->sleepQueueIds[$head],
+                        );
+                        $this->sleepQueueHead = $head + 1;
+                        $this->staleSleep--;
+                        continue;
+                     }
+                     if (
+                        $heapDueDeadline !== null
+                        && ($heapDueDeadline < $deadline || ($heapDueDeadline === $deadline && $heapDueId < $ID))
+                     ) {
+                        break;
+                     }
+                     if ($ID > $watermark) {
+                        unset(
+                           $this->sleepQueueDeadlines[$head],
+                           $this->sleepQueueIds[$head],
+                        );
+                        $this->sleepQueueHead = $head + 1;
+                        unset($this->MonotonicTimers[$ID]['queued']);
+                        $this->MonotonicHeld[] = [$deadline, $ID];
+                        $this->monotonicNext = 0;
+                        $this->combine();
+                        continue;
+                     }
+                     if ($sleepGuarded === false && $OnGuard !== null) {
+                        $needGuard = true;
+                        break;
+                     }
+
+                     unset(
+                        $this->sleepQueueDeadlines[$head],
+                        $this->sleepQueueIds[$head],
+                     );
+                     $this->sleepQueueHead = $head + 1;
+                     /** @var array{deadline:int,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true} $Timer */
+                     $Timer = $Timers[$ID];
+                     $this->pending--;
+                     unset($Timers[$ID]);
+                     $fired = true;
+                     $sleepBatch = true;
+                     /** @var Closure(object,Fiber<mixed,mixed,mixed,mixed>,int,int,int,int):bool $Wake */
+                     $Wake = $Timer['Callback'];
+                     /** @var object $Owner */
+                     $Owner = $Timer['Owner'];
+                     /** @var Fiber<mixed,mixed,mixed,mixed> $Fiber */
+                     $Fiber = $Timer['Fiber'];
+                     /** @var int $gen */
+                     $gen = $Timer['generation'];
+                     /** @var int $bind */
+                     $bind = $Timer['binding'];
+                     /** @var int $det */
+                     $det = $Timer['detach'];
+                     $pinned = $Wake($Owner, $Fiber, $gen, $bind, $det, $ID);
+                     $Wake = null;
+                     $Owner = null;
+                     $Fiber = null;
+
+                     if ($Timers === []) {
+                        $Timers = [];
+                        $this->sleepQueueDeadlines = [];
+                        $this->sleepQueueIds = [];
+                        $this->sleepQueueHead = 0;
+                        $this->sleepQueueTail = 0;
+                        $this->sleepQueueLast = 0;
+                        $this->staleSleep = 0;
+                        if ($Schedule->isEmpty() === false) {
+                           /** @var SplMinHeap<array{T,int}> $Emptied */
+                           $Emptied = new SplMinHeap;
+                           $Schedule = $Emptied;
+                        }
+                        $stale = 0;
+                        $Held = [];
+                        $Shadow = null;
+                        $this->monotonicNext = 0;
+                        $this->combine();
+                        $sleepBatch = false;
+                        if ($pinned) {
+                           $Timer = null;
+                        }
+                        else {
+                           $sleepDrop = true;
+                        }
+                        break;
+                     }
+
+                     if ($pinned) {
+                        $Timer = null;
+                        continue;
+                     }
+
+                     $this->align();
+                     $sleepBatch = false;
+                     $sleepDrop = true;
+                     $more = (
+                        $this->sleepQueueHead < $this->sleepQueueTail
+                        && $this->sleepQueueDeadlines[$this->sleepQueueHead] <= $now
+                     ) || ($Schedule->isEmpty() === false && $Schedule->top()[0] <= $now);
+                     break;
+                  }
+                  if ($this->sleepQueueHead >= $this->sleepQueueTail) {
+                     $this->sleepQueueDeadlines = [];
+                     $this->sleepQueueIds = [];
+                     $this->sleepQueueHead = 0;
+                     $this->sleepQueueTail = 0;
+                     $this->sleepQueueLast = 0;
+                     $this->staleSleep = 0;
+                  }
+               }
+               if (
+                  $Timer === null
+                  && $needGuard === false
+                  && $sleepDrop === false
+                  && ($hasSleep === false || $heapDueDeadline !== null)
+               ) {
+                  while ($Schedule->isEmpty() === false) {
+                     [$deadline, $ID] = $Schedule->top();
+                     if ($deadline > $now) {
+                        break;
+                     }
+                     if (isset($Timers[$ID]) === false) {
+                        $Schedule->extract();
+                        $stale--;
+                        continue;
+                     }
+                     if ($monotonic && $this->sleepQueueHead < $this->sleepQueueTail) {
+                        $qHead = $this->sleepQueueHead;
+                        $qDeadline = $this->sleepQueueDeadlines[$qHead];
+                        $qID = $this->sleepQueueIds[$qHead];
+                        if ($qDeadline < $deadline || ($qDeadline === $deadline && $qID < $ID)) {
+                           $rescan = true;
+                           break;
+                        }
+                     }
+                     if ($ID > $watermark) {
+                        $Schedule->extract();
+                        $Held[] = [$deadline, $ID];
+                        if ($monotonic) {
+                           $this->monotonicNext = 0;
+                           $this->combine();
+                        }
+                        continue;
+                     }
+
+                     if ($monotonic && isset($Timers[$ID]['Fiber'])) {
+                        // ? Guard once outside `gc_disable()` before waking a batch of sleepers
+                        if ($sleepGuarded === false && $OnGuard !== null) {
+                           $needGuard = true;
+                           break;
+                        }
+                        $Schedule->extract();
+                        $Timer = $Timers[$ID];
+                        $this->pending--;
+                        unset($Timers[$ID]);
+                        $fired = true;
+                        $sleepBatch = true;
+                        /** @var Closure(object,Fiber<mixed,mixed,mixed,mixed>,int,int,int,int):bool $Wake */
+                        $Wake = $Timer['Callback'];
+                        /** @var object $Owner */
+                        $Owner = $Timer['Owner'];
+                        /** @var Fiber<mixed,mixed,mixed,mixed> $Fiber */
+                        $Fiber = $Timer['Fiber'];
+                        /** @var int $gen */
+                        $gen = $Timer['generation'];
+                        /** @var int $bind */
+                        $bind = $Timer['binding'];
+                        /** @var int $det */
+                        $det = $Timer['detach'];
+                        $pinned = $Wake($Owner, $Fiber, $gen, $bind, $det, $ID);
+                        $Wake = null;
+                        $Owner = null;
+                        $Fiber = null;
+
+                        if ($Timers === []) {
+                           $Timers = [];
+                           $this->sleepQueueDeadlines = [];
+                           $this->sleepQueueIds = [];
+                           $this->sleepQueueHead = 0;
+                           $this->sleepQueueTail = 0;
+                           $this->sleepQueueLast = 0;
+                           $this->staleSleep = 0;
+                           if ($Schedule->isEmpty() === false) {
+                              /** @var SplMinHeap<array{T,int}> $Emptied */
+                              $Emptied = new SplMinHeap;
+                              $Schedule = $Emptied;
+                           }
+                           $stale = 0;
+                           $Held = [];
+                           $Shadow = null;
+                           $this->monotonicNext = 0;
+                           $this->combine();
+                           $sleepBatch = false;
+                           if ($pinned) {
+                              $Timer = null;
+                           }
+                           else {
+                              $sleepDrop = true;
+                           }
+                           break;
+                        }
+
+                        if ($pinned) {
+                           $Timer = null;
+                           continue;
+                        }
+
+                        // ? Rare: sleeper was terminated/withdrawn; drop `$Timer` outside `gc_disable()`
+                        $this->align();
+                        $sleepBatch = false;
+                        $sleepDrop = true;
+                        $more = ($Schedule->isEmpty() === false && $Schedule->top()[0] <= $now)
+                           || ($this->sleepQueueHead < $this->sleepQueueTail && $this->sleepQueueDeadlines[$this->sleepQueueHead] <= $now);
+                        break;
+                     }
+
+                     // ! Flush deferred align from any preceding sleep batch before taking a normal timer
+                     if ($sleepBatch) {
+                        $this->align();
+                        $sleepBatch = false;
+                     }
+
+                     $Schedule->extract();
+                     $Timer = $Timers[$ID];
+                     $this->pending--;
+                     unset($Timers[$ID]);
+                     if ($Timers === []) {
+                        $Timers = [];
+                        if ($monotonic) {
+                           $this->sleepQueueDeadlines = [];
+                           $this->sleepQueueIds = [];
+                           $this->sleepQueueHead = 0;
+                           $this->sleepQueueTail = 0;
+                           $this->sleepQueueLast = 0;
+                           $this->staleSleep = 0;
+                        }
+                        // ? The fired entry was the last one in the heap: nothing to shed
+                        if ($Schedule->isEmpty() === false) {
+                           /** @var SplMinHeap<array{T,int}> $Emptied */
+                           $Emptied = new SplMinHeap;
+                           $Schedule = $Emptied;
+                        }
+                        $stale = 0;
+                        // ! Every held or half-copied entry is gone with the map
+                        $Held = [];
+                        $Shadow = null;
+                        if ($monotonic) {
+                           $this->monotonicNext = 0;
+                        }
+                        $this->combine();
+                     }
+                     else if ($monotonic) {
+                        $this->align();
+                     }
+                     // ? Read while masked: with nothing else due, the pass ends without a section of its own
+                     $more = ($Schedule->isEmpty() === false && $Schedule->top()[0] <= $now)
+                        || ($monotonic && $this->sleepQueueHead < $this->sleepQueueTail && $this->sleepQueueDeadlines[$this->sleepQueueHead] <= $now);
+                     break;
+                  }
+                  if (
+                     $rescan === false
+                     && $Timer === null
+                     && $needGuard === false
+                     && $sleepDrop === false
+                     && $monotonic
+                     && $this->sleepQueueHead < $this->sleepQueueTail
+                     && $this->sleepQueueDeadlines[$this->sleepQueueHead] <= $now
+                  ) {
+                     $rescan = true;
+                  }
+               }
+            } while ($rescan);
+            if ($sleepBatch) {
+               $this->align();
+               $sleepBatch = false;
+            }
+            if ($gc) {
+               $gc = false;
+               gc_enable();
+            }
+         }
+         catch (Throwable $Throwable) {
+            if ($sleepBatch) {
+               if ($Timers === []) {
+                  $Timers = [];
+                  $this->sleepQueueDeadlines = [];
+                  $this->sleepQueueIds = [];
+                  $this->sleepQueueHead = 0;
+                  $this->sleepQueueTail = 0;
+                  $this->sleepQueueLast = 0;
+                  $this->staleSleep = 0;
+                  if ($Schedule->isEmpty() === false) {
+                     /** @var SplMinHeap<array{T,int}> $Emptied */
+                     $Emptied = new SplMinHeap;
+                     $Schedule = $Emptied;
+                  }
+                  $stale = 0;
+                  $Held = [];
+                  $Shadow = null;
+                  $this->monotonicNext = 0;
+                  $this->combine();
+               }
+               else {
+                  $this->align();
+               }
+            }
+            if ($gc) {
+               gc_enable();
+            }
+
+            throw $Throwable;
+         }
+
+         if ($needGuard) {
+            /** @var Closure():void $OnGuard */
+            $OnGuard();
+            $sleepGuarded = true;
+            if ($Running !== null && $Running() === false) {
+               break;
+            }
+            if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse ($OnGuard may enable async signals)
+               return $this->drain($Timers, $Schedule, $stale, $Held, $Shadow, $now, $Running, $OnGuard, $monotonic, false, $watermark) || $fired;
+            }
+            continue;
+         }
+
+         if ($Timer === null) {
+            break;
+         }
+
+         if ($sleepDrop) {
+            try {
+               unset($Timer);
+            }
+            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+               Guard::discard($Dtor, $OnGuard);
+            }
+            if ($OnGuard !== null) {
+               $OnGuard();
+            }
+            $sleepGuarded = false;
+            if ($more === false) {
+               break;
+            }
+            if ($Running !== null && $Running() === false) {
+               break;
+            }
+            if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse (destructor or $OnGuard may enable async signals)
+               return $this->drain($Timers, $Schedule, $stale, $Held, $Shadow, $now, $Running, $OnGuard, $monotonic, false, $watermark) || $fired;
+            }
+            continue;
+         }
+
+         $fired = true;
+         $sleepGuarded = false;
+         try {
+            ($Timer['Callback'])();
+         }
+         catch (Throwable $Throwable) {
+            try {
+               Guard::discard($Throwable, $OnGuard);
+            }
+            catch (Throwable $DiscardError) {
+               self::drop($Timer, $OnGuard);
+
+               throw $DiscardError;
+            }
+         }
+         if ($OnGuard !== null) {
+            try {
+               $OnGuard();
+            }
+            catch (Throwable $GuardError) {
+               self::drop($Timer, $OnGuard);
+
+               throw $GuardError;
+            }
+         }
+         try {
+            unset($Timer);
+         }
+         catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+            Guard::discard($Dtor, $OnGuard);
+         }
+         if ($OnGuard !== null) {
+            $OnGuard();
+         }
+
+         if ($more === false) {
+            break;
+         }
+         if ($Running !== null && $Running() === false) {
+            break;
+         }
+         // ? A timer callback may have turned async signals on mid-pass
+         if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse (timer callback may enable async signals)
+            $this->drain($Timers, $Schedule, $stale, $Held, $Shadow, $now, $Running, $OnGuard, $monotonic, false, $watermark);
+
+            return true;
+         }
+      }
+
+      return $fired;
+   }
+
+   /**
+    * Drain due one-shot timers under nested Fibers or active asynchronous
+    * signals (`try/finally` path preserving `FiberExit` and signal-delivery
+    * invariants).
+    *
+    * @template T of float|int
+    * @template E of array{deadline:T,Callback:Closure}|array{deadline:T,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true}
+    * @param array<int,E> $Timers
+    * @param SplMinHeap<array{T,int}> $Schedule
+    * @param list<array{T,int}> $Held
+    * @param null|SplMinHeap<array{T,int}> $Shadow
+    * @param T $now
+    * @param null|Closure():bool $Running
+    * @param null|Closure():void $OnGuard
+    */
+   private function drain (
+      array &$Timers,
+      SplMinHeap &$Schedule,
+      int &$stale,
+      array &$Held,
+      null|SplMinHeap &$Shadow,
+      float|int $now,
+      null|Closure $Running,
+      null|Closure $OnGuard,
+      bool $monotonic,
+      bool $inFiber,
+      null|int $watermark = null,
+   ): bool
+   {
+      $watermark ??= $this->timer;
       $fired = false;
 
       // @@ Read `$Schedule` on every turn: a callback may replace it via `clear()` or `compact()`
       while (true) {
          $Timer = null;
+         $TimerID = 0;
          $Interrupt = null;
          $more = false;
          $async = false;
@@ -1105,6 +1952,9 @@ final class Timers
          try {
             // ! No handler or destructor between a heap top and its extraction: a swap would pop another entry
             self::enter($async, $gc);
+            if ($monotonic && $this->sleepQueueHead < $this->sleepQueueTail) {
+               $this->spill();
+            }
             while ($Schedule->isEmpty() === false) {
                [$deadline, $ID] = $Schedule->top();
                if ($deadline > $now) {
@@ -1126,6 +1976,7 @@ final class Timers
                }
 
                $Timer = $Timers[$ID];
+               $TimerID = $ID;
                $this->pending--;
                unset($Timers[$ID]);
                if ($Timers === []) {
@@ -1168,11 +2019,31 @@ final class Timers
 
          $fired = true;
          if ($inFiber) {
-            self::invoke($Timer, $OnGuard);
+            self::invoke($Timer, $OnGuard, $TimerID);
          }
          else {
             try {
-               ($Timer['Callback'])();
+               if (isset($Timer['Fiber'])) {
+                  /** @var Closure(object,Fiber<mixed,mixed,mixed,mixed>,int,int,int,int):bool $Wake */
+                  $Wake = $Timer['Callback'];
+                  /** @var object $Owner */
+                  $Owner = $Timer['Owner'];
+                  /** @var Fiber<mixed,mixed,mixed,mixed> $Fiber */
+                  $Fiber = $Timer['Fiber'];
+                  /** @var int $gen */
+                  $gen = $Timer['generation'];
+                  /** @var int $bind */
+                  $bind = $Timer['binding'];
+                  /** @var int $det */
+                  $det = $Timer['detach'];
+                  $Wake($Owner, $Fiber, $gen, $bind, $det, $TimerID);
+                  $Wake = null;
+                  $Owner = null;
+                  $Fiber = null;
+               }
+               else {
+                  ($Timer['Callback'])();
+               }
             }
             catch (Throwable $Throwable) {
                try {
@@ -1230,7 +2101,8 @@ final class Timers
     * meanwhile (emptied, rebuilt or cleared) dropped the held list with it.
     *
     * @template T of float|int
-    * @param array<int,array{deadline:T,Callback:Closure}> $Timers
+    * @template E of array{deadline:T,Callback:Closure}|array{deadline:T,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true}
+    * @param array<int,E> $Timers
     * @param SplMinHeap<array{T,int}> $Schedule
     * @param list<array{T,int}> $Held
     */
@@ -1279,11 +2151,11 @@ final class Timers
    /**
     * Run one due one-shot callback inside a Fiber with `finally` containment.
     *
-    * @param null|array{deadline:float|int,Callback:Closure} $Timer
+    * @param null|array{deadline:float|int,Callback:Closure}|array{deadline:float|int,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true} $Timer
     * @param-out null $Timer
     * @param null|Closure():void $OnGuard
     */
-   private static function invoke (null|array &$Timer, null|Closure $OnGuard): void
+   private static function invoke (null|array &$Timer, null|Closure $OnGuard, int $ID = 0): void
    {
       if ($Timer === null) {
          return;
@@ -1291,7 +2163,27 @@ final class Timers
 
       try {
          try {
-            ($Timer['Callback'])();
+            if (isset($Timer['Fiber'])) {
+               /** @var Closure(object,Fiber<mixed,mixed,mixed,mixed>,int,int,int,int):bool $Wake */
+               $Wake = $Timer['Callback'];
+               /** @var object $Owner */
+               $Owner = $Timer['Owner'];
+               /** @var Fiber<mixed,mixed,mixed,mixed> $Fiber */
+               $Fiber = $Timer['Fiber'];
+               /** @var int $gen */
+               $gen = $Timer['generation'];
+               /** @var int $bind */
+               $bind = $Timer['binding'];
+               /** @var int $det */
+               $det = $Timer['detach'];
+               $Wake($Owner, $Fiber, $gen, $bind, $det, $ID);
+               $Wake = null;
+               $Owner = null;
+               $Fiber = null;
+            }
+            else {
+               ($Timer['Callback'])();
+            }
          }
          catch (Throwable $Throwable) {
             Guard::discard($Throwable, $OnGuard);
@@ -1306,7 +2198,7 @@ final class Timers
    /**
     * Drop one fired timer entry with `finally` guard containment.
     *
-    * @param null|array{deadline:float|int,Callback:Closure} $Timer
+    * @param null|array{deadline:float|int,Callback:Closure}|array{deadline:float|int,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true} $Timer
     * @param-out null $Timer
     * @param null|Closure():void $OnGuard
     */
@@ -1471,20 +2363,54 @@ final class Timers
          return;
       }
 
+      $queueNext = null;
+      if ($this->sleepQueueHead < $this->sleepQueueTail) {
+         while ($this->sleepQueueHead < $this->sleepQueueTail) {
+            $head = $this->sleepQueueHead;
+            $ID = $this->sleepQueueIds[$head];
+            if (isset($this->MonotonicTimers[$ID])) {
+               $queueNext = $this->sleepQueueDeadlines[$head];
+               break;
+            }
+
+            unset(
+               $this->sleepQueueDeadlines[$head],
+               $this->sleepQueueIds[$head],
+            );
+            $this->sleepQueueHead = $head + 1;
+            $this->staleSleep--;
+         }
+         if ($this->sleepQueueHead >= $this->sleepQueueTail) {
+            $this->sleepQueueDeadlines = [];
+            $this->sleepQueueIds = [];
+            $this->sleepQueueHead = 0;
+            $this->sleepQueueTail = 0;
+            $this->sleepQueueLast = 0;
+            $this->staleSleep = 0;
+         }
+      }
+
+      $heapNext = null;
       while ($this->MonotonicSchedule->isEmpty() === false) {
          [$deadline, $ID] = $this->MonotonicSchedule->top();
          if (isset($this->MonotonicTimers[$ID])) {
-            $this->monotonicNext = $deadline > 0 ? $deadline : 0;
-            $this->combine();
-
-            return;
+            $heapNext = $deadline;
+            break;
          }
 
          $this->MonotonicSchedule->extract();
          $this->staleMonotonic--;
       }
 
-      $this->monotonicNext = 0;
+      if ($queueNext !== null && ($heapNext === null || $queueNext <= $heapNext)) {
+         $this->monotonicNext = $queueNext > 0 ? $queueNext : 0;
+      }
+      else if ($heapNext !== null) {
+         $this->monotonicNext = $heapNext > 0 ? $heapNext : 0;
+      }
+      else {
+         $this->monotonicNext = 0;
+      }
       $this->combine();
    }
 
@@ -1579,7 +2505,8 @@ final class Timers
     * so the held list is dropped with the old heap.
     *
     * @template T of float|int
-    * @param array<int,array{deadline:T,Callback:Closure}> $Timers
+    * @template E of array{deadline:T,Callback:Closure}|array{deadline:T,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true}
+    * @param array<int,E> $Timers
     * @param SplMinHeap<array{T,int}> $Schedule
     * @param null|SplMinHeap<array{T,int}> $Shadow
     * @param list<array{T,int}> $Held
@@ -1772,7 +2699,7 @@ final class Timers
     * leftover entries — for the recurring heap and teardown.
     *
     * @template T of float|int
-    * @param array<int,array{deadline:T,Callback:Closure}|array{deadline:T,interval:int,Callback:Closure}> $Timers
+    * @param array<int,array{deadline:T,Callback:Closure}|array{deadline:T,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int}|array{deadline:T,interval:int,Callback:Closure}> $Timers
     * @param SplMinHeap<array{T,int}> $Schedule
     */
    private function rebuild (array $Timers, SplMinHeap &$Schedule, int &$stale): void

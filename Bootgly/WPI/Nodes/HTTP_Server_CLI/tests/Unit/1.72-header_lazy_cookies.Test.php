@@ -55,6 +55,21 @@ return new Test(
    description: 'A copy of a response Header should build its own Cookies on first use, every reader seeing them exactly as before',
    test: new Assertions(Case: function (): Generator {
       $Built = new ReflectionProperty(Header::class, 'Cookies');
+      $Fresh = new Header;
+      $freshLazy = $Built->isInitialized($Fresh) === false;
+      $FreshClone = clone $Fresh;
+      $freshCloneLazy = $Built->isInitialized($FreshClone) === false;
+      // ! Assigning Cookies via __set on an un-cookied Header must mark $cookied so clone unsets it
+      $Fresh->Cookies = new Cookies($Fresh);
+      $FreshSetClone = clone $Fresh;
+      $freshSetCloneLazy = $Built->isInitialized($FreshSetClone) === false;
+      // ! clean() when enqueued=true && cookied=false must not eagerly instantiate Cookies
+      $CleanUnbuilt = clone $Fresh;
+      $EnqueuedRef = new ReflectionProperty(Header::class, 'enqueued');
+      $EnqueuedRef->setValue($CleanUnbuilt, true);
+      $CleanUnbuilt->clean();
+      $cleanStaysLazy = $Built->isInitialized($CleanUnbuilt) === false;
+
       $Source = new Header;
       $Source->Cookies->append(new Cookie('sid', 'SOURCE-SECRET'));
 
@@ -100,10 +115,12 @@ return new Test(
 
       // @ A subclass that hooks the property
       $Hooked = new U172Header;
+      $hookedConstructEager = new ReflectionProperty($Hooked, 'Cookies')->isInitialized($Hooked);
       $Hooked->Cookies->append(new Cookie('sid', 'SOURCE-SECRET'));
       try {
          $HookedCopy = clone $Hooked;
          $subclassed = [
+            'construct' => $hookedConstructEager,
             'built' => new ReflectionProperty($HookedCopy, 'Cookies')->isInitialized($HookedCopy),
             'bound' => $HookedCopy->Cookies->Header === $HookedCopy,
             'fresh' => $HookedCopy->Cookies->cookies === [],
@@ -114,14 +131,21 @@ return new Test(
          $subclassed = $Throwable::class . ": {$Throwable->getMessage()}";
       }
 
-      $observed = json_encode(['copied' => $copied, 'written' => $written, 'cleaned' => $cleaned, 'subclassed' => $subclassed]);
+      $freshState = [
+         'lazy' => $freshLazy,
+         'clone' => $freshCloneLazy,
+         'set_clone' => $freshSetCloneLazy,
+         'clean' => $cleanStaysLazy,
+      ];
+      $observed = json_encode(['fresh' => $freshState, 'copied' => $copied, 'written' => $written, 'cleaned' => $cleaned, 'subclassed' => $subclassed]);
 
       yield assert(
-         assertion: $copied === array_fill_keys(array_keys($copied), true)
+         assertion: $freshState === ['lazy' => true, 'clone' => true, 'set_clone' => true, 'clean' => true]
+            && $copied === array_fill_keys(array_keys($copied), true)
             && $written === ['lands' => true, 'typed' => 'refused']
             && $cleaned === ['own' => true, 'source' => true]
-            && $subclassed === ['built' => true, 'bound' => true, 'fresh' => true, 'distinct' => true],
-         description: "A copy builds its own Cookies on first use — reported by isset(), bound to it, fresh, stable — a write to it lands or is refused by type, clean() resets its own, and a hooking subclass builds them in __clone(): {$observed}",
+            && $subclassed === ['construct' => true, 'built' => true, 'bound' => true, 'fresh' => true, 'distinct' => true],
+         description: "Fresh and copied Headers keep Cookies lazy until used (resetting after __set+clone and clean()), while hooking subclasses initialize eagerly: {$observed}",
       );
    })
 );

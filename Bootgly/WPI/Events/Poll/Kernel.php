@@ -12,6 +12,8 @@ namespace Bootgly\WPI\Events\Poll;
 
 
 use const PHP_INT_MAX;
+use function array_intersect_key;
+use function array_slice;
 use function assert;
 use function class_exists;
 use function count;
@@ -1549,6 +1551,8 @@ final class Kernel
       $retry = [];
       $forced = [];
       $retryForced = [];
+      $processed = 0;
+      $allForced = false;
       $pass = 0;
       $verified = true;
       $handoff = false;
@@ -1583,15 +1587,16 @@ final class Kernel
             }
             $forced = $this->forced;
             $this->forced = [];
-            $dirty = $this->dirty === []
+            $allForced = $this->dirty === [];
+            $dirty = $allForced
                ? $forced
                : ($forced === [] ? $this->dirty : ($this->dirty + $forced));
             $this->dirty = [];
+            $processed = 0;
 
             foreach ($dirty as $id => $_) {
-               unset($dirty[$id]);
-               $force = isSet($forced[$id]);
-               unset($forced[$id]);
+               $processed++;
+               $force = $allForced || ($forced !== [] && isSet($forced[$id]));
                if ($verified === false) {
                   if ($this->verify() === false) {
                      if ($gc) {
@@ -1637,12 +1642,15 @@ final class Kernel
                      return;
                   }
                   if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse (stream_close() may enable async signals)
-                     $this->dirty += $dirty;
+                     $remaining = array_slice($dirty, $processed, null, true);
+                     if ($remaining !== []) {
+                        $this->dirty += $remaining;
+                        if ($forced !== []) {
+                           $this->forced += $allForced ? $remaining : array_intersect_key($forced, $remaining);
+                        }
+                     }
                      if ($retry !== []) {
                         $this->dirty += $retry;
-                     }
-                     if ($forced !== []) {
-                        $this->forced += $forced;
                      }
                      if ($retryForced !== []) {
                         $this->forced += $retryForced;
@@ -1691,12 +1699,15 @@ final class Kernel
                         return;
                      }
                      if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse (stream_close() may enable async signals)
-                        $this->dirty += $dirty;
+                        $remaining = array_slice($dirty, $processed, null, true);
+                        if ($remaining !== []) {
+                           $this->dirty += $remaining;
+                           if ($forced !== []) {
+                              $this->forced += $allForced ? $remaining : array_intersect_key($forced, $remaining);
+                           }
+                        }
                         if ($retry !== []) {
                            $this->dirty += $retry;
-                        }
-                        if ($forced !== []) {
-                           $this->forced += $forced;
                         }
                         if ($retryForced !== []) {
                            $this->forced += $retryForced;
@@ -1748,12 +1759,15 @@ final class Kernel
                      $retryForced[$id] = true;
                   }
                   if (pcntl_async_signals()) { // @phpstan-ignore if.alwaysFalse (stream_close() may enable async signals)
-                     $this->dirty += $dirty;
+                     $remaining = array_slice($dirty, $processed, null, true);
+                     if ($remaining !== []) {
+                        $this->dirty += $remaining;
+                        if ($forced !== []) {
+                           $this->forced += $allForced ? $remaining : array_intersect_key($forced, $remaining);
+                        }
+                     }
                      if ($retry !== []) {
                         $this->dirty += $retry;
-                     }
-                     if ($forced !== []) {
-                        $this->forced += $forced;
                      }
                      if ($retryForced !== []) {
                         $this->forced += $retryForced;
@@ -1766,6 +1780,8 @@ final class Kernel
             }
             $dirty = [];
             $forced = [];
+            $processed = 0;
+            $allForced = false;
             $pass++;
          }
       }
@@ -1785,13 +1801,16 @@ final class Kernel
          }
          if ($this->open) {
             if ($dirty !== []) {
-               $this->dirty += $dirty;
+               $remaining = $processed > 0 ? array_slice($dirty, $processed, null, true) : $dirty;
+               if ($remaining !== []) {
+                  $this->dirty += $remaining;
+                  if ($forced !== []) {
+                     $this->forced += $allForced ? $remaining : array_intersect_key($forced, $remaining);
+                  }
+               }
             }
             if ($retry !== []) {
                $this->dirty += $retry;
-            }
-            if ($forced !== []) {
-               $this->forced += $forced;
             }
             if ($retryForced !== []) {
                $this->forced += $retryForced;
@@ -1941,6 +1960,8 @@ final class Kernel
       $retry = [];
       $forced = [];
       $retryForced = [];
+      $processed = 0;
+      $allForced = false;
       try {
          Guard::mask($async);
 
@@ -1999,15 +2020,16 @@ final class Kernel
             }
             $forced = $this->forced;
             $this->forced = [];
-            $dirty = $this->dirty === []
+            $allForced = $this->dirty === [];
+            $dirty = $allForced
                ? $forced
                : ($forced === [] ? $this->dirty : ($this->dirty + $forced));
             $this->dirty = [];
+            $processed = 0;
 
             foreach ($dirty as $id => $_) {
-               unset($dirty[$id]);
-               $force = isSet($forced[$id]);
-               unset($forced[$id]);
+               $processed++;
+               $force = $allForced || ($forced !== [] && isSet($forced[$id]));
                if ($verified === false) {
                   if ($this->verify() === false) {
                      if ($gc) {
@@ -2221,6 +2243,8 @@ final class Kernel
             }
             $dirty = [];
             $forced = [];
+            $processed = 0;
+            $allForced = false;
          }
          if ($gc) {
             $gc = false;
@@ -2263,13 +2287,16 @@ final class Kernel
          }
          if ($this->open) {
             if ($dirty !== []) {
-               $this->dirty += $dirty;
+               $remaining = $processed > 0 ? array_slice($dirty, $processed, null, true) : $dirty;
+               if ($remaining !== []) {
+                  $this->dirty += $remaining;
+                  if ($forced !== []) {
+                     $this->forced += $allForced ? $remaining : array_intersect_key($forced, $remaining);
+                  }
+               }
             }
             if ($retry !== []) {
                $this->dirty += $retry;
-            }
-            if ($forced !== []) {
-               $this->forced += $forced;
             }
             if ($retryForced !== []) {
                $this->forced += $retryForced;

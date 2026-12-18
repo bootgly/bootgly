@@ -148,6 +148,9 @@ final class Buffers
       // !
       $wanted = max(0, $bytes);
       $growth = $wanted - $this->retained;
+      if ($growth === 0) {
+         return true;
+      }
       $share = $this->Share->value;
 
       // ? Growth must fit the budget and this owner's share of it.
@@ -161,8 +164,11 @@ final class Buffers
          // ? `Shares::Transport` (value 0) is capped by the whole budget,
          //   which the line above already tests: its share never exceeds
          //   the total (`held[s] <= total`), so only another share is checked
-         if ($share !== 0 && $growth > $this->limit($limit) - self::$held[$share]) {
-            return false;
+         if ($share !== 0) {
+            $cap = $share === 1 ? intdiv($limit, 2) : intdiv($limit, 4);
+            if ($growth > $cap - self::$held[$share]) {
+               return false;
+            }
          }
       }
 
@@ -352,14 +358,14 @@ final class Buffers
    /** Return this owner's complete reservation. Idempotent. */
    public function release (): void
    {
+      if ($this->retained === 0) {
+         return;
+      }
       // ? A token reserved before the last reset() holds nothing in this ledger
       if ($this->stamp !== self::$epoch) {
          $this->stamp = self::$epoch;
          $this->retained = 0;
 
-         return;
-      }
-      if ($this->retained === 0) {
          return;
       }
 
@@ -390,6 +396,8 @@ final class Buffers
 
    public function __destruct ()
    {
-      $this->release();
+      if ($this->retained !== 0) {
+         $this->release();
+      }
    }
 }

@@ -39,5 +39,7 @@ return new Suite(
       '3.1-guard-and-timers',
       // # 1.5.0: min-heap one-shots and the Delay scheduler token
       '3.2-timers-heap',
+      // # 1.5.0: O(1) FIFO fast-lane for monotonic sleep() merged 2-way with MonotonicSchedule
+      '3.3-timers-sleep_queue',
    ]
 );

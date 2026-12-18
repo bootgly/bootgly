@@ -132,6 +132,8 @@ class Header extends HeaderBase
    //   uses it to reset the Cookies accumulator without paying a method
    //   call on responses that never queued a line.
    protected bool $enqueued;
+   /** Whether `$this->Cookies` has been instantiated or assigned on this instance. */
+   private bool $cookied = false;
    protected int $built;
    protected bool $dirty;
    // # prepare() memo — last raw input and its sanitized result. A response that
@@ -215,7 +217,16 @@ class Header extends HeaderBase
       $this->dirty = true;
 
       // /
-      $this->Cookies = new Cookies($this);
+      // ! Lazy on exact self::class (matching __clone()): cookie-less responses
+      //   never build, copy, or unset a Cookies accumulator. Subclasses that
+      //   may hook the property initialize it eagerly.
+      if (static::class !== self::class) {
+         $this->Cookies = new Cookies($this);
+         $this->cookied = true;
+      }
+      else {
+         unset($this->Cookies); // @phpstan-ignore unset.possiblyHookedProperty
+      }
    }
    public function __clone ()
    {
@@ -223,6 +234,7 @@ class Header extends HeaderBase
       //   builds the Cookies here, as before
       if (static::class !== self::class) {
          $this->Cookies = new Cookies($this);
+         $this->cookied = true;
 
          return;
       }
@@ -231,7 +243,10 @@ class Header extends HeaderBase
       //   reader exactly as eagerly as before. Built here, it referred back
       //   to this Header — a cycle every cloned response left to the
       //   collector, even one that never touched a cookie.
-      unset($this->Cookies); // @phpstan-ignore unset.possiblyHookedProperty
+      if ($this->cookied) {
+         $this->cookied = false;
+         unset($this->Cookies); // @phpstan-ignore unset.possiblyHookedProperty
+      }
    }
    public function __get (string $name): mixed
    {
@@ -241,6 +256,7 @@ class Header extends HeaderBase
             $Cookies = new Cookies($this);
             // @ Lands in the property: it is declared, only unset
             $this->Cookies = $Cookies;
+            $this->cookied = true;
 
             return $Cookies;
 
@@ -279,6 +295,7 @@ class Header extends HeaderBase
          //   refuses anything but a Cookies, with the same TypeError
          case 'Cookies':
             $this->Cookies = $value; // @phpstan-ignore assign.propertyType
+            $this->cookied = true;
             break;
 
          // * Config
@@ -355,7 +372,9 @@ class Header extends HeaderBase
       //   holds the appended cookie and would grow for the worker lifetime
       if ($this->enqueued) {
          $this->enqueued = false;
-         $this->Cookies->reset();
+         if ($this->cookied) {
+            $this->Cookies->reset();
+         }
       }
 
       // ? Per-request sources were cleared above. Only worker-persistent
@@ -1119,6 +1138,35 @@ class Header extends HeaderBase
          && $this->masked === $this->builtMasked
       ) {
          $this->dirty = false;
+
+         return true;
+      }
+
+      // ? Fast static hit for default-preset plain responses (e.g. deferred
+      //   clones where `$this->built === 0`): keys without `\x00` cannot match
+      //   composite keys in `self::$cachedBlocks` (which all carry `\x00`
+      //   separators), and plain keys already passed `VALUE_CTL`, `strlen <= 256`,
+      //   and secret checks.
+      if (
+         self::$cachedSecond === $now
+         && $this->fields === []
+         && $this->prepared === []
+         && $this->queued === []
+         && $this->masked === []
+         && $this->preset === self::DEFAULT_PRESET
+         && strpos($this->type, "\x00") === false
+         && isSet(self::$cachedBlocks[$this->type])
+      ) {
+         $this->raw = self::$cachedBlocks[$this->type];
+         $this->sensitive = false;
+         $this->built = $now;
+         $this->dirty = false;
+         $this->builtType = $this->type;
+         $this->builtPreset = self::DEFAULT_PRESET;
+         $this->builtFields = [];
+         $this->builtPrepared = [];
+         $this->builtQueued = [];
+         $this->builtMasked = [];
 
          return true;
       }

@@ -11,9 +11,11 @@
 namespace Bootgly\WPI\Endpoints\Servers;
 
 
-use SplObjectStorage;
+use function spl_object_id;
 use Throwable;
 use WeakMap;
+
+use Bootgly\WPI\Endpoints\Servers\Ownership\Scope;
 
 
 /**
@@ -40,11 +42,7 @@ final class Ownership
     * any scope that ever had an entry — every owner of it detached included —
     * keeps the terminal tombstone `close()` writes.
     *
-    * @var null|WeakMap<object,array{
-    *    closed:bool,
-    *    Owners:null|SplObjectStorage<Disconnecting,true>,
-    *    Notified:null|WeakMap<Disconnecting,true>
-    * }>
+    * @var null|WeakMap<object,Scope>
     */
    private static null|WeakMap $Scopes = null;
 
@@ -54,28 +52,61 @@ final class Ownership
     */
    public static function attach (object $Scope, Disconnecting $Owner): void
    {
-      self::$Scopes ??= new WeakMap;
-      $State = self::$Scopes[$Scope] ?? null;
+      self::join($Scope, $Owner);
+   }
 
-      // ! A Lifetime scope that closed with no entry was left without a
-      //   tombstone by close(): its own flag stands for it. Take the
-      //   tombstone from it now, so the branch below records this owner as
-      //   notified (and stores the entry) before disconnect() runs.
-      if ($State === null && $Scope instanceof Lifetime && $Scope->closed) {
-         $State = [
-            'closed' => true,
-            'Owners' => null,
-            'Notified' => null,
-         ];
+   /**
+    * Fetch the mutable scope state for `$Scope` without mutating the registry,
+    * letting hot callers (`Response::defer()`) combine the backstop check and
+    * generation attachment in a single WeakMap lookup.
+    *
+    * @internal
+    */
+   public static function fetch (object $Scope): null|Scope
+   {
+      $Scopes = self::$Scopes;
+
+      return $Scopes === null ? null : ($Scopes[$Scope] ?? null);
+   }
+
+   /**
+    * Attach one teardown owner to a live scope and return its mutable scope
+    * state for direct O(1) detachment, or `null` when the scope was already
+    * closed and `$Owner->disconnect()` was notified terminally.
+    *
+    * @internal
+    */
+   public static function join (object $Scope, Disconnecting $Owner): null|Scope
+   {
+      $Scopes = self::$Scopes ??= new WeakMap;
+      $State = $Scopes[$Scope] ?? null;
+
+      if ($State === null) {
+         // ! A Lifetime scope that closed with no entry was left without a
+         //   tombstone by close(): its own flag stands for it. Take the
+         //   tombstone from it now, so the branch below records this owner as
+         //   notified (and stores the entry) before disconnect() runs.
+         if ($Scope instanceof Lifetime && $Scope->closed) {
+            $State = new Scope;
+            $State->closed = true;
+            $Scopes[$Scope] = $State;
+         }
+         else {
+            $State = new Scope;
+            $State->Owners[spl_object_id($Owner)] = $Owner;
+            $Scopes[$Scope] = $State;
+
+            return $State;
+         }
       }
 
-      if (($State['closed'] ?? false) === true) {
+      if ($State->closed) {
          // ! Record terminal notification before invoking extension code.
          //   The same owner can then attach itself from disconnect() without
          //   recursing, and repeated late attachment remains exactly once.
-         $Notified = $State['Notified'];
-         if ($Notified !== null && isset($Notified[$Owner])) {
-            return;
+         $Notified = $State->Notified;
+         if ($Notified !== null && isSet($Notified[$Owner])) {
+            return null;
          }
 
          // ! A scope that closed without owners carries no Notified map yet.
@@ -84,11 +115,10 @@ final class Ownership
          if ($Notified === null) {
             /** @var WeakMap<Disconnecting,true> $Notified */
             $Notified = new WeakMap;
-            $State['Notified'] = $Notified;
+            $State->Notified = $Notified;
          }
 
          $Notified[$Owner] = true;
-         self::$Scopes[$Scope] = $State;
 
          try {
             $Owner->disconnect();
@@ -96,26 +126,13 @@ final class Ownership
          catch (Throwable) {
             // Late ownership cannot reopen or break a closed scope.
          }
-         return;
+
+         return null;
       }
 
-      if ($State === null) {
-         $State = [
-            'closed' => false,
-            'Owners' => null,
-            'Notified' => null,
-         ];
-      }
+      $State->Owners[spl_object_id($Owner)] = $Owner;
 
-      $Owners = $State['Owners'];
-      if ($Owners === null) {
-         /** @var SplObjectStorage<Disconnecting,true> $Owners */
-         $Owners = new SplObjectStorage;
-         $State['Owners'] = $Owners;
-      }
-
-      $Owners->offsetSet($Owner, true);
-      self::$Scopes[$Scope] = $State;
+      return $State;
    }
 
    /**
@@ -123,19 +140,19 @@ final class Ownership
     */
    public static function detach (object $Scope, Disconnecting $Owner): void
    {
-      $State = self::$Scopes[$Scope] ?? null;
-      if ($State === null) {
+      $Scopes = self::$Scopes;
+      if ($Scopes === null) {
          return;
       }
 
+      $State = $Scopes[$Scope] ?? null;
       // ! A closed scope retains notified identities as terminal tombstones.
       //   Removing one would allow a later attach to notify it twice.
-      if ($State['closed']) {
+      if ($State === null || $State->closed) {
          return;
       }
 
-      $State['Owners']?->offsetUnset($Owner);
-      self::$Scopes[$Scope] = $State;
+      unset($State->Owners[spl_object_id($Owner)]);
    }
 
    /**
@@ -144,8 +161,8 @@ final class Ownership
     * The transport idle reaper asks this before closing a silent connection:
     * a parked deferred exchange writes nothing while it waits, but its
     * generation is attached here until it settles — pending work, not
-    * idleness. A closed scope (its notified tombstones) and a storage left
-    * allocated by `detach()` both report false.
+    * idleness. A closed scope (its notified tombstones) and an empty scope
+    * left allocated by `detach()` both report false.
     */
    public static function check (object $Scope): bool
    {
@@ -156,14 +173,12 @@ final class Ownership
       }
 
       $State = $Scopes[$Scope] ?? null;
-      if ($State === null || $State['closed']) {
+      if ($State === null || $State->closed) {
          return false;
       }
 
-      $Owners = $State['Owners'];
-
       // :
-      return $Owners !== null && $Owners->count() > 0;
+      return $State->Owners !== [];
    }
 
    /**
@@ -171,8 +186,8 @@ final class Ownership
     */
    public static function close (object $Scope): void
    {
-      self::$Scopes ??= new WeakMap;
-      $State = self::$Scopes[$Scope] ?? null;
+      $Scopes = self::$Scopes ??= new WeakMap;
+      $State = $Scopes[$Scope] ?? null;
 
       // ? A Lifetime scope with no entry — the common HTTP/2 stream, nothing
       //   ever attached — already states its closure: no tombstone, and a
@@ -182,46 +197,43 @@ final class Ownership
          return;
       }
 
-      if (($State['closed'] ?? false) === true) {
+      if ($State !== null && $State->closed) {
          return;
       }
-
-      $Owners = $State['Owners'] ?? null;
 
       // ? Nothing ever attached — the common case for every connection. Only
       //   the terminal tombstone is required, so a late attach still observes
       //   closure; both collections stay unallocated and attach() creates the
       //   Notified map on demand.
-      if ($Owners === null) {
-         self::$Scopes[$Scope] = [
-            'closed' => true,
-            'Owners' => null,
-            'Notified' => $State['Notified'] ?? null,
-         ];
+      if ($State === null) {
+         $State = new Scope;
+         $State->closed = true;
+         $Scopes[$Scope] = $State;
+
+         return;
+      }
+
+      if ($State->Owners === []) {
+         $State->closed = true;
 
          return;
       }
 
       /** @var WeakMap<Disconnecting,true> $Notified */
-      $Notified = $State['Notified'] ?? new WeakMap;
+      $Notified = $State->Notified ??= new WeakMap;
 
-      /** @var array<int,Disconnecting> $Pending */
-      $Pending = [];
-      foreach ($Owners as $Owner) {
-         $Pending[] = $Owner;
+      $Pending = $State->Owners;
+      foreach ($Pending as $Owner) {
          $Notified[$Owner] = true;
       }
 
       // ! Commit before callbacks. Weak notified tombstones stop recursive or
       //   repeated attachment without retaining a closed owner/scope cycle;
       //   the local snapshot keeps each pending owner alive through its call.
-      //   The owner storage is dropped rather than replaced by an empty one —
-      //   a closed scope never attaches again.
-      self::$Scopes[$Scope] = [
-         'closed' => true,
-         'Owners' => null,
-         'Notified' => $Notified,
-      ];
+      //   The owner map is emptied before invoking callbacks — a closed scope
+      //   never attaches again.
+      $State->closed = true;
+      $State->Owners = [];
 
       foreach ($Pending as $Owner) {
          try {

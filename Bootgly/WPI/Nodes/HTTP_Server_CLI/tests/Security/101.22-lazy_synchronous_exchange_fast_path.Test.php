@@ -41,10 +41,16 @@ return new Test(
       $Fixture = require __DIR__ . '/Support/Telemetry_Encoder.Fixture.php';
 
       $ExchangeReflection = new ReflectionClass(Exchange::class);
+      $RequestExchange = new ReflectionProperty(Request::class, 'Exchange');
       $AdmissionsReflection = new ReflectionClass(Admissions::class);
       $Properties = [
-         'Owners' => $ExchangeReflection->getProperty('Owners'),
          'Snapshots' => $ExchangeReflection->getProperty('Snapshots'),
+         'OpenRequest' => $ExchangeReflection->getProperty('OpenRequest'),
+         'ReadRequest' => $ExchangeReflection->getProperty('ReadRequest'),
+         'BindRequest' => $ExchangeReflection->getProperty('BindRequest'),
+         'ClearRequest' => $ExchangeReflection->getProperty('ClearRequest'),
+         'UnbindRequest' => $ExchangeReflection->getProperty('UnbindRequest'),
+         'CachedAlias' => $ExchangeReflection->getProperty('CachedAlias'),
          'Context' => $ExchangeReflection->getProperty('Context'),
          'Package' => $ExchangeReflection->getProperty('Package'),
          'Request' => $ExchangeReflection->getProperty('Request'),
@@ -65,21 +71,23 @@ return new Test(
             Closure $Encode,
             Closure $Run,
             Closure $Configure,
-         ) use ($Probe, $Properties): void {
+         ) use ($Probe, $Properties, $RequestExchange): void {
             $FastEmitter = new Emitter;
             $Configure($FastEmitter);
 
             $fastHandlers = 0;
+            $fastHandlerExchange = 'unvisited';
             SAPI::$Handler = static function (
                Request $Request,
                Response $Response,
                Router $Router,
-            ) use (&$fastHandlers): Generator {
+            ) use (&$fastHandlers, &$fastHandlerExchange, $RequestExchange): Generator {
                yield $Router->route('/l4/lazy-sync/fast', static function (
                   Request $Request,
                   Response $Response,
-               ) use (&$fastHandlers): Response {
+               ) use (&$fastHandlers, &$fastHandlerExchange, $RequestExchange): Response {
                   $fastHandlers++;
+                  $fastHandlerExchange = $RequestExchange->getValue($Request);
 
                   return $Response(
                      code: 200,
@@ -88,7 +96,14 @@ return new Test(
                }, GET);
             };
 
-            $fastOwnersBefore = $Properties['Owners']->getValue() === null;
+            $fastOwnersBefore = (isset(Server::$Request) === false
+               || $RequestExchange->getValue(Server::$Request) === null)
+               && $Properties['OpenRequest']->getValue() === null
+               && $Properties['ReadRequest']->getValue() === null
+               && $Properties['BindRequest']->getValue() === null
+               && $Properties['ClearRequest']->getValue() === null
+               && $Properties['UnbindRequest']->getValue() === null
+               && $Properties['CachedAlias']->getValue() === null;
             $fastSnapshotsBefore = $Properties['Snapshots']->getValue() === null;
             $fastContextBefore = $Properties['Context']->getValue() === null
                && $Properties['Package']->getValue() === null
@@ -100,10 +115,18 @@ return new Test(
             $Probe->fast = [
                ...$fast,
                'handlers' => $fastHandlers,
+               'handler_exchange_null' => $fastHandlerExchange === null,
                'owners_before' => $fastOwnersBefore,
                'snapshots_before' => $fastSnapshotsBefore,
                'context_before' => $fastContextBefore,
-               'owners_after' => $Properties['Owners']->getValue() === null,
+               'owners_after' => (isset(Server::$Request) === false
+                  || $RequestExchange->getValue(Server::$Request) === null)
+                  && $Properties['OpenRequest']->getValue() === null
+                  && $Properties['ReadRequest']->getValue() === null
+                  && $Properties['BindRequest']->getValue() === null
+                  && $Properties['ClearRequest']->getValue() === null
+                  && $Properties['UnbindRequest']->getValue() === null
+                  && $Properties['CachedAlias']->getValue() === null,
                'snapshots_after' => $Properties['Snapshots']->getValue() === null,
                'context_after' => $Properties['Context']->getValue() === null
                   && $Properties['Package']->getValue() === null
@@ -268,6 +291,7 @@ return new Test(
          || str_contains($fast['wire'], 'HTTP/1.1 200 OK') === false
          || str_contains($fast['wire'], 'L4-LAZY-SYNC-FAST') === false
          || ($fast['handlers'] ?? null) !== 1
+         || ($fast['handler_exchange_null'] ?? null) !== true
          || ($fast['owners_before'] ?? null) !== true
          || ($fast['snapshots_before'] ?? null) !== true
          || ($fast['context_before'] ?? null) !== true
