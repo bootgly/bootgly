@@ -44,9 +44,11 @@ use function stream_select;
 use function strtolower;
 use function usleep;
 use Closure;
+use Exception;
 use Fiber;
 use InvalidArgumentException;
 use LogicException;
+use ReflectionProperty;
 use RuntimeException;
 use Throwable;
 use TypeError;
@@ -912,6 +914,10 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
             //   computed before it is stale for this very select(). A timer
             //   fired here may bury another generation — drain again.
             $wait = $this->tick();
+         }
+
+         if ($this->loop === false) {
+            break;
          }
 
          // ! `stream_select()` takes each set by reference and rewrites it with
@@ -2096,10 +2102,29 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
          return false;
       }
 
+      // ! Strip frame `args`/`object` before delivering into `$Fiber` so
+      //   `zend.exception_ignore_args=0` cannot pin `$Fiber` inside `$Exception`'s
+      //   trace and form a `$Fiber <-> $Exception` cycle that defers `finally` unwinds.
+      $Exception = new RuntimeException('Fiber I/O resource failed selector admission.');
+      /** @var null|ReflectionProperty $Trace */
+      static $Trace = null;
+      $Trace ??= new ReflectionProperty(Exception::class, 'trace');
+      /** @var array<int,array<string,mixed>> $frames */
+      $frames = $Trace->getValue($Exception);
+      $stripped = false;
+      foreach ($frames as $index => $frame) {
+         if (isSet($frame['args']) || isSet($frame['object'])) {
+            unset($frames[$index]['args'], $frames[$index]['object']);
+            $stripped = true;
+         }
+      }
+      if ($stripped) {
+         $Trace->setValue($Exception, $frames);
+      }
+      unset($frames, $frame);
+
       // :
-      return $this->deliver($Fiber, new RuntimeException(
-         'Fiber I/O resource failed selector admission.'
-      ));
+      return $this->deliver($Fiber, $Exception);
    }
 
    /**

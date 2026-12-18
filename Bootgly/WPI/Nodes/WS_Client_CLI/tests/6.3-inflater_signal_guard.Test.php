@@ -417,6 +417,7 @@ for ($iteration = 0; $iteration < 3; $iteration++) {
    $PreviousSignal = pcntl_signal_get_handler($signal);
    $processID = posix_getpid();
    $warningPath = "/h8-signal-warning-$processID-$iteration";
+   $warningLine = 0;
    $signals = 0;
    $signalsDuringInflate = 0;
    $applicationWarnings = 0;
@@ -430,9 +431,17 @@ for ($iteration = 0; $iteration < 3; $iteration++) {
    ) use (
       &$applicationWarnings,
       &$unexpectedWarnings,
-      $warningPath
+      $warningPath,
+      &$warningLine
    ): bool {
-      if ($level === E_WARNING && str_contains($message, $warningPath)) {
+      // ! PHP 8.6 omits the filename from fopen() warnings (`fopen(): Failed to open stream: ...`)
+      if (
+         $level === E_WARNING
+         && $file === __FILE__
+         && $line === $warningLine
+         && str_starts_with($message, 'fopen(')
+         && (PHP_VERSION_ID >= 80600 || str_contains($message, $warningPath))
+      ) {
          $applicationWarnings++;
       }
       else {
@@ -452,7 +461,8 @@ for ($iteration = 0; $iteration < 3; $iteration++) {
    $Signal = static function () use (
       &$signals,
       &$signalsDuringInflate,
-      $warningPath
+      $warningPath,
+      &$warningLine
    ): void {
       $signals++;
       foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS) as $Frame) {
@@ -464,6 +474,7 @@ for ($iteration = 0; $iteration < 3; $iteration++) {
             break;
          }
       }
+      $warningLine = __LINE__ + 1;
       $Missing = fopen($warningPath, 'rb');
    };
    $PreviousError = set_error_handler($Application, E_WARNING);

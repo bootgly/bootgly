@@ -120,28 +120,66 @@ return new Test(
          description: 'A closed stream watched only for write is refused as Closed at once, and dropped'
       );
 
-      // # wait(): a watched set the system refuses — a filter appended after
-      //   watch() leaves the stream with no descriptor to wait on
+      // # wait(): a watched set the system refuses — a stream that stops
+      //   exposing a selectable descriptor after watch() (PHP 8.6 allows
+      //   stream_select() on read-filtered sockets, so a wrapper whose
+      //   stream_cast() flips to false reproduces the post-watch refusal on
+      //   every PHP version)
       $Lone = new Selector();
-      [$broken, $brokenPeer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
-      $Lone->watch($broken);
-      stream_filter_append($broken, 'string.toupper', STREAM_FILTER_READ);
+      [$brokenInner, $brokenPeer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+      $Wrapper = new class {
+         /** @var null|resource */
+         public static mixed $inner = null;
+         public static bool $castable = true;
+         /** @var null|resource */
+         public mixed $context = null;
 
-      $started = hrtime(true);
-      $Refusal = $refuse(fn () => $Lone->wait($Lone->Clock->tick + 2_000_000_000));
-      $elapsed = hrtime(true) - $started;
-      yield assert(
-         assertion: $Refusal?->Reason === Reasons::Failure && $elapsed < 500_000_000,
-         description: 'A set the system refuses is a Failure at once — never reported as an interruption'
-      );
+         public function stream_open (string $path, string $mode, int $options, null|string &$openedPath): bool
+         {
+            return true;
+         }
+         /** @return false|resource */
+         public function stream_cast (int $castAs): mixed
+         {
+            return self::$castable ? (self::$inner ?? false) : false;
+         }
+      };
+      $Wrapper::$inner = $brokenInner;
+      $Wrapper::$castable = true;
+      $scheme = 'selrefuse' . getmypid();
+      stream_wrapper_register($scheme, $Wrapper::class);
+      $broken = null;
+      try {
+         $broken = fopen("{$scheme}://refuse", 'r+');
+         if ($broken === false) {
+            throw new RuntimeException('Could not open refusal wrapper.');
+         }
+         $Lone->watch($broken);
+         $Wrapper::$castable = false;
 
-      $Refusal = $refuse(fn () => $Lone->wait(0));
-      yield assert(
-         assertion: $Refusal?->Reason === Reasons::Failure,
-         description: 'The refused set is refused again on the next wait, not spun on'
-      );
+         $started = hrtime(true);
+         $Refusal = $refuse(fn () => $Lone->wait($Lone->Clock->tick + 2_000_000_000));
+         $elapsed = hrtime(true) - $started;
+         yield assert(
+            assertion: $Refusal?->Reason === Reasons::Failure && $elapsed < 500_000_000,
+            description: 'A set the system refuses is a Failure at once — never reported as an interruption'
+         );
 
-      foreach ([$mutePeer, $broken, $brokenPeer] as $stream) {
+         $Refusal = $refuse(fn () => $Lone->wait(0));
+         yield assert(
+            assertion: $Refusal?->Reason === Reasons::Failure,
+            description: 'The refused set is refused again on the next wait, not spun on'
+         );
+      }
+      finally {
+         $Wrapper::$inner = null;
+         if (is_resource($broken)) {
+            fclose($broken);
+         }
+         @stream_wrapper_unregister($scheme);
+      }
+
+      foreach ([$mutePeer, $brokenInner, $brokenPeer] as $stream) {
          fclose($stream);
       }
       foreach ([$near, $far, $closedPeer, $stalePeer, $latePeer, $memory] as $stream) {

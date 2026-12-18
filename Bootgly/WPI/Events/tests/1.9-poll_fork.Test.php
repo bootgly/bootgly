@@ -2331,12 +2331,13 @@ return new Test(
             fwrite($Listen[1], 'c');
             usleep(1_000);
             fwrite($Pair[1], 'x');
-            $LoopC->defer(microtime(true) + 0.05, static function () use ($LoopC): void { $LoopC->loop = false; });
+            $stopConn = $LoopC->defer(microtime(true) + 0.05, static function () use ($LoopC): void { $LoopC->loop = false; });
             $LoopC->loop();
             if (getmypid() !== $parentPid) {
                fclose($Pair[0]);
                exit(0);
             }
+            $LoopC->cancel($stopConn);
             $LoopC->del($Listen[0], Poll::EVENT_CONNECT);
             fwrite($Pair[1], 'mom');
             $serve($LoopC, $Counter, 4);
@@ -2389,12 +2390,13 @@ return new Test(
                }
             });
             fwrite($Trig[1], 'x');
-            $LoopR->defer(microtime(true) + 0.1, static function () use ($LoopR): void { $LoopR->loop = false; });
+            $stopRead = $LoopR->defer(microtime(true) + 0.1, static function () use ($LoopR): void { $LoopR->loop = false; });
             $LoopR->loop();
             if (getmypid() !== $parentPid) {
                fclose($Pair[0]);
                exit(0);
             }
+            $LoopR->cancel($stopRead);
             fwrite($Pair[1], 'mom');
             $serve($LoopR, $CounterR, 3);
             $LoopR->destroy();
@@ -2497,12 +2499,13 @@ return new Test(
                }
             });
             $Loop->schedule($FSib, $FSib->start());
-            $Loop->defer(microtime(true) + 0.02, static function () use ($Loop): void { $Loop->loop = false; });
+            $stopSub = $Loop->defer(microtime(true) + 0.02, static function () use ($Loop): void { $Loop->loop = false; });
             $Loop->loop();
             if (getmypid() !== $parentPid) {
                fclose($Pair[0]);
                exit(0);
             }
+            $Loop->cancel($stopSub);
             fwrite($Pair[1], 'mom');
             $serve($Loop, $Counter, 3);
             $bytesSub = $subFiredBeforeSuspend ? -1 : $Counter->bytes;
@@ -2560,12 +2563,13 @@ return new Test(
                   }
                });
                $Loop->schedule($FSibObj, $FSibObj->start());
-               $Loop->defer(microtime(true) + 0.02, static function () use ($Loop): void { $Loop->loop = false; });
+               $stopObj = $Loop->defer(microtime(true) + 0.02, static function () use ($Loop): void { $Loop->loop = false; });
                $Loop->loop();
                if (getmypid() !== $parentPid) {
                   fclose($Pair[0]);
                   exit(0);
                }
+               $Loop->cancel($stopObj);
                fwrite($Pair[1], 'mom');
                $serve($Loop, $Counter, 3);
                if ($objPremature || $childRcObj !== 0 || $Counter->bytes !== 3) {
@@ -2746,12 +2750,13 @@ return new Test(
                   Fiber::suspend();
                });
                $Loop->schedule($FRSub, $FRSub->start());
-               $Loop->defer(microtime(true) + 0.02, static function () use ($Loop): void { $Loop->loop = false; });
+               $stopRSub = $Loop->defer(microtime(true) + 0.02, static function () use ($Loop): void { $Loop->loop = false; });
                $Loop->loop();
                if (getmypid() !== $parentPid) {
                   fclose($Pair[0]);
                   exit(0);
                }
+               $Loop->cancel($stopRSub);
                fwrite($Pair[1], 'mom');
                $serve($Loop, $Counter, 3);
                if ($childRcRSub !== 0 || $Counter->bytes !== 3) {
@@ -2808,12 +2813,13 @@ return new Test(
                }
             });
             $Loop->schedule($FSibAdv, $FSibAdv->start());
-            $Loop->defer(microtime(true) + 0.02, static function () use ($Loop): void { $Loop->loop = false; });
+            $stopAdv = $Loop->defer(microtime(true) + 0.02, static function () use ($Loop): void { $Loop->loop = false; });
             $Loop->loop();
             if (getmypid() !== $parentPid) {
                fclose($Pair[0]);
                exit(0);
             }
+            $Loop->cancel($stopAdv);
             fwrite($Pair[1], 'mom');
             $serve($Loop, $Counter, 3);
             $bytesAdv = $Counter->bytes;
@@ -3211,12 +3217,13 @@ return new Test(
             fwrite($S1[1], '1');
             fwrite($S2[1], '2');
             fwrite($S3[1], '3');
-            $Loop->defer(microtime(true) + 0.1, static function () use ($Loop): void { $Loop->loop = false; });
+            $stop1a = $Loop->defer(microtime(true) + 0.1, static function () use ($Loop): void { $Loop->loop = false; });
             $Loop->loop();
             if (getmypid() !== $parentPid) {
                fclose($Pair[0]);
                exit($pkg3RanInChild ? 2 : 0);
             }
+            $Loop->cancel($stop1a);
             $Loop->del($S3[0], $flag1a);
             fwrite($Pair[1], 'mom');
             $serve($Loop, $Counter, 3);
@@ -3300,11 +3307,12 @@ return new Test(
             $Loop->add($Trig[0], $flag1b, $CyclicPkg);
             unset($CyclicPkg);
             fwrite($Trig[1], 'x');
-            $Loop->defer(microtime(true) + 0.1, static function () use ($Loop): void { $Loop->loop = false; });
+            $stop1b = $Loop->defer(microtime(true) + 0.1, static function () use ($Loop): void { $Loop->loop = false; });
             $Loop->loop();
             if (getmypid() !== $parentPid) {
                exit(0);
             }
+            $Loop->cancel($stop1b);
             $Loop->del($Trig[0], $flag1b);
             $childRc1b = $cyclicPkgClass::$childRc;
             $cyclicPkgClass::$Loop = null;
@@ -3349,12 +3357,13 @@ return new Test(
             $Loop->defer(microtime(true) - 1.0, static function () use ($armGcFork, $parentPid, &$childRcH2, $delta): void {
                $armGcFork($parentPid, $childRcH2, $delta);
             });
-            $Loop->defer(microtime(true) + 0.05, static function () use ($Loop): void { $Loop->loop = false; });
+            $stopH2 = $Loop->defer(microtime(true) + 0.05, static function () use ($Loop): void { $Loop->loop = false; });
             $Loop->loop();
             if (getmypid() !== $parentPid) {
                fclose($Pair[0]);
                exit(0);
             }
+            $Loop->cancel($stopH2);
             $Loop->del($Dirty[0], Poll::EVENT_WRITE);
             fwrite($Pair[1], 'mom');
             $serve($Loop, $Counter, 3);
@@ -3473,12 +3482,13 @@ return new Test(
                   }
                   $armGcFork($parentPid, $childRcF, $deltaF);
                });
-               $Loop->defer(microtime(true) + 0.03, static function () use ($Loop): void { $Loop->loop = false; });
+               $stopH3 = $Loop->defer(microtime(true) + 0.03, static function () use ($Loop): void { $Loop->loop = false; });
                $Loop->loop();
                if (getmypid() !== $parentPid) {
                   fclose($Pair[0]);
                   exit(0);
                }
+               $Loop->cancel($stopH3);
                fwrite($Pair[1], 'mom');
                $serve($Loop, $Counter, 3);
                if ($childRcF !== 0 || $Counter->bytes !== 3) {
@@ -3540,12 +3550,13 @@ return new Test(
             );
             unset($LeaveCloser, $SharedEnter);
             $Loop->schedule($FH5, null);
-            $Loop->defer(microtime(true) + 0.02, static function () use ($Loop): void { $Loop->loop = false; });
+            $stopH5 = $Loop->defer(microtime(true) + 0.02, static function () use ($Loop): void { $Loop->loop = false; });
             $Loop->loop();
             if (getmypid() !== $parentPid) {
                fclose($Pair[0]);
                exit(0);
             }
+            $Loop->cancel($stopH5);
             fwrite($Pair[1], 'mom');
             $serve($Loop, $Counter, 3);
             if ($h5Premature || $childRcH5 !== 0 || $Counter->bytes !== 3) {
@@ -3602,11 +3613,12 @@ return new Test(
             $TokH7 = Cancellation::open($FH7);
             $Loop->bind($FH7, static function (): void {}, static function (): void {});
             $Loop->schedule($FH7, null);
-            $Loop->defer(microtime(true) + 0.02, static function () use ($Loop): void { $Loop->loop = false; });
+            $stopH7 = $Loop->defer(microtime(true) + 0.02, static function () use ($Loop): void { $Loop->loop = false; });
             $Loop->loop();
             if (getmypid() !== $parentPid) {
                exit(0);
             }
+            $Loop->cancel($stopH7);
             fwrite($Pair[1], 'mom');
             $serve($Loop, $Counter, 3);
             if ($childRcH7 !== 0 || $Counter->bytes !== 3) {
@@ -3864,12 +3876,13 @@ return new Test(
             }
          });
          $Loop->schedule($FSibRaw, $FSibRaw->start());
-         $Loop->defer(microtime(true) + 0.02, static function () use ($Loop): void { $Loop->loop = false; });
+         $stopH11 = $Loop->defer(microtime(true) + 0.02, static function () use ($Loop): void { $Loop->loop = false; });
          $Loop->loop();
          if (getmypid() !== $parentPid) {
             fclose($Pair[0]);
             exit(0);
          }
+         $Loop->cancel($stopH11);
          fwrite($Pair[1], 'mom');
          $serve($Loop, $Counter, 3);
          $results['r23_h11_raw_resource_gc'] = [$childRcH11, $Counter->bytes];
@@ -4306,12 +4319,13 @@ return new Test(
                   fwrite($P1[1], 'r');
                   $armGcFork($parentPid, $childRc4, $delta4);
                });
-               $Loop->defer(microtime(true) + 0.05, static function () use ($Loop): void { $Loop->loop = false; });
+               $stopH4 = $Loop->defer(microtime(true) + 0.05, static function () use ($Loop): void { $Loop->loop = false; });
                $Loop->loop();
                if (getmypid() !== $parentPid) {
                   fclose($P2[0]);
                   exit(0);
                }
+               $Loop->cancel($stopH4);
                fwrite($P2[1], 'mom');
                $serve($Loop, $Counter, 3);
                if ($Counter->bytes !== 3 || $childRc4 !== 0) {
@@ -4818,7 +4832,7 @@ return new Test(
                            $W1 = null;
                         }
                      });
-                     $Loop->defer(microtime(true) + 0.05, static function () use ($Loop): void { $Loop->loop = false; });
+                     $stopH1Lease = $Loop->defer(microtime(true) + 0.05, static function () use ($Loop): void { $Loop->loop = false; });
                      try {
                         $Loop->loop();
                      }
@@ -4831,6 +4845,7 @@ return new Test(
                         fclose($S1[0]);
                         exit($bad ? 4 : 0);
                      }
+                     $Loop->cancel($stopH1Lease);
                      if ($childRcL !== -1) {
                         $fired11a++;
                      }
@@ -5064,12 +5079,13 @@ return new Test(
             $Loop->schedule($FD1, $FD1->start());
             fwrite($W1[1], 'w');
             fwrite($Sib[1], 's');
-            $Loop->defer(microtime(true) + 0.05, static function () use ($Loop): void { $Loop->loop = false; });
+            $stopD11 = $Loop->defer(microtime(true) + 0.05, static function () use ($Loop): void { $Loop->loop = false; });
             $Loop->loop();
             if (getmypid() !== $parentPid) {
                fclose($S1[0]);
                exit(0);
             }
+            $Loop->cancel($stopD11);
             if ($childRcD !== -1) {
                $fired11cb++;
             }
@@ -5379,12 +5395,13 @@ return new Test(
                }
             });
             $Loop->schedule($FRej, $FRej->start());
-            $Loop->defer(microtime(true) + 0.03, static function () use ($Loop): void { $Loop->loop = false; });
+            $stopRej = $Loop->defer(microtime(true) + 0.03, static function () use ($Loop): void { $Loop->loop = false; });
             $Loop->loop();
             if (getmypid() !== $parentPid) {
                fclose($S1[0]);
                exit(0);
             }
+            $Loop->cancel($stopRej);
             fwrite($S1[1], 'mom');
             $serve($Loop, $Counter, 3);
             if ($Counter->bytes !== 3 || $childRcRej !== 0) {
@@ -6246,11 +6263,16 @@ return new Test(
          $F1R = null;
          fwrite($W1[1], 'x');
          $caughtR4 = '';
+         $prevIgnoreR4 = ini_get('zend.exception_ignore_args');
+         ini_set('zend.exception_ignore_args', '0');
          try {
             $Loop->loop();
          }
          catch (Throwable $Throwable) {
             $caughtR4 = $Throwable->getMessage();
+         }
+         finally {
+            ini_set('zend.exception_ignore_args', $prevIgnoreR4 === false ? '1' : $prevIgnoreR4);
          }
          if (getmypid() !== $parentPid) {
             exit(0);
@@ -6364,6 +6386,362 @@ return new Test(
          }
          $Loop->destroy();
          fclose($S1[0]); fclose($S1[1]); fclose($W1[0]); fclose($W1[1]);
+         // (v) unwind() throwing $Generation + bound $Token + sibling $Generations AND release() throwing sibling under zend.exception_ignore_args=0
+         $prevIgnoreU = ini_get('zend.exception_ignore_args');
+         ini_set('zend.exception_ignore_args', '0');
+         try {
+            $Loop = new Poll($Connections);
+            $W1 = $pair();
+            $fu2Dropped = false;
+            $tokU1Dropped = false;
+            $FU2 = new Fiber(static function () use ($W1, &$fu2Dropped): object {
+               Fiber::suspend($W1[0]);
+
+               return new class($fu2Dropped) {
+                  private bool $flag;
+                  public function __construct (bool &$flag) { $this->flag = &$flag; }
+                  public function __destruct () { $this->flag = true; }
+               };
+            });
+            $FU1 = new Fiber(static function () use ($Loop, $W1, &$FU2): object {
+               Fiber::suspend($W1[0]);
+               $FU2?->resume();
+               $FU2 = null;
+               $Loop->loop = false;
+
+               return new class {
+                  public function __destruct () { throw new DomainException('F1_UNWIND_THROW'); }
+               };
+            });
+            $TokU1 = Cancellation::open($FU1);
+            $TokProbe = new class($tokU1Dropped) {
+               private bool $flag;
+               public function __construct (bool &$flag) { $this->flag = &$flag; }
+               public function __destruct () { $this->flag = true; }
+            };
+            $TokU1->observe(static function () use ($TokProbe): void { $_ = $TokProbe; });
+            $Loop->bind($FU1, static function (): void {}, static function (): void {});
+            unset($TokU1, $TokProbe);
+            $Loop->schedule($FU1, $FU1->start());
+            $Loop->schedule($FU2, $FU2->start());
+            $FU1 = null;
+            fwrite($W1[1], 'x');
+            $caughtU = '';
+            $uSyncOk = false;
+            try {
+               $Loop->loop();
+            }
+            catch (Throwable $Throwable) {
+               $caughtU = $Throwable->getMessage();
+               // ! Must be true WHILE $Throwable is still live (proves unwind() parameter clear & inline $GenToken drop)
+               $uSyncOk = $fu2Dropped === true && $tokU1Dropped === true;
+            }
+            if ($caughtU !== 'F1_UNWIND_THROW' || $uSyncOk !== true) {
+               $r26MultiDropOk = false;
+            }
+            $Loop->destroy();
+            fclose($W1[0]); fclose($W1[1]);
+
+            // release() (Poll::del()) throwing Fiber must not pin remaining sibling Fibers in $Generations
+            $Loop = new Poll($Connections);
+            $W1 = $pair();
+            $fr2Unwound = false;
+            $FR1 = new Fiber(static function () use ($W1): object {
+               Fiber::suspend($W1[0]);
+
+               return new class { public function __destruct () { throw new RuntimeException('F1_RELEASE_THROW'); } };
+            });
+            $FR2 = new Fiber(static function () use ($W1, &$fr2Unwound): void {
+               try { Fiber::suspend($W1[0]); } finally { $fr2Unwound = true; }
+            });
+            $Loop->schedule($FR1, $FR1->start());
+            $Loop->schedule($FR2, $FR2->start());
+            $FR1->resume();
+            $FR1 = null;
+            $FR2 = null;
+            $caughtRel = '';
+            $relSyncOk = false;
+            try {
+               $Loop->del($W1[0], Poll::EVENT_READ);
+            }
+            catch (Throwable $Throwable) {
+               $caughtRel = $Throwable->getMessage();
+               $Loop->destroy();
+               // ! Must be true WHILE $Throwable is still live (proves release() parameter clear)
+               $relSyncOk = $fr2Unwound === true;
+            }
+            if ($caughtRel !== 'F1_RELEASE_THROW' || $relSyncOk !== true) {
+               $r26MultiDropOk = false;
+            }
+            $Loop->destroy();
+            fclose($W1[0]); fclose($W1[1]);
+
+            // R15-1 + R15-4: dual-throwing Fiber + Cancellation observer on both main stack (free()) and nested Fiber (fan(&$Waiters) -> unlink())
+            foreach ([false, true] as $nestedDual) {
+               $Loop = new Poll($Connections);
+               $W1 = $pair();
+               $fu2DualDropped = false;
+               $tokDualRan = false;
+               $FU2D = new Fiber(static function () use ($W1, &$fu2DualDropped): object {
+                  Fiber::suspend($W1[0]);
+
+                  return new class($fu2DualDropped) {
+                     private bool $flag;
+                     public function __construct (bool &$flag) { $this->flag = &$flag; }
+                     public function __destruct () { $this->flag = true; }
+                  };
+               });
+               $FU1D = new Fiber(static function () use ($Loop, $W1, &$FU2D): object {
+                  Fiber::suspend($W1[0]);
+                  $FU2D?->resume();
+                  $FU2D = null;
+                  $Loop->loop = false;
+
+                  return new class {
+                     public function __destruct () { throw new DomainException('FIBER_PRIMARY_DUAL'); }
+                  };
+               });
+               $TokDual = Cancellation::open($FU1D);
+               $TokDualProbe = new class($tokDualRan) {
+                  private bool $flag;
+                  public function __construct (bool &$flag) { $this->flag = &$flag; }
+                  public function __destruct ()
+                  {
+                     $this->flag = true;
+
+                     throw new LogicException('TOKEN_SECONDARY_DUAL');
+                  }
+               };
+               $TokDual->observe(static function () use ($TokDualProbe): void { $_ = $TokDualProbe; });
+               $Loop->bind($FU1D, static function (): void {}, static function (): void {});
+               unset($TokDual, $TokDualProbe);
+               $Loop->schedule($FU1D, $FU1D->start());
+               $Loop->schedule($FU2D, $FU2D->start());
+               $FU1D = null;
+               fwrite($W1[1], 'x');
+               $caughtDual = '';
+               $dualSyncOk = false;
+               $runDual = static function () use ($Loop): void { $Loop->loop(); };
+               try {
+                  if ($nestedDual) {
+                     (new Fiber($runDual))->start();
+                  }
+                  else {
+                     $runDual();
+                  }
+               }
+               catch (Throwable $Throwable) {
+                  $caughtDual = $Throwable->getMessage();
+                  // ! Must be true WHILE $Throwable is still live (proves fan(&$Waiters) + free()/unlink() primary preservation)
+                  $dualSyncOk = $fu2DualDropped === true && $tokDualRan === true;
+               }
+               if ($caughtDual !== 'FIBER_PRIMARY_DUAL' || $dualSyncOk !== true) {
+                  $r26MultiDropOk = false;
+               }
+               $Loop->destroy();
+               fclose($W1[0]); fclose($W1[1]);
+            }
+
+            // R15-2: drain() (DETACH) throwing $Enter must not pin $Leave in thrown trace under zend.exception_ignore_args=0
+            $Loop = new Poll($Connections);
+            $leaveDropped = false;
+            $FD = new Fiber(static function (): void { Fiber::suspend(); });
+            $FD->start();
+            $EnterBoom = new class {
+               public function __destruct () { throw new RuntimeException('ENTER_DRAIN_BOOM'); }
+            };
+            $LeaveProbe = new class($leaveDropped) {
+               private bool $flag;
+               public function __construct (bool &$flag) { $this->flag = &$flag; }
+               public function __destruct () { $this->flag = true; }
+            };
+            $Loop->bind(
+               $FD,
+               static function () use ($EnterBoom): void { $_ = $EnterBoom; },
+               static function () use ($LeaveProbe): void { $_ = $LeaveProbe; },
+            );
+            unset($EnterBoom, $LeaveProbe);
+            $caughtDrain = '';
+            $drainSyncOk = false;
+            try {
+               $Loop->schedule($FD, Poll::DETACH);
+            }
+            catch (Throwable $Throwable) {
+               $caughtDrain = $Throwable->getMessage();
+               // ! Must be true WHILE $Throwable is still live (proves drain() parameter clear)
+               $drainSyncOk = $leaveDropped === true;
+            }
+            if ($caughtDrain !== 'ENTER_DRAIN_BOOM' || $drainSyncOk !== true) {
+               $r26MultiDropOk = false;
+            }
+            $FD = null;
+            $Loop->destroy();
+
+            // R17-H1..H4 regression pins:
+            // (a) R17-H1: unwind() GC throw across d=1..10 must NOT kill live sibling waiters (gc_disable() guards refcount 2->1 clear)
+            for ($deltaGc = 1; $deltaGc <= 10; $deltaGc++) {
+               $Loop = new Poll($Connections);
+               $W1 = $pair();
+               $f2KilledGc = false;
+               $f3KilledGc = false;
+               $FGc2 = new Fiber(static function () use ($W1, &$f2KilledGc): void {
+                  try { Fiber::suspend($W1[0]); } finally { $f2KilledGc = true; }
+               });
+               $FGc3 = new Fiber(static function () use ($W1, &$f3KilledGc): void {
+                  try { Fiber::suspend($W1[0]); } finally { $f3KilledGc = true; }
+               });
+               $inUnwindGc = false;
+               $FGc1 = new Fiber(static function () use ($Loop, $W1, $deltaGc, &$inUnwindGc): void {
+                  Fiber::suspend($W1[0]);
+                  gc_collect_cycles();
+                  $A = new class($inUnwindGc) {
+                     public mixed $other = null;
+                     private bool $armed;
+                     public function __construct (bool &$armed) { $this->armed = &$armed; }
+                     public function __destruct () { if ($this->armed) { $this->armed = false; throw new RuntimeException('GC_UNWIND_PIN'); } }
+                  };
+                  $B = new stdClass;
+                  $A->other = $B;
+                  $B->other = $A;
+                  unset($A, $B);
+                  $fill = 10000 - $deltaGc;
+                  for ($k = 0; $k < $fill; $k++) {
+                     $C = new stdClass;
+                     $C->self = $C;
+                     unset($C);
+                  }
+                  $inUnwindGc = true;
+                  $Loop->loop = false;
+               });
+               $Loop->schedule($FGc1, $FGc1->start());
+               $Loop->schedule($FGc2, $FGc2->start());
+               $Loop->schedule($FGc3, $FGc3->start());
+               $FGc1 = null;
+               $FGc2 = null;
+               $FGc3 = null;
+               fwrite($W1[1], 'x');
+               try {
+                  $Loop->loop();
+               }
+               catch (Throwable) {
+               }
+               $inUnwindGc = false;
+               if ($f2KilledGc || $f3KilledGc) {
+                  $r26MultiDropOk = false;
+               }
+               $Loop->destroy();
+               fclose($W1[0]); fclose($W1[1]);
+            }
+
+            // (b) R17-H2/H3/H4: throwing $Guard inside drain(), abandon(), and free() must still drain $Drops, retain waiter, and preserve primary exception
+            $StateG = new State;
+            $StateG->open = true;
+            $StateG->pid = getmypid() + 1;
+            $guardThrowOnce = true;
+            $FibG = new Fibers(
+               State: $StateG,
+               Admit: static function (mixed $S, int $f, bool &$u, int &$p): bool { return true; },
+               Dirty: static function (int $id): void {},
+               Drop: static function (int $id): void {},
+               Guard: static function () use ($StateG, &$guardThrowOnce): void {
+                  $StateG->pid = (int) getmypid();
+                  if ($guardThrowOnce) {
+                     $guardThrowOnce = false;
+
+                     throw new RuntimeException('GUARD_PRIMARY_R17');
+                  }
+               },
+               Running: static function (): bool { return true; },
+               Evict: static function (): void {},
+            );
+            // (b1) R17-H2: drain() throwing $Guard still drains $Drops before unwind
+            $StateG->pid = getmypid() + 1;
+            $guardThrowOnce = true;
+            $dropDrainedR17 = false;
+            $DropObj = new class($dropDrainedR17) {
+               private bool $flag;
+               public function __construct (bool &$flag) { $this->flag = &$flag; }
+               public function __destruct ()
+               {
+                  $this->flag = true;
+
+                  throw new LogicException('DROP_SECONDARY_R17');
+               }
+            };
+            $FDr = new Fiber(static function (): void { Fiber::suspend(); });
+            $FDr->start();
+            $dropsR17 = [$DropObj];
+            unset($DropObj);
+            $enterR17 = static function (): void {};
+            $leaveR17 = null;
+            $ctxDrainedR17 = false;
+            $ContextR17 = new class($ctxDrainedR17) {
+               private bool $flag;
+               public function __construct (bool &$flag) { $this->flag = &$flag; }
+               public function __destruct () { $this->flag = true; }
+            };
+            $dropFirstR17 = null;
+            $caughtDrG = '';
+            $DrainMethodR17 = new ReflectionMethod($FibG, 'drain');
+            try {
+               $DrainMethodR17->invokeArgs($FibG, [$FDr, 0, false, false, &$dropsR17, &$enterR17, &$leaveR17, &$ContextR17, &$dropFirstR17]);
+            }
+            catch (Throwable $Throwable) {
+               $caughtDrG = $Throwable->getMessage();
+            }
+            if ($caughtDrG !== 'GUARD_PRIMARY_R17' || $dropDrainedR17 !== true || $dropsR17 !== [] || $ctxDrainedR17 !== true || $ContextR17 !== null) {
+               $r26MultiDropOk = false;
+            }
+            // (b2) R17-H3: abandon() throwing $Guard with $retain=true still retains live suspended waiter
+            $StateG->pid = getmypid() + 1;
+            $guardThrowOnce = true;
+            $abKilled = false;
+            $FAb = new Fiber(static function () use (&$abKilled): void {
+               try { Fiber::suspend(); } finally { $abKilled = true; }
+            });
+            $FAb->start();
+            $tokAb = null;
+            $rAb = [];
+            $wAb = [];
+            $eAb = [];
+            $caughtAbG = '';
+            $AbandonMethodR17 = new ReflectionMethod($FibG, 'abandon');
+            try {
+               $AbandonMethodR17->invokeArgs($FibG, [&$FAb, &$tokAb, $StateG->generation, 0, 0, true, &$rAb, &$wAb, $eAb, $eAb, $eAb]);
+            }
+            catch (Throwable $Throwable) {
+               $caughtAbG = $Throwable->getMessage();
+            }
+            if ($caughtAbG !== 'GUARD_PRIMARY_R17' || $abKilled !== false || $FAb !== null) {
+               $r26MultiDropOk = false;
+            }
+            // (b3) R17-H4: free() throwing $Guard preserves primary exception over throwing $Fiber destructor
+            $StateG->pid = getmypid() + 1;
+            $guardThrowOnce = true;
+            $FFr = new Fiber(static function (): object {
+               Fiber::suspend();
+
+               return new class { public function __destruct () { throw new LogicException('FREE_SECONDARY_R17'); } };
+            });
+            $FFr->start();
+            $FFr->resume();
+            $tokFr = null;
+            $caughtFrG = '';
+            $FreeMethodR17 = new ReflectionMethod($FibG, 'free');
+            try {
+               $FreeMethodR17->invokeArgs($FibG, [&$FFr, &$tokFr]);
+            }
+            catch (Throwable $Throwable) {
+               $caughtFrG = $Throwable->getMessage();
+            }
+            if ($caughtFrG !== 'GUARD_PRIMARY_R17' || $FFr !== null) {
+               $r26MultiDropOk = false;
+            }
+            $FibG->reap();
+         }
+         finally {
+            ini_set('zend.exception_ignore_args', $prevIgnoreU === false ? '1' : $prevIgnoreU);
+         }
          $results['r26_h6_fibers_finally_multi_drop'] = $r26MultiDropOk;
 
          // 12d) R26-H7: direct Fibers::interrupt() + Poll::interrupt() early return & parameter teardown GC fork (d=1..4)
@@ -6939,13 +7317,14 @@ return new Test(
                      $O = null;
                   }
                });
-               $Loop->defer(microtime(true) + 0.04, static function () use ($Loop): void { $Loop->loop = false; });
+               $stopTick = $Loop->defer(microtime(true) + 0.04, static function () use ($Loop): void { $Loop->loop = false; });
                $inTickLoop = true;
                $Loop->loop();
                $inTickLoop = false;
                if (getmypid() !== $parentPid) {
                   exit(0);
                }
+               $Loop->cancel($stopTick);
                if ($childRcT !== -1) {
                   $firedTick++;
                }
@@ -6967,66 +7346,88 @@ return new Test(
 
          // 13c) R27-M3: Fibers::step() finally must preserve primary exception over secondary teardown destructors (both clean=true & clean=false)
          $r27StepExOk = true;
-         $Loop = new Poll($Connections);
-         $F2E = new Fiber(static function (): object {
-            try { Fiber::suspend(); } catch (RuntimeException) {}
-
-            return new class { public function __destruct () { throw new LogicException('SECOND_FROM_GENERATIONS'); } };
-         });
-         $F2E->start();
-         $F1E = new Fiber(static function () use ($Loop, &$F2E): object {
-            Fiber::suspend();
-            $Loop->interrupt($F2E, new RuntimeException('go'));
-            $F2E = null;
-            $Loop->loop = false;
-
-            return new class { public function __destruct () { throw new DomainException('FIRST_FROM_GENERATION'); } };
-         });
-         $F1E->start();
-         $Loop->schedule($F1E, null);
-         $Loop->schedule($F2E, null);
-         $F1E = null;
-         $topEx = '';
+         $prevIgnoreR27 = ini_get('zend.exception_ignore_args');
+         ini_set('zend.exception_ignore_args', '0');
          try {
-            $Loop->loop();
-         }
-         catch (Throwable $Throwable) {
-            $topEx = $Throwable->getMessage();
-         }
-         if ($topEx !== 'FIRST_FROM_GENERATION') {
-            $r27StepExOk = false;
-         }
-         $Loop->destroy();
+            $Loop = new Poll($Connections);
+            $f2eDestroyed = false;
+            $F2E = new Fiber(static function () use (&$f2eDestroyed): object {
+               try { Fiber::suspend(); } catch (RuntimeException) {}
 
-         // R28-L2: $clean === false sub-case — primary exception from step() body must NOT be overwritten by secondary finally destructor
-         $Loop = new Poll($Connections);
-         $F2C = new Fiber(static function (): object {
-            try { Fiber::suspend(); } catch (RuntimeException) {}
+               return new class($f2eDestroyed) {
+                  private bool $flag;
+                  public function __construct (bool &$flag) { $this->flag = &$flag; }
+                  public function __destruct () { $this->flag = true; throw new LogicException('SECOND_FROM_GENERATIONS'); }
+               };
+            });
+            $F2E->start();
+            $F1E = new Fiber(static function () use ($Loop, &$F2E): object {
+               Fiber::suspend();
+               $Loop->interrupt($F2E, new RuntimeException('go'));
+               $F2E = null;
+               $Loop->loop = false;
 
-            return new class { public function __destruct () { throw new LogicException('SECONDARY_IN_FINALLY'); } };
-         });
-         $F2C->start();
-         $F1C = new Fiber(static function () use ($Loop, &$F2C): void {
-            Fiber::suspend();
-            $Loop->interrupt($F2C, new RuntimeException('go'));
-            $F2C = null;
-            throw new RuntimeException('PRIMARY_IN_STEP');
-         });
-         $F1C->start();
-         $Loop->schedule($F1C, null);
-         $Loop->schedule($F2C, null);
-         $F1C = null;
-         $topExCleanFalse = '';
-         try {
-            $Loop->loop();
+               return new class { public function __destruct () { throw new DomainException('FIRST_FROM_GENERATION'); } };
+            });
+            $F1E->start();
+            $Loop->schedule($F1E, null);
+            $Loop->schedule($F2E, null);
+            $F1E = null;
+            $topEx = '';
+            $f2eSync = false;
+            try {
+               $Loop->loop();
+            }
+            catch (Throwable $Throwable) {
+               $topEx = $Throwable->getMessage();
+               // ! Must be true WHILE $Throwable is still live (proves clean() parameter clear)
+               $f2eSync = $f2eDestroyed === true;
+            }
+            if ($topEx !== 'FIRST_FROM_GENERATION' || $f2eSync !== true) {
+               $r27StepExOk = false;
+            }
+            $Loop->destroy();
+
+            // R28-L2: $clean === false sub-case — primary exception from step() body must NOT be overwritten by secondary finally destructor
+            $Loop = new Poll($Connections);
+            $f2cDestroyed = false;
+            $F2C = new Fiber(static function () use (&$f2cDestroyed): object {
+               try { Fiber::suspend(); } catch (RuntimeException) {}
+
+               return new class($f2cDestroyed) {
+                  private bool $flag;
+                  public function __construct (bool &$flag) { $this->flag = &$flag; }
+                  public function __destruct () { $this->flag = true; throw new LogicException('SECONDARY_IN_FINALLY'); }
+               };
+            });
+            $F2C->start();
+            $F1C = new Fiber(static function () use ($Loop, &$F2C): void {
+               Fiber::suspend();
+               $Loop->interrupt($F2C, new RuntimeException('go'));
+               $F2C = null;
+               throw new RuntimeException('PRIMARY_IN_STEP');
+            });
+            $F1C->start();
+            $Loop->schedule($F1C, null);
+            $Loop->schedule($F2C, null);
+            $F1C = null;
+            $topExCleanFalse = '';
+            $f2cSync = false;
+            try {
+               $Loop->loop();
+            }
+            catch (Throwable $Throwable) {
+               $topExCleanFalse = $Throwable->getMessage();
+               $f2cSync = $f2cDestroyed === true;
+            }
+            if ($topExCleanFalse !== 'PRIMARY_IN_STEP' || $f2cSync !== true) {
+               $r27StepExOk = false;
+            }
+            $Loop->destroy();
          }
-         catch (Throwable $Throwable) {
-            $topExCleanFalse = $Throwable->getMessage();
+         finally {
+            ini_set('zend.exception_ignore_args', $prevIgnoreR27 === false ? '1' : $prevIgnoreR27);
          }
-         if ($topExCleanFalse !== 'PRIMARY_IN_STEP') {
-            $r27StepExOk = false;
-         }
-         $Loop->destroy();
          $results['r27_m3_step_finally_exception'] = $r27StepExOk;
 
          // 13d) Round 28 regressions: R28-H3 (admit+renew & solo renew mutations++), R28-H4 (tick bound() GC forks),
@@ -7250,7 +7651,7 @@ return new Test(
                      }
                   });
                });
-               $Loop->defer(microtime(true) + 0.05, static function () use ($Loop): void { $Loop->loop = false; });
+               $stopH4b = $Loop->defer(microtime(true) + 0.05, static function () use ($Loop): void { $Loop->loop = false; });
                $Loop->schedule($FH4b, $FH4b->start());
                $inH4b = true;
                $Loop->loop();
@@ -7258,6 +7659,7 @@ return new Test(
                if (getmypid() !== $parentPid) {
                   exit(0);
                }
+               $Loop->cancel($stopH4b);
                if ($childRcH4b !== -1) {
                   $firedH4b++;
                }

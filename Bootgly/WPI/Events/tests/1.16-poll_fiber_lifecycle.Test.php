@@ -302,6 +302,8 @@ return new Test(
          throw new RuntimeException('Could not open php://memory.');
       }
       $rejLog = [];
+      $previousIgnoreArgs = ini_get('zend.exception_ignore_args');
+      ini_set('zend.exception_ignore_args', '0');
       try {
          $Double = new Fiber(static function () use ($mem, &$rejLog): void {
             try {
@@ -329,6 +331,7 @@ return new Test(
          $Loop->loop();
       }
       finally {
+         ini_set('zend.exception_ignore_args', $previousIgnoreArgs === false ? '1' : $previousIgnoreArgs);
          $Loop->destroy();
          fclose($mem);
       }

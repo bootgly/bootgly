@@ -54,7 +54,7 @@ class DumpInfoNull
 
 
    /** @return null|array<mixed> */
-   public function __debugInfo (): null|array
+   public function __debugInfo ()   // @phpstan-ignore missingType.return
    {
       return null;
    }

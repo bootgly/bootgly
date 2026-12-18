@@ -33,7 +33,9 @@ use function reset;
 use function spl_object_id;
 use function stream_get_meta_data;
 use Closure;
+use Exception;
 use Fiber;
+use ReflectionProperty;
 use RuntimeException;
 use SplMinHeap;
 use stdClass;
@@ -1046,6 +1048,7 @@ final class Fibers
     * @param null|array{0:Fiber<mixed,mixed,mixed,mixed>,1:null|Cancellation,2:int,3:int} $Generation
     * @param-out null $Generation
     * @param array<int,array{0:Fiber<mixed,mixed,mixed,mixed>,1:null|Cancellation,2:int,3:int}> $Generations
+    * @param-out array{} $Generations
     */
    private function clean (
       null|Fiber &$Fiber,
@@ -1056,14 +1059,54 @@ final class Fibers
       bool $clean,
    ): void
    {
+      // ! Snapshot by-reference parameters (pure refcount increment) before clearing
+      //   under gc_disable() so zend.exception_ignore_args=0 cannot pin Fibers and
+      //   cyclic GC cannot fire on the refcount 2 -> 1 clear.
+      $LocalFiber = $Fiber;
+      $LocalToken = $Token;
+      $LocalGeneration = $Generation;
+      $LocalGenerations = $Generations;
+      /** @var null|Throwable $DrainFirst */
+      $DrainFirst = null;
+      $gc = false;
+      try {
+         if (pcntl_async_signals() === false && gc_enabled()) {
+            gc_disable();
+            $gc = true;
+         }
+         $Fiber = null;
+         $Token = null;
+         $Generation = null;
+         $Generations = [];
+         if ($gc) {
+            $gc = false;
+            gc_enable();
+         }
+      }
+      catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+         if ($gc) { // @phpstan-ignore if.alwaysFalse (async signal or FiberExit may interrupt gc_disable() block)
+            $Fiber = null;
+            $Token = null;
+            $Generation = null;
+            $Generations = [];
+            $gc = false;
+            gc_enable();
+         }
+         if ($clean && $DrainFirst === null) { // @phpstan-ignore booleanAnd.rightAlwaysTrue
+            $DrainFirst = $Dtor;
+         }
+         else {
+            Guard::discard($Dtor, $this->Guard);
+         }
+      }
       if ($this->State->open && $this->State->pid !== getmypid()) {
          $this->guard();
       }
       if ($this->State->generation !== $generation) {
-         if ($Generation !== null) {
-            $this->contain($Generation[0], $Generation[2]);
+         if ($LocalGeneration !== null) {
+            $this->contain($LocalGeneration[0], $LocalGeneration[2]);
          }
-         foreach ($Generations as $Remaining) {
+         foreach ($LocalGenerations as $Remaining) {
             $this->contain($Remaining[0], $Remaining[2]);
          }
          $gc = gc_enabled();
@@ -1075,11 +1118,9 @@ final class Fibers
             gc_enable();
          }
       }
-      /** @var null|Throwable $DrainFirst */
-      $DrainFirst = null;
-      if ($Fiber !== null) {
+      if ($LocalFiber !== null) {
          try {
-            $Fiber = null;
+            $LocalFiber = null;
          }
          catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
             if ($clean && $DrainFirst === null) {
@@ -1095,9 +1136,9 @@ final class Fibers
             }
          }
       }
-      if ($Token !== null) {
+      if ($LocalToken !== null) {
          try {
-            $Token = null;
+            $LocalToken = null;
          }
          catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
             if ($clean && $DrainFirst === null) {
@@ -1113,14 +1154,14 @@ final class Fibers
             }
          }
       }
-      if ($Generation !== null) {
+      if ($LocalGeneration !== null) {
          $gc = gc_enabled();
          if ($gc) {
             gc_disable();
          }
-         $GenFiber = $Generation[0];
-         $GenToken = $Generation[1];
-         $Generation = null;
+         $GenFiber = $LocalGeneration[0];
+         $GenToken = $LocalGeneration[1];
+         $LocalGeneration = null;
          if ($gc) {
             gc_enable();
          }
@@ -1159,14 +1200,14 @@ final class Fibers
             }
          }
       }
-      if ($Generations !== []) {
-         foreach (array_keys($Generations) as $remKey) {
+      if ($LocalGenerations !== []) {
+         foreach (array_keys($LocalGenerations) as $remKey) {
             $gc = gc_enabled();
             if ($gc) {
                gc_disable();
             }
-            $Entry = $Generations[$remKey];
-            unset($Generations[$remKey]);
+            $Entry = $LocalGenerations[$remKey];
+            unset($LocalGenerations[$remKey]);
             $GenFiber = $Entry[0];
             $GenToken = $Entry[1];
             unset($Entry);
@@ -1875,13 +1916,99 @@ final class Fibers
          return;
       }
 
-      if ($Fiber !== null) {
-         try {
+      if ($Fiber === null && $Token === null) {
+         return;
+      }
+
+      $LocalFiber = $Fiber;
+      $LocalToken = $Token;
+      $gc = false;
+      $async = pcntl_async_signals();
+      try {
+         if ($async === false && gc_enabled()) {
+            gc_disable();
+            $gc = true;
+         }
+         $Fiber = null;
+         $Token = null;
+         if ($gc) {
+            $gc = false;
+            gc_enable();
+         }
+         if ($async && $this->State->open && $this->State->pid !== getmypid()) {
+            $this->guard();
+         }
+      }
+      catch (Throwable $Throwable) {
+         if ($gc) { // @phpstan-ignore if.alwaysFalse (async signal may interrupt gc_disable() block)
             $Fiber = null;
+            $Token = null;
+            $gc = false;
+            gc_enable();
+         }
+         if ($this->State->open && $this->State->pid !== getmypid()) { // @phpstan-ignore booleanAnd.leftAlwaysTrue (clear block may throw when State->open is false)
+            $this->guard();
+         }
+         if ($LocalFiber !== null) {
+            try {
+               $LocalFiber = null;
+            }
+            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+               Guard::discard($Dtor, $this->Guard);
+            }
+            if ($this->State->open && $this->State->pid !== getmypid()) {
+               $this->guard();
+            }
+         }
+         if ($LocalToken !== null) {
+            try {
+               $LocalToken = null;
+            }
+            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+               Guard::discard($Dtor, $this->Guard);
+            }
+            if ($this->State->open && $this->State->pid !== getmypid()) {
+               $this->guard();
+            }
+         }
+
+         throw $Throwable;
+      }
+      if ($LocalFiber !== null) {
+         try {
+            $LocalFiber = null;
          }
          catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown (Fiber destructor may throw)
             if ($this->State->open && $this->State->pid !== getmypid()) {
-               $this->guard();
+               try {
+                  $this->guard();
+               }
+               catch (Throwable $GuardErr) {
+                  if ($LocalToken !== null) {
+                     try {
+                        $LocalToken = null;
+                     }
+                     catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                        Guard::discard($Dtor, $this->Guard);
+                     }
+                     if ($this->State->open && $this->State->pid !== getmypid()) { // @phpstan-ignore booleanAnd.leftAlwaysTrue (guard or destructor may close State)
+                        $this->guard();
+                     }
+                  }
+
+                  throw $GuardErr;
+               }
+            }
+            if ($LocalToken !== null) {
+               try {
+                  $LocalToken = null;
+               }
+               catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                  Guard::discard($Dtor, $this->Guard);
+               }
+               if ($this->State->open && $this->State->pid !== getmypid()) {
+                  $this->guard();
+               }
             }
 
             throw $Throwable;
@@ -1890,9 +2017,9 @@ final class Fibers
             $this->guard();
          }
       }
-      if ($Token !== null) {
+      if ($LocalToken !== null) {
          try {
-            $Token = null;
+            $LocalToken = null;
          }
          catch (Throwable $Throwable) { // @phpstan-ignore catch.neverThrown (Cancellation observer destructor may throw)
             if ($this->State->open && $this->State->pid !== getmypid()) {
@@ -1917,23 +2044,72 @@ final class Fibers
     */
    private function unlink (null|Fiber &$Fiber, null|Cancellation &$Token): void
    {
-      if ($Fiber !== null) {
-         try {
-            $Fiber = null;
+      $LocalFiber = $Fiber;
+      $LocalToken = $Token;
+      $gc = false;
+      $bodyDone = false;
+      try {
+         if (pcntl_async_signals() === false && gc_enabled()) {
+            gc_disable();
+            $gc = true;
          }
-         finally {
-            if ($this->State->open && $this->State->pid !== getmypid()) {
-               $this->guard();
+         $Fiber = null;
+         $Token = null;
+         if ($gc) {
+            $gc = false;
+            gc_enable();
+         }
+         if ($this->State->open && $this->State->pid !== getmypid()) {
+            $this->guard();
+         }
+         if ($LocalFiber !== null) {
+            try {
+               $LocalFiber = null;
+            }
+            finally {
+               if ($this->State->open && $this->State->pid !== getmypid()) {
+                  $this->guard();
+               }
             }
          }
+         $bodyDone = true;
       }
-      if ($Token !== null) {
-         try {
+      finally {
+         if ($gc) { // @phpstan-ignore if.alwaysFalse (async signal or FiberExit may interrupt gc_disable() block)
+            $Fiber = null;
             $Token = null;
+            $gc = false;
+            gc_enable();
          }
-         finally {
-            if ($this->State->open && $this->State->pid !== getmypid()) {
-               $this->guard();
+         if ($LocalFiber !== null) {
+            try {
+               $LocalFiber = null;
+            }
+            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+               Guard::discard($Dtor, $this->Guard);
+            }
+            finally {
+               if ($this->State->open && $this->State->pid !== getmypid()) {
+                  $this->guard();
+               }
+            }
+         }
+         if ($LocalToken !== null) {
+            try {
+               $LocalToken = null;
+            }
+            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+               if ($bodyDone === false) {
+                  Guard::discard($Dtor, $this->Guard);
+               }
+               else {
+                  throw $Dtor;
+               }
+            }
+            finally {
+               if ($this->State->open && $this->State->pid !== getmypid()) {
+                  $this->guard();
+               }
             }
          }
       }
@@ -1965,10 +2141,27 @@ final class Fibers
       array $writing,
    ): void
    {
-      $Remaining = $retain && $Fiber !== null
-         ? [['Fiber' => $Fiber, 'Token' => $Token, 'binding' => $bindingId, 'detach' => $entryDetach]]
+      $LocalFiber = $Fiber;
+      $LocalToken = $Token;
+      $Remaining = $retain && $LocalFiber !== null
+         ? [['Fiber' => $LocalFiber, 'Token' => $LocalToken, 'binding' => $bindingId, 'detach' => $entryDetach]]
          : [];
+      $gc = false;
+      $bodyDone = false;
       try {
+         if (pcntl_async_signals() === false && gc_enabled()) {
+            gc_disable();
+            $gc = true;
+         }
+         $Fiber = null;
+         $Token = null;
+         if ($gc) {
+            $gc = false;
+            gc_enable();
+         }
+         if ($this->State->open && $this->State->pid !== getmypid()) {
+            $this->guard();
+         }
          if ($Remaining !== []) {
             $this->retain(
                $Remaining,
@@ -1980,19 +2173,65 @@ final class Fibers
                $writing,
             );
          }
+         $bodyDone = true;
       }
       finally {
-         $Remaining = [];
-         try {
+         if ($gc) { // @phpstan-ignore if.alwaysFalse (async signal or FiberExit may interrupt gc_disable() block)
             $Fiber = null;
+            $Token = null;
+            $gc = false;
+            gc_enable();
+         }
+         if ($Remaining !== []) {
+            try {
+               $this->retain(
+                  $Remaining,
+                  $generation,
+                  $reads,
+                  $writes,
+                  $connecting,
+                  $reading,
+                  $writing,
+               );
+            }
+            catch (Throwable $Dtor) {
+               Guard::discard($Dtor, $this->Guard);
+            }
+            $gcFin = pcntl_async_signals() === false && gc_enabled();
+            if ($gcFin) {
+               gc_disable();
+            }
+            $Remaining = [];
+            if ($gcFin) {
+               gc_enable();
+            }
+         }
+         try {
+            $LocalFiber = null;
+         }
+         catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+            if ($bodyDone === false) {
+               Guard::discard($Dtor, $this->Guard);
+            }
+            else {
+               throw $Dtor;
+            }
          }
          finally {
             if ($this->State->open && $this->State->pid !== getmypid()) {
                $this->guard();
             }
-            if ($Token !== null) {
+            if ($LocalToken !== null) {
                try {
-                  $Token = null;
+                  $LocalToken = null;
+               }
+               catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
+                  if ($bodyDone === false) {
+                     Guard::discard($Dtor, $this->Guard);
+                  }
+                  else {
+                     throw $Dtor;
+                  }
                }
                finally {
                   if ($this->State->open && $this->State->pid !== getmypid()) {
@@ -2010,6 +2249,7 @@ final class Fibers
     * @param null|array{Fiber:Fiber<mixed,mixed,mixed,mixed>,Token:null|Cancellation,binding:int,detach:int} $Generation
     * @param-out null $Generation
     * @param array<int,array{Fiber:Fiber<mixed,mixed,mixed,mixed>,Token:null|Cancellation,binding:int,detach:int}> $Generations
+    * @param-out array{} $Generations
     * @param array<int,resource> $reads
     * @param array<int,resource> $writes
     * @param array<int,mixed> $connecting
@@ -2027,44 +2267,121 @@ final class Fibers
       array $writing,
    ): void
    {
-      if ($this->State->open && $this->State->pid !== getmypid()) {
-         $this->guard();
-      }
-      if ($this->dispatched !== []) {
-         if ($Generation !== null) {
-            unset($this->dispatched[spl_object_id($Generation['Fiber'])]);
-         }
-         foreach ($Generations as $RemEntry) {
-            unset($this->dispatched[spl_object_id($RemEntry['Fiber'])]);
-         }
-         unset($RemEntry);
-      }
-      if ($this->State->generation !== $generation && $Generation !== null) {
-         $this->contain($Generation['Fiber'], $Generation['binding']);
-      }
+      $LocalGeneration = $Generation;
+      $LocalGenerations = $Generations;
+      $gc = false;
+      $bodyDone = false;
       try {
-         if ($Generation !== null) {
-            $gc = gc_enabled();
-            if ($gc) {
-               gc_disable();
+         if (pcntl_async_signals() === false && gc_enabled()) {
+            gc_disable();
+            $gc = true;
+         }
+         $Generation = null;
+         $Generations = [];
+         if ($gc) {
+            $gc = false;
+            gc_enable();
+         }
+         if ($this->State->open && $this->State->pid !== getmypid()) {
+            $this->guard();
+         }
+         if ($this->dispatched !== []) {
+            if ($LocalGeneration !== null) {
+               unset($this->dispatched[spl_object_id($LocalGeneration['Fiber'])]);
             }
-            $GenFiber = $Generation['Fiber'];
-            $GenToken = $Generation['Token'];
-            $Generation = null;
+            foreach ($LocalGenerations as $RemEntry) {
+               unset($this->dispatched[spl_object_id($RemEntry['Fiber'])]);
+            }
+            if (pcntl_async_signals() === false && gc_enabled()) {
+               gc_disable();
+               $gc = true;
+            }
+            unset($RemEntry);
             if ($gc) {
+               $gc = false;
+               gc_enable();
+            }
+         }
+         if ($this->State->generation !== $generation && $LocalGeneration !== null) {
+            $this->contain($LocalGeneration['Fiber'], $LocalGeneration['binding']);
+         }
+         if ($LocalGeneration !== null) {
+            if (pcntl_async_signals() === false && gc_enabled()) {
+               gc_disable();
+               $gc = true;
+            }
+            $GenFiber = $LocalGeneration['Fiber'];
+            $GenToken = $LocalGeneration['Token'];
+            $LocalGeneration = null;
+            if ($gc) {
+               $gc = false;
                gc_enable();
             }
             $this->free($GenFiber, $GenToken);
          }
+         $bodyDone = true;
       }
       finally {
+         if ($gc) { // @phpstan-ignore if.alwaysFalse (async signal or FiberExit may interrupt gc_disable() block)
+            $Generation = null;
+            $Generations = [];
+            $gc = false;
+            gc_enable();
+         }
          try {
-            if ($Generations !== []) {
-               $this->retain($Generations, $generation, $reads, $writes, $connecting, $reading, $writing);
+            if ($this->dispatched !== []) {
+               if ($LocalGeneration !== null) {
+                  unset($this->dispatched[spl_object_id($LocalGeneration['Fiber'])]);
+               }
+               foreach ($LocalGenerations as $RemEntry) {
+                  unset($this->dispatched[spl_object_id($RemEntry['Fiber'])]);
+               }
+               $gcFin = pcntl_async_signals() === false && gc_enabled();
+               if ($gcFin) {
+                  gc_disable();
+               }
+               unset($RemEntry);
+               if ($gcFin) {
+                  gc_enable();
+               }
+            }
+            if ($LocalGeneration !== null) {
+               if ($this->State->generation !== $generation) {
+                  $this->contain($LocalGeneration['Fiber'], $LocalGeneration['binding']);
+               }
+               $gcFin = pcntl_async_signals() === false && gc_enabled();
+               if ($gcFin) {
+                  gc_disable();
+               }
+               $GenFiber = $LocalGeneration['Fiber'];
+               $GenToken = $LocalGeneration['Token'];
+               $LocalGeneration = null;
+               if ($gcFin) {
+                  gc_enable();
+               }
+               try {
+                  $this->free($GenFiber, $GenToken);
+               }
+               catch (Throwable $Dtor) {
+                  Guard::discard($Dtor, $this->Guard);
+               }
+            }
+            if ($LocalGenerations !== []) {
+               if ($bodyDone === false) {
+                  try {
+                     $this->retain($LocalGenerations, $generation, $reads, $writes, $connecting, $reading, $writing);
+                  }
+                  catch (Throwable $Dtor) {
+                     Guard::discard($Dtor, $this->Guard);
+                  }
+               }
+               else {
+                  $this->retain($LocalGenerations, $generation, $reads, $writes, $connecting, $reading, $writing);
+               }
             }
          }
          finally {
-            $Generations = [];
+            $LocalGenerations = [];
             if ($this->State->open && $this->State->pid !== getmypid()) {
                $this->guard();
             }
@@ -2077,6 +2394,7 @@ final class Fibers
     * for `FiberExit` unwind safety).
     *
     * @param array<int,Fiber<mixed,mixed,mixed,mixed>> $Waiters
+    * @param-out array{} $Waiters
     * @param array<int,resource> $reads
     * @param array<int,resource> $writes
     * @param array<int,mixed> $connecting
@@ -2086,7 +2404,7 @@ final class Fibers
    private function fan (
       int $id,
       bool $write,
-      array $Waiters,
+      array &$Waiters,
       int $generation,
       bool $pinned,
       array &$reads,
@@ -2096,11 +2414,25 @@ final class Fibers
       array $writing,
    ): bool
    {
-      $Generations = $this->capture($Waiters);
-      unset($Waiters);
+      $Generations = [];
       $Generation = null;
       $clean = false;
+      $detached = false;
+      $gc = false;
       try {
+         $Generations = $this->capture($Waiters);
+         if (pcntl_async_signals() === false && gc_enabled()) {
+            gc_disable();
+            $gc = true;
+         }
+         $Waiters = [];
+         if ($gc) {
+            $gc = false;
+            gc_enable();
+         }
+         if ($this->State->open && $this->State->pid !== getmypid()) {
+            $this->guard();
+         }
          if ($write) {
             if (isSet($writing[$id]) === false) {
                unset($writes[$id]);
@@ -2121,6 +2453,7 @@ final class Fibers
                }
             }
          }
+         $detached = true;
 
          foreach ($Generations as $index => $Generation) {
             if (($this->Running)() === false || $this->State->generation !== $generation) {
@@ -2166,6 +2499,40 @@ final class Fibers
          $clean = true;
       }
       finally {
+         if ($gc) { // @phpstan-ignore if.alwaysFalse (async signal or FiberExit may interrupt gc_disable() block)
+            $Waiters = [];
+            $gc = false;
+            gc_enable();
+         }
+         if ($Waiters !== []) {
+            $Generations = $this->capture($Waiters);
+            $gcFin = pcntl_async_signals() === false && gc_enabled();
+            if ($gcFin) {
+               gc_disable();
+            }
+            $Waiters = [];
+            if ($gcFin) {
+               gc_enable();
+            }
+         }
+         if ($detached === false) {
+            if ($write) {
+               if (isSet($writing[$id]) === false) {
+                  unset($writes[$id]);
+                  ($this->Dirty)($id);
+                  if ($pinned === false && $this->State->open && $this->State->pid !== getmypid()) {
+                     $this->guard();
+                  }
+               }
+            }
+            else if (isSet($reading[$id]) === false && isSet($connecting[$id]) === false) {
+               unset($reads[$id]);
+               ($this->Dirty)($id);
+               if ($pinned === false && $this->State->open && $this->State->pid !== getmypid()) {
+                  $this->guard();
+               }
+            }
+         }
          $hadRefs = $clean === false || $this->State->generation !== $generation || $Generation !== null || $Generations !== [];
          if ($hadRefs) {
             $this->unwind($Generation, $Generations, $generation, $reads, $writes, $connecting, $reading, $writing);
@@ -2849,6 +3216,7 @@ final class Fibers
     *    binding:int,
     *    detach:int
     * }> $Generations
+    * @param-out array{} $Generations
     * @param array<int,resource> $reads
     * @param array<int,resource> $writes
     * @param array<int,mixed> $connecting
@@ -2867,15 +3235,44 @@ final class Fibers
    ): void
    {
       $First = null;
+      $Pending = $Generations;
       $Fiber = null;
       $Token = null;
       $bindingId = 0;
       $entryDetach = 0;
+      $gc = false;
 
       try {
-         foreach (array_keys($Generations) as $key) {
-            $Entry = $Generations[$key];
-            unset($Generations[$key]);
+         try {
+            if (pcntl_async_signals() === false && gc_enabled()) {
+               gc_disable();
+               $gc = true;
+            }
+            $Generations = [];
+            if ($gc) {
+               $gc = false;
+               gc_enable();
+            }
+         }
+         catch (Throwable $ClearErr) { // @phpstan-ignore catch.neverThrown
+            if ($gc) { // @phpstan-ignore if.alwaysFalse (async signal may interrupt gc_disable() block)
+               $Generations = [];
+               $gc = false;
+               gc_enable();
+            }
+            if ($suppress) {
+               Guard::discard($ClearErr, $this->Guard);
+            }
+            else {
+               throw $ClearErr;
+            }
+         }
+         if ($this->State->open && $this->State->pid !== getmypid()) {
+            $this->guard();
+         }
+         foreach (array_keys($Pending) as $key) {
+            $Entry = $Pending[$key];
+            unset($Pending[$key]);
             $Fiber = $Entry['Fiber'];
             $Token = $Entry['Token'];
             $bindingId = $Entry['binding'];
@@ -2932,6 +3329,11 @@ final class Fibers
          }
       }
       finally {
+         if ($gc) { // @phpstan-ignore if.alwaysFalse (async signal or FiberExit may interrupt gc_disable() block)
+            $Generations = [];
+            $gc = false;
+            gc_enable();
+         }
          if ($Fiber !== null) {
             $this->rescue($Fiber, $Token, $generation, $bindingId, $entryDetach);
          }
@@ -2939,9 +3341,9 @@ final class Fibers
          $Token = null;
          $bindingId = 0;
          $entryDetach = 0;
-         foreach (array_keys($Generations) as $key) {
-            $Entry = $Generations[$key];
-            unset($Generations[$key]);
+         foreach (array_keys($Pending) as $key) {
+            $Entry = $Pending[$key];
+            unset($Pending[$key]);
             $Rem = $Entry['Fiber'];
             $RemToken = $Entry['Token'];
             $remBinding = $Entry['binding'];
@@ -3781,7 +4183,25 @@ final class Fibers
       $delivered = false;
       // ! Select's exact text: clients match "selector admission".
       //   Construct before guarding: stack-trace capture can trigger a cyclic GC fork (`PHP-1`)
+      //   Strip frame `args`/`object` so `zend.exception_ignore_args=0` cannot pin `$Fiber`
+      //   inside `$Exception`'s trace and defer `finally` unwinds.
       $Exception = new RuntimeException('Fiber I/O resource failed selector admission.');
+      /** @var null|ReflectionProperty $Trace */
+      static $Trace = null;
+      $Trace ??= new ReflectionProperty(Exception::class, 'trace');
+      /** @var array<int,array<string,mixed>> $frames */
+      $frames = $Trace->getValue($Exception);
+      $stripped = false;
+      foreach ($frames as $index => $frame) {
+         if (isSet($frame['args']) || isSet($frame['object'])) {
+            unset($frames[$index]['args'], $frames[$index]['object']);
+            $stripped = true;
+         }
+      }
+      if ($stripped) {
+         $Trace->setValue($Exception, $frames);
+      }
+      unset($frames, $frame);
       if ($this->State->open && $this->State->pid !== getmypid()) {
          $this->guard();
       }
@@ -5952,6 +6372,7 @@ final class Fibers
     *
     * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
     * @param array<int,resource> $Drops
+    * @param-out array{} $Drops
     * @param null|Closure $Enter
     * @param null|Closure $Leave
     * @param-out null $Enter
@@ -5970,12 +6391,54 @@ final class Fibers
       null|Throwable &$DropFirst,
    ): void
    {
-      if ($Drops !== [] || $Enter !== null || $Leave !== null || $Context !== null) {
+      // ! Snapshot by-reference parameters (pure refcount increment) before clearing
+      //   under gc_disable() inside try so zend.exception_ignore_args=0 cannot pin
+      //   $Leave/$Context/$Drops and cyclic GC cannot fire outside try.
+      $LocalDrops = $Drops;
+      $LocalEnter = $Enter;
+      $LocalLeave = $Leave;
+      $LocalContext = $Context;
+      if ($LocalDrops !== [] || $LocalEnter !== null || $LocalLeave !== null || $LocalContext !== null) {
+         $gc = false;
+         $bodyDone = false;
          try {
             try {
-               if ($Drops !== []) {
+               try {
+                  if (pcntl_async_signals() === false && gc_enabled()) {
+                     gc_disable();
+                     $gc = true;
+                  }
+                  $Drops = [];
+                  $Enter = null;
+                  $Leave = null;
+                  $Context = null;
+                  if ($gc) {
+                     $gc = false;
+                     gc_enable();
+                  }
+               }
+               catch (Throwable $ClearErr) { // @phpstan-ignore catch.neverThrown
+                  if ($gc) { // @phpstan-ignore if.alwaysFalse (async signal may interrupt gc_disable() block)
+                     $Drops = [];
+                     $Enter = null;
+                     $Leave = null;
+                     $Context = null;
+                     $gc = false;
+                     gc_enable();
+                  }
+                  if ($thrown) {
+                     Guard::discard($ClearErr, $this->Guard);
+                  }
+                  else {
+                     throw $ClearErr;
+                  }
+               }
+               if ($this->State->open && $this->State->pid !== getmypid()) {
+                  $this->guard();
+               }
+               if ($LocalDrops !== []) {
                   $DrainFirst = null;
-                  Guard::drain($Drops, $DrainFirst, $this->Guard);
+                  Guard::drain($LocalDrops, $DrainFirst, $this->Guard);
                   if ($DrainFirst !== null) {
                      if ($thrown === false && $DropFirst === null) {
                         $DropFirst = $DrainFirst;
@@ -5985,16 +6448,37 @@ final class Fibers
                      }
                   }
                }
+               $bodyDone = true;
             }
             finally {
-               if ($Enter !== null || $Leave !== null || $Context !== null) {
+               if ($gc) { // @phpstan-ignore if.alwaysFalse (async signal or FiberExit may interrupt gc_disable() block)
+                  $Drops = [];
+                  $Enter = null;
+                  $Leave = null;
+                  $Context = null;
+                  $gc = false;
+                  gc_enable();
+               }
+               if ($LocalDrops !== []) {
+                  $DrainFirst = null;
+                  Guard::drain($LocalDrops, $DrainFirst, $this->Guard);
+                  if ($DrainFirst !== null) {
+                     if ($thrown === false && $bodyDone && $DropFirst === null) {
+                        $DropFirst = $DrainFirst;
+                     }
+                     else {
+                        Guard::discard($DrainFirst, $this->Guard);
+                     }
+                  }
+               }
+               if ($LocalEnter !== null || $LocalLeave !== null || $LocalContext !== null) {
                   try {
-                     if ($Enter !== null) {
+                     if ($LocalEnter !== null) {
                         try {
-                           $Enter = null;
+                           $LocalEnter = null;
                         }
                         catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
-                           if ($thrown === false && $DropFirst === null) {
+                           if ($thrown === false && $bodyDone && $DropFirst === null) {
                               $DropFirst = $Dtor;
                            }
                            else {
@@ -6010,12 +6494,12 @@ final class Fibers
                   }
                   finally {
                      try {
-                        if ($Leave !== null) {
+                        if ($LocalLeave !== null) {
                            try {
-                              $Leave = null;
+                              $LocalLeave = null;
                            }
                            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
-                              if ($thrown === false && $DropFirst === null) {
+                              if ($thrown === false && $bodyDone && $DropFirst === null) {
                                  $DropFirst = $Dtor;
                               }
                               else {
@@ -6030,12 +6514,12 @@ final class Fibers
                         }
                      }
                      finally {
-                        if ($Context !== null) {
+                        if ($LocalContext !== null) {
                            try {
-                              $Context = null;
+                              $LocalContext = null;
                            }
                            catch (Throwable $Dtor) { // @phpstan-ignore catch.neverThrown
-                              if ($thrown === false && $DropFirst === null) {
+                              if ($thrown === false && $bodyDone && $DropFirst === null) {
                                  $DropFirst = $Dtor;
                               }
                               else {
@@ -6054,7 +6538,7 @@ final class Fibers
             }
          }
          finally {
-            if ($thrown && $DropFirst !== null) {
+            if (($thrown || $bodyDone === false) && $DropFirst !== null) {
                Guard::discard($DropFirst, $this->Guard);
             }
             if (
@@ -6591,6 +7075,7 @@ final class Fibers
     *    binding:int,
     *    detach:int
     * }> $Generations
+    * @param-out array{} $Generations
     * @param array<int,resource> $reads
     * @param array<int,resource> $writes
     * @param array<int,mixed> $connecting
@@ -6607,18 +7092,32 @@ final class Fibers
       array $writing,
    ): void
    {
+      $Pending = $Generations;
       $Fiber = null;
       $Token = null;
       $bindingId = 0;
       $entryDetach = 0;
+      $gc = false;
       try {
-         foreach (array_keys($Generations) as $key) {
+         if (pcntl_async_signals() === false && gc_enabled()) {
+            gc_disable();
+            $gc = true;
+         }
+         $Generations = [];
+         if ($gc) {
+            $gc = false;
+            gc_enable();
+         }
+         if ($this->State->open && $this->State->pid !== getmypid()) {
+            $this->guard();
+         }
+         foreach (array_keys($Pending) as $key) {
             $gc = gc_enabled();
             if ($gc) {
                gc_disable();
             }
-            $Remaining = $Generations[$key];
-            unset($Generations[$key]);
+            $Remaining = $Pending[$key];
+            unset($Pending[$key]);
             $Fiber = $Remaining['Fiber'];
             $Token = $Remaining['Token'];
             $bindingId = $Remaining['binding'];
@@ -6675,6 +7174,11 @@ final class Fibers
          }
       }
       finally {
+         if ($gc) {
+            $Generations = [];
+            $gc = false;
+            gc_enable();
+         }
          if ($this->State->open && $this->State->pid !== getmypid()) {
             $this->guard();
          }
@@ -6717,13 +7221,13 @@ final class Fibers
                }
             }
          }
-         foreach (array_keys($Generations) as $key) {
+         foreach (array_keys($Pending) as $key) {
             $gc = gc_enabled();
             if ($gc) {
                gc_disable();
             }
-            $Remaining = $Generations[$key];
-            unset($Generations[$key]);
+            $Remaining = $Pending[$key];
+            unset($Pending[$key]);
             $GenFiber = $Remaining['Fiber'];
             $GenToken = $Remaining['Token'];
             $remBinding = $Remaining['binding'];
