@@ -104,6 +104,7 @@ use Bootgly\ACI\Tests\Coverage\Driver;
 use Bootgly\ACI\Tests\Coverage\Drivers\Native;
 use Bootgly\ACI\Tests\Coverage\Drivers\Native\Analyzer;
 use Bootgly\ACI\Tests\Coverage\Drivers\Nothing;
+use Bootgly\ACI\Tests\Coverage\Snapshot;
 
 
 /**
@@ -224,11 +225,15 @@ class Coverage
     */
    public private(set) array $unmeasured = [];
    /**
-    * Filtered hit map produced by `stop()`.
+    * Filtered hit map produced by `stop()` or `load()`.
     *
     * @var array<string, array<int, int>>
     */
    public private(set) array $data = [];
+   /**
+    * Last raw coverage snapshot captured by `stop()` or loaded via `load()`.
+    */
+   public private(set) null|Snapshot $Snapshot = null;
 
 
    /**
@@ -285,6 +290,48 @@ class Coverage
    {
       $this->Driver->stop();
       $raw = $this->Driver->collect();
+      $included = $this->Driver instanceof Native ? get_included_files() : [];
+
+      $this->Snapshot = Snapshot::capture(
+         $this->Driver,
+         $raw,
+         $included,
+         BOOTGLY_WORKING_DIR
+      );
+
+      $this->compile($this->Snapshot);
+   }
+
+   /**
+    * Load a raw or merged coverage snapshot and compile it through the active
+    * include, target, path, and diff-change filters.
+    */
+   public function load (Snapshot $Snapshot): void
+   {
+      $this->Snapshot = $Snapshot;
+      $this->compile($Snapshot);
+   }
+
+   /**
+    * Export the raw coverage snapshot captured by `stop()` or loaded via `load()`.
+    */
+   public function export (string $path): void
+   {
+      if ($this->Snapshot === null) {
+         throw new LogicException('Coverage snapshot is not available before stop() or load().');
+      }
+
+      $this->Snapshot->write($path);
+   }
+
+   /**
+    * Compile a raw Snapshot through include, target, path, unmeasured, and
+    * diff-change filters into `$data` and `$unmeasured`.
+    */
+   private function compile (Snapshot $Snapshot): void
+   {
+      $raw = $Snapshot->hits;
+      $native = $Snapshot->driver === 'native';
 
       $includes = [];
       foreach ($this->includes as $include) {
@@ -338,7 +385,7 @@ class Coverage
 
       // @ Sources no test loaded join at zero hits
       foreach ($this->paths as $path) {
-         $this->expand($path, $data, $unmeasured, $includes, $targets, $matchedTarget);
+         $this->expand($path, $data, $unmeasured, $includes, $targets, $matchedTarget, $native);
       }
 
       // @ Sources loaded during the run that the Native driver never
@@ -347,9 +394,9 @@ class Coverage
       //   not a same-named path elsewhere — is left out: the runner always
       //   loads it, whatever the tests load (a measured path or a diff
       //   still reports it).
-      if ($this->Driver instanceof Native) {
+      if ($native) {
          $engine = self::normalize(__DIR__) . '/Coverage/';
-         foreach (get_included_files() as $file) {
+         foreach ($Snapshot->included as $file) {
             $canonical = self::normalize($file);
             if (
                isset($data[$canonical])
@@ -383,7 +430,7 @@ class Coverage
                continue;
             }
 
-            $this->admit($file, $data, $unmeasured, $includes, $targets, $matchedTarget);
+            $this->admit($file, $data, $unmeasured, $includes, $targets, $matchedTarget, $native);
          }
 
          foreach ($data as $file => $lines) {
@@ -395,7 +442,7 @@ class Coverage
             if ($source !== false) {
                // ? Native never probes a `case` label or arm condition: a
                //   label with no line has nothing that stands for it
-               [$touched, $missed] = self::locate($source, $rows, $lines, $this->Driver instanceof Native === false);
+               [$touched, $missed] = self::locate($source, $rows, $lines, $native === false);
                // ? Changed code the driver records no line for (a Native
                //   closure or arm, a body PCOV never saw, an unloaded
                //   source's closure): unmeasured, not unchanged
@@ -543,7 +590,7 @@ class Coverage
     * @param array<string> $includes
     * @param array<string,bool> $targets
     */
-   private function admit (string $canonical, array &$data, array &$unmeasured, array $includes, array $targets, bool $matched): void
+   private function admit (string $canonical, array &$data, array &$unmeasured, array $includes, array $targets, bool $matched, bool $native): void
    {
       // ?
       if (isset($data[$canonical])) {
@@ -555,7 +602,7 @@ class Coverage
       // ? Native never instruments its excluded paths: they would read as
       //   unreached even when they ran — in scope but out of the driver's
       //   reach, so they are reported as unmeasured, never dropped
-      if ($this->Driver instanceof Native && Native::allow($canonical) === false) {
+      if ($native && Native::allow($canonical) === false) {
          $unmeasured[$canonical] = true;
 
          return;
@@ -592,7 +639,7 @@ class Coverage
     * @param array<string> $includes
     * @param array<string,bool> $targets
     */
-   private function expand (string $path, array &$data, array &$unmeasured, array $includes, array $targets, bool $matched): void
+   private function expand (string $path, array &$data, array &$unmeasured, array $includes, array $targets, bool $matched, bool $native): void
    {
       // ?
       $directory = realpath($path);
@@ -621,7 +668,7 @@ class Coverage
             continue;
          }
 
-         $this->admit($canonical, $data, $unmeasured, $includes, $targets, $matched);
+         $this->admit($canonical, $data, $unmeasured, $includes, $targets, $matched, $native);
       }
    }
 

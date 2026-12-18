@@ -348,10 +348,10 @@ return new Test(
             $planted = $plant('owner', 'unshare --map-auto -r ', '-n');
 
             yield new Assertion(
-               description: "without ext-posix, another account's directories are still never used nor walked (the reservations reaped — TTMP-3) ({$planted})",
+               description: "without ext-posix, another account's directories are still never used nor walked and live reservations survive ({$planted})",
             )
                ->expect($planted)
-               ->to->be('[false,3,true,true]')
+               ->to->be('[false,1,true,true]')
                ->assert();
          }
 
@@ -366,10 +366,10 @@ return new Test(
             $planted = $plant('mine', 'unshare --map-auto -r ', $flags);
 
             yield new Assertion(
-               description: "a foreign entry in our root is left, and so is a legacy directory others may write" . ($flags === '' ? '' : ' (no ext-posix: the live reservation reaped — TTMP-3)') . " ({$planted})",
+               description: "a foreign entry in our root is left, and so is a legacy directory others may write" . ($flags === '' ? '' : ' (no ext-posix: live reservation kept)') . " ({$planted})",
             )
                ->expect($planted)
-               ->to->be($flags === '' ? '[false,1,true,true]' : '[false,2,true,true]')
+               ->to->be('[false,1,true,true]')
                ->assert();
          }
       }

@@ -20,7 +20,6 @@ use function is_resource;
 use function max;
 use function microtime;
 use function min;
-use function stream_select;
 use function stream_set_blocking;
 use function stream_socket_enable_crypto;
 use function stream_socket_get_name;
@@ -30,6 +29,7 @@ use Fiber;
 use RuntimeException;
 use Throwable;
 
+use Bootgly\ABI\Events\Selector;
 use Bootgly\ACI\Events\Loops;
 use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Events\Scheduler;
@@ -264,10 +264,9 @@ class Connection extends Packages
                //   never hot-spin
                $read = [$this->Socket];
                $write = [];
-               $except = null;
                if (
                   (int) hrtime(true) - $before < 100_000
-                  && @stream_select($read, $write, $except, 0, 0) !== 1
+                  && Selector::poll($read, $write, 0, 0) !== 1
                ) {
                   if (++$stalled >= 8) {
                      $this->Logger->log(
@@ -287,9 +286,8 @@ class Connection extends Packages
             do {
                $read = [$this->Socket];
                $write = [];
-               $except = null;
                if ($deadline === null && $monotonicDeadline === null) {
-                  $selected = @stream_select($read, $write, $except, null);
+                  $selected = Selector::poll($read, $write, null);
                }
                else {
                   $remaining = $deadline === null
@@ -303,7 +301,7 @@ class Connection extends Packages
                   }
                   $seconds = (int) $remaining;
                   $microseconds = (int) (($remaining - $seconds) * 1_000_000);
-                  $selected = @stream_select($read, $write, $except, $seconds, $microseconds);
+                  $selected = Selector::poll($read, $write, $seconds, $microseconds);
                }
             } while (
                $selected === false

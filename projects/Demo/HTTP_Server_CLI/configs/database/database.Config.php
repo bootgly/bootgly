@@ -81,6 +81,7 @@ return new Config(scope: 'database')
          ->Password->bind(key: 'DB_PASS', default: ADIConfig::DEFAULT_PASSWORD)
          ->Timeout->bind(key: 'DB_TIMEOUT', default: ADIConfig::DEFAULT_TIMEOUT, cast: Types::Float)
          ->Statements->bind(key: 'DB_STATEMENTS', default: ADIConfig::DEFAULT_STATEMENTS, cast: Types::Integer)
+         ->DateTime->bind(key: 'DB_DATETIME', default: ADIConfig::DEFAULT_DATETIME, cast: Types::Boolean)
          ->Secure
             ->Mode->bind(key: 'DB_SSLMODE', default: ADIConfig::DEFAULT_SECURE_MODE)
             ->Verify->bind(key: 'DB_SSLVERIFY', default: null, cast: Types::Boolean)

@@ -38,7 +38,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\XML;
 class Resources
 {
    // * Data
-   /** @var null|Closure(Resource):mixed */
+   /** @var null|(Closure(Resource):mixed)|(Closure(Resource,ServerResponse):Resource) */
    private null|Closure $Attach;
    private null|object $Context;
 
@@ -75,6 +75,23 @@ class Resources
    //   first stand-in a registry answers for (see resolve())
    /** @var null|Closure():ServerResponse */
    private static null|Closure $Substitute = null;
+   /**
+    * Worker-shared stock built-in factory closures, reused by copy-on-write
+    * across every `Resources` instance and compared by identity in `fetch()`
+    * to skip factory/attach closure hops for built-in formatters.
+    *
+    * @var null|array<string,Closure>
+    */
+   private static null|array $Builtins = null;
+   /**
+    * `Response`'s shared attach trampoline (`Response::$Attacher`), bound once
+    * so `Resources::attach()` passes the live/resolved `Response` without
+    * per-clone closures and `fetch()` can bypass no-op attaches for stateless
+    * built-in formatters.
+    *
+    * @var null|Closure(Resource,ServerResponse):Resource
+    */
+   private static null|Closure $NativeAttach = null;
    // ! The framework built-ins whose clean() is what lets their response go
    //   (see fetch()). Exact classes: a subclass keeps the strong edge it
    //   always had, and its own clean() never runs at build time. Kept in
@@ -97,7 +114,7 @@ class Resources
    /**
     * Construct the response resources registry.
     *
-    * @param null|Closure(Resource):mixed $Attach
+    * @param null|(Closure(Resource):mixed)|(Closure(Resource,ServerResponse):Resource) $Attach
     */
    public function __construct (null|Closure $Attach = null, null|object $Context = null)
    {
@@ -108,21 +125,35 @@ class Resources
 
       if ($Context instanceof ServerResponse) {
          // * Data
-         $this->register('JSON', static fn (object $Context): JSON => new JSON(self::guard($Context)));
-         $this->register('JSONP', static fn (object $Context): JSONP => new JSONP(self::guard($Context)));
-         $this->register('Negotiation', static fn (object $Context): Negotiation => new Negotiation(self::guard($Context)));
-         $this->register('Plaintext', static fn (object $Context): Plaintext => new Plaintext(self::guard($Context)));
-         $this->register('Pre', static fn (object $Context): Pre => new Pre(self::guard($Context)));
-         $this->register('SSE', static fn (object $Context): SSE => new SSE(self::guard($Context)));
-         $this->register('View', static fn (object $Context): View => new View(self::guard($Context)));
-         $this->register('XML', static fn (object $Context): XML => new XML(self::guard($Context)));
+         $this->definitions = self::$Builtins ??= [
+            'JSON' => static fn (object $Context): JSON => new JSON(self::guard($Context)),
+            'JSONP' => static fn (object $Context): JSONP => new JSONP(self::guard($Context)),
+            'Negotiation' => static fn (object $Context): Negotiation => new Negotiation(self::guard($Context)),
+            'Plaintext' => static fn (object $Context): Plaintext => new Plaintext(self::guard($Context)),
+            'Pre' => static fn (object $Context): Pre => new Pre(self::guard($Context)),
+            'SSE' => static fn (object $Context): SSE => new SSE(self::guard($Context)),
+            'View' => static fn (object $Context): View => new View(self::guard($Context)),
+            'XML' => static fn (object $Context): XML => new XML(self::guard($Context)),
+         ];
+
+         if ($Attach !== null && self::$NativeAttach === null) {
+            /** @var null|Closure(Resource,ServerResponse):Resource $Native */
+            $Native = (Closure::bind(
+               static fn (): null|Closure => ServerResponse::$Attacher,
+               null,
+               ServerResponse::class,
+            ))();
+            if ($Native !== null) {
+               self::$NativeAttach = $Native;
+            }
+         }
       }
    }
 
    /**
     * Fork definitions into a new response context.
     *
-    * @param Closure(Resource):mixed $Attach
+    * @param (Closure(Resource):mixed)|(Closure(Resource,ServerResponse):Resource) $Attach
     */
    public function fork (Closure $Attach, object $Context): self
    {
@@ -131,23 +162,35 @@ class Resources
       //   copy to replace them; cloning carries definitions by copy-on-write
       //   (hot path: one fork per deferred request)
       $Resources = clone $this;
-      $Resources->Attach = $Attach;
+      if ($Resources->Attach !== $Attach) {
+         $Resources->Attach = $Attach;
+      }
       $Resources->Context = $Context;
-      $Resources->Reference = null;
+      if ($Resources->Reference !== null) {
+         $Resources->Reference = null;
+      }
 
       // @ Carry user-mounted instances (those without a definition) into the
       //   fork, re-attaching their scheduler bridge to the new context.
       //   Definition-backed names (built-ins, configured resources) are
       //   dropped to rebuild lazily so they bind to the forked response, not
       //   the old.
-      foreach ($Resources->resources as $name => $Resource) {
-         if (isset($Resources->definitions[$name])) {
-            $Resources->remove($name, false);
+      if ($Resources->resources !== []) {
+         $dropped = false;
+         foreach ($Resources->resources as $name => $Resource) {
+            if (isSet($Resources->definitions[$name])) {
+               unset($Resources->resources[$name]);
+               $Resources->detach($Resource, false);
+               $dropped = true;
 
-            continue;
+               continue;
+            }
+
+            $Resources->replace($name, $Resource, false);
          }
-
-         $Resources->replace($name, $Resource, false);
+         if ($dropped) {
+            $Resources->refresh();
+         }
       }
 
       return $Resources;
@@ -279,15 +322,24 @@ class Resources
       $this->resources[$name] = $Attached;
 
       if ($Previous !== null && $Previous !== $Attached) {
-         try {
-            $this->detach($Previous, $clean);
-         }
-         finally {
-            $this->refresh();
-         }
+         $this->eject($Previous, $clean);
       }
 
       return $Attached;
+   }
+
+   /**
+    * Detach a replaced resource and refresh lifecycle flags (kept out of
+    * `replace()` so OPcache tracing JIT compiles `replace()` and `fork()`).
+    */
+   private function eject (Resource $Previous, bool $clean): void
+   {
+      try {
+         $this->detach($Previous, $clean);
+      }
+      finally {
+         $this->refresh();
+      }
    }
 
    /**
@@ -318,6 +370,51 @@ class Resources
 
       if ($Context === null) {
          throw new RuntimeException('Response resource factory expects a context, but none was configured.');
+      }
+
+      // ? Built-in stock definition on a Response with the native attacher (or
+      //   none): construct directly and skip factory/guard/attach closure hops.
+      $Builtin = self::$Builtins[$name] ?? null;
+      if (
+         $Builtin !== null
+         && $Factory === $Builtin
+         && $Context instanceof ServerResponse
+         && ($this->Attach === null || $this->Attach === self::$NativeAttach)
+      ) {
+         if ($name === 'Plaintext') {
+            $Resource = new Plaintext($Context);
+         }
+         else if ($name === 'JSON') {
+            $Resource = new JSON($Context);
+         }
+         else if ($name === 'JSONP') {
+            $Resource = new JSONP($Context);
+         }
+         else if ($name === 'Pre') {
+            $Resource = new Pre($Context);
+         }
+         else if ($name === 'XML') {
+            $Resource = new XML($Context);
+         }
+         else if ($name === 'Negotiation') {
+            $Resource = new Negotiation($Context);
+         }
+         else if ($name === 'View') {
+            $Resource = new View($Context);
+            $this->Scoped[spl_object_id($Resource)] = $Resource;
+            $this->resettable = true;
+         }
+         else {
+            $Resource = $this->attach(new SSE($Context));
+         }
+
+         $this->resources[$name] = $Resource;
+
+         if ($released) {
+            $Resource->clean();
+         }
+
+         return $Resource;
       }
 
       $Resource = $Factory($Context);
@@ -410,9 +507,11 @@ class Resources
          $this->Context = null;
       }
 
-      foreach ($this->resources as $name => $Resource) {
-         if (isset($this->definitions[$name])) {
-            $Resource->clean();
+      if ($this->resources !== []) {
+         foreach ($this->resources as $name => $Resource) {
+            if (isset($this->definitions[$name])) {
+               $Resource->clean();
+            }
          }
       }
    }
@@ -494,10 +593,11 @@ class Resources
       }
 
       unset($this->resources[$name]);
-      try {
-         $this->detach($Resource, $clean);
+      if ($clean) {
+         $this->eject($Resource, true);
       }
-      finally {
+      else {
+         $this->detach($Resource, false);
          $this->refresh();
       }
    }
@@ -547,7 +647,17 @@ class Resources
          return $Resource;
       }
 
-      $Attached = $Attach($Resource);
+      if ($Attach === self::$NativeAttach) {
+         $Target = $this->Context ?? $this->resolve();
+         if ($Target instanceof ServerResponse === false) {
+            throw new RuntimeException('Built-in response resource attach expects a Response context.');
+         }
+         $Attached = $Attach($Resource, $Target);
+      }
+      else {
+         /** @var Closure(Resource):mixed $Attach */
+         $Attached = $Attach($Resource);
+      }
 
       if ($Attached instanceof Resource === false) {
          throw new RuntimeException('Response resource attach hook must return a Resource.');

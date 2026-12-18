@@ -8,13 +8,10 @@ use function array_fill;
 use function assert;
 use function base64_encode;
 use function bin2hex;
-use function fmod;
 use function function_exists;
 use function get_debug_type;
-use function hrtime;
 use function is_dir;
 use function json_encode;
-use function microtime;
 use function random_bytes;
 use function rmdir;
 use function rtrim;
@@ -22,7 +19,6 @@ use function strtr;
 use function sys_get_temp_dir;
 use function time;
 use function unlink;
-use function usleep;
 use Closure;
 use InvalidArgumentException;
 use RecursiveDirectoryIterator;
@@ -30,6 +26,7 @@ use RecursiveIteratorIterator;
 use RuntimeException;
 use Throwable;
 
+use Bootgly\ACI\Tests\Doubles\Fake\Clock;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\API\Security\JWT;
 use Bootgly\API\Security\JWT\Failures;
@@ -97,11 +94,6 @@ return new Test(
          static fn (): Response => new Response(200, $body, $headers);
       $down = static fn (): Closure => static function (): never {
          throw new RuntimeException('origin unreachable');
-      };
-      $pause = static function (int $from, int $nanoseconds): void {
-         while (hrtime(true) - $from < $nanoseconds) {
-            usleep(20_000);
-         }
       };
       $inspect = static function (JWT $Verifier, string $token, int $times): array {
          $results = [];
@@ -171,23 +163,23 @@ return new Test(
       //   replays that failure, and recovers once the window ends
       try {
          $calls = 0;
+         $Clock = new Clock(time());
          $Answer = $serve($first['body'], ['Cache-Control: max-age=1']);
-         $Remote = new Remote('https://issuer.example/floor/hold', $origin($calls, $Answer), cooldown: 2);
+         $Remote = new Remote('https://issuer.example/floor/hold', $origin($calls, $Answer), cooldown: 2, Clock: $Clock);
          $Verifier = new JWT($Remote, 'RS256');
          $warm = $inspect($Verifier, $valid, 1);
-         $started = hrtime(true);
          $Answer = $down();
 
-         $pause($started, 1_300_000_000);
+         $Clock->advance(1.3);
          $held = $inspect($Verifier, $valid, 2);
          $heldCalls = $calls;
 
-         $pause($started, 2_150_000_000);
+         $Clock->advance(0.85);
          $closed = $inspect($Verifier, $valid, 2);
          $closedCalls = $calls;
 
          $Answer = $serve($first['body'], ['Cache-Control: max-age=1']);
-         $pause(hrtime(true), 2_150_000_000);
+         $Clock->advance(2.15);
          $recovered = $inspect($Verifier, $valid, 2);
 
          $Record(
@@ -278,14 +270,14 @@ return new Test(
 
       // @ The window counts from the END of a slow attempt
       $calls = 0;
-      $Answer = static function (): Response {
-         usleep(1_200_000);
+      $Clock = new Clock(time());
+      $Answer = static function () use ($Clock): Response {
+         $Clock->advance(1.2);
          return new Response(500, 'slow failure');
       };
-      $Remote = new Remote('https://issuer.example/floor/slow', $origin($calls, $Answer), cooldown: 2);
-      $started = hrtime(true);
+      $Remote = new Remote('https://issuer.example/floor/slow', $origin($calls, $Answer), cooldown: 2, Clock: $Clock);
       $slow = $Remote->fetch();
-      $pause($started, 2_200_000_000);
+      $Clock->advance(1.0);
       $again = $Remote->fetch();
       $Record(
          $slow === Failures::Status && $again === Failures::Status && $calls === 1,
@@ -295,15 +287,15 @@ return new Test(
 
       // @ A slow SUCCESS holds its set from the end of the attempt
       $calls = 0;
-      $Answer = static function () use ($first): Response {
-         usleep(1_200_000);
+      $Clock = new Clock(time());
+      $Answer = static function () use ($Clock, $first): Response {
+         $Clock->advance(1.2);
          return new Response(200, $first['body'], ['Cache-Control: no-store']);
       };
-      $Remote = new Remote('https://issuer.example/floor/slow-success', $origin($calls, $Answer), cooldown: 2);
-      $started = hrtime(true);
+      $Remote = new Remote('https://issuer.example/floor/slow-success', $origin($calls, $Answer), cooldown: 2, Clock: $Clock);
       $Remote->fetch();
       $Answer = $down();
-      $pause($started, 2_300_000_000);
+      $Clock->advance(1.1);
       $kept = $Remote->fetch();
       $Record(
          $kept instanceof KeySet && $calls === 1,
@@ -316,14 +308,15 @@ return new Test(
       $Inner = null;
       $Long = null;
       $depth = 0;
-      $Answer = static function () use (&$Long, &$Inner, &$depth, $first): Response {
+      $Clock = new Clock(time());
+      $Answer = static function () use (&$Long, &$Inner, &$depth, $Clock, $first): Response {
          if ($depth++ === 0) {
-            usleep(1_300_000);
+            $Clock->advance(1.3);
             $Inner = $Long?->fetch();
          }
          return new Response(200, $first['body'], ['Cache-Control: no-store']);
       };
-      $Long = new Remote('https://issuer.example/floor/long-flight', $origin($calls, $Answer), cooldown: 1);
+      $Long = new Remote('https://issuer.example/floor/long-flight', $origin($calls, $Answer), cooldown: 1, Clock: $Clock);
       $Long->fetch();
       $Record(
          $Inner === Failures::Network && $calls === 1,
@@ -401,13 +394,13 @@ return new Test(
       // @ The operator's shorter TTL bounds the window: a key the IdP removed
       //   is refused once `$TTL` has passed, not a whole cooldown later
       $calls = 0;
+      $Clock = new Clock(time());
       $Answer = $serve($first['body'], ['Cache-Control: max-age=3600']);
-      $Remote = new Remote('https://issuer.example/floor/ttl', $origin($calls, $Answer), ttl: 1);
+      $Remote = new Remote('https://issuer.example/floor/ttl', $origin($calls, $Answer), ttl: 1, Clock: $Clock);
       $Verifier = new JWT($Remote, 'RS256');
       $warm = $inspect($Verifier, $valid, 1);
-      $started = hrtime(true);
       $Answer = $serve($second['body'], ['Cache-Control: max-age=3600']);
-      $pause($started, 1_200_000_000);
+      $Clock->advance(1.2);
       $removed = $inspect($Verifier, $valid, 1);
       $Record(
          $warm === ['valid'] && $removed === ['Key'] && $calls === 2,
@@ -417,11 +410,12 @@ return new Test(
 
       // @ ... but a failure still pauses the origin for a whole cooldown
       $calls = 0;
+      $Clock = new Clock(time());
       $Answer = $down();
-      $Remote = new Remote('https://issuer.example/floor/ttl-failure', $origin($calls, $Answer), ttl: 1);
+      $Remote = new Remote('https://issuer.example/floor/ttl-failure', $origin($calls, $Answer), ttl: 1, Clock: $Clock);
       $Verifier = new JWT($Remote, 'RS256');
       $failed = $inspect($Verifier, $valid, 1);
-      $pause(hrtime(true), 1_200_000_000);
+      $Clock->advance(1.2);
       $still = $inspect($Verifier, $valid, 1);
       $Record(
          $failed === ['Network'] && $still === ['Network'] && $calls === 1,
@@ -432,15 +426,14 @@ return new Test(
       // @ Deadlines are fixed when an attempt ends: raising `cooldown` later
       //   never brings back a set whose hold is over
       $calls = 0;
+      $Clock = new Clock(time());
       $Answer = $serve($first['body'], ['Cache-Control: no-store']);
-      $Remote = new Remote('https://issuer.example/floor/raise', $origin($calls, $Answer), cooldown: 1);
+      $Remote = new Remote('https://issuer.example/floor/raise', $origin($calls, $Answer), cooldown: 1, Clock: $Clock);
       $Verifier = new JWT($Remote, 'RS256');
       $inspect($Verifier, $valid, 1);
-      $started = hrtime(true);
       $Answer = $down();
-      $pause($started, 1_100_000_000);
+      $Clock->advance(1.1);
       $closed = $inspect($Verifier, $valid, 1);
-      $closedAt = hrtime(true);
       $Remote->cooldown = 600;
       $raised = $inspect($Verifier, $valid, 2);
       $Record(
@@ -449,7 +442,7 @@ return new Test(
          'closed=' . json_encode($closed) . '; raised=' . json_encode($raised) . "; calls={$calls}"
       );
       // @ ... and the pause fixed by that failed attempt still ends on time
-      $pause($closedAt, 1_100_000_000);
+      $Clock->advance(1.1);
       $Answer = $serve($first['body'], ['Cache-Control: no-store']);
       $reopened = $inspect($Verifier, $valid, 1);
       $Record(
@@ -491,13 +484,14 @@ return new Test(
          //   fresh set takes the fleet claim, the same set held past its TTL the
          //   local one
          $calls = 0;
+         $Clock = new Clock(time());
          $Answer = $serve($first['body'], ['Cache-Control: max-age=2']);
-         $Dual = new Remote('https://issuer.example/floor/dual', $origin($calls, $Answer));
+         $Dual = new Remote('https://issuer.example/floor/dual', $origin($calls, $Answer), Clock: $Clock);
          $Dual->cache(new Vault($path));
          $VerifierD = new JWT($Dual, 'RS256');
          $inspect($VerifierD, $valid, 1);
          $fresh = $inspect($VerifierD, $unknown, 1);
-         $pause(hrtime(true), 2_100_000_000);
+         $Clock->advance(2.1);
          $held = $inspect($VerifierD, $unknown, 1);
          $Record(
             $fresh === ['Key'] && $held === ['Key'] && $calls === 2,
@@ -529,26 +523,18 @@ return new Test(
          // @ A set only read from the Vault is never held past its deadline
          $callsW = 0;
          $callsR = 0;
-         $AnswerW = $serve($first['body'], ['Cache-Control: max-age=1']);
-         $AnswerR = $serve($first['body'], ['Cache-Control: max-age=1']);
+         $Clock = new Clock(time());
+         $AnswerW = $serve($first['body'], ['Cache-Control: max-age=10']);
+         $AnswerR = $serve($first['body'], ['Cache-Control: max-age=10']);
          $URI = 'https://issuer.example/floor/fleet-deadline';
-         $Writer = new Remote($URI, $origin($callsW, $AnswerW));
+         $Writer = new Remote($URI, $origin($callsW, $AnswerW), Clock: $Clock);
          $Writer->cache(new Vault($path));
-         $Reader = new Remote($URI, $origin($callsR, $AnswerR), cooldown: 31_536_000);
+         $Reader = new Remote($URI, $origin($callsR, $AnswerR), cooldown: 31_536_000, Clock: $Clock);
          $Reader->cache(new Vault($path));
-         // ! Start early in a second: the writer's record must still be live
-         //   when the reader reads it
-         while (fmod(microtime(true), 1.0) >= 0.5) {
-            usleep(10_000);
-         }
          $Writer->fetch();
          $Reader->fetch();
          $readFirst = $callsR;
-         $deadline = $Writer->expires;
-         $waited = hrtime(true);
-         while (time() < $deadline && hrtime(true) - $waited < 3_000_000_000) {
-            usleep(20_000);
-         }
+         $Clock->advance(11);
          $Reader->fetch();
          $Record(
             $callsW === 1 && $readFirst === 0 && $callsR === 1,
@@ -601,13 +587,13 @@ return new Test(
       );
 
       $calls = 0;
+      $Clock = new Clock(time());
       $Answer = static fn (): Response => new Response(500, 'unavailable');
-      $Remote = new Remote('https://issuer.example/floor/latest', $origin($calls, $Answer), cooldown: 1);
+      $Remote = new Remote('https://issuer.example/floor/latest', $origin($calls, $Answer), cooldown: 1, Clock: $Clock);
       $Verifier = new JWT($Remote, 'RS256');
       $first500 = $inspect($Verifier, $valid, 1);
-      $started = hrtime(true);
       $Answer = $down();
-      $pause($started, 1_100_000_000);
+      $Clock->advance(1.1);
       $latest = $inspect($Verifier, $valid, 2);
       $Record(
          $first500 === ['Status'] && $latest === ['Network', 'Network'] && $calls === 2,
@@ -621,17 +607,17 @@ return new Test(
       $Inner = null;
       $Flight = null;
       $depth = 0;
+      $Clock = new Clock(time());
       $Answer = static fn (): Response => new Response(500, 'unavailable');
-      $Flight = new Remote('https://issuer.example/floor/flight', $origin($calls, $Answer), cooldown: 1);
+      $Flight = new Remote('https://issuer.example/floor/flight', $origin($calls, $Answer), cooldown: 1, Clock: $Clock);
       $older = $Flight->fetch();
-      $started = hrtime(true);
       $Answer = static function () use (&$Flight, &$Inner, &$depth, $first): Response {
          if ($depth++ === 0) {
             $Inner = $Flight?->fetch();
          }
          return new Response(200, $first['body'], ['Cache-Control: no-store']);
       };
-      $pause($started, 1_100_000_000);
+      $Clock->advance(1.1);
       $recovered = $Flight->fetch();
       $Record(
          $older === Failures::Status && $recovered instanceof KeySet

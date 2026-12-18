@@ -26,6 +26,7 @@ use Bootgly\ACI\Events\Loops;
 use Bootgly\ACI\Events\Scheduler;
 use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\WPI\Events;
+use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Client_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
@@ -111,8 +112,11 @@ final class Harness
 
    /**
     * A fresh worker-like event loop, installed as the server's reactor.
+    *
+    * @param class-string<Select|Poll> $Loop The loop to build: `Select` (the default) or `Poll`
+    *    (PHP 8.6+, built on the test client's connections and adopted by it).
     */
-   public static function loop (): Select
+   public static function loop (string $Loop = Select::class): Select|Poll
    {
       // ! Remember what the process had installed, once
       if (self::$saved === false) {
@@ -120,10 +124,17 @@ final class Harness
          self::$Original = isSet(TCP_Server_CLI::$Event) ? TCP_Server_CLI::$Event : null;
       }
 
-      $Loop = new TCP_Client_CLI(TCP_Client_CLI::MODE_TEST)->Event;
-      TCP_Server_CLI::$Event = $Loop;
+      $Client = new TCP_Client_CLI(TCP_Client_CLI::MODE_TEST);
+      $Event = $Client->Event;
+      // ? The client builds its own `Select`: any other loop is built on its connections and adopted
+      if ($Loop !== Select::class) {
+         $Connections = $Client->Connections;
+         $Event = new $Loop($Connections);
+         $Client->react($Event);
+      }
+      TCP_Server_CLI::$Event = $Event;
 
-      return $Loop;
+      return $Event;
    }
 
    /**
@@ -131,15 +142,21 @@ final class Harness
     * loop cannot run again, so each call installs its own.
     *
     * @param list<Closure(): void> $Tasks
-    * @param null|Closure(Select): void $Setup Called with the loop before the tasks start.
+    * @param null|Closure(Select|Poll): void $Setup Called with the loop before the tasks start.
+    * @param class-string<Select|Poll> $Loop The loop to run on: `Select` (the default) or `Poll` (PHP 8.6+).
     *
     * @return list<Fiber<mixed,mixed,mixed,mixed>> The Fibers (a still-running one was cut by the budget).
     */
-   public static function run (array $Tasks, float $budget = 5.0, null|Closure $Setup = null): array
+   public static function run (
+      array $Tasks,
+      float $budget = 5.0,
+      null|Closure $Setup = null,
+      string $Loop = Select::class
+   ): array
    {
-      $Loop = self::loop();
+      $Event = self::loop($Loop);
       if ($Setup !== null) {
-         $Setup($Loop);
+         $Setup($Event);
       }
 
       $Fibers = [];
@@ -148,13 +165,13 @@ final class Harness
          $Fibers[] = $Fiber;
          $value = $Fiber->start();
          if ($Fiber->isTerminated() === false) {
-            $Loop->schedule($Fiber, $value);
+            $Event->schedule($Fiber, $value);
          }
       }
 
       // ! Stop when every Fiber ended, or at the budget (a lost wake never hangs the suite)
       $deadline = microtime(true) + $budget;
-      $Loop->repeat(0.005, static function () use ($Loop, $Fibers, $deadline): void {
+      $Event->repeat(0.005, static function () use ($Event, $Fibers, $deadline): void {
          $running = 0;
          foreach ($Fibers as $Fiber) {
             if ($Fiber->isTerminated() === false) {
@@ -162,10 +179,10 @@ final class Harness
             }
          }
          if ($running === 0 || microtime(true) >= $deadline) {
-            $Loop->destroy();
+            $Event->destroy();
          }
       });
-      $Loop->loop();
+      $Event->loop();
 
       return $Fibers;
    }

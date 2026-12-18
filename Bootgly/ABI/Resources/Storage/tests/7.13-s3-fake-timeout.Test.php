@@ -137,7 +137,7 @@ return new Test(
                $Queue[] = @stream_socket_client("tcp://{$address}", $errno, $error, 0.2, STREAM_CLIENT_CONNECT | STREAM_CLIENT_ASYNC_CONNECT);
             }
             usleep(100_000);
-            $S3 = new S3('', $Fake->configure(['endpoint' => "http://{$address}", 'timeout' => 1]));
+            $S3 = new S3('', $Fake->configure(['endpoint' => "http://{$address}", 'timeout' => 0.15]));
             $started = microtime(true);
             $connected = $S3->check('a.txt');
             $took = microtime(true) - $started;
@@ -157,22 +157,22 @@ return new Test(
             assertion: $connected === false
                && $Failure?->status === 0
                && $Failure->kind === Kinds::Transport
-               && $took >= 0.9
-               && $took < 10.0,
-            description: 'a connection waits the timeout (1 s), not 30 s: a listener that never accepts fails it as Transport'
+               && $took >= 0.12
+               && $took < 5.0,
+            description: 'a connection waits the timeout (0.15 s), not 30 s: a listener that never accepts fails it as Transport'
          );
          yield assert(
             assertion: $copied === false
                && $S3->Failure?->kind === Kinds::Transport
-               && $copying >= 0.9
-               && $copying < 10.0,
-            description: 'the connection of a copy waits the timeout (1 s), not the 120 s floor of its answer'
+               && $copying >= 0.12
+               && $copying < 5.0,
+            description: 'the connection of a copy waits the timeout (0.15 s), not the 120 s floor of its answer'
          );
 
          // # A plain request: an answer held back past the wait fails it as Transport
          $Fake->seed('a.txt', 'alpha');
-         $S3 = new S3('', $Fake->configure(['timeout' => 1]));
-         $Fake->delay('GetObject', 2.5);
+         $S3 = new S3('', $Fake->configure(['timeout' => 0.15]));
+         $Fake->delay('GetObject', 0.45);
          $Sink = fopen('php://memory', 'r+');
          $started = microtime(true);
          $read = $S3->read('a.txt', $Sink);
@@ -181,23 +181,25 @@ return new Test(
             assertion: $read === false
                && $S3->Failure?->status === 0
                && $S3->Failure->kind === Kinds::Transport
-               && $took < 10.0,
-            description: 'a read waits the timeout (1 s), not 30 s: an answer held back 2.5 s fails it as Transport'
+               && $took < 5.0,
+            description: 'a read waits the timeout (0.15 s), not 30 s: an answer held back 0.45 s fails it as Transport'
          );
 
-         // # A fraction of a second counts: 1.5 s outwaits an answer held back 1.2 s
+         // # A fraction of a second counts: 1.5 s outwaits an answer held back 1.15 s
          $S3 = new S3('', $Fake->configure(['timeout' => 1.5]));
-         $Fake->delay('GetObject', 1.2);
+         $Fake->delay('GetObject', 1.15);
          $Sink = fopen('php://memory', 'r+');
          yield assert(
             assertion: $S3->read('a.txt', $Sink) === true && $S3->Failure === null,
-            description: 'a fractional timeout keeps its fraction (1.5 s outwaits an answer held back 1.2 s)'
+            description: 'a fractional timeout keeps its fraction (1.5 s outwaits an answer held back 1.15 s)'
          );
 
          // # The multipart pump waits the timeout for its parts
-         $S3 = new S3('', $Fake->configure(['timeout' => 1]));
+         // ! 16 MiB part transfers take ~100 ms locally (more under Xdebug/overlayfs):
+         //   use 0.45 s timeout with 0.90 s delay for >4x headroom above normal RTT.
+         $S3 = new S3('', $Fake->configure(['timeout' => 0.45]));
          $part = 16 * 1024 * 1024;
-         $Fake->delay('UploadPart', 2.5);
+         $Fake->delay('UploadPart', 0.90);
          $started = microtime(true);
          $written = $S3->write('big/slow-part.bin', source(str_repeat('p', $part + 5)));
          $took = microtime(true) - $started;
@@ -205,63 +207,64 @@ return new Test(
             assertion: $written === false
                && $S3->error === 'S3 multipart: socket timeout'
                && $S3->Failure?->kind === Kinds::Transport
-               && $took < 10.0,
-            description: 'a multipart write waits the timeout (1 s) for a part: a part answered 2.5 s later fails it as Transport'
+               && $took < 5.0,
+            description: 'a multipart write waits the timeout (0.45 s) for a part: a part answered 0.90 s later fails it as Transport'
          );
 
          // # A fraction of a second counts in the multipart pump too
          $S3 = new S3('', $Fake->configure(['timeout' => 1.5]));
-         $Fake->delay('UploadPart', 1.2);
+         $Fake->delay('UploadPart', 1.15);
          yield assert(
             assertion: $S3->write('big/fraction.bin', source(str_repeat('f', $part + 5))) === true
                && $S3->Failure === null,
-            description: 'the multipart pump keeps the fraction (1.5 s outwaits a part answered 1.2 s later)'
+            description: 'the multipart pump keeps the fraction (1.5 s outwaits a part answered 1.15 s later)'
          );
-         $S3 = new S3('', $Fake->configure(['timeout' => 1]));
+         $S3 = new S3('', $Fake->configure(['timeout' => 0.45]));
 
          // # The completion waits at least 120 s, whatever the timeout says
-         $Fake->delay('CompleteMultipartUpload', 2.5);
+         $Fake->delay('CompleteMultipartUpload', 0.75);
          $written = $S3->write('big/slow-join.bin', source(str_repeat('j', $part + 5)));
          yield assert(
             assertion: $written === true
                && $S3->Failure === null
                && $Fake->fetch('big/slow-join.bin') !== null,
-            description: 'a multipart write outwaits a completion answered 2.5 s later on a 1 s timeout'
+            description: 'a multipart write outwaits a completion answered 0.75 s later on a 0.45 s timeout'
          );
 
+         $S3 = new S3('', $Fake->configure(['timeout' => 0.15]));
          $id = $S3->Uploads->create('big/handle.bin');
          $ETag = $id === false ? false : $S3->Uploads->put('big/handle.bin', $id, 1, 'only part');
-         $Fake->delay('CompleteMultipartUpload', 2.5);
+         $Fake->delay('CompleteMultipartUpload', 0.35);
          $completed = $id !== false && $ETag !== false
             && $S3->Uploads->complete('big/handle.bin', $id, [1 => ['etag' => $ETag]]);
          yield assert(
             assertion: $completed === true
                && $S3->Failure === null
                && $Fake->fetch('big/handle.bin') === 'only part',
-            description: '$Uploads->complete() outwaits a completion answered 2.5 s later on a 1 s timeout'
+            description: '$Uploads->complete() outwaits a completion answered 0.35 s later on a 0.15 s timeout'
          );
 
          // # A server-side copy waits at least 120 s too: the store copies before it answers
-         $Fake->delay('CopyObject', 2.5);
+         $Fake->delay('CopyObject', 0.35);
          $copied = $S3->copy('a.txt', 'b.txt');
-         $Fake->delay('CopyObject', 2.5);
+         $Fake->delay('CopyObject', 0.35);
          $moved = $S3->move('b.txt', 'c.txt');
          yield assert(
             assertion: $copied === true
                && $moved === true
                && $Fake->fetch('b.txt') === null
                && $Fake->fetch('c.txt') === 'alpha',
-            description: 'copy() and move() outwait a copy answered 2.5 s later on a 1 s timeout'
+            description: 'copy() and move() outwait a copy answered 0.35 s later on a 0.15 s timeout'
          );
 
          // # The floor is the completion's alone: the request after it waits the timeout again
-         $Fake->delay('GetObject', 2.5);
+         $Fake->delay('GetObject', 0.45);
          $Sink = fopen('php://memory', 'r+');
          yield assert(
             assertion: $S3->read('a.txt', $Sink) === false
                && $S3->Failure?->kind === Kinds::Transport
                && array_count_values(array_column($Fake->log(), 'operation'))['CompleteMultipartUpload'] === 3,
-            description: 'after a completion, a read waits the timeout (1 s) again'
+            description: 'after a completion, a read waits the timeout (0.15 s) again'
          );
       }
       finally {

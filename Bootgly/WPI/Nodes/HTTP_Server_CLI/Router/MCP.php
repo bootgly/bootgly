@@ -23,6 +23,7 @@ use function count;
 use function crc32;
 use function defined;
 use function explode;
+use function function_exists;
 use function get_debug_type;
 use function get_object_vars;
 use function hash;
@@ -39,6 +40,7 @@ use function json_encode;
 use function json_last_error;
 use function max;
 use function min;
+use function posix_geteuid;
 use function preg_match;
 use function random_bytes;
 use function rtrim;
@@ -56,6 +58,7 @@ use InvalidArgumentException;
 use LogicException;
 use RuntimeException;
 
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Resources\Cache;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\API\RPC;
@@ -255,8 +258,9 @@ final class MCP
     * @param array<int,string> $origins Browser origins allowed to call, as
     *        `scheme://host[:port]` — never derived from the request `Host`.
     * @param null|Cache $Cache The session store; by default a 1 MiB
-    *        shared-memory segment of its own, derived from the project
-    *        directory (`shared` driver, prefix `mcp:`) — never the one
+    *        shared-memory segment of its own, derived from the project context
+    *        and effective UID (`shared` driver, prefix qualified via
+    *        `Context::qualify('mcp:')`) — never the one
     *        RateLimit or other caches use. Use a Redis-backed Cache when the
     *        workers span hosts.
     * @param int $TTL Seconds a session survives without a request, from 1 to
@@ -325,20 +329,27 @@ final class MCP
       $this->sessions = $sessions;
 
       // * Data
-      $scope = defined('BOOTGLY_WORKING_DIR')
-         ? (string) constant('BOOTGLY_WORKING_DIR')
-         : __DIR__;
+      $scope = Context::identify();
+      if ($scope === '') {
+         $scope = defined('BOOTGLY_WORKING_DIR')
+            ? (string) constant('BOOTGLY_WORKING_DIR')
+            : __DIR__;
+      }
+      $EUID = function_exists('posix_geteuid') === true
+         ? (string) posix_geteuid()
+         : '';
+      $prefix = Context::qualify('mcp:');
       if ($Cache === null) {
          // ! A segment of its own: a store filled by sessions never fills
          //   the default segment other caches (RateLimit…) share. Small on
          //   purpose: sweeping a full segment holds its lock for a time that
          //   grows with the square of its size (about 0.1 s at 1 MiB).
-         $segment = crc32("bootgly.mcp.sessions\0{$scope}") & 0x7fffffff;
+         $segment = crc32("bootgly.mcp.sessions\0{$scope}\0{$EUID}") & 0x7fffffff;
          $Cache = new Cache([
             'driver' => 'shared',
             'segment' => $segment > 0 ? $segment : 1,
             'size' => 1_048_576,
-            'prefix' => 'mcp:'
+            'prefix' => $prefix
          ]);
       }
       $this->Cache = $Cache;
@@ -349,12 +360,12 @@ final class MCP
       //   fills, so a full store can still be throttled across every worker,
       //   and one flooded store never holds back another store's sweep
       $Config = $Cache->Driver->Config;
-      $segment = crc32("bootgly.mcp.sweeps\0{$scope}\0{$Config->driver}\0{$Config->segment}\0{$Config->prefix}") & 0x7fffffff;
+      $segment = crc32("bootgly.mcp.sweeps\0{$scope}\0{$EUID}\0{$Config->driver}\0{$Config->segment}\0{$Config->prefix}") & 0x7fffffff;
       $this->Stamps = new Cache([
          'driver' => 'shared',
          'segment' => $segment > 0 ? $segment : 1,
          'size' => 65_536,
-         'prefix' => 'mcp:'
+         'prefix' => $prefix
       ]);
    }
 

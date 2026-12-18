@@ -31,7 +31,9 @@ use function stream_socket_enable_crypto;
 use function strlen;
 use function time;
 use Closure;
+use Socket;
 use Throwable;
+use WeakMap;
 
 use Bootgly\ACI\Events\Timer;
 use Bootgly\WPI\Endpoints\Servers\Disconnecting;
@@ -63,7 +65,8 @@ class Connection extends Packages
 
    // * Metadata
    public readonly int $id;
-   public bool $encrypted;
+   public private(set) int $listener = 0;
+   public bool $encrypted = false;
    public bool $handshaking = false;
    public int $handshakeTimer = 0;
    public int $status;
@@ -96,17 +99,35 @@ class Connection extends Packages
    private bool $gracefulOnClose = false;
    // Whether TLS crypto has already been detached on `$Socket` (`close_notify`).
    private bool $detached = false;
+   /**
+    * Pre-TLS borrowed `Socket` handles imported before `stream_socket_enable_crypto()`
+    * so `gauge()` / `examine()` can inspect `SO_MEMINFO['wmem_queued']` on active
+    * TLS/HTTP2 connections without detaching crypto (`WeakMap<self, array{0: Socket, 1: resource}>`:
+    * 0 properties on `Connection`, structurally immune to `spl_object_id()` reuse
+    * and partial-construction leaks; unset before `fclose()` in `close()`, `__destruct()`,
+    * and `wipe()`; H-HSC-37).
+    *
+    * @var null|WeakMap<self, array{0: Socket, 1: resource}>
+    */
+   private static null|WeakMap $RawSockets = null;
+   private static null|bool $canImport = null;
+   private static null|bool $canGauge = null;
+   private static null|bool $canLinger = null;
    // Cached private bridges (no public or protected API/property widening).
    /** @var null|Closure(): void */
    private static null|Closure $Evaluate = null;
    /** @var null|Closure(self): void */
    private static null|Closure $StampStart = null;
-   /** @var null|Closure(self, int): bool */
+   /** @var null|Closure(self, int, bool): int */
    private static null|Closure $InspectPackage = null;
    /** @var null|Closure(self, int, int, int): int */
    private static null|Closure $ReclaimProbe = null;
    /** @var null|Closure(self, int, int): int */
    private static null|Closure $LingerProbe = null;
+   /** @var null|Closure(self, array{0:int, 1:int, 2:int, 3:int, 4?:int}, int, int, int, int, bool): int */
+   private static null|Closure $DrainProbe = null;
+   /** @var null|Closure(self, int, int, int): int */
+   private static null|Closure $StallProbe = null;
    /** @var null|Closure(self): bool */
    private static null|Closure $Abortable = null;
    /** @var null|Closure(): void */
@@ -117,8 +138,16 @@ class Connection extends Packages
 
    /**
     * @param resource $Socket
+    * @param int $listener Index of the listening endpoint that accepted this connection (`0` = primary).
+    * @param null|bool $secure Whether this connection starts with a TLS handshake; `null` falls back to `isSet(Server::$context['ssl'])`.
     */
-   public function __construct (&$Socket, string $IP, int $port)
+   public function __construct (
+      &$Socket,
+      string $IP,
+      int $port,
+      int $listener = 0,
+      null|bool $secure = null
+   )
    {
       $this->Socket = $Socket;
       $this->ip = $IP;
@@ -132,8 +161,9 @@ class Connection extends Packages
 
       // * Metadata
       $this->id = (int) $Socket;
+      $this->listener = $listener;
       $this->encrypted = false;
-      $this->handshaking = isSet(Server::$context['ssl']);
+      $this->handshaking = $secure ?? isSet(Server::$context['ssl']);
       $this->handshakeTimer = 0;
       $this->status = $this->handshaking
          ? Connections::STATUS_CONNECTING
@@ -154,6 +184,22 @@ class Connection extends Packages
          //   before the first readiness-driven crypto step.
          stream_set_blocking($this->Socket, false);
          $this->arm();
+         // ! Import a borrowed `Socket` handle ONLY AFTER `$this->arm()` succeeds
+         //   so a partial-construction throw can never leave a dangling handle, and
+         //   bind it to this `Connection` + exact stream resource in a `WeakMap` so
+         //   `gauge()` can read `SO_MEMINFO['wmem_queued']` on active TLS/HTTP2
+         //   connections without detaching crypto or risking `spl_object_id()` reuse (H-HSC-37).
+         self::$canImport ??= function_exists('socket_import_stream');
+         if (self::$canImport) {
+            try {
+               $Raw = @socket_import_stream($this->Socket);
+               if ($Raw !== false) {
+                  self::$RawSockets ??= new WeakMap;
+                  self::$RawSockets[$this] = [$Raw, $this->Socket];
+               }
+            }
+            catch (Throwable) {}
+         }
       }
       else {
          $this->guard();
@@ -274,13 +320,15 @@ class Connection extends Packages
 
          // @ ALPN: hand the connection to the negotiated application
          //   protocol's installer (e.g. 'h2' → HTTP/2 decoder). Registered
-         //   by nodes via `Server::$Protocols`; TLS-only cost.
-         if (Server::$Protocols !== []) {
+         //   by nodes via `Server::$ListenerProtocols` (per listener) or
+         //   `Server::$Protocols` (server-wide); TLS-only cost.
+         $Protocols = Server::$ListenerProtocols[$this->listener] ?? Server::$Protocols;
+         if ($Protocols !== []) {
             $meta = stream_get_meta_data($this->Socket);
             $protocol = $meta['crypto']['alpn_protocol'] ?? '';
 
-            if ($protocol !== '' && isSet(Server::$Protocols[$protocol])) {
-               (Server::$Protocols[$protocol])($this);
+            if ($protocol !== '' && isSet($Protocols[$protocol])) {
+               ($Protocols[$protocol])($this);
             }
          }
 
@@ -356,6 +404,66 @@ class Connection extends Packages
       return true;
    }
    /**
+    * Sync inbound read progress (`READ_PROGRESS_QUANTUM`) and check any
+    * protocol-armed HTTP/1.1 header-read deadline via private `Packages` scope
+    * (keeps `Connection`'s protected property surface unchanged for subclasses).
+    *
+    * Closure returns:
+    *   `0` — no renewal and no header deadline expiry
+    *   `1` — `>= READ_PROGRESS_QUANTUM` inbound progress eligible to renew idle `$used`
+    *   `2` — protocol-armed header-read deadline reached
+    *
+    * @return Closure(self, int, bool): int
+    */
+   private static function scan (): Closure
+   {
+      return self::$InspectPackage ??= Closure::bind(
+         static function (Connection $Connection, int $now, bool $defaultIdle): int {
+            $renewed = 0;
+            if ($Connection->readBytes - $Connection->expiredReadBytes >= Packages::READ_PROGRESS_QUANTUM) {
+               $Connection->expiredReadBytes = $Connection->readBytes;
+               $Connection->expiredReads = $Connection->readCount;
+               $Connection->readAt = $now;
+               $Connection->readAtNS = (int) hrtime(true);
+
+               if (
+                  $defaultIdle
+                  && $Connection->carryDeadline === 0
+                  && $Connection->lingering === 0
+                  && $Connection->closeAfterDrain === false
+                  && $Connection->rejected === false
+                  && (
+                     $Connection->Decoder === null
+                     || ($Connection->Decoder === $Connection->ReclaimableDecoder && $Connection->reclaimIdle === false)
+                  )
+               ) {
+                  $renewed = 1;
+               }
+            }
+            else if ($Connection->Decoder === null && $Connection->expiredReads !== $Connection->readCount) {
+               $Connection->expiredReads = $Connection->readCount;
+               $Connection->readAt = $now;
+               $Connection->readAtNS = (int) hrtime(true);
+            }
+
+            if (
+               $Connection->carryDeadline !== 0
+               && $Connection->Decoder === null
+               && $Connection->lingering === 0
+               && $Connection->closeAfterDrain === false
+               && $now >= $Connection->carryDeadline
+            ) {
+               return 2;
+            }
+
+            return $renewed;
+         },
+         null,
+         Packages::class
+      );
+   }
+
+   /**
     * Run this connection's periodic check when it is due, sync read/write
     * activity between ticks, poll body-decoder deadlines, and enforce any
     * protocol-armed header-read deadline — called once a second by
@@ -370,40 +478,26 @@ class Connection extends Packages
          return;
       }
 
-      // @ Sync read activity and check protocol-armed HTTP/1.1 header-read
-      //   deadline via private Packages scope (keeps Connection's protected
-      //   property surface unchanged for subclasses).
-      self::$InspectPackage ??= Closure::bind(
-         static function (Packages $Connection, int $now): bool {
-            if ($Connection->readBytes - $Connection->expiredReadBytes >= Packages::READ_PROGRESS_QUANTUM) {
-               $Connection->expiredReadBytes = $Connection->readBytes;
-               $Connection->expiredReads = $Connection->readCount;
-               $Connection->readAt = $now;
-               $Connection->readAtNS = (int) hrtime(true);
-            }
-            else if ($Connection->Decoder === null && $Connection->expiredReads !== $Connection->readCount) {
-               $Connection->expiredReads = $Connection->readCount;
-               $Connection->readAt = $now;
-               $Connection->readAtNS = (int) hrtime(true);
-            }
+      // @ Sync read activity (`>= READ_PROGRESS_QUANTUM`) and check any
+      //   protocol-armed HTTP/1.1 header-read deadline.
+      $signal = (self::scan())($this, $now, $this->Watcher === null);
 
-            return $Connection->carryDeadline !== 0
-               && $Connection->Decoder === null
-               && $Connection->lingering === 0
-               && $Connection->closeAfterDrain === false
-               && $now >= $Connection->carryDeadline;
-         },
-         null,
-         Packages::class
-      );
-      $headerExpired = (self::$InspectPackage)($this, $now);
-
-      // ? Poll stateful body-decoder expiration on silent peers (e.g. chunked
-      //   body / trailer deadlines when the peer stops sending bytes).
+      // ? Poll stateful body-decoder expiration on silent peers (chunked
+      //   body/trailer and Content-Length/multipart body deadlines when the
+      //   peer stops sending bytes). Decoders that emit their own rejection
+      //   (e.g. HTTP 408 via `reject()`) linger/drain cleanly; legacy decoders
+      //   that return true without rejecting fall back to `$this->close()`.
       if ($this->Decoder !== null) {
          $expire = [$this->Decoder, 'expire'];
-         if (is_callable($expire) && $expire()) {
-            $this->close();
+         if (is_callable($expire) && $expire($this)) {
+            if (
+               $this->rejected === false
+               && $this->lingering === 0
+               && $this->closeAfterDrain === false
+               && $this->status <= Connections::STATUS_ESTABLISHED
+            ) {
+               $this->close();
+            }
 
             return;
          }
@@ -412,10 +506,21 @@ class Connection extends Packages
       // ? Protocol-armed header-read deadline (HTTP/1.1 slow-header / CRLF
       //   drips): enforced even when `connectionIdleTimeout === 0`, while
       //   never firing on raw TCP, custom decoders, or draining/lingering closes.
-      if ($headerExpired) {
+      if ($signal === 2) {
          $this->close();
 
          return;
+      }
+
+      // @ TCP-91: renew idle `$used` (and slide `$due`) on `>= 4 KiB` inbound
+      //   progress for raw TCP and active HTTP/1.1 body uploads, never on
+      //   incomplete HTTP/1.1 headers (`carryDeadline !== 0`), discard decoders,
+      //   or idle HTTP/2 connections.
+      if ($signal === 1) {
+         $this->used = $now;
+         if ($this->due !== 0 && $this->cadence > 0) {
+            $this->due = $now + $this->cadence;
+         }
       }
 
       // ? Unsupervised connection (`connectionIdleTimeout === 0`): still sync
@@ -427,6 +532,18 @@ class Connection extends Packages
          }
 
          return;
+      }
+
+      // @ Slide `$due` forward when protocol-level activity (e.g. HTTP/2 DATA
+      //   quantum) refreshed `$this->used` between sweeps so idle expiry stays
+      //   exact 1× (`TCP-92`) without premature reaping.
+      if (
+         $this->Watcher === null
+         && $this->cadence > 0
+         && $this->expiredWrites === $this->writes
+         && $this->used + $this->cadence > $this->due
+      ) {
+         $this->due = $this->used + $this->cadence;
       }
 
       if ($now < $this->due) {
@@ -461,9 +578,18 @@ class Connection extends Packages
          // ! Re-armed from the clock once the check ran, as a timer would be:
          //   the sweep read `$now` once, and the wall second may have moved
          //   on since — earlier checks of the walk, or this one, took time.
-         //   A check that stopped itself (closed, `watch(0)`) stays stopped
+         //   A check that stopped itself (closed, `watch(0)`) stays stopped.
+         //   For default idle supervision, honor `$used + $cadence` when ahead
+         //   of `$clock` so a spared socket never drifts to 2× `cadence`.
          if ($this->due !== 0) {
-            $this->due = time() + $this->cadence;
+            $clock = time();
+            if ($this->Watcher === null) {
+               $next = $this->used + $this->cadence;
+               $this->due = $next > $clock ? $next : $clock + $this->cadence;
+            }
+            else {
+               $this->due = $clock + $this->cadence;
+            }
          }
       }
    }
@@ -483,17 +609,20 @@ class Connection extends Packages
       // ! Per-instance snapshot (was a per-method `static` shared by every
       //   Connection in the worker — one busy connection masked the
       //   idleness of all others).
-      // @ Activity since the previous tick: a completed write, or pending
+      // @ Activity since the previous tick: a completed write, >= 4 KiB
+      //   inbound upload progress (`READ_PROGRESS_QUANTUM`), or pending
       //   work still owned by this transport — a deferred exchange parked on
-      //   the reactor writes nothing until it settles. Either renews the
-      //   lease; neither is permanent: once the owner detaches and the reply
-      //   is flushed, the following silent ticks reap it like any idle peer.
-      if ($this->expiredWrites !== $this->writes || Ownership::check($this)) {
+      //   the reactor writes nothing until it settles. Any of these renews the
+      //   lease; none is permanent: once the owner detaches or progress stops,
+      //   the following silent ticks reap it like any idle peer.
+      $now = time();
+      $progressed = (self::scan())($this, $now, $this->Watcher === null) === 1;
+      if ($this->expiredWrites !== $this->writes || $progressed || Ownership::check($this)) {
          $this->expiredWrites = $this->writes;
-         $this->used = time();
+         $this->used = $now;
       }
 
-      if ((time() - $this->used) >= $timeout) {
+      if (($now - $this->used) >= $timeout) {
          return $this->close();
       }
 
@@ -574,17 +703,27 @@ class Connection extends Packages
    private static function gauge (self $Connection, bool $detachTLS = false, mixed $Socket = null): int
    {
       $Stream = $Socket ?? $Connection->Socket;
-      if (
-         is_resource($Stream) === false
-         || defined('SOL_SOCKET') === false
-         || defined('SO_MEMINFO') === false
-         || function_exists('socket_import_stream') === false
-         || function_exists('socket_get_option') === false
-      ) {
+      self::$canGauge ??= defined('SOL_SOCKET')
+         && defined('SO_MEMINFO')
+         && function_exists('socket_import_stream')
+         && function_exists('socket_get_option');
+      if (is_resource($Stream) === false || self::$canGauge === false) {
          return -1;
       }
       if ($detachTLS) {
          $Connection->detach($Stream);
+      }
+      if (self::$RawSockets !== null && isSet(self::$RawSockets[$Connection])) {
+         $entry = self::$RawSockets[$Connection];
+         if ($entry[1] === $Stream) {
+            try {
+               $info = @socket_get_option($entry[0], SOL_SOCKET, SO_MEMINFO);
+               if (is_array($info) && isSet($info['wmem_queued'])) {
+                  return (int) $info['wmem_queued'];
+               }
+            }
+            catch (Throwable) {}
+         }
       }
       try {
          $Raw = @socket_import_stream($Stream);
@@ -807,6 +946,7 @@ class Connection extends Packages
       $graceful = $this->gracefulOnClose;
       $this->resetOnClose = false;
       $this->gracefulOnClose = false;
+      $clearedRaw = false;
       if (is_resource($Socket)) {
          // ? Centralized orphan guard (H-HSC-32): any unspared close of a socket
          //   that pushed `>= 4 KiB` or owed deferred/gathered output inspects
@@ -822,18 +962,29 @@ class Connection extends Packages
                : $hadPending;
          }
 
-         if (
-            $reset
-            && function_exists('socket_import_stream')
-            && function_exists('socket_set_option')
-            && defined('SOL_SOCKET')
-            && defined('SO_LINGER')
-         ) {
+         if ($reset) {
+            self::$canLinger ??= function_exists('socket_import_stream')
+               && function_exists('socket_set_option')
+               && defined('SOL_SOCKET')
+               && defined('SO_LINGER');
+         }
+         if ($reset && self::$canLinger) {
             try {
                // ? Active TLS streams reject `socket_import_stream()` until the
-               //   crypto wrapper is detached (`stream_socket_enable_crypto(false)`).
+               //   crypto wrapper is detached (`stream_socket_enable_crypto(false)`),
+               //   unless a pre-TLS borrowed handle is held in `$RawSockets`.
                $this->detach($Socket);
-               $Raw = @socket_import_stream($Socket);
+               $entry = (self::$RawSockets !== null && isSet(self::$RawSockets[$this]))
+                  ? self::$RawSockets[$this]
+                  : null;
+               if (self::$RawSockets !== null) {
+                  unset(self::$RawSockets[$this]);
+                  $clearedRaw = true;
+               }
+               $Raw = ($entry !== null && $entry[1] === $Socket)
+                  ? $entry[0]
+                  : @socket_import_stream($Socket);
+               unset($entry);
                if ($Raw !== false) {
                   @socket_set_option($Raw, SOL_SOCKET, SO_LINGER, ['l_onoff' => 1, 'l_linger' => 0]);
                   unset($Raw);
@@ -843,6 +994,9 @@ class Connection extends Packages
                // Best-effort abortive reset; fclose() still tears down the descriptor.
             }
          }
+      }
+      if ($clearedRaw === false && self::$RawSockets !== null) {
+         unset(self::$RawSockets[$this]);
       }
 
       try {
@@ -1057,6 +1211,200 @@ class Connection extends Packages
    }
 
    /**
+    * Build the kernel `SO_SNDBUF` slow-read probe for `Connections::$Draining`
+    * (H-HSC-37): returns `0` when drained/unavailable (pop without closing),
+    * `1` when baselined, actively draining (`>= WRITE_PROGRESS_QUANTUM` true
+    * peer-drained bytes), or still inside grace, and `2` when confirmed stalled
+    * past grace/stallSeconds (evict abortively via `sever()`).
+    *
+    * `$meta` is the 5-tuple `[since, sinceNS, queued, writtenTotal, deadlineNS]`
+    * owned by `Connections::$drainingMeta[$id]` so `Packages` adds zero
+    * per-connection drain-probe metadata bytes.
+    *
+    * @return Closure(self, array{0:int, 1:int, 2:int, 3:int, 4?:int}, int, int, int, int, bool): int
+    */
+   /** @phpstan-ignore method.unused (invoked via Closure::bind from Connections) */
+   private static function examine (): Closure
+   {
+      if (self::$DrainProbe !== null) {
+         return self::$DrainProbe;
+      }
+
+      $Gauge = static fn (self $Connection): int => self::gauge($Connection, false);
+
+      return self::$DrainProbe = Closure::bind(
+         /**
+          * @param array{0:int, 1:int, 2:int, 3:int, 4?:int} $meta
+          */
+         static function (
+            Connection $Candidate,
+            array &$meta,
+            int $now,
+            int $nowNS,
+            int $stallSeconds,
+            int $graceNS,
+            bool $retrack = false
+         ) use ($Gauge): int {
+            if ($Candidate->pendingBuffer !== '') {
+               $Candidate->drainingAt = $Candidate->writtenTotal;
+
+               return 0;
+            }
+            if (
+               $Candidate->status > Connections::STATUS_ESTABLISHED
+               || $Candidate->lingering > 0
+            ) {
+               $Candidate->drainingAt = $Candidate->writtenTotal + Packages::KERNEL_WRITE_TRACK;
+
+               return 0;
+            }
+
+            $queued = $Gauge($Candidate);
+            if ($queued < Packages::LARGE_WRITE_THRESHOLD) {
+               $Candidate->drainingAt = $Candidate->writtenTotal + (
+                  $retrack ? Packages::KERNEL_WRITE_RETRACK : Packages::KERNEL_WRITE_TRACK
+               );
+
+               return 0;
+            }
+
+            // @ First observation: atomically baseline all snapshot fields so
+            //   inline and 1 s sweep modes share a consistent window. When a
+            //   stall epoch was carried from `$Writing` with `< 16 KiB` progress
+            //   (`$meta[0] > 0`), preserve `$meta[0..1]`/`$meta[3..4]` (SEC-R8-3).
+            $written = $Candidate->writtenTotal;
+            $carriedFresh = false;
+            if ($meta[2] < 0) {
+               if ($meta[0] > 0 && ($written - $meta[3]) < Packages::WRITE_PROGRESS_QUANTUM) {
+                  $meta[2] = $queued;
+                  $carriedFresh = true;
+               }
+               else {
+                  $meta[0] = $now;
+                  $meta[1] = $nowNS;
+                  $meta[2] = $queued;
+                  $meta[3] = $written;
+                  $meta[4] = 0;
+
+                  return 1;
+               }
+            }
+            else {
+               // @ True peer-drained bytes: bytes previously queued plus newly
+               //   written bytes minus bytes still queued. Tiny keep-alive writes
+               //   with zero peer reads yield `drained <= 0` and never reset the
+               //   stall clock, while active keep-alive streams draining >= 16 KiB
+               //   refresh cleanly even when writing back-to-back large responses.
+               $drained = ($meta[2] + ($written - $meta[3])) - $queued;
+               if ($drained >= Packages::WRITE_PROGRESS_QUANTUM) {
+                  $meta[0] = $now;
+                  $meta[1] = $nowNS;
+                  $meta[2] = $queued;
+                  $meta[3] = $written;
+                  $meta[4] = 0;
+
+                  return 1;
+               }
+            }
+
+            // ? Carried `maxWriteWallTime` deadline already elapsed while pinned.
+            if (($meta[4] ?? 0) > 0 && $nowNS >= $meta[4]) {
+               $Candidate->drainingAt = $written + Packages::KERNEL_WRITE_TRACK;
+
+               return 2;
+            }
+
+            // ? Inline high-water / overflow probe mode (`$stallSeconds === 0`):
+            //   always requires a positive grace window (`$graceNS > 0`) after
+            //   baselining so active fast downloads are never RST-truncated.
+            //   On a first kernel-queue observation carrying userspace
+            //   `$pendingSinceNS` (`$carriedFresh`), only evict immediately once
+            //   the 2 s slow-read floor (`RECLAIM_MIN_AGE`) has elapsed; otherwise
+            //   arm a fresh kernel-drain grace window from `$nowNS` (`CC-R9-1`).
+            if ($stallSeconds === 0) {
+               if ($carriedFresh) {
+                  if ($graceNS > 0 && $meta[1] > 0 && ($nowNS - $meta[1]) >= 2_000_000_000) {
+                     $Candidate->drainingAt = $written + Packages::KERNEL_WRITE_TRACK;
+
+                     return 2;
+                  }
+                  $meta[1] = $nowNS;
+
+                  return 1;
+               }
+               if ($graceNS > 0 && $meta[1] > 0 && ($nowNS - $meta[1]) >= $graceNS) {
+                  $Candidate->drainingAt = $written + Packages::KERNEL_WRITE_TRACK;
+
+                  return 2;
+               }
+
+               return 1;
+            }
+
+            // ? 1 s supervision sweep mode (`$stallSeconds > 0`) with monotonic
+            //   sub-second tie-breaker matching `stall()` / `probe()`.
+            $age = $now - $meta[0];
+            if (
+               $age > $stallSeconds
+               || (
+                  $age === $stallSeconds
+                  && ($meta[1] === 0 || ($nowNS - $meta[1]) >= $stallSeconds * 1_000_000_000)
+               )
+            ) {
+               $Candidate->drainingAt = $written + Packages::KERNEL_WRITE_TRACK;
+
+               return 2;
+            }
+
+            return 1;
+         },
+         null,
+         Packages::class
+      );
+   }
+   /**
+    * Build the deferred-writer stall classifier for `Connections::$Writing`
+    * (H-HSC-37): returns `-1` when closed/untracked (safe to remove from
+    * `$Writing`), `0` when live and active or mid-`drain()` (`$pendingSince > 0`
+    * while `$pendingBuffer` is temporarily empty), and `1` when stalled for at
+    * least `$minAge` seconds without `WRITE_PROGRESS_QUANTUM` progress.
+    *
+    * @return Closure(self, int, int, int): int
+    */
+   /** @phpstan-ignore method.unused (invoked via Closure::bind from Connections) */
+   private static function stall (): Closure
+   {
+      return self::$StallProbe ??= Closure::bind(
+         static function (Connection $Candidate, int $now, int $nowNS, int $minAge): int {
+            if (
+               $Candidate->status > Connections::STATUS_ESTABLISHED
+               || ($Candidate->pendingBuffer === '' && $Candidate->pendingSince === 0)
+            ) {
+               return -1;
+            }
+            if ($Candidate->pendingBuffer === '' || $Candidate->pendingSince <= 0) {
+               return 0;
+            }
+
+            $age = $now - $Candidate->pendingSince;
+
+            return (
+               $age > $minAge
+               || (
+                  $age === $minAge
+                  && (
+                     $Candidate->pendingSinceNS === 0
+                     || ($nowNS - $Candidate->pendingSinceNS) >= $minAge * 1_000_000_000
+                  )
+               )
+            ) ? 1 : 0;
+         },
+         null,
+         Packages::class
+      );
+   }
+
+   /**
     * Build the private orphan-risk predicate (H-HSC-32): returns `true` when
     * the connection has written `>= 4 KiB` cumulatively (including gathered
     * bytes about to flush in `release()`) or still owes deferred output.
@@ -1080,6 +1428,7 @@ class Connection extends Packages
    /** @phpstan-ignore method.unused (invoked via Closure::bind from Connections) */
    private static function wipe (): void
    {
+      self::$RawSockets = null;
       self::$Wipe ??= Closure::bind(
          static function (): void {
             Packages::$lingerTimeouts = 0;
@@ -1094,6 +1443,9 @@ class Connection extends Packages
 
    public function __destruct ()
    {
+      if (self::$RawSockets !== null) {
+         unset(self::$RawSockets[$this]);
+      }
       // @ Fallback for construction/test paths that let the object die
       //   without an explicit close transition.
       $this->release();

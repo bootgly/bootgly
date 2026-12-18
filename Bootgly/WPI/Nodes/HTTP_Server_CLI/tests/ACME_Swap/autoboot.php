@@ -54,6 +54,9 @@ return new Suite(
       //   (port 8078, unprivileged) forks the persistent helper.
       $HTTP_Server_CLI = new HTTP_Server_CLI(Mode: Modes::Test);
       try {
+         // ! Start with a clean challenge charter table so any stale charter
+         //   from an earlier suite in the same worker cannot make save() ambiguous.
+         Challenges::configure(null);
          $HTTP_Server_CLI->configure(new HTTP_Server_CLI\Configs(
             host: '0.0.0.0',
             port: 8099,

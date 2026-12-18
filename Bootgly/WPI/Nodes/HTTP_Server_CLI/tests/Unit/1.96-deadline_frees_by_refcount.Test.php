@@ -9,6 +9,7 @@
  */
 
 
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
@@ -27,15 +28,11 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Timeout;
 return new Test(
    description: 'Response\Deadline: a settled generation frees its token by refcounting and leaves no expiry armed',
    test: new Assertions(Case: function (): Generator {
-      // ! A reactor with no loop: only its timer table is read
+      // ! A reactor with no loop: only its timer engine is read
       $Event = new ReflectionClass(Select::class)->newInstanceWithoutConstructor();
-      (function (): void {
-         $this->MonotonicTimers = [];
-         $this->Timers = [];
-         $this->timer = 0;
-         $this->Repeaters = [];
-      })->call($Event);
-      $count = static fn (): int => count((fn (): array => $this->MonotonicTimers)->call($Event));
+      $Timers = new Timers;
+      new ReflectionProperty(Select::class, 'Timers')->setValue($Event, $Timers);
+      $count = static fn (): int => count((fn (): array => $this->MonotonicTimers)->call($Timers));
       $Fiber = new Fiber(static function (): void {
          Fiber::suspend(1);
       });

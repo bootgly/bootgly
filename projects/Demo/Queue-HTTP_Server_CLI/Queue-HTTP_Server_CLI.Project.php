@@ -63,7 +63,7 @@ return new Project(
             $Output->render('@.;@#green:✓ Queue demo server started@;@.;');
             $HTTP_Server_CLI->advertise();
             $Output->render("  @#Black:Enqueue:@; curl http://127.0.0.1:{$port}/email/alice@example.com@.;");
-            $Output->render('  @#Black:Process:@; bootgly queue run   (then tail storage/queue-demo.log)@..;');
+            $Output->render('  @#Black:Process:@; bootgly project Demo/Queue-HTTP_Server_CLI queue run emails   (then tail projects/Demo/Queue-HTTP_Server_CLI/storage/queue-demo.log)@..;');
          })
          ->on(Events::ServerStopped, function ($HTTP_Server_CLI) {
             CLI->Terminal->Output->render('@.;@#yellow:■ Queue demo server stopped@;@.;');

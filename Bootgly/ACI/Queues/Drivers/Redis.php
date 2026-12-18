@@ -23,10 +23,12 @@ use function fclose;
 use function fmod;
 use function fread;
 use function fwrite;
+use function hash;
 use function is_array;
 use function is_int;
 use function is_resource;
 use function is_string;
+use function preg_match;
 use function random_bytes;
 use function serialize;
 use function socket_import_stream;
@@ -54,26 +56,170 @@ use Bootgly\ACI\Queues\Job;
  * ABI\Data\RESP codec — zero dependencies. When ext-redis is loaded it is used
  * as a faster C-path transport behind the same command() interface.
  *
- * Each queue is two sorted sets and a list: `queue:<q>` (ready, score =
- * availability ts), `queue:<q>:reserved` (in-flight, score = visibility
- * deadline) and `queue:<q>:failed` (dead-letter). A job is claimed by `ZREM`
- * from the ready set — only the worker whose `ZREM` removes it wins, so
- * competing workers never claim the same job. Delay/backoff is just a future
- * score; the reaper re-readies reserved members whose deadline has passed.
+ * Each queue uses atomic Lua scripts (`EVAL`) over five keys scoped by
+ * `Config::$prefix` (`<project>:` by default when a project is mounted):
+ * - `<prefix>queue:<q>` (ZSET, score = availability ts, member = `<20-digit-seq>:<id>` for strict same-second FIFO)
+ * - `<prefix>queue:<q>:reserved` (ZSET, score = visibility deadline, member = `<20-digit-seq>:<id>` claim token)
+ * - `<prefix>queue:<q>:payloads` (HASH, field = `<20-digit-seq>:<id>` claim token, value = serialized `Job`)
+ * - `<prefix>queue:<q>:seq` (monotonic sequence counter)
+ * - `<prefix>queue:<q>:failed` (LIST, dead-letter and quarantined corrupt payloads)
+ *
+ * Every state transition (`enqueue`, `reserve`, `complete`, `release`, `bury`,
+ * `recover`) runs atomically inside one Lua script keyed by unique per-claim
+ * `<seq>:<id>` token — zero crash windows between list/set moves, no stale-worker
+ * claim theft, and no payload-byte reservation matching.
  *
  * Blocking by design: drive it from the `queue run` worker process, not the
  * async HTTP loop.
  */
 class Redis extends Driver
 {
+   /**
+    * Atomic enqueue: increment monotonic sequence, store payload under `<seq>:<id>`, add token to ready ZSET.
+    * KEYS: [ready, payloads, seq] · ARGV: [available, id, payload]
+    */
+   private const string LUA_ENQUEUE = <<<'LUA'
+local seq = redis.call('INCR', KEYS[3])
+local token = string.format('%020.0f:%s', seq, ARGV[2])
+redis.call('HSET', KEYS[2], token, ARGV[3])
+redis.call('ZADD', KEYS[1], tonumber(ARGV[1]), token)
+return 1
+LUA;
+
+   /**
+    * Atomic reserve: pop earliest due member from ready ZSET, move to reserved ZSET, return `{member, payload, legacy}` (or `{}` when idle).
+    * KEYS: [ready, reserved, payloads] · ARGV: [now, deadline]
+    */
+   private const string LUA_RESERVE = <<<'LUA'
+local items = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, 1)
+if #items == 0 then
+   return {}
+end
+local member = items[1]
+redis.call('ZREM', KEYS[1], member)
+local id = string.match(member, '^%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d:(.+)$')
+if id then
+   local payload = redis.call('HGET', KEYS[3], member) or ''
+   redis.call('ZADD', KEYS[2], tonumber(ARGV[2]), member)
+   return {member, payload, 0}
+end
+redis.call('ZADD', KEYS[2], tonumber(ARGV[2]), member)
+return {member, member, 1}
+LUA;
+
+   /**
+    * Atomic migrate: upgrade a valid legacy raw-payload reserved member into a `<seq>:<id>` token in reserved+payloads.
+    * KEYS: [reserved, payloads, seq] · ARGV: [rawMember, id, deadline, payload]
+    */
+   private const string LUA_MIGRATE = <<<'LUA'
+if redis.call('ZREM', KEYS[1], ARGV[1]) == 0 then
+   return ''
+end
+local seq = redis.call('INCR', KEYS[3])
+local token = string.format('%020.0f:%s', seq, ARGV[2])
+redis.call('HSET', KEYS[2], token, ARGV[4])
+redis.call('ZADD', KEYS[1], tonumber(ARGV[3]), token)
+return token
+LUA;
+
+   /**
+    * Atomic complete: remove claim token from reserved ZSET and delete its payload only if the claim was held.
+    * KEYS: [reserved, payloads] · ARGV: [token]
+    */
+   private const string LUA_COMPLETE = <<<'LUA'
+if redis.call('ZREM', KEYS[1], ARGV[1]) == 1 then
+   redis.call('HDEL', KEYS[2], ARGV[1])
+   return 1
+end
+return 0
+LUA;
+
+   /**
+    * Atomic release: verify claim token in reserved ZSET, rotate payload to a fresh monotonic `<seq>:<id>` in ready ZSET.
+    * KEYS: [ready, reserved, payloads, seq] · ARGV: [token, id, available, payload]
+    */
+   private const string LUA_RELEASE = <<<'LUA'
+if redis.call('ZREM', KEYS[2], ARGV[1]) == 0 then
+   return 0
+end
+redis.call('HDEL', KEYS[3], ARGV[1])
+local seq = redis.call('INCR', KEYS[4])
+local nextToken = string.format('%020.0f:%s', seq, ARGV[2])
+redis.call('HSET', KEYS[3], nextToken, ARGV[4])
+redis.call('ZADD', KEYS[1], tonumber(ARGV[3]), nextToken)
+return 1
+LUA;
+
+   /**
+    * Atomic bury: verify claim token in reserved ZSET, remove it from reserved+payloads, and append payload to failed list.
+    * KEYS: [reserved, payloads, failed] · ARGV: [token, payload]
+    */
+   private const string LUA_BURY = <<<'LUA'
+if redis.call('ZREM', KEYS[1], ARGV[1]) == 0 then
+   return 0
+end
+redis.call('HDEL', KEYS[2], ARGV[1])
+redis.call('RPUSH', KEYS[3], ARGV[2])
+return 1
+LUA;
+
+   /**
+    * Atomic quarantine: remove a corrupt reserved record from reserved+payloads and push raw bytes to failed list.
+    * KEYS: [reserved, payloads, failed] · ARGV: [token, payload]
+    */
+   private const string LUA_QUARANTINE = <<<'LUA'
+if redis.call('ZREM', KEYS[1], ARGV[1]) == 1 then
+   redis.call('HDEL', KEYS[2], ARGV[1])
+   redis.call('RPUSH', KEYS[3], ARGV[2])
+   return 1
+end
+return 0
+LUA;
+
+   /**
+    * Atomic recover: rotate expired claims from reserved ZSET back to ready ZSET under fresh `<seq>:<id>` tokens (preserving legacy serialized jobs and quarantining orphaned tokens).
+    * KEYS: [ready, reserved, payloads, seq, failed] · ARGV: [now]
+    */
+   private const string LUA_RECOVER = <<<'LUA'
+local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[1])
+local recovered = 0
+for _, member in ipairs(expired) do
+   if redis.call('ZREM', KEYS[2], member) == 1 then
+      local payload = redis.call('HGET', KEYS[3], member)
+      if payload then
+         redis.call('HDEL', KEYS[3], member)
+         local id = string.match(member, '^%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d:(.+)$') or member
+         local seq = redis.call('INCR', KEYS[4])
+         local nextToken = string.format('%020.0f:%s', seq, id)
+         redis.call('HSET', KEYS[3], nextToken, payload)
+         redis.call('ZADD', KEYS[1], tonumber(ARGV[1]), nextToken)
+         recovered = recovered + 1
+      elseif string.match(member, '^O:%d+:"') then
+         redis.call('ZADD', KEYS[1], tonumber(ARGV[1]), member)
+         recovered = recovered + 1
+      else
+         redis.call('RPUSH', KEYS[5], member)
+      end
+   end
+end
+return recovered
+LUA;
+
+
    // * Metadata
-   private bool $ext;
+   private bool $ext = false;
    private bool $connected = false;
    private RedisClient $Client;
    /** @var resource|null */
    private $Socket = null;
    private Encoder $Encoder;
    private Decoder $Decoder;
+   /**
+    * Active claim tokens held by this driver instance, keyed by queue name and job id.
+    *
+    * @var array<string,array<string,string>>
+    */
+   private array $claims = [];
 
    /**
     * Current Unix timestamp, in whole seconds, from the Config Clock.
@@ -84,7 +230,7 @@ class Redis extends Driver
 
 
    /**
-    * Add the job to the ready set scored by its availability timestamp.
+    * Atomically store the job payload and add a monotonic `<seq>:<id>` entry to the ready set.
     *
     * @param string $queue Target queue name.
     * @param Job $Job Job to enqueue.
@@ -96,71 +242,136 @@ class Redis extends Driver
          $Job->postpone($this->now);
       }
 
-      $this->command(['ZADD', $this->key($queue), $Job->available, serialize($Job)]);
+      $result = $this->command([
+         'EVAL',
+         self::LUA_ENQUEUE,
+         3,
+         $this->key($queue),
+         $this->key($queue, 'payloads'),
+         $this->key($queue, 'seq'),
+         $Job->available,
+         $Job->id,
+         serialize($Job),
+      ]);
 
       // :
-      return true;
+      return $result === 1;
    }
 
    /**
-    * Claim the earliest due job by removing it from the ready set (atomic via ZREM).
+    * Atomically claim the earliest due job from the ready set into reserved (keyed by claim token).
+    *
+    * Legacy raw-payload entries are validated and migrated into `<seq>:<id>` claim tokens.
+    * Corrupt or undecodable payloads are atomically quarantined into `<key>:failed`
+    * and reported via `RuntimeException` instead of cycling `ready` ↔ `reserved`.
     *
     * @param string $queue Queue to claim from.
     */
    public function reserve (string $queue): null|Job
    {
       $now = $this->now;
-      $ready = $this->key($queue);
+      $deadline = $now + $this->Config->visibility;
 
-      // @ Up to N earliest due candidates; the ZREM winner owns the job
-      $candidates = $this->command(['ZRANGEBYSCORE', $ready, '-inf', $now, 'LIMIT', 0, 16]);
-      // ?
-      if (is_array($candidates) === false) {
+      $claimed = $this->command([
+         'EVAL',
+         self::LUA_RESERVE,
+         3,
+         $this->key($queue),
+         $this->key($queue, 'reserved'),
+         $this->key($queue, 'payloads'),
+         $now,
+         $deadline,
+      ]);
+
+      // ? Idle queue
+      if (is_array($claimed) === false || count($claimed) < 2) {
          return null;
       }
 
-      foreach ($candidates as $payload) {
-         if (is_string($payload) === false) {
-            continue;
+      $member = is_string($claimed[0] ?? null) ? $claimed[0] : '';
+      $payload = is_string($claimed[1] ?? null) ? $claimed[1] : '';
+      $flag = $claimed[2] ?? 0;
+      $legacy = $flag === 1 || $flag === '1';
+
+      // ?: Legacy raw serialized Job member in ready — validate and migrate atomically
+      if ($legacy === true) {
+         $Job = $payload !== '' ? $this->load($payload) : null;
+         if ($Job === null || $Job->id === '') {
+            $this->quarantine($queue, $member, $payload);
+            $label = self::describe($member);
+
+            throw new RuntimeException("Corrupt job record {$label} quarantined on queue {$queue}.");
          }
 
-         // ? Lost the race — another worker already removed it
-         if ($this->command(['ZREM', $ready, $payload]) !== 1) {
-            continue;
+         $token = $this->command([
+            'EVAL',
+            self::LUA_MIGRATE,
+            3,
+            $this->key($queue, 'reserved'),
+            $this->key($queue, 'payloads'),
+            $this->key($queue, 'seq'),
+            $member,
+            $Job->id,
+            $deadline,
+            $payload,
+         ]);
+         if (is_string($token) === false || $token === '') {
+            return null;
          }
 
-         // @ Won the claim — mark it in-flight with a visibility deadline
-         $this->command(['ZADD', $this->key($queue, 'reserved'), $now + $this->Config->visibility, $payload]);
+         $this->claims[$queue][$Job->id] = $token;
 
-         $Job = $this->load($payload);
-         if ($Job === null) {
-            continue;
-         }
-
-         // :
          return $Job;
       }
 
+      $expectedId = substr($member, 21);
+      $Job = $payload !== '' ? $this->load($payload) : null;
+      // ? Corrupt, missing or mismatched payload — quarantine atomically and throw
+      if ($Job === null || $Job->id === '' || $Job->id !== $expectedId) {
+         $this->quarantine($queue, $member, $payload);
+         $label = self::describe($member);
+
+         throw new RuntimeException("Corrupt job record {$label} quarantined on queue {$queue}.");
+      }
+
+      $this->claims[$queue][$Job->id] = $member;
+
       // :
-      return null;
+      return $Job;
    }
 
    /**
-    * Remove the job from the reserved set.
+    * Atomically acknowledge a reserved job by its claim token (returns false when not held).
     *
     * @param string $queue Queue the job belongs to.
     * @param Job $Job Reserved job to acknowledge.
     */
    public function complete (string $queue, Job $Job): bool
    {
-      $this->command(['ZREM', $this->key($queue, 'reserved'), serialize($Job)]);
+      $token = $this->claims[$queue][$Job->id] ?? null;
+      if ($token === null) {
+         return false;
+      }
+
+      $removed = $this->command([
+         'EVAL',
+         self::LUA_COMPLETE,
+         2,
+         $this->key($queue, 'reserved'),
+         $this->key($queue, 'payloads'),
+         $token,
+      ]);
+
+      unset($this->claims[$queue][$Job->id]);
 
       // :
-      return true;
+      return $removed === 1;
    }
 
    /**
-    * Move the job back to the ready set with a later availability and one more attempt.
+    * Atomically requeue a reserved job back to ready with a later availability and one more attempt.
+    *
+    * Returns false (without mutating `$Job`) if the claim token is no longer in `reserved`.
     *
     * @param string $queue Queue the job belongs to.
     * @param Job $Job Reserved job to requeue.
@@ -168,68 +379,95 @@ class Redis extends Driver
     */
    public function release (string $queue, Job $Job, int $delay = 0): bool
    {
-      // ! Remove the in-flight entry by its original bytes before mutating
-      $this->command(['ZREM', $this->key($queue, 'reserved'), serialize($Job)]);
+      $token = $this->claims[$queue][$Job->id] ?? null;
+      if ($token === null) {
+         return false;
+      }
+
+      // ! Build an updated copy first so a missed reservation or error never mutates $Job in memory
+      $Updated = clone $Job;
+      $Updated->attempt();
+      $Updated->postpone($this->now + $delay);
+
+      $released = $this->command([
+         'EVAL',
+         self::LUA_RELEASE,
+         4,
+         $this->key($queue),
+         $this->key($queue, 'reserved'),
+         $this->key($queue, 'payloads'),
+         $this->key($queue, 'seq'),
+         $token,
+         $Job->id,
+         $Updated->available,
+         serialize($Updated),
+      ]);
+
+      unset($this->claims[$queue][$Job->id]);
+
+      // ? Reservation already lost (reaped or never claimed)
+      if ($released !== 1) {
+         return false;
+      }
 
       $Job->attempt();
-      $Job->postpone($this->now + $delay);
-
-      $this->command(['ZADD', $this->key($queue), $Job->available, serialize($Job)]);
+      $Job->postpone($Updated->available);
 
       // :
       return true;
    }
 
    /**
-    * Remove the job from the reserved set and push it to the dead-letter list.
+    * Atomically dead-letter a reserved job onto `<key>:failed` (returns false when the claim was lost).
     *
     * @param string $queue Queue the job belongs to.
     * @param Job $Job Reserved job to dead-letter.
     */
    public function bury (string $queue, Job $Job): bool
    {
-      $payload = serialize($Job);
+      $token = $this->claims[$queue][$Job->id] ?? null;
+      if ($token === null) {
+         return false;
+      }
 
-      $this->command(['ZREM', $this->key($queue, 'reserved'), $payload]);
-      $this->command(['RPUSH', $this->key($queue, 'failed'), $payload]);
+      $buried = $this->command([
+         'EVAL',
+         self::LUA_BURY,
+         3,
+         $this->key($queue, 'reserved'),
+         $this->key($queue, 'payloads'),
+         $this->key($queue, 'failed'),
+         $token,
+         serialize($Job),
+      ]);
+
+      unset($this->claims[$queue][$Job->id]);
 
       // :
-      return true;
+      return $buried === 1;
    }
 
    /**
-    * Re-ready reserved members whose visibility deadline has passed.
+    * Atomically re-ready reserved members whose visibility deadline has passed.
     *
     * @param string $queue Queue to recover stale claims for.
     */
    public function recover (string $queue): int
    {
-      $now = $this->now;
-      $reserved = $this->key($queue, 'reserved');
-
-      $expired = $this->command(['ZRANGEBYSCORE', $reserved, '-inf', $now]);
-      // ?
-      if (is_array($expired) === false) {
-         return 0;
-      }
-
-      $count = 0;
-      foreach ($expired as $payload) {
-         if (is_string($payload) === false) {
-            continue;
-         }
-
-         // ? Win the removal before re-readying (avoids double recovery)
-         if ($this->command(['ZREM', $reserved, $payload]) !== 1) {
-            continue;
-         }
-
-         $this->command(['ZADD', $this->key($queue), $now, $payload]);
-         $count++;
-      }
+      $count = $this->command([
+         'EVAL',
+         self::LUA_RECOVER,
+         5,
+         $this->key($queue),
+         $this->key($queue, 'reserved'),
+         $this->key($queue, 'payloads'),
+         $this->key($queue, 'seq'),
+         $this->key($queue, 'failed'),
+         $this->now,
+      ]);
 
       // :
-      return $count;
+      return is_int($count) === true ? $count : 0;
    }
 
    /**
@@ -246,7 +484,7 @@ class Redis extends Driver
    }
 
    /**
-    * Delete the ready, reserved and failed structures for a queue.
+    * Delete the ready, reserved, failed, payloads and sequence structures for a queue.
     *
     * @param string $queue Queue to clear.
     */
@@ -257,7 +495,11 @@ class Redis extends Driver
          $this->key($queue),
          $this->key($queue, 'reserved'),
          $this->key($queue, 'failed'),
+         $this->key($queue, 'payloads'),
+         $this->key($queue, 'seq'),
       ]);
+
+      unset($this->claims[$queue]);
 
       // :
       return true;
@@ -266,10 +508,40 @@ class Redis extends Driver
    // ---
 
    /**
+    * Return a bounded, log-safe identifier for a member token without exposing raw payload bytes.
+    */
+   private static function describe (string $token): string
+   {
+      if (preg_match('/\A(?:\d{20}:)?[A-Za-z0-9_.-]{1,64}\z/', $token) === 1) {
+         return $token;
+      }
+
+      // :
+      return 'sha256:' . substr(hash('sha256', $token), 0, 16);
+   }
+
+   /**
+    * Atomically move a corrupt reserved record into the dead-letter list.
+    */
+   private function quarantine (string $queue, string $token, string $payload): void
+   {
+      $this->command([
+         'EVAL',
+         self::LUA_QUARANTINE,
+         3,
+         $this->key($queue, 'reserved'),
+         $this->key($queue, 'payloads'),
+         $this->key($queue, 'failed'),
+         $token,
+         $payload,
+      ]);
+   }
+
+   /**
     * Build a queue key (optionally a sub-structure), honouring the Config prefix.
     *
     * @param string $queue Queue name.
-    * @param string $sub Sub-structure suffix (`reserved`, `failed`) or empty for ready.
+    * @param string $sub Sub-structure suffix (`reserved`, `failed`, `payloads`, `seq`) or empty for ready.
     */
    private function key (string $queue, string $sub = ''): string
    {
@@ -307,7 +579,36 @@ class Redis extends Driver
       if ($this->ext === true) {
          $command = (string) array_shift($arguments);
 
-         return $this->Client->rawCommand($command, ...$arguments);
+         $this->Client->clearLastError();
+
+         try {
+            $result = $this->Client->rawCommand($command, ...$arguments);
+         }
+         catch (Throwable $Throwable) {
+            // ? A Redis server error leaves the stream aligned; a transport error does not
+            $error = $this->Client->getLastError();
+            $this->Client->clearLastError();
+            if ($error === null || $error === '') {
+               $this->drop();
+            }
+
+            throw $Throwable;
+         }
+
+         if ($result === false) {
+            $error = $this->Client->getLastError();
+            $this->Client->clearLastError();
+
+            if ($error !== null && $error !== '') {
+               throw new RuntimeException($error);
+            }
+
+            $this->drop();
+
+            throw new RuntimeException("Redis command {$command} failed.");
+         }
+
+         return $result;
       }
 
       // # Native RESP path
@@ -369,6 +670,21 @@ class Redis extends Driver
     */
    private function drop (): void
    {
+      if ($this->connected === true && $this->ext === true) {
+         if ($this->Config->persistent === false) {
+            try {
+               @$this->Client->close();
+            }
+            catch (Throwable) {
+               // ! Already abandoning this connection
+            }
+         }
+
+         $this->connected = false;
+
+         return;
+      }
+
       $Socket = $this->Socket;
 
       if (is_resource($Socket) === true) {
@@ -504,17 +820,35 @@ class Redis extends Driver
          $Client = new RedisClient();
          $host = $Config->secure === true ? "tls://{$Config->host}" : $Config->host;
          if ($Config->persistent === true) {
-            $Client->pconnect($host, $Config->port, $Config->timeout);
+            $secure = $Config->secure === true ? '1' : '0';
+            $passwordHash = hash('sha256', $Config->password);
+            $persistentId = hash('sha256', "{$Config->host}:{$Config->port}:{$Config->database}:{$secure}:{$passwordHash}");
+            $opened = $Client->pconnect($host, $Config->port, $Config->timeout, $persistentId);
          }
          else {
-            $Client->connect($host, $Config->port, $Config->timeout);
+            $opened = $Client->connect($host, $Config->port, $Config->timeout);
+         }
+         if ($opened === false) {
+            $error = $Client->getLastError();
+            $Client->clearLastError();
+            $detail = ($error !== null && $error !== '') ? $error : 'connection failed';
+
+            throw new RuntimeException("Redis connect failed ({$Config->host}:{$Config->port}): {$detail}");
          }
 
-         if ($Config->password !== '') {
-            $Client->auth($Config->password);
+         if ($Config->password !== '' && $Client->auth($Config->password) === false) {
+            $error = $Client->getLastError();
+            $Client->clearLastError();
+            $detail = ($error !== null && $error !== '') ? $error : 'AUTH failed';
+
+            throw new RuntimeException("Redis AUTH failed: {$detail}");
          }
-         if ($Config->database !== 0) {
-            $Client->select($Config->database);
+         if (($Config->database !== 0 || $Config->persistent === true) && $Client->select($Config->database) === false) {
+            $error = $Client->getLastError();
+            $Client->clearLastError();
+            $detail = ($error !== null && $error !== '') ? $error : 'SELECT failed';
+
+            throw new RuntimeException("Redis SELECT failed: {$detail}");
          }
 
          $this->Client = $Client;

@@ -16,8 +16,10 @@ use BackedEnum;
 use InvalidArgumentException;
 use Stringable;
 
+use Bootgly\ADI\Databases\SQL\Builder\Dialect as QueryDialect;
 use Bootgly\ADI\Databases\SQL\Builder\Expression;
 use Bootgly\ADI\Databases\SQL\Builder\Query;
+use Bootgly\ADI\Databases\SQL\Config;
 use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\Capabilities;
 use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\Types;
 use Bootgly\ADI\Databases\SQL\Schema\Blueprint;
@@ -34,7 +36,11 @@ use Bootgly\ADI\Databases\SQL\Schema\Dialect;
 class MySQL extends Dialect
 {
    // * Config
-   // ...
+   /**
+    * Compile portable `Types::Timestamp` columns as `DATETIME` instead of
+    * `TIMESTAMP` (`Types::Timestamptz` keeps `TIMESTAMP`).
+    */
+   public private(set) bool $datetime;
 
    // * Data
    // ...
@@ -42,6 +48,17 @@ class MySQL extends Dialect
    // * Metadata
    // ...
 
+
+   /**
+    * Create a MySQL DDL dialect compiler.
+    */
+   public function __construct (QueryDialect $Dialect, bool $datetime = Config::DEFAULT_DATETIME)
+   {
+      parent::__construct($Dialect);
+
+      // * Config
+      $this->datetime = $datetime;
+   }
 
    /**
     * Check if MySQL supports one schema feature capability.
@@ -444,13 +461,29 @@ class MySQL extends Dialect
     */
    private function cast (Column|Change $Column): string
    {
+      if ($Column->Type === Types::Decimal) {
+         // ? Bare DECIMAL in MySQL defaults to DECIMAL(10, 0), silently rounding
+         //   fractional values to integers on CREATE and MODIFY COLUMN.
+         if ($Column->precision <= 0) {
+            throw new InvalidArgumentException(
+               "Types::Decimal column \"{$Column->name}\" requires ->size(precision, scale)."
+            );
+         }
+
+         if ($Column->scale < 0 || $Column->scale > $Column->precision) {
+            throw new InvalidArgumentException(
+               "Types::Decimal column \"{$Column->name}\" scale ({$Column->scale}) must be between 0 and precision ({$Column->precision})."
+            );
+         }
+
+         // :
+         return "DECIMAL({$Column->precision}, {$Column->scale})";
+      }
+
       return match ($Column->Type) {
          Types::BigInteger => 'BIGINT',
          Types::Boolean => 'BOOLEAN',
          Types::Date => 'DATE',
-         Types::Decimal => $Column->precision > 0
-            ? "DECIMAL({$Column->precision}, {$Column->scale})"
-            : 'DECIMAL',
          Types::Float => 'DOUBLE',
          Types::Integer => 'INT',
          Types::Json => 'JSON',
@@ -458,7 +491,7 @@ class MySQL extends Dialect
          Types::String => "VARCHAR({$Column->length})",
          Types::Text => 'LONGTEXT',
          Types::Time => 'TIME',
-         Types::Timestamp => 'TIMESTAMP',
+         Types::Timestamp => $this->datetime ? 'DATETIME' : 'TIMESTAMP',
          Types::Timestamptz => 'TIMESTAMP',
          Types::Uuid => 'CHAR(36)',
       };

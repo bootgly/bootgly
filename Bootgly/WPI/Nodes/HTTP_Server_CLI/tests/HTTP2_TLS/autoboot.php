@@ -18,6 +18,7 @@ use ReflectionObject;
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Tests\Suite;
 use Bootgly\API\Endpoints\Server\Modes;
+use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
@@ -37,6 +38,12 @@ return new Suite(
       // ! The TLS context configure() leaves on this master process: restored in
       //   the teardown, or every in-process Connection of a later suite handshakes
       $savedContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : [];
+      $OldDecoder = TCP_Server_CLI::$Decoder;
+      $OldProtocols = TCP_Server_CLI::$Protocols;
+      $OldHTTPProtocols = HTTP_Server_CLI::$protocols;
+      $oldHTTP2 = HTTP_Server_CLI::$enableHTTP2;
+      $oldHealth = HTTP_Server_CLI::$health;
+      $OldEncoder = HTTP_Server_CLI::$Encoder ?? null;
 
       // ! Test-only security budgets inherited by the forked worker. Restore
       //   the master statics during teardown so neighboring suites keep the
@@ -68,6 +75,17 @@ return new Suite(
       $HTTP_Server_CLI->on(
          Events::RequestReceived,
          function ($Request, Response $Response): Response {
+            if ($Request->URI === '/edge-state') {
+               $Loop = HTTP_Server_CLI::$Event;
+               $JSON = json_encode([
+                  'poll' => $Loop instanceof Poll,
+                  'edge' => $Loop instanceof Poll ? $Loop->edge : false,
+                  'scanning' => $Loop instanceof Poll ? $Loop->scanning : false,
+               ]);
+
+               return $Response->send($JSON === false ? '{}' : $JSON);
+            }
+
             if ($Request->URI === '/h4-state') {
                $Reflection = new ReflectionObject(HTTP_Server_CLI::$Event);
                $streams = [];
@@ -130,6 +148,14 @@ return new Suite(
          $HTTP_Server_CLI->Process->Children->terminate();
          $HTTP_Server_CLI->Process->State->clean();
          TCP_Server_CLI::$context = $savedContext;
+         TCP_Server_CLI::$Decoder = $OldDecoder;
+         TCP_Server_CLI::$Protocols = $OldProtocols;
+         HTTP_Server_CLI::$protocols = $OldHTTPProtocols;
+         HTTP_Server_CLI::$enableHTTP2 = $oldHTTP2;
+         HTTP_Server_CLI::$health = $oldHealth;
+         if ($OldEncoder !== null) {
+            HTTP_Server_CLI::$Encoder = $OldEncoder;
+         }
 
          HTTP_Server_CLI::$handshakeTimeout = $savedHandshakeTimeout;
          HTTP_Server_CLI::$maxPendingHandshakes = $savedMaxPendingHandshakes;
@@ -143,6 +169,7 @@ return new Suite(
    // * Data
    tests: [
       '1.1-alpn',
+      '1.2-alpn_prior_knowledge_refused',
       '2.1-silent_handshake_worker_block',
       '2.2-silent_handshake_deadline',
       '2.3-pending_handshake_ceiling',
@@ -151,5 +178,7 @@ return new Suite(
       // # 1.5.0: 16 streams read from one TLS write → whole responses, in
       //   stream order, also when they span more than one TLS record
       '3.2-read_batch_tls',
+      // # 1.5.0 (OL-POLL-1): h2 preface + HEADERS in TLS 1.3 Finished flight + scanning=false
+      '3.3-edge_preface_with_finished',
    ]
 );

@@ -198,16 +198,22 @@ return new Test(
          chmod("{$base}/open", 0o777);
          // ! An autoloader rooted at the framework: Config declares the Redactable trait
          $script = 'spl_autoload_register(static function (string $class) use ($argv): void { $file = strtr($class, "\\\\", "/"); require "{$argv[1]}{$file}.php"; }); echo Bootgly\\ABI\\Resources\\Cache\\Config::locate($argv[2]);';
+         $stderrFile = "{$base}/open-stderr.log";
          $fallback = trim((string) shell_exec(
             escapeshellarg(PHP_BINARY) . ' -d ' . escapeshellarg("sys_temp_dir={$base}/open") . ' -r ' . escapeshellarg($script)
-            . ' ' . escapeshellarg(BOOTGLY_ROOT_DIR) . ' ' . escapeshellarg("{$base}/open") . ' 2>&1'
+            . ' ' . escapeshellarg(BOOTGLY_ROOT_DIR) . ' ' . escapeshellarg("{$base}/open")
+            . ' 2>' . escapeshellarg($stderrFile)
          ));
+         $warning = is_file($stderrFile) ? (string) file_get_contents($stderrFile) : '';
+         @unlink($stderrFile);
          chmod("{$base}/open", 0o700);
          $slash = (string) realpath('/tmp');
          yield assert(
             assertion: str_starts_with($fallback, "{$slash}/bootgly-{$EUID}/") && $owns($fallback)
-               && is_dir("{$base}/open/bootgly-{$EUID}") === false,
-            description: "with the system temporary directory open to others, /tmp is tried next and nothing is created in the open one ({$fallback})"
+               && is_dir("{$base}/open/bootgly-{$EUID}") === false
+               && str_contains($warning, "{$base}/open")
+               && str_contains($warning, 'group/world-writable'),
+            description: "with the system temporary directory open to others, /tmp is tried next, nothing is created in the open one, and stderr warns ({$fallback}; stderr={$warning})"
          );
          @rmdir($fallback);
          $clean();
@@ -348,15 +354,20 @@ require BOOTGLY_ROOT_DIR . \'Bootgly/ABI/autoboot.php\';
 require $code;
 ');
          $spawn = static function (string $storage, string $code) use ($lab, $boot): array {
-            $file = "{$lab}/code-" . bin2hex(random_bytes(4)) . '.php';
+            $id = bin2hex(random_bytes(4));
+            $file = "{$lab}/code-{$id}.php";
+            $err = "{$lab}/stderr-{$id}.log";
             file_put_contents($file, "<?php\nuse Bootgly\\ABI\\Resources\\Cache;\nuse Bootgly\\ABI\\Resources\\Cache\\Config;\n{$code}");
             $output = (string) shell_exec(
-               escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($boot) . ' ' . escapeshellarg($storage) . ' ' . escapeshellarg($file) . ' 2>&1'
+               escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($boot) . ' ' . escapeshellarg($storage) . ' ' . escapeshellarg($file)
+               . ' 2>' . escapeshellarg($err)
             );
+            $stderr = is_file($err) ? (string) file_get_contents($err) : '';
             @unlink($file);
+            @unlink($err);
             $decoded = json_decode(trim($output), true);
 
-            return is_array($decoded) ? $decoded : ['output' => $output];
+            return is_array($decoded) ? $decoded : ['output' => $output, 'stderr' => $stderr];
          };
          $purge = static function (string $path) use (&$purge): void {
             if (is_dir($path) && is_link($path) === false) {

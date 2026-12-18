@@ -32,5 +32,7 @@ return new Suite(
       'Scripts-library-01',
       // # ROOT-5: a library consumer's own `test` argument is its own
       'Scripts-library-02',
+      // # --output: how deep the list goes (one line per suite in CI)
+      'TestCommand-output-01',
    ]
 );

@@ -117,11 +117,15 @@ PHP;
             return 0;
          }
          stream_set_timeout($Client, 0, 200_000);
-         fwrite($Client, 'pid');
-         $reply = (string) fread($Client, 64);
+         if (@fwrite($Client, 'pid') === false) {
+            fclose($Client);
+
+            return 0;
+         }
+         $reply = @fread($Client, 64);
          fclose($Client);
 
-         return (int) $reply;
+         return is_string($reply) ? (int) $reply : 0;
       };
       /** The distinct worker PIDs answering within $seconds (stops at 2). */
       $Census = static function (float $seconds) use ($Ask): array {

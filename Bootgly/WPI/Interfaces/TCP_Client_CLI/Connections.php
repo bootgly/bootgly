@@ -20,7 +20,6 @@ use function is_resource;
 use function max;
 use function microtime;
 use function min;
-use function stream_select;
 use function stream_set_blocking;
 use function stream_set_read_buffer;
 use function stream_socket_get_name;
@@ -29,6 +28,7 @@ use Closure;
 use Fiber;
 use RuntimeException;
 
+use Bootgly\ABI\Events\Selector;
 use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\WPI;
@@ -83,6 +83,8 @@ class Connections implements WPI\Connections
    public int $read;
 
    public Packages $Packages;
+   /** @var null|Closure(Connection):void */
+   private static null|Closure $StampUnbuffered = null;
 
 
    public function __construct (null|Client &$Client = null)
@@ -159,12 +161,13 @@ class Connections implements WPI\Connections
 
       $Client->Event->del($Socket, $Client->Event::EVENT_CONNECT);
 
+      $unbuffered = false;
       try {
          // @ Set blocking
          stream_set_blocking($Socket, $this->blocking);
 
          // @ Set Buffer sizes
-         stream_set_read_buffer($Socket, 0);
+         $unbuffered = stream_set_read_buffer($Socket, 0) === 0;
          #stream_set_write_buffer($Socket, 65535);
 
          // @ Set Chunk size
@@ -245,9 +248,8 @@ class Connections implements WPI\Connections
          do {
             $read = [];
             $write = [$Socket];
-            $except = null;
             if ($dialDeadline === null && $dialMonotonicDeadline === null) {
-               $selected = @stream_select($read, $write, $except, null);
+               $selected = Selector::poll($read, $write, null);
             }
             else {
                $remaining = $dialDeadline === null
@@ -261,9 +263,9 @@ class Connections implements WPI\Connections
                }
                $seconds = (int) $remaining;
                $microseconds = (int) (($remaining - $seconds) * 1_000_000);
-               $selected = @stream_select($read, $write, $except, $seconds, $microseconds);
+               $selected = Selector::poll($read, $write, $seconds, $microseconds);
             }
-            // SIGALRM parent watchdogs legitimately interrupt select. Retry only
+            // SIGALRM parent watchdogs legitimately interrupt wait. Retry only
             // while a finite caller deadline still bounds a persistent failure.
          } while (
             $selected === false
@@ -299,6 +301,16 @@ class Connections implements WPI\Connections
          $deadline,
          $monotonicDeadline
       );
+      if ($unbuffered) {
+         self::$StampUnbuffered ??= Closure::bind(
+            static function (Connection $Connection): void {
+               $Connection->unbuffered = true;
+            },
+            null,
+            Connection::class
+         );
+         (self::$StampUnbuffered)($Connection);
+      }
       if ($Connection->status !== Connection::STATUS_ESTABLISHED || ($secure && $Connection->encrypted === false)) {
          // ! The peer vanished before its name could be read, or the handshake failed. Past
          //   both, the connect hook ran and closed the connection: a local outcome, never the
@@ -348,8 +360,7 @@ class Connections implements WPI\Connections
          //   spend a reactor round-trip proving it
          $read = [];
          $write = [$Socket];
-         $except = null;
-         $writable = @stream_select($read, $write, $except, 0, 0) === 1;
+         $writable = Selector::poll($read, $write, 0, 0) === 1;
 
          // @@ Park until writable or expired
          while ($writable === false) {
@@ -390,8 +401,7 @@ class Connections implements WPI\Connections
             //   tells them apart by the peer name
             $read = [];
             $write = [$Socket];
-            $except = null;
-            $writable = @stream_select($read, $write, $except, 0, 0) === 1;
+            $writable = Selector::poll($read, $write, 0, 0) === 1;
 
             // ? Non-suspending-wait tripwire: a fast wake with nothing to
             //   show is usually a revoked bridge, but an ordinary reactor

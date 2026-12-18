@@ -39,5 +39,7 @@ return new Suite(
       '6.2-key_trace_redaction',
       // # 1.4.0: name resolution through the shared ABI ladder keeps every answer
       '5.9-name_resolution',
+      // # 1.5.0: AutoTLS defaults to storage/projects/<scope>/security/tls/ when mounted
+      '1.4-autotls_project_isolation',
    ]
 );

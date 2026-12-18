@@ -1,5 +1,7 @@
 <?php
 
+use Bootgly\ACI\Events\Timers;
+use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
@@ -114,9 +116,12 @@ return new Test(
          $Loop = HTTP_Server_CLI::$Event;
          $Linger = new ReflectionMethod(Packages::class, 'linger');
          $pending = 0;
-         $Timers = $Loop instanceof Select
-            ? new ReflectionProperty(Select::class, 'MonotonicTimers')->getValue($Loop)
-            : [];
+         $Timers = [];
+         if ($Loop instanceof Poll || $Loop instanceof Select) {
+            // ! Both loops keep their timers in one `Timers` engine
+            $Store = new ReflectionProperty($Loop instanceof Poll ? Poll::class : Select::class, 'Timers')->getValue($Loop);
+            $Timers = new ReflectionProperty(Timers::class, 'MonotonicTimers')->getValue($Store);
+         }
          foreach ($Timers as $Timer) {
             $Callback = new ReflectionFunction($Timer['Callback']);
             if (
@@ -128,7 +133,7 @@ return new Test(
             }
          }
 
-         return $Response(body: $Loop instanceof Select ? (string) $pending : '<no Select loop>');
+         return $Response(body: $Loop instanceof Select || $Loop instanceof Poll ? (string) $pending : '<no Select or Poll loop>');
       }
 
       return $Response(body: 'probe done');

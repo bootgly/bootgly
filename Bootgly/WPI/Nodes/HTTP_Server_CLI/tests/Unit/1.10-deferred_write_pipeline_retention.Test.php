@@ -1,6 +1,7 @@
 <?php
 
 
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
@@ -170,7 +171,12 @@ return new Test(
       //   with a focused double; Select admission is covered separately.
       if ($OldEvent !== null) {
          TCPServer::$Event = new class extends Select {
-            public function __construct () {}
+            public function __construct ()
+            {
+               // ! Only the timer engine of Select::__construct(): defer() and
+               //   cancel() stay the real ones
+               new ReflectionProperty(Select::class, 'Timers')->setValue($this, new Timers);
+            }
 
             public function add ($Socket, int $flag, mixed $payload): bool
             {

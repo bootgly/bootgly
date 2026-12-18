@@ -34,7 +34,6 @@ use function max;
 use function preg_match;
 use function rtrim;
 use function stream_context_create;
-use function stream_select;
 use function stream_set_timeout;
 use function stream_socket_client;
 use function stripos;
@@ -49,6 +48,7 @@ use InvalidArgumentException;
 use SensitiveParameter;
 use WeakMap;
 
+use Bootgly\ABI\Events\Selector;
 use Bootgly\ABI\Resources\Storage\Driver;
 use Bootgly\ABI\Resources\Storage\Drivers\S3\Failure;
 use Bootgly\ABI\Resources\Storage\Drivers\S3\Failure\Kinds;
@@ -1523,12 +1523,11 @@ class S3 extends Driver
             break;
          }
 
-         // @ Wait for any in-flight socket to become readable (stream_select keeps keys)
+         // @ Wait for any in-flight socket to become readable (Selector::poll keeps keys)
          $read = $socks;
-         $write = null;
-         $except = null;
-         // ? false = select error; 0 = timeout, no socket readable (stuck/half-open peer → don't spin)
-         $ready = @stream_select($read, $write, $except, (int) $this->timeout, (int) (fmod($this->timeout, 1) * 1_000_000));
+         $write = [];
+         // ? false = poll error; 0 = timeout, no socket readable (stuck/half-open peer → don't spin)
+         $ready = Selector::poll($read, $write, (int) $this->timeout, (int) (fmod($this->timeout, 1) * 1_000_000));
          if ($ready === false || $ready === 0) {
             $this->reap($socks);
 

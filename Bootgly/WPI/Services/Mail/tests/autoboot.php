@@ -17,5 +17,7 @@ return new Suite(
       '1.1-messenger',
       // # 1.4.0: secrets stay out of debug dumps and exception traces
       '1.2-boot_trace_redaction',
+      // # 1.5.0: dispatch() throws RuntimeException on enqueue failure while Queues::push() returns false
+      '1.3-dispatch-failure',
    ]
 );

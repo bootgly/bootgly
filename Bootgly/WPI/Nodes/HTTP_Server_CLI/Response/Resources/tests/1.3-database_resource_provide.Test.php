@@ -4,12 +4,16 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\Tests\DatabaseRes
 
 
 use function assert;
+use function getenv;
+use function putenv;
 use function str_contains;
+use function str_starts_with;
 use Closure;
 use RuntimeException;
 use stdClass;
 
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ADI\Databases\SQL\Schema\Dialects\MySQL as MySQLSchemaDialect;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\Database;
 
@@ -50,6 +54,35 @@ return new Test(
       yield assert(
          assertion: $disabled !== null && str_contains($disabled->getMessage(), 'DB_ENABLED'),
          description: 'Factory throws when the database scope is disabled'
+      );
+
+      // @ DB_DATETIME in .env survives the Configs allowlist and reaches the MySQL schema dialect
+      $saved = [];
+      foreach (getenv() as $key => $value) {
+         if (str_starts_with($key, 'DB_')) {
+            $saved[$key] = $value;
+            putenv($key);
+         }
+      }
+
+      try {
+         $MySQLFactory = Database::provide(__DIR__ . '/fixtures/mysql_datetime/');
+         $Resource = $MySQLFactory(new Response);
+         $SQL = $Resource->Database;
+         $Dialect = $SQL->structure()->Dialect;
+      }
+      finally {
+         foreach ($saved as $key => $value) {
+            putenv("{$key}={$value}");
+         }
+      }
+
+      yield assert(
+         assertion: $SQL->SQLConfig->driver === 'mysql'
+            && $SQL->SQLConfig->datetime === true
+            && $Dialect instanceof MySQLSchemaDialect
+            && $Dialect->datetime === true,
+         description: 'Factory allowlist preserves DB_DATETIME from .env into SQLConfig and MySQL schema dialect'
       );
    }
 );

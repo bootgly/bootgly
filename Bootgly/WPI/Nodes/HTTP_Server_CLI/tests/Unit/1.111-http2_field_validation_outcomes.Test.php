@@ -19,6 +19,7 @@ use Bootgly\API\Workables\Server\Middlewares;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
+use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Modules\HTTP2\Frame;
 use Bootgly\WPI\Modules\HTTP2\HPACK;
@@ -92,6 +93,7 @@ return new Test(
       $OldMiddlewares = isSet(SAPI::$Middlewares) ? SAPI::$Middlewares : null;
       $OldEnvironment = SAPI::$Environment;
       $OldCatcher = Catcher::$Environment;
+      $OldProtocols = HTTP_Server_CLI::$protocols;
       $oldHTTP2 = HTTP_Server_CLI::$enableHTTP2;
       $oldWallTime = Decoder_HTTP2::$maxRequestWallTime;
       $oldBodySize = Request::$maxBodySize;
@@ -112,6 +114,7 @@ return new Test(
          TCP_Server_CLI::$Decoder = new Decoder_;
          TCP_Server_CLI::$Encoder = new Encoder_Testing;
          TCP_Server_CLI::$Event = new ReflectionClass(Select::class)->newInstanceWithoutConstructor();
+         HTTP_Server_CLI::$protocols = Protocols::Auto;
          HTTP_Server_CLI::$enableHTTP2 = true;
          HTTP_Server_CLI::$Response = new Response;
          HTTP_Server_CLI::$Router = new Router;
@@ -347,6 +350,7 @@ return new Test(
          Request::$allowedHosts = $oldAllowedHosts;
          Request::$maxBodySize = $oldBodySize;
          Decoder_HTTP2::$maxRequestWallTime = $oldWallTime;
+         HTTP_Server_CLI::$protocols = $OldProtocols;
          HTTP_Server_CLI::$enableHTTP2 = $oldHTTP2;
          Catcher::$Environment = $OldCatcher;
          SAPI::$Environment = $OldEnvironment;

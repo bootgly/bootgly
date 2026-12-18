@@ -40,5 +40,7 @@ return new Suite(
       '2.8-selector-payloads',
       '2.9-selector-refusals',
       '2.10-selector-bound',
+      '2.11-selector-poll',
+      '2.12-selector-probe',
    ]
 );

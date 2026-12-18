@@ -10,6 +10,7 @@
 
 
 use Bootgly\ACI\Events\Timer;
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Observability;
 use Bootgly\ACI\Tests\Suite\Test;
@@ -151,8 +152,10 @@ return new Test(
          //   once per registry
          UDP_Server_CLI::$collectors = true;
          $Loop = UDP_Server_CLI::$Event;
-         $Repeaters = new ReflectionProperty(Select::class, 'Repeaters');
-         $timers = $Loop instanceof Select ? count($Repeaters->getValue($Loop)) : 0;
+         // ! The loop keeps its recurring timers in its `Timers` engine
+         $Timers = new ReflectionProperty(Select::class, 'Timers');
+         $Repeaters = new ReflectionProperty(Timers::class, 'Repeaters');
+         $timers = $Loop instanceof Select ? count($Repeaters->getValue($Timers->getValue($Loop))) : 0;
          $Observe->invoke($Server);
          $Observe->invoke($Server);
          $Instance = Observability::$Instance;
@@ -172,7 +175,7 @@ return new Test(
          );
          yield assert(
             assertion: $Loop instanceof Select
-               && count($Repeaters->getValue($Loop)) - $timers === 1
+               && count($Repeaters->getValue($Timers->getValue($Loop))) - $timers === 1
                && isSet($metrics['event_loop_lag_seconds']),
             description: 'collectors on: the loop-lag series, with one recurring timer on the worker loop'
          );

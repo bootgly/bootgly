@@ -47,6 +47,10 @@ return new Test(
             BOOTGLY_ROOT_DIR . 'bootgly',
             'test',
             (string) $suite,
+            // ! Suite 22 (API/Security) has 66 cases (~15-39 s); case 1 alone
+            //   loads Bootgly/API/Security/JWT/* after Native coverage starts
+            //   and proves an executable denominator in milliseconds.
+            ...($suite === 22 ? ['1'] : []),
             '--coverage-driver=native',
             '--coverage-report=text',
          ];

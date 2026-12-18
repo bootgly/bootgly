@@ -6,21 +6,28 @@
   database?), present them instead of picking one; say when a simpler approach exists; stop and ask when
   something is unclear.
 - **SHOULD** — Ask every question (decision, clarification, confirmation, next step) through your
-  agent's question tool if it has one (`AskUserQuestion` in Claude Code), never as prose ending a reply.
-- **SHOULD** — Search before inventing, in this order: the CLI scaffolders; the shipped examples in
-  `projects/`; the documentation (a page as Markdown at `<page>/overview.md`, e.g.
-  https://docs.bootgly.com/guide/database-migrations/overview.md, the index at
-  https://docs.bootgly.com/llms.txt, or the MCP server at https://docs.bootgly.com/mcp);
-  the pinned source under `Bootgly/` (and `Console/`, `Web/`).
+  harness's question tool (when available), never as prose ending a reply.
+- **MUST** — Inherit exact model and effort on every new session or subsession (subagent, workflow,
+  worker) unless the user asks otherwise or a tool defines a specialized default: pass `inherit`
+  when supported; otherwise pass the current session's exact model+effort ID (and verify), or ask
+  via the question tool if unresolvable.
+- **SHOULD** — Search before inventing, in order: CLI scaffolders; shipped examples in `projects/`;
+  docs (Markdown at `<page>/overview.md`, e.g. https://docs.bootgly.com/guide/database-migrations/overview.md,
+  https://docs.bootgly.com/llms.txt, or MCP https://docs.bootgly.com/mcp); pinned source under
+  `Bootgly/` (`Console/`, `Web/`).
 - **MUST** — Never guess a Bootgly signature, named argument, enum case or configuration key. The kit
   pins one release and the documentation describes the latest: when they disagree, the pinned source wins.
 - **RECOMMEND** — Split multi-step work into steps you can verify one by one (config → migration →
   model → routes → tests); a step is done when its checks pass.
+- **SHOULD** — Whenever a plan exists, create a tracking artifact (or a dedicated tracking file when
+  the harness has no artifacts) split into Phases, keep it updated as work advances, and mark a
+  Phase `✅` only after it is done and verified.
 
 ## Operating the kit
 
-- **SHOULD** — Start your agent in the kit root or in `projects/`: from inside `projects/<Name>/`, most
-  agents stop at the project's own repository and never see these rules.
+- **SHOULD** — Start your agent in the kit root, in `projects/`, or inside a booted `projects/<Name>/`
+  (which carries its own `AGENTS.md` and `.agents/`). If you open a parent folder above the kit,
+  reference `<kit>/AGENTS.md` from that folder's own `AGENTS.md`.
 - **MUST** — The kit is a delivery vehicle: never commit, stage, push or discard anything in its own
   repository or its submodules (the project repositories under `projects/` are yours to work in).
   Read-only git (`status`, `log`, `diff`) is fine anywhere. When a `bootgly kit …` message asks for a git
@@ -31,25 +38,24 @@
   repository, an error) — stop and ask.
 - **MUST** — Update the kit only with `bootgly kit upgrade` or `kit downgrade` — never `git pull`, never
   `git submodule update --remote`.
-- **MUST** — Never edit `projects/Bootgly.projects.php`, `projects/AGENTS.md`, `projects/.agents/rules/`
-  or the `bootgly-*` skills and their `projects/.claude/skills/` links — the tooling rewrites them (the
-  `bootgly-` prefix is reserved); never edit the kit's own `AGENTS.md` — a changed tracked file blocks
-  the next `kit upgrade`.
-- **MUST** — Never create a `CLAUDE.md` in the kit root or in `projects/` (and never run `/init` there):
-  its presence stops Claude Code from reading these `AGENTS.md` files. If a client cannot read `AGENTS.md`
-  natively, a `CLAUDE.md` holding only `@AGENTS.md` is the one exception. A project of yours that wants
-  its own `CLAUDE.md` starts it with `@../AGENTS.md` (one more `../` per nested segment).
+- **MUST** — Never edit `projects/Bootgly.projects.php`, `projects/AGENTS.md`, `.agents/rules/` or the
+  `bootgly-*` skills in `.agents/skills/` (at the kit root, in `projects/` or in `projects/<Name>/.agents/`)
+  — `bootgly kit boot` rewrites them (the `bootgly-` prefix is reserved); never edit the kit's own
+  `AGENTS.md` — a changed tracked file blocks the next `kit upgrade`.
+- **MUST** — Never let a harness-specific, `*.local.md` or `*.override.md` instruction file (nor `/init`)
+  shadow `AGENTS.md` in the kit root, `projects/` or a project: open any such file by instructing the
+  agent to read and follow `AGENTS.md` in that directory first if it is not already in context.
 - **MUST** — Run the kit's own launcher: `bootgly` when the global wrapper is installed, otherwise
   `php ../bootgly` from `projects/` and `php ../../bootgly` from `projects/<Name>/` (one more `../` per
   nested segment). In the `bootgly/bootgly.kit` image: `docker exec -w /bootgly/projects/<Name> <container> bootgly …`.
-- **MUST** — Run every `bootgly` command with the `BOOTGLY_STORAGE_DIR` value its instance was started
-  with: without it, `show`, `logs` and `stop` read the default storage and find nothing. `sudo` drops it
-  (put `env BOOTGLY_STORAGE_DIR=…` right after `sudo`), a `docker exec` needs its own `-e` unless the
-  container was created with it, and a service needs its unit's `Environment=` line.
+- **MUST** — Pass the same `BOOTGLY_STORAGE_DIR` to `show`/`logs`/`stop` (`sudo` drops it; use
+  `env BOOTGLY_STORAGE_DIR=…`, `docker exec -e`, or systemd `Environment=`): `pids/` stays in
+  `storage/pids/`, while mounted projects always use `projects/<Name>/storage/` (ignoring it).
 - **MUST** — Never leave a defect you found only in chat or a note: fix it in the change, or record it,
   reproduced, where the project tracks its issues (ask where when it has none) — a documented caveat
-  does not close it. Found a framework bug? Work around it in the project and draft the report for the
-  user to file upstream — never file it yourself.
+  does not close it. Found a framework or host-language/runtime bug, vulnerability or missing feature
+  (e.g., PHP)? Work around it in the project and draft an upstream-ready report (minimal standalone
+  reproducer, runtime version, expected vs observed) for the user — never file it upstream yourself.
 
 ## Secrets and commits
 
@@ -58,7 +64,13 @@
 - **MUST** — Keep secrets out of dumps and traces: a class storing one uses the `Redactable` trait
   with `#[Secret]` on that property; a parameter carrying one (resolver closures too) takes
   `#[SensitiveParameter]`; show or log a credential-bearing URL only through `URI::redact()`.
+- **RECOMMEND** — Adversarially review significant/sensitive changes before committing: ask via the
+  question tool for mode (multi-agent workflow for broad/sensitive diffs, or single reviewer),
+  scope, model and effort per round; validate findings and loop until zero non-test
+  `critical`/`high` (test-only ones get fixed without a new round). Every 5 rounds, if
+  `critical`/`high` stalls in one file/mechanism, pause and ask via the question tool: clean
+  refactor, surgical fix, or (if a host/PHP limit) workaround + upstream draft.
 - **SHOULD** — Commit only when asked; an approval covers that commit only; never push unless asked.
 - **RECOMMEND** — Follow the project's commit convention; with none, use Conventional Commits
-  (`feat(cart): add item quantities`).
+  (`feat(cart): add item quantities`). Never add a `Co-Authored-By` trailer to commit messages.
 - **RECOMMEND** — Document the public API of reusable classes with PHPDoc, array shapes included.

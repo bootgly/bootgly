@@ -13,10 +13,13 @@ return new Test(
    test: new Assertions(Case: function (): Generator {
       // ! A mute peer: the listen backlog completes the TCP handshake, but no
       //   accept()/reply ever happens — the upgrade GET is never answered.
-      $Mute = stream_socket_server('tcp://127.0.0.1:8097', $errno, $errstr);
+      //   Ephemeral port (`:0`) so parallel runs never collide with HTTP_Server_CLI E2E.
+      $Mute = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+      $address = $Mute !== false ? (string) stream_socket_get_name($Mute, false) : '';
+      $port = (int) substr($address, (int) strrpos($address, ':') + 1);
 
       yield new Assertion(description: 'mute listener bound')
-         ->expect($Mute !== false)
+         ->expect($Mute !== false && $port > 0)
          ->to->be(true)
          ->assert();
 
@@ -26,7 +29,7 @@ return new Test(
       $Client = new WS_Client_CLI(WS_Client_CLI::MODE_TEST);
       $Client->configure(new WS_Client_CLI\Configs(
          host: '127.0.0.1',
-         port: 8097,
+         port: $port,
          compression: false,
          handshakeTimeout: 1
       ));

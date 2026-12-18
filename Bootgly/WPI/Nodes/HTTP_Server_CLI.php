@@ -13,9 +13,12 @@ namespace Bootgly\WPI\Nodes;
 
 use const BOOTGLY_ROOT_DIR;
 use const BOOTGLY_STORAGE_DIR;
+use const LOCK_EX;
+use const LOCK_NB;
 use const LOCK_SH;
 use const LOCK_UN;
 use const PCNTL_EINTR;
+use const SIG_BLOCK;
 use const SIG_DFL;
 use const SIG_SETMASK;
 use const SIGALRM;
@@ -35,14 +38,19 @@ use const SIGUSR2;
 use const STDERR;
 use const STREAM_IPPROTO_IP;
 use const STREAM_PF_UNIX;
+use const STREAM_SERVER_BIND;
+use const STREAM_SERVER_LISTEN;
 use const STREAM_SOCK_DGRAM;
 use const STREAM_SOCK_STREAM;
 use const WNOHANG;
+use function array_chunk;
 use function array_key_first;
 use function array_keys;
-use function array_reverse;
+use function array_pop;
+use function array_shift;
 use function array_values;
 use function basename;
+use function chdir;
 use function clearstatcache;
 use function cli_set_process_title;
 use function count;
@@ -58,9 +66,11 @@ use function fread;
 use function fstat;
 use function function_exists;
 use function fwrite;
-use function glob;
+use function getcwd;
+use function getenv;
 use function hash;
 use function hash_equals;
+use function hexdec;
 use function hrtime;
 use function implode;
 use function in_array;
@@ -69,16 +79,21 @@ use function is_a;
 use function is_array;
 use function is_dir;
 use function is_file;
+use function is_finite;
 use function is_int;
 use function is_link;
+use function is_numeric;
 use function is_resource;
 use function is_string;
+use function is_writable;
 use function json_decode;
 use function lchgrp;
 use function lchown;
 use function lstat;
+use function ltrim;
 use function max;
 use function microtime;
+use function min;
 use function mkdir;
 use function opcache_invalidate;
 use function pcntl_alarm;
@@ -100,17 +115,20 @@ use function posix_getuid;
 use function posix_kill;
 use function preg_match;
 use function preg_split;
+use function readlink;
+use function realpath;
+use function round;
 use function rtrim;
 use function scandir;
 use function spl_object_id;
 use function sprintf;
 use function stat;
 use function str_contains;
+use function str_ends_with;
 use function str_replace;
 use function str_starts_with;
 use function stream_context_create;
 use function stream_get_contents;
-use function stream_select;
 use function stream_set_blocking;
 use function stream_set_timeout;
 use function stream_socket_accept;
@@ -126,6 +144,7 @@ use function substr;
 use function substr_count;
 use function time;
 use function trim;
+use function umask;
 use function usleep;
 use BackedEnum;
 use Closure;
@@ -138,22 +157,28 @@ use ReflectionNamedType;
 use ReflectionType;
 use ReflectionUnionType;
 use RuntimeException;
+use Stringable;
 use Throwable;
 
 use const Bootgly\ABI\BOOTSTRAP_FILENAME;
 use const Bootgly\WPI;
 use Bootgly\ABI\Configs as Configuring;
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Debugging\Data\Throwables\Exceptions;
+use Bootgly\ABI\Events\Selector;
 use Bootgly\ABI\IO\FS\File;
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Observability;
+use Bootgly\ACI\Process\State;
+use Bootgly\ACI\Process\States;
 use Bootgly\ACI\Tests\Fixture;
 use Bootgly\ACI\Tests\Suite;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\API\Endpoints\Server\Status;
 use Bootgly\API\Environments;
+use Bootgly\API\Projects;
 use Bootgly\API\Workables\Server as SAPI;
 use Bootgly\API\Workables\Server\Middlewares;
 use Bootgly\WPI\Endpoints\Servers\Ownership;
@@ -166,6 +191,7 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Modules\HTTP;
+use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Modules\HTTP\Server;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Access;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\CertificateSnapshot;
@@ -176,12 +202,14 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Downloading\Downloads;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2_Only;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_Testing;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Events;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Telemetry;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test as E2ETest;
 
@@ -224,6 +252,15 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
    // * Data
    // ...inherited from TCP_Server_CLI
+   // # HTTP/2
+   /**
+    * Per-listener HTTP protocol mode map (`index => Protocols`) when multiple
+    * listeners are configured; empty for single-listener servers so direct
+    * mutations of `HTTP_Server_CLI::$protocols` continue to apply.
+    *
+    * @var array<int,Protocols>
+    */
+   public static array $modes = [];
    // # Protocol upgrades
    /**
     * @var array<class-string, array{wire: Closure(array<int,array<int,resource>>, int, int): void, detach: Closure(): void, limit: int}>
@@ -260,10 +297,17 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    protected string $process = 'Bootgly_HTTP_Server';
    // # HTTP/2
    /**
-    * @var bool Whether HTTP/2 is served at all — gates both the TLS-ALPN
+    * Served HTTP protocol mode adopted from `Configs(protocols:)` for the
+    * primary listener.
+    */
+   public static Protocols $protocols = Protocols::Auto;
+   /**
+    * Whether HTTP/2 is served at all — gates both the TLS-ALPN
     * advertisement and the cleartext prior-knowledge preface probe.
     * Driven by `Configs(enableHTTP2:)`; `false` makes the server
     * HTTP/1.x-only.
+    *
+    * @deprecated 1.5.0 Use `HTTP_Server_CLI::$protocols`; removed in 2.0.0.
     */
    public static bool $enableHTTP2 = true;
    /** @var null|Closure(Decoder_HTTP2, Connection): void */
@@ -302,6 +346,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     * `Configs(AutoTLS: new AutoTLS(...))`; null keeps Auto-TLS off.
     */
    public protected(set) null|AutoTLS $AutoTLS = null;
+   /**
+    * Listener indices managed by `$AutoTLS` (0 = primary, 1+ = extra listeners).
+    *
+    * @var list<int>
+    */
+   protected array $autoTLSListeners = [];
    /**
     * @var resource|null HTTP-01 gate socket — bound on the validation port
     * by the master pre-demote; inherited by the helper child.
@@ -366,6 +416,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
       // \
       parent::__construct($Mode);
+      Context::anchor();
       $this->challengeOwner = static::class . '#' . spl_object_id($this);
       // * Config
       $this->socket = $this->secure !== null
@@ -381,6 +432,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
       // . Decoders, Encoders
       self::$Decoder = new Decoder_;
+      self::$Decoders = [];
+      self::$ListenerProtocols = [];
+      self::$modes = [];
 
       switch ($Mode) {
          case Modes::Test:
@@ -523,20 +577,48 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          return;
       }
 
-      // ! Server — the resolution below rewrites `$secure` before the
-      //   transport is ever handed it
-      $port = $Config->port;
+      // ! Server — assemble every listener specification (primary at 0, extras
+      //   at 1..N-1) so Auto-TLS, safe defaults, ALPN and decoders resolve
+      //   consistently across all listeners.
       $user = $Config->user;
       $group = $Config->group;
-      $secure = $Config->AutoTLS ?? $Config->secure;
-      $enableHTTP2 = $Config->enableHTTP2;
       $health = $Config->health;
+      /** @var list<array{host:string,port:int,secure:null|array<string,mixed>,AutoTLS:null|AutoTLS,protocols:Protocols}> $raw */
+      $raw = [
+         [
+            'host' => $Config->host,
+            'port' => $Config->port,
+            'secure' => $Config->secure,
+            'AutoTLS' => $Config->AutoTLS,
+            'protocols' => $Config->protocols
+         ]
+      ];
+      foreach ($Config->Listeners as $Listener) {
+         /** @var HTTP_Server_CLI\Configs\Listener $Listener */
+         $raw[] = [
+            'host' => $Listener->host ?? $Config->host,
+            'port' => $Listener->port,
+            'secure' => $Listener->secure,
+            'AutoTLS' => $Listener->AutoTLS,
+            'protocols' => $Listener->protocols
+         ];
+      }
+
+      $AutoTLS = null;
+      $autoTLSListeners = [];
+      foreach ($raw as $index => $item) {
+         if ($item['AutoTLS'] !== null) {
+            $AutoTLS ??= $item['AutoTLS'];
+            $autoTLSListeners[] = $index;
+         }
+      }
 
       // @ Auto-TLS — resolve the typed config into a plain SSL context array.
       //   Reconfiguration tears the previous Auto-TLS runtime down (helper,
       //   certifier, gate, chartered challenge path — see halt()), but only
       //   AFTER the new configuration proved servable.
-      if ($secure instanceof AutoTLS) {
+      $autoTLSSecure = null;
+      if ($AutoTLS !== null) {
          if (posix_getuid() === 0 && $user === null) {
             throw new RuntimeException(
                'Auto-TLS started as root requires the server `user` option before credential storage is accessed.'
@@ -561,19 +643,21 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             );
          }
 
-         // ? TLS on the HTTP-01 validation port is a contradiction
-         if ($port === $secure->port) {
-            // ? Thrown, not logged: the sinks are not held yet at configure time
-            throw new RuntimeException(
-               "Auto-TLS: the server port ({$port}) cannot be the HTTP-01 validation port — the CA validates over plain HTTP."
-            );
+         // ? Any listener port equal to the HTTP-01 validation port is a contradiction
+         foreach ($raw as $item) {
+            if ($item['port'] === $AutoTLS->port) {
+               // ? Thrown, not logged: the sinks are not held yet at configure time
+               throw new RuntimeException(
+                  "Auto-TLS: the server port ({$item['port']}) cannot be the HTTP-01 validation port — the CA validates over plain HTTP."
+               );
+            }
          }
 
          // ! The NEW configuration must prove servable BEFORE the previous
          //   runtime is torn down — a throwing forge() leaves the old
          //   Auto-TLS untouched (rollback-safe transition)
-         $secure->forge();
-         $Snapshot = $secure->snapshot();
+         $AutoTLS->forge();
+         $Snapshot = $AutoTLS->snapshot();
          if ($Snapshot === null) {
             throw new RuntimeException(
                'Auto-TLS did not produce a fully validated startup credential.'
@@ -584,7 +668,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          // initial rendezvous is deferred until start() irreversibly demotes
          // the master. Workers join it inside their fail-closed wire().
          if (posix_geteuid() !== 0) {
-            if ($secure->Swaps->request($Snapshot) === null) {
+            if ($AutoTLS->Swaps->request($Snapshot) === null) {
                throw new RuntimeException(
                   'Auto-TLS could not persist its initial generation rendezvous.'
                );
@@ -593,7 +677,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
          if ($this->AutoTLS !== null) {
             $CurrentSwaps = $this->AutoTLS->Swaps;
-            $CandidateSwaps = $secure->Swaps;
+            $CandidateSwaps = $AutoTLS->Swaps;
             // ? Same rollback-safe contract as forge() above: a teardown that
             //   cannot prove it retired its auxiliary children leaves the
             //   PREVIOUS runtime in place, so supervise() keeps watching them
@@ -605,7 +689,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                // A different rejected object has no server owner; release only
                // that candidate while retaining the old configuration's lease.
                if ($CurrentSwaps !== $CandidateSwaps) {
-                  $secure->retire();
+                  $AutoTLS->retire();
                }
                throw new RuntimeException(
                   'Auto-TLS could not prove its previous auxiliary children were retired;'
@@ -621,13 +705,14 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $this->checked = 0;
          }
 
-         $this->AutoTLS = $secure;
+         $this->AutoTLS = $AutoTLS;
+         $this->autoTLSListeners = $autoTLSListeners;
 
          // ! Enable responders under an instance-owned lease. Other server
          //   objects keep their own paths; responders search all charters.
          $this->chartered = Challenges::charter(
             $this->challengeOwner,
-            $secure->challenges
+            $AutoTLS->challenges
          );
 
          // ? Publication is not activation. The startup readiness barrier
@@ -639,7 +724,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $this->PendingSnapshot = null;
          $this->pendingAttempt = '';
          $this->swapFallbackQueued = false;
-         $secure = $secure->options + $Snapshot->secure();
+         $autoTLSSecure = $AutoTLS->options + $Snapshot->secure();
       }
       else {
          // ! Reconfiguration is never sticky: a manual array or null fully
@@ -663,31 +748,104 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          }
 
          $this->AutoTLS = null;
+         $this->autoTLSListeners = [];
          $this->applied = '';
          $this->appliedGeneration = '';
          $this->appliedAttempt = '';
          $this->PendingSnapshot = null;
          $this->pendingAttempt = '';
       }
-      /** @var null|array<string,mixed> $secure */
 
-      // ? Safe server defaults: PHP's SSL context inherits verify_peer=true,
-      //   which makes OpenSSL send a CertificateRequest — browsers then prompt
-      //   for a CLIENT certificate (accidental mTLS). A public server must not
-      //   request one unless explicitly configured; user options keep
-      //   precedence, so real mTLS stays one override away.
-      if ($secure !== null) {
-         $secure += [
-            'verify_peer'      => false,
-            'verify_peer_name' => false,
+      // @ Resolve every listener's TLS context (Auto-TLS credential, safe
+      //   server defaults, ALPN offer) and HTTP protocol mode.
+      $resolved = [];
+      $modes = [];
+      $anyHTTP2 = false;
+      $allHTTP2 = true;
+      $anyTLSH2 = false;
+      foreach ($raw as $index => $item) {
+         $listenerSecure = $item['AutoTLS'] !== null ? $autoTLSSecure : $item['secure'];
+         $mode = $item['protocols'];
+         if ($mode !== Protocols::HTTP1) {
+            $anyHTTP2 = true;
+         }
+         if ($mode !== Protocols::HTTP2) {
+            $allHTTP2 = false;
+         }
+
+         // ? Safe server defaults: PHP's SSL context inherits verify_peer=true,
+         //   which makes OpenSSL send a CertificateRequest — browsers then prompt
+         //   for a CLIENT certificate (accidental mTLS). A public server must not
+         //   request one unless explicitly configured; user options keep
+         //   precedence, so real mTLS stays one override away.
+         if ($listenerSecure !== null) {
+            $listenerSecure += [
+               'verify_peer'      => false,
+               'verify_peer_name' => false,
+            ];
+            if ($mode !== Protocols::HTTP1) {
+               if ($mode === Protocols::HTTP2) {
+                  $listenerSecure['alpn_protocols'] = 'h2';
+               }
+               else {
+                  $listenerSecure['alpn_protocols'] ??= 'h2,http/1.1';
+               }
+               $anyTLSH2 = true;
+            }
+            else if (
+               isSet($listenerSecure['alpn_protocols'])
+               && (is_string($listenerSecure['alpn_protocols']) || $listenerSecure['alpn_protocols'] instanceof Stringable)
+            ) {
+               $tokens = [];
+               foreach (explode(',', (string) $listenerSecure['alpn_protocols']) as $token) {
+                  $token = trim($token);
+                  if ($token !== '' && strtolower($token) !== 'h2') {
+                     $tokens[] = $token;
+                  }
+               }
+               $listenerSecure['alpn_protocols'] = $tokens !== []
+                  ? implode(',', $tokens)
+                  : 'http/1.1';
+            }
+         }
+
+         $modes[$index] = $mode;
+         $resolved[$index] = [
+            'host' => $item['host'],
+            'port' => $item['port'],
+            'secure' => $listenerSecure,
+            'scheme' => $listenerSecure !== null ? 'https' : 'http'
          ];
       }
 
-      // @ HTTP/2 — on by default; `enableHTTP2: false` disables BOTH the
-      //   TLS-ALPN advertisement (RFC 9113 §3.2) and the cleartext
-      //   prior-knowledge preface probe (§3.3), making the server
-      //   HTTP/1.x-only.
-      self::$enableHTTP2 = ($enableHTTP2 !== false);
+      parent::adopt($Config);
+
+      // ! The resolved per-listener contexts (Auto-TLS credential, safe server
+      //   defaults, ALPN offer) replace the raw ones the transport just adopted.
+      $this->listeners = $resolved;
+      $this->secure = $resolved[0]['secure'];
+
+      // @ HTTP protocols — Auto (default) serves HTTP/1.x + HTTP/2 (TLS-ALPN
+      //   `h2,http/1.1` + cleartext prior knowledge); HTTP1 serves HTTP/1.x
+      //   only; HTTP2 serves HTTP/2 only (TLS-ALPN `h2` + `Decoder_HTTP2_Only`).
+      $multi = count($resolved) > 1;
+      self::$protocols = $modes[0];
+      self::$enableHTTP2 = $anyHTTP2;
+      self::$modes = $multi ? $modes : [];
+
+      self::$Decoder = $allHTTP2
+         ? new Decoder_HTTP2_Only
+         : new Decoder_;
+
+      if ($allHTTP2 === false) {
+         $HTTP2Only = null;
+         foreach ($modes as $index => $mode) {
+            if ($mode === Protocols::HTTP2) {
+               $HTTP2Only ??= new Decoder_HTTP2_Only;
+               self::$Decoders[$index] = $HTTP2Only;
+            }
+         }
+      }
 
       // @ Health endpoint — opt-in; unconditional assign so statics never
       //   inherit a previous configuration in the same process
@@ -701,10 +859,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          : null;
       self::$Census = null;
 
-      if ($secure !== null && self::$enableHTTP2) {
-         $secure['alpn_protocols'] ??= 'h2,http/1.1';
-
-         self::$Protocols['h2'] = static function (Connection $Connection): void {
+      $InstallHTTP2 = $anyTLSH2
+         ? static function (Connection $Connection): void {
             $Decoder = new Decoder_HTTP2;
             $Connection->Decoder = $Decoder;
             $Connection->decoded = $Decoder;
@@ -716,7 +872,11 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                Decoder_HTTP2::class
             );
             (self::$AttachHTTP2)($Decoder, $Connection);
-         };
+         }
+         : null;
+
+      if ($InstallHTTP2 !== null && $resolved[0]['secure'] !== null && $modes[0] !== Protocols::HTTP1) {
+         self::$Protocols['h2'] = $InstallHTTP2;
       }
       else {
          // ? Statics survive re-configuration in the same process — never
@@ -724,11 +884,17 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          unset(self::$Protocols['h2']);
       }
 
-      parent::adopt($Config);
-
-      // ! The resolved context (Auto-TLS credential, safe server defaults,
-      //   ALPN offer) replaces the raw one the transport just adopted.
-      $this->secure = $secure;
+      if ($multi) {
+         foreach ($resolved as $index => $spec) {
+            self::$ListenerProtocols[$index] = (
+               $InstallHTTP2 !== null
+               && $spec['secure'] !== null
+               && $modes[$index] !== Protocols::HTTP1
+            )
+               ? ['h2' => $InstallHTTP2]
+               : [];
+         }
+      }
 
       if ($Config->host === '0.0.0.0') {
          $this->domain ??= 'localhost';
@@ -838,6 +1004,19 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     */
    protected function loading (): void
    {
+      // ? Self-contained Modes::Test suites (HTTP/2, ACME, Metrics, …) wire
+      //   their own RequestReceived handler and production Encoder_ before
+      //   start(): skip booting the index-based E2E test harness so Encoder_ is
+      //   preserved and tests/E2E/*.Test.php is never loaded (avoiding static
+      //   Upgrade/state leaks across persistent parallel workers).
+      if (
+         $this->Mode === Modes::Test
+         && (self::$Encoder instanceof Encoder_Testing) === false
+         && isSet(SAPI::$Handler)
+      ) {
+         return;
+      }
+
       if (self::$Application) {
          self::$Application::boot(
             $this->Mode === Modes::Test
@@ -876,11 +1055,33 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          );
       }
       // ? HTTP/2 also caps the bodies of one connection
-      if (self::$enableHTTP2 && $body > Decoder_HTTP2::$maxConnectionBodySize) {
+      $http2 = self::$enableHTTP2 && self::$protocols !== Protocols::HTTP1;
+      if (self::$enableHTTP2 && self::$modes !== []) {
+         $http2 = false;
+         foreach (self::$modes as $mode) {
+            if ($mode !== Protocols::HTTP1) {
+               $http2 = true;
+               break;
+            }
+         }
+      }
+      if ($http2 && $body > Decoder_HTTP2::$maxConnectionBodySize) {
          $limit = Decoder_HTTP2::$maxConnectionBodySize;
          $this->Logger->log(
             warning: "A request body of maxBodySize ({$body} bytes) cannot fit the {$limit} bytes one HTTP/2 connection may hold (Decoder_HTTP2::\$maxConnectionBodySize): over HTTP/2 such bodies are refused with 413.@.;"
          );
+      }
+
+      // @ On a mounted-project root launch with a runtime user, softly
+      //   provision the remaining per-project runtime directories so demoted
+      //   workers can write under a root-owned project storage subtree.
+      if (Context::$project !== '' && posix_getuid() === 0 && $this->user !== null) {
+         $this->provision([
+            'files' => 0o700,
+            'queues' => 0o700,
+            'schedule' => 0o700,
+            'security/jwt' => 0o700,
+         ], strict: false);
       }
 
       // @ Keep the controller inode under the protected per-service process
@@ -908,6 +1109,16 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $this->census();
       }
       $this->purge();
+      // @ A root server that does not demote verifies deferred RateLimit SysV
+      //   stores directly before forking workers.
+      if (posix_getuid() === 0 && $this->user === null) {
+         try {
+            RateLimit::verify();
+         }
+         catch (Throwable $Error) {
+            $this->refuse(Reporter::defuse($Error->getMessage()));
+         }
+      }
       // ? A root launch: the instance directory was made by the purge's
       //   demoted child — the workers must find it, the runtime user's own
       if (self::$Census !== null && posix_getuid() === 0 && $this->user !== null) {
@@ -987,7 +1198,17 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          'observability' => 0o700,
          "observability/{$instance}" => 0o700,
       ];
-      $directory = BOOTGLY_STORAGE_DIR . "observability/{$instance}";
+      $base = Context::locate();
+      $localRoot = Context::$project !== '' && Context::$root !== ''
+         ? rtrim(Context::$root, '/')
+         : '';
+      $prefix = Context::$project !== '' && $localRoot === ''
+         ? 'projects/' . Context::$project . '/'
+         : '';
+      $displayPrefix = $localRoot !== ''
+         ? "{$localRoot}/"
+         : "storage/{$prefix}";
+      $directory = "{$base}observability/{$instance}";
 
       // @
       $demoted = posix_getuid() === 0 && $this->user !== null;
@@ -1000,38 +1221,79 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $user = posix_getpwnam((string) $this->user);
             $UID = $user === false ? -1 : (int) $user['uid'];
          }
-         foreach ($directories as $name => $mode) {
-            $path = BOOTGLY_STORAGE_DIR . $name;
-            if ($created === false && @lstat($path) === false) {
-               @mkdir($path, $mode);
+         // ? Prepare project ancestors fail-closed and verify every ancestor
+         //   inside project/kit storage is a plain directory (never a symlink)
+         if ($created === false && Context::prepare($directory) === false) {
+            $cause = Context::$reason;
+            $reason = $cause !== '' ? " ({$cause})" : '';
+            $refusal = "{$displayPrefix}observability could not be prepared safely{$reason}: the metrics endpoint keeps its snapshots there.";
+         }
+         if ($refusal === null) {
+            if ($localRoot !== '') {
+               $ancestors = [$localRoot];
             }
-            clearstatcache(true, $path);
-            $entry = @lstat($path);
-            if (is_array($entry) === false || ((int) $entry['mode'] & 0170000) !== 0040000) {
-               $made = $created
-                  ? "the startup child running as {$this->user} did not create it — see the cleanup line above"
-                  : 'a link, another kind of file, or it could not be created';
-               $refusal = "storage/{$name} is not a plain directory ({$made}): the metrics endpoint keeps its snapshots there.";
-               break;
+            else {
+               $storage = BOOTGLY_STORAGE_DIR === '/'
+                  ? '/'
+                  : rtrim(BOOTGLY_STORAGE_DIR, '/');
+               $ancestors = [$storage];
+               if (Context::$project !== '') {
+                  $projectsRoot = $storage === '/'
+                     ? '/projects'
+                     : "{$storage}/projects";
+                  $ancestors[] = $projectsRoot;
+                  $ancestors[] = "{$projectsRoot}/" . Context::$project;
+               }
             }
-            if ((int) $entry['uid'] !== $UID) {
-               $refusal = "storage/{$name} belongs to another user: the metrics endpoint's snapshots must be this process' own.";
-               break;
+            foreach ($ancestors as $ancestor) {
+               clearstatcache(true, $ancestor);
+               $ancestorState = @lstat($ancestor);
+               if (
+                  is_array($ancestorState) === false
+                  || ((int) $ancestorState['mode'] & 0170000) !== 0040000
+               ) {
+                  $refusal = "{$displayPrefix}observability has an unsafe ancestor (`{$ancestor}`): the metrics endpoint keeps its snapshots there.";
+                  break;
+               }
             }
-            if (((int) $entry['mode'] & 0o077) !== 0) {
-               $refusal = "storage/{$name} is open to other users: run `chmod 700 {$path}` before starting.";
-               break;
+         }
+         if ($refusal === null) {
+            foreach ($directories as $name => $mode) {
+               $path = "{$base}{$name}";
+               $label = $name;
+               if ($created === false && @lstat($path) === false) {
+                  $previousMask = umask(0077);
+                  try {
+                     @mkdir($path, $mode);
+                  }
+                  finally {
+                     umask($previousMask);
+                  }
+               }
+               clearstatcache(true, $path);
+               $entry = @lstat($path);
+               if (is_array($entry) === false || ((int) $entry['mode'] & 0170000) !== 0040000) {
+                  $made = $created
+                     ? "the startup child running as {$this->user} did not create it — see the cleanup line above"
+                     : 'a link, another kind of file, or it could not be created';
+                  $refusal = "{$displayPrefix}{$label} is not a plain directory ({$made}): the metrics endpoint keeps its snapshots there.";
+                  break;
+               }
+               if ((int) $entry['uid'] !== $UID) {
+                  $refusal = "{$displayPrefix}{$label} belongs to another user: the metrics endpoint's snapshots must be this process' own.";
+                  break;
+               }
+               if (((int) $entry['mode'] & 0o077) !== 0) {
+                  $refusal = "{$displayPrefix}{$label} is open to other users: run `chmod 700 {$path}` before starting.";
+                  break;
+               }
             }
          }
       }
       // ? Without its snapshot directory the endpoint could only answer
       //   this worker's own metrics: the launch is refused
       if ($refusal !== null) {
-         $this->Logger->log(critical: "@\\;Server not started: {$refusal}@\\;");
-         if (Display::$segments === Display::NONE) {
-            fwrite(STDERR, "Server not started: {$refusal}\n");
-         }
-         exit(1);
+         $this->refuse($refusal);
       }
 
       // ? The check after the purge: the endpoint is ready
@@ -1083,14 +1345,28 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       // real-root launch. Never attempt the sweep under an ambiguous setuid
       // identity or when no runtime user was configured.
       if (posix_getuid() !== 0 || $this->user === null) {
+         if (posix_getuid() !== 0 && posix_geteuid() === 0 && RateLimit::$deferred > 0) {
+            $this->refuse('deferred RateLimit shared-memory verification cannot demote safely from a setuid-root process.');
+         }
          $this->Logger->log(
             critical: '@\;Startup upload orphan cleanup skipped: no safe non-root runtime identity is available.@.;'
          );
          return;
       }
 
+      // ! Preload Reporter and its sanitizers before fork()+demote() in case
+      //   the framework tree is not readable by the runtime identity.
+      Reporter::defuse('');
+      $Pair = @stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
       $PID = pcntl_fork();
       if ($PID < 0) {
+         if (is_array($Pair)) {
+            fclose($Pair[0]);
+            fclose($Pair[1]);
+         }
+         if (RateLimit::$deferred > 0) {
+            $this->refuse('privilege-separation fork failed before deferred RateLimit verification.');
+         }
          $this->Logger->log(
             critical: '@\;Startup upload orphan cleanup skipped: privilege-separation fork failed.@.;'
          );
@@ -1098,6 +1374,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       if ($PID === 0) {
+         if (is_array($Pair)) {
+            fclose($Pair[0]);
+         }
          // Auxiliary children must not retain descriptors that represent the
          // serving process or share the upload controller's flock identity.
          // ! An auxiliary child's exit is a handoff — the project keeps serving
@@ -1116,6 +1395,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             fclose($this->daemonReady);
             $this->daemonReady = null;
          }
+         $this->forget();
 
          foreach ($this->Listeners as $Listener) {
             fclose($Listener);
@@ -1134,7 +1414,35 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
          $this->demote();
          if (posix_geteuid() === 0) {
+            if (is_array($Pair)) {
+               @fclose($Pair[1]);
+            }
             exit(1);
+         }
+
+         // @ Verify deferred RateLimit SysV shared-memory stores under the
+         //   real runtime UID before workers serve live traffic.
+         try {
+            RateLimit::verify();
+         }
+         catch (Throwable $Error) {
+            $message = trim(Reporter::defuse($Error->getMessage()));
+            if ($message === '') {
+               $message = 'Deferred RateLimit verification failed.';
+            }
+            $message = substr($message, 0, 4092);
+            if (is_array($Pair)) {
+               @fwrite($Pair[1], "ERR:{$message}");
+               @fclose($Pair[1]);
+            }
+            elseif (defined('STDERR') && is_resource(STDERR)) {
+               @fwrite(STDERR, "Server not started: {$message}\n");
+            }
+            exit(1);
+         }
+         if (is_array($Pair)) {
+            @fwrite($Pair[1], "OK\n");
+            @fclose($Pair[1]);
          }
 
          // @ The metrics endpoint's instance directory first — the sweep may
@@ -1152,6 +1460,10 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          exit(0);
       }
 
+      if (is_array($Pair)) {
+         fclose($Pair[1]);
+      }
+
       $status = 0;
       $reaped = $this->await($PID, $status, 5_000_000_000);
       $timedOut = $reaped === 0;
@@ -1165,20 +1477,36 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $reaped = $this->await($PID, $status, 1_000_000_000);
       }
 
+      $payload = '';
+      if (is_array($Pair)) {
+         stream_set_blocking($Pair[0], false);
+         $raw = @stream_get_contents($Pair[0], 4096);
+         if (is_string($raw)) {
+            $payload = $raw;
+         }
+         fclose($Pair[0]);
+      }
+
       // Never start workers while an untracked cleanup child may still be
       // traversing the upload tree. Parent exit also lets the system reaper
       // adopt a child stuck in uninterruptible kernel I/O.
       if ($reaped !== $PID && $reaped !== -1) {
-         $this->Logger->log(
-            critical: '@\;Startup aborted: the upload cleanup child could not be stopped and reaped safely.@.;'
-         );
-         exit(1);
+         $this->refuse('the upload cleanup child could not be stopped and reaped safely.');
       }
       if ($reaped === -1) {
-         $this->Logger->log(
-            critical: '@\;Startup aborted: the upload cleanup child status could not be verified.@.;'
-         );
-         exit(1);
+         $this->refuse('the upload cleanup child status could not be verified.');
+      }
+
+      if (str_starts_with($payload, 'ERR:')) {
+         $reason = trim(substr($payload, 4));
+         $this->refuse($reason !== '' ? $reason : 'Deferred RateLimit verification failed.');
+      }
+
+      $verified = is_array($Pair)
+         ? trim($payload) === 'OK'
+         : ($timedOut === false && pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0);
+      if (RateLimit::$deferred > 0 && $verified === false) {
+         $this->refuse('Deferred RateLimit verification did not complete in the demoted child.');
       }
 
       if (
@@ -1190,7 +1518,39 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $this->Logger->log(
             critical: '@\;Startup upload orphan cleanup was not completed by the demoted child.@.;'
          );
+         // ? An explicit exit(1) from the demoted child signals a fatal
+         //   startup preflight failure (demotion or deferred RateLimit probe):
+         //   abort before forking workers.
+         if ($timedOut === false && pcntl_wifexited($status) && pcntl_wexitstatus($status) === 1) {
+            if (is_resource($this->daemonReady)) {
+               @fwrite($this->daemonReady, 'fail!Startup upload orphan cleanup was not completed by the demoted child.');
+               @fclose($this->daemonReady);
+               $this->daemonReady = null;
+            }
+            exit(1);
+         }
       }
+   }
+
+   /**
+    * Refuse startup, reporting a sanitized reason to the logger, the daemon
+    * readiness channel (when detached) and STDERR (when display is silenced and
+    * STDERR is still open) before exiting.
+    */
+   private function refuse (string $reason): never
+   {
+      $defused = Reporter::defuse($reason);
+      $this->Logger->log(critical: "@\\;Server not started: {$defused}@\\;");
+      if (is_resource($this->daemonReady)) {
+         @fwrite($this->daemonReady, substr("fail!Server not started: {$defused}", 0, 1029));
+         @fclose($this->daemonReady);
+         $this->daemonReady = null;
+      }
+      if (Display::$segments === Display::NONE && defined('STDERR') && is_resource(STDERR)) {
+         @fwrite(STDERR, "Server not started: {$defused}\n");
+      }
+
+      exit(1);
    }
 
    /**
@@ -1471,7 +1831,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          // Publish the replacement immediately rather than leaving stale
          // topology until the 15-second watchdog tick.
          if ($this->Process->State->check()) {
-            $this->Process->State->save($this->describe());
+            $this->publish();
          }
       }
 
@@ -1638,6 +1998,10 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             continue;
          }
 
+         if (is_resource($Connection->Socket) === false) {
+            continue;
+         }
+
          $Sockets[$id] = $Connection->Socket;
       }
       // ?
@@ -1646,14 +2010,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       // ! Input already waiting (a request, or the peer's close) is read by
-      //   the loop first — keys are kept by the select
-      $Readable = $Sockets;
-      $Writes = null;
-      $Excepts = null;
-      if (@stream_select($Readable, $Writes, $Excepts, 0) === false) {
-         return;
-      }
-
+      //   the loop first — keys are kept by the poll. Poll in bounded chunks
+      //   so a recycling worker with thousands of idle connections never
+      //   doubles its kernel watches or fails open on one bad descriptor.
       // @@ Close the silent ones — connections with bytes still queued in kernel
       //    `SO_SNDBUF` (in-flight response during graceful reload) linger via
       //    `finish()`, while drained TCP/TLS sockets close in 0 ms (H-HSC-32).
@@ -1664,16 +2023,25 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          null,
          Connection::class
       );
-      foreach ($Sockets as $id => $Socket) {
-         if (isSet($Readable[$id])) {
+      foreach (array_chunk($Sockets, 512, preserve_keys: true) as $Chunk) {
+         $Readable = $Chunk;
+         $Writes = [];
+         if (Selector::poll($Readable, $Writes, 0) === false) {
             continue;
          }
 
-         $Connection = Connections::$Connections[$id] ?? null;
-         if ($Connection === null) {
-            continue;
+         // @@ Close the silent ones in this chunk
+         foreach ($Chunk as $id => $Socket) {
+            if (isSet($Readable[$id])) {
+               continue;
+            }
+
+            $Connection = Connections::$Connections[$id] ?? null;
+            if ($Connection === null) {
+               continue;
+            }
+            ($Settle)($Connection);
          }
-         ($Settle)($Connection);
       }
    }
 
@@ -1966,6 +2334,13 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          );
       }
 
+      // ? Validate/prepare project storage ancestors before handing off the tree
+      if (Context::prepare($AutoTLS->path) === false) {
+         throw new RuntimeException(
+            "Auto-TLS storage tree `{$AutoTLS->path}` could not be prepared safely."
+         );
+      }
+
       // @ Hand the storage tree to the demoted runtime user
       if ($this->own($AutoTLS->path) === false) {
          throw new RuntimeException(
@@ -1990,10 +2365,17 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       if (str_starts_with($AutoTLS->challenges, $AutoTLS->path) === false) {
-         if (is_dir($AutoTLS->challenges) === false && mkdir($AutoTLS->challenges, 0700, true) === false) {
+         if (Context::prepare($AutoTLS->challenges) === false) {
             throw new RuntimeException(
-               "Auto-TLS challenge directory `{$AutoTLS->challenges}` could not be created."
+               "Auto-TLS challenge directory `{$AutoTLS->challenges}` could not be prepared safely."
             );
+         }
+         if (is_dir($AutoTLS->challenges) === false) {
+            if (mkdir($AutoTLS->challenges, 0700, true) === false && is_dir($AutoTLS->challenges) === false) {
+               throw new RuntimeException(
+                  "Auto-TLS challenge directory `{$AutoTLS->challenges}` could not be created."
+               );
+            }
          }
          if ($this->own($AutoTLS->challenges) === false) {
             throw new RuntimeException(
@@ -2039,14 +2421,48 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       //   claiming readiness for it was false.
       $error_code = 0;
       $error_message = '';
-      $bindHost = str_contains((string) $this->host, ':')
-         ? "[{$this->host}]"
-         : $this->host;
-      $Gate = @stream_socket_server(
-         "tcp://{$bindHost}:{$AutoTLS->port}",
-         $error_code,
-         $error_message
-      );
+      $endpoints = $this->resolve();
+      $targets = $this->autoTLSListeners !== [] ? $this->autoTLSListeners : [0];
+      $gateHost = $endpoints[$targets[0]]['host'] ?? ($this->host ?? '0.0.0.0');
+      $hasV6 = false;
+      $hasV4Wildcard = false;
+      $hasV6Wildcard = false;
+      foreach ($targets as $listenerIndex) {
+         $candidate = TCP_Server_CLI\Configs::normalize($endpoints[$listenerIndex]['host'] ?? $gateHost);
+         if ($candidate === '::') {
+            $hasV6Wildcard = true;
+            break;
+         }
+         if ($candidate === '0.0.0.0') {
+            $hasV4Wildcard = true;
+         }
+         else if (str_contains($candidate, ':')) {
+            $hasV6 = true;
+         }
+      }
+      if ($hasV6Wildcard || ($hasV4Wildcard && $hasV6)) {
+         $gateHost = '::';
+      }
+      else if ($hasV4Wildcard) {
+         $gateHost = '0.0.0.0';
+      }
+      $gateAddress = self::format($gateHost, $AutoTLS->port);
+      $GateContext = $gateHost === '::'
+         ? stream_context_create(['socket' => ['ipv6_v6only' => false]])
+         : null;
+      $Gate = $GateContext !== null
+         ? @stream_socket_server(
+            "tcp://{$gateAddress}",
+            $error_code,
+            $error_message,
+            STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
+            $GateContext
+         )
+         : @stream_socket_server(
+            "tcp://{$gateAddress}",
+            $error_code,
+            $error_message
+         );
 
       if ($Gate !== false) {
          $this->Gate = $Gate;
@@ -2082,11 +2498,123 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       $this->validator = 0;
       $this->helperReady = false;
 
-      foreach (glob(BOOTGLY_STORAGE_DIR . 'pids/*.json') ?: [] as $state) {
-         if (is_link($state) || $state === $this->Process->State->pidFile) {
+      $storage = rtrim(BOOTGLY_STORAGE_DIR, '/');
+      $projectsPrefix = "{$storage}/projects/";
+      $legacyPrefix = "{$storage}/pids/";
+      $activeProject = Context::$project;
+      $projectRoot = $activeProject !== '' ? Context::locate() : '';
+      $isolatedSpool = $projectRoot !== ''
+         && str_starts_with($AutoTLS->challenges, $projectRoot);
+      $EUID = posix_geteuid();
+      $allowedUIDs = [0, $EUID];
+      if ($this->user !== null) {
+         $userInfo = posix_getpwnam($this->user);
+         if (is_array($userInfo)) {
+            $allowedUIDs[] = (int) $userInfo['uid'];
+         }
+      }
+
+      foreach (States::list() as $state) {
+         if (
+            is_link($state)
+            || $state === $this->Process->State->pidFile
+            || str_ends_with($state, '.json') === false
+         ) {
             continue;
          }
+
+         // ? Resolve candidate project scope and state basename
+         $candidateProject = null;
+         $basename = '';
+         if (str_starts_with($state, $projectsPrefix)) {
+            $relative = substr($state, strlen($projectsPrefix));
+            $parts = explode('/', $relative);
+            if (count($parts) === 3 && $parts[1] === 'pids' && str_ends_with($parts[2], '.json')) {
+               $candidateProject = $parts[0];
+               $basename = substr($parts[2], 0, -5);
+            }
+         }
+         elseif (str_starts_with($state, $legacyPrefix)) {
+            $relative = substr($state, strlen($legacyPrefix));
+            if (str_contains($relative, '/') === false && str_ends_with($relative, '.json')) {
+               $candidateProject = '';
+               $basename = substr($relative, 0, -5);
+            }
+         }
+         if ($candidateProject === null || $basename === '') {
+            continue;
+         }
+
+         // ? Per-project isolated challenge spool: never delegate across projects
+         if ($isolatedSpool) {
+            if ($candidateProject !== '') {
+               if ($candidateProject !== $activeProject) {
+                  continue;
+               }
+            }
+            elseif ($basename !== $activeProject && str_starts_with($basename, "{$activeProject}.") === false) {
+               continue;
+            }
+         }
+
+         // ? Verify the sibling .lock file is regular/0600 and owned by root,
+         //   this process or the configured runtime user
+         $lockFile = substr($state, 0, -5) . '.lock';
+         if (is_link($lockFile)) {
+            continue;
+         }
+         $lockBefore = @lstat($lockFile);
+         if (
+            is_array($lockBefore) === false
+            || ((int) $lockBefore['mode'] & 0170000) !== 0100000
+            || ((int) $lockBefore['mode'] & 0777) !== 0600
+            || in_array((int) $lockBefore['uid'], $allowedUIDs, true) === false
+         ) {
+            continue;
+         }
+
+         // ? Confirm the lock is actively held (contended) without following links
+         $Lock = @fopen($lockFile, 'rb');
+         if ($Lock !== false) {
+            try {
+               $lockOpened = @fstat($Lock);
+               clearstatcache(true, $lockFile);
+               $lockAfter = @lstat($lockFile);
+               if (
+                  is_array($lockOpened) === false
+                  || is_array($lockAfter) === false
+                  || $lockOpened['dev'] !== $lockBefore['dev']
+                  || $lockOpened['ino'] !== $lockBefore['ino']
+                  || $lockAfter['dev'] !== $lockBefore['dev']
+                  || $lockAfter['ino'] !== $lockBefore['ino']
+               ) {
+                  continue;
+               }
+               if (@flock($Lock, LOCK_EX | LOCK_NB)) {
+                  @flock($Lock, LOCK_UN);
+                  continue;
+               }
+            }
+            finally {
+               fclose($Lock);
+            }
+         }
+         elseif ((int) $lockBefore['uid'] === $EUID) {
+            continue;
+         }
+
          $decoded = $this->decode($state);
+         if (
+            $isolatedSpool
+            && $candidateProject === ''
+            && (
+               is_string($decoded['project'] ?? null) === false
+               || $decoded['project'] === ''
+               || Projects::encode($decoded['project']) !== $activeProject
+            )
+         ) {
+            continue;
+         }
          $master = is_array($decoded) ? ($decoded['master'] ?? null) : null;
          $lease = is_array($decoded) ? ($decoded['AutoTLS'] ?? null) : null;
          $helper = is_array($lease) ? ($lease['helper'] ?? null) : null;
@@ -2103,12 +2631,42 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             continue;
          }
 
-         $status = file_get_contents("/proc/{$helper}/status");
+         // ? Canonical kernel-backed authentication proving $master holds this lock
+         try {
+            $CandidateState = new State($basename, null, project: $candidateProject);
+         }
+         catch (Throwable) {
+            continue;
+         }
+         if (
+            $CandidateState->pidFile !== $state
+            || $CandidateState->pidLockFile !== $lockFile
+            || $CandidateState->authenticate($master) === false
+         ) {
+            continue;
+         }
+
+         // ? Verify $helper is a live, non-zombie direct child of $master with
+         //   trusted UID and the ACME helper process title
+         $status = @file_get_contents("/proc/{$helper}/status");
          if (
             is_string($status) === false
             || preg_match('/^State:\s+Z/m', $status) === 1
-            || preg_match('/^PPid:\t(\d+)$/m', $status, $matches) !== 1
+            || preg_match('/^PPid:\s+(\d+)\s*$/m', $status, $matches) !== 1
             || (int) $matches[1] !== $master
+            || preg_match('/^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$/m', $status, $helperUIDs) !== 1
+            || (int) $helperUIDs[1] !== (int) $helperUIDs[2]
+            || (int) $helperUIDs[2] !== (int) $helperUIDs[3]
+            || (int) $helperUIDs[3] !== (int) $helperUIDs[4]
+            || in_array((int) $helperUIDs[1], $allowedUIDs, true) === false
+         ) {
+            continue;
+         }
+
+         $cmdline = @file_get_contents("/proc/{$helper}/cmdline");
+         if (
+            is_string($cmdline) === false
+            || str_contains($cmdline, ': ACME helper') === false
          ) {
             continue;
          }
@@ -2224,9 +2782,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $seconds = (int) $remaining;
             $microseconds = (int) (($remaining - $seconds) * 1_000_000);
             $read = [$Pair[0]];
-            $write = null;
-            $except = null;
-            $selected = @stream_select($read, $write, $except, $seconds, $microseconds);
+            $write = [];
+            $selected = Selector::poll($read, $write, $seconds, $microseconds);
             if ($selected !== 1) {
                break;
             }
@@ -2331,6 +2888,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $Project = BOOTGLY_PROJECT;
          $Project->detached = true;
       }
+      $this->forget();
       fclose($Pair[0]);
       $this->attend($Pair[1], $master);
    }
@@ -2428,8 +2986,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                $write[] = $client['socket'];
             }
          }
-         $except = null;
-         @stream_select($read, $write, $except, 1, 0);
+         Selector::poll($read, $write, 1, 0);
 
          // @ Accept every queued connection without blocking. A fixed cap
          //   bounds descriptors/memory under a validation-port flood.
@@ -2574,7 +3131,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $host = $candidate;
          }
       }
-      $port = $this->port !== null && $this->port !== 443 ? ":{$this->port}" : '';
+      $targetPort = $this->port;
+      if ($this->autoTLSListeners !== []) {
+         $endpoints = $this->resolve();
+         $targetPort = $endpoints[$this->autoTLSListeners[0]]['port'] ?? $this->port;
+      }
+      $port = $targetPort !== null && $targetPort !== 443 ? ":{$targetPort}" : '';
 
       $authority = str_contains($host, ':') ? "[{$host}]" : $host;
 
@@ -2651,7 +3213,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          // Refresh the exported local helper PID/readiness after watchdog
          // recovery. The initial state is saved later by start().
          if ($this->Process->State->check()) {
-            $this->Process->State->save($this->describe());
+            $this->publish();
          }
 
          // @ Manifest watch — generation identity, not a reusable pathname,
@@ -2886,6 +3448,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       pcntl_alarm(1);
 
       // The certifier never accepts application traffic.
+      $this->forget();
       foreach ($this->Listeners as $Listener) {
          fclose($Listener);
       }
@@ -2947,6 +3510,28 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          return false;
       }
 
+      // ? Block async swap/reload signals during Monitor mode and restore the
+      //   caller's exact prior mask via SIG_SETMASK (never SIG_UNBLOCK, which
+      //   would clobber ext/pcntl's handler mask and strand pending signals).
+      $previous = [];
+      $masked = function_exists('pcntl_sigprocmask')
+         && pcntl_sigprocmask(SIG_BLOCK, [SIGURG, SIGUSR1, SIGUSR2], $previous);
+
+      try {
+         return $this->transact($AutoTLS);
+      }
+      finally {
+         if ($masked) {
+            pcntl_sigprocmask(SIG_SETMASK, $previous);
+         }
+      }
+   }
+
+   /**
+    * Inner implementation of `exchange()`, run with rotation signals masked.
+    */
+   private function transact (AutoTLS $AutoTLS): bool
+   {
       $desired = $AutoTLS->Swaps->fetch();
       $generation = $desired['generation'] ?? null;
       $Snapshot = $AutoTLS->snapshot($generation);
@@ -2981,6 +3566,10 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             || $Snapshot->keyHash !== $desired['keyHash']
          ));
 
+      // ! Listener indices managed by Auto-TLS (`[0]` when injected directly
+      //   without `configure()`).
+      $targets = $this->autoTLSListeners !== [] ? $this->autoTLSListeners : [0];
+
       // A replacement worker is forked from the master and inherits its
       // still-retained private credential artifact. If the writable store was
       // removed or changed, recover from that exact inherited artifact instead
@@ -2992,27 +3581,43 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $level === 'child'
          && $mismatch
          && $desired !== null
-         && $this->secure !== null
       ) {
-         $success = $this->swap($this->secure, [
-            'certificate' => $desired['certificateHash'],
-            'key' => $desired['keyHash']
-         ]);
-         $acknowledged = $AutoTLS->Swaps->acknowledge(
-            $desired['attempt'],
-            $desired['generation'],
-            posix_getpid(),
-            $success,
-            $desired['certificateHash'],
-            $desired['keyHash'],
-            $success ? '' : 'replacement worker rejected the inherited active artifact'
-         );
-         if ($success && $acknowledged) {
-            $this->appliedGeneration = $desired['generation'];
-            $this->appliedAttempt = $desired['attempt'];
+         $endpoints = $this->resolve();
+         $recoverable = true;
+         foreach ($targets as $listenerIndex) {
+            if (empty($endpoints[$listenerIndex]['secure'])) {
+               $recoverable = false;
+               break;
+            }
          }
+         if ($recoverable) {
+            /** @var array<int,array<string,mixed>> $inheritedUpdates */
+            $inheritedUpdates = [];
+            foreach ($targets as $listenerIndex) {
+               /** @var array<string,mixed> $inherited */
+               $inherited = $endpoints[$listenerIndex]['secure'];
+               $inheritedUpdates[$listenerIndex] = $inherited;
+            }
+            $success = $this->replace($inheritedUpdates, [
+               'certificate' => $desired['certificateHash'],
+               'key' => $desired['keyHash']
+            ]);
+            $acknowledged = $AutoTLS->Swaps->acknowledge(
+               $desired['attempt'],
+               $desired['generation'],
+               posix_getpid(),
+               $success,
+               $desired['certificateHash'],
+               $desired['keyHash'],
+               $success ? '' : 'replacement worker rejected the inherited active artifact'
+            );
+            if ($success && $acknowledged) {
+               $this->appliedGeneration = $desired['generation'];
+               $this->appliedAttempt = $desired['attempt'];
+            }
 
-         return $success && $acknowledged;
+            return $success && $acknowledged;
+         }
       }
 
       if (
@@ -3037,11 +3642,6 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          return false;
       }
 
-      $secure = $AutoTLS->options + $Snapshot->secure();
-      if (self::$enableHTTP2) {
-         $secure['alpn_protocols'] ??= 'h2,http/1.1';
-      }
-
       if ($level === 'child' && $desired === null) {
          return false;
       }
@@ -3049,7 +3649,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       // # Worker — validate the same bytes again inside swap(), apply, probe
       //   the resulting context and publish an exact-generation acknowledgement.
       if ($level === 'child') {
-         $success = $this->swap($secure, $Snapshot->hash());
+         /** @var array<int,array<string,mixed>> $updates */
+         $updates = [];
+         foreach ($targets as $listenerIndex) {
+            $updates[$listenerIndex] = $this->compose($AutoTLS, $Snapshot, $listenerIndex);
+         }
+         $success = $this->replace($updates, $Snapshot->hash());
          $acknowledged = $AutoTLS->Swaps->acknowledge(
             $desired['attempt'],
             $Snapshot->generation,
@@ -3088,7 +3693,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             return false;
          }
       }
-      if ($this->swap($secure, $Snapshot->hash()) === false) {
+      /** @var array<int,array<string,mixed>> $updates */
+      $updates = [];
+      foreach ($targets as $listenerIndex) {
+         $updates[$listenerIndex] = $this->compose($AutoTLS, $Snapshot, $listenerIndex);
+      }
+      if ($this->replace($updates, $Snapshot->hash()) === false) {
          $this->Logger->log(error: '@\\;Auto-TLS: master rejected the validated swap generation.@\\;');
          return false;
       }
@@ -3111,6 +3721,64 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
       $this->Process->Signals->send(SIGURG, master: false, children: true);
       return true;
+   }
+
+   /**
+    * Build the TLS context for one Auto-TLS listener with safe defaults and its
+    * per-listener ALPN offer.
+    *
+    * @return array<string,mixed>
+    */
+   private function compose (AutoTLS $AutoTLS, CertificateSnapshot $Snapshot, int $listener): array
+   {
+      $secure = $AutoTLS->options + $Snapshot->secure();
+      $secure += [
+         'verify_peer'      => false,
+         'verify_peer_name' => false,
+      ];
+      $mode = self::$modes[$listener] ?? self::$protocols;
+      if ($mode !== Protocols::HTTP1 && self::$enableHTTP2) {
+         if ($mode === Protocols::HTTP2) {
+            $secure['alpn_protocols'] = 'h2';
+         }
+         else {
+            $secure['alpn_protocols'] ??= 'h2,http/1.1';
+         }
+      }
+      else if (
+         $mode === Protocols::HTTP1
+         && isSet($secure['alpn_protocols'])
+         && (is_string($secure['alpn_protocols']) || $secure['alpn_protocols'] instanceof Stringable)
+      ) {
+         $tokens = [];
+         foreach (explode(',', (string) $secure['alpn_protocols']) as $token) {
+            $token = trim($token);
+            if ($token !== '' && strtolower($token) !== 'h2') {
+               $tokens[] = $token;
+            }
+         }
+         $secure['alpn_protocols'] = $tokens !== []
+            ? implode(',', $tokens)
+            : 'http/1.1';
+      }
+
+      // :
+      return $secure;
+   }
+
+   /**
+    * Annotate non-Auto HTTP protocol modes in `advertise()` for multi-listener
+    * banners.
+    */
+   protected function annotate (int $index): string
+   {
+      $mode = self::$modes[$index] ?? self::$protocols;
+
+      return match ($mode) {
+         Protocols::HTTP1 => ' [HTTP/1.1]',
+         Protocols::HTTP2 => ' [HTTP/2]',
+         Protocols::Auto => ''
+      };
    }
 
    /** Check worker acknowledgements without blocking the master loop. */
@@ -3229,6 +3897,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     * (the demoted certifier and helper must read/write it). Root-created
     * ancestors inside the storage dir are handed over too — the runtime
     * identity must be able to TRAVERSE into its own tree.
+    *
+    * Shared project containers (`storage/projects` and
+    * `storage/projects/<scope>`) are never chowned: a target equal to either
+    * is refused, and ancestor handoff for any target beneath
+    * `storage/projects/<scope>/` is capped at `storage/projects/<scope>` even
+    * when no project context is mounted.
     */
    private function own (string $directory): bool
    {
@@ -3237,7 +3911,161 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          return true;
       }
 
-      if (is_link($directory) || is_dir($directory) === false) {
+      clearstatcache(true);
+
+      if ($directory === '' || str_contains($directory, "\0")) {
+         return false;
+      }
+
+      // ! Derive the canonical kit storage root and shared projects container
+      $kitStorage = '';
+      $kitPrefix = '';
+      $projects = '';
+      $relativePrefixes = [];
+      $anchor = null;
+      if (defined('BOOTGLY_STORAGE_DIR')) {
+         $rawStorage = BOOTGLY_STORAGE_DIR;
+         $rawPrefix = rtrim($rawStorage, '/');
+         $storageAbsolute = str_starts_with($rawStorage, '/');
+         if ($rawPrefix !== '' || $storageAbsolute) {
+            if (str_contains($rawStorage, "\0")) {
+               return false;
+            }
+            // ! Capture the shared process-wide relative anchor before early validation returns
+            $anchor = $storageAbsolute === false ? Context::anchor() : null;
+            $sawNamedSegment = false;
+            foreach (explode('/', $rawStorage) as $segment) {
+               if ($segment === '' || $segment === '.') {
+                  continue;
+               }
+               if ($segment === '..') {
+                  if ($storageAbsolute || $sawNamedSegment) {
+                     return false;
+                  }
+                  continue;
+               }
+               $sawNamedSegment = true;
+            }
+
+            if ($storageAbsolute) {
+               [$kitStorage] = self::normalize($rawStorage);
+            }
+            else {
+               if ($anchor === null) {
+                  return false;
+               }
+
+               $relativePrefixes[] = $rawPrefix;
+               [$lexicalStorage] = self::normalize($rawStorage);
+               if (
+                  $lexicalStorage !== ''
+                  && in_array($lexicalStorage, $relativePrefixes, true) === false
+               ) {
+                  $relativePrefixes[] = $lexicalStorage;
+               }
+
+               $anchorBase = rtrim($anchor, '/');
+               [$kitStorage] = self::normalize("{$anchorBase}/{$rawStorage}");
+            }
+
+            if ($kitStorage !== '') {
+               $kitPrefix = $kitStorage === '/' ? '/' : "{$kitStorage}/";
+               $projects = $kitStorage === '/' ? '/projects' : "{$kitStorage}/projects";
+            }
+         }
+      }
+
+      // ! Resolve relative paths against cwd (anchoring relative storage prefixes) and lexically normalize
+      $candidate = $directory;
+      if (str_starts_with($candidate, '/') === false) {
+         $currentCwd = getcwd();
+         if (is_string($currentCwd) === false) {
+            return false;
+         }
+
+         $rewritten = false;
+         if ($relativePrefixes !== [] && $currentCwd === $anchor) {
+            $stripped = $candidate;
+            while (str_starts_with($stripped, './') === true) {
+               $stripped = substr($stripped, 2);
+            }
+            $candidates = $stripped !== '' && $stripped !== $candidate
+               ? [$candidate, $stripped]
+               : [$candidate];
+            foreach ($candidates as $candidatePath) {
+               foreach ($relativePrefixes as $prefix) {
+                  if ($candidatePath === $prefix || str_starts_with($candidatePath, "{$prefix}/")) {
+                     $tail = substr($candidatePath, strlen($prefix));
+                     $candidate = $tail === ''
+                        ? $kitStorage
+                        : ($kitStorage === '/' ? $tail : "{$kitStorage}{$tail}");
+                     $rewritten = true;
+
+                     break 2;
+                  }
+               }
+            }
+         }
+         if ($rewritten === false) {
+            $cwdBase = rtrim($currentCwd, '/');
+            $candidate = "{$cwdBase}/{$candidate}";
+         }
+      }
+
+      [$normalized, $traversed, $touchedStorage] = self::normalize(
+         $candidate,
+         $kitStorage,
+         $kitPrefix
+      );
+      if ($normalized === '' || $normalized === '/' || ($traversed && $touchedStorage)) {
+         return false;
+      }
+
+      // ? Never chown `/`, kit storage, any ancestor of `storage/projects`,
+      //   `storage/projects`, or a direct project root `storage/projects/<scope>`,
+      //   and cap ancestor handoff at the project root for any target inside
+      //   `storage/projects/<scope>/` while keeping kit-level targets capped at
+      //   kit storage even when a project context is mounted.
+      $storage = $kitStorage;
+      $effectiveKit = $kitStorage;
+      $effectiveProjects = $projects;
+      $localRoot = '';
+      if (Context::$project !== '' && Context::$root !== '') {
+         [$normalizedRoot] = self::normalize(Context::$root);
+         if ($normalizedRoot !== '' && $normalizedRoot !== '/') {
+            $localRoot = $normalizedRoot;
+         }
+      }
+      if ($localRoot !== '' && ($normalized === $localRoot || str_starts_with("{$localRoot}/", "{$normalized}/"))) {
+         return false;
+      }
+      if ($localRoot !== '' && str_starts_with($normalized, "{$localRoot}/")) {
+         $storage = $localRoot;
+         $effectiveKit = $localRoot;
+         $effectiveProjects = '';
+      }
+      elseif ($projects !== '') {
+         if (
+            $normalized === '/'
+            || $normalized === $kitStorage
+            || $normalized === $projects
+            || str_starts_with("{$projects}/", "{$normalized}/")
+         ) {
+            return false;
+         }
+
+         $projectsPrefix = "{$projects}/";
+         if (str_starts_with($normalized, $projectsPrefix)) {
+            $tail = explode('/', substr($normalized, strlen($projectsPrefix)), 2);
+            if (count($tail) < 2) {
+               return false;
+            }
+
+            $storage = "{$projects}/{$tail[0]}";
+         }
+      }
+
+      if (is_link($normalized) || is_dir($normalized) === false) {
          return false;
       }
 
@@ -3245,7 +4073,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       //   user with write access could aim a privileged recursive chown
       //   elsewhere (containment; name-based, re-checked per boot)
       $walk = '';
-      foreach (explode('/', trim($directory, '/')) as $segment) {
+      foreach (explode('/', trim($normalized, '/')) as $segment) {
          if ($segment === '') {
             continue;
          }
@@ -3256,13 +4084,143 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          }
       }
 
+      // ! Resolve the configured runtime user to its numeric UID (`0` when
+      //   only a group is configured); refuse if a named user cannot resolve.
+      $targetUID = 0;
+      if ($this->user !== null) {
+         $userInfo = posix_getpwnam($this->user);
+         if (is_array($userInfo)) {
+            $targetUID = (int) $userInfo['uid'];
+         }
+         elseif (preg_match('/^[0-9]+$/', $this->user) === 1) {
+            $targetUID = (int) $this->user;
+         }
+         else {
+            return false;
+         }
+      }
+
+      // ! Inspect `/` and process UID-map/capabilities once so canonical kit
+      //   resolution and ancestor verification share the same host-root model.
+      $rootStatus = @lstat('/');
+      $hostRootUID = is_array($rootStatus) ? (int) $rootStatus['uid'] : 0;
+      $hostRootMapped = true;
+      $hasDacOverride = false;
+      if ($hostRootUID !== 0) {
+         $uidMap = @file_get_contents('/proc/self/uid_map');
+         if (is_string($uidMap)) {
+            $parsedMap = false;
+            $mapped = false;
+            foreach (explode("\n", $uidMap) as $line) {
+               if (preg_match('/^\s*(\d+)\s+\d+\s+(\d+)/', $line, $matches) !== 1) {
+                  continue;
+               }
+               $parsedMap = true;
+               $insideStart = (int) $matches[1];
+               $rangeLength = (int) $matches[2];
+               if ($hostRootUID >= $insideStart && ($hostRootUID - $insideStart) < $rangeLength) {
+                  $mapped = true;
+
+                  break;
+               }
+            }
+            if ($parsedMap) {
+               $hostRootMapped = $mapped;
+            }
+         }
+         if ($hostRootMapped) {
+            $procStatus = @file_get_contents('/proc/self/status');
+            if (
+               is_string($procStatus)
+               && preg_match('/^CapEff:\s*([0-9a-fA-F]+)/m', $procStatus, $matches) === 1
+            ) {
+               $hasDacOverride = (((int) hexdec(substr($matches[1], -1))) & 0x2) !== 0;
+            }
+         }
+      }
+
+      // ? Also enforce the same boundary against realpath aliases (e.g. when
+      //   `BOOTGLY_STORAGE_DIR` crosses a symlinked prefix such as `/var/run`
+      //   and the target is passed through its canonical real path). Resolve
+      //   `$kitStorage` component by component so every ancestor and symlink
+      //   hop is authenticated as trusted root/host-root even before `storage/`
+      //   exists on disk.
+      if ($effectiveProjects !== '') {
+         $realTarget = realpath($normalized);
+         if ($realTarget === false || $realTarget === '/' || $realTarget !== $normalized) {
+            return false;
+         }
+         $realKit = self::canonicalize(
+            $kitStorage,
+            $targetUID,
+            $hostRootUID,
+            $hostRootMapped,
+            $hasDacOverride
+         );
+         if ($realKit !== null) {
+            $realKitPrefix = $realKit === '/' ? '/' : "{$realKit}/";
+            if ($traversed && $realKit !== $kitStorage) {
+               [, , $touchedRealStorage] = self::normalize(
+                  $candidate,
+                  $realKit,
+                  $realKitPrefix
+               );
+               if ($touchedRealStorage) {
+                  return false;
+               }
+            }
+            if (
+               $realTarget === $realKit
+               || str_starts_with($realKitPrefix, "{$realTarget}/")
+            ) {
+               return false;
+            }
+            if ($storage === $kitStorage && str_starts_with($realTarget, $realKitPrefix)) {
+               $storage = $realKit;
+               $effectiveKit = $realKit;
+            }
+
+            // ? Bootgly forbids `storage/projects` from being a symlink
+            //   (`Context::prepare()` and `Storage\Drivers\Local` reject
+            //   `is_link($projects)`). Never follow a symlink at
+            //   `storage/projects` here either — derive `$realProjects` solely
+            //   from the verified canonical `$realKit`.
+            $realProjects = $realKit === '/' ? '/projects' : "{$realKit}/projects";
+            $realProjectsPrefix = "{$realProjects}/";
+            if (
+               $realTarget === $realProjects
+               || str_starts_with($realProjectsPrefix, "{$realTarget}/")
+            ) {
+               return false;
+            }
+
+            if (str_starts_with($realTarget, $realProjectsPrefix)) {
+               $realTail = explode('/', substr($realTarget, strlen($realProjectsPrefix)), 2);
+               if (count($realTail) < 2) {
+                  return false;
+               }
+
+               $realScope = "{$realProjectsPrefix}{$realTail[0]}";
+               $storagePrefix = $storage === '/' ? '/' : "{$storage}/";
+               if (
+                  $storage === ''
+                  || str_starts_with($realTarget, $storagePrefix) === false
+                  || strlen($realScope) > strlen($storage)
+               ) {
+                  $storage = $realScope;
+                  $effectiveKit = $realKit;
+                  $effectiveProjects = $realProjects;
+               }
+            }
+         }
+      }
+
       // ! Root-created ancestors (a privileged recursive mkdir defaults them
       //   to 0700 root) would strand the demoted runtime outside its own
-      //   tree. Hand every root-owned ancestor inside the storage dir over
-      //   as well — the directories themselves only, never their contents.
-      $storage = rtrim(BOOTGLY_STORAGE_DIR, '/');
+      //   tree. Hand every root-owned ancestor inside the capped storage root
+      //   over as well — the directories themselves only, never their contents.
       $chain = [];
-      $ancestor = rtrim($directory, '/');
+      $ancestor = $normalized;
       while (true) {
          $ancestor = dirname($ancestor);
          if (
@@ -3275,69 +4233,693 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          }
          $chain[] = $ancestor;
       }
-      // ---
-
-      // @ Hand the tree itself over first (audit C6). Every ancestor handoff
-      //   below GRANTS the runtime identity write access, so it must never
-      //   run while this walk is still resolving names underneath it.
-      if ($this->walk($directory) === false) {
-         return false;
+      $inStorage = $storage !== '' && $storage !== '/' && $ancestor === $storage;
+      if ($inStorage === false) {
+         $chain = [];
       }
 
-      // ---
+      // ? Verify the target directory, every intermediate ancestor in `$chain`,
+      //   the storage cap (or custom parent outside storage), and every
+      //   ancestor above them up to `/` BEFORE walking the target tree —
+      //   reject symlinks, non-directories, unsafe permissions, foreign owners,
+      //   and any root-owned intermediate ancestor beneath a non-root-owned
+      //   parent (while still allowing a newly minted root-owned target leaf
+      //   beneath an already runtime-owned `$chain`).
+      clearstatcache(true, $normalized);
+      $targetStatus = @lstat($normalized);
+      if (
+         is_array($targetStatus) === false
+         || ((int) $targetStatus['mode'] & 0170000) !== 0040000
+      ) {
+         return false;
+      }
+      $targetDirUID = (int) $targetStatus['uid'];
+      if ($targetDirUID !== 0 && $targetDirUID !== $targetUID) {
+         return false;
+      }
+      $sawRoot = false;
+      $chainEntries = [];
+      foreach ($chain as $parent) {
+         clearstatcache(true, $parent);
+         $status = @lstat($parent);
+         if (
+            is_array($status) === false
+            || ((int) $status['mode'] & 0170000) !== 0040000
+            || ((int) $status['mode'] & 0022) !== 0
+         ) {
+            return false;
+         }
+         $parentUID = (int) $status['uid'];
+         if ($parentUID !== 0 && $parentUID !== $targetUID) {
+            return false;
+         }
+         if ($parentUID === 0) {
+            $sawRoot = true;
+         }
+         elseif ($sawRoot) {
+            return false;
+         }
+         $chainEntries[] = [$parent, $status['dev'], $status['ino']];
+      }
 
-      if ($ancestor === $storage) {
-         foreach (array_reverse($chain) as $parent) {
-            $status = @stat($parent);
-            if ($status === false) {
+      // ? Validate the storage cap directories (or the immediate parent of a
+      //   custom path outside kit storage) and all ancestors above them up to `/`.
+      if ($inStorage) {
+         $caps = [$storage];
+         $capCursor = $storage;
+         while (
+            $effectiveKit !== ''
+            && $effectiveKit !== '/'
+            && $capCursor !== $effectiveKit
+            && strlen($capCursor) > strlen($effectiveKit)
+            && str_starts_with($capCursor, "{$effectiveKit}/")
+         ) {
+            $capCursor = dirname($capCursor);
+            $caps[] = $capCursor;
+         }
+         if (
+            $effectiveProjects !== ''
+            && $effectiveProjects !== '/'
+            && in_array($effectiveProjects, $caps, true) === false
+            && str_starts_with($storage, "{$effectiveProjects}/")
+         ) {
+            $caps[] = $effectiveProjects;
+         }
+
+         foreach ($caps as $cap) {
+            clearstatcache(true, $cap);
+            $capStatus = @lstat($cap);
+            if (
+               is_array($capStatus) === false
+               || ((int) $capStatus['mode'] & 0170000) !== 0040000
+            ) {
                return false;
             }
-            if ($status['uid'] !== 0) {
-               continue;
-            }
-            if ($this->user !== null && lchown($parent, $this->user) === false) {
+            $capUID = (int) $capStatus['uid'];
+            if ($capUID !== 0 && $capUID !== $targetUID) {
                return false;
             }
-            if ($this->group !== null && lchgrp($parent, $this->group) === false) {
+            if ($capUID === 0) {
+               $sawRoot = true;
+            }
+            elseif ($sawRoot) {
                return false;
             }
+            $capMode = (int) $capStatus['mode'];
+            if (($capMode & 0002) !== 0) {
+               return false;
+            }
+            if (($capMode & 0020) !== 0) {
+               $sharedRoot = $effectiveProjects !== ''
+                  && ($cap === $effectiveKit || $cap === $effectiveProjects);
+               if ($sharedRoot === false || ($capMode & 01000) === 0 || $capUID !== 0) {
+                  return false;
+               }
+            }
+         }
+
+         $above = $caps[count($caps) - 1];
+      }
+      else {
+         $customParent = dirname($normalized);
+         if ($customParent !== '/' && $customParent !== '.') {
+            clearstatcache(true, $customParent);
+            $parentStatus = @lstat($customParent);
+            if (
+               is_array($parentStatus) === false
+               || ((int) $parentStatus['mode'] & 0170000) !== 0040000
+               || ((int) $parentStatus['mode'] & 0022) !== 0
+            ) {
+               return false;
+            }
+            $customParentUID = (int) $parentStatus['uid'];
+            if ($customParentUID !== 0 && $customParentUID !== $targetUID) {
+               return false;
+            }
+            if ($customParentUID === 0) {
+               $sawRoot = true;
+            }
+            $above = $customParent;
+         }
+         else {
+            $above = $normalized;
          }
       }
 
-      return true;
+      while ($above !== '/' && $above !== '.') {
+         $above = dirname($above);
+         clearstatcache(true, $above);
+         $aboveStatus = @lstat($above);
+         if (
+            is_array($aboveStatus) === false
+            || ((int) $aboveStatus['mode'] & 0170000) !== 0040000
+         ) {
+            return false;
+         }
+         $aboveMode = (int) $aboveStatus['mode'];
+         if (($aboveMode & 0022) !== 0 && ($aboveMode & 01000) === 0) {
+            return false;
+         }
+         $aboveUID = (int) $aboveStatus['uid'];
+         $isHostRoot = $aboveUID === 0;
+         $verifiedToRoot = false;
+         if ($isHostRoot === false && $hostRootUID !== 0 && $aboveUID === $hostRootUID) {
+            if ($hostRootMapped === false) {
+               // ! When `$hostRootUID` is absent from `/proc/self/uid_map`, every
+               //   inode reporting it is an unmapped host UID (e.g. host root).
+               $isHostRoot = true;
+            }
+            elseif ($above === '/') {
+               // ! `/` itself defined `$hostRootUID` via `lstat('/')`.
+               $isHostRoot = true;
+            }
+            elseif (
+               in_array($above, ['/tmp', '/var/tmp', '/dev/shm'], true)
+               && ($aboveMode & 01000) !== 0
+               && ($aboveMode & 0002) !== 0
+            ) {
+               // ! Sticky world-writable system temp roots: verify every strict
+               //   ancestor up to `/` is a real, non-writable root/host-root dir.
+               $chainValid = true;
+               $tempAncestor = dirname($above);
+               while (true) {
+                  clearstatcache(true, $tempAncestor);
+                  if (is_link($tempAncestor) === true) {
+                     $chainValid = false;
+
+                     break;
+                  }
+                  $tempStatus = @lstat($tempAncestor);
+                  if (
+                     is_array($tempStatus) === false
+                     || ((int) $tempStatus['mode'] & 0170000) !== 0040000
+                     || ((int) $tempStatus['mode'] & 0022) !== 0
+                  ) {
+                     $chainValid = false;
+
+                     break;
+                  }
+                  $tempUID = (int) $tempStatus['uid'];
+                  if (in_array($tempUID, [0, $hostRootUID], true) === false) {
+                     $chainValid = false;
+
+                     break;
+                  }
+                  if (
+                     $tempUID === $hostRootUID
+                     && (
+                        ($hasDacOverride === true && is_writable($tempAncestor) === true)
+                        || ($hasDacOverride === false && $tempAncestor !== '/')
+                     )
+                  ) {
+                     $chainValid = false;
+
+                     break;
+                  }
+                  if ($tempAncestor === '/') {
+                     break;
+                  }
+                  $tempParent = dirname($tempAncestor);
+                  if ($tempParent === $tempAncestor) {
+                     $chainValid = false;
+
+                     break;
+                  }
+                  $tempAncestor = $tempParent;
+               }
+               $isHostRoot = $chainValid;
+               $verifiedToRoot = $chainValid;
+            }
+            elseif ($hasDacOverride && ($aboveMode & 0002) === 0) {
+               // ! With CAP_DAC_OVERRIDE intact, container UID 0 cannot write
+               //   unmapped host-root 0755/0555 dirs (is_writable === false),
+               //   whereas mapped nobody (65534) dirs report is_writable === true.
+               clearstatcache(true, $above);
+               $isHostRoot = is_writable($above) === false;
+            }
+         }
+         if ($isHostRoot === false && $aboveUID !== $targetUID) {
+            return false;
+         }
+         if (($aboveMode & 0022) !== 0 && $isHostRoot === false) {
+            return false;
+         }
+         if ($isHostRoot) {
+            $sawRoot = true;
+         }
+         elseif ($sawRoot) {
+            return false;
+         }
+         if ($above === '/' || $verifiedToRoot) {
+            break;
+         }
+      }
+      // ---
+
+      $previousCwd = getcwd();
+      if (is_string($previousCwd) === false) {
+         return false;
+      }
+
+      try {
+         // @ Pin the verified target directory inode before walking it (audit C6).
+         //   Every ancestor handoff below GRANTS the runtime identity write
+         //   access, so it must never run while this walk is still active.
+         if ($this->descend($normalized) === false) {
+            return false;
+         }
+         clearstatcache(true);
+         $here = @lstat('.');
+         if (
+            is_array($here) === false
+            || ((int) $here['mode'] & 0170000) !== 0040000
+            || $here['dev'] !== $targetStatus['dev']
+            || $here['ino'] !== $targetStatus['ino']
+         ) {
+            return false;
+         }
+         if ($this->walk($targetUID) === false) {
+            return false;
+         }
+
+         // ---
+
+         // @ Hand over root-owned ancestors bottom-up on each pinned inode so
+         //   no multi-component pathname lookup crosses an attacker-writable dir.
+         $sawRoot = false;
+         foreach ($chainEntries as [$parent, $expectedDev, $expectedIno]) {
+            if ($this->descend($parent) === false) {
+               return false;
+            }
+            clearstatcache(true);
+            $status = @lstat('.');
+            if (
+               is_array($status) === false
+               || ((int) $status['mode'] & 0170000) !== 0040000
+               || ((int) $status['mode'] & 0022) !== 0
+               || $status['dev'] !== $expectedDev
+               || $status['ino'] !== $expectedIno
+            ) {
+               return false;
+            }
+            $parentUID = (int) $status['uid'];
+            if ($parentUID !== 0 && $parentUID !== $targetUID) {
+               return false;
+            }
+            if ($parentUID !== 0) {
+               if ($sawRoot) {
+                  return false;
+               }
+               continue;
+            }
+            $sawRoot = true;
+            if ($this->user !== null && @lchown('.', $targetUID) === false) {
+               return false;
+            }
+            if ($this->group !== null && @lchgrp('.', $this->group) === false) {
+               return false;
+            }
+         }
+
+         // :
+         return true;
+      }
+      finally {
+         if (@chdir($previousCwd) === false) {
+            @chdir('/');
+         }
+      }
    }
 
    /**
-    * Hand one managed subtree to the runtime identity, contents before the
-    * directory that holds them (audit C6).
+    * Pin the current working directory to `$path` by descending one path
+    * component at a time from `/`, verifying at each step that the entry is a
+    * real directory whose `dev`/`ino` and kernel-resolved `getcwd()` match.
+    */
+   private function descend (string $path): bool
+   {
+      if (str_starts_with($path, '/') === false || @chdir('/') === false) {
+         return false;
+      }
+
+      $built = '';
+      foreach (explode('/', ltrim($path, '/')) as $segment) {
+         if ($segment === '') {
+            continue;
+         }
+         if ($segment === '.' || $segment === '..') {
+            return false;
+         }
+
+         $built .= "/{$segment}";
+         clearstatcache(true);
+         $before = @lstat($segment);
+         if (
+            is_array($before) === false
+            || ((int) $before['mode'] & 0170000) !== 0040000
+         ) {
+            return false;
+         }
+         if (@chdir($segment) === false) {
+            return false;
+         }
+         clearstatcache(true);
+         $after = @lstat('.');
+         if (
+            is_array($after) === false
+            || ((int) $after['mode'] & 0170000) !== 0040000
+            || $after['dev'] !== $before['dev']
+            || $after['ino'] !== $before['ino']
+         ) {
+            return false;
+         }
+         if (getcwd() !== $built) {
+            return false;
+         }
+      }
+
+      // :
+      return $built !== '';
+   }
+
+   /**
+    * Lexically normalize a POSIX path without touching the filesystem,
+    * collapsing repeated `/` and `.` segments, resolving `..`, and optionally
+    * tracking whether any intermediate or final prefix touched `$storage`.
+    *
+    * @return array{0:string,1:bool,2:bool} `[normalizedPath, sawParentTraversal, touchedStorage]`
+    */
+   private static function normalize (
+      string $path,
+      string $storage = '',
+      string $storagePrefix = ''
+   ): array
+   {
+      if ($path === '') {
+         return ['', false, false];
+      }
+
+      $absolute = str_starts_with($path, '/');
+      $parts = [];
+      $traversed = false;
+      $touchedStorage = $storage === '/' && $absolute;
+
+      $matchesStorage = static function () use (
+         &$parts,
+         $absolute,
+         $storage,
+         $storagePrefix
+      ): bool {
+         if ($storage === '') {
+            return false;
+         }
+         $current = ($absolute ? '/' : '') . implode('/', $parts);
+         if ($current === '') {
+            $current = $absolute ? '/' : '.';
+         }
+
+         return $current === $storage
+            || str_starts_with("{$current}/", $storagePrefix);
+      };
+
+      foreach (explode('/', $path) as $segment) {
+         if ($segment === '' || $segment === '.') {
+            continue;
+         }
+         if ($segment === '..') {
+            $traversed = true;
+            if ($touchedStorage === false && $matchesStorage()) {
+               $touchedStorage = true;
+            }
+            if ($parts !== [] && $parts[count($parts) - 1] !== '..') {
+               array_pop($parts);
+            }
+            elseif ($absolute === false) {
+               $parts[] = '..';
+            }
+            if ($touchedStorage === false && $matchesStorage()) {
+               $touchedStorage = true;
+            }
+
+            continue;
+         }
+         $parts[] = $segment;
+         if ($touchedStorage === false && $matchesStorage()) {
+            $touchedStorage = true;
+         }
+      }
+
+      $normalized = ($absolute ? '/' : '') . implode('/', $parts);
+      if ($normalized === '') {
+         $normalized = $absolute ? '/' : '.';
+      }
+      if ($touchedStorage === false && $matchesStorage()) {
+         $touchedStorage = true;
+      }
+
+      // :
+      return [$normalized, $traversed, $touchedStorage];
+   }
+
+   /**
+    * Resolve `$path` component by component into its canonical filesystem path,
+    * authenticating every strict ancestor directory and every symlink hop as
+    * trusted root/host-root. Allows absent trailing segments only from literal
+    * `$path` components (never through a dangling symlink) and leaves the final
+    * existing directory's owner and mode to the caller's cap checks.
+    */
+   private static function canonicalize (
+      string $path,
+      int $targetUID,
+      int $hostRootUID,
+      bool $hostRootMapped,
+      bool $hasDacOverride
+   ): null|string
+   {
+      if (str_starts_with($path, '/') === false) {
+         return null;
+      }
+
+      clearstatcache(true, '/');
+      $rootStat = @lstat('/');
+      if (
+         is_array($rootStat) === false
+         || ((int) $rootStat['mode'] & 0170000) !== 0040000
+      ) {
+         return null;
+      }
+
+      $rootMode = (int) $rootStat['mode'];
+      $rootIsHostRoot = $hostRootUID !== 0 && (int) $rootStat['uid'] === $hostRootUID;
+
+      $current = '/';
+      $parentMode = $rootMode;
+      $parentIsHostRoot = $rootIsHostRoot;
+      $inRuntimeDir = false;
+      $missing = false;
+      $expansions = 0;
+
+      $queue = [];
+      foreach (explode('/', ltrim($path, '/')) as $segment) {
+         if ($segment === '' || $segment === '.') {
+            continue;
+         }
+         $queue[] = [$segment, false];
+      }
+
+      // @@ Walk each path segment, authenticating ancestors and symlink hops
+      while ($queue !== []) {
+         [$segment, $fromLink] = array_shift($queue);
+         if ($segment === '..') {
+            if ($missing || $inRuntimeDir) {
+               return null;
+            }
+            $current = dirname($current);
+            clearstatcache(true, $current);
+            $parentStat = @lstat($current);
+            if (
+               is_array($parentStat) === false
+               || ((int) $parentStat['mode'] & 0170000) !== 0040000
+            ) {
+               return null;
+            }
+            $parentMode = (int) $parentStat['mode'];
+            $parentIsHostRoot = $hostRootUID !== 0
+               && (int) $parentStat['uid'] === $hostRootUID;
+
+            continue;
+         }
+
+         $next = $current === '/' ? "/{$segment}" : "{$current}/{$segment}";
+         if ($missing) {
+            if ($fromLink) {
+               return null;
+            }
+            $current = $next;
+
+            continue;
+         }
+
+         clearstatcache(true, $next);
+         $stat = @lstat($next);
+         if (is_array($stat) === false) {
+            if ($fromLink) {
+               return null;
+            }
+            $missing = true;
+            $current = $next;
+
+            continue;
+         }
+
+         $mode = (int) $stat['mode'];
+         $type = $mode & 0170000;
+         $uid = (int) $stat['uid'];
+
+         // ?: Existing directory component
+         if ($type === 0040000) {
+            // ?: Final directory of `$path` — its owner and mode are strictly
+            //    validated by `$caps` so unsafe `storage/` caps still reject
+            //    instead of falling back to custom-path handling.
+            if ($queue === []) {
+               $current = $next;
+
+               break;
+            }
+
+            $isSystemTempRoot = in_array($next, ['/tmp', '/var/tmp', '/dev/shm'], true)
+               && ($mode & 01000) !== 0
+               && ($mode & 0002) !== 0;
+
+            $isTrustedRoot = $uid === 0;
+            if ($isTrustedRoot === false && $hostRootUID !== 0 && $uid === $hostRootUID) {
+               if ($hostRootMapped === false) {
+                  $isTrustedRoot = true;
+               }
+               elseif ($isSystemTempRoot) {
+                  $isTrustedRoot = true;
+               }
+               elseif (($mode & 0002) === 0 && $hasDacOverride && is_writable($next) === false) {
+                  $isTrustedRoot = true;
+               }
+            }
+            if ($isTrustedRoot === false) {
+               if (
+                  $targetUID !== 0
+                  && $uid === $targetUID
+                  && ($mode & 0022) === 0
+               ) {
+                  $inRuntimeDir = true;
+               }
+               else {
+                  return null;
+               }
+            }
+            elseif (($mode & 0022) !== 0 && ($mode & 01000) === 0) {
+               return null;
+            }
+
+            $current = $next;
+            $parentMode = $mode;
+            $parentIsHostRoot = $hostRootUID !== 0 && $uid === $hostRootUID;
+
+            continue;
+         }
+
+         // ?: Symlink component — authenticate hop and expand inline
+         if ($type === 0120000) {
+            if ($inRuntimeDir) {
+               return null;
+            }
+            $isTrustedLink = $uid === 0
+               || (
+                  $hostRootUID !== 0
+                  && $uid === $hostRootUID
+                  && ($parentMode & 0022) === 0
+                  && $parentIsHostRoot
+               );
+            if ($isTrustedLink === false) {
+               return null;
+            }
+            if (++$expansions > 16) {
+               return null;
+            }
+            $linkTarget = @readlink($next);
+            if (is_string($linkTarget) === false) {
+               return null;
+            }
+            if (str_starts_with($linkTarget, '/')) {
+               $current = '/';
+               $parentMode = $rootMode;
+               $parentIsHostRoot = $rootIsHostRoot;
+            }
+
+            $linkSegments = [];
+            foreach (explode('/', ltrim($linkTarget, '/')) as $linkSegment) {
+               if ($linkSegment === '' || $linkSegment === '.') {
+                  continue;
+               }
+               $linkSegments[] = [$linkSegment, true];
+            }
+            if ($linkSegments !== []) {
+               $queue = [...$linkSegments, ...$queue];
+            }
+
+            continue;
+         }
+
+         // : Non-directory, non-symlink component
+         return null;
+      }
+
+      if ($missing === false) {
+         clearstatcache(true, $path);
+         if (realpath($path) !== $current) {
+            return null;
+         }
+      }
+
+      // :
+      return $current;
+   }
+
+   /**
+    * Hand the currently pinned directory (`.`) to the runtime identity,
+    * contents before the directory that holds them (audit C6).
     *
     * A privileged walk is only safe while the runtime identity cannot rewrite
-    * the names it resolves. Two invariants keep it that way: a directory is
-    * only ever entered while it is still root-owned and root-only-writable,
-    * and it is only chowned AFTER everything inside it — so it never becomes
-    * attacker-writable while this walk is still working within it.
+    * the names it resolves. All operations stay strictly on `.` and single
+    * child components inside the pinned directory: a directory is only ever
+    * entered while it is still root-owned and root-only-writable, verified by
+    * `dev`/`ino` across `chdir()`, and chowned only AFTER everything inside it.
     */
-   private function walk (string $directory): bool
+   private function walk (int $targetUID): bool
    {
-      $status = @lstat($directory);
-      if ($status === false) {
+      clearstatcache(true);
+      $status = @lstat('.');
+      if (
+         is_array($status) === false
+         || ((int) $status['mode'] & 0170000) !== 0040000
+      ) {
          return false;
       }
 
       // ?: Already the runtime identity's — this subtree was handed over by an
       //    earlier boot and there is nothing left to transfer. Descending would
       //    resolve names inside a directory that identity can rewrite, which is
-      //    precisely the check/use window this ordering exists to close.
-      if ($status['uid'] !== 0) {
-         return true;
+      //    precisely the check/use window this ordering exists to close. Refuse
+      //    any foreign-owned subtree outright.
+      $uid = (int) $status['uid'];
+      if ($uid !== 0) {
+         return $uid === $targetUID;
       }
 
       // ? Root-owned but group/other-writable is equally rewritable.
-      if (($status['mode'] & 0022) !== 0) {
+      if (((int) $status['mode'] & 0022) !== 0) {
          return false;
       }
 
-      $entries = scandir($directory);
+      $entries = @scandir('.');
       if ($entries === false) {
          return false;
       }
@@ -3348,43 +4930,84 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             continue;
          }
 
-         $path = "{$directory}/{$entry}";
+         clearstatcache(true, $entry);
+         $entryStatus = @lstat($entry);
+         if (is_array($entryStatus) === false) {
+            return false;
+         }
+         $entryType = (int) $entryStatus['mode'] & 0170000;
 
          // ? A symlink anywhere in the managed tree makes the handoff
          //   ambiguous. Refuse the boot instead of silently skipping it.
-         if (is_link($path)) {
+         if ($entryType === 0120000) {
             return false;
          }
 
-         // @ Descend before owning: walk() chowns the subdirectory itself once
-         //   its own contents are done, so no directory on the path currently
-         //   being resolved is ever writable by the runtime identity.
-         if (is_dir($path)) {
-            if ($this->walk($path) === false) {
+         // @ Descend before owning: walk() chowns the pinned subdirectory itself
+         //   once its own contents are done, so no directory on the path being
+         //   resolved is ever writable by the runtime identity.
+         if ($entryType === 0040000) {
+            $entryUID = (int) $entryStatus['uid'];
+            if ($entryUID !== 0) {
+               if ($entryUID !== $targetUID) {
+                  return false;
+               }
+
+               continue;
+            }
+            if (((int) $entryStatus['mode'] & 0022) !== 0) {
+               return false;
+            }
+            if (@chdir($entry) === false) {
+               return false;
+            }
+            clearstatcache(true);
+            $child = @lstat('.');
+            if (
+               is_array($child) === false
+               || ((int) $child['mode'] & 0170000) !== 0040000
+               || $child['dev'] !== $entryStatus['dev']
+               || $child['ino'] !== $entryStatus['ino']
+            ) {
+               @chdir('..');
+               return false;
+            }
+            $ok = $this->walk($targetUID);
+            if (@chdir('..') === false) {
+               return false;
+            }
+            if ($ok === false) {
                return false;
             }
 
             continue;
          }
 
-         if ($this->user !== null && lchown($path, $this->user) === false) {
+         $entryUID = (int) $entryStatus['uid'];
+         if ($entryUID !== 0 && $entryUID !== $targetUID) {
             return false;
          }
-         if ($this->group !== null && lchgrp($path, $this->group) === false) {
-            return false;
+         if ($entryUID === 0) {
+            if ($this->user !== null && @lchown($entry, $targetUID) === false) {
+               return false;
+            }
+            if ($this->group !== null && @lchgrp($entry, $this->group) === false) {
+               return false;
+            }
          }
       }
 
       // ---
 
-      // @ The directory last — after this it belongs to the runtime identity.
-      if ($this->user !== null && lchown($directory, $this->user) === false) {
+      // @ The pinned directory last — after this it belongs to the runtime identity.
+      if ($this->user !== null && @lchown('.', $targetUID) === false) {
          return false;
       }
-      if ($this->group !== null && lchgrp($directory, $this->group) === false) {
+      if ($this->group !== null && @lchgrp('.', $this->group) === false) {
          return false;
       }
 
+      // :
       return true;
    }
 
@@ -3592,7 +5215,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $Suite->separate($Suite->name);
 
             // @ Reconnection closure (for tests that close the connection)
-            $reconnect = static function () use ($TCP_Client_CLI, &$Socket): void {
+            $closing = false;
+            $reconnect = static function () use ($TCP_Client_CLI, &$Socket, &$closing): void {
+               $closing = false;
                $context = stream_context_create([
                   'socket' => ['tcp_nodelay' => true]
                ]);
@@ -3607,6 +5232,50 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                   stream_set_blocking($newSocket, false);
                   $Socket = $newSocket;
                }
+            };
+            // @ Detect whether a response will leave the server-side socket
+            //   closed or lingering: `Connection: close` in the header block,
+            //   bare 4xx/5xx parser rejections (`reject()` omits `Connection:
+            //   close` and calls `linger()`), HTTP/1.0 without keep-alive, or
+            //   an empty answer.
+            $willClose = static function (string $response): bool {
+               if ($response === '') {
+                  return true;
+               }
+               // ? Skip leading 1xx interim blocks (100 Continue, 103 Early Hints)
+               //   so the final response header block decides connection persistence.
+               $offset = 0;
+               while (true) {
+                  $headerEnd = strpos($response, "\r\n\r\n", $offset);
+                  $head = $headerEnd === false
+                     ? substr($response, $offset)
+                     : substr($response, $offset, $headerEnd + 2 - $offset);
+                  if ($headerEnd === false || preg_match('/^HTTP\/\d\.\d 1\d\d\b/', $head) !== 1) {
+                     break;
+                  }
+                  $next = $headerEnd + 4;
+                  if ($next >= strlen($response) || str_starts_with(substr($response, $next, 5), 'HTTP/') === false) {
+                     break;
+                  }
+                  $offset = $next;
+               }
+               if (preg_match('/\r\nConnection:[^\r\n]*\bclose\b/i', $head) === 1) {
+                  return true;
+               }
+               if (
+                  preg_match('/^HTTP\/\d\.\d [45]\d\d\b/', $head) === 1
+                  && preg_match('/\r\n(?:Content-Length|Transfer-Encoding):/i', $head) !== 1
+               ) {
+                  return true;
+               }
+               if (
+                  str_starts_with($head, 'HTTP/1.0 ')
+                  && preg_match('/\r\nConnection:[^\r\n]*\bkeep-alive\b/i', $head) !== 1
+               ) {
+                  return true;
+               }
+
+               return false;
             };
 
             // @ Inject `X-Bootgly-Test: N` into the first HTTP request of a
@@ -3630,12 +5299,26 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                   . "X-Bootgly-Test: {$testIndex}\r\n"
                   . substr($bytes, $EOL + 2);
             };
+            // ! Optional per-read timeout override for harness self-tests (default: 2 s)
+            $readTimeout = 2;
+            $configured = getenv('BOOTGLY_TEST_HARNESS_TIMEOUT');
+            if ($configured !== false && is_numeric($configured)) {
+               $parsed = (float) $configured;
+               if (is_finite($parsed) && $parsed > 0) {
+                  $readTimeout = $parsed;
+               }
+            }
+            $probeTimeout = min(2.0, max(0.2, (float) $readTimeout));
+            $probeTotalUs = (int) round($probeTimeout * 1_000_000);
+            $probeSeconds = intdiv($probeTotalUs, 1_000_000);
+            $probeMicroseconds = $probeTotalUs % 1_000_000;
+
             // @ Complete a response whose body exceeded one socket read: when
             //   the headers advertise a Content-Length bigger than the bytes
             //   already received, keep reading exactly the missing remainder
             //   (large bodies — e.g. the built-in debug page — span several
             //   TCP reads).
-            $completeBody = static function (string $input, string $request = '') use ($Connection, &$Socket): string {
+            $completeBody = static function (string $input, string $request = '') use ($Connection, &$Socket, $readTimeout): string {
                // ? HEAD responses carry Content-Length without a body (RFC 9110 §9.3.2)
                if (strncmp($request, 'HEAD ', 5) === 0) {
                   return $input;
@@ -3659,8 +5342,14 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                }
 
                // @ Read exactly the missing remainder
-               if ($Connection->reading($Socket, $missing, 2)) {
+               if ($Connection->reading($Socket, $missing, $readTimeout)) {
                   $input .= $Connection->input;
+               }
+               else {
+                  // ! A premature EOF mid-body leaves `$Connection->expired`
+                  //   false after `Packages::receive()` breaks on `@feof()`:
+                  //   flag it so a truncated response never passes as complete.
+                  $Connection->expired = true;
                }
 
                return $input;
@@ -3695,12 +5384,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $unresponsive = "the server stopped answering ({$limit} consecutive timeouts and an unanswered liveness probe): the run stops here";
             // @ Probe liveness with a request the parser rejects before any
             //   handler runs — no spec state is touched
-            $alive = static function () use ($TCP_Client_CLI): bool {
-               $Probe = @stream_socket_client("tcp://{$TCP_Client_CLI->host}:{$TCP_Client_CLI->port}", $errno, $error, 2);
+            $alive = static function () use ($TCP_Client_CLI, $probeTimeout, $probeSeconds, $probeMicroseconds): bool {
+               $Probe = @stream_socket_client("tcp://{$TCP_Client_CLI->host}:{$TCP_Client_CLI->port}", $errno, $error, $probeTimeout);
                if ($Probe === false) {
                   return false;
                }
-               stream_set_timeout($Probe, 2);
+               stream_set_timeout($Probe, $probeSeconds, $probeMicroseconds);
                @fwrite($Probe, "BOOTGLY-PROBE\r\n\r\n");
                $answer = @fread($Probe, 16);
                @fclose($Probe);
@@ -3716,12 +5405,22 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                $Connection->input = '';
 
                // @ Detect dead/stale connection from previous test's reject/close
-               $r = [$Socket]; $w = null; $e = null;
-               if (@feof($Socket) || @stream_select($r, $w, $e, 0, 10000) > 0) {
-                  // @@ Drain stale data from socket buffer
-                  while (@fread($Socket, 65535) !== '' && !@feof($Socket)) {}
-                  // @ Reconnect with fresh socket
+               //   without burning a 10ms wait per healthy case: reconnect upfront
+               //   when the previous response signalled close/reject, and do a
+               //   non-blocking poll otherwise (a late EOF is caught at once by
+               //   `Packages::receive()` and retried below).
+               if ($closing) {
                   $reconnect();
+               }
+               else {
+                  $r = [$Socket]; $w = [];
+                  $ready = Selector::poll($r, $w, 0, 0);
+                  if (@feof($Socket) || (is_int($ready) && $ready > 0)) {
+                     // @@ Drain stale data from socket buffer
+                     while (@fread($Socket, 65535) !== '' && !@feof($Socket)) {}
+                     // @ Reconnect with fresh socket
+                     $reconnect();
+                  }
                }
 
                /** @var Test|null $test */
@@ -3779,6 +5478,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                      // @ Inject handler-dispatch header (index-based).
                      $requestData = $injectTestIndex($requestData, $specIndex + $reqIndex);
                      $requestLength = strlen($requestData);
+                     if ($reqIndex > 0 && $closing) {
+                        $reconnect();
+                     }
                      // @ Send Request to Server
                      $Connection->output = $requestData;
                      if ( ! $Connection->writing($Socket, $requestLength) ) { // @phpstan-ignore booleanNot.alwaysTrue
@@ -3791,7 +5493,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                         }
                      }
                      // ? Response
-                     $timeout = 2;
+                     $timeout = $readTimeout;
                      $input = '';
                      // @ Get Response from Server
                      if ( $Connection->reading($Socket, $responseLength, $timeout) ) {
@@ -3822,7 +5524,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                         $expired = true;
                         break;
                      }
+                     if ($input === '' && $Connection->Connection->peerEOF) { // @phpstan-ignore identical.alwaysTrue, booleanAnd.rightAlwaysFalse
+                        $failure = "request #{$ordinal}: the connection closed before a response after a reconnect";
+                        break;
+                     }
 
+                     $closing = $willClose($input);
                      $responses[] = $input;
                   }
 
@@ -3912,6 +5619,15 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
                // @ Generator: yield chunks with delay for server event loop
                if ($requestResult instanceof Generator) {
+                  // ! Generator chunks cannot be rewound for a peerEOF retry:
+                  //   give a lingering server FIN a 5ms window to surface on the
+                  //   rare chunked cases so chunk #1 never writes to a closing peer.
+                  $r = [$Socket]; $w = [];
+                  $ready = Selector::poll($r, $w, 0, 5000);
+                  if (@feof($Socket) || (is_int($ready) && $ready > 0)) {
+                     while (@fread($Socket, 65535) !== '' && !@feof($Socket)) {}
+                     $reconnect();
+                  }
                   $injected = false;
                   $failure = null;
                   $unreachable = false;
@@ -3952,11 +5668,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                   }
 
                   // ? Response
-                  $timeout = 2;
+                  $timeout = $readTimeout;
                   $input = '';
                   if ( $Connection->reading($Socket, $responseLength, $timeout) ) {
                      $input = $completeBody($Connection->input);
                   }
+                  $closing = $willClose($input);
 
                   // @ Execute Test
                   $Test->test($input);
@@ -4014,7 +5731,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                   }
                }
                // ? Response
-               $timeout = 2;
+               $timeout = $readTimeout;
                $input = '';
                // @ Get Response from Server
                if ( $Connection->reading($Socket, $responseLength, $timeout) ) {
@@ -4037,6 +5754,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                }
 
                // @ Execute Test
+               $closing = $willClose($input);
                $Test->test($input);
                /** @var bool $expired PHPStan keeps the per-case reset across `reading()` */
                $expired = $Connection->expired;

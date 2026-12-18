@@ -11,6 +11,9 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Header;
 
 
+use function array_is_list;
+use function array_values;
+use function count;
 use function is_array;
 use function strlen;
 use function strpos;
@@ -117,15 +120,20 @@ final class Cookies
          return [];
       }
 
-      // !
-      $cookieLines = is_array($rawCookies) ? $rawCookies : [$rawCookies];
+      // ! Indexed `for` over a list (not `foreach` over a conditional 1-element
+      //   array): PHP 8.5/8.6 OPcache tracing JIT miscompiles `FE_FETCH_R` after
+      //   single-line warmup and silently drops subsequent `Cookie` header lines.
+      $cookieLines = is_array($rawCookies)
+         ? (array_is_list($rawCookies) ? $rawCookies : array_values($rawCookies))
+         : [$rawCookies];
       $cookies = [];
       $parsed = 0;
       $scanned = 0;
+      $total = count($cookieLines);
 
       // @@
-      foreach ($cookieLines as $line) {
-         $line = trim((string) $line);
+      for ($index = 0; $index < $total; $index++) {
+         $line = trim((string) $cookieLines[$index]);
          if ($line === '') {
             continue;
          }

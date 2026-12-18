@@ -11,13 +11,14 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw;
 
 
+use function array_flip;
+use function array_key_first;
 use function array_key_last;
 use function count;
 use function explode;
 use function gmdate;
 use function implode;
 use function ltrim;
-use function preg_match;
 use function preg_replace;
 use function str_replace;
 use function strcasecmp;
@@ -25,6 +26,7 @@ use function strcspn;
 use function strlen;
 use function strncasecmp;
 use function strpos;
+use function strspn;
 use function strtolower;
 use function substr;
 use function time;
@@ -52,6 +54,14 @@ class Header extends HeaderBase
       "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0A\x0B\x0C\x0D\x0E\x0F"
       . "\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F"
       . "\x7F";
+   private const string TOKEN_CHARS =
+      "!#\$%&'*+.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-";
+   private const int BUILT_CACHE_LIMIT = 64;
+   /** @var array<string,string|true> */
+   private const array DEFAULT_PRESET = [
+      'Server' => 'Bootgly',
+      'Date' => true
+   ];
 
    // * Data
    /**
@@ -122,6 +132,8 @@ class Header extends HeaderBase
    //   uses it to reset the Cookies accumulator without paying a method
    //   call on responses that never queued a line.
    protected bool $enqueued;
+   /** Whether `$this->Cookies` has been instantiated or assigned on this instance. */
+   private bool $cookied = false;
    protected int $built;
    protected bool $dirty;
    // # prepare() memo — last raw input and its sanitized result. A response that
@@ -140,6 +152,8 @@ class Header extends HeaderBase
    //   Publicly readable so the encoder can skip the own() frames entirely
    //   when no framing header was sourced at all (the ordinary hot case).
    public private(set) int $framing = 0;
+   /** Whether the last built header block carries any queued line or `HTTP::SECRET_HEADERS` field. */
+   public private(set) bool $sensitive = false;
    private int $preparedFraming = 0;
    private int $presetFraming = 0;
    // # Per-response preset mask — lowercased names remove()d for THIS response
@@ -170,6 +184,11 @@ class Header extends HeaderBase
    // # Date header value, shared by every response and rebuilt once per second
    private static int $stamped = 0;
    private static string $stamp = '';
+   private static int $cachedSecond = 0;
+   /** @var array<string,string> */
+   private static array $cachedBlocks = [];
+   /** @var null|array<string,int> */
+   private static null|array $secretFieldMap = null;
 
    public Cookies $Cookies;
 
@@ -198,7 +217,16 @@ class Header extends HeaderBase
       $this->dirty = true;
 
       // /
-      $this->Cookies = new Cookies($this);
+      // ! Lazy on exact self::class (matching __clone()): cookie-less responses
+      //   never build, copy, or unset a Cookies accumulator. Subclasses that
+      //   may hook the property initialize it eagerly.
+      if (static::class !== self::class) {
+         $this->Cookies = new Cookies($this);
+         $this->cookied = true;
+      }
+      else {
+         unset($this->Cookies); // @phpstan-ignore unset.possiblyHookedProperty
+      }
    }
    public function __clone ()
    {
@@ -206,6 +234,7 @@ class Header extends HeaderBase
       //   builds the Cookies here, as before
       if (static::class !== self::class) {
          $this->Cookies = new Cookies($this);
+         $this->cookied = true;
 
          return;
       }
@@ -214,7 +243,10 @@ class Header extends HeaderBase
       //   reader exactly as eagerly as before. Built here, it referred back
       //   to this Header — a cycle every cloned response left to the
       //   collector, even one that never touched a cookie.
-      unset($this->Cookies); // @phpstan-ignore unset.possiblyHookedProperty
+      if ($this->cookied) {
+         $this->cookied = false;
+         unset($this->Cookies); // @phpstan-ignore unset.possiblyHookedProperty
+      }
    }
    public function __get (string $name): mixed
    {
@@ -224,6 +256,7 @@ class Header extends HeaderBase
             $Cookies = new Cookies($this);
             // @ Lands in the property: it is declared, only unset
             $this->Cookies = $Cookies;
+            $this->cookied = true;
 
             return $Cookies;
 
@@ -262,6 +295,7 @@ class Header extends HeaderBase
          //   refuses anything but a Cookies, with the same TypeError
          case 'Cookies':
             $this->Cookies = $value; // @phpstan-ignore assign.propertyType
+            $this->cookied = true;
             break;
 
          // * Config
@@ -338,7 +372,9 @@ class Header extends HeaderBase
       //   holds the appended cookie and would grow for the worker lifetime
       if ($this->enqueued) {
          $this->enqueued = false;
-         $this->Cookies->reset();
+         if ($this->cookied) {
+            $this->Cookies->reset();
+         }
       }
 
       // ? Per-request sources were cleared above. Only worker-persistent
@@ -363,20 +399,18 @@ class Header extends HeaderBase
          return false;
       }
 
-      // ! ASCII-only token regex; preg_match returns 1 on full match.
-      return preg_match("/^[!#\$%&'*+.^_`|~0-9A-Za-z-]+\$/D", $field) === 1;
+      // ! ASCII-only token scan: exact RFC 9110 tchar class without PCRE overhead.
+      return strspn($field, self::TOKEN_CHARS) === strlen($field);
    }
    /**
     * Check a response field value against RFC 9110 field-content bytes.
     *
     * All C0 controls except HTAB, plus DEL, are forbidden. HTAB remains valid
-    * whitespace and bytes 0x80-0xFF remain compatible `obs-text`; the regex
-    * deliberately has no UTF-8 mode so arbitrary permitted octets are checked
-    * byte-for-byte.
+    * whitespace and bytes 0x80-0xFF remain compatible `obs-text`.
     */
    private static function check (string $value): bool
    {
-      return preg_match('/[\x00-\x08\x0A-\x1F\x7F]/', $value) === 0;
+      return strcspn($value, self::VALUE_CTL) === strlen($value);
    }
 
    /**
@@ -1078,12 +1112,14 @@ class Header extends HeaderBase
    }
    public function build (): true // @ raw
    {
+      $now = time();
+
       // ? Fast return — nothing the block depends on changed since the last build this
       //   second. `dirty` covers fields/prepared/queued mutations; `type` is a plain
       //   property (no dirty flag), so it is compared directly here and in the cache.
       if (
          $this->dirty === false
-         && time() === $this->built
+         && $now === $this->built
          && $this->type === $this->builtType
       ) {
          return true;
@@ -1093,7 +1129,7 @@ class Header extends HeaderBase
       //   constant headers every request), the previously built `$raw` is still exact
       //   when the header inputs are byte-identical and we are in the same second.
       if (
-         time() === $this->built
+         $now === $this->built
          && $this->type === $this->builtType
          && $this->prepared === $this->builtPrepared
          && $this->fields === $this->builtFields
@@ -1104,6 +1140,104 @@ class Header extends HeaderBase
          $this->dirty = false;
 
          return true;
+      }
+
+      // ? Fast static hit for default-preset plain responses (e.g. deferred
+      //   clones where `$this->built === 0`): keys without `\x00` cannot match
+      //   composite keys in `self::$cachedBlocks` (which all carry `\x00`
+      //   separators), and plain keys already passed `VALUE_CTL`, `strlen <= 256`,
+      //   and secret checks.
+      if (
+         self::$cachedSecond === $now
+         && $this->fields === []
+         && $this->prepared === []
+         && $this->queued === []
+         && $this->masked === []
+         && $this->preset === self::DEFAULT_PRESET
+         && strpos($this->type, "\x00") === false
+         && isSet(self::$cachedBlocks[$this->type])
+      ) {
+         $this->raw = self::$cachedBlocks[$this->type];
+         $this->sensitive = false;
+         $this->built = $now;
+         $this->dirty = false;
+         $this->builtType = $this->type;
+         $this->builtPreset = self::DEFAULT_PRESET;
+         $this->builtFields = [];
+         $this->builtPrepared = [];
+         $this->builtQueued = [];
+         $this->builtMasked = [];
+
+         return true;
+      }
+
+      // ? Per-worker multi-slot cache for public rotating header combinations
+      $cacheKey = $this->type;
+      $cacheable = $this->prepared === []
+         && $this->queued === []
+         && $this->masked === []
+         && strlen($this->type) <= 256
+         && count($this->preset) <= 16
+         && count($this->fields) <= 8
+         && strcspn($this->type, self::VALUE_CTL) === strlen($this->type);
+      self::$secretFieldMap ??= array_flip(HTTP::SECRET_HEADERS);
+      if ($cacheable) {
+         if ($this->preset !== self::DEFAULT_PRESET) {
+            $cacheKey = "{$cacheKey}\x00\x02";
+            foreach ($this->preset as $presetName => $presetValue) {
+               $presetKey = (string) $presetName;
+               if (
+                  isSet(self::$secretFieldMap[strtolower($presetKey)])
+                  || ($presetValue !== true && strlen($presetValue) > 512)
+               ) {
+                  $cacheable = false;
+                  break;
+               }
+               $tag = $presetValue === true ? "\x02" : "\x03{$presetValue}";
+               $cacheKey = "{$cacheKey}\x00\x02{$presetKey}\x01{$tag}";
+               if (strlen($cacheKey) > 2048) {
+                  $cacheable = false;
+                  break;
+               }
+            }
+         }
+         if ($cacheable) {
+            foreach ($this->fields as $name => $value) {
+               $keyName = (string) $name;
+               if (
+                  strlen($value) > 512
+                  || isSet(self::$secretFieldMap[strtolower($keyName)])
+               ) {
+                  $cacheable = false;
+                  break;
+               }
+               $cacheKey = "{$cacheKey}\x00{$keyName}\x01{$value}";
+               if (strlen($cacheKey) > 2048) {
+                  $cacheable = false;
+                  break;
+               }
+            }
+         }
+         if ($cacheable) {
+            if (self::$cachedSecond !== $now) {
+               self::$cachedSecond = $now;
+               self::$cachedBlocks = [];
+            }
+            if (isSet(self::$cachedBlocks[$cacheKey])) {
+               $this->raw = self::$cachedBlocks[$cacheKey];
+               $this->sensitive = false;
+               $this->built = $now;
+               $this->dirty = false;
+               $this->builtType = $this->type;
+               $this->builtPreset = $this->preset;
+               $this->builtFields = $this->fields;
+               $this->builtPrepared = [];
+               $this->builtQueued = [];
+               $this->builtMasked = [];
+
+               return true;
+            }
+         }
       }
 
       // @
@@ -1153,6 +1287,7 @@ class Header extends HeaderBase
       //   participates in the identity set.
       $seen = [];
       $varyQueued = null;
+      $sensitive = $queued !== [];
       foreach ($queued as $index => $line) {
          $colon = strpos($line, ':');
          if ($colon === false) {
@@ -1179,6 +1314,9 @@ class Header extends HeaderBase
             //   except Vary, a comma-list field whose second declaration
             //   joins the queued line (RFC 9110 §5.2) instead of vanishing.
             $key = strtolower((string) $name);
+            if ($sensitive === false && isSet(self::$secretFieldMap[$key])) {
+               $sensitive = true;
+            }
             if (isSet($seen[$key])) {
                if ($key === 'vary' && $varyQueued !== null) {
                   $line = $queued[$varyQueued];
@@ -1215,9 +1353,17 @@ class Header extends HeaderBase
          }
 
          $this->raw = implode("\r\n", $queued);
+         $this->sensitive = $sensitive;
 
-         $this->built = time();
+         $this->built = $now;
          $this->dirty = false;
+
+         if ($cacheable && strlen($this->raw) <= 2048) {
+            if (count(self::$cachedBlocks) >= self::BUILT_CACHE_LIMIT) {
+               unset(self::$cachedBlocks[array_key_first(self::$cachedBlocks)]);
+            }
+            self::$cachedBlocks[$cacheKey] = $this->raw;
+         }
 
          return true;
       }
@@ -1233,6 +1379,9 @@ class Header extends HeaderBase
       foreach ([$preset, $this->fields, $this->prepared] as $map) {
          foreach ($map as $name => $value) {
             $key = strtolower((string) $name);
+            if ($sensitive === false && isSet(self::$secretFieldMap[$key])) {
+               $sensitive = true;
+            }
 
             if (isSet($seen[$key])) {
                // ? Vary is a comma-list field — a colliding declaration
@@ -1285,9 +1434,17 @@ class Header extends HeaderBase
       }
 
       $this->raw = implode("\r\n", $queued);
+      $this->sensitive = $sensitive;
 
-      $this->built = time();
+      $this->built = $now;
       $this->dirty = false;
+
+      if ($cacheable && strlen($this->raw) <= 2048) {
+         if (count(self::$cachedBlocks) >= self::BUILT_CACHE_LIMIT) {
+            unset(self::$cachedBlocks[array_key_first(self::$cachedBlocks)]);
+         }
+         self::$cachedBlocks[$cacheKey] = $this->raw;
+      }
 
       return true;
    }

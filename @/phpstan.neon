@@ -1,8 +1,8 @@
 parameters:
-   # Pin the analysis to the framework's target runtime (composer.json: php ^8.4).
-   # Without it PHPStan follows the host runtime, so a machine running PHP 8.5
-   # reports errors the CI (8.4) never sees.
-   phpVersion: 80400
+   # Pin the analysis to the framework's target runtime (composer.json: php ^8.5).
+   # Without it PHPStan follows the host runtime, so a machine running PHP 8.6
+   # reports errors the CI floor (8.5) never sees.
+   phpVersion: 80500
    level: 9
    # One worker per core (the default) took ~6 GB+ on a 16-core host and got the
    # desktop OOM-killed when several agents ran it at once; 4 workers peak ~1.7 GB.
@@ -22,6 +22,11 @@ parameters:
       - ../Bootgly/
       - ../scripts/
       - __docker__/provenance.php
+   # PHP 8.6's `Io\Poll` (the `Poll` event loop): the 8.5 target does not know
+   # `StreamPollHandle` nor `Time\Duration`, and the bundled stubs type the event
+   # and watcher lists as bare arrays.
+   scanFiles:
+      - phpstan/Io.Poll.stub
    ignoreErrors:
       - identifier: property.uninitializedReadonly
       - identifier: property.private

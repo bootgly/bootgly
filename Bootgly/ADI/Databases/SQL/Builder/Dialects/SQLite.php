@@ -133,10 +133,22 @@ class SQLite extends Dialect
 
    /**
     * Compile one SQLite text matching predicate.
+    *
+    * Literal modes emit `ESCAPE '!'` so `!`, `%`, `_` and `\` match literally
+    * on SQLite (which has no default `LIKE` escape character). Case-insensitive
+    * literal modes use `LOWER(...) LIKE LOWER(...) ESCAPE '!'` so matching
+    * stays case-insensitive even when `PRAGMA case_sensitive_like = ON` is
+    * enabled (where SQLite ignores `COLLATE NOCASE` on `LIKE`).
     */
    public function match (string $column, string $placeholder, Matches $Match): string
    {
       return match ($Match) {
+         Matches::Contains,
+         Matches::EndsWith,
+         Matches::StartsWith => "{$column} LIKE {$placeholder} ESCAPE '!'",
+         Matches::ContainsInsensitive,
+         Matches::EndsWithInsensitive,
+         Matches::StartsWithInsensitive => "LOWER({$column}) LIKE LOWER({$placeholder}) ESCAPE '!'",
          Matches::Insensitive => "{$column} LIKE {$placeholder} COLLATE NOCASE",
          Matches::Like => "{$column} LIKE {$placeholder}",
          Matches::Text => "{$column} MATCH {$placeholder}",

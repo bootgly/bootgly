@@ -29,7 +29,9 @@ return new Test(
       $oldFiles = Request::$maxMultipartFiles;
       $oldOnDisk = Downloads::$maxBytesOnDisk;
       $oldHealth = HTTP_Server_CLI::$health;
+      $OldHTTPProtocols = HTTP_Server_CLI::$protocols;
       $oldHTTP2 = HTTP_Server_CLI::$enableHTTP2;
+      $OldDecoder = TCP_Server_CLI::$Decoder;
       $OldProtocols = TCP_Server_CLI::$Protocols;
 
       try {
@@ -106,7 +108,9 @@ return new Test(
          Request::$maxMultipartFiles = $oldFiles;
          Downloads::$maxBytesOnDisk = $oldOnDisk;
          HTTP_Server_CLI::$health = $oldHealth;
+         HTTP_Server_CLI::$protocols = $OldHTTPProtocols;
          HTTP_Server_CLI::$enableHTTP2 = $oldHTTP2;
+         TCP_Server_CLI::$Decoder = $OldDecoder;
          TCP_Server_CLI::$Protocols = $OldProtocols;
       }
    })

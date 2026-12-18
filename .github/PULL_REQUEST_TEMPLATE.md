@@ -8,6 +8,8 @@
 
 ## Checklist
 
+- [ ] Base branch: `dev` for a feature, an improvement or a fix of a defect not in the latest release; the open `hotfix/vX.Y.Z` for a fix of a defect in the latest release — never `main`
+- [ ] Commits are signed
 - [ ] Commits follow Conventional Commits (`<type>(<scope>): <description>`)
 - [ ] No third-party dependency added to the framework core
 - [ ] Layer rules respected (`ABI → ACI → ADI → API → CLI → WPI`, one way, no skipping)

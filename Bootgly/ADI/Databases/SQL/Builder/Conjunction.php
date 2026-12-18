@@ -63,7 +63,7 @@ final class Conjunction
    }
 
    /**
-    * Match text with LIKE, ILIKE or PostgreSQL full-text predicates.
+    * Match text with LIKE, ILIKE, literal pattern or full-text predicates.
     */
    public function match (BackedEnum|Stringable $Column, mixed $value, Matches $Match = Matches::Like): SQLBuilder
    {

@@ -38,7 +38,7 @@ return new Test(
       $marker = "{$dir}/dockerenv";
       file_put_contents($marker, '');
       $Environment = getenv();
-      unset($Environment['BOOTGLY_DOCKER']);
+      unset($Environment['BOOTGLY_DOCKER'], $Environment['BOOTGLY_STORAGE_DIR']);
 
       try {
          // @ A child confined to the repository and the marker's directory

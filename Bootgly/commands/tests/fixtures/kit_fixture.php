@@ -18,7 +18,7 @@
 
 return static function (string $base): array {
    // ! Pinned identity: fixtures must not depend on the machine's git config
-   $G = '-c user.name=Bootgly -c user.email=tests@bootgly.local -c commit.gpgsign=false -c protocol.file.allow=always';
+   $G = '-c user.name=Bootgly -c user.email=tests@bootgly.local -c commit.gpgsign=false -c tag.gpgsign=false -c protocol.file.allow=always';
    $Run = static function (string $directory, string $command) use ($G): string {
       $output = [];
       exec('git -C ' . escapeshellarg($directory) . " {$G} {$command} 2>/dev/null", $output);

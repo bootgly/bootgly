@@ -137,7 +137,13 @@ return new Test(
                $table = 'sch13_create_' . strtolower($Type->name) . '_' . $label;
                $outcome = $Capture(static function () use ($Schema, $Type, $table, $value) {
                   return $Schema->create($table, static function (Blueprint $Table) use ($Type, $value): void {
-                     $Table->add('c', $Type)->default = $value;
+                     $Column = $Table->add('c', $Type);
+
+                     if ($Type === Types::Decimal) {
+                        $Column->size(10, 2);
+                     }
+
+                     $Column->default = $value;
                   });
                });
                $Observe('create', $driver, $label, $outcome);
@@ -145,7 +151,13 @@ return new Test(
                $table = 'sch13_add_' . strtolower($Type->name) . '_' . $label;
                $outcome = $Capture(static function () use ($Schema, $Type, $table, $value) {
                   return $Schema->alter($table, static function (Blueprint $Table) use ($Type, $value): void {
-                     $Table->add('c', $Type)->default = $value;
+                     $Column = $Table->add('c', $Type);
+
+                     if ($Type === Types::Decimal) {
+                        $Column->size(10, 2);
+                     }
+
+                     $Column->default = $value;
                   });
                });
                $Observe('alter_add', $driver, $label, $outcome);

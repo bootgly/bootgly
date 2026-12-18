@@ -12,6 +12,7 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders;
 
 
 use function intdiv;
+use function is_callable;
 use function max;
 use function min;
 use function substr;
@@ -30,6 +31,11 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 
 class Decoder_Waiting extends Decoders implements Disconnecting
 {
+   // * Config
+   //   Absolute Content-Length body decode deadline in seconds (H-HSC-19):
+   //   anchored to `$decoded` (set once in `init()`), never refreshed per packet.
+   private const int BODY_DEADLINE = 60;
+
    // * Data
    //   Owning Request, bound at the decoder install site in Request::decode():
    //   body continuations must never resolve the worker-global Request —
@@ -68,6 +74,52 @@ class Decoder_Waiting extends Decoders implements Disconnecting
    }
 
 
+   /**
+    * Has the absolute Content-Length body decode deadline been reached? (H-HSC-19)
+    *
+    * Anchored to `$decoded` (`BODY_DEADLINE` = 60 s, set once in `init()`), so
+    * slow drips cannot push the deadline back. Polled once a second by
+    * `Connection::inspect()` so silent peers release worker `Bodies` memory and
+    * receive `408 Request Timeout` even when `connectionIdleTimeout === 0`.
+    */
+   public function expire (null|Packages $Package = null): bool
+   {
+      if ($this->decoded === 0 || (time() - $this->decoded) < self::BODY_DEADLINE) {
+         return false;
+      }
+
+      if ($Package !== null) {
+         $this->Bodies->release();
+
+         if (isSet($this->Request)) {
+            $this->Request->Body->raw = '';
+            $this->Request->Body->waiting = false;
+            unset($this->Request);
+         }
+
+         $Package->Decoder = null;
+         $Package->consumed = 0;
+
+         if ($Package->rejected === false) {
+            if ($Package instanceof TCP_Packages) {
+               $Package->reject("HTTP/1.1 408 Request Timeout\r\n\r\n");
+            }
+            else {
+               $reject = [$Package, 'reject'];
+               if (is_callable($reject)) {
+                  $reject("HTTP/1.1 408 Request Timeout\r\n\r\n");
+               }
+               else {
+                  $Package->rejected = true;
+               }
+            }
+         }
+      }
+
+      return true;
+   }
+
+
    public function decode (Packages $Package, string $buffer, int $size): States
    {
       /** @var TCP_Packages $Package */
@@ -87,17 +139,7 @@ class Decoder_Waiting extends Decoders implements Disconnecting
          }
 
          // ? Valid HTTP Client Body Timeout
-         /**
-          * Validate if the client sends the complete body within the absolute
-          * 60-second body deadline.
-          */
-         $elapsed = time() - $this->decoded;
-         if ($elapsed >= 60) {
-            $Body->waiting = false;
-            $this->Bodies->release();
-            $Package->Decoder = null;
-            $Package->consumed = 0;
-            $Package->reject("HTTP/1.1 408 Request Timeout\r\n\r\n");
+         if ($this->expire($Package)) {
             return States::Rejected;
          }
 

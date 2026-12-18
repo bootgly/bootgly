@@ -17,6 +17,7 @@ use Bootgly\ADI\Databases\SQL\Builder\Dialect as QueryDialect;
 use Bootgly\ADI\Databases\SQL\Builder\Dialects\MySQL as SQLMySQL;
 use Bootgly\ADI\Databases\SQL\Builder\Dialects\PostgreSQL as SQLPostgreSQL;
 use Bootgly\ADI\Databases\SQL\Builder\Dialects\SQLite as SQLSQLite;
+use Bootgly\ADI\Databases\SQL\Config;
 use Bootgly\ADI\Databases\SQL\Schema\Dialect;
 use Bootgly\ADI\Databases\SQL\Schema\Dialects\MySQL;
 use Bootgly\ADI\Databases\SQL\Schema\Dialects\PostgreSQL;
@@ -31,10 +32,10 @@ class Dialects
    /**
     * Fetch the matching schema dialect for one SQL builder dialect.
     */
-   public function fetch (QueryDialect $Dialect): Dialect
+   public function fetch (QueryDialect $Dialect, null|Config $Config = null): Dialect
    {
       if ($Dialect instanceof SQLMySQL) {
-         return new MySQL($Dialect);
+         return new MySQL($Dialect, $Config === null ? Config::DEFAULT_DATETIME : $Config->datetime);
       }
 
       if ($Dialect instanceof SQLPostgreSQL) {

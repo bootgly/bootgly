@@ -14,6 +14,7 @@ use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Endpoints\Servers\Disconnecting;
 use Bootgly\WPI\Endpoints\Servers\Lifetime;
 use Bootgly\WPI\Endpoints\Servers\Ownership;
+use Bootgly\WPI\Endpoints\Servers\Ownership\Scope;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2\Bodies;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2\Stream;
 
@@ -84,7 +85,7 @@ return new Test(
             }
          }
       };
-      $Entry = static function (object $Scope) use ($Scopes): null|array {
+      $Entry = static function (object $Scope) use ($Scopes): null|Scope {
          $Map = $Scopes->getValue();
 
          return $Map === null ? null : ($Map[$Scope] ?? null);
@@ -201,11 +202,11 @@ return new Test(
          Ownership::attach($StreamG, $LateG);
 
          yield assert(
-            assertion: ($Tomb['closed'] ?? null) === true
+            assertion: $Tomb?->closed === true
                && $Done->calls === 0 && $LateG->calls === 1
                && Ownership::check($StreamG) === false,
             description: 'a stream whose owner detached keeps its tombstone; a late owner is notified once — tombstone: '
-               . var_export($Tomb['closed'] ?? null, true)
+               . var_export($Tomb?->closed, true)
                . ", detached/late: {$Done->calls}/{$LateG->calls}"
          );
 
@@ -228,10 +229,10 @@ return new Test(
          Ownership::close($Live);
 
          yield assert(
-            assertion: ($Kept['closed'] ?? null) === true && $LateC->calls === 1
+            assertion: $Kept?->closed === true && $LateC->calls === 1
                && $open === [0, true] && $Held->calls === 1,
             description: 'a scope that is not a Lifetime keeps its tombstone, and its own `closed` never closes it — tombstone: '
-               . var_export($Kept['closed'] ?? null, true) . ", late: {$LateC->calls}, open: "
+               . var_export($Kept?->closed, true) . ", late: {$LateC->calls}, open: "
                . json_encode($open) . ", closed: {$Held->calls}"
          );
 
@@ -244,9 +245,9 @@ return new Test(
          Ownership::attach($StreamI, $LateI);
 
          yield assert(
-            assertion: ($Written['closed'] ?? null) === true && $LateI->calls === 1,
+            assertion: $Written?->closed === true && $LateI->calls === 1,
             description: 'Ownership closed on a stream that is still open writes the tombstone; a late owner is notified once — tombstone: '
-               . var_export($Written['closed'] ?? null, true) . ", late: {$LateI->calls}"
+               . var_export($Written?->closed, true) . ", late: {$LateI->calls}"
          );
       }
       finally {

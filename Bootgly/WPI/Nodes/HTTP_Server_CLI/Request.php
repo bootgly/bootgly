@@ -63,6 +63,7 @@ use function usort;
 use Closure;
 use JsonException;
 use Throwable;
+use WeakMap;
 
 use const Bootgly\WPI;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
@@ -70,11 +71,13 @@ use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\Resources\Storage\Driver;
 use Bootgly\WPI\Endpoints\Servers\Decoder;
 use Bootgly\WPI\Endpoints\Servers\Decoder\States;
+use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers\Table;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages;
 use Bootgly\WPI\Modules\HTTP2;
+use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI as Server;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies\Refusal;
@@ -84,6 +87,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Downloading\Downloads;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Waiting;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Authentications\Basic;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Frame;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Header;
@@ -446,7 +450,7 @@ class Request
             //   Emitting on read-only access is a session-fixation primitive
             //   and a DoS surface on static assets / API probes. See
             //   Security_Audit_Report §3.
-            $name = Session::$name;
+            $name = Session::resolve();
             $id = $this->Cookies->get($name);
 
             // ! Strict mode for client-supplied session IDs (RFC 6265 + OWASP
@@ -487,12 +491,18 @@ class Request
    public string $input {
       get {
          if ($this->Body->input === null) {
-            // @ Materialize the raw input — parsing it into fields is
-            //   `receive()`'s job, which a read of the raw bytes must not pay
-            $this->Body->parse(
-               content: 'raw',
-               type: $this->Header->get('Content-Type')
-            );
+            // @ Materialize the raw input without calling `Body::parse()`'s
+            //   discarded `json_validate()` scan (H-HSC-36) — parsing into
+            //   fields is `receive()`'s job, which a read of raw bytes must not pay.
+            if ($this->Header->get('Content-Type') !== null) {
+               if ($this->Body->downloaded < $this->Body->length) {
+                  $this->Body->waiting = true;
+               }
+               else {
+                  $this->Body->waiting = false;
+                  $this->Body->input = $this->Body->raw;
+               }
+            }
             $this->Body->input ??= $this->Body->raw;
          }
          return $this->Body->input ?? '';
@@ -507,6 +517,27 @@ class Request
     * deferred Fiber keeps reading its private copy. Released by `clean()`.
     */
    private null|Bodies $Bodies = null;
+   /**
+    * Deferred generation owning a captured Request snapshot (`Response::defer()`).
+    *
+    * Stored directly instead of inserting short-lived clones into
+    * `Cancellation::$Owners`; read by `Cancellation::fetch()` through the
+    * class-level reader while the token remains unsettled.
+    *
+    * @phpstan-ignore property.unusedType (written via Response::initialize() bound closure)
+    */
+   private null|Cancellation $Cancellation = null;
+   /**
+    * Admitted exchange currently bound to this Request alias (`Exchange::admit()`).
+    *
+    * Stored directly instead of inserting short-lived Request snapshots into
+    * a static `WeakMap`. Released by `reset()` / `assume()` when the reusable
+    * connection Request moves to a new message, cleared unconditionally by
+    * `__clone()`, and cleared by `Exchange::finish()` and `clean()`.
+    *
+    * @phpstan-ignore property.unusedType (written via Exchange bound closures)
+    */
+   private null|Exchange $Exchange = null;
    /**
     * @internal Backing storage for $fields.
     *
@@ -834,8 +865,22 @@ class Request
    #[Secret]
    private string $authToken = '';
    private bool $authTokenParsed = false;
-   /** @var null|Closure(Packages, Decoder): void */
+   /**
+    * Lazy per-request `json_validate()` verdict cache (`WeakMap<self, array{0: string, 1: bool}>`),
+    * populated ONLY for large (`> fast-skip cutoff`) JSON bodies that pass `check()`.
+    * Keeps `Request` at 37 backed properties (0 B delta on `connections-1m`), releases
+    * automatically when HTTP/2 or deferred `Request` objects leave scope, and never pins
+    * 413-rejected bodies in static worker memory (H-HSC-36).
+    *
+    * @var null|WeakMap<self, array{0: string, 1: bool}>
+    */
+   private static null|WeakMap $ValidatedJson = null;
+   /** @var null|Closure(Packages, Decoder, int): void */
    private static null|Closure $MarkBody = null;
+   /**
+    * Whether the immediately following `clone $this` originated in `capture()`.
+    */
+   private static bool $capturing = false;
 
 
    public function __construct ()
@@ -891,31 +936,25 @@ class Request
     */
    public function capture (): self
    {
-      $Captured = clone $this;
+      self::$capturing = true;
+      try {
+         $Captured = clone $this;
+      }
+      catch (Throwable $Error) { // @phpstan-ignore catch.neverThrown (__clone() may throw)
+         self::$capturing = false;
+
+         throw $Error;
+      }
+      self::$capturing = false;
 
       // @ Carry the admitted exchange into this private deferred snapshot.
       //   The live per-connection Request may be reused while the captured
       //   alias keeps the earlier exchange independently reachable.
-      Request\Exchange::share($this, $Captured);
-
-      $Captured->_fields = $this->_fields;
-      $Captured->_files = $this->_files;
-      $Captured->hasFiles = $this->hasFiles;
-      $Captured->authUsername = $this->authUsername;
-      $Captured->authPassword = $this->authPassword;
-      $Captured->authParsed = $this->authParsed;
-      $Captured->AuthCredentials = $this->AuthCredentials;
-      $Captured->authToken = $this->authToken;
-      $Captured->authTokenParsed = $this->authTokenParsed;
-      $Captured->identity = $this->identity;
-      $Captured->claims = $this->claims;
-      $Captured->tokenHeaders = $this->tokenHeaders;
-      $Captured->exclusions = $this->exclusions;
-      $Captured->attributes = $this->attributes;
-      $Captured->stream = $this->stream;
-      if ($this->sessioned) {
-         $Captured->Session = $this->Session;
-         $Captured->sessioned = true;
+      if ($this->Exchange !== null) {
+         Exchange::admit($Captured, $this->Exchange);
+      }
+      else {
+         Exchange::share($this, $Captured);
       }
 
       // @ This snapshot is the ONE body retainer a scrub cannot cover:
@@ -927,25 +966,31 @@ class Request
       //   can see. Released by `clean()` (and by the reservation's own
       //   destructor if the snapshot is simply dropped).
       $Bodies = new Bodies;
-      //   A body of half a transport read or more may be that read, adopted
-      //   whole (`Packages::READ`).
-      $held = strlen($this->Body->raw);
-      $footprint = Buffers::weigh(
-         $held >= intdiv(Packages::READ, 2) ? max($held, Packages::READ) : $held
-      );
       //   It also keeps its own copy of the head — the live Request drops
       //   its copy once answered (`shed()`) — and what was parsed from it;
       //   what the deferred work parses later (body fields, cookies, query
       //   vars, refused languages, credentials) is charged when it is built
       //   (`charge()`).
-      if (
-         $Bodies->hold($Captured->weigh()) === false
-         || $Bodies->reserve($held, $footprint) === false
-      ) {
+      if ($Bodies->hold($Captured->weigh()) === false) {
          throw new Refusal(Bodies::REFUSAL);
       }
+      //   A body of half a transport read or more may be that read, adopted
+      //   whole (`Packages::READ`). Skip the redundant reserve(0, 0) on
+      //   body-less requests.
+      $held = strlen($this->Body->raw);
+      if ($held > 0) {
+         $footprint = Buffers::weigh(
+            $held >= intdiv(Packages::READ, 2) ? max($held, Packages::READ) : $held
+         );
+         if ($Bodies->reserve($held, $footprint) === false) {
+            throw new Refusal(Bodies::REFUSAL);
+         }
+      }
       $Captured->Bodies = $Bodies;
-      $Captured->Header->Cookies->Bodies = $Bodies;
+      //   Its head hands the token to the cookie jar when the deferred work
+      //   builds one: a jar built here only to carry it would refer back to
+      //   the head, a cycle every deferral left to the collector
+      $Captured->Header->Bodies = $Bodies;
 
       return $Captured;
    }
@@ -979,23 +1024,47 @@ class Request
 
       // @ The head and the URI (HTTP/1 only)
       if ($this->stream === 0) {
-         $bytes += Frame::weigh($this->Header->raw, $this->Header->fields)
+         $bytes += $this->Header->weigh()
             + Buffers::weigh(strlen($this->URI));
       }
 
-      // @ What was parsed from the request
-      $bytes += Buffers::weigh(strlen($this->_URL ?? ''))
-         + Buffers::weigh(strlen($this->_URN ?? ''))
-         + Buffers::weigh(strlen($this->_query ?? ''))
-         + Buffers::weigh(strlen($this->authToken))
-         + Buffers::weigh(strlen($this->authUsername))
-         + Buffers::weigh(strlen($this->authPassword))
-         + Buffers::tally($this->_queries ?? [], Buffers::NESTED)
-         + Buffers::tally($this->exclusions)
-         + Buffers::tally($this->_fields)
-         + Buffers::tally($this->_files)
-         + Buffers::tally($this->claims)
-         + Buffers::tally($this->tokenHeaders);
+      // @ What was parsed from the request — skip empty slots (0 bytes)
+      if ($this->_URL !== null && $this->_URL !== '') {
+         $bytes += Buffers::weigh(strlen($this->_URL));
+      }
+      if ($this->_URN !== null && $this->_URN !== '') {
+         $bytes += Buffers::weigh(strlen($this->_URN));
+      }
+      if ($this->_query !== null && $this->_query !== '') {
+         $bytes += Buffers::weigh(strlen($this->_query));
+      }
+      if ($this->authToken !== '') {
+         $bytes += Buffers::weigh(strlen($this->authToken));
+      }
+      if ($this->authUsername !== '') {
+         $bytes += Buffers::weigh(strlen($this->authUsername));
+      }
+      if ($this->authPassword !== '') {
+         $bytes += Buffers::weigh(strlen($this->authPassword));
+      }
+      if ($this->_queries !== null && $this->_queries !== []) {
+         $bytes += Buffers::tally($this->_queries, Buffers::NESTED);
+      }
+      if ($this->exclusions !== []) {
+         $bytes += Buffers::tally($this->exclusions);
+      }
+      if ($this->_fields !== []) {
+         $bytes += Buffers::tally($this->_fields);
+      }
+      if ($this->_files !== []) {
+         $bytes += Buffers::tally($this->_files);
+      }
+      if ($this->claims !== []) {
+         $bytes += Buffers::tally($this->claims);
+      }
+      if ($this->tokenHeaders !== []) {
+         $bytes += Buffers::tally($this->tokenHeaders);
+      }
 
       // :
       return $bytes;
@@ -1003,6 +1072,27 @@ class Request
 
    public function __clone ()
    {
+      if (self::$capturing) {
+         self::$capturing = false;
+
+         // @ Deferred snapshot (`capture()`): keep admitted per-request state
+         //   (fields, files, auth, claims, attributes, stream, Session) while
+         //   detaching per-instance lifecycle handles and deep-cloning mutable
+         //   Body/Header sub-objects.
+         $this->Bodies = null;
+         $this->Cancellation = null;
+         $this->Exchange = null;
+         $this->pinned = false;
+         if ($this->sessioned === false) {
+            $this->Session = null;
+         }
+
+         $this->Body = clone $this->Body;
+         $this->Header = clone $this->Header;
+
+         return;
+      }
+
       // @ Per-request data: never bleed across cached connections.
       //   Required by tests/Security/03.01 (cross-connection state leak) and
       //   Router/Middlewares/tests/11.1 (auth metadata reset on clone).
@@ -1018,6 +1108,8 @@ class Request
       //   keep the trace JIT-compiled. See docs/reports/implementations/
       //   Profile.WPI_HTTP_Server_CLI.HotPath.md §10.
       $this->Bodies = null;
+      $this->Cancellation = null;
+      $this->Exchange = null;
       $this->_fields = [];
       $this->_files = [];
       $this->hasFiles = false;
@@ -1073,6 +1165,10 @@ class Request
    {
       // @ Per-request data (mirror of the __clone / assume lists).
       $this->Bodies = null;
+      $this->Cancellation = null;
+      if ($this->Exchange !== null) {
+         Exchange::release($this);
+      }
       $this->_fields = [];
       $this->_files = [];
       $this->hasFiles = false;
@@ -1092,6 +1188,12 @@ class Request
 
       $this->Session = null;
       $this->sessioned = false;
+      if (self::$ValidatedJson !== null) {
+         unset(self::$ValidatedJson[$this]);
+         if (count(self::$ValidatedJson) === 0) {
+            self::$ValidatedJson = null;
+         }
+      }
 
       // @ Decode state `decode()` does not rewrite.
       $this->base = '';
@@ -1123,6 +1225,12 @@ class Request
       $this->Body->raw = '';
       $this->Body->input = null;
       $this->_fields = [];
+      if (self::$ValidatedJson !== null) {
+         unset(self::$ValidatedJson[$this]);
+         if (count(self::$ValidatedJson) === 0) {
+            self::$ValidatedJson = null;
+         }
+      }
    }
 
    /**
@@ -1163,11 +1271,36 @@ class Request
 
       // !
       $raw = $this->Body->raw;
-      // ? Invalid JSON decodes into nothing (`input()` validates it first)
-      if (json_validate($raw) === false) {
+      $share = intdiv(Server::$maxWorkerPendingBytes, 2);
+
+      // ? Fast-skip for small JSON bodies under a normal worker budget (H-HSC-36):
+      //   PHP's worst-case JSON decode amplification peaks around ~110x per
+      //   input byte (`[[[[...0...]]]]` at depth 510: ~216 B per 2-byte `[]`,
+      //   ~66x sparse integer-key objects, ~54x `[[0],…]`). When
+      //   `200 * strlen($raw) + 2 MiB <= $share` (<= ~153 KiB at the default
+      //   64 MiB budget), any decode is mathematically guaranteed to stay far
+      //   within `$share` (~1.9x margin), sparing both `json_validate()` and PCRE.
+      if ($share >= 4_194_304 && strlen($raw) <= intdiv($share - 2_097_152, 200)) {
          return true;
       }
-      $share = intdiv(Server::$maxWorkerPendingBytes, 2);
+
+      // ? Invalid JSON decodes into nothing (`input()` validates it first);
+      //   cache the verdict per-Request in a lazy WeakMap by exact string
+      //   identity so `input()` never rescans and 413-refused payloads are
+      //   never retained in static memory.
+      $cached = self::$ValidatedJson !== null ? (self::$ValidatedJson[$this] ?? null) : null;
+      if ($cached !== null && $cached[0] === $raw) {
+         $valid = $cached[1];
+      }
+      else {
+         $valid = json_validate($raw);
+      }
+      if ($valid === false) {
+         self::$ValidatedJson ??= new WeakMap;
+         self::$ValidatedJson[$this] = [$raw, false];
+
+         return true;
+      }
 
       // ! The structure: every string emptied to `""` — but a key of up to 20
       //   digits and minus signs (escaped or not), which may be an index
@@ -1185,6 +1318,13 @@ class Request
       );
       // ? PCRE failed: refuse what cannot be priced
       if ($shape === null) {
+         if (self::$ValidatedJson !== null) {
+            unset(self::$ValidatedJson[$this]);
+            if (count(self::$ValidatedJson) === 0) {
+               self::$ValidatedJson = null;
+            }
+         }
+
          return false;
       }
       $content = strlen($raw) - strlen($shape);
@@ -1195,6 +1335,9 @@ class Request
          preg_match('/\\{\\s*+"(?:[0-7]|\\\\u003[0-7])"/', $shape) === 0
          && self::price($shape, $content) <= $share
       ) {
+         self::$ValidatedJson ??= new WeakMap;
+         self::$ValidatedJson[$this] = [$raw, true];
+
          return true;
       }
       // ? Over the least the walk prices — a non-empty array and its 8-slot
@@ -1207,11 +1350,32 @@ class Request
       $filled = $containers - $empty;
       $least = max(216 * $filled, 72 * $filled + 16 * substr_count($shape, ','));
       if ($least > $share) {
+         if (self::$ValidatedJson !== null) {
+            unset(self::$ValidatedJson[$this]);
+            if (count(self::$ValidatedJson) === 0) {
+               self::$ValidatedJson = null;
+            }
+         }
+
          return false;
       }
 
+      if (self::walk($shape, $content) > $share) {
+         if (self::$ValidatedJson !== null) {
+            unset(self::$ValidatedJson[$this]);
+            if (count(self::$ValidatedJson) === 0) {
+               self::$ValidatedJson = null;
+            }
+         }
+
+         return false;
+      }
+
+      self::$ValidatedJson ??= new WeakMap;
+      self::$ValidatedJson[$this] = [$raw, true];
+
       // :
-      return self::walk($shape, $content) <= $share;
+      return true;
    }
 
    /**
@@ -1433,6 +1597,10 @@ class Request
 
       // @ Per-request state — scrub (mirror of __clone / reset lists).
       $this->Bodies = null;
+      $this->Cancellation = null;
+      if ($this->Exchange !== null) {
+         Exchange::release($this);
+      }
       $this->_fields = [];
       $this->_files = [];
       $this->hasFiles = false;
@@ -1451,6 +1619,12 @@ class Request
 
       $this->Session = null;
       $this->sessioned = false;
+      if (self::$ValidatedJson !== null) {
+         unset(self::$ValidatedJson[$this]);
+         if (count(self::$ValidatedJson) === 0) {
+            self::$ValidatedJson = null;
+         }
+      }
    }
 
    /**
@@ -1591,11 +1765,14 @@ class Request
       //   short ambiguous first-read prefixes under the HTTP/1.1 head-read
       //   deadline until all 24 preface octets arrive. Once 24 bytes are
       //   present and start with `PRI * HTTP/2.0`, this commits the connection
-      //   to HTTP/2 so Decoder_HTTP2 validates the full 24-byte preface.
+      //   to HTTP/2 so Decoder_HTTP2 validates the full 24-byte preface. Over
+      //   TLS, HTTP/2 is chosen by ALPN alone (RFC 9113 §3.2).
       if (
          $buffer[0] === 'P'
          && $Package->Connection->writes === 0
+         && $Package->Connection->encrypted === false
          && Server::$enableHTTP2
+         && (Server::$modes[$Package->Connection->listener] ?? Server::$protocols) !== Protocols::HTTP1
          && $size >= 24
          && strncmp($buffer, HTTP2::PREFACE, 14) === 0
       ) {
@@ -1774,7 +1951,7 @@ class Request
                   }
 
                   $Package->Decoder = $Decoder;
-                  self::mark($Package, $Decoder);
+                  self::mark($Package, $Decoder, $initialLength);
                }
             }
             else {
@@ -1803,7 +1980,7 @@ class Request
                      return States::Rejected;
                   }
                   $Package->Decoder = $Waiting;
-                  self::mark($Package, $Waiting);
+                  self::mark($Package, $Waiting, $initialLength);
                }
             }
          }
@@ -1897,7 +2074,7 @@ class Request
          // @ Decoder_Chunked implements Feeding, so TCP_Server_CLI pipelines
          //   every later byte into it exactly once.
          $Package->Decoder = $Chunked;
-         self::mark($Package, $Chunked);
+         self::mark($Package, $Chunked, $Chunked->totalSize);
       }
 
       return States::Complete;
@@ -1926,10 +2103,24 @@ class Request
 
       // @ JSON — strict: on parse failure, return []; never reinterpret.
       if ($contentType !== '' && stripos($contentType, 'json') !== false) {
-         // ? Invalid JSON builds nothing: a failing decode would keep what it
-         //   parsed until it unwinds, and `check()` prices valid JSON only
-         if (json_validate($input) === false) {
-            return [];
+         // ? Reuse `check()`'s verdict by exact string identity (`===`), or
+         //   skip `json_validate()` when `$input` is mathematically guaranteed
+         //   within the worker budget share (`json_decode(..., JSON_THROW_ON_ERROR)`
+         //   rejects invalid JSON cleanly with the same `[]` result, H-HSC-36).
+         $cached = self::$ValidatedJson !== null ? (self::$ValidatedJson[$this] ?? null) : null;
+         if ($cached !== null && $cached[0] === $input) {
+            if ($cached[1] === false) {
+               return [];
+            }
+         }
+         else {
+            $share = intdiv(Server::$maxWorkerPendingBytes, 2);
+            if (
+               ($share < 4_194_304 || strlen($input) > intdiv($share - 2_097_152, 200))
+               && json_validate($input) === false
+            ) {
+               return [];
+            }
          }
 
          try {
@@ -2061,18 +2252,20 @@ class Request
     */
    public function receive (null|string $key = null): array|string|null
    {
-      // @ Materialize Body->input from Body->raw (validates JSON / handles CT).
+      // @ Materialize Body->input from Body->raw without running `Body::parse()`'s
+      //   discarded `json_validate()` scan (H-HSC-36).
       //   Side-effect: $this->input property hook stops recursing once
       //   $Body->input is non-null.
-      $content_type = $this->Header->get('Content-Type');
-      $this->Body->parse(
-         content: 'raw',
-         type: $content_type
-      );
-      // ? Guarantee materialization: parse() bails on a missing/unknown
-      //   Content-Type WITHOUT setting input, and `input()` below re-reads
-      //   the `$this->input` hook — which would re-enter receive() forever.
-      //   The raw body is the input for unparsed media types.
+      if ($this->Header->get('Content-Type') !== null) {
+         if ($this->Body->downloaded < $this->Body->length) {
+            $this->Body->waiting = true;
+         }
+         else {
+            $this->Body->waiting = false;
+            $this->Body->input = $this->Body->raw;
+         }
+      }
+      // ? Guarantee materialization: raw body is the input for unparsed media types.
       $this->Body->input ??= $this->Body->raw;
 
       // @ Pure parser: returns parsed body as array (or [] for unknown CT).
@@ -2607,26 +2800,28 @@ class Request
          $Bodies->release();
          $this->Bodies = null;
 
-         // ! Both strong edges to the token must drop — this Request's and
-         //   the one `capture()` gave the snapshot's own `Cookies` — so the
-         //   token and its `Buffers` are freed by refcount here, outside the
-         //   cycle collector: the snapshot's Header and Cookies refer to each
-         //   other, and their destructors would make a collector run take a
-         //   second pass.
-         //   - The identity check leaves a token that is not this snapshot's
-         //     own untouched.
+         // ! Every strong edge to the token drops — this Request's, the one
+         //   `capture()` gave the snapshot's head and the one the head gave
+         //   the cookie jar the deferred work built — so the token and its
+         //   `Buffers` are freed by refcount here, outside the cycle
+         //   collector. That jar goes with it: it refers back to the head,
+         //   and the pair would outlive the snapshot as garbage.
+         //   - Only the snapshot's own token is revoked: one the head or its
+         //     jar came to hold in its place is left untouched.
          //   - Released, the token charges nothing more: a cookie parse after
          //     this point stays free either way, and the destructors remain
          //     the safety net of a snapshot dropped without `clean()`, which
          //     credit nothing twice (`release()` is idempotent).
-         //   - Only a snapshot reaches this read — a live Request (cleaned for
-         //     its uploads) never builds its Cookies here. A snapshot whose
-         //     head was cleared (`Header::clear()`) builds a fresh one with no
-         //     token: the identity check fails and nothing else changes.
-         $Cookies = $this->Header->Cookies;
-         if ($Cookies->Bodies === $Bodies) {
-            $Cookies->Bodies = null;
-         }
+         //   - Only a snapshot reaches this branch: a live Request (cleaned
+         //     for its uploads) never builds its jar here.
+         $this->Header->revoke($Bodies);
+      }
+
+      if ($this->Cancellation !== null && $this->Cancellation->settled) {
+         $this->Cancellation = null;
+      }
+      if ($this->Exchange !== null && $this->Exchange->finished) {
+         $this->Exchange = null;
       }
 
       // ? No uploads — fast path (callers gate on $this->hasFiles)
@@ -2650,20 +2845,30 @@ class Request
    }
 
    /** Mark an installed HTTP/1.1 body decoder eligible for Tier 2(d) reclaim. */
-   private static function mark (Packages $Package, Decoder $Decoder): void
+   private static function mark (Packages $Package, Decoder $Decoder, int $bodyBytes = 0): void
    {
       self::$MarkBody ??= Closure::bind(
-         static function (Packages $Package, Decoder $Decoder): void {
+         static function (Packages $Package, Decoder $Decoder, int $bodyBytes): void {
+            $now = time();
             $Package->ReclaimableDecoder = $Decoder;
             $Package->reclaimIdle = false;
-            $Package->readAt = time();
+            $Package->readAt = $now;
             $Package->readAtNS = (int) hrtime(true);
             $Package->expiredReadBytes = $Package->readBytes;
             $Package->expiredReads = $Package->readCount;
+            if (
+               $bodyBytes >= Packages::READ_PROGRESS_QUANTUM
+               && $Package->lingering === 0
+               && $Package->closeAfterDrain === false
+               && $Package->rejected === false
+               && isSet($Package->Connection)
+            ) {
+               $Package->Connection->used = $now;
+            }
          },
          null,
          Packages::class
       );
-      (self::$MarkBody)($Package, $Decoder);
+      (self::$MarkBody)($Package, $Decoder, $bodyBytes);
    }
 }

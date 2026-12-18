@@ -21,6 +21,7 @@ use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Results;
 use Bootgly\ACI\Tests\Suite;
+use Bootgly\ACI\Tests\Suites\Durations;
 
 
 class Suites
@@ -90,24 +91,59 @@ class Suites
       // $finished
    }
 
+   /**
+    * Iterate registered suites (or a planned subset/order) sequentially.
+    *
+    * @param int $suite 1-based suite index (`0` = all planned suites).
+    * @param int $case 1-based case index (`0` = all cases).
+    * @param callable $iterator Invoked per suite as `$iterator(string $dir, int $case, int $suiteIndex)`.
+    * @param null|array<int, array{index: int, directory: string, weight: float}> $plan Optional planned order/subset (e.g. from `Scheduler::plan()`).
+    * @param null|Durations $Durations Optional duration ledger to record each suite's wall time.
+    */
    public function iterate (
       int $suite,
       int $case,
-      callable $iterator
+      callable $iterator,
+      null|array $plan = null,
+      null|Durations $Durations = null
    ): void
    {
-      foreach ($this->directories as $index => $dir) {
-         self::$count++;
+      if ($plan === null) {
+         $items = [];
+         foreach ($this->directories as $offset => $dir) {
+            $items[] = [
+               'index' => $offset + 1,
+               'directory' => $dir,
+               'weight' => 1.0,
+            ];
+         }
+      }
+      else {
+         $items = $plan;
+         $outside = count($this->directories) - count($items);
+         if ($outside > 0) {
+            $this->skipped += $outside;
+         }
+      }
 
-         if ($suite > 0 && $suite !== $index + 1) {
+      $planned = count($items);
+      $visited = 0;
+      foreach ($items as $item) {
+         $visited++;
+         $index = $item['index'];
+         $dir = $item['directory'];
+         self::$count = $index;
+
+         if ($suite > 0 && $suite !== $index) {
             $this->skipped++;
             continue;
          }
 
          $failed = false;
+         $started = microtime(true);
          try {
             /** @var null|true|Suite $Suite */
-            $Suite = $iterator($dir, $case, $index + 1);
+            $Suite = $iterator($dir, $case, $index);
 
             // ? A suite whose cases failed returns normally — count the
             //   failure here or the run summary (and the exit code, when no
@@ -125,12 +161,17 @@ class Suites
             $this->failed++;
             $failed = true;
          }
+         finally {
+            if ($Durations !== null) {
+               $Durations->record($dir, (microtime(true) - $started) * 1000.0);
+            }
+         }
 
          // ? A fail-fast run stops at the end of the first failed suite; the
          //   suites it never reached count as skipped, so the summary and the
          //   results document keep adding up to the registered total
          if ($failed && $this->sweeping === false) {
-            $this->skipped += count($this->directories) - ($index + 1);
+            $this->skipped += $planned - $visited;
 
             break;
          }

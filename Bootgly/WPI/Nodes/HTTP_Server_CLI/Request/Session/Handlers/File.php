@@ -11,7 +11,6 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handlers;
 
 
-use const BOOTGLY_STORAGE_DIR;
 use const DIRECTORY_SEPARATOR;
 use const LOCK_EX;
 use const LOCK_UN;
@@ -57,6 +56,7 @@ use InvalidArgumentException;
 use RuntimeException;
 use SensitiveParameter;
 
+use Bootgly\ABI\Context;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Committing;
 
@@ -69,7 +69,10 @@ class File implements Committing
 
    /** Canonical, validated directory pinned to this handler instance. */
    private string $directory;
+   /** Whether `$this->directory` was resolved from `init()` or an instance `save_path`. */
+   private bool $scoped = false;
 
+   // * Metadata
    // # HMAC
    private const int MAC_LENGTH = 64;
    private const string RECORD_VERSION = 'BGS1';
@@ -78,11 +81,21 @@ class File implements Committing
    private static string $secret = '';
    /** Filesystem path to which the static secret cache belongs. */
    private static string $secretPath = '';
+   /** Last `static::$path` written by `File` itself (not a static subclass default). */
+   private static string $scopedPath = '';
+   /**
+    * Canonical paths previously initialized by `init()`, keyed by directory.
+    *
+    * @var array<string,true>
+    */
+   private static array $initialized = [];
 
 
    public static function init (): void
    {
-      static::prepare(BOOTGLY_STORAGE_DIR . 'sessions');
+      static::prepare(Context::locate('sessions'));
+      self::$scopedPath = static::$path;
+      self::$initialized[static::$path] = true;
    }
 
    /** @param array<string,mixed> $config */
@@ -93,16 +106,25 @@ class File implements Committing
             throw new InvalidArgumentException('File session save paths must be strings.');
          }
          $savePath = $config['save_path'];
+         $this->scoped = true;
       }
       else {
-         if (static::$path === '') {
+         if (
+            static::$path === ''
+            || static::$path === self::$scopedPath
+            || isset(self::$initialized[static::$path])
+         ) {
             static::init();
+            $this->scoped = true;
          }
          $savePath = static::$path;
       }
 
       static::prepare($savePath);
       $this->directory = self::configure(static::$path);
+      if ($this->scoped) {
+         self::$scopedPath = static::$path;
+      }
    }
 
    public function read (#[SensitiveParameter] string $sessionId): string|false
@@ -507,6 +529,9 @@ class File implements Committing
       self::guard($directory);
 
       if (is_dir($directory) === false) {
+         if (Context::prepare($directory) === false) {
+            throw new RuntimeException('Failed to prepare the File session save directory.');
+         }
          $mask = umask(0077);
          try {
             $created = @mkdir($directory, 0700, true);
@@ -545,6 +570,9 @@ class File implements Committing
    private function activate (): void
    {
       static::$path = $this->directory;
+      if ($this->scoped) {
+         self::$scopedPath = $this->directory;
+      }
    }
 
    /** Dispatch the legacy protected secret hook for this pinned instance. */

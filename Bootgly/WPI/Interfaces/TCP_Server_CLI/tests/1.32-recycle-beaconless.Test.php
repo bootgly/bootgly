@@ -18,11 +18,13 @@ use Bootgly\ACI\Tests\Suite\Test;
 /**
  * A worker the master could not give a beacon never recycles — live, on a
  * one-worker Foreground TCP server (`maxRequests: 2`, `jitter: 0`) whose
- * master runs out of descriptors for one supervision turn: the crashed
- * worker's refork is forked without its beacon pair. It could neither
- * announce a recycle — no replacement would serve its slot while it drained
- * — nor hear the master's go, so it says it will not recycle and serves on
- * past its limit: no drain, no exit taken for a crash.
+ * master has no descriptor left while it reforks a crashed worker: the
+ * refork is forked without its beacon pair. It could neither announce a
+ * recycle — no replacement would serve its slot while it drained — nor hear
+ * the master's go, so it says it will not recycle and serves on past its
+ * limit: no drain, no exit taken for a crash. The master outlives the
+ * process-state save it could not make then: it reports it, and a later
+ * turn saves the state with the refork in it.
  */
 return new Test(
    description: 'Recycling: a worker forked without its beacon pair never recycles, and says so',
@@ -40,8 +42,7 @@ if ($Session === false || $Session === -1) {
 
 require getenv('BEACONLESS_AUTOBOOT');
 
-use Bootgly\ABI\Events\Emitter;
-use Bootgly\ACI\Process\Events as Worker;
+use Bootgly\ACI\Process;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Configs;
@@ -55,46 +56,60 @@ function ceiling (): int
    return $hard === 'unlimited' ? 65_536 : (int) $hard;
 }
 
-// ! Every worker takes its descriptors back before it serves
-Emitter::$Instance->listen(Worker::Boot, static function (): void {
-   posix_setrlimit(POSIX_RLIMIT_NOFILE, ceiling(), ceiling());
-});
-
 final class BeaconlessProbe extends TCP_Server_CLI
 {
+   /** The descriptor that fills the last free number while a refork starves; false otherwise. */
+   private mixed $Plug = false;
+
    public static function boot (mixed $Environment): void
    {
    }
 
-   // # While the flag file exists, each supervision turn runs out of
-   //   descriptors: a beacon pair needs two, one at most is free
-   protected function tick (): void
+   // # A refork inherits the starved table: it takes its descriptors back
+   //   before it loads anything — without OPcache each include opens its
+   //   file — so only the master's pair and save meet the starvation
+   protected function work (Process $Process, int $index): void
+   {
+      if (is_resource($this->Plug)) {
+         fclose($this->Plug);
+      }
+      $this->Plug = false;
+      posix_setrlimit(POSIX_RLIMIT_NOFILE, ceiling(), ceiling());
+
+      parent::work($Process, $index);
+   }
+
+   // # While the flag file exists, each refork runs with no descriptor
+   //   left — not even the one the dead worker's beacon end gave back,
+   //   whichever turn closed it: a beacon pair needs two, the
+   //   process-state save one
+   protected function revive (): void
    {
       clearstatcache();
       $starve = is_file((string) getenv('BEACONLESS_FLAG'));
       $soft = posix_getrlimit()['soft openfiles'] ?? 'unlimited';
       $soft = $soft === 'unlimited' ? ceiling() : (int) $soft;
-      $Plug = false;
+      $this->Plug = false;
       if ($starve) {
          // ! The limit bounds the descriptor NUMBER: just above the lowest
          //   free one — which the listing holds as scandir()'s own — and
-         //   that one plugged, so the dead worker's beacon end this turn
-         //   closes is the only descriptor left
+         //   that one plugged, so none is left
          $Open = array_flip(array_map('intval', array_diff((array) scandir('/proc/self/fd'), ['.', '..'])));
          $free = 0;
          while (isSet($Open[$free])) {
             $free++;
          }
          posix_setrlimit(POSIX_RLIMIT_NOFILE, $free, ceiling());
-         $Plug = @fopen('/dev/null', 'r');
+         $this->Plug = @fopen('/dev/null', 'r');
       }
       try {
-         parent::tick();
+         parent::revive();
       }
       finally {
-         if (is_resource($Plug)) {
-            fclose($Plug);
+         if (is_resource($this->Plug)) {
+            fclose($this->Plug);
          }
+         $this->Plug = false;
          if ($starve) {
             posix_setrlimit(POSIX_RLIMIT_NOFILE, $soft, ceiling());
          }
@@ -169,9 +184,21 @@ PHP;
 
          return false;
       };
+      /** The worker PIDs the persisted process state lists; null when unreadable. */
+      $Listed = static function () use ($port): null|array {
+         $JSON = @file_get_contents(BOOTGLY_STORAGE_DIR . "pids/BeaconlessProbe.{$port}.json");
+         $State = is_string($JSON) ? json_decode($JSON, true) : null;
+
+         return is_array($State) && is_array($State['workers'] ?? null) ? $State['workers'] : null;
+      };
 
       $Observed = [];
       $clean = false;
+      $first = 0;
+      $refork = 0;
+      $PIDs = [];
+      $Status = [];
+      $Workers = null;
       try {
          $up = $Expect('Running in Foreground mode', 8.0);
          $first = $up ? $Ask() : 0;
@@ -197,12 +224,21 @@ PHP;
             usleep(50_000);
          }
 
+         // # The state the refork's turn could not save: a later turn saves
+         //   it, then says so
+         $resaved = $Expect('The process state is saved again', 4.0);
+         $Workers = $Listed();
+
+         // ! Read once: only the first read after an exit reports its code
+         $Status = is_resource($Process) ? proc_get_status($Process) : [];
          $Observed = [
             'server up, a worker serves' => $up && $first > 0,
             'the crash is reforked' => $reforked && $refork > 0 && $refork !== $first,
             'the refork says it will not recycle' => $said,
             'it serves past its limit (6 of 6)' => $PIDs === array_fill(0, 6, $refork),
-            'master alive' => is_resource($Process) && proc_get_status($Process)['running'],
+            'master alive' => ($Status['running'] ?? false) === true,
+            'the refused state save is reported' => str_contains($output, 'The process state could not be saved'),
+            'and saved by a later turn, with the refork' => $resaved && $Workers === [$refork],
          ];
       }
       finally {
@@ -234,13 +270,30 @@ PHP;
          && str_contains($output, 'Uncaught') === false;
       $Observed['group clean'] = $clean;
 
-      yield new Assertion(description: 'a worker forked without its beacon pair never recycles, and says so')
+      // ! Evidence for a failure: the PIDs, how the master ended, and what
+      //   the server logged
+      $evidence = json_encode([
+         'master' => $master,
+         'first' => $first,
+         'refork' => $refork,
+         'answers' => $PIDs,
+         'listed' => $Workers,
+         'status' => array_intersect_key($Status, ['running' => 0, 'signaled' => 0, 'termsig' => 0, 'exitcode' => 0]),
+         'output' => $output,
+      ], JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES);
+
+      yield new Assertion(
+         description: 'a worker forked without its beacon pair never recycles, and says so; the master outlives the state save it could not make',
+         fallback: "Failed — {$evidence}"
+      )
          ->expect($Observed, Op::Identical, [
             'server up, a worker serves' => true,
             'the crash is reforked' => true,
             'the refork says it will not recycle' => true,
             'it serves past its limit (6 of 6)' => true,
             'master alive' => true,
+            'the refused state save is reported' => true,
+            'and saved by a later turn, with the refork' => true,
             'no recycle' => true,
             'only the induced crash' => true,
             'group clean' => true,

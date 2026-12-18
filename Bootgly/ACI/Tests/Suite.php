@@ -32,9 +32,11 @@ use Closure;
 use Exception;
 use Throwable;
 
+use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Results;
+use Bootgly\ACI\Tests\Suite\Outputs;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Suite\Tester;
 use Bootgly\ACI\Tests\Suites;
@@ -60,14 +62,15 @@ class Suite
    public null|Fixture $Fixture;
    // engine
    /**
-    * Whether this Suite's cases run under the JIT. `false` makes the runner set
-    * `opcache.jit=0` for this Suite alone and put the previous value back after
-    * it — for a Suite an engine defect crashes under the JIT. It reaches the
-    * code first compiled while the Suite runs (its cases and what they load);
-    * code the process compiled before (classes earlier suites loaded, this
-    * Suite's own `autoboot.php`) keeps its JIT. A JIT that cannot change at
-    * runtime (disabled at startup, no JIT buffer) is left as it is, without an
-    * error: the Suite then runs as the whole process does.
+    * Whether this Suite's cases run under the JIT. `false` isolates the Suite
+    * in a fresh child PHP process started with `-d opcache.jit=0` whenever the
+    * runner's JIT is active — for a Suite an engine defect crashes under the
+    * JIT, so neither its `autoBoot` closure, its cases, nor classes compiled by
+    * earlier suites execute JIT code. Note that `autoboot.php` itself is still
+    * included in the parent once to read `Suite::$JIT` (and again in the child),
+    * so top-level `autoboot.php` should remain side-effect-free. When the JIT
+    * is already off or disabled at startup, the Suite runs in-process without
+    * an error.
     */
    public bool $JIT;
    // exit
@@ -75,6 +78,12 @@ class Suite
    // output
    /** Mute per-case and per-suite human output — runner views render instead. */
    public static bool $quiet = false;
+   /**
+    * How deep the human list output goes (`--output`) — rendering only. At
+    * `Outputs::Suite` the runner prints each suite's line: a Suite prints only
+    * its failed cases, framed by its header.
+    */
+   public static Outputs $output = Outputs::Assertion;
    /** Runner-view observer — notified with the owning Suite after each case record. */
    public static null|Closure $Observer = null;
    // pretesting
@@ -182,6 +191,8 @@ class Suite
    public int $case = 0;
    public int $target;
    public static int $width = 0;
+   /** Whether this Suite's header banner already printed to an unmuted Display */
+   private bool $headed = false;
 
 
    /**
@@ -398,23 +409,36 @@ class Suite
       if (Results::$enabled || self::$quiet) {
          return;
       }
+      // ? Suite output — the header only frames failed cases (the runner
+      //   prints the suite's own line at its end)
+      if (self::$output === Outputs::Suite && $this->failed === 0) {
+         return;
+      }
+      // ? Once per suite, and only when the message segment can print
+      if ($this->headed || (Display::$segments & Display::MESSAGE) === 0) {
+         return;
+      }
 
-      if ($header) {
-         // @ Add blue color to header text
-         $header = ' @#Cyan:(' . Suites::$count . ') @;' . ' @#Blue: ' . $header . '  @;';
+      $label = match (true) {
+         $header !== '' => ' @#Cyan:(' . Suites::$count . ') @;' . ' @#Blue: ' . $header . '  @;',
+         self::$output === Outputs::Suite => ' @#Cyan:(' . Suites::$count . ')  @;',
+         default => '',
+      };
+      if ($label !== '') {
+         $this->headed = true;
 
          // @ Pad string with `=`
          $length = self::$width + 44;
 
-         $header = str_pad(
-            string: $header,
+         $banner = str_pad(
+            string: $label,
             length: $length,
             pad_string: '=',
             pad_type: STR_PAD_BOTH
          );
 
          // @ Output header separator
-         $this->Logger->log(debug: "@#white:$header @;@\\;");
+         $this->Logger->log(debug: "@#white:{$banner} @;@\\;");
       }
    }
 
@@ -509,7 +533,7 @@ class Suite
          (self::$Observer)($this);
       }
 
-      if (Results::$enabled === false && self::$quiet === false) {
+      if (Results::$enabled === false && self::$quiet === false && self::$output !== Outputs::Suite) {
          // @ Set additional info
          if ($info) {
             $info = "\033[1;35m $info \033[0m";
@@ -582,6 +606,11 @@ class Suite
       }
 
       if (Results::$enabled === false && self::$quiet === false) {
+         // ? Suite output — frame with the suite header once if not yet printed
+         if (self::$output === Outputs::Suite) {
+            $this->separate(header: $this->name);
+         }
+
          $case_index = sprintf('%03d', $case);
 
          $this->Logger->log(debug:
@@ -731,8 +760,9 @@ class Suite
          return;
       }
 
-      // ? Quiet — runner views render their own per-suite summary
-      if (self::$quiet) {
+      // ? Quiet — runner views render their own per-suite summary; at Suite
+      //   output the runner prints the suite's one line instead
+      if (self::$quiet || self::$output === Outputs::Suite) {
          return;
       }
 

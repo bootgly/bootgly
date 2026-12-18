@@ -4,6 +4,7 @@ use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Endpoints\Servers\Disconnecting;
 use Bootgly\WPI\Endpoints\Servers\Ownership;
+use Bootgly\WPI\Endpoints\Servers\Ownership\Scope;
 
 
 /**
@@ -68,16 +69,17 @@ return new Test(
             description: 'a scope with one attached owner is live'
          );
 
-         // @@ D) Detached: the storage stays allocated, but empty is idle
+         // @@ D) Detached: the scope entry stays allocated, but empty is idle
          Ownership::detach($Scope, $First);
          $State = $Scopes->getValue()[$Scope] ?? null;
 
          yield assert(
             assertion: Ownership::check($Scope) === false
-               && ($State['Owners'] ?? null) !== null
-               && ($State['closed'] ?? null) === false,
-            description: 'a detached owner leaves an allocated but empty storage — reported as idle, observed: '
-               . json_encode(['closed' => $State['closed'] ?? null, 'owners' => ($State['Owners'] ?? null) === null ? null : count($State['Owners'])])
+               && $State instanceof Scope
+               && $State->Owners === []
+               && $State->closed === false,
+            description: 'a detached owner leaves an allocated but empty scope — reported as idle, observed: '
+               . json_encode(['closed' => $State instanceof Scope ? $State->closed : null, 'owners' => $State instanceof Scope ? count($State->Owners) : null])
          );
 
          // @@ E) Two attached, one detached
@@ -100,14 +102,16 @@ return new Test(
                . $Second->disconnects
          );
 
-         // @@ F-2) A closed scope whose storage was left allocated is still idle
-         //   (close() drops the storage; the state is forged to prove the
+         // @@ F-2) A closed scope whose owner map was left populated is still idle
+         //   (close() clears the map; the state is forged to prove the
          //   closed test discriminates on its own)
          $Forged = new stdClass;
-         $Leftover = new SplObjectStorage;
-         $Leftover->offsetSet($Owner(), true);
+         $LeftoverOwner = $Owner();
+         $ForgedState = new Scope;
+         $ForgedState->closed = true;
+         $ForgedState->Owners[spl_object_id($LeftoverOwner)] = $LeftoverOwner;
          $Registry = $Scopes->getValue();
-         $Registry[$Forged] = ['closed' => true, 'Owners' => $Leftover, 'Notified' => null];
+         $Registry[$Forged] = $ForgedState;
 
          yield assert(
             assertion: Ownership::check($Forged) === false,

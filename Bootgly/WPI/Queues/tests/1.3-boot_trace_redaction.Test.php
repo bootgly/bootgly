@@ -12,7 +12,6 @@ namespace Bootgly\WPI\Queues\Tests;
 
 
 use const NAN;
-use const PHP_VERSION_ID;
 use function array_slice;
 use function assert;
 use function count;
@@ -49,10 +48,8 @@ use Bootgly\WPI\Queues\Messenger;
  *
  * The Config refuses nothing: it casts every option. Both WPI frames are pinned
  * by reflection and by a TypeError raised at each marked parameter. The real
- * chain throws on PHP 8.5, which warns when the Config casts a NAN port to an
- * int: escalated, as the Bootgly error handler does, the warning throws under
- * every frame. PHP 8.4 casts it silently, so there the spec asserts that
- * nothing throws.
+ * chain throws when the Config casts a NAN port to an int: escalated, as the
+ * Bootgly error handler does, the warning throws under every frame.
  */
 return new Test(
    description: 'WPI Queues: the queue store password stays out of every stack trace of a boot',
@@ -225,53 +222,44 @@ return new Test(
             restore_error_handler();
          }
 
-         if (PHP_VERSION_ID < 80500) {
-            // ?: PHP 8.4 casts a NAN silently: no input throws under the chain there
-            yield assert(
-               assertion: $Thrown === null,
-               description: 'PHP 8.4 casts a NAN port silently: nothing throws under the chain, the TypeErrors pin both WPI frames'
-            );
-         }
-         else {
+         $wrong = $Check($Thrown, [
+            [Messenger::class, '__construct', 0],
+            [Manager::class, '__construct', 0],
+            [Config::class, '__construct', 0],
+         ], $secrets);
+         $listed = implode(', ', $wrong);
+         yield assert(
+            assertion: $Thrown instanceof ErrorException
+               && str_contains($Thrown->getMessage(), 'not representable as an int')
+               && $wrong === [],
+            description: "A refused new Messenger() keeps the password out of the trace (wrong: [{$listed}])"
+         );
+
+         // ? The facade only once the chain throws: a boot that succeeds would replace the shared messenger
+         if ($Thrown !== null) {
+            // @ Queues::boot() → Messenger → ACI Queues → Config: the same refusal under the static facade
+            $Thrown = null;
+            set_error_handler($Escalate);
+            try {
+               Queues::boot($config);
+            }
+            catch (Throwable $Throwable) {
+               $Thrown = $Throwable;
+            }
+            finally {
+               restore_error_handler();
+            }
             $wrong = $Check($Thrown, [
+               [Queues::class, 'boot', 0],
                [Messenger::class, '__construct', 0],
                [Manager::class, '__construct', 0],
                [Config::class, '__construct', 0],
             ], $secrets);
             $listed = implode(', ', $wrong);
             yield assert(
-               assertion: $Thrown instanceof ErrorException
-                  && str_contains($Thrown->getMessage(), 'not representable as an int')
-                  && $wrong === [],
-               description: "A refused new Messenger() keeps the password out of the trace (wrong: [{$listed}])"
+               assertion: $Thrown instanceof ErrorException && $wrong === [],
+               description: "A refused Queues::boot() keeps the password out of the trace (wrong: [{$listed}])"
             );
-
-            // ? The facade only once the chain throws: a boot that succeeds would replace the shared messenger
-            if ($Thrown !== null) {
-               // @ Queues::boot() → Messenger → ACI Queues → Config: the same refusal under the static facade
-               $Thrown = null;
-               set_error_handler($Escalate);
-               try {
-                  Queues::boot($config);
-               }
-               catch (Throwable $Throwable) {
-                  $Thrown = $Throwable;
-               }
-               finally {
-                  restore_error_handler();
-               }
-               $wrong = $Check($Thrown, [
-                  [Queues::class, 'boot', 0],
-                  [Messenger::class, '__construct', 0],
-                  [Manager::class, '__construct', 0],
-                  [Config::class, '__construct', 0],
-               ], $secrets);
-               $listed = implode(', ', $wrong);
-               yield assert(
-                  assertion: $Thrown instanceof ErrorException && $wrong === [],
-                  description: "A refused Queues::boot() keeps the password out of the trace (wrong: [{$listed}])"
-               );
-            }
          }
       }
       finally {

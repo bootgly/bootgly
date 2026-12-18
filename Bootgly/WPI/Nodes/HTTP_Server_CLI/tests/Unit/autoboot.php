@@ -220,10 +220,10 @@ return new Suite(
       // # 1.5.0: a stream that ends with its HEADERS never moves the
       //   request-deadline timer an incomplete stream armed
       '1.116-http2_bodyless_streams_keep_deadline_timer',
-      // # 1.5.0: a body within both send windows and the peer frame size is
-      //   one unparked DATA frame that debits both windows; one octet past
-      //   a window or the frame size parks it (the batch bound: HTTP2 7.4);
-      //   sustained and refused streams keep their state
+      // # 1.5.0: a body within both send windows and DATA_BATCH leaves as 1..N
+      //   unparked DATA frames debiting both windows; one octet past either
+      //   window parks it (the batch bound: HTTP2 7.4); sustained and refused
+      //   streams keep their state
       '1.117-http2_one_frame_lane',
       // # 1.4.13: a fresh Request, Header and Body hold their exact start
       //   values with no constructor write; a Header no decoder defined
@@ -281,5 +281,31 @@ return new Suite(
       //   HTTP/2 inline decode/encode/$Finish, WS single-frame FIN fast path,
       //   and HTTP/1.1 memo short-circuiting
       '1.139-hot_path_invariants',
+      // # 1.5.0: HTTP_Server_CLI\Configs(protocols:) + HTTP/2-only mode + DEC-4
+      '1.133-http_server_protocols_mode',
+      // # 1.5.0: Static-file HTTP hot-path caches (Header C-scan/multi-slot, Router literal prefix, Encoder_HTTP2 blocks)
+      '1.140-static_hot_path_caches',
+      // # 1.5.0: Multi-listener HTTP adopt(), AutoTLS, booting(), L1 plain/TLS isolation, h2c isolation and Cache scheme key
+      '1.141-multi_listener_http_isolation',
+      // # 1.5.0: H-HSC-35/36/37/38 — Resilience hardening: linear multipart cursor, JSON verdict cache/fast-skip,
+      //   HTTP/2 empty-DATA flood cap, stress pressure hysteresis, and kernel SO_SNDBUF / deferred-writer reaping
+      '1.142-resilience_multipart_json_h2_empty_data',
+      '1.143-resilience_slow_read_and_pressure',
+      // # 1.5.0: Self-contained Modes::Test suites preserve Encoder_ and skip eager E2E boot in loading()
+      '1.144-loading_self_contained_test_mode',
+      // # 1.5.0: Delay sleeper seat on the Select reactor (Response::sleep())
+      '1.145-select_delay_seat',
+      // # 1.5.0 (OL-POLL-1): Edge-triggered HTTP/1.1 >64 KiB pipeline burst & MAX_PIPELINE parity
+      '1.146-edge_pipeline_burst',
+      // # 1.5.0 (OL-DEFER-1): a finished deferral leaves no snapshot head to the cycle collector
+      '1.147-deferred_snapshot_head_refcount',
+      // # 1.5.0 (OL-DEFER-2): the deferral Fiber pool follows the wave, bounded and trimmed
+      '1.148-deferred_fiber_pool_wave',
+      // # 1.5.0: Auto-TLS ready() and supervise() route state republishes through guarded publish()
+      '1.149-autotls-state-refusal',
+      // # 1.5.0 (TCP-91 & H-HSC-19): 4 KiB inbound upload idle renewal and sweep-polled 408 body deadlines
+      '1.150-upload_idle_and_body_deadlines',
+      // # 1.5.0: per-project upload sweep/measure isolation and Demotable scoping
+      '1.151-multi_project_uploads_and_demotable',
    ]
 );

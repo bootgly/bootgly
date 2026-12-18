@@ -146,7 +146,8 @@ return new Test(
       };
       // ! Expiries armed on the reactor's monotonic clock — deadlines only;
       //   the run slices above use the wall-clock bucket
-      $timers = static fn (Select $Select): int => count((fn (): array => $this->MonotonicTimers)->call($Select)); // @phpstan-ignore-line
+      $Engine = new ReflectionProperty(Select::class, 'Timers');
+      $timers = static fn (Select $Select): int => count((fn (): array => $this->MonotonicTimers)->call($Engine->getValue($Select))); // @phpstan-ignore-line
 
       try {
          $Peers = new class implements Connections {
@@ -216,7 +217,11 @@ return new Test(
                $Deferred->JSON->send(['leg' => 'answered']);
             }, timeout: $timeout);
             $armed = $timers($Select) - $baseline;
-            $escaped = $run($Select, static fn (): bool => $log !== [], 2.0);
+            // ! Capture $log by reference: an arrow function captures by value
+            //   at creation time ([]), which spun every leg to the full 2 s bound.
+            $escaped = $run($Select, static function () use (&$log): bool {
+               return $log !== [];
+            }, 2.0);
             $wire = '';
             $run($Select, static function () use (&$wire, $Receive, $Client, $handoff): bool {
                $wire .= $Receive($Client);

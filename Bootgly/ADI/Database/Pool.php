@@ -11,23 +11,18 @@
 namespace Bootgly\ADI\Database;
 
 
-use const E_WARNING;
 use function array_key_last;
 use function array_shift;
 use function count;
-use function is_callable;
 use function is_resource;
 use function max;
 use function microtime;
 use function mt_rand;
-use function restore_error_handler;
-use function set_error_handler;
 use function spl_object_id;
-use function str_contains;
-use function stream_select;
 use RuntimeException;
 use WeakMap;
 
+use Bootgly\ABI\Events\Selector;
 use Bootgly\ACI\Events\Scheduler;
 use Bootgly\ADI\Database\Config;
 use Bootgly\ADI\Database\Connection;
@@ -220,160 +215,107 @@ class Pool
          return $Pool->wait($Operation);
       }
 
-      $handling = false;
       $interrupted = false;
-      $selecting = false;
-      $PreviousHandler = null;
 
-      try {
-         while (true) {
-            $this->advance($Operation);
+      while (true) {
+         $this->advance($Operation);
 
-            $Readiness = $Operation->Readiness;
-            if ($Operation->finished) {
-               break;
+         $Readiness = $Operation->Readiness;
+         if ($Operation->finished) {
+            break;
+         }
+
+         // ? `Pending` is a legitimate parked state, not a missing one: assign()
+         //   found no capacity and parked the operation, so it carries no
+         //   Connection, Protocol or Readiness BY DESIGN. Reading that as a hard
+         //   failure and throwing left the operation in `$pending` with the pool
+         //   still holding a strong reference — and promote() then put the
+         //   command on the wire once capacity freed, AFTER the caller's
+         //   compensating rollback and outside its transaction.
+         //
+         //   Waiting for capacity instead is not available here. wait() is the
+         //   synchronous API: while it blocks, nothing advances the operations
+         //   holding the connections, and only they can free one. Measured on a
+         //   saturated pool, a select() over `$busy` returns immediately on every
+         //   readable undrained reply and burns the whole deadline at ~50% CPU
+         //   before failing anyway, while a synchronous driver has no selectable
+         //   socket at all. So the operation leaves the pool here and fails with
+         //   the cause the caller can act on.
+         if ($Operation->state === OperationStates::Pending) {
+            $Pool = $Operation->Pool;
+
+            // ?: Fallback re-dispatched this operation to another pool mid-wait —
+            //    it is that pool's to satisfy or refuse, and `$this->pending`
+            //    describes the old one.
+            if ($Pool !== null && $Pool !== $this) {
+               return $Pool->wait($Operation);
             }
 
-            // ? `Pending` is a legitimate parked state, not a missing one: assign()
-            //   found no capacity and parked the operation, so it carries no
-            //   Connection, Protocol or Readiness BY DESIGN. Reading that as a hard
-            //   failure and throwing left the operation in `$pending` with the pool
-            //   still holding a strong reference — and promote() then put the
-            //   command on the wire once capacity freed, AFTER the caller's
-            //   compensating rollback and outside its transaction.
-            //
-            //   Waiting for capacity instead is not available here. wait() is the
-            //   synchronous API: while it blocks, nothing advances the operations
-            //   holding the connections, and only they can free one. Measured on a
-            //   saturated pool, a select() over `$busy` returns immediately on every
-            //   readable undrained reply and burns the whole deadline at ~50% CPU
-            //   before failing anyway, while a synchronous driver has no selectable
-            //   socket at all. So the operation leaves the pool here and fails with
-            //   the cause the caller can act on.
-            if ($Operation->state === OperationStates::Pending) {
-               $Pool = $Operation->Pool;
+            $this->forget($Operation);
+            $Operation->fail('Database pool has no capacity for the operation.');
 
-               // ?: Fallback re-dispatched this operation to another pool mid-wait —
-               //    it is that pool's to satisfy or refuse, and `$this->pending`
-               //    describes the old one.
-               if ($Pool !== null && $Pool !== $this) {
-                  return $Pool->wait($Operation);
-               }
+            continue;
+         }
 
-               $this->forget($Operation);
-               $Operation->fail('Database pool has no capacity for the operation.');
+         if ($Readiness === null) {
+            $Pool = $Operation->Pool;
 
+            // ?: Fallback re-dispatched this operation to another pool mid-wait —
+            //    the new pool arms readiness on its next advance.
+            if ($Pool !== null && $Pool !== $this) {
+               return $Pool->wait($Operation);
+            }
+
+            throw new RuntimeException('Database operation did not provide readiness.');
+         }
+
+         $read = [];
+         $write = [];
+
+         if ($Readiness->flag === Scheduler::SCHEDULE_READ) {
+            $read[] = $Readiness->socket;
+         }
+         else {
+            $write[] = $Readiness->socket;
+         }
+
+         // ! Bounded by the readiness deadline, never by a fixed second: a
+         //   driver that armed a wake-up before the operation's own
+         //   deadline — the Redis handshake budget — is re-entered when it
+         //   asked to be. A one-second floor re-entered advance() no earlier
+         //   than that, so every `timeout <= 1.0` against a silent peer
+         //   expired before the budget branch could run. Capped at one
+         //   second so a signal or a stalled peer never parks the worker
+         //   longer, and clamped at zero once the deadline has passed.
+         $seconds = 1;
+         $microseconds = 0;
+         $deadline = $Readiness->deadline;
+         if ($deadline > 0.0) {
+            $remaining = $deadline - microtime(true);
+
+            if ($remaining < 1.0) {
+               $seconds = 0;
+               $microseconds = $remaining > 0.0 ? (int) ($remaining * 1_000_000) : 0;
+            }
+         }
+
+         $interrupted = false;
+         $selected = Selector::poll($read, $write, $seconds, $microseconds, $interrupted);
+
+         if ($selected === false) {
+            if ($interrupted) {
                continue;
             }
 
-            if ($Readiness === null) {
-               $Pool = $Operation->Pool;
-
-               // ?: Fallback re-dispatched this operation to another pool mid-wait —
-               //    the new pool arms readiness on its next advance.
-               if ($Pool !== null && $Pool !== $this) {
-                  return $Pool->wait($Operation);
-               }
-
-               throw new RuntimeException('Database operation did not provide readiness.');
-            }
-
-            $read = [];
-            $write = [];
-            $except = [];
-
-            if ($Readiness->flag === Scheduler::SCHEDULE_READ) {
-               $read[] = $Readiness->socket;
-            }
-            else {
-               $write[] = $Readiness->socket;
-            }
-
-            // ! Signals are an ordinary part of the worker lifecycle. Linux
-            //   interrupts select() when a no-restart handler runs, but neither
-            //   the database operation nor its readiness changed: throwing here
-            //   handed API stores an unfinished write which the server later
-            //   committed. Install one handler lazily per wait(), rather than on
-            //   every readiness turn; synchronous drivers avoid handler setup,
-            //   and a multi-read result pays that setup only once.
-            if ($handling === false) {
-               $PreviousHandler = set_error_handler(
-                  static function (
-                     int $level,
-                     string $message,
-                     string $file,
-                     int $line
-                  ) use (&$interrupted, &$selecting, &$PreviousHandler): bool {
-                     if (
-                        $selecting // @phpstan-ignore-line: mutated around stream_select()
-                        && $level === E_WARNING
-                        && str_contains($message, 'stream_select()')
-                        && (
-                           str_contains($message, 'Unable to select [4]')
-                           || str_contains($message, 'Interrupted system call')
-                        )
-                     ) {
-                        $interrupted = true;
-
-                        return true;
-                     }
-
-                     if (is_callable($PreviousHandler)) {
-                        return (bool) $PreviousHandler($level, $message, $file, $line);
-                     }
-
-                     return false;
-                  }
-               );
-               $handling = true;
-            }
-
-            // ! Bounded by the readiness deadline, never by a fixed second: a
-            //   driver that armed a wake-up before the operation's own
-            //   deadline — the Redis handshake budget — is re-entered when it
-            //   asked to be. A one-second floor re-entered advance() no earlier
-            //   than that, so every `timeout <= 1.0` against a silent peer
-            //   expired before the budget branch could run. Capped at one
-            //   second so a signal or a stalled peer never parks the worker
-            //   longer, and clamped at zero once the deadline has passed.
-            $seconds = 1;
-            $microseconds = 0;
-            $deadline = $Readiness->deadline;
-            if ($deadline > 0.0) {
-               $remaining = $deadline - microtime(true);
-
-               if ($remaining < 1.0) {
-                  $seconds = 0;
-                  $microseconds = $remaining > 0.0 ? (int) ($remaining * 1_000_000) : 0;
-               }
-            }
-
-            $interrupted = false;
-            $selecting = true;
-            $selected = stream_select($read, $write, $except, $seconds, $microseconds);
-            $selecting = false;
-
-            if ($selected === false) {
-               // @phpstan-ignore-next-line The error handler mutates this captured flag during stream_select().
-               if ($interrupted) {
-                  continue;
-               }
-
-               throw new RuntimeException('Database operation readiness wait failed.');
-            }
-         }
-
-         if ($Operation->error !== null) {
-            throw new RuntimeException($Operation->error);
-         }
-
-         return $Operation;
-      }
-      finally {
-         if ($handling) {
-            restore_error_handler();
+            throw new RuntimeException('Database operation readiness wait failed.');
          }
       }
+
+      if ($Operation->error !== null) {
+         throw new RuntimeException($Operation->error);
+      }
+
+      return $Operation;
    }
 
    /**

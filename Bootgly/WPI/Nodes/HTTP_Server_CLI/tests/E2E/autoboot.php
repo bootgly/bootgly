@@ -59,13 +59,11 @@ return new Suite(
       // @ Scripted upstream fixtures (BG-13 probes) — forked BEFORE start() so
       //   the port constants are inherited by the server workers and the
       //   children carry no server state. One serial accept loop per
-      //   listener: cleartext (8098) and TLS (8102), each in its own child.
-      // ? 8098 predates this map and is shared with ACME_Challenge (the suites
-      //   run serially); 8102 — 8081-8097 belong to the other E2E suites,
-      //   8099 to ACME_Swap, 8100 to ACME_E2E, 8101 to E2E_DualStack and
-      //   8103 to E2E_Idle and 8104 to E2E_Deferred.
+      //   listener: cleartext (8115) and TLS (8102), each in its own child.
+      // ? Dedicated ports outside the other E2E suites (8081-8114) so this
+      //   suite can run in parallel with ACME_Challenge (8098) and the rest.
       if ( !defined('BOOTGLY_E2E_UPSTREAM_PORT') ) {
-         define('BOOTGLY_E2E_UPSTREAM_PORT', 8098);
+         define('BOOTGLY_E2E_UPSTREAM_PORT', 8115);
       }
       if ( !defined('BOOTGLY_E2E_UPSTREAM_TLS_PORT') ) {
          define('BOOTGLY_E2E_UPSTREAM_TLS_PORT', 8102);
@@ -305,6 +303,9 @@ return new Suite(
       return true;
    },
    suiteName: __NAMESPACE__,
+   // ! PHP 8.5's tracing JIT crashes the forked E2E worker with SIGSEGV around
+   //   1.13.9 (PHP-7 engine defect): run this suite with the JIT off until fixed
+   JIT: false,
    // * Data
    tests: [
       'Request/' => [
@@ -620,6 +621,7 @@ return new Suite(
          '1.2-middleware-cors_preflight',
          '1.3-middleware-cors_expose_headers',
          '1.4-middleware-cors_expose_disallowed',
+         '1.5-middleware-cors_problem_refusal',
          // SecureHeaders
          '2.1-middleware-secure_headers',
          // RequestId
@@ -635,6 +637,7 @@ return new Suite(
          '6.2-middleware-body_parser_413',
          // RateLimit
          '7.1-middleware-rate_limit',
+         '7.2-middleware-rate_limit_problem_refusal',
          // TrustedProxy
          '8.1-middleware-trusted_proxy',
          '8.2-middleware-trusted_proxy_header',
@@ -673,6 +676,9 @@ return new Suite(
          '11.7-middleware-authorization_rbac_e2e',
          '11.8-middleware-authorization_scope_insufficient',
          '11.9-middleware-authorization_scope_anonymous',
+         // Decompression
+         '12.1-middleware-decompression',
+         '12.2-middleware-decompression_errors',
       ],
       'Response/Sequential/' => [
          // Response state reset across sequential requests

@@ -13,13 +13,16 @@ namespace Bootgly\WPI\Nodes\DNS_Client_CLI\Tests\State;
 
 use function abs;
 use function array_column;
+use function array_find;
 use function array_map;
 use function assert;
 use function count;
 use function hrtime;
+use function is_array;
 use function json_encode;
 use function usleep;
 use Fiber;
+use ReflectionProperty;
 
 use Bootgly\ABI\Data\DNS;
 use Bootgly\ABI\Data\DNS\Message\Record;
@@ -28,6 +31,7 @@ use Bootgly\WPI\Nodes\DNS_Client_CLI;
 use Bootgly\WPI\Nodes\DNS_Client_CLI\Answer;
 use Bootgly\WPI\Nodes\DNS_Client_CLI\Answer\Outcomes;
 use Bootgly\WPI\Nodes\DNS_Client_CLI\Query;
+use Bootgly\WPI\Nodes\DNS_Client_CLI\State;
 use Bootgly\WPI\Nodes\DNS_Client_CLI\tests\fixtures\Harness;
 
 
@@ -131,13 +135,27 @@ return new Test(
 
          // @ A query whose driver never came back (its loop never ran again) is dropped once past
          //   its deadline: the next lookup of the name starts a fresh one
+         // ! Never answered: an answer read before the driver first parks would settle the query
+         //   at once and cache it, leaving nothing in flight
          $NS->reset();
+         $NS->script('orphan.test', DNS::TYPE_A, ['drop' => true]);
+         $NS->script('orphan.test', DNS::TYPE_AAAA, ['drop' => true]);
          Harness::loop();
          $Orphan = new Fiber(static function () use ($DNS, $Bridge): void {
             $DNS->resolve('orphan.test', $Bridge);
          });
          $Orphan->start();
-         usleep(700_000);
+         // ! The query it left in flight, read where the state keeps it
+         $Flights = new ReflectionProperty(State::class, 'Queries')->getValue($State);
+         $Stale = is_array($Flights)
+            ? array_find($Flights, static fn (mixed $Query): bool => $Query instanceof Query && $Query->name === 'orphan.test')
+            : null;
+         // @@ Wait — on the resolver's own clock — until its deadline passes
+         $waited = Query::clock() + 5.0;
+         while ($Stale instanceof Query && $Stale->expired === false && Query::clock() < $waited) {
+            usleep(10_000);
+         }
+         $stale = $Stale instanceof Query && $Stale->settled === false && $Stale->expired;
          $NS->reset();
          $NS->script('orphan.test', DNS::TYPE_A, ['answers' => [['orphan.test', DNS::TYPE_A, 60, '192.0.2.43']]]);
          $NS->script('orphan.test', DNS::TYPE_AAAA, ['answers' => []]);
@@ -148,8 +166,9 @@ return new Test(
             },
          ]);
          yield assert(
-            assertion: $Fresh === ['192.0.2.43'] && $Orphan->isSuspended(),
-            description: 'an expired query in flight is replaced by a fresh one: ' . json_encode([$Fresh, $Orphan->isSuspended()])
+            assertion: $stale && $Fresh === ['192.0.2.43'] && $Orphan->isSuspended(),
+            description: 'an expired query in flight is replaced by a fresh one: '
+               . json_encode([$stale, $Fresh, $Orphan->isSuspended(), array_column($NS->log(), 'name')])
          );
 
          // @ Deadlines run on the monotonic clock

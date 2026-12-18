@@ -159,6 +159,7 @@ class Database extends Resource implements Awaiting, Scheduling
             $Configs->allow('database', [
                // # Connection
                'DB_CONNECTION',
+               'DB_DATETIME',
                'DB_ENABLED',
                'DB_HOST',
                'DB_NAME',

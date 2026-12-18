@@ -11,11 +11,15 @@
 namespace Bootgly\ACI\Process;
 
 
+use const PCNTL_EINTR;
 use const SIGKILL;
 use const SIGTERM;
 use const WNOHANG;
 use function array_search;
 use function count;
+use function defined;
+use function function_exists;
+use function pcntl_get_last_error;
 use function pcntl_waitpid;
 use function posix_kill;
 use function usleep;
@@ -78,6 +82,47 @@ class Children
       unset($this->retirees[$PID]);
    }
    /**
+    * Reap one exited tracked child (serving or retiree) via non-blocking
+    * `pcntl_waitpid()`.
+    *
+    * Reaping is per known PID, never `waitpid(-1)`: this process must not
+    * consume the exit status of a child it does not own (such as auxiliary
+    * helpers or an application's `proc_open()` handles). Call in a loop until
+    * `null` to drain coalesced `SIGCHLD` deliveries.
+    *
+    * @return array{int,int,int,bool}|null [slotIndex, PID, status, retired] or null when none exited.
+    */
+   public function reap (): null|array
+   {
+      // @@ Serving children
+      foreach ($this->PIDs as $index => $PID) {
+         if (pcntl_waitpid($PID, $status, WNOHANG) !== $PID) {
+            continue;
+         }
+
+         $this->remove($PID);
+
+         // :
+         return [(int) $index, $PID, (int) $status, false];
+      }
+
+      // @@ Retirees: already replaced in their slot, still reaped here
+      foreach ($this->retirees as $PID => $index) {
+         if (pcntl_waitpid($PID, $status, WNOHANG) !== $PID) {
+            continue;
+         }
+
+         $this->remove($PID);
+
+         // :
+         return [$index, $PID, (int) $status, true];
+      }
+
+      // :
+      return null;
+   }
+
+   /**
     * Count the serving children — one per slot; retirees are not counted.
     */
    public function count (): int
@@ -124,10 +169,16 @@ class Children
          }
       }
 
-      // @ Force kill remaining children
+      // @ Force kill remaining children in parallel, then reap retrying EINTR
       foreach ($PIDs as $PID) {
-         posix_kill($PID, SIGKILL);
-         pcntl_waitpid($PID, $status);
+         @posix_kill($PID, SIGKILL);
+      }
+
+      $hasErrno = function_exists('pcntl_get_last_error') && defined('PCNTL_EINTR');
+      foreach ($PIDs as $PID) {
+         do {
+            $reaped = pcntl_waitpid($PID, $status);
+         } while ($reaped === -1 && $hasErrno && pcntl_get_last_error() === PCNTL_EINTR);
 
          $this->remove($PID);
       }

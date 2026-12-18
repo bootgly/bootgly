@@ -15,16 +15,21 @@ use const BOOTGLY_VERSION;
 use const E_WARNING;
 use const EXTR_SKIP;
 use function array_key_exists;
-use function call_user_func;
+use function class_exists;
 use function clearstatcache;
 use function count;
 use function dirname;
 use function extract;
+use function fclose;
 use function filemtime;
+use function fopen;
+use function fstat;
 use function func_get_arg;
 use function function_exists;
+use function ini_get;
 use function is_array;
 use function is_dir;
+use function is_int;
 use function is_string;
 use function lstat;
 use function mkdir;
@@ -33,18 +38,26 @@ use function ob_get_clean;
 use function ob_get_level;
 use function ob_start;
 use function opcache_invalidate;
+use function opcache_is_script_cached;
 use function posix_geteuid;
 use function preg_match;
 use function preg_replace;
 use function preg_replace_callback;
 use function preg_replace_callback_array;
+use function readlink;
 use function restore_error_handler;
+use function scandir;
 use function set_error_handler;
 use function sha1;
+use function stat;
 use function str_contains;
 use function str_replace;
 use function str_starts_with;
+use function time;
+use function touch;
 use function umask;
+use function unlink;
+use Closure;
 use Throwable;
 
 use Bootgly\ABI\Code\__String\Path;
@@ -75,7 +88,14 @@ class Template implements Templates
    public readonly string|File $raw;
 
    // * Metadata
-   private Iterators $Iterators; // @phpstan-ignore-line
+   private static bool $preloaded = false;
+   /** @var null|Closure():void */
+   private static null|Closure $Runner = null;
+   /**
+    * File-template cache keys memoized by `<compiler>\0<file>`.
+    * @var array<string,string>
+    */
+   private static array $keys = [];
    private null|string $file;
    // Cache
    /**
@@ -114,8 +134,11 @@ class Template implements Templates
 
    public function __construct (string|File $raw)
    {
-      // Used to preload Iterators
-      $this->Iterators = new Iterators;
+      // Used to preload Iterators once per worker
+      if (self::$preloaded === false) {
+         class_exists(Iterators::class);
+         self::$preloaded = true;
+      }
 
       // * Config
       // ...
@@ -221,13 +244,43 @@ class Template implements Templates
    {
       $compiled = &$this->compiled;
 
+      $body = $compiled;
+
       try {
+         // @ Strip unused foreach Iterators boilerplate before merging adjacent
+         //   PHP blocks so every opener still starts with `<?php `. All-or-nothing:
+         //   if any `Iterators::queue(` survives, keep `$body` unchanged so
+         //   `queue()` and `dequeue()` can never go out of balance.
+         if (
+            str_contains($body, '\Bootgly\ABI\Templates\Iterators::queue(')
+            && str_contains($this->precompiled, '$@') === false
+            && str_contains($this->precompiled, '$_') === false
+            && str_contains($body, '$_->') === false
+            && str_contains($this->precompiled, 'Iterators') === false
+            && str_contains($this->precompiled, '@:') === false
+            && str_contains($this->precompiled, '@include') === false
+            && str_contains($this->precompiled, '@component') === false
+         ) {
+            $elided = preg_replace(
+               '/(?<=<\?php )\$_ = \\\\Bootgly\\\\ABI\\\\Templates\\\\Iterators::queue(?<paren>\((?:[^()\'"]++|\'(?:[^\'\\\\]|\\\\.)*+\'|"(?:[^"\\\\]|\\\\.)*+"|(?P>paren))*+\)); (?=foreach \()/s',
+               '',
+               $body
+            );
+            if (is_string($elided) && str_contains($elided, '\Bootgly\ABI\Templates\Iterators::queue(') === false) {
+               $body = str_replace(
+                  ['$_?->next(); ', '$_ = \Bootgly\ABI\Templates\Iterators::dequeue(); '],
+                  ['', ''],
+                  $elided
+               );
+            }
+         }
+
          // Merge adjacent PHP blocks keeping every captured newline:
          // compiled line N must stay equal to template line N (error mapping)
          $postcompiled = preg_replace_callback(
             '/\?>(\n+)<\?php /m',
             static fn (array $matches): string => $matches[1],
-            $compiled
+            $body
          );
 
          // @ Restore verbatim regions as literal text
@@ -282,7 +335,7 @@ class Template implements Templates
       $compiler = self::$compiler . (string) self::$Directives->fingerprint;
 
       $key = ($file !== null)
-         ? sha1($compiler . $file)
+         ? (self::$keys["{$compiler}\0{$file}"] ??= sha1($compiler . $file))
          : sha1($compiler . $this->raw);
       // ! This process's own cache tree: root never shares one with the demoted
       //   workers of a root launch (it would `include` what they wrote) — and
@@ -297,13 +350,27 @@ class Template implements Templates
       }
       $cache = $this->cache = "{$directory}/{$key}.php";
 
+      // ! Long-lived CLI workers keep `$_SERVER['REQUEST_TIME']` frozen at boot,
+      //   so a compiled file whose mtime is `>= REQUEST_TIME - file_update_protection`
+      //   is permanently refused by OPcache (and therefore never JIT-compiled).
+      //   When the source template is strictly older than that cutoff, stamping
+      //   the cache mtime at `$safeMtime` lets OPcache cache + JIT it while
+      //   preserving live-edit invalidation (`filemtime($file) < $state['mtime']`).
+      $protection = (int) ini_get('opcache.file_update_protection');
+      $requestTime = isSet($_SERVER['REQUEST_TIME']) && is_int($_SERVER['REQUEST_TIME'])
+         ? $_SERVER['REQUEST_TIME']
+         : time();
+      $safeMtime = $protection > 0 ? $requestTime - $protection - 1 : 0;
+
       // ? Warm cache — only a compiled file this process can trust: a regular
       //   file of its own that nobody else may write (its directory is already
       //   one only this process can change — see Config::locate()); anything
       //   else is compiled again over it
       // Long-running workers: bypass the PHP stat cache to see external edits
+      $sourceMtime = false;
       if ($file !== null) {
          clearstatcache(filename: $file);
+         $sourceMtime = @filemtime($file);
       }
       $state = @lstat($cache);
       if (
@@ -313,8 +380,18 @@ class Template implements Templates
             ((int) $state['mode'] & 0022) === 0
             && (int) $state['uid'] === $EUID
          ))
-         && ($file === null || filemtime($file) < (int) $state['mtime'])
+         && ($file === null || ($sourceMtime !== false && $sourceMtime < (int) $state['mtime']))
       ) {
+         if (
+            $safeMtime > 0
+            && (int) $state['mtime'] > $safeMtime
+            && ($file === null || $sourceMtime < $safeMtime)
+            && function_exists('opcache_is_script_cached')
+            && opcache_is_script_cached($cache) === false
+         ) {
+            $this->stamp($cache, $state, $safeMtime);
+         }
+
          self::$sources[$cache] ??= $file;
 
          return;
@@ -373,9 +450,12 @@ class Template implements Templates
          else if ($EUID === -1 && is_dir($directory) === false) {
             @mkdir($directory, 0700, true);
          }
+         $touchMtime = ($safeMtime > 0 && ($file === null || ($sourceMtime !== false && $sourceMtime < $safeMtime)))
+            ? $safeMtime
+            : null;
          $Cache = new File($cache);
          $Cache->convert = false;
-         $written = $Cache->replace($postcompiled, 0600);
+         $written = $Cache->replace($postcompiled, 0600, mtime: $touchMtime);
       }
       finally {
          umask($mask);
@@ -392,6 +472,72 @@ class Template implements Templates
       }
 
       self::$sources[$cache] = $file;
+   }
+
+   /**
+    * Update a warm cache file's mtime without ever creating a new file if the
+    * cache entry was unlinked in the race window after `lstat()`.
+    *
+    * @param array<int|string,int> $state
+    */
+   private function stamp (string $cache, array $state, int $mtime): void
+   {
+      // ! `'rb'` opens an existing file only (O_RDONLY, never O_CREAT)
+      $Handle = @fopen($cache, 'rb');
+      if ($Handle === false) {
+         return;
+      }
+      try {
+         $opened = @fstat($Handle);
+         if (
+            $opened === false
+            || $opened['dev'] !== $state['dev']
+            || $opened['ino'] !== $state['ino']
+         ) {
+            return;
+         }
+
+         $descriptors = @scandir('/proc/self/fd');
+         if ($descriptors !== false) {
+            foreach ($descriptors as $descriptor) {
+               $entry = "/proc/self/fd/{$descriptor}";
+               if (@readlink($entry) !== $cache) {
+                  continue;
+               }
+               clearstatcache(true, $entry);
+               $fdState = @stat($entry);
+               if ($fdState !== false && $fdState['dev'] === $opened['dev'] && $fdState['ino'] === $opened['ino']) {
+                  @touch($entry, $mtime);
+
+                  return;
+               }
+            }
+
+            return;
+         }
+      }
+      finally {
+         fclose($Handle);
+      }
+
+      // ? Fallback without `/proc/self/fd`: verify inode/size after touch so a
+      //   race-created empty file is immediately unlinked and never trusted
+      $mask = umask(0077);
+      try {
+         @touch($cache, $mtime);
+      }
+      finally {
+         umask($mask);
+      }
+      clearstatcache(filename: $cache);
+      $after = @lstat($cache);
+      if (
+         is_array($after)
+         && $after['ino'] !== $state['ino']
+         && $after['size'] === 0
+      ) {
+         @unlink($cache);
+      }
    }
 
    /**
@@ -637,8 +783,8 @@ class Template implements Templates
       //   func_get_arg(), never as named variables, so no engine internal
       //   (e.g. $__file__, $parameters) leaks into the template scope. The
       //   include target is func_get_arg(0) — a user `__file__` key cannot
-      //   redirect it into arbitrary file inclusion. call_user_func (not an
-      //   inline IIFE) keeps the two arguments explicit and formatter-safe.
+      //   redirect it into arbitrary file inclusion. The cached static runner
+      //   closure has no `$this` and keeps the two arguments explicit.
       // ! A parameter the caller did not pass renders as an empty string —
       //   that is this engine's contract, and every `@> $var;` echo relies on
       //   it. Under the framework error handler the warning PHP raises for it
@@ -662,19 +808,17 @@ class Template implements Templates
          }
       );
 
-      try {
-         call_user_func(
-            static function (): void { // @phpstan-ignore arguments.count
-               /** @var array<string,mixed> $__data__ */
-               $__data__ = func_get_arg(1);
-               extract($__data__, EXTR_SKIP);
-               unset($__data__);
+      $Runner = self::$Runner ??= static function (): void { // @phpstan-ignore arguments.count
+         /** @var array<string,mixed> $__data__ */
+         $__data__ = func_get_arg(1);
+         extract($__data__, EXTR_SKIP);
+         unset($__data__);
 
-               include func_get_arg(0); // @phpstan-ignore argument.type
-            },
-            $this->cache,
-            $parameters
-         );
+         include func_get_arg(0); // @phpstan-ignore argument.type
+      };
+
+      try {
+         $Runner($this->cache, $parameters); // @phpstan-ignore arguments.count
       }
       finally {
          restore_error_handler();

@@ -41,8 +41,10 @@ classes, the shipped examples to copy from and the checks its features add. It e
    interface, without a platform shell, needs only this skill: the framework's `Bootgly\CLI` and
    `Bootgly\WPI` classes.
 4. Add [references/database.md](references/database.md) whenever the feature stores data: config,
-   migrations, seeders, ORM models, queries, transactions. It is part of the framework, not of a
-   platform, and serves every one. Other configuration and secrets: the bootgly-config skill.
+   migrations, seeders, ORM models, queries, transactions. Add [references/runtime.md](references/runtime.md)
+   when configuring storage paths, sessions, readiness waits, sub-minute schedules, rate limits, queues,
+   mail or shared-directory permissions. Both are part of the framework, not of a platform, and serve
+   every one. Other configuration and secrets: the bootgly-config skill.
 
 Read the whole platform skill before you write: it ends with the checks its features add.
 

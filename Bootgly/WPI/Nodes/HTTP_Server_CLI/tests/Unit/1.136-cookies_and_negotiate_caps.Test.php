@@ -61,6 +61,72 @@ return new Test(
          $multiTotal += count($bucket);
       }
 
+      // @ A2b) Non-list Cookie array adopted via Header::adopt() normalizes cleanly
+      $HeaderNonList = new Header;
+      $HeaderNonList->adopt(['host' => 'localhost', 'cookie' => [2 => 'a=1', 5 => 'b=2']]);
+      $nonListCookies = $HeaderNonList->Cookies->cookies;
+
+      // @ A2c) Cold OPcache tracing-JIT regression guard (PHP-7 #1): warming
+      //        single-line Cookie headers before a multi-line request in a fresh
+      //        tracing-JIT process must never drop subsequent Cookie lines.
+      $coldJitMulti = [256, 7];
+      if (extension_loaded('Zend OPcache') && function_exists('proc_open')) {
+         $probeCode = <<<'PHP'
+define('BOOTGLY_WORKING_BASE', getcwd());
+define('BOOTGLY_WORKING_DIR', BOOTGLY_WORKING_BASE . DIRECTORY_SEPARATOR);
+require 'autoboot.php';
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Header;
+for ($i = 0; $i < 100; $i++) {
+   $Warm = new Header;
+   $Warm->define("Host: localhost\r\nCookie: a=1; b=2; c=3\r\n");
+   $Warm->build();
+   $_ = $Warm->Cookies->cookies;
+}
+$raw = "Host: localhost\r\n";
+for ($l = 0; $l < 10; $l++) {
+   $lp = [];
+   for ($j = 0; $j < 40; $j++) {
+      $lp[] = "l{$l}_{$j}=1";
+   }
+   $raw .= 'Cookie: ' . implode(';', $lp) . "\r\n";
+}
+$Multi = new Header;
+$Multi->define($raw);
+$Multi->build();
+$buckets = $Multi->Cookies->cookies;
+$total = 0;
+foreach ($buckets as $bucket) {
+   $total += count($bucket);
+}
+echo json_encode([$total, count($buckets)]);
+PHP;
+         $cmd = [
+            PHP_BINARY,
+            '-d', 'display_errors=0',
+            '-d', 'display_startup_errors=0',
+            '-d', 'opcache.enable=1',
+            '-d', 'opcache.enable_cli=1',
+            '-d', 'opcache.jit=tracing',
+            '-d', 'opcache.jit_buffer_size=64M',
+            '-r', $probeCode,
+         ];
+         $pipes = [];
+         $Proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, BOOTGLY_ROOT_BASE);
+         if (is_resource($Proc)) {
+            fclose($pipes[0]);
+            $out = stream_get_contents($pipes[1]);
+            $err = stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $status = proc_close($Proc);
+            $decoded = $status === 0 && is_string($out) ? json_decode($out, true) : null;
+            $coldJitMulti = is_array($decoded) ? $decoded : [$status, $out, $err];
+         }
+         else {
+            $coldJitMulti = ['proc_open_failed'];
+         }
+      }
+
       // @ A3) Edge-case parity: whitespace, empty segments, bare keys, '=' inside value, empty key skipped
       $Header3 = new Header;
       $Header3->define("Host: localhost\r\nCookie:  ;; a = 1 ; tok=x=y=z ; bare ; =ignored ; b=2 ;;\r\n");
@@ -165,6 +231,8 @@ return new Test(
             'single_dropped' => $singleDropped,
             'multi_total' => $multiTotal,
             'multi_buckets' => count($multi),
+            'non_list_cookies' => $nonListCookies,
+            'cold_jit_multi' => $coldJitMulti,
             'edge' => $edge,
             'semi_only' => $semiOnly,
             'empty_key_flood' => $emptyKeyFlood,
@@ -189,6 +257,8 @@ return new Test(
             'single_dropped' => '',
             'multi_total' => 256,
             'multi_buckets' => 7,
+            'non_list_cookies' => [['a' => '1'], ['b' => '2']],
+            'cold_jit_multi' => [256, 7],
             'edge' => [['a' => '1', 'tok' => 'x=y=z', 'bare' => '', 'b' => '2']],
             'semi_only' => [],
             'empty_key_flood' => [],

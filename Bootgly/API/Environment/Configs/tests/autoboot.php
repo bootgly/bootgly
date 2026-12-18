@@ -55,5 +55,7 @@ return new Suite(
       '1.x-config_trace_redaction',
       // # 1.4.0: a loader keeps its .env map out of debug dumps.
       '3.x-configs_dump_redaction',
+      // # 1.5.0: MySQL `DateTime` node maps into ADI SQL Config::$datetime.
+      '5.x-database_config_datetime',
    ]
 );

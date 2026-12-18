@@ -50,7 +50,7 @@ use Bootgly\WPI\Nodes\MCP_Client_CLI;
  */
 
 // !
-$port = 8106;
+$port = 8116;
 $Build = static fn (bool $stateless): RPC\MCP => new RPC\MCP(
    name: 'Spec',
    version: '1.0.0',

@@ -3,6 +3,7 @@
 namespace Bootgly\commands;
 
 
+use const BOOTGLY_ROOT_BASE;
 use const BOOTGLY_STORAGE_DIR;
 use const BOOTGLY_WORKING_DIR;
 use const PHP_BINARY;
@@ -10,19 +11,26 @@ use function array_map;
 use function assert;
 use function chmod;
 use function escapeshellarg;
+use function fclose;
 use function file_get_contents;
 use function file_put_contents;
 use function getenv;
+use function is_array;
 use function is_file;
 use function is_link;
+use function is_resource;
+use function json_decode;
+use function json_encode;
 use function mkdir;
 use function posix_geteuid;
 use function posix_getpwuid;
-use function preg_match;
+use function proc_close;
+use function proc_open;
 use function putenv;
 use function rewind;
 use function rmdir;
 use function rtrim;
+use function scandir;
 use function str_contains;
 use function stream_get_contents;
 use function symlink;
@@ -36,6 +44,7 @@ use const Bootgly\CLI;
 use Bootgly\ACI\Process\Inits;
 use Bootgly\ACI\Process\Service;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\API\Projects;
 use Bootgly\CLI\Terminal\Output;
 
@@ -68,8 +77,100 @@ return new Test(
 
       $project = 'Demo/HTTP_Server_CLI';
       $unit = 'bootgly-Demo-HTTP_Server_CLI.service';
-      $staging = BOOTGLY_STORAGE_DIR . 'systemd';
+      $workBase = Temporaries::reserve('startup-units');
+      $storageBase = "{$workBase}/storage";
+      $projectRoot = "{$workBase}/projects/{$project}/storage";
+      $staging = "{$projectRoot}/systemd";
       $staged = "{$staging}/{$unit}";
+      $removeTree = static function (string $path) use (&$removeTree): void {
+         if (is_link($path) || is_file($path)) {
+            @unlink($path);
+            return;
+         }
+         $entries = @scandir($path);
+         if ($entries === false) {
+            return;
+         }
+         foreach ($entries as $entry) {
+            if ($entry === '.' || $entry === '..') {
+               continue;
+            }
+            $removeTree("{$path}/{$entry}");
+         }
+         @rmdir($path);
+      };
+      mkdir("{$workBase}/storage", 0755, true);
+      mkdir("{$workBase}/projects/{$project}/configs/database", 0755, true);
+      mkdir("{$workBase}/projects/{$project}/configs/kv", 0755, true);
+      file_put_contents(
+         "{$workBase}/projects/Bootgly.projects.php",
+         "<?php return ['{$project}' => ['interfaces' => ['WPI']]];"
+      );
+      file_put_contents("{$workBase}/projects/{$project}/HTTP_Server_CLI.Project.php", <<<'PROJECT'
+<?php
+use Bootgly\API\Projects\Project;
+return new Project(
+   boot: static function (): void {
+      // Modes::Foreground
+   },
+   exportable: false,
+   name: 'HTTP_Server_CLI'
+);
+PROJECT);
+      $stageProbe = static function (array $arguments, array $options = [], array $env = []) use ($workBase, $storageBase): array {
+         $bootstrap = <<<'PHP'
+define('BOOTGLY_WORKING_BASE', $argv[1]);
+define('BOOTGLY_WORKING_DIR', rtrim($argv[1], '/') . '/');
+define('BOOTGLY_STORAGE_BASE', $argv[2]);
+$_SERVER['SCRIPT_FILENAME'] = '';
+require rtrim($argv[3], '/') . '/autoboot.php';
+$Command = new Bootgly\commands\ProjectCommand;
+$Host = new Bootgly\CLI\Terminal\Output('php://memory');
+$Terminal = Bootgly\CLI->Terminal;
+$Restore = $Terminal->Output;
+$Terminal->Output = $Host;
+$args = json_decode($argv[4], true);
+$opts = json_decode($argv[5], true);
+try {
+   $result = $Command->run($args, $opts);
+}
+finally {
+   $Terminal->Output = $Restore;
+}
+rewind($Host->stream);
+echo json_encode(['result' => $result, 'output' => (string) stream_get_contents($Host->stream)]);
+PHP;
+         $childEnv = getenv();
+         unset($childEnv['BOOTGLY_STORAGE_DIR'], $childEnv['SUDO_USER']);
+         foreach ($env as $key => $value) {
+            if ($value === null) {
+               unset($childEnv[$key]);
+            }
+            else {
+               $childEnv[$key] = $value;
+            }
+         }
+         $pipes = [];
+         $Process = proc_open(
+            [PHP_BINARY, '-r', $bootstrap, $workBase, $storageBase, BOOTGLY_ROOT_BASE, json_encode($arguments), json_encode($options)],
+            [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes,
+            $workBase,
+            $childEnv
+         );
+         if (is_resource($Process) === false) {
+            return [false, ''];
+         }
+         $stdout = (string) stream_get_contents($pipes[1]);
+         fclose($pipes[1]);
+         fclose($pipes[2]);
+         proc_close($Process);
+         $decoded = json_decode($stdout, true);
+
+         return is_array($decoded)
+            ? [(bool) ($decoded['result'] ?? false), (string) ($decoded['output'] ?? '')]
+            : [false, $stdout];
+      };
       $systemd = Inits::detect() === Inits::Systemd;
       // ! A box where the feature was used for real has the unit installed:
       //   the "nothing installed" probes would answer about that unit instead
@@ -97,10 +198,21 @@ return new Test(
             description: 'a bare --user is refused, not ignored'
          );
 
-         // # A storage directory the boot took from the environment travels in both
-         //   units — server and schedule worker: a service starts with none of the
-         //   caller's variables — with or without its trailing separator; one the
-         //   boot did not take (a pre-defined constant won) does not
+         // # Conflicting or invalid --wait options are refused before anything is written
+         [$conflictResult, $conflictOutput] = $probe(['startup', $project], ['wait' => 'auto', 'no-wait' => true]);
+         [$badWaitResult, $badWaitOutput] = $probe(['startup', $project], ['wait' => 'http://u:secret@example.test:80']);
+
+         yield assert(
+            assertion: $conflictResult === false && str_contains($conflictOutput, 'Cannot combine')
+               && $badWaitResult === false && str_contains($badWaitOutput, 'Invalid')
+               && str_contains($badWaitOutput, 'secret') === false,
+            description: 'startup refuses conflicting --wait/--no-wait and malformed --wait targets without leaking credentials'
+         );
+
+         // # A storage directory the boot took from the environment travels in all
+         //   units — server, schedule worker, and queue worker: a service starts with
+         //   none of the caller's variables — with or without its trailing separator;
+         //   one the boot did not take (a pre-defined constant won) does not
          $base = rtrim(BOOTGLY_STORAGE_DIR, '/');
          $Compose = new ReflectionMethod(ProjectCommand::class, 'compose');
          $compose = static function (string $value) use ($Command, $Compose, $project): array {
@@ -115,18 +227,23 @@ return new Test(
             return array_map(static fn (Service $Service): array => $Service->environment, $Services);
          };
          $carried = ['BOOTGLY_STORAGE_DIR' => $base];
+         $allCandidates = $Compose->invoke($Command, $project, BOOTGLY_WORKING_DIR . "projects/{$project}/", 'deploy', true);
 
          yield assert(
-            assertion: $compose($base) === [$carried, $carried]
-               && $compose("{$base}/") === [$carried, $carried]
-               && $compose('/somewhere/else') === [[], []]
-               && $compose('') === [[], []]
-               && $Compose->invoke($Command, $project, BOOTGLY_WORKING_DIR . "projects/{$project}/", 'deploy', true)[1]->environment === [],
-            description: 'the server and the schedule units carry the storage directory the boot took from the environment, and nothing otherwise'
+            assertion: $compose($base) === [$carried, $carried, $carried]
+               && $compose("{$base}/") === [$carried, $carried, $carried]
+               && $compose('/somewhere/else') === [[], [], []]
+               && $compose('') === [[], [], []]
+               && $allCandidates[1]->environment === []
+               && $allCandidates[1]->reload === '/bin/kill -USR2 $MAINPID'
+               && $allCandidates[2]->unit === 'bootgly-Demo-HTTP_Server_CLI.queue.service'
+               && $allCandidates[2]->reload === ''
+               && $allCandidates[2]->environment === [],
+            description: 'the server, schedule and queue units carry the storage directory the boot took from the environment; schedule carries ExecReload and queue omits it'
          );
 
          // # The platform decides the rest
-         [$result, $output] = $probe(['startup', $project]);
+         [$result, $output] = $stageProbe(['startup', $project]);
 
          if ($systemd === true) {
             $account = posix_getpwuid(posix_geteuid());
@@ -137,19 +254,104 @@ return new Test(
                assertion: $result === false && is_file($staged)
                   && str_contains($rendered, "User={$user}\n")
                   && str_contains($rendered, 'ExecStart=' . PHP_BINARY . ' ')
-                  && str_contains($rendered, " project {$project} start -f\n")
-                  && str_contains($rendered, 'After=network-online.target postgresql.service')
+                  && str_contains($rendered, " project {$project} start -f --wait=auto\n")
+                  && str_contains($rendered, 'After=network-online.target postgresql.service mysql.service mysqld.service mariadb.service redis.service redis-server.service valkey.service')
+                  && str_contains($rendered, "StartLimitIntervalSec=0\n")
+                  && str_contains($rendered, "Restart=always\n")
+                  && str_contains($rendered, 'StartLimitBurst=') === false
                   && str_contains($rendered, 'Environment=') === false
                   && str_contains($output, 'needs root')
                   && str_contains($output, 'sudo install -m 0644 -o root -g root ')
                   && str_contains($output, "sudo systemctl enable {$unit}")
                   && str_contains($output, '--now') === false,
-               description: 'without root the unit is staged under storage/systemd with the install commands, enable without --now — got: ' . $output
+               description: 'without root the unit is staged under projects/<Name>/storage/systemd with Restart=always, StartLimitIntervalSec=0, --wait=auto, DB+Redis After=, and install commands — got: ' . $output
+            );
+
+            // # --no-wait omits --wait; explicit --wait + --wait-timeout appear in ExecStart=
+            @unlink($staged);
+            [, $noWaitOut] = $stageProbe(['startup', $project], ['no-wait' => true]);
+            $noWaitRendered = is_file($staged) ? (string) file_get_contents($staged) : '';
+            @unlink($staged);
+            $stageProbe(['startup', $project], ['wait' => '127.0.0.1:5432,unix:///run/redis.sock', 'wait-timeout' => '15']);
+            $customWaitRendered = is_file($staged) ? (string) file_get_contents($staged) : '';
+
+            yield assert(
+               assertion: str_contains($noWaitRendered, " project {$project} start -f\n")
+                  && str_contains($noWaitRendered, '--wait') === false
+                  && str_contains($customWaitRendered, " project {$project} start -f --wait=127.0.0.1:5432,unix:///run/redis.sock --wait-timeout=15\n")
+                  && str_contains($noWaitOut, $staged),
+               description: '--no-wait omits --wait from ExecStart=; explicit --wait and --wait-timeout are emitted verbatim'
+            );
+
+            // # compose()/startup/unstartup/status never execute queues.php; startup emits --wait=auto only for non-symlink queues.php
+            $sideEffectMarker = "{$workBase}/queues-side-effect.marker";
+            $queueFile = "{$workBase}/projects/{$project}/queues.php";
+            $queueRealTarget = "{$workBase}/real-queues.php";
+            @unlink($queueFile);
+            @unlink($sideEffectMarker);
+            file_put_contents($queueFile, "<?php\nfile_put_contents('{$sideEffectMarker}', 'ran');\nreturn ['driver' => 'redis', 'host' => '127.0.0.1', 'port' => 6399];\n");
+            @unlink($staged);
+            $stageProbe(['startup', $project]);
+            $autoWithQueue = is_file($staged) ? (string) file_get_contents($staged) : '';
+            @unlink($staged);
+            $stageProbe(['startup', $project], ['no-wait' => true]);
+            @unlink($staged);
+            $stageProbe(['startup', $project], ['wait' => '127.0.0.1:6399']);
+            $stageProbe(['unstartup', $project]);
+            $stageProbe(['status', $project]);
+            $markerAfterRegular = is_file($sideEffectMarker);
+            @unlink($queueFile);
+
+            // Regular non-symlink vs symlinked queues.php without configs/database or configs/kv
+            $noCfgProject = 'Demo/SymQueueOnly';
+            $regQueueProject = 'Demo/RegQueueOnly';
+            mkdir("{$workBase}/projects/{$noCfgProject}", 0755, true);
+            mkdir("{$workBase}/projects/{$regQueueProject}", 0755, true);
+            file_put_contents(
+               "{$workBase}/projects/Bootgly.projects.php",
+               "<?php return ['{$project}' => ['interfaces' => ['WPI']], '{$noCfgProject}' => ['interfaces' => ['CLI']], '{$regQueueProject}' => ['interfaces' => ['CLI']]];"
+            );
+            file_put_contents("{$workBase}/projects/{$noCfgProject}/SymQueueOnly.Project.php", "<?php\nuse Bootgly\\API\\Projects\\Project;\nreturn new Project(boot: static function (): void {}, exportable: false, name: 'SymQueueOnly');\n");
+            file_put_contents("{$workBase}/projects/{$regQueueProject}/RegQueueOnly.Project.php", "<?php\nuse Bootgly\\API\\Projects\\Project;\nreturn new Project(boot: static function (): void {}, exportable: false, name: 'RegQueueOnly');\n");
+            file_put_contents("{$workBase}/projects/{$regQueueProject}/queues.php", "<?php\nfile_put_contents('{$sideEffectMarker}', 'reg-only-ran');\nreturn ['driver' => 'redis', 'host' => '127.0.0.1', 'port' => 6399];\n");
+            $stageProbe(['startup', $regQueueProject]);
+            $regQueueUnit = "{$workBase}/projects/{$regQueueProject}/storage/systemd/bootgly-Demo-RegQueueOnly.queue.service";
+            $regQueueRendered = is_file($regQueueUnit) ? (string) file_get_contents($regQueueUnit) : '';
+            $markerAfterRegOnly = is_file($sideEffectMarker);
+            @unlink("{$workBase}/projects/{$regQueueProject}/queues.php");
+
+            file_put_contents($queueRealTarget, "<?php\nfile_put_contents('{$sideEffectMarker}', 'sym-ran');\nreturn ['driver' => 'redis', 'host' => '127.0.0.1', 'port' => 6399];\n");
+            symlink($queueRealTarget, "{$workBase}/projects/{$noCfgProject}/queues.php");
+            $stageProbe(['startup', $noCfgProject]);
+            $symQueueUnit = "{$workBase}/projects/{$noCfgProject}/storage/systemd/bootgly-Demo-SymQueueOnly.queue.service";
+            $symQueueRendered = is_file($symQueueUnit) ? (string) file_get_contents($symQueueUnit) : '';
+            $markerAfterSymlink = is_file($sideEffectMarker);
+            @unlink("{$workBase}/projects/{$noCfgProject}/queues.php");
+            @unlink($queueRealTarget);
+
+            file_put_contents(
+               "{$workBase}/projects/Bootgly.projects.php",
+               "<?php return ['{$project}' => ['interfaces' => ['WPI']]];"
+            );
+            @unlink($staged);
+            @unlink("{$staging}/bootgly-Demo-HTTP_Server_CLI.queue.service");
+            @rmdir($staging);
+
+            yield assert(
+               assertion: $markerAfterRegular === false
+                  && $markerAfterRegOnly === false
+                  && $markerAfterSymlink === false
+                  && str_contains($autoWithQueue, " project {$project} start -f --wait=auto\n")
+                  && $regQueueRendered !== ''
+                  && str_contains($regQueueRendered, " project {$regQueueProject} queue run --wait=auto\n")
+                  && $symQueueRendered !== ''
+                  && str_contains($symQueueRendered, '--wait') === false,
+               description: 'startup, startup --no-wait, startup --wait=targets, unstartup, and status never execute queues.php; --wait=auto is emitted for regular non-symlink queues.php only (even without configs/database or configs/kv)'
             );
 
             // # …and `--now` reaches the printed command only when asked for
-            [, $nowOutput] = $probe(['startup', $project], ['now' => true]);
-            [$valueResult, $valueOutput] = $probe(['startup', $project], ['now' => 'yes']);
+            [, $nowOutput] = $stageProbe(['startup', $project], ['now' => true]);
+            [$valueResult, $valueOutput] = $stageProbe(['startup', $project], ['now' => 'yes']);
 
             yield assert(
                assertion: str_contains($nowOutput, "sudo systemctl enable --now {$unit}")
@@ -158,31 +360,26 @@ return new Test(
             );
 
             // # …and the staged unit has the line, right before the command; the
-            //   staging path printed is the real one
-            putenv("BOOTGLY_STORAGE_DIR={$base}");
+            //   staging path printed is the real project-local storage/systemd path
             @unlink($staged);
-            [, $movedOutput] = $probe(['startup', $project]);
+            [, $movedOutput] = $stageProbe(['startup', $project], [], ['BOOTGLY_STORAGE_DIR' => $storageBase]);
             $moved = is_file($staged) ? (string) file_get_contents($staged) : '';
-            putenv('BOOTGLY_STORAGE_DIR=/somewhere/else');
             @unlink($staged);
-            $probe(['startup', $project]);
+            $stageProbe(['startup', $project], [], ['BOOTGLY_STORAGE_DIR' => '/somewhere/else']);
             $ignored = is_file($staged) ? (string) file_get_contents($staged) : '';
-            putenv('BOOTGLY_STORAGE_DIR');
 
             yield assert(
-               assertion: str_contains($moved, "Environment=\"BOOTGLY_STORAGE_DIR={$base}\"\nExecStart=" . PHP_BINARY . ' ')
+               assertion: str_contains($moved, "Environment=\"BOOTGLY_STORAGE_DIR={$storageBase}\"\nExecStart=" . PHP_BINARY . ' ')
                   && str_contains($movedOutput, $staged)
-                  && preg_match('#(?<!/)storage/systemd/#', $movedOutput) === 0
+                  && str_contains($movedOutput, 'storage/projects/') === false
                   && $ignored !== '' && str_contains($ignored, 'Environment=') === false,
-               description: 'the storage directory from the environment is written into the staged unit, and only when the boot took it'
+               description: 'the kit storage directory from the environment is written into the staged unit (for global pids/), while staging stays in projects/<Name>/storage/systemd/'
             );
 
             // # A caller's SUDO_USER means nothing below root — the staged account stays the caller's
-            putenv('SUDO_USER=root');
             @unlink($staged);
-            [$sudoResult, $sudoOutput] = $probe(['startup', $project]);
+            [$sudoResult, $sudoOutput] = $stageProbe(['startup', $project], [], ['SUDO_USER' => 'root']);
             $sudoRendered = is_file($staged) ? (string) file_get_contents($staged) : '';
-            putenv('SUDO_USER');
 
             yield assert(
                assertion: $sudoResult === false && str_contains($sudoRendered, "User={$user}\n")
@@ -192,31 +389,33 @@ return new Test(
 
             // # The staging directory is refused when it is a link — root installs out of it
             @unlink($staged);
+            @unlink("{$staging}/bootgly-Demo-HTTP_Server_CLI.queue.service");
             @rmdir($staging);
             $elsewhere = sys_get_temp_dir() . '/bootgly-staging-' . uniqid();
             mkdir($elsewhere, 0700);
             symlink($elsewhere, $staging);
-            [$linkResult, $linkOutput] = $probe(['startup', $project]);
+            [$linkResult, $linkOutput] = $stageProbe(['startup', $project]);
             $planted = is_file("{$elsewhere}/{$unit}");
             @unlink($staging);
             @rmdir($elsewhere);
 
             yield assert(
                assertion: $linkResult === false && str_contains($linkOutput, 'Refusing to stage') && $planted === false,
-               description: 'a symlinked storage/systemd is refused and nothing is written through it'
+               description: 'a symlinked projects/<Name>/storage/systemd is refused and nothing is written through it'
             );
 
             // # …and when others can write it
             mkdir($staging, 0777);
             chmod($staging, 0777);
-            [$modeResult, $modeOutput] = $probe(['startup', $project]);
+            [$modeResult, $modeOutput] = $stageProbe(['startup', $project]);
             $written = is_file($staged);
             @unlink($staged);
+            @unlink("{$staging}/bootgly-Demo-HTTP_Server_CLI.queue.service");
             @rmdir($staging);
 
             yield assert(
                assertion: $modeResult === false && str_contains($modeOutput, 'Refusing to stage') && $written === false,
-               description: 'a group- or world-writable storage/systemd is refused'
+               description: 'a group- or world-writable projects/<Name>/storage/systemd is refused'
             );
 
             // # Units at this project's path that are not its own: named, never touched
@@ -324,14 +523,7 @@ return new Test(
             putenv("SUDO_USER={$sudo}");
          }
          putenv($inherited !== false ? "BOOTGLY_STORAGE_DIR={$inherited}" : 'BOOTGLY_STORAGE_DIR');
-         @unlink($staged);
-         @unlink("{$staging}/bootgly-Demo-HTTP_Server_CLI.schedule.service");
-         if (is_link($staging)) {
-            @unlink($staging);
-         }
-         else {
-            @rmdir($staging);
-         }
+         $removeTree($workBase);
       }
    },
    // ! Root takes the install branch for real — never from a test suite

@@ -12,6 +12,7 @@ use Bootgly\ACI\Events\Loops;
 use Bootgly\ACI\Events\Scheduler;
 use Bootgly\ACI\Events\Timer;
 use Bootgly\ACI\Events\Timer\Registry;
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Events;
 use Bootgly\WPI\Events\Select;
@@ -35,8 +36,10 @@ return new Test(
    test: function () {
       $Reflection = new ReflectionClass(Select::class);
       $tick = $Reflection->getMethod('tick');
-      $Repeaters = $Reflection->getProperty('Repeaters');
-      $Monotonics = $Reflection->getProperty('MonotonicTimers');
+      // ! The loop keeps its timers in one `Timers` engine
+      $Timers = $Reflection->getProperty('Timers');
+      $Repeaters = new ReflectionProperty(Timers::class, 'Repeaters');
+      $Monotonics = new ReflectionProperty(Timers::class, 'MonotonicTimers');
       // ! A loop with no timers of its own: the client stays on the static Timer
       $Legacy = new class implements Events, Loops, Scheduler {
          /** @var array<int> */
@@ -123,7 +126,7 @@ return new Test(
          if ($Loop instanceof Select === false) {
             throw new RuntimeException('the client loop is not a Select');
          }
-         $Intervals = static fn (): array => array_values(array_column($Repeaters->getValue($Loop), 'interval'));
+         $Intervals = static fn (): array => array_values(array_column($Repeaters->getValue($Timers->getValue($Loop)), 'interval'));
          [$Connection, $Session, $Reader] = $Open($Client);
          $registered = (int) hrtime(true);
          $Session->establish();
@@ -145,19 +148,19 @@ return new Test(
          // @ D) The one-shots (handshake deadline, reconnect backoff) ride the loop
          $Defer = new ReflectionMethod(WS_Client_CLI::class, 'defer');
          $runs = 0;
-         $pending = count($Monotonics->getValue($Loop));
+         $pending = count($Monotonics->getValue($Timers->getValue($Loop)));
          $armed = (int) hrtime(true);
          $Defer->invoke($Client, 1, static function () use (&$runs): void {
             $runs++;
          });
-         $queued = [count($Monotonics->getValue($Loop)) - $pending, Registry::snapshot()];
+         $queued = [count($Monotonics->getValue($Timers->getValue($Loop))) - $pending, Registry::snapshot()];
          $wait($armed + (int) (0.5 * $NS));
          $tick->invoke($Loop);
          $before = $runs;
          $wait($armed + (int) (1.05 * $NS));
          $tick->invoke($Loop);
          $tick->invoke($Loop);
-         $Evidence['once'] = [$queued, $before, $runs, count($Monotonics->getValue($Loop)) - $pending];
+         $Evidence['once'] = [$queued, $before, $runs, count($Monotonics->getValue($Timers->getValue($Loop))) - $pending];
 
          // @ E) A loop without the capability keeps the static Timer, alone
          $Follower = $Build(30);

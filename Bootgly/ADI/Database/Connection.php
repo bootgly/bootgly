@@ -19,9 +19,11 @@ use const SOCKET_EHOSTUNREACH;
 use const SOCKET_ENETUNREACH;
 use const SOCKET_ETIMEDOUT;
 use const SOL_SOCKET;
+use const SOL_TCP;
 use const STREAM_CLIENT_ASYNC_CONNECT;
 use const STREAM_CLIENT_CONNECT;
 use const STREAM_CRYPTO_METHOD_TLS_CLIENT;
+use const TCP_NODELAY;
 use function extension_loaded;
 use function fclose;
 use function filter_var;
@@ -35,11 +37,12 @@ use function restore_error_handler;
 use function set_error_handler;
 use function socket_get_option;
 use function socket_import_stream;
+use function socket_set_option;
 use function str_contains;
 use function str_starts_with;
 use function stream_context_create;
-use function stream_select;
 use function stream_set_blocking;
+use function stream_set_read_buffer;
 use function stream_socket_client;
 use function stream_socket_enable_crypto;
 use function stream_socket_get_name;
@@ -49,6 +52,7 @@ use InvalidArgumentException;
 use RuntimeException;
 use Throwable;
 
+use Bootgly\ABI\Events\Selector;
 use Bootgly\ACI\Events\Readiness;
 use Bootgly\ADI\Database\Config;
 use Bootgly\ADI\Database\Connection\ConnectionStates;
@@ -194,6 +198,7 @@ class Connection
       }
 
       stream_set_blocking($socket, false);
+      stream_set_read_buffer($socket, 0);
 
       $this->socket = $socket;
       $this->connected = false;
@@ -235,15 +240,24 @@ class Connection
       //    A dial that completed — connected or failed — is writable at once.
       $read = [];
       $write = [$this->socket];
-      $except = [];
-      // ! A signal can interrupt even a zero-time probe (EINTR): `false` is a
-      //   retry, never a failure, so the warning is not raised
-      if (@stream_select($read, $write, $except, 0) !== 1) {
+      // ! Zero-time readiness check across any descriptor count (EINTR / failure keeps waiting)
+      if (Selector::poll($read, $write, 0) !== 1) {
          return null;
       }
 
       // ?: A completed dial with a peer is established; one without has failed
       if (stream_socket_get_name($this->socket, true) !== false) {
+         // @ Disable Nagle's algorithm so pipelined queries flush immediately
+         try {
+            $Raw = @socket_import_stream($this->socket);
+            if ($Raw !== false) {
+               @socket_set_option($Raw, SOL_TCP, TCP_NODELAY, 1);
+            }
+         }
+         catch (Throwable) {
+            // ? Non-TCP or unsupported stream wrapper — keep default framing
+         }
+
          return true;
       }
 

@@ -1,0 +1,57 @@
+name: Test announcement scripts
+
+# Runs `.github/scripts/announce.test.php` (offline unit & integration suite for
+# `.github/scripts/announce.php` and `announce/*.Network.php`) plus PHP syntax
+# lint whenever the announcement scripts or workflow change.
+
+on:
+  push:
+    branches: [dev, main]
+    paths:
+      - '.github/scripts/announce.php'
+      - '.github/scripts/announce/**'
+      - '.github/scripts/announce.test.php'
+      - '.github/workflows/announce.yml'
+      - '.github/workflows/announce-test.yml'
+  pull_request:
+    paths:
+      - '.github/scripts/announce.php'
+      - '.github/scripts/announce/**'
+      - '.github/scripts/announce.test.php'
+      - '.github/workflows/announce.yml'
+      - '.github/workflows/announce-test.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: announce.test.php
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout announcement scripts
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.5'
+          coverage: none
+
+      - name: Lint PHP scripts
+        run: |
+          set -euo pipefail
+          php -l .github/scripts/announce.php
+          php -l .github/scripts/announce.test.php
+          for f in .github/scripts/announce/*.Network.php; do
+            php -l "$f"
+          done
+
+      - name: Run announce.test.php
+        run: php -d zend.assertions=-1 .github/scripts/announce.test.php

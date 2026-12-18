@@ -11,7 +11,6 @@
 namespace Bootgly\ACI\Queues;
 
 
-use const BOOTGLY_STORAGE_DIR;
 use function defined;
 use function is_bool;
 use function is_scalar;
@@ -21,6 +20,7 @@ use Closure;
 use SensitiveParameter;
 
 use Bootgly\ABI\Clock;
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ACI\Queues\Backoffs;
@@ -54,6 +54,7 @@ class Config
    public const float DEFAULT_TIMEOUT = 5.0;
    public const bool DEFAULT_SECURE = false;
    public const bool DEFAULT_PERSISTENT = false;
+   public const bool DEFAULT_DURABLE = false;
 
    // * Config
    public string $driver;
@@ -62,6 +63,10 @@ class Config
     * Base directory used by the File driver.
     */
    public string $path;
+   /**
+    * Whether the File driver fsyncs job files and parent directories on write (`true` = crash-durable).
+    */
+   public private(set) bool $durable;
    /**
     * Maximum attempts before a job is buried (dead-lettered).
     */
@@ -151,9 +156,11 @@ class Config
     */
    public function __construct (#[SensitiveParameter] array $config = [])
    {
+      $defaultPrefix = Context::qualify(self::DEFAULT_PREFIX);
       $driver = $config['driver'] ?? self::DEFAULT_DRIVER;
-      $prefix = $config['prefix'] ?? self::DEFAULT_PREFIX;
+      $prefix = $config['prefix'] ?? $defaultPrefix;
       $path = $config['path'] ?? self::locate();
+      $durable = $config['durable'] ?? self::DEFAULT_DURABLE;
       $attempts = $config['attempts'] ?? self::DEFAULT_ATTEMPTS;
       $backoff = $config['backoff'] ?? Backoffs::Exponential;
       $base = $config['base'] ?? self::DEFAULT_BASE;
@@ -169,8 +176,9 @@ class Config
 
       // * Config
       $this->driver = is_scalar($driver) ? (string) $driver : self::DEFAULT_DRIVER;
-      $this->prefix = is_scalar($prefix) ? (string) $prefix : self::DEFAULT_PREFIX;
+      $this->prefix = is_scalar($prefix) ? (string) $prefix : $defaultPrefix;
       $this->path = rtrim(is_scalar($path) ? (string) $path : self::locate(), '/');
+      $this->durable = is_bool($durable) ? $durable : self::DEFAULT_DURABLE;
       $this->attempts = is_scalar($attempts) ? (int) $attempts : self::DEFAULT_ATTEMPTS;
       $this->backoff = $backoff instanceof Backoffs ? $backoff : Backoffs::Exponential;
       $this->base = is_scalar($base) ? (int) $base : self::DEFAULT_BASE;
@@ -192,16 +200,21 @@ class Config
    }
 
    /**
-    * Locate the default queue directory.
+    * Locate the default queue directory, isolated per mounted project when applicable.
     */
    private static function locate (): string
    {
       // ?: Inside a booted Bootgly working dir
       if (defined('BOOTGLY_STORAGE_DIR') === true) {
-         return BOOTGLY_STORAGE_DIR . 'queues';
+         return rtrim(Context::locate('queues'), '/');
       }
 
       // :
-      return sys_get_temp_dir() . '/bootgly-queues';
+      $temp = rtrim(sys_get_temp_dir(), '/');
+      $project = Context::$project;
+
+      return $project !== ''
+         ? "{$temp}/bootgly-queues/{$project}"
+         : "{$temp}/bootgly-queues";
    }
 }

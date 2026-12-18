@@ -40,5 +40,7 @@ return new Suite(
       // # 1.2.0: hydration casts go through the ADI Casters loose mode; an int
       //   the range cannot hold (float, INF, NAN) is refused, never wrapped
       '12.20-orm_hydrate_casts',
+      // # 1.5.0: literal LIKE match modes escape %, _ and \ across dialects
+      '12.21-orm_selection_literal_match',
    ]
 );

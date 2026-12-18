@@ -35,9 +35,19 @@ interface Scheduler
     * Schedule a suspended Fiber for resumption in the event loop.
     *
     * When $value is a stream resource, the Fiber becomes read I/O-bound:
-    * it will only resume when stream_select() signals read readiness.
+    * it will only resume when stream_select() signals read readiness. Bytes
+    * already unread in PHP's read buffer (or decrypted inside OpenSSL) count
+    * as readiness, but an edge-triggered loop honors them only for a bounded
+    * run of consecutive awaits that consume none of them: past that bound it
+    * parks the Fiber on I/O readiness, which those bytes no longer satisfy
+    * (only new peer bytes, or a Readiness deadline, resume it), while
+    * level-triggered loops keep reporting them. A read wait should consume
+    * what it was woken for.
     * When $value is a Readiness object, the Fiber becomes read/write I/O-bound
     * according to Readiness::$flag.
+    * When $value is a Delay, the Fiber sleeps: one monotonic one-shot timer,
+    * armed at admission for `Delay::$nanoseconds`, resumes it (no value).
+    * An interruption or the eviction of its generation withdraws the timer.
     * Other suspended values are tick-based: resumed every iteration.
     *
     * @param Fiber<mixed, mixed, mixed, mixed> $Fiber

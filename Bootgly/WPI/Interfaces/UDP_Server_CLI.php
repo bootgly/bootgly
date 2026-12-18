@@ -129,6 +129,7 @@ use function usleep;
 use ArgumentCountError;
 use BackedEnum;
 use Closure;
+use Exception;
 use InvalidArgumentException;
 use LogicException;
 use ReflectionProperty;
@@ -267,6 +268,8 @@ class UDP_Server_CLI implements Servers
    private array $streaks = [];
    /** Consecutive `pcntl_fork()` refusals in revive(); 0 once a fork succeeds. */
    private int $refusals = 0;
+   /** Whether the persisted process state lags behind: a supervision save failed (`publish()`), and each turn retries it. */
+   private bool $stale = false;
    // # Reload — launch command captured at start(), replayed by reload() via
    //   pcntl_exec so the master re-execs into a fresh image (same PID). UDP is
    //   connectionless, so reload has no in-flight connections to drain.
@@ -1980,7 +1983,40 @@ class UDP_Server_CLI implements Servers
 
          $this->Logger->log(notice: "Worker #{$deadIndex} recovered (new PID: {$newPID})@.;");
 
+         $this->publish();
+      }
+   }
+   /**
+    * Publish the process state from a supervision turn (`revive()`,
+    * `pause()`, `resume()`, and the per-turn stale retry). A save that
+    * fails — the master out of descriptors, a full disk, a refused state
+    * directory — never ends the master and every serving worker: it is
+    * reported once and retried on each turn until it lands. Meanwhile the
+    * persisted state lags behind; its readers prove each PID against the
+    * master before they signal it (`States::locate()`), so a stale worker
+    * PID is never signalled.
+    */
+   protected function publish (): void
+   {
+      try {
          $this->Process->State->save($this->describe());
+      }
+      catch (Exception $Exception) {
+         // ? Reported once per outage, not on every turn
+         if ($this->stale === false) {
+            $this->Logger->log(
+               error: "The process state could not be saved ({$Exception->getMessage()}); retrying every turn...@.;"
+            );
+         }
+         $this->stale = true;
+
+         return;
+      }
+
+      // ? Saved again after a turn that could not
+      if ($this->stale) {
+         $this->stale = false;
+         $this->Logger->log(notice: 'The process state is saved again.@.;');
       }
    }
    /**
@@ -2192,9 +2228,13 @@ class UDP_Server_CLI implements Servers
       while ($this->Status === Status::Running) { // @phpstan-ignore identical.alwaysTrue
          pcntl_signal_dispatch();
 
-         // @ Reap the orphans a container's init must (PID 1 only), then
-         //   refork the workers the SIGCHLD dispatch — or reap() — found dead
+         // @ Reap the orphans a container's init must (PID 1 only), retry a
+         //   stale state save (`check()` keeps a stop race from resurrecting a
+         //   tombstone), then refork the workers found dead
          $this->reap();
+         if ($this->stale && $this->Process->State->check()) {
+            $this->publish();
+         }
          $PIDs = $this->Process->Children->PIDs;
          $this->revive();
 
@@ -2220,9 +2260,13 @@ class UDP_Server_CLI implements Servers
       while ($this->Status === Status::Running) { // @phpstan-ignore identical.alwaysTrue
          pcntl_signal_dispatch();
 
-         // @ Reap the orphans a container's init must (PID 1 only), then
-         //   refork the workers the SIGCHLD dispatch — or reap() — found dead
+         // @ Reap the orphans a container's init must (PID 1 only), retry a
+         //   stale state save (`check()` keeps a stop race from resurrecting a
+         //   tombstone), then refork the workers found dead
          $this->reap();
+         if ($this->stale && $this->Process->State->check()) {
+            $this->publish();
+         }
          $PIDs = $this->Process->Children->PIDs;
          $this->revive();
 
@@ -2256,9 +2300,13 @@ class UDP_Server_CLI implements Servers
          // @ Calls signal handlers for pending signals
          pcntl_signal_dispatch();
 
-         // @ Reap the orphans a container's init must (PID 1 only), then
-         //   refork the workers the SIGCHLD dispatch — or reap() — found dead
+         // @ Reap the orphans a container's init must (PID 1 only), retry a
+         //   stale state save (`check()` keeps a stop race from resurrecting a
+         //   tombstone), then refork the workers found dead
          $this->reap();
+         if ($this->stale && $this->Process->State->check()) {
+            $this->publish();
+         }
          $PIDs = $this->Process->Children->PIDs;
          $this->revive();
 
@@ -2320,9 +2368,13 @@ class UDP_Server_CLI implements Servers
       //   as in interacting(): a raw wait would steal them
       $drawn = hrtime(true);
       while ($this->Mode === Modes::Monitor) {
-         // @ Reap the orphans a container's init must (PID 1 only), then
-         //   refork the workers the SIGCHLD dispatch — or reap() — found dead
+         // @ Reap the orphans a container's init must (PID 1 only), retry a
+         //   stale state save (`check()` keeps a stop race from resurrecting a
+         //   tombstone), then refork the workers found dead
          $this->reap();
+         if ($this->stale && $this->Process->State->check()) {
+            $this->publish();
+         }
          $this->revive();
 
          // @ Redraw once a second, never per wake-up: a crash must not wipe
@@ -2456,8 +2508,9 @@ class UDP_Server_CLI implements Servers
          $this->Process->Signals->send(SIGCONT, master: false);
 
          // @ Republish the state so `project show` stops reporting the pause.
+         //   `check()` keeps a shutdown race from resurrecting a tombstone.
          if ($this->Process->State->check()) {
-            $this->Process->State->save($this->describe());
+            $this->publish();
          }
       }
 
@@ -2503,8 +2556,9 @@ class UDP_Server_CLI implements Servers
          $this->Process->Signals->send(SIGTSTP, master: false);
 
          // @ Republish the state so `project show` reports the pause.
+         //   `check()` keeps a shutdown race from resurrecting a tombstone.
          if ($this->Process->State->check()) {
-            $this->Process->State->save($this->describe());
+            $this->publish();
          }
       }
 

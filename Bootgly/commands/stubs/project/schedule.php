@@ -14,8 +14,9 @@ use Bootgly\ACI\Schedule;
  *    php bootgly project __PATH__ schedule list    # registered jobs + next run
  *
  * The worker mounts the project environment (configs, autoload, log provenance)
- * without starting any server, registers a PID-addressable instance and stops
- * gracefully on SIGTERM/SIGINT. Docs: https://docs.bootgly.com/guide/scheduler/overview/
+ * without starting any server, registers a PID-addressable instance, reloads
+ * live on SIGUSR2/SIGHUP (`systemctl reload`) and stops gracefully on
+ * SIGTERM/SIGINT. Docs: https://docs.bootgly.com/guide/scheduler/overview/
  */
 return static function (Schedule $Schedule): void {
    // ? Examples — uncomment to activate:

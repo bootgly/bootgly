@@ -970,10 +970,13 @@ class File implements FS
     * @param int $permissions The permission bits of the new file (`0` to `0777`).
     * @param bool $durable Sync the new file and its directory to the disk (`true`), or only
     *                      swap it atomically (`false`).
+    * @param null|int $mtime Optional Unix timestamp stamped best-effort onto the pinned
+    *                        temporary file before the atomic rename (`null` leaves the
+    *                        filesystem timestamp).
     *
     * @return bool Returns true when the target holds the new contents, false otherwise.
     */
-   public function replace (string $data, int $permissions = 0600, bool $durable = true): bool
+   public function replace (string $data, int $permissions = 0600, bool $durable = true, null|int $mtime = null): bool
    {
       // ? Permission bits only — never setuid, setgid or sticky
       if ($permissions < 0 || $permissions > 0777) {
@@ -1091,7 +1094,19 @@ class File implements FS
             }
             $offset += $bytes;
          }
-         $written = $offset === $length && @fflush($Handle) && ($durable === false || @fsync($Handle));
+         $written = $offset === $length && @fflush($Handle);
+         if ($written && $mtime !== null) {
+            $pinned = $this->pin($temporary, $state);
+            if ($pinned === null) {
+               $written = false;
+            }
+            else {
+               @touch($pinned, $mtime);
+            }
+         }
+         if ($written && $durable) {
+            $written = @fsync($Handle);
+         }
       }
       catch (Throwable) {
          $written = false;

@@ -31,6 +31,7 @@ use ReflectionProperty;
 use RuntimeException;
 use Throwable;
 
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI as TCPServer;
@@ -76,7 +77,9 @@ return new Test(
          $Collection = new ReflectionClass(Connections::class)->newInstanceWithoutConstructor();
          $Selector = new Select($Collection);
          TCPServer::$Event = $Selector;
-         $Timers = new ReflectionProperty(Select::class, 'MonotonicTimers');
+         // ! The loop's deadline timers live in the timer engine it composes
+         $Store = new ReflectionProperty(Select::class, 'Timers')->getValue($Selector);
+         $Timers = new ReflectionProperty(Timers::class, 'MonotonicTimers');
 
          // ! A close-delimited response whose tail is still queued
          $Connection = new Connection($Server, '127.0.0.1', 40141);
@@ -99,7 +102,7 @@ return new Test(
          yield assert(
             assertion: $Connection->status === Connections::STATUS_ESTABLISHED
                && $Connection->lingering > 0
-               && count($Timers->getValue($Selector)) === 1,
+               && count($Timers->getValue($Store)) === 1,
             description: 'the drained close lingers once: one deadline timer on the loop, not a second one for the rejection'
          );
 
@@ -117,7 +120,7 @@ return new Test(
          yield assert(
             assertion: $Connection->status > Connections::STATUS_ESTABLISHED
                && $Connection->lingering === 0
-               && count($Timers->getValue($Selector)) === 0,
+               && count($Timers->getValue($Store)) === 0,
             description: 'the peer EOF closes the connection and leaves no timer on the loop'
          );
       }

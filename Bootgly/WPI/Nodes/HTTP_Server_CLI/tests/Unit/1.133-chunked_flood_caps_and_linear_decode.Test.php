@@ -298,17 +298,23 @@ return new Test(
          $TrailerStarted->setValue($TrailerDecoder, time() - 5);
          $expAt5 = $TrailerDecoder->expire();
 
-         // Silent peer with expired TrailerDecoder installed on Connection is closed by inspect()
+         // Silent peer with expired TrailerDecoder installed on Connection receives 408 and lingers/closes via inspect()
+         stream_set_blocking($pair[1], false);
          $Connection->Decoder = $TrailerDecoder;
          $Connection->inspect(time());
-         $silentClosed = $Connection->status > Connections::STATUS_ESTABLISHED;
+         $silentWire = (string) @fread($pair[1], 1024);
+         $silentClosed = $Connection->rejected === true
+            && $Connection->Decoder === null
+            && ($Connection->lingering > 0 || $Connection->status > Connections::STATUS_ESTABLISHED)
+            && $silentWire === "HTTP/1.1 408 Request Timeout\r\n\r\n";
 
-         // Real Connections::sweep() closes expired TrailerDecoder even when connectionIdleTimeout === 0
+         // Real Connections::sweep() rejects expired TrailerDecoder with 408 even when connectionIdleTimeout === 0
          TCP_Server_CLI::$connectionIdleTimeout = 0;
          $pair2 = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
          if ($pair2 === false) {
             throw new RuntimeException('stream_socket_pair failed');
          }
+         stream_set_blocking($pair2[1], false);
          $Connection2 = new Connection($pair2[0], '127.0.0.1', 51034);
          $TrailerDecoder2 = new Decoder_Chunked;
          $TrailerDecoder2->Request = new Request;
@@ -318,11 +324,15 @@ return new Test(
          $Connection2->Decoder = $TrailerDecoder2;
          Connections::$Connections = [$Connection2->id => $Connection2];
          Connections::sweep();
+         $sweepWire = (string) @fread($pair2[1], 1024);
          $sweepZeroIdleClosed = $Connection2->due === 0
-            && $Connection2->status > Connections::STATUS_ESTABLISHED;
+            && $Connection2->rejected === true
+            && $Connection2->Decoder === null
+            && ($Connection2->lingering > 0 || $Connection2->status > Connections::STATUS_ESTABLISHED)
+            && $sweepWire === "HTTP/1.1 408 Request Timeout\r\n\r\n";
 
          yield new Assertion(
-            description: 'TRAILER_DEADLINE (5s) expires after 5s and Connections::sweep()/inspect() close silent peers even with connectionIdleTimeout === 0',
+            description: 'TRAILER_DEADLINE (5s) expires after 5s and Connections::sweep()/inspect() reject silent peers with 408 + lingering close even with connectionIdleTimeout === 0',
          )
             ->expect([
                'partial_state' => $tState,

@@ -92,7 +92,7 @@ class Session extends Guard
     * A Session already built for this request (`sessioned`) is answered
     * exactly — the identity key holds a value other than `null`/`false`,
     * as `authenticate()` requires; otherwise the request must carry a
-    * non-empty session cookie (`Request\Session::$name`). The Session is
+    * non-empty session cookie (`Request\Session::resolve()`). The Session is
     * never built here: building it reads the session store.
     */
    public function detect (object $Request): bool
@@ -119,7 +119,7 @@ class Session extends Guard
       if (is_object($Cookies) === false || method_exists($Cookies, 'get') === false) {
          return false;
       }
-      $cookie = $Cookies->get(Store::$name);
+      $cookie = $Cookies->get(Store::resolve());
 
       // :
       return is_string($cookie) && $cookie !== '';

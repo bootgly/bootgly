@@ -207,7 +207,7 @@ class Selection
    }
 
    /**
-    * Add one text matching predicate.
+    * Add one text matching predicate (including literal LIKE modes).
     */
    public function match (BackedEnum|Stringable $Column, mixed $value, Matches $Match = Matches::Like, Junctions $Junction = Junctions::And): static
    {

@@ -10,6 +10,13 @@ on:
       - 'dev'
     paths-ignore:
       - '**/README.md'
+      - 'LICENSE'
+      - '.editorconfig'
+      - '.github/*.md'
+      - '.github/FUNDING.yml'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/workflows/announce.yml'
+      - '.github/workflows/docker.yml'
   # ! No `paths-ignore`: a filtered pull request would leave its required
   #   checks pending forever.
   pull_request:
@@ -21,11 +28,17 @@ on:
 permissions:
   contents: read
 
+# ! A newer push to a pull request or `dev` cancels its older run; `main` and
+#   manual dispatches keep their own group so they are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/dev') }}
+
 jobs:
   # One leg per supported PHP minor, each on its own runtime. @/phpstan.neon
-  # pins phpVersion to the floor (80400), so a local run on any PHP matches
+  # pins phpVersion to the floor (80500), so a local run on any PHP matches
   # the required leg. Each leg re-pins it to its own target, because a
-  # {min: 80400, max: 80599} range does not report the newer minor's
+  # {min: 80500, max: 80699} range does not report the newer minor's
   # deprecations.
   phpstan:
     name: phpstan (php ${{ matrix.php }}${{ matrix.experimental && ', experimental' || '' }})
@@ -37,11 +50,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - php: '8.4'
-            target: 80400
-            experimental: false
           - php: '8.5'
             target: 80500
+            experimental: false
+          - php: '8.6'
+            target: 80600
             experimental: false
 
     steps:
@@ -58,13 +71,48 @@ jobs:
           ini-file: 'development'
           extensions: mbstring
       -
+        # ! Gate caches on trusted internal refs only: untrusted fork PRs must
+        #   never restore or write executable Composer/PHPStan caches (which
+        #   include compiled DI container PHP files and unserialized result
+        #   frames). composer.lock is gitignored, so hash tracked composer.json.
+        name: Cache Composer downloads
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/composer-cache
+          key: composer-${{ runner.os }}-php${{ matrix.php }}-${{ hashFiles('composer.json') }}
+          restore-keys: |
+            composer-${{ runner.os }}-php${{ matrix.php }}-
+      -
+        name: Cache PHPStan result cache
+        if: github.event_name != 'pull_request'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/phpstan-cache
+          key: phpstan-${{ runner.os }}-php${{ matrix.php }}-${{ hashFiles('composer.json', '@/phpstan.neon', '@/phpstan/**') }}-${{ github.sha }}
+          restore-keys: |
+            phpstan-${{ runner.os }}-php${{ matrix.php }}-${{ hashFiles('composer.json', '@/phpstan.neon', '@/phpstan/**') }}-
+      -
+        # ! Internal PRs restore the base branch's PHPStan cache read-only so
+        #   repeated PR pushes do not churn the shared 10 GB cache quota.
+        name: Restore PHPStan result cache (internal PR)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/phpstan-cache
+          key: phpstan-${{ runner.os }}-php${{ matrix.php }}-${{ hashFiles('composer.json', '@/phpstan.neon', '@/phpstan/**') }}-${{ github.sha }}
+          restore-keys: |
+            phpstan-${{ runner.os }}-php${{ matrix.php }}-${{ hashFiles('composer.json', '@/phpstan.neon', '@/phpstan/**') }}-
+      -
         name: Install dependencies with Composer
-        run: composer install --prefer-dist --no-progress
+        env:
+          COMPOSER_CACHE_DIR: ${{ runner.temp }}/composer-cache
+        run: composer install --prefer-dist --no-progress --no-scripts
       -
         name: Run PHPStan
         env:
           PHPSTAN_TARGET: ${{ matrix.target }}
         run: |
-          printf 'includes:\n   - %s/@/phpstan.neon\nparameters:\n   phpVersion: %s\n' \
-            "$GITHUB_WORKSPACE" "$PHPSTAN_TARGET" > "$RUNNER_TEMP/phpstan.neon"
+          printf 'includes:\n   - %s/@/phpstan.neon\nparameters:\n   phpVersion: %s\n   tmpDir: %s/phpstan-cache\n' \
+            "$GITHUB_WORKSPACE" "$PHPSTAN_TARGET" "$RUNNER_TEMP" > "$RUNNER_TEMP/phpstan.neon"
           vendor/bin/phpstan analyze -c "$RUNNER_TEMP/phpstan.neon"

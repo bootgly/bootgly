@@ -13,6 +13,7 @@ namespace Demo\Queue_HTTP_Server_CLI\router;
 
 use const GET;
 use Generator;
+use RuntimeException;
 
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
@@ -29,17 +30,26 @@ return static function
       return $Response->JSON->send([
          'demo' => 'Queue + HTTP_Server_CLI',
          'try'  => 'GET /email/:to  → enqueues a SendEmail job, responds instantly',
-         'then' => 'run `bootgly queue run`, then watch storage/queue-demo.log',
+         'then' => 'run `bootgly project Demo/Queue-HTTP_Server_CLI queue run emails`, then watch projects/Demo/Queue-HTTP_Server_CLI/storage/queue-demo.log',
       ]);
    }, GET);
 
    // @ Enqueue a background job and respond immediately — the slow work never
    //   touches the request: the worker process runs SendEmail later.
    yield $Router->route('/email/:to', function (Request $Request, Response $Response) {
-      $Job = Queues::dispatch(SendEmail::class, [
-         'to'      => $this->Params->to,
-         'subject' => 'Welcome!',
-      ], 'emails');
+      try {
+         $Job = Queues::dispatch(SendEmail::class, [
+            'to'      => $this->Params->to,
+            'subject' => 'Welcome!',
+         ], 'emails');
+      }
+      catch (RuntimeException) {
+         return $Response->code(503)->JSON->send([
+            'queued' => false,
+            'queue'  => 'emails',
+            'error'  => 'Queue unavailable',
+         ]);
+      }
 
       return $Response->JSON->send([
          'queued' => true,

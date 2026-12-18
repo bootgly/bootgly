@@ -28,10 +28,11 @@ These names are contracts: the framework finds each file by them, and a wrong on
 
 - **SHOULD** — A new resource file of your own that returns an entity instance is named
   `<name>.<Entity>.php` — a file returning an `Options` is `defaults.Options.php`. Never rename a file
-  whose name a loader fixes (`autoboot.php`, `router.index.php`, `schedule.php`, configs, migrations,
-  seeders).
+  whose name a loader fixes (`autoboot.php`, `router.index.php`, `schedule.php`, `queues.php`, configs,
+  migrations, seeders).
 - **SHOULD** — Folders of classes start uppercase (`Models/`); folders of data or fixtures, lowercase
   (`fixtures/`).
-- **RECOMMEND** — A directory named after a class (`Cart/` beside `Cart.php`) holds its internals,
-  which never depend back on `Cart`; grouping directories (`Controllers/`, `Models/`) need no class.
-  Avoid dependency cycles.
+- **RECOMMEND** — A directory named after a class (`Cart/` beside `Cart.php`) holds its entity-specific
+  internals, never depending back on `Cart` and ordered alphabetically among siblings; place reusable
+  parts in an earlier shared module (see *Architecture principles*). Grouping directories
+  (`Controllers/`, `Models/`) need no class. Avoid dependency cycles.

@@ -2,14 +2,17 @@
 
 Enqueue background jobs from HTTP routes and process them in a separate worker process.
 The request returns **instantly**; the slow work (here, "sending an email") runs later in
-`bootgly queue run`.
+`bootgly project Demo/Queue-HTTP_Server_CLI queue run emails`.
 
 ```
 HTTP request ──► route handler ──► Queues::dispatch(SendEmail, payload) ──► (responds now)
                                                 │
-                                          storage/queues/emails
+                       projects/Demo/Queue-HTTP_Server_CLI/storage/queues/emails
                                                 │
-                              bootgly queue run ─┴─► SendEmail->handle()  ──► storage/queue-demo.log
+  bootgly project Demo/Queue-HTTP_Server_CLI queue run emails
+                                                └─► SendEmail->handle()
+                                                          │
+                         projects/Demo/Queue-HTTP_Server_CLI/storage/queue-demo.log
 ```
 
 ## Files
@@ -17,7 +20,7 @@ HTTP request ──► route handler ──► Queues::dispatch(SendEmail, paylo
 | File | Role |
 |---|---|
 | `Queue-HTTP_Server_CLI.Project.php` | boots `HTTP_Server_CLI`, registers the router, configures the queue (`Queues::boot`) |
-| `router/Queue.SAPI.php` | routes — `/email/:to` enqueues a job and responds immediately |
+| `router/Queue.SAPI.php` | routes — `/email/:to` enqueues a job and responds immediately (or `503` JSON when enqueue fails) |
 | `SendEmail.php` | the `Queues\Handler` that runs in the worker (logs proof of work) |
 | `queues.php` | worker config + **handler loading** (the worker `require`s it) |
 
@@ -37,13 +40,11 @@ curl http://127.0.0.1:8083/email/bob@example.com
 curl http://127.0.0.1:8083/queue                  # → {"queue":"emails","ready":2}
 ```
 
-**3. Process them** with a worker. Run it **from this project directory** so it loads the
-project's `queues.php` (which `require`s `SendEmail`):
+**3. Process them** with a project-scoped worker (it mounts the project and loads `queues.php`, isolating queue storage under `projects/Demo/Queue-HTTP_Server_CLI/storage/`):
 
 ```bash
-cd projects/Demo/Queue-HTTP_Server_CLI
-bootgly queue run emails                           # Ctrl+C to stop
-tail -f ../../storage/queue-demo.log              # watch jobs being processed
+bootgly project Demo/Queue-HTTP_Server_CLI queue run emails   # Ctrl+C to stop
+tail -f projects/Demo/Queue-HTTP_Server_CLI/storage/queue-demo.log
 ```
 
 **Stop the server:**
@@ -54,12 +55,9 @@ bootgly project Demo/Queue-HTTP_Server_CLI stop
 
 ## Notes
 
-- **Why a separate process?** The HTTP route only **enqueues** (a quick local write) and replies
-  immediately — it never blocks the event loop. The blocking part runs in `queue run`, which you
-  can scale out to several workers (a job is claimed atomically, never processed twice).
-- **Handler loading.** The worker process does not boot the web project, so it cannot autoload
-  `projects\…\SendEmail`. `queues.php` `require`s it — that is why you run the worker from the
-  project directory (`queue run` looks for `queues.php` in the current directory).
-- **Switch to Redis** for cross-host workers: set `'driver' => 'redis'` (plus `host`/`port`) in
-  both `Queues::boot([...])` (the project) and `queues.php` (the worker).
+- **Project-local storage vs global PIDs.** Mounted projects store queue files and logs under `projects/Demo/Queue-HTTP_Server_CLI/storage/` (`queues/emails/`, `queue-demo.log`). Process tracking (`pids/`) stays global in `storage/pids/` at the kit root.
+- **Why a separate process?** The HTTP route only **enqueues** (a quick local write) and replies immediately — it never blocks the event loop. The blocking part runs in `queue run`, which claims each job atomically so it is not processed twice.
+- **Ordering guarantee.** Strict FIFO ordering holds only with a **single worker** (`--workers=1`, the default) and no retries/requeues. With multiple workers (`--workers=N`), jobs are claimed concurrently and completion order is not guaranteed; delayed or retried jobs also move behind later ready jobs.
+- **Handler loading.** The worker process does not boot the web project, so it cannot autoload `Demo\Queue_HTTP_Server_CLI\SendEmail`. `queues.php` `require`s it — `bootgly project Demo/Queue-HTTP_Server_CLI queue run emails` resolves `queues.php` directly from the project directory.
+- **Switch to Redis** for cross-host workers: set `'driver' => 'redis'` (plus `host`/`port`) in both `Queues::boot([...])` (the project) and `queues.php` (the worker).
 - See the **[Queues guide](https://docs.bootgly.com/guide/queues/overview/)** for the full API.

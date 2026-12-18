@@ -20,6 +20,7 @@ return new Test(
                $environment['BENCHMARK_JSON_TOKEN'],
                $environment['BENCHMARK_JSON_RESULT'],
                $environment['BENCHMARK_RUNTIME_FINGERPRINT'],
+               $environment['BOOTGLY_STORAGE_DIR'],
             );
          }
          else {

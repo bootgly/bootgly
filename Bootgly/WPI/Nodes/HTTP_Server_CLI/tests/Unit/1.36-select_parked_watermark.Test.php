@@ -1,5 +1,6 @@
 <?php
 
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
@@ -46,6 +47,9 @@ return new Test(
       try {
          // ! A reactor that never scheduled anything reports no regime at all.
          $Select = $Reflection->newInstanceWithoutConstructor();
+         // ! A reactor with no loop: only the timer engine its constructor
+         //   composes
+         new ReflectionProperty(Select::class, 'Timers')->setValue($Select, new Timers);
 
          yield assert(
             assertion: $Select->parked === 0,

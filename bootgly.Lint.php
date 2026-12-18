@@ -20,12 +20,12 @@ $method = 'Public API until 2.0: renaming the method breaks its callers and over
 $writable = 'Public API until 2.0: restricting the write breaks code that assigns it';
 $relations = 'Test models whose relations the cases load by these names';
 $pending = 'Left to the in-flight coverage gate change that owns this file';
-$configured = 'Static, so PHP 8.4 gives it no asymmetric visibility: adopted from the Configs, read by the encoders';
-$booted = 'Static, so PHP 8.4 gives it no asymmetric visibility: built at boot, read by the encoders and the workers';
-$shared = 'Static, so PHP 8.4 gives it no asymmetric visibility: the transport\'s sibling classes bump this per-worker total';
-$admitted = 'Static, so PHP 8.4 gives it no asymmetric visibility: set when a core observer registers, read by the encoders';
-$drained = 'Static, so PHP 8.4 gives it no asymmetric visibility: set when the worker starts draining, read by the nodes';
-$wired = 'Static, so PHP 8.4 gives it no asymmetric visibility: set when the worker is wired, read by the protocol endpoints';
+$configured = 'Publicly writable static until 2.0 (restricting writes breaks 1.x callers): adopted from the Configs, read by the encoders';
+$booted = 'Publicly writable static until 2.0 (restricting writes breaks 1.x callers): built at boot, read by the encoders and the workers';
+$shared = 'Publicly writable static until 2.0 (restricting writes breaks 1.x callers): the transport\'s sibling classes bump this per-worker total';
+$admitted = 'Publicly writable static until 2.0 (restricting writes breaks 1.x callers): set when a core observer registers, read by the encoders';
+$drained = 'Publicly writable static until 2.0 (restricting writes breaks 1.x callers): set when the worker starts draining, read by the nodes';
+$wired = 'Publicly writable static until 2.0 (restricting writes breaks 1.x callers): set when the worker is wired, read by the protocol endpoints';
 
 
 return new Lint(
@@ -223,6 +223,7 @@ return new Lint(
       new Exemption(rule: Rules::Casing, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Router/Middlewares/CORS.php', reason: $parameter, symbol: 'CORS::$next'),
       new Exemption(rule: Rules::Casing, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Router/Middlewares/CSRF.php', reason: $parameter, symbol: 'CSRF::$next'),
       new Exemption(rule: Rules::Casing, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Router/Middlewares/Compression.php', reason: $parameter, symbol: 'Compression::$next'),
+      new Exemption(rule: Rules::Casing, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Router/Middlewares/Decompression.php', reason: $parameter, symbol: 'Decompression::$next'),
       new Exemption(rule: Rules::Casing, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Router/Middlewares/ETag.php', reason: $parameter, symbol: 'ETag::$next'),
       new Exemption(rule: Rules::Casing, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Router/Middlewares/RateLimit.php', reason: $property, symbol: 'RateLimit::$clock'),
       new Exemption(rule: Rules::Casing, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/Router/Middlewares/RateLimit.php', reason: $parameter, symbol: 'RateLimit::$ip'),
@@ -535,6 +536,7 @@ return new Lint(
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $writable, symbol: 'HTTP_Server_CLI::$Response'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $writable, symbol: 'HTTP_Server_CLI::$Router'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $writable, symbol: 'HTTP_Server_CLI::$enableHTTP2'),
+      new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $configured, symbol: 'HTTP_Server_CLI::$protocols'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $writable, symbol: 'HTTP_Server_CLI::$health'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $configured, symbol: 'HTTP_Server_CLI::$metrics'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI.php', reason: $wired, symbol: 'HTTP_Server_CLI::$siblings'),

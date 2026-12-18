@@ -10,8 +10,11 @@ return new Test(
    // @ A 307 keeps the method, the headers AND the body, so following this
    //   Location would put the Authorization header and the body on the wire in
    //   cleartext (HCLI-8). The client must fail the request without dialing.
-   response: function () {
-      return "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:9998/moved\r\n"
+   //   The Location names this very origin (the request's Host), in cleartext.
+   response: function (string $input) {
+      $authority = preg_match('/^Host:\s*(.+)\r$/mi', $input, $matches) === 1 ? $matches[1] : '127.0.0.1';
+
+      return "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{$authority}/moved\r\n"
          . "Content-Length: 0\r\nConnection: close\r\n\r\n";
    },
 

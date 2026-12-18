@@ -106,7 +106,7 @@ class RedactedTwinChild extends RedactedTwinBase
    public string $hooked = 'raw';
 }
 
-// ! A subclass keeps its own `__debugInfo()` — untyped or `?array` — because the trait's is untyped
+// ! A subclass keeps its own `__debugInfo()` — untyped, null-returning, or `: array` — because the trait's is untyped
 class RedactedOverride extends RedactedBase
 {
    /** @return array<string,bool> */
@@ -119,9 +119,18 @@ class RedactedOverride extends RedactedBase
 class RedactedNullable extends RedactedBase
 {
    /** @return null|array<string,mixed> */
-   public function __debugInfo (): null|array
+   public function __debugInfo ()   // @phpstan-ignore missingType.return
    {
       return null;
+   }
+}
+
+class RedactedTyped extends RedactedBase
+{
+   /** @return array<string,bool> */
+   public function __debugInfo (): array
+   {
+      return ['typed' => true];
    }
 }
 
@@ -265,11 +274,12 @@ return new Test(
          description: 'Dumper renders the walk with the masked values and keeps the uninitialized and virtual rows'
       );
 
-      // @ A subclass's own __debugInfo — untyped or `?array` — compiles and wins
+      // @ A subclass's own __debugInfo — untyped, null-returning, or `: array` — compiles and wins
       yield assert(
          assertion: $Dumper->dump(new RedactedOverride) === "Bootgly\\ABI\\Debugging\\Data\\Vars\\RedactedOverride {\n   'own' => true\n}"
-            && $Dumper->dump(new RedactedNullable) === 'Bootgly\ABI\Debugging\Data\Vars\RedactedNullable {}',
-         description: 'A subclass may still declare its own __debugInfo, untyped or ?array'
+            && $Dumper->dump(new RedactedNullable) === 'Bootgly\ABI\Debugging\Data\Vars\RedactedNullable {}'
+            && $Dumper->dump(new RedactedTyped) === "Bootgly\\ABI\\Debugging\\Data\\Vars\\RedactedTyped {\n   'typed' => true\n}",
+         description: 'A subclass may still declare its own __debugInfo, untyped, null-returning, or : array'
       );
 
       // @ The holder check every suite runs — `__debugInfo` declared by the trait — tells an override apart
@@ -282,7 +292,8 @@ return new Test(
       yield assert(
          assertion: $Check(new RedactedChild) === true
             && $Check(new RedactedOverride) === false
-            && $Check(new RedactedNullable) === false,
+            && $Check(new RedactedNullable) === false
+            && $Check(new RedactedTyped) === false,
          description: 'The trait-origin check accepts a holder and rejects a class that overrides __debugInfo'
       );
    }

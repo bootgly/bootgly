@@ -79,9 +79,13 @@ class WS_Server_CLI extends TCP_Server_CLI implements WS, Server
       // @ Configure Logger
       $this->Logger = new Logger(channel: 'WS.Server.CLI', global: true);
 
-      // ! A new server starts with no upgrade predicate (the slot is static);
-      //   `on(HandshakeRequested)` sets it, in any order with `configure()`
+      // ! A new server starts with no upgrade predicate, guards or origin
+      //   allowlist (the slots are static); `on(HandshakeRequested)` sets the
+      //   predicate in any order with `configure()`, and `configure()` applies
+      //   `Guards` and `origins`.
       Handshake::$predicate = null;
+      Handshake::$Guards = [];
+      Handshake::$origins = [];
 
       // . Decoders, Encoders
       self::$Decoder = new Decoder_;
@@ -131,6 +135,13 @@ class WS_Server_CLI extends TCP_Server_CLI implements WS, Server
 
       parent::adopt($Config);
 
+      // @ Resolve per-listener WebSocket scheme (`wss` when TLS, `ws` otherwise)
+      foreach ($this->listeners as $index => $spec) {
+         $this->listeners[$index]['scheme'] = ! empty($spec['secure'])
+            ? 'wss'
+            : 'ws';
+      }
+
       if ($Config->host === '0.0.0.0') {
          $this->domain ??= 'localhost';
       }
@@ -150,6 +161,7 @@ class WS_Server_CLI extends TCP_Server_CLI implements WS, Server
       Handshake::$subprotocols = $Config->subprotocols;
       Handshake::$compression = $Config->compression;
       Handshake::$Guards = $Config->Guards;
+      Handshake::$origins = $Config->origins;
       // @ HTTP fallback for plain (non-upgrade) requests — e.g. the client page
       Handshake::$fallback = $Config->Fallback;
       // @ Connection-exhaustion caps
@@ -229,14 +241,23 @@ class WS_Server_CLI extends TCP_Server_CLI implements WS, Server
    }
 
    /**
-    * Pre-fork setup: build the cross-worker broadcast bus — one datagram
-    * socketpair per worker (close-on-exec where the platform allows),
-    * created on the master before fork so every worker inherits all ends. A
-    * single worker needs no bus; one the master cannot build is none at all,
-    * said once: broadcasts then reach each worker's own members only.
+    * Pre-fork setup: warn once on master start when authentication guards are
+    * configured without an `origins` allowlist (H-WS-6), then build the
+    * cross-worker broadcast bus — one datagram socketpair per worker
+    * (close-on-exec where the platform allows), created on the master before
+    * fork so every worker inherits all ends. A single worker needs no bus; one
+    * the master cannot build is none at all, said once: broadcasts then reach
+    * each worker's own members only.
     */
    protected function booting (): void
    {
+      // ? Flag authentication guards configured without an Origin allowlist (H-WS-6).
+      if (Handshake::$Guards !== [] && Handshake::$origins === []) {
+         $this->Logger->log(
+            warning: '@\;WS_Server_CLI has authentication Guards configured with no origins allowlist: browser handshakes from any Origin are accepted. List your page origins in `WS_Server_CLI\Configs(origins: [...])`.@\;'
+         );
+      }
+
       // ?
       if ($this->workers <= 1) {
          return;

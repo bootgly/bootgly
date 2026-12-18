@@ -19,6 +19,7 @@ use function implode;
 use function is_string;
 use function str_starts_with;
 use function strlen;
+use function strtr;
 use function substr;
 use BackedEnum;
 use Closure;
@@ -449,7 +450,14 @@ class Builder
    }
 
    /**
-    * Match text with LIKE, ILIKE or PostgreSQL full-text predicates.
+    * Match text with LIKE, ILIKE, literal pattern or full-text predicates.
+    *
+    * Literal modes (`Contains`, `StartsWith`, `EndsWith` and their `*Insensitive`
+    * counterparts) escape `!`, `%` and `_` with `!` in the bound value, wrap it
+    * with `%` wildcards and emit `ESCAPE '!'` on every dialect (leaving literal
+    * `\` intact regardless of MySQL `NO_BACKSLASH_ESCAPES` or PostgreSQL
+    * `standard_conforming_strings`); `Like`, `Insensitive` and `Text` bind the
+    * value verbatim.
     */
    public function match (BackedEnum|Stringable $Column, mixed $value, Matches $Match = Matches::Like, Junctions $Junction = Junctions::And): static
    {
@@ -459,12 +467,14 @@ class Builder
          throw new InvalidArgumentException('SQL text match value must be a string.');
       }
 
+      // ! Literal modes escape `!`, `%` and `_` with `!` and wrap with `%`; raw modes bind verbatim.
       $this->filters[] = [
          'column' => $this->identify($Column),
          'operator' => $Match,
-         'value' => $value,
+         'value' => $this->escape($value, $Match),
          'junction' => $Junction,
       ];
+      // @ Record the raw value so compile-time dialect replay never double-escapes it.
       $this->record(__FUNCTION__, $Column, $value, $Match, $Junction);
 
       return $this;
@@ -995,6 +1005,32 @@ class Builder
       $alias = $this->sourceAlias ?? '';
 
       return "({$query}) AS {$alias}";
+   }
+
+   /**
+    * Escape SQL LIKE wildcards and wrap one literal match pattern.
+    */
+   private function escape (string $value, Matches $Match): string
+   {
+      if (
+         $Match === Matches::Insensitive
+         || $Match === Matches::Like
+         || $Match === Matches::Text
+      ) {
+         return $value;
+      }
+
+      $escaped = strtr($value, [
+         '!' => '!!',
+         '%' => '!%',
+         '_' => '!_',
+      ]);
+
+      return match ($Match) {
+         Matches::Contains, Matches::ContainsInsensitive => "%{$escaped}%",
+         Matches::EndsWith, Matches::EndsWithInsensitive => "%{$escaped}",
+         Matches::StartsWith, Matches::StartsWithInsensitive => "{$escaped}%",
+      };
    }
 
    /**

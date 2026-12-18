@@ -15,11 +15,13 @@ use const JSON_THROW_ON_ERROR;
 use const OPENSSL_KEYTYPE_RSA;
 use function bin2hex;
 use function chmod;
+use function clearstatcache;
 use function explode;
 use function fclose;
 use function fflush;
 use function file_get_contents;
 use function fopen;
+use function fstat;
 use function fsync;
 use function function_exists;
 use function fwrite;
@@ -32,12 +34,14 @@ use function is_link;
 use function is_string;
 use function json_encode;
 use function ksort;
+use function lstat;
 use function mkdir;
 use function openssl_pkey_export;
 use function openssl_pkey_get_details;
 use function openssl_pkey_get_private;
 use function openssl_pkey_new;
 use function parse_url;
+use function posix_geteuid;
 use function preg_match;
 use function random_bytes;
 use function rename;
@@ -53,6 +57,7 @@ use JsonException;
 use RuntimeException;
 use SensitiveParameter;
 
+use Bootgly\ABI\Context;
 use Bootgly\API\Security\JWT\Key;
 use Bootgly\API\Security\JWT\Segments;
 
@@ -149,16 +154,18 @@ class Account
 
       // * Data
       // ! The persisted kid is read under the SAME containment policy as
-      //   every other account access — a symlinked account directory never
-      //   sources (nor later deletes) state outside the tree
-      $URL = $this->contain("{$this->path}url") && is_file("{$this->path}url")
+      //   every other account access — a symlinked account directory or
+      //   unsafe project storage ancestor never sources (nor later deletes)
+      //   state outside the trusted tree
+      $safe = Context::prepare($this->path, create: false) !== false;
+      $URL = $safe && $this->contain("{$this->path}url") && is_file("{$this->path}url")
          ? file_get_contents("{$this->path}url", false, null, 0, 8193)
          : false;
       $URL = is_string($URL) && strlen($URL) <= 8192 ? trim($URL) : '';
       $this->URL = $this->validate($URL)
          ? $URL
          : null;
-      $contact = $this->contain("{$this->path}contact") && is_file("{$this->path}contact")
+      $contact = $safe && $this->contain("{$this->path}contact") && is_file("{$this->path}contact")
          ? file_get_contents("{$this->path}contact", false, null, 0, 8193)
          : false;
       $this->contact = is_string($contact) && strlen($contact) <= 8192 && trim($contact) !== ''
@@ -210,6 +217,7 @@ class Account
          }
 
          $walk .= "/{$segment}";
+         clearstatcache(true, $walk);
          if (is_link($walk)) {
             return false;
          }
@@ -227,6 +235,11 @@ class Account
     */
    public function reset (): void
    {
+      if (Context::prepare($this->path, create: false) === false) {
+         throw new RuntimeException(
+            "ACME account directory `{$this->path}` could not be prepared safely."
+         );
+      }
       // ? Deletes honor the containment boundary too — a symlinked account
       //   directory must never aim the unlink outside the tree
       if ($this->contain("{$this->path}url") && is_file("{$this->path}url")) {
@@ -281,6 +294,11 @@ class Account
       if ($this->contain($file) === false) {
          throw new RuntimeException(
             "ACME account path `{$this->path}` crosses a symlink — refusing to load or persist the account key."
+         );
+      }
+      if (Context::prepare($this->path) === false) {
+         throw new RuntimeException(
+            "ACME account directory `{$this->path}` could not be prepared safely."
          );
       }
 
@@ -338,10 +356,19 @@ class Account
 
       // @ Persist with 0600 before the key reaches its final name — the
       //   temporary name is unpredictable (no pre-planted symlink target)
-      if (is_dir($this->path) === false && mkdir($this->path, 0700, true) === false) {
-         throw new RuntimeException(
-            "ACME account directory `{$this->path}` could not be created."
-         );
+      if (is_dir($this->path) === false) {
+         $previousMask = umask(0077);
+         try {
+            $created = mkdir($this->path, 0700, true);
+         }
+         finally {
+            umask($previousMask);
+         }
+         if ($created === false && is_dir($this->path) === false) {
+            throw new RuntimeException(
+               "ACME account directory `{$this->path}` could not be created."
+            );
+         }
       }
       $this->persist($file, $PEM);
 
@@ -389,10 +416,43 @@ class Account
             "ACME account file `{$file}` crosses a symbolic link."
          );
       }
-      if (is_dir($this->path) === false && mkdir($this->path, 0700, true) === false && is_dir($this->path) === false) {
+      if (Context::prepare($this->path) === false) {
          throw new RuntimeException(
-            "ACME account directory `{$this->path}` could not be created."
+            "ACME account directory `{$this->path}` could not be prepared safely."
          );
+      }
+      if (is_dir($this->path) === false) {
+         $previousMask = umask(0077);
+         try {
+            $created = mkdir($this->path, 0700, true);
+         }
+         finally {
+            umask($previousMask);
+         }
+         if ($created === false && is_dir($this->path) === false) {
+            throw new RuntimeException(
+               "ACME account directory `{$this->path}` could not be created."
+            );
+         }
+      }
+      $EUID = function_exists('posix_geteuid') === true ? posix_geteuid() : -1;
+      if ($EUID >= 0) {
+         $leaf = rtrim($this->path, '/');
+         if ($leaf !== '') {
+            clearstatcache(true, $leaf);
+         }
+         $parentState = $leaf !== '' ? @lstat($leaf) : false;
+         if (
+            $leaf === ''
+            || is_link($leaf) === true
+            || is_array($parentState) === false
+            || ((int) $parentState['mode'] & 0170000) !== 0040000
+            || (int) $parentState['uid'] !== $EUID
+         ) {
+            throw new RuntimeException(
+               "ACME account directory `{$this->path}` is not owned by this process."
+            );
+         }
       }
       // @phpstan-ignore identical.alwaysFalse (intentional post-mkdir containment recheck)
       if ($this->contain($file) === false || chmod($this->path, 0700) === false) {
@@ -415,9 +475,56 @@ class Account
          );
       }
 
+      // ! Seal the freshly created inode to 0600 before writing any key or URL bytes
+      //   (default POSIX ACLs can override umask(0077) on exclusive creation).
+      $opened = @fstat($Handle);
+      clearstatcache(true, $temporary);
+      $named = @lstat($temporary);
+      $sealed = is_array($opened)
+         && is_array($named)
+         && ((int) $opened['mode'] & 0170000) === 0100000
+         && ((int) $named['mode'] & 0170000) === 0100000
+         && (int) $opened['nlink'] === 1
+         && ($EUID < 0 || (int) $opened['uid'] === $EUID)
+         && $opened['dev'] === $named['dev']
+         && $opened['ino'] === $named['ino']
+         && is_link($temporary) === false;
+      if ($sealed === true && ((int) $opened['mode'] & 0777) !== 0600) {
+         $sealed = @chmod($temporary, 0600) === true;
+         if ($sealed === true) {
+            clearstatcache(true, $temporary);
+            $opened = @fstat($Handle);
+            $named = @lstat($temporary);
+            $sealed = is_array($opened)
+               && is_array($named)
+               && ((int) $opened['mode'] & 0170000) === 0100000
+               && ((int) $named['mode'] & 0170000) === 0100000
+               && (int) $opened['nlink'] === 1
+               && ($EUID < 0 || (int) $opened['uid'] === $EUID)
+               && $opened['dev'] === $named['dev']
+               && $opened['ino'] === $named['ino'];
+         }
+      }
+      if (
+         $sealed === true
+         && (
+            ((int) $opened['mode'] & 0777) !== 0600
+            || ((int) $named['mode'] & 0777) !== 0600
+         )
+      ) {
+         $sealed = false;
+      }
+      if ($sealed === false) {
+         fclose($Handle);
+         @unlink($temporary);
+         throw new RuntimeException(
+            "ACME account temporary file for `{$file}` could not be sealed to 0600."
+         );
+      }
+
       $written = false;
       try {
-         // The controlled creation mask sets 0600 before the first byte.
+         // The inode is verified at 0600 before the first byte is written.
          $length = strlen($contents);
          $offset = 0;
          while ($offset < $length) {

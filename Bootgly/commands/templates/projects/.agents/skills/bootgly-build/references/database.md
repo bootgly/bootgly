@@ -25,7 +25,7 @@ return new Config(scope: 'database')
          ->up()
       ->up();
 ```
-- **MySQL:** a `->MySQL` block with `->Driver` (`'mysql'`), `->Host`, `->Port` (3306, `cast: Types::Integer`), `->Database`, `->Username`, `->Password` bound to `DB_HOST DB_PORT DB_NAME DB_USER DB_PASS`, and `Default` `'mysql'`. **PostgreSQL:** same keys in a `->PostgreSQL` block, driver `'pgsql'`, port 5432.
+- **MySQL:** a `->MySQL` block with `->Driver` (`'mysql'`), `->Host`, `->Port` (3306, `cast: Types::Integer`), `->Database`, `->Username`, `->Password` bound to `DB_HOST DB_PORT DB_NAME DB_USER DB_PASS`, and `Default` `'mysql'`. Add `->DateTime->bind(key: 'DB_DATETIME', default: true, cast: Types::Boolean)` when MySQL `Types::Timestamp` columns need dates outside 1970–2038 (compiles them to `DATETIME`; `Types::Timestamptz` stays `TIMESTAMP`). **PostgreSQL:** same keys in a `->PostgreSQL` block, driver `'pgsql'`, port 5432.
 - `Default` must name a declared block, or the config throws `…missing the selected connection scope…`. TLS goes in
   the block: `->Secure->Mode->bind(key: 'DB_SSLMODE', default: 'prefer')->up()` (a local Docker MySQL on kits ≤ 1.0.2
   needs `'disable'`; see the Shop cookbook). A PostgreSQL server or PgBouncer without TLS that asks for a
@@ -68,6 +68,7 @@ return new Migration(
 );
 ```
 - Columns are `NOT NULL` by default; `nullable`/`default` are properties, assigned last. Types: `BigInteger Integer String Text Boolean Decimal Float Date Time Timestamp Timestamptz Json JsonB Uuid`; keys: `Primary Unique`.
+- `Types::Decimal` compiles to `TEXT` on SQLite (avoiding IEEE-754 float precision loss) and requires `->size(precision, scale)` uniformly across SQLite, MySQL and PostgreSQL — missing or invalid precision/scale throws `InvalidArgumentException` naming the column (`Types::BigInteger` minor units remain a good fit for integer money arithmetic).
 - Foreign key: `->reference('users')` on the column; delete rules via `$Table->reference('team_id', 'teams', 'id')->delete(References::Cascade)`. Unique index: `$Schema->index('votes', ['poll_id', 'voter'], unique: true)` in the list.
 - Schema changes go in a **new** migration (`$Schema->alter('notes', function (Blueprint $Table): void { … })`). Never edit or rename one that ran. `Down` reverses `Up`; MySQL DDL commits as it goes, PostgreSQL/SQLite roll back the list.
 - `migrate sync` rewrites history without running anything and needs an interactive confirmation. Leave it to the user.
@@ -155,6 +156,7 @@ $page = $Response->Database->paginate(Note::class); // reads ?page/?limit, sets 
 ```
 - Raw placeholders: `$1, $2` (PostgreSQL, SQLite), `?` (MySQL). The Builder writes them for you: `table(new Identifier('notes'))
   ->select(…)->filter(new Identifier('id'), Operators::Equal, $id)`, plus `order()`, `join()`, `aggregate()`, `lock(Locks::Update)`; `update()`/`delete()` require a `filter()`.
+- Literal text search: `->match($col, $term, Matches::Contains|StartsWith|EndsWith)` (or `*Insensitive` variants from `Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Matches`) escapes `!`, `%` and `_` with `ESCAPE '!'` across all dialects (leaving literal `\` intact regardless of MySQL `NO_BACKSLASH_ESCAPES` or PostgreSQL `standard_conforming_strings`). On MySQL, `*Insensitive` preserves collation-backed index use without wrapping the column in `LOWER()`; PostgreSQL uses `ILIKE`; SQLite `*Insensitive` uses `LOWER(...) LIKE LOWER(...) ESCAPE '!'` so `PRAGMA case_sensitive_like = ON` stays case-insensitive. `Matches::Like`/`Insensitive` keep raw `LIKE` wildcards.
 - `->output(new Identifier('id'))` (`RETURNING`) is **PostgreSQL only**; MySQL/SQLite throw, so read `->inserted`.
 - Relations: `$Notes->select()->filter(…)->load('Items')`. Outside a route (a command, a CLI project), build `$Database`
   as in §2 and follow the DBAL guide; a transaction there takes the blocking form below.

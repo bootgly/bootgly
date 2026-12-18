@@ -20,7 +20,9 @@ return new Test(
       // ! Statics survive the suite: snapshot every one configure() writes
       $oldDeferred = Response::$deferredTimeout;
       $oldIdle = TCP_Server_CLI::$connectionIdleTimeout;
+      $OldHTTPProtocols = HTTP_Server_CLI::$protocols;
       $oldHTTP2 = HTTP_Server_CLI::$enableHTTP2;
+      $OldDecoder = TCP_Server_CLI::$Decoder;
       $OldProtocols = TCP_Server_CLI::$Protocols;
 
       try {
@@ -73,7 +75,9 @@ return new Test(
       finally {
          Response::$deferredTimeout = $oldDeferred;
          TCP_Server_CLI::$connectionIdleTimeout = $oldIdle;
+         HTTP_Server_CLI::$protocols = $OldHTTPProtocols;
          HTTP_Server_CLI::$enableHTTP2 = $oldHTTP2;
+         TCP_Server_CLI::$Decoder = $OldDecoder;
          TCP_Server_CLI::$Protocols = $OldProtocols;
       }
    })

@@ -48,6 +48,14 @@ trait Raw
    #[Secret]
    private string $wireHeader = '';
    private string $wireBody = '';
+   // # Worker-shared MRU wire cache for small, non-sensitive buffered HTTP/1.1
+   //   responses: deferred clones start with `$this->wire === ''`, so sharing
+   //   the last non-sensitive wire across clones avoids rebuilding identical
+   //   bytes and avoids writing per-instance wire slots on short-lived clones.
+   private static string $sharedWire = '';
+   private static string $sharedWireStatus = '';
+   private static string $sharedWireHeader = '';
+   private static string $sharedWireBody = '';
 
    /**
     * Measure the exact HTTP/1 representation bytes queued by a streamed file
@@ -223,13 +231,32 @@ trait Raw
          }
 
          $raw = $Body->raw;
+         if (
+            $Header->sensitive === false
+            && self::$sharedWire !== ''
+            && self::$sharedWireStatus === $this->response
+            && self::$sharedWireHeader === $Header->raw
+            && self::$sharedWireBody === $raw
+         ) {
+            return self::$sharedWire;
+         }
+
          $wire = "{$this->response}\r\n{$Header->raw}\r\nContent-Length: "
             . strlen($raw) . "\r\n\r\n{$raw}";
 
-         $this->wireStatus = $this->response;
-         $this->wireHeader = $Header->raw;
-         $this->wireBody = $raw;
-         $this->wire = $wire;
+         if ($Header->sensitive === false && strlen($raw) <= 256 && strlen($Header->raw) <= 2048) {
+            self::$sharedWireStatus = $this->response;
+            self::$sharedWireHeader = $Header->raw;
+            self::$sharedWireBody = $raw;
+            self::$sharedWire = $wire;
+         }
+
+         if ($this->Cancellation === null) {
+            $this->wireStatus = $this->response;
+            $this->wireHeader = $Header->raw;
+            $this->wireBody = $raw;
+            $this->wire = $wire;
+         }
 
          return $wire;
       }

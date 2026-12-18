@@ -27,6 +27,7 @@ use function trim;
 use Closure;
 use Error;
 
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Data\Language;
 use Bootgly\ABI\Events\Emitter;
 use Bootgly\ACI\Logs\Data\Record;
@@ -152,11 +153,13 @@ class Project
       define('BOOTGLY_PROJECT', $this);
       Projects::add($this);
 
-      // @ Stamp log provenance for this process — every Record built from here on
-      //   carries this project's canonical id: the projects-root-relative folder,
-      //   the same identity `project start/stop/logs --project` address
-      //   (ACI must never read BOOTGLY_PROJECT itself)
-      Record::$provenance = $this->folder !== '' ? $this->folder : $this->name;
+      // @ Stamp log provenance and ABI project context for this process — every
+      //   Record and storage/cache/IPC scope built from here on carries this
+      //   project's canonical identity (ABI/ACI must never read BOOTGLY_PROJECT)
+      $identity = $this->folder !== '' ? $this->folder : $this->name;
+      $projectStorage = rtrim($this->path, '/') . '/storage/';
+      Record::$provenance = $identity;
+      Context::bind(Projects::encode($identity), $projectStorage);
 
       // @ Configs
       $configsDir = "{$this->path}configs/";

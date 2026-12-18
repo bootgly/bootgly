@@ -10,6 +10,7 @@
 
 use const Bootgly\WPI;
 
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI as TCPServer;
@@ -283,7 +284,12 @@ return new Test(
       // ! One registration double: these fixtures audit byte accounting, not
       //   descriptor admission (Select cannot watch userland streams)
       TCPServer::$Event = new class extends Select {
-         public function __construct () {}
+         public function __construct ()
+         {
+            // ! Only the timer engine of Select::__construct(): defer() and
+            //   cancel() stay the real ones
+            new ReflectionProperty(Select::class, 'Timers')->setValue($this, new Timers);
+         }
 
          public function add ($Socket, int $flag, mixed $payload): bool
          {

@@ -301,12 +301,13 @@ class SSE extends Resource implements Disconnecting
 
       // ! A stale Response clone or a cancelled deferred generation cannot
       //   emit a late head onto a reused keep-alive transport.
-      if ($this->Exchange?->check() || $this->Cancellation?->check()) {
+      if ($this->Exchange?->finished || $this->Cancellation?->settled) {
          return $this;
       }
-      $Lease = $this->Exchange === null
-         ? null
-         : Cancellation::fetch($this->Exchange);
+      $Lease = $this->Exchange?->Lease;
+      if ($Lease !== null && $Lease->settled) {
+         $Lease = null;
+      }
       $Current = Fiber::getCurrent();
       if (
          $Lease !== null

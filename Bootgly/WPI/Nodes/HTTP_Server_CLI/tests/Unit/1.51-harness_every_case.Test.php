@@ -49,6 +49,7 @@ return new Test(
          unset($environment[$variable]);
       }
       $environment['BOOTGLY_TEST_HARNESS_PROBE'] = '1';
+      $environment['BOOTGLY_TEST_HARNESS_TIMEOUT'] = '0.75';
       $environment['AI_AGENT'] = '1';
 
       // ! A consumer tree (exactly how a kit boots) holding one live E2E
@@ -81,7 +82,7 @@ return new Test(
             . "   },\n";
       $expect = static fn (string $body): string
          => "   test: fn (string \$response): bool|string => str_ends_with(\$response, '{$body}') ?: 'probe expected {$body}',\n";
-      $wait = '$until = microtime(true) + 8.0; while (microtime(true) < $until) { usleep(50_000); }';
+      $wait = '$until = microtime(true) + 6.0; while (microtime(true) < $until) { usleep(10_000); }';
       $stall = "   request: fn (): string => \"POST /w HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Length: 10\\r\\n\\r\\n\",\n";
       $liveAutoboot = "<?php\n\n"
             . "use Bootgly\\ACI\\Logs\\Data\\Display;\n"
@@ -103,7 +104,7 @@ return new Test(
             . "      }\n"
             . "      finally {\n"
             . "         \$Server->Process->stopping = true;\n"
-            . "         \$Server->Process->Children->terminate();\n"
+            . "         \$Server->Process->Children->terminate(timeout: 1);\n"
             . "         \$Server->Process->State->clean();\n"
             . "      }\n"
             . "      return true;\n"
@@ -155,7 +156,7 @@ return new Test(
                . $answer('M')
                . "   test: fn (array \$responses): bool => true,\n"
          ),
-         "{$live}/1.5-slow.Test.php" => $spec($get('/s') . $answer('S', '$until = microtime(true) + 2.5; while (microtime(true) < $until) { usleep(50_000); }') . $expect('S')),
+         "{$live}/1.5-slow.Test.php" => $spec($get('/s') . $answer('S', '$until = microtime(true) + 1.0; while (microtime(true) < $until) { usleep(10_000); }') . $expect('S')),
          "{$live}/1.6-skip.Test.php" => $spec("   skip: true,\n" . $get('/k') . $answer('K') . $expect('K')),
          "{$live}/1.7-after.Test.php" => $spec($get('/z') . $answer('Z') . $expect('Z')),
          // # A declared skip that holds two dispatch slots, then a pass that

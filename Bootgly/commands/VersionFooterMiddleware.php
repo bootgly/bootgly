@@ -31,6 +31,11 @@ class VersionFooterMiddleware implements Middleware
       // @ Run the command
       $result = $next($Command, $arguments, $options);
 
+      // @ Skip footer for internal test worker and isolated `JIT: false` children
+      if ($Command instanceof TestCommand && ($Command->worker || $Command->isolated)) {
+         return $result;
+      }
+
       // @ Skip footer for AI agents
       $Agent = Agent::detect();
       if ($Agent->detected) {

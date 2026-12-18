@@ -12,6 +12,13 @@ on:
       - 'dev'
     paths-ignore:
       - '**/README.md'
+      - 'LICENSE'
+      - '.editorconfig'
+      - '.github/*.md'
+      - '.github/FUNDING.yml'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/workflows/announce.yml'
+      - '.github/workflows/docker.yml'
   # ! A pull request runs every job; its coverage job gates the lines it changed.
   #   No `paths-ignore`: a filtered pull request would leave its required
   #   checks pending forever.
@@ -34,11 +41,12 @@ on:
 permissions:
   contents: read
 
-# ! A newer push to a pull request cancels its older run; every other run is
-#   its own group, so a push to a branch is never cancelled while pending.
+# ! A newer push to a pull request or `dev` cancels its older run; `main`,
+#   releases, schedules and manual dispatches keep their own group so they
+#   are never cancelled while pending.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/dev') }}
 
 jobs:
   # The style rules are OS- and PHP-independent (token-level checks): one job.
@@ -58,7 +66,7 @@ jobs:
         name: Set up PHP
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.4'
+          php-version: '8.5'
           ini-file: 'development'
           ini-values: disable_functions=""
           extensions: mbstring, pcntl
@@ -90,6 +98,12 @@ jobs:
     #   (each green in three runs in a row). The others are experimental: they
     #   report but never block. Promote a cell (`experimental: false`) once the
     #   known failures noted on its row are fixed and it has a green streak.
+    #   Every blocking cell (and `lint`, `coverage`, both `phpstan` legs) is a
+    #   required check of `main` by its job name: a change to `main`'s own
+    #   blocking matrix updates branch protection in the same work, whereas a
+    #   `dev`-only MINOR matrix transition keeps `main` aligned with its
+    #   shipped release until Step 4 of the MINOR release cutover (otherwise
+    #   pull requests into `main` wait forever on a check that never reports).
     continue-on-error: ${{ matrix.experimental }}
 
     strategy:
@@ -108,13 +122,15 @@ jobs:
           # - almalinux-9
           - docker-image
           # - macos-15
-        php: ['8.4', '8.5']
-        # ! ./Dockerfile does not build on PHP 8.5 (`docker-php-ext-install
-        #   opcache` exits 2: OPcache is built into 8.5), and the published
-        #   image ships 8.4 only. Add the cell back with that Dockerfile fix.
+        php: ['8.5', '8.6']
+        # ! ./Dockerfile pins PHP 8.5 (`ARG PHP_IMAGE=php:8.5-cli-bookworm`):
+        #   no published Bootgly image ships PHP 8.6 yet.
         exclude:
           - os: docker-image
-            php: '8.5'
+            php: '8.6'
+          # ! Keep excluded if alpine-3.24 is unpaused before Alpine ships php86:
+          # - os: alpine-3.24
+          #   php: '8.6'
         include:
           # # Runner cells (coverage: the Xdebug state; preflight asserts it)
           # ! 1200s on every cell since 2026-11-30: full runs reached 850-921s
@@ -133,7 +149,7 @@ jobs:
           #   600s (504s green, 506s at 9b2b958f) — too close to tell a stall
           #   (1200s since 2026-11-30, above).
           - os: ubuntu-24.04
-            php: '8.4'
+            php: '8.5'
             coverage: xdebug
             budget: 1200
             experimental: false
@@ -166,7 +182,7 @@ jobs:
           #   experimental: true
           # # Container cells (image: the cell's base; mirrors avoid Docker Hub's anonymous pull limit)
           # ! docker-init is PID 1: the suite takes its non-systemd branches.
-          - os: debian-13            # glibc · deb · 8.4 native, 8.5 deb.sury.org
+          - os: debian-13            # glibc · deb · 8.5 and 8.6 deb.sury.org
             kind: container
             runner: ubuntu-24.04
             image: public.ecr.aws/docker/library/debian:13
@@ -177,13 +193,13 @@ jobs:
           #   suite and the global wrapper keep to what all of them share.
           #   Still experimental: one green run, and WS_Client 5.6
           #   (pong_coalescing, lock-step under backpressure) has flaked once.
-          # - os: alpine-3.24          # musl · BusyBox · apk · 8.4 and 8.5 native
+          # - os: alpine-3.24          # musl · BusyBox · apk · 8.5 native (no php86 package yet)
           #   kind: container
           #   runner: ubuntu-24.04
           #   image: public.ecr.aws/docker/library/alpine:3.24
           #   budget: 900
           #   experimental: true
-          - os: fedora-44            # glibc · rpm · 8.5 native, 8.4 Remi
+          - os: fedora-44            # glibc · rpm · 8.5 native, 8.6 Remi
             kind: container
             runner: ubuntu-24.04
             image: quay.io/fedora/fedora:44
@@ -201,15 +217,48 @@ jobs:
           #   experimental: true
           # ! The published image's runtime: ./Dockerfile `base` stage. It is
           #   the only cell on GNU readline (the php images build ext-readline
-          #   against it) and on the tracing JIT (its own zz-bootgly.ini). It
-          #   loads no php.ini: PHP's built-in defaults plus the CI drop-in
-          #   (short_open_tag On, variables_order EGPCS).
+          #   against it) and on `opcache.enable_cli=1` via `zz-bootgly.ini`.
+          #   Preflight verifies `zz-bootgly.ini` as shipped (tracing JIT),
+          #   then `BOOTGLY_CI_JIT=0` runs the blocking sweep with
+          #   `-d opcache.jit=disable` until PHP 8.5's tracing-JIT SIGSEGV (`PHP-7`)
+          #   is fixed upstream; `docker-image-jit` below tracks tracing JIT
+          #   non-blockingly on the exact same image.
           - os: docker-image
             kind: container
             runner: ubuntu-24.04
             image: bootgly-matrix-base
             budget: 1200
+            jit: '0'
             experimental: false
+          # ! Non-blocking tracing-JIT canary over the exact shipped image:
+          #   exercises `zz-bootgly.ini`'s tracing JIT + `TSUITE-16` subprocess
+          #   isolation so upstream PHP 8.5 fixes for `PHP-7` stay observable.
+          - os: docker-image-jit
+            php: '8.5'
+            kind: container
+            runner: ubuntu-24.04
+            image: bootgly-matrix-base
+            budget: 1200
+            jit: '1'
+            experimental: true
+          # # PHP 8.6 cells: experimental until the three open PHP 8.6 test
+          #   failures (EV-7 35/24, TEST-84 81/6, TEST-92 54/13) are fixed and
+          #   each cell achieves the 3-run green streak required above.
+          - os: ubuntu-24.04
+            php: '8.6'
+            experimental: true
+          - os: ubuntu-24.04-arm
+            php: '8.6'
+            experimental: true
+          - os: ubuntu-26.04
+            php: '8.6'
+            experimental: true
+          - os: debian-13
+            php: '8.6'
+            experimental: true
+          - os: fedora-44
+            php: '8.6'
+            experimental: true
 
     steps:
       -
@@ -250,6 +299,29 @@ jobs:
           done
           echo "::error::cannot start Redis from any registry"
           exit 1
+
+      # # Suite timing ledger cache (LPT scheduling hints for --parallel)
+      # ! Trusted refs read-write; internal PRs restore read-only; fork PRs bypass.
+      -
+        name: Cache suite durations
+        if: github.event_name != 'pull_request'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
+          key: durations-v1-${{ matrix.os }}-${{ matrix.php }}-${{ hashFiles('tests/autoboot.php') }}
+          restore-keys: |
+            durations-v1-${{ matrix.os }}-${{ matrix.php }}-
+            durations-v1-
+      -
+        name: Restore suite durations (internal PR)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
+          key: durations-v1-${{ matrix.os }}-${{ matrix.php }}-${{ hashFiles('tests/autoboot.php') }}
+          restore-keys: |
+            durations-v1-${{ matrix.os }}-${{ matrix.php }}-
+            durations-v1-
 
       # # Runner cells
       -
@@ -306,13 +378,56 @@ jobs:
           BOOTGLY_TEST_TRACE: 1
           BOOTGLY_CI_BUDGET: ${{ matrix.budget }}
           BOOTGLY_CI_PHP: ${{ matrix.php }}
+          BOOTGLY_CI_JIT: ${{ matrix.jit || '' }}
+          BOOTGLY_REQUIRE_IO_POLL: ${{ matrix.php != '8.5' && '1' || '0' }}
           BOOTGLY_CI_XDEBUG: ${{ matrix.coverage == 'xdebug' && '1' || '0' }}
           BOOTGLY_CI_APCU: ${{ runner.os == 'Linux' && '1' || '0' }}
+          BOOTGLY_CI_PARALLEL: ${{ runner.os == 'Linux' && '4' || '2' }}
+          BOOTGLY_CI_DURATIONS_TOP: 15
+          BOOTGLY_CI_DURATIONS_IN: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
+          BOOTGLY_CI_DURATIONS_OUT: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
           REDIS_HOST: ${{ runner.os == 'Linux' && '127.0.0.1' || '' }}
           REDIS_PORT: ${{ runner.os == 'Linux' && '6379' || '' }}
-        run: bash .github/scripts/test.sh
+        run: |
+          mkdir -p "$RUNNER_TEMP/bootgly-durations"
+          bash .github/scripts/test.sh
 
       # # Container cells
+      -
+        # ! Key each cached cell image by runner uid/gid (baked into the image),
+        #   base image reference hash, and ISO week (`%G-W%V`) so weekly updates
+        #   rotate cleanly. The weekly `schedule` run bypasses the cache on
+        #   purpose to catch upstream distro drift; untrusted fork PRs bypass it
+        #   completely so a fork cannot poison `docker load` or churn quota.
+        name: Resolve cell image cache key
+        id: cell_cache_key
+        if: matrix.kind == 'container' && github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        env:
+          CELL_OS: ${{ matrix.os }}
+          CELL_BASE: ${{ matrix.image }}
+        run: |
+          echo "distro=${CELL_OS%-jit}" >> "$GITHUB_OUTPUT"
+          echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+          echo "ug=$(id -u)-$(id -g)" >> "$GITHUB_OUTPUT"
+          echo "base=$(printf '%s' "$CELL_BASE" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      -
+        name: Cache the cell image
+        id: cell_cache
+        if: matrix.kind == 'container' && github.event_name != 'schedule' && github.event_name != 'pull_request'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/bootgly-matrix-cell.tar.zst
+          key: cell-v1-${{ steps.cell_cache_key.outputs.distro }}-${{ matrix.php }}-${{ steps.cell_cache_key.outputs.base }}-${{ steps.cell_cache_key.outputs.ug }}-${{ steps.cell_cache_key.outputs.week }}-${{ hashFiles('Dockerfile', '@/__php__/zz-bootgly.ini', '.github/scripts/cell.Dockerfile', '.github/scripts/install.sh') }}
+      -
+        # ! Internal PRs restore cached cell images read-only so PR edits to
+        #   Dockerfiles/install.sh never write ~1 GB archives into the 10 GB quota.
+        name: Restore the cell image (internal PR)
+        id: cell_cache_pr
+        if: matrix.kind == 'container' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/bootgly-matrix-cell.tar.zst
+          key: cell-v1-${{ steps.cell_cache_key.outputs.distro }}-${{ matrix.php }}-${{ steps.cell_cache_key.outputs.base }}-${{ steps.cell_cache_key.outputs.ug }}-${{ steps.cell_cache_key.outputs.week }}-${{ hashFiles('Dockerfile', '@/__php__/zz-bootgly.ini', '.github/scripts/cell.Dockerfile', '.github/scripts/install.sh') }}
       -
         name: Build the cell image
         if: matrix.kind == 'container'
@@ -320,7 +435,20 @@ jobs:
           CELL_OS: ${{ matrix.os }}
           CELL_PHP: ${{ matrix.php }}
           CELL_BASE: ${{ matrix.image }}
+          CELL_CACHE_HIT: ${{ steps.cell_cache.outputs.cache-hit || steps.cell_cache_pr.outputs.cache-hit }}
+          CELL_CACHE_ARCHIVE: ${{ runner.temp }}/bootgly-matrix-cell.tar.zst
+          CELL_CACHE_SAVE: ${{ github.event_name != 'schedule' && github.event_name != 'pull_request' }}
         run: |
+          # ? Reuse the cached cell image when present and valid — skips both
+          #   upstream registry pulls (rate-limit risk) and distro provisioning.
+          if [ "${CELL_CACHE_HIT:-}" = true ] && [ -s "$CELL_CACHE_ARCHIVE" ] && command -v zstd >/dev/null 2>&1; then
+            if zstd -dc "$CELL_CACHE_ARCHIVE" | docker load && docker image inspect bootgly-matrix-cell >/dev/null 2>&1; then
+              echo "Loaded cached cell image: bootgly-matrix-cell"
+              exit 0
+            fi
+            echo "::warning::Cached cell image failed to load; rebuilding from scratch."
+            rm -f "$CELL_CACHE_ARCHIVE"
+          fi
           # ! Public registries throttle the runners' shared addresses (ECR
           #   answered 429 to every cell, for minutes): pull each base with a
           #   growing, jittered pause, falling back to Google's and Docker's
@@ -354,7 +482,8 @@ jobs:
             sleep $(( 30 + RANDOM % 30 ))
             "$@"
           }
-          if [ "$CELL_OS" = docker-image ]; then
+          CELL_DISTRO="${CELL_OS%-jit}"
+          if [ "$CELL_DISTRO" = docker-image ]; then
             # The PHP runtime bootgly/bootgly ships, built as the release does.
             PHP_IMAGE=$(fetch "public.ecr.aws/docker/library/php:${CELL_PHP}-cli-bookworm")
             retry docker build --target base \
@@ -366,11 +495,14 @@ jobs:
           fi
           retry docker build --file .github/scripts/cell.Dockerfile \
             --build-arg BASE=bootgly-matrix-base \
-            --build-arg DISTRO="$CELL_OS" \
+            --build-arg DISTRO="$CELL_DISTRO" \
             --build-arg PHP="$CELL_PHP" \
             --build-arg CI_UID="$(id -u)" \
             --build-arg CI_GID="$(id -g)" \
             --tag bootgly-matrix-cell .github/scripts
+          if [ "$CELL_CACHE_SAVE" = true ] && [ "${CELL_CACHE_HIT:-}" != true ] && command -v zstd >/dev/null 2>&1; then
+            docker save bootgly-matrix-cell | zstd -T0 -3 -q -o "$CELL_CACHE_ARCHIVE" || rm -f "$CELL_CACHE_ARCHIVE"
+          fi
       -
         name: Run Bootgly Test command
         if: matrix.kind == 'container'
@@ -378,6 +510,12 @@ jobs:
           BOOTGLY_TEST_TRACE: 1
           BOOTGLY_CI_BUDGET: ${{ matrix.budget }}
           BOOTGLY_CI_PHP: ${{ matrix.php }}
+          BOOTGLY_CI_JIT: ${{ matrix.jit || '' }}
+          BOOTGLY_REQUIRE_IO_POLL: ${{ matrix.php != '8.5' && '1' || '0' }}
+          BOOTGLY_CI_PARALLEL: 4
+          BOOTGLY_CI_DURATIONS_TOP: 15
+          BOOTGLY_CI_DURATIONS_IN: /run/bootgly-ci/bootgly-durations.json
+          BOOTGLY_CI_DURATIONS_OUT: /run/bootgly-ci/bootgly-durations.json
         # ! --init: docker-init is PID 1 and reaps orphans (TEST-11).
         #   --user: the runner's uid/gid, so the suite runs unprivileged and
         #   owns the bind-mounted checkout. The rest gives the container what
@@ -390,6 +528,7 @@ jobs:
         #   paths here (a Foreground server master that stops exits instead
         #   of returning), the runner cells take the CI ones.
         run: |
+          mkdir -p "$RUNNER_TEMP/bootgly-durations"
           docker run --rm --init --name bootgly-matrix-cell \
             --user "$(id -u):$(id -g)" \
             --sysctl net.ipv6.conf.lo.disable_ipv6=0 \
@@ -397,7 +536,11 @@ jobs:
             --add-host redis.ci:host-gateway \
             --env REDIS_HOST=redis.ci --env REDIS_PORT=6379 \
             --env BOOTGLY_TEST_TRACE --env BOOTGLY_CI_BUDGET --env BOOTGLY_CI_PHP \
+            --env BOOTGLY_CI_JIT --env BOOTGLY_REQUIRE_IO_POLL \
+            --env BOOTGLY_CI_PARALLEL --env BOOTGLY_CI_DURATIONS_TOP \
+            --env BOOTGLY_CI_DURATIONS_IN --env BOOTGLY_CI_DURATIONS_OUT \
             --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            --volume "$RUNNER_TEMP/bootgly-durations:/run/bootgly-ci" \
             --workdir "$GITHUB_WORKSPACE" \
             bootgly-matrix-cell bash .github/scripts/test.sh
       -
@@ -446,7 +589,7 @@ jobs:
   #   release       — the tree gate on the tag; its clover is attached to the
   #                   release as bootgly-<tag>-coverage.clover.xml.
   coverage:
-    name: coverage (pcov, php 8.4)
+    name: coverage (pcov, php 8.5)
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -479,7 +622,7 @@ jobs:
         name: Set up PHP
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.4'
+          php-version: '8.5'
           ini-file: 'development'
           # ! pcov.enabled=1: a PCOV that is loaded but disabled stops the run
           #   (it would measure nothing). The directory is the checkout, so
@@ -488,13 +631,37 @@ jobs:
           extensions: mbstring, pcntl, posix, sockets, readline, session, sqlite3, fileinfo, ctype, iconv, tokenizer, zlib, sysvsem, sysvshm, simplexml, openssl
           coverage: pcov
       -
+        name: Cache suite durations
+        if: github.event_name != 'pull_request'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
+          key: durations-v1-coverage-8.5-${{ hashFiles('tests/autoboot.php') }}
+          restore-keys: |
+            durations-v1-coverage-8.5-
+            durations-v1-
+      -
+        name: Restore suite durations (internal PR)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
+          key: durations-v1-coverage-8.5-${{ hashFiles('tests/autoboot.php') }}
+          restore-keys: |
+            durations-v1-coverage-8.5-
+            durations-v1-
+      -
         name: Run Bootgly Test command under coverage
         env:
           BOOTGLY_TEST_TRACE: 1
           # ! The Xdebug lane takes ~10 minutes; collection adds to it.
           BOOTGLY_CI_BUDGET: 1500
-          BOOTGLY_CI_PHP: '8.4'
+          BOOTGLY_CI_PHP: '8.5'
           BOOTGLY_CI_XDEBUG: 0
+          BOOTGLY_CI_PARALLEL: 4
+          BOOTGLY_CI_DURATIONS_TOP: 15
+          BOOTGLY_CI_DURATIONS_IN: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
+          BOOTGLY_CI_DURATIONS_OUT: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.base_ref }}
           HEAD: ${{ github.head_ref }}
@@ -502,6 +669,7 @@ jobs:
           #   integration branches skip the changed-lines gate
           INTERNAL: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
+          mkdir -p "$RUNNER_TEMP/bootgly-durations"
           set -- --coverage --coverage-driver=pcov --coverage-path=Bootgly/ \
              --coverage-floor="$BOOTGLY_COVERAGE_FLOOR" \
              --coverage-report=clover:"$RUNNER_TEMP/coverage.xml"

@@ -11,14 +11,15 @@
 namespace Bootgly\WPI\Nodes;
 
 
+use const PHP_INT_MAX;
 use function hrtime;
 use function implode;
+use function intdiv;
 use function max;
 use function min;
 use function preg_match;
 use function strpos;
 use function substr;
-use function time;
 use BackedEnum;
 use Closure;
 use InvalidArgumentException;
@@ -94,7 +95,7 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
    protected int $reconnectAttempts = 0;    // 0 = unlimited
    protected int $reconnectDelay = 1;       // base backoff (seconds)
    protected int $reconnectMaxDelay = 30;   // backoff cap (seconds)
-   protected int $reconnectTimeout = 60;    // total wall-clock budget for the whole campaign (0 = unbounded)
+   protected int $reconnectTimeout = 60;    // total monotonic time budget for the whole campaign (0 = unbounded)
    public null|Session $Session = null;
    protected Decoder_ $Decoder;
    protected Decoder_Framing $Framing;
@@ -111,7 +112,7 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
 
    // * Metadata
    protected int $attempt = 0;              // consecutive reconnect attempts (reset on connect)
-   protected int $reconnectStartedAt = 0;   // unix time the current reconnect campaign began (0 = idle)
+   protected int $reconnectStartedAt = 0;   // monotonic nanoseconds when the current reconnect campaign began (0 = idle)
    protected bool $wired = false;
    // # Concurrency (open()/run() — many clients on one shared loop)
    protected static bool $multi = false;    // concurrent mode active (set by open(), cleared by connect()/run())
@@ -266,6 +267,7 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
       $this->headers = $headers;
       $this->subprotocols = $subprotocols;
       $this->attempt = 0;
+      $this->reconnectStartedAt = 0;
       $this->wire();
 
       // @ Install the SIGALRM handler so the liveness supervisor + reconnect
@@ -324,6 +326,7 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
       $this->headers = $headers;
       $this->subprotocols = $subprotocols;
       $this->attempt = 0;
+      $this->reconnectStartedAt = 0;
       $this->wire();
 
       // @ Install the SIGALRM handler for the per-session liveness supervisors.
@@ -410,12 +413,12 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
     */
    protected function retry (): void
    {
-      // ! Stamp the campaign start on its first attempt, so the wall-clock budget
+      // ! Stamp the campaign start on its first attempt, so the monotonic budget
       //   below measures the whole reconnect campaign (not a single backoff).
       //   $attempt is reset to 0 on every successful (re)connection, so each new
       //   campaign re-stamps here.
       if ($this->attempt === 0) {
-         $this->reconnectStartedAt = time();
+         $this->reconnectStartedAt = (int) hrtime(true);
       }
 
       // ? Budget exhausted (attempt cap) — give up and end the loop.
@@ -424,11 +427,16 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
          return;
       }
 
-      // ? Budget exhausted (wall-clock) — give up even under unlimited attempts, so a
-      //   permanently dead port (connection refused forever) cannot re-dial endlessly.
-      if ($this->reconnectTimeout > 0 && (time() - $this->reconnectStartedAt) >= $this->reconnectTimeout) {
-         $this->Event->destroy();
-         return;
+      // ? Budget exhausted (monotonic campaign timeout) — give up even under unlimited
+      //   attempts, so a permanently dead port (connection refused forever) cannot re-dial endlessly.
+      if ($this->reconnectTimeout > 0) {
+         $budget = $this->reconnectTimeout > intdiv(PHP_INT_MAX, 1_000_000_000)
+            ? PHP_INT_MAX
+            : $this->reconnectTimeout * 1_000_000_000;
+         if (((int) hrtime(true) - $this->reconnectStartedAt) >= $budget) {
+            $this->Event->destroy();
+            return;
+         }
       }
 
       // @ Capped exponential backoff, in whole seconds (>= 1s, the SIGALRM
@@ -654,6 +662,7 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
             if (isSet($result['established'])) {
                $buffer = substr($buffer, $consumed);
                $Client->attempt = 0;   // reset the backoff after a successful (re)connection
+               $Client->reconnectStartedAt = 0;
                $Session->establish();
                continue;
             }

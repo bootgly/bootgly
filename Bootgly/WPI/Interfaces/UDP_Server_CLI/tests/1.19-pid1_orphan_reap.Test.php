@@ -77,6 +77,7 @@ PHP;
       }
 
       $Environment = (array) getenv();
+      unset($Environment['BOOTGLY_STORAGE_DIR']);
       $Environment['UDP_PID1_AUTOBOOT'] = BOOTGLY_ROOT_DIR . 'autoboot.php';
       $Environment['UDP_PID1_PORT'] = (string) $port;
       // ! A new user + PID namespace: the master is PID 1 there, as in a

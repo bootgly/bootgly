@@ -30,6 +30,8 @@ use Throwable;
 use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Events\Repeating;
 use Bootgly\ACI\Events\Timer\Registry;
+use Bootgly\ACI\Events\Timers;
+use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
@@ -183,12 +185,12 @@ final class Routes
 
       // @ The worker reactor's one-shot timers (monotonic + wall), by count
       yield $Router->route('/idle/timers', static function (Request $Request, Response $Response) {
-         $Event = TCP_Server_CLI::$Event;
          $monotonic = 0;
          $wall = 0;
-         if ($Event instanceof Select) {
-            $monotonic = count((array) (new ReflectionProperty(Select::class, 'MonotonicTimers'))->getValue($Event));
-            $wall = count((array) (new ReflectionProperty(Select::class, 'Timers'))->getValue($Event));
+         $Timers = self::reflect();
+         if ($Timers !== null) {
+            $monotonic = count((array) (new ReflectionProperty(Timers::class, 'MonotonicTimers'))->getValue($Timers));
+            $wall = count((array) (new ReflectionProperty(Timers::class, 'Timers'))->getValue($Timers));
          }
          $Response->JSON->send(['monotonic' => $monotonic, 'wall' => $wall]);
 
@@ -226,11 +228,15 @@ final class Routes
             }
          }
 
+         $loopRepeaters = null;
+         $Timers = self::reflect();
+         if ($Timers !== null) {
+            $loopRepeaters = count((array) (new ReflectionProperty(Timers::class, 'Repeaters'))->getValue($Timers));
+         }
+
          $Response->JSON->send([
             'static' => count(Registry::snapshot()),
-            'loop' => $Loop instanceof Select
-               ? count((array) (new ReflectionProperty(Select::class, 'Repeaters'))->getValue($Loop))
-               : null,
+            'loop' => $loopRepeaters,
             'repeating' => $Loop instanceof Repeating,
             'connections' => count(Connections::$Connections),
             'timers' => $timers,
@@ -257,6 +263,28 @@ final class Routes
       yield $Router->route('/*', static function (Request $Request, Response $Response) {
          return $Response(code: 404, body: 'Not Found');
       });
+   }
+
+   /**
+    * Reflect the timer engine the worker reactor composes — `Poll` and
+    * `Select` both keep one private `Timers`, read through the declaring
+    * class since a subclass cannot reflect its private properties.
+    */
+   private static function reflect (): null|Timers
+   {
+      $Event = TCP_Server_CLI::$Event;
+      $Class = match (true) {
+         $Event instanceof Poll => Poll::class,
+         $Event instanceof Select => Select::class,
+         default => null
+      };
+      if ($Class === null) {
+         return null;
+      }
+
+      $Timers = (new ReflectionProperty($Class, 'Timers'))->getValue($Event);
+
+      return $Timers instanceof Timers ? $Timers : null;
    }
 
    /**

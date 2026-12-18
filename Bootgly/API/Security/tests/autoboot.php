@@ -96,5 +96,7 @@ return new Suite(
       '1.65-authorization_rbac_lifetime_floor',
       // # 1.4.8: a shared JWKS cache that throws counts as a miss, never a verdict
       '1.66-jwt_remote_cache_outage',
+      // # 1.5.0: default JWT\Vault isolates directory, prefix, secret and records per project
+      '1.67-jwt_vault_project_isolation',
    ]
 );

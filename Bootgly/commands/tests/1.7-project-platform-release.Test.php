@@ -48,7 +48,7 @@ return new Test(
 
       // ! Pinned identity: the fixtures must not depend on the machine's git
       //   config, and a signing key would make the fixture commits interactive
-      $G = '-c user.name=Bootgly -c user.email=tests@bootgly.local -c commit.gpgsign=false';
+      $G = '-c user.name=Bootgly -c user.email=tests@bootgly.local -c commit.gpgsign=false -c tag.gpgsign=false';
 
       $erase = function (string $target) use (&$erase): void {
          if (is_link($target) === true || is_file($target) === true) {
@@ -106,7 +106,7 @@ return new Test(
             $branch = exec("git -C {$s} rev-parse --abbrev-ref HEAD");
             exec("git -C {$s} checkout --quiet -b side {$shas[3]}");
             exec("git -C {$s} {$G} commit --quiet --allow-empty -m side");
-            exec("git -C {$s} tag " . escapeshellarg($side));
+            exec("git -C {$s} {$G} tag " . escapeshellarg($side));
             exec("git -C {$s} checkout --quiet " . escapeshellarg($branch));
          }
 
@@ -226,10 +226,11 @@ return new Test(
          //   The correction may only ever walk BACKWARDS: pulling a platform
          //   the kit was never built against is worse than an old pin.
          $working = $build('side', ['v1.0.0-beta.3' => 5], 'v9.9.9');
+         $unreachable = exec('git -C ' . escapeshellarg("{$working}Sub") . " rev-parse --verify 'refs/tags/v9.9.9^{commit}' 2>/dev/null");
 
          yield assert(
-            assertion: $Align->invoke($Command, $working, 'Sub') === 'v1.0.0-beta.3',
-            description: 'a higher tag off the pin\'s history is not selected'
+            assertion: $unreachable !== '' && $Align->invoke($Command, $working, 'Sub') === 'v1.0.0-beta.3',
+            description: 'a higher tag off the pin\'s history is present and not selected'
          );
 
          // # Already on a release: silent no-op, and the kit stays clean

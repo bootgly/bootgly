@@ -11,6 +11,7 @@
 namespace Bootgly\WPI;
 
 
+use RuntimeException;
 use SensitiveParameter;
 
 use Bootgly\ACI\Queues\Config;
@@ -49,6 +50,8 @@ class Queues
     * @param class-string<Handler> $Handler Handler that will process the job.
     * @param array<string,mixed> $payload Serializable payload for the handler.
     * @param string $queue Target queue name.
+    *
+    * @throws RuntimeException When the backing queue driver fails to enqueue the job.
     */
    public static function dispatch (string $Handler, array $payload = [], string $queue = 'default'): Job
    {

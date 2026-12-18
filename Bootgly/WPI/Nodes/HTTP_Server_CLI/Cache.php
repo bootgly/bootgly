@@ -96,8 +96,8 @@ class Cache
     *
     * Public: the encoder's hot path reads `Cache::$entries !== []` directly
     * (a method frame there would tax every request of every server). Treat as
-    * read-only — mutate only through store()/flush(). (PHP 8.4 does not allow
-    * asymmetric visibility on static properties.)
+    * read-only — mutate only through store()/flush(). (Kept publicly writable
+    * until 2.0 for 1.x SemVer compatibility.)
     *
     * @var array<array-key,array{0:string,1:int,2:int,3:int}>
     */
@@ -167,9 +167,11 @@ class Cache
     *
     * Every component is length-framed rather than delimiter-separated: HTTP
     * request targets and field values can contain delimiter-like bytes, so
-    * concatenation would permit distinct requests to collide. Exact authority
-    * is part of the primary key because application routing and generated
-    * links can depend on it. Raw TrustedProxy inputs are also framed: that
+    * concatenation would permit distinct requests to collide. Transport scheme
+    * (`$Request->scheme`) and exact authority are part of the primary key
+    * because a multi-listener worker may serve HTTP and HTTPS simultaneously
+    * and application routing/generated links can depend on both. Raw
+    * TrustedProxy inputs are also framed: that
     * middleware can change application address/scheme after cache lookup, so
     * a forwarded request must never read an entry primed without those fields.
     * That covers the built-in forwarding fields and every configured one
@@ -196,7 +198,8 @@ class Cache
          ? $headers['x-real-ip']
          : null;
 
-      $key = '5'
+      $key = '6'
+         . self::frame($Request->scheme)
          . self::frame($Request->method)
          . self::frame($Request->host)
          . self::frame($Request->URI)
@@ -564,8 +567,8 @@ class Cache
       $wireSize = strlen($wire);
 
       // ! Reconcile before every mutation. Cache misses/stores are outside the
-      //   hit hot path, and this preserves exact accounting even though PHP 8.4
-      //   requires the encoder-visible static entries map to remain mutable.
+      //   hit hot path, and this preserves exact accounting while the
+      //   encoder-visible static entries map remains publicly mutable until 2.0.
       self::synchronize();
 
       // ?

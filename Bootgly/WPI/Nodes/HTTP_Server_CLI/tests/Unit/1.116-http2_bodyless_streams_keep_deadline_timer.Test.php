@@ -9,6 +9,7 @@
  */
 
 
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
@@ -19,6 +20,7 @@ use Bootgly\API\Workables\Server\Middlewares;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
+use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Modules\HTTP2\Frame;
 use Bootgly\WPI\Modules\HTTP2\HPACK;
@@ -71,6 +73,7 @@ return new Test(
       $OldMiddlewares = isSet(SAPI::$Middlewares) ? SAPI::$Middlewares : null;
       $OldEnvironment = SAPI::$Environment;
       $OldCatcher = Catcher::$Environment;
+      $OldProtocols = HTTP_Server_CLI::$protocols;
       $oldHTTP2 = HTTP_Server_CLI::$enableHTTP2;
       $oldWallTime = Decoder_HTTP2::$maxRequestWallTime;
       $oldAllowedHosts = Request::$allowedHosts;
@@ -80,10 +83,12 @@ return new Test(
       //   what it takes instead of asserting an absolute
       $entered = TCP_Server_CLI::$pendingBytes;
 
-      // ! The decoder's timer and the timers the loop holds
+      // ! The decoder's timer and the timers the loop holds, in its one
+      //   `Timers` engine
       $Timer = new ReflectionProperty(Decoder_HTTP2::class, 'timer');
       $TimerDeadline = new ReflectionProperty(Decoder_HTTP2::class, 'timerDeadline');
-      $Monotonic = new ReflectionProperty(Select::class, 'MonotonicTimers');
+      $Store = new ReflectionProperty(Select::class, 'Timers');
+      $Monotonic = new ReflectionProperty(Timers::class, 'MonotonicTimers');
 
       $Sockets = [];
       $Connection = null;
@@ -95,7 +100,11 @@ return new Test(
          TCP_Server_CLI::$Decoder = new Decoder_;
          TCP_Server_CLI::$Encoder = new Encoder_Testing;
          $Select = new ReflectionClass(Select::class)->newInstanceWithoutConstructor();
+         // ! A reactor with no loop: only the timer engine its constructor
+         //   composes
+         $Store->setValue($Select, new Timers);
          TCP_Server_CLI::$Event = $Select;
+         HTTP_Server_CLI::$protocols = Protocols::Auto;
          HTTP_Server_CLI::$enableHTTP2 = true;
          HTTP_Server_CLI::$Response = new Response;
          HTTP_Server_CLI::$Router = new Router;
@@ -180,9 +189,9 @@ return new Test(
          $Body = static fn (int $stream): string => Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $stream, 'hello');
          // ! The decoder's timer, its deadline, the loop's monotonic timers
          //   (id => deadline) and the streams still open
-         $State = static function (Decoder_HTTP2 $Decoder) use ($Timer, $TimerDeadline, $Monotonic, $Select): array {
+         $State = static function (Decoder_HTTP2 $Decoder) use ($Timer, $TimerDeadline, $Store, $Monotonic, $Select): array {
             $armed = [];
-            foreach ($Monotonic->getValue($Select) as $id => $Entry) {
+            foreach ($Monotonic->getValue($Store->getValue($Select)) as $id => $Entry) {
                $armed[$id] = $Entry['deadline'];
             }
 
@@ -334,6 +343,7 @@ return new Test(
          }
          Request::$allowedHosts = $oldAllowedHosts;
          Decoder_HTTP2::$maxRequestWallTime = $oldWallTime;
+         HTTP_Server_CLI::$protocols = $OldProtocols;
          HTTP_Server_CLI::$enableHTTP2 = $oldHTTP2;
          Catcher::$Environment = $OldCatcher;
          SAPI::$Environment = $OldEnvironment;

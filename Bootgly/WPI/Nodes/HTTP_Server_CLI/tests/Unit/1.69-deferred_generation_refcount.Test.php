@@ -31,6 +31,7 @@ use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCPPackages;
+use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Modules\HTTP2\Frame;
 use Bootgly\WPI\Modules\HTTP2\HPACK;
@@ -165,6 +166,7 @@ return new Test(
       // # The server statics the HTTP/2 leg drives the real encoder with
       $OldDecoder = TCP_Server_CLI::$Decoder;
       $OldEncoder = TCP_Server_CLI::$Encoder;
+      $OldProtocols = HTTP_Server_CLI::$protocols;
       $oldHTTP2 = HTTP_Server_CLI::$enableHTTP2;
       $OldRequest = isset(HTTP_Server_CLI::$Request) ? HTTP_Server_CLI::$Request : null;
       $OldResponse = isset(HTTP_Server_CLI::$Response) ? HTTP_Server_CLI::$Response : null;
@@ -684,6 +686,7 @@ return new Test(
          [$Connection, $Client] = $Open();
          TCP_Server_CLI::$Decoder = new Decoder_;
          TCP_Server_CLI::$Encoder = new Encoder_;
+         HTTP_Server_CLI::$protocols = Protocols::Auto;
          HTTP_Server_CLI::$enableHTTP2 = true;
          HTTP_Server_CLI::$Request = new Request;
          HTTP_Server_CLI::$Response = $configure(new Response);
@@ -789,6 +792,7 @@ return new Test(
          // # The HTTP/2 leg's server statics
          TCP_Server_CLI::$Decoder = $OldDecoder;
          TCP_Server_CLI::$Encoder = $OldEncoder;
+         HTTP_Server_CLI::$protocols = $OldProtocols;
          HTTP_Server_CLI::$enableHTTP2 = $oldHTTP2;
          if ($OldRequest !== null) {
             HTTP_Server_CLI::$Request = $OldRequest;

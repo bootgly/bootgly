@@ -41,5 +41,7 @@ return new Suite(
       '5.9-dial_hook',
       // # 1.4.x: a failed TLS write fails the connection at once instead of spinning
       '3.2-dead_tls_write',
+      // # 1.5.0: timed reading() exits on peer EOF, honors float timeouts, rejects non-finite timeouts
+      '3.3-reading_timeout_and_eof',
    ]
 );

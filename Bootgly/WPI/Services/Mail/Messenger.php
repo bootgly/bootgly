@@ -11,6 +11,7 @@
 namespace Bootgly\WPI\Services\Mail;
 
 
+use RuntimeException;
 use SensitiveParameter;
 
 use Bootgly\ACI\Mail;
@@ -68,12 +69,17 @@ class Messenger
     *
     * @param Message $Message Message to deliver (exported into the Job payload).
     * @param string $queue Target queue name.
+    *
+    * @throws RuntimeException When the backing queue driver fails to enqueue the mail job.
     */
    public function dispatch (Message $Message, string $queue = 'mail'): Job
    {
       $Job = new Job(Courier::class, $Message->export());
 
-      Queues::push($Job, $queue);
+      // ?
+      if (Queues::push($Job, $queue) === false) {
+         throw new RuntimeException("Failed to enqueue mail job {$Job->id} onto queue '{$queue}'.");
+      }
 
       // :
       return $Job;

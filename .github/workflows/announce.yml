@@ -24,7 +24,7 @@ name: Announce (social networks)
 #              main, the monthly run and release tags read them. They are
 #              X_CLIENT_ID and X_CLIENT_SECRET, the OAuth 2.0 client
 #              of the X app (scopes tweet.read, tweet.write, users.read,
-#              offline.access); X_REFRESH_TOKEN, its refresh token;
+#              media.write, offline.access); X_REFRESH_TOKEN, its refresh token;
 #              GH_SECRETS_PAT, a fine-grained token of this repository allowed
 #              to write that environment's secrets (Environments: Read and write).
 #              Create the environment with its rules before setting its secrets:
@@ -53,7 +53,7 @@ name: Announce (social networks)
 # with before trading it:
 #   1. verifier=$(openssl rand -hex 32)
 #      challenge=$(printf %s "$verifier" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d =)
-#   2. Open https://x.com/i/oauth2/authorize?response_type=code&client_id=<X_CLIENT_ID>&redirect_uri=<callback>&scope=tweet.read%20tweet.write%20users.read%20offline.access&state=bootgly&code_challenge=<challenge>&code_challenge_method=S256
+#   2. Open https://x.com/i/oauth2/authorize?response_type=code&client_id=<X_CLIENT_ID>&redirect_uri=<callback>&scope=tweet.read%20tweet.write%20users.read%20media.write%20offline.access&state=bootgly&code_challenge=<challenge>&code_challenge_method=S256
 #      (<callback>: a callback URL registered in the app, URL-encoded), approve,
 #      and copy `code` from the address X redirects to.
 #   3. curl -s -u "$X_CLIENT_ID:$X_CLIENT_SECRET" -d grant_type=authorization_code -d code=<code> --data-urlencode redirect_uri=<callback> -d code_verifier="$verifier" https://api.x.com/2/oauth2/token
@@ -66,7 +66,7 @@ name: Announce (social networks)
 # X's token. `rotate` only trades it: a check of the X secrets that posts
 # nothing.
 
-run-name: ${{ (github.event_name == 'schedule' || inputs.rotate) && 'Rotate the X token' || format('Announce {0}', github.event.release.tag_name || inputs.tag) }}
+run-name: ${{ (github.event_name == 'schedule' || inputs.rotate) && 'Rotate the X token' || (inputs.highlight != '' && format('Announce highlight {0}', inputs.highlight)) || format('Announce {0}', github.event.release.tag_name || inputs.tag) }}
 
 on:
   release:
@@ -76,11 +76,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Stable release tag to announce (e.g. v1.3.0); not needed with rotate.'
+        description: 'Stable release tag to announce (e.g. v1.3.0); not needed with rotate or highlight.'
         required: false
         default: ''
       post:
         description: 'Slug of its post on bootgly.com/blog (MINOR/MAJOR only, e.g. whats-new-in-bootgly-1-3).'
+        required: false
+        default: ''
+      highlight:
+        description: 'Slug of a queued social highlight on bootgly.com/social (posts with its PNG card; supports pre-releases).'
         required: false
         default: ''
       network:
@@ -100,9 +104,9 @@ on:
 permissions:
   contents: read
 
-# ! Queued in order: a later run of the same tag never cancels a pending one
+# ! Queued in order: a later run of the same tag or highlight never cancels a pending one
 concurrency:
-  group: announce-${{ github.event.release.tag_name || inputs.tag }}
+  group: announce-${{ github.event.release.tag_name || inputs.tag || inputs.highlight }}
   cancel-in-progress: false
   queue: max
 
@@ -136,7 +140,7 @@ jobs:
       - name: Set up PHP
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
-          php-version: '8.4'
+          php-version: '8.5'
           coverage: none
 
       # ! Every value reaches the script through the environment, never through
@@ -145,6 +149,7 @@ jobs:
         env:
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
           POST: ${{ inputs.post }}
+          HIGHLIGHT: ${{ inputs.highlight }}
           NETWORKS: ${{ matrix.network }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
           GH_TOKEN: ${{ github.token }}
@@ -183,13 +188,14 @@ jobs:
       - name: Set up PHP
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
-          php-version: '8.4'
+          php-version: '8.5'
           coverage: none
 
       - name: Announce
         env:
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
           POST: ${{ inputs.post }}
+          HIGHLIGHT: ${{ inputs.highlight }}
           NETWORKS: x
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
           GH_TOKEN: ${{ github.token }}
@@ -242,7 +248,7 @@ jobs:
       - name: Set up PHP
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
-          php-version: '8.4'
+          php-version: '8.5'
           coverage: none
 
       - name: Rotate

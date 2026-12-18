@@ -3,6 +3,7 @@
 use const Bootgly\WPI;
 
 use Bootgly\ABI\Debugging\Data\Vars;
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Suite\Test\Separator;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI as TCPServer;
@@ -204,7 +205,12 @@ return new Test(
       //   byte accounting, so use a focused registration double and leave
       //   descriptor admission to its dedicated selector regression.
       TCPServer::$Event = new class extends Select {
-         public function __construct () {}
+         public function __construct ()
+         {
+            // ! Only the timer engine of Select::__construct(): defer() and
+            //   cancel() stay the real ones
+            new ReflectionProperty(Select::class, 'Timers')->setValue($this, new Timers);
+         }
 
          public function add ($Socket, int $flag, mixed $payload): bool
          {

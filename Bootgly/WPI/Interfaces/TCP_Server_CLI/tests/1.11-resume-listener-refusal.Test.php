@@ -30,8 +30,10 @@ use function stream_socket_pair;
 use function stream_socket_server;
 use ReflectionProperty;
 use RuntimeException;
+use SplMinHeap;
 
 use Bootgly\ABI\Debugging\Data\Vars;
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Logs\Data\Levels;
 use Bootgly\ACI\Logs\Data\Record;
@@ -80,15 +82,20 @@ return new Test(
       $debug = Vars::$debug;
       $print = Vars::$print;
       $exit = Vars::$exit;
-      // ! Reflection over the worker's state and the selector's tables
+      // ! Reflection over the worker's state, the selector's tables and the
+      //   timer engine the selector composes (its one-shot maps and wall heap)
       $MasterProperty = new ReflectionProperty(Process::class, 'master');
       $StatusProperty = new ReflectionProperty(TCPServer::class, 'Status');
       $SocketProperty = new ReflectionProperty(TCPServer::class, 'Socket');
       $RetryProperty = new ReflectionProperty(TCPServer::class, 'retry');
       $ReadsProperty = new ReflectionProperty(Select::class, 'reads');
       $ConnectingProperty = new ReflectionProperty(Select::class, 'connecting');
-      $TimersProperty = new ReflectionProperty(Select::class, 'Timers');
-      $MonotonicTimersProperty = new ReflectionProperty(Select::class, 'MonotonicTimers');
+      $StoreProperty = new ReflectionProperty(Select::class, 'Timers');
+      $TimersProperty = new ReflectionProperty(Timers::class, 'Timers');
+      $WallScheduleProperty = new ReflectionProperty(Timers::class, 'WallSchedule');
+      $StaleWallProperty = new ReflectionProperty(Timers::class, 'staleWall');
+      $MonotonicTimersProperty = new ReflectionProperty(Timers::class, 'MonotonicTimers');
+      $store = static fn (Select $Selector): Timers => $StoreProperty->getValue($Selector);
 
       $Server = null;
       $Process = null;
@@ -127,13 +134,20 @@ return new Test(
          $listener = (int) $Listener;
 
          // ! Fast-forward: every pending timer falls due now; a stop timer
-         //   queued after them ends the loop within that same tick
-         $fire = static function (Select $Selector) use ($TimersProperty): void {
-            $Timers = $TimersProperty->getValue($Selector);
+         //   queued after them ends the loop within that same tick. The engine
+         //   fires wall-clock timers from its `[deadline, ID]` heap, so the heap
+         //   is rebuilt on the new deadlines (live entries only, as its compaction does)
+         $fire = static function (Select $Selector) use ($store, $TimersProperty, $WallScheduleProperty, $StaleWallProperty): void {
+            $Store = $store($Selector);
+            $Timers = $TimersProperty->getValue($Store);
+            $Schedule = new SplMinHeap;
             foreach ($Timers as $ID => $Timer) {
                $Timers[$ID]['deadline'] = 0.0;
+               $Schedule->insert([0.0, $ID]);
             }
-            $TimersProperty->setValue($Selector, $Timers);
+            $TimersProperty->setValue($Store, $Timers);
+            $WallScheduleProperty->setValue($Store, $Schedule);
+            $StaleWallProperty->setValue($Store, 0);
 
             $Selector->loop = true;
             $Selector->defer(0.0, static function () use ($Selector): void {
@@ -150,7 +164,7 @@ return new Test(
          $resumed = $Server->resume();
          $reads = $ReadsProperty->getValue($Selector);
          $connecting = $ConnectingProperty->getValue($Selector);
-         $Timers = $TimersProperty->getValue($Selector);
+         $Timers = $TimersProperty->getValue($store($Selector));
 
          yield assert(
             assertion: $Process->level === 'child'
@@ -184,7 +198,7 @@ return new Test(
          $resumed = $Server->resume();
          $after = microtime(true);
          $reads = $ReadsProperty->getValue($Selector);
-         $Timers = $TimersProperty->getValue($Selector);
+         $Timers = $TimersProperty->getValue($store($Selector));
          $retry = array_key_first($Timers);
          $deadline = $Timers[$retry]['deadline'] ?? 0.0;
 
@@ -208,7 +222,7 @@ return new Test(
          $fire($Selector);
          $after = microtime(true);
          $reads = $ReadsProperty->getValue($Selector);
-         $Timers = $TimersProperty->getValue($Selector);
+         $Timers = $TimersProperty->getValue($store($Selector));
          $rearmed = array_key_first($Timers);
          $deadline = $Timers[$rearmed]['deadline'] ?? 0.0;
 
@@ -228,7 +242,7 @@ return new Test(
          $fire($Selector);
          $reads = $ReadsProperty->getValue($Selector);
          $connecting = $ConnectingProperty->getValue($Selector);
-         $Timers = $TimersProperty->getValue($Selector);
+         $Timers = $TimersProperty->getValue($store($Selector));
 
          yield assert(
             assertion: $Server->Status === Status::Running
@@ -245,12 +259,12 @@ return new Test(
          $paused = $Server->pause();
          $waited = $Selector->add($Pair[1], Select::EVENT_READ, null);
          $resumed = $Server->resume();
-         $deferred = count($TimersProperty->getValue($Selector));
+         $deferred = count($TimersProperty->getValue($store($Selector)));
          $StatusProperty->setValue($Server, Status::Stopping);
          $Selector->del($Pair[1], Select::EVENT_READ);
          $fire($Selector);
          $reads = $ReadsProperty->getValue($Selector);
-         $Timers = $TimersProperty->getValue($Selector);
+         $Timers = $TimersProperty->getValue($store($Selector));
 
          yield assert(
             assertion: $paused === true && $waited === true
@@ -271,14 +285,14 @@ return new Test(
          $waited = $Selector->add($Pair[1], Select::EVENT_READ, null);
          $resumed = $Server->resume();
          $armed = $RetryProperty->getValue($Server);
-         $Timers = $TimersProperty->getValue($Selector);
+         $Timers = $TimersProperty->getValue($store($Selector));
          $deferred = is_int($armed) && isset($Timers[$armed]) && count($Timers) === 1;
          $deadline = is_int($armed) ? ($Timers[$armed]['deadline'] ?? 0.0) : 0.0;
 
          $repaused = $Server->pause();
          $retry = $RetryProperty->getValue($Server);
-         $Timers = $TimersProperty->getValue($Selector);
-         $Monotonic = $MonotonicTimersProperty->getValue($Selector);
+         $Timers = $TimersProperty->getValue($store($Selector));
+         $Monotonic = $MonotonicTimersProperty->getValue($store($Selector));
 
          yield assert(
             assertion: $registered === true && $paused === true && $waited === true
@@ -303,7 +317,7 @@ return new Test(
          $Selector->loop();
          $ran = microtime(true);
          $reads = $ReadsProperty->getValue($Selector);
-         $Timers = $TimersProperty->getValue($Selector);
+         $Timers = $TimersProperty->getValue($store($Selector));
 
          yield assert(
             assertion: $deadline > 0.0 && $ran >= $deadline
@@ -323,8 +337,8 @@ return new Test(
          $chained = $RetryProperty->getValue($Server);
          $second = $Server->resume();
          $retry = $RetryProperty->getValue($Server);
-         $Timers = $TimersProperty->getValue($Selector);
-         $Monotonic = $MonotonicTimersProperty->getValue($Selector);
+         $Timers = $TimersProperty->getValue($store($Selector));
+         $Monotonic = $MonotonicTimersProperty->getValue($store($Selector));
          $reads = $ReadsProperty->getValue($Selector);
 
          yield assert(
@@ -343,7 +357,7 @@ return new Test(
          // # G) The single chain fires into a table still full: it alone re-arms
          $fire($Selector);
          $reads = $ReadsProperty->getValue($Selector);
-         $Timers = $TimersProperty->getValue($Selector);
+         $Timers = $TimersProperty->getValue($store($Selector));
          $rearmed = array_key_first($Timers);
 
          yield assert(
@@ -361,7 +375,7 @@ return new Test(
          $fire($Selector);
          $reads = $ReadsProperty->getValue($Selector);
          $connecting = $ConnectingProperty->getValue($Selector);
-         $Timers = $TimersProperty->getValue($Selector);
+         $Timers = $TimersProperty->getValue($store($Selector));
 
          yield assert(
             assertion: $Server->Status === Status::Running
@@ -380,15 +394,15 @@ return new Test(
          $waited = $Selector->add($Pair[1], Select::EVENT_READ, null);
          $refused = $Server->resume();
          $armed = $RetryProperty->getValue($Server);
-         $Timers = $TimersProperty->getValue($Selector);
+         $Timers = $TimersProperty->getValue($store($Selector));
          $deferred = is_int($armed) && array_keys($Timers) === [$armed];
          $Selector->del($Pair[1], Select::EVENT_READ);
          $resumed = $Server->resume();
          $retry = $RetryProperty->getValue($Server);
          $reads = $ReadsProperty->getValue($Selector);
          $connecting = $ConnectingProperty->getValue($Selector);
-         $Timers = $TimersProperty->getValue($Selector);
-         $Monotonic = $MonotonicTimersProperty->getValue($Selector);
+         $Timers = $TimersProperty->getValue($store($Selector));
+         $Monotonic = $MonotonicTimersProperty->getValue($store($Selector));
 
          yield assert(
             assertion: $paused === true && $waited === true
@@ -407,7 +421,7 @@ return new Test(
          // # H) The next pause() is a real one: it deregisters the listener and sets Paused
          $repaused = $Server->pause();
          $reads = $ReadsProperty->getValue($Selector);
-         $Timers = $TimersProperty->getValue($Selector);
+         $Timers = $TimersProperty->getValue($store($Selector));
 
          yield assert(
             assertion: $repaused === true
@@ -424,7 +438,7 @@ return new Test(
          // # H) The reactor ticks with room in the table: nothing brings the listener back
          $fire($Selector);
          $reads = $ReadsProperty->getValue($Selector);
-         $Timers = $TimersProperty->getValue($Selector);
+         $Timers = $TimersProperty->getValue($store($Selector));
 
          yield assert(
             assertion: $Server->Status === Status::Paused

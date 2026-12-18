@@ -149,6 +149,7 @@ return new Test(
 
       // @ Every frame that receives the request marks it (attributes are not inherited — each frame is pinned)
       $Marks = [
+         [Handshake::class, 'admit', 'fields'],
          [Handshake::class, 'authenticate', 'fields'],
          [Handshake::class, 'permit', 'fields'],
          [Decoder_::class, 'decode', 'buffer'],
@@ -163,7 +164,7 @@ return new Test(
       $missed = implode(', ', $unmarked);
       yield assert(
          assertion: $unmarked === [],
-         description: "Handshake::authenticate(), Handshake::permit() and Decoder_->decode() mark the request #[SensitiveParameter] (unmarked: [{$missed}])"
+         description: "Handshake::admit(), Handshake::authenticate(), Handshake::permit() and Decoder_->decode() mark the request #[SensitiveParameter] (unmarked: [{$missed}])"
       );
 
       // ! Traces with arguments, at full length — the development and CI setting
@@ -173,6 +174,7 @@ return new Test(
       $lengthening = ini_set('zend.exception_string_param_max_len', '1000000');
       // ! The handshake policy and the transport knobs this case changes
       $OldGuards = Handshake::$Guards;
+      $oldOrigins = Handshake::$origins;
       $OldPredicate = Handshake::$predicate;
       $OldFallback = Handshake::$fallback;
       $oldIdle = TCP_Server_CLI::$connectionIdleTimeout;
@@ -238,6 +240,7 @@ return new Test(
          TCP_Server_CLI::$connectionIdleTimeout = 0;
          TCP_Server_CLI::$context = [];
          Handshake::$fallback = null;
+         Handshake::$origins = [];
          $Paths = [
             'guard' => [[$Guard], null, 'authenticate'],
             'predicate' => [[], $Predicate, 'permit']
@@ -270,6 +273,7 @@ return new Test(
       }
       finally {
          Handshake::$Guards = $OldGuards;
+         Handshake::$origins = $oldOrigins;
          Handshake::$predicate = $OldPredicate;
          Handshake::$fallback = $OldFallback;
          TCP_Server_CLI::$connectionIdleTimeout = $oldIdle;

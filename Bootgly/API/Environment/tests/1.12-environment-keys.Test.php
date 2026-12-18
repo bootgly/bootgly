@@ -79,6 +79,7 @@ return new Test(
       $results['put NUL'] = [$Call(fn () => $Environment::put("M7_KEEP\0X", 'v')), getenv('M7_KEEP'), getenv('APP_M7_KEEP')];
       $Keep();
       $results['del NUL'] = [$Call(fn () => $Environment::del("M7_KEEP\0X")), getenv('M7_KEEP'), getenv('APP_M7_KEEP')];
+      $results['get NUL'] = [$Call(fn () => $Environment::get("M7_KEEP\0X")), $Call(fn () => $Environment::get("M7_KEEP\0X", 'fallback'))];
       $results['put NUL value'] = [$Call(fn () => $Environment::put('M7_NUL', "a\0b")), getenv('APP_M7_NUL_V1')];
       // @ ENV-9: the whole composed name is judged — a prefix holding `=` would retarget too
       $Environment::$prefix = 'M7_P=Q';
@@ -159,6 +160,11 @@ return new Test(
       yield assert(
          assertion: $result === false && $plain === 'kept' && $prefixed === 'kept',
          description: 'del() with a NUL in the name returns false and unsets nothing (got ' . json_encode([$result, $plain, $prefixed]) . ')'
+      );
+      [$result, $fallback] = $Pick('get NUL');
+      yield assert(
+         assertion: $result === false && $fallback === 'fallback',
+         description: 'get() with a NUL in the name returns false / default instead of throwing (got ' . json_encode([$result, $fallback]) . ')'
       );
 
       // @ ENV-9: a NUL cuts the value

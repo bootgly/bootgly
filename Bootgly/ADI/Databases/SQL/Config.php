@@ -14,6 +14,7 @@ namespace Bootgly\ADI\Databases\SQL;
 use function array_keys;
 use function in_array;
 use function is_array;
+use function is_bool;
 use function is_int;
 use function is_scalar;
 use function is_string;
@@ -27,6 +28,9 @@ use function trim;
 use InvalidArgumentException;
 use SensitiveParameter;
 
+use Bootgly\ADI\Casters;
+use Bootgly\ADI\Casters\Modes;
+
 
 /**
  * SQL database configuration.
@@ -39,6 +43,12 @@ class Config extends \Bootgly\ADI\Database\Config
    public const string DEFAULT_MIGRATIONS = '_bootgly_migrations';
    public const int DEFAULT_STATEMENTS = 256;
    public const float DEFAULT_ROUTING_STICKY = 5.0;
+   /**
+    * Whether the MySQL schema dialect compiles portable `Types::Timestamp`
+    * columns as `DATETIME` instead of `TIMESTAMP`. Stays `false` until v2.0.0
+    * so existing 1.x migrations keep building the same columns.
+    */
+   public const bool DEFAULT_DATETIME = false;
    /**
     * Session parameter names a startup message carries on its own or refuses:
     * the driver sends `user`/`database` from the connection config, and
@@ -88,6 +98,12 @@ class Config extends \Bootgly\ADI\Database\Config
    /** @var array{sticky:float} Process-wide best-effort seconds to keep reads on primary after any write. */
    public array $routing;
    /**
+    * Compile portable `Types::Timestamp` columns as `DATETIME` instead of
+    * `TIMESTAMP` on MySQL (`Types::Timestamptz` stays `TIMESTAMP`). Validated
+    * at construction and read-only after.
+    */
+   public private(set) bool $datetime;
+   /**
     * Session parameters sent at connection start, name => value — PostgreSQL
     * carries them in the startup message (`search_path`, `TimeZone`,
     * `statement_timeout`, `application_name`, ...). Validated once here and
@@ -128,6 +144,7 @@ class Config extends \Bootgly\ADI\Database\Config
       $this->routing = [
          'sticky' => is_scalar($routing['sticky'] ?? null) ? max(0.0, (float) $routing['sticky']) : self::DEFAULT_ROUTING_STICKY,
       ];
+      $this->datetime = $this->parse($config['datetime'] ?? null);
       $this->parameters = $this->admit($config['parameters'] ?? null);
 
       $this->complete($config['replicas'] ?? []);
@@ -437,5 +454,35 @@ class Config extends \Bootgly\ADI\Database\Config
 
       // :
       return $admitted;
+   }
+
+   /**
+    * Parse one boolean SQL option: absent (`null`) takes `DEFAULT_DATETIME`;
+    * a boolean, `0`/`1` or a boolean word (`Casters::Boolean`, strict) is
+    * accepted; anything else is refused at construction so a misconfigured
+    * flag never resolves to on or off in silence.
+    *
+    * @throws InvalidArgumentException when the value is neither boolean nor absent
+    */
+   private function parse (#[SensitiveParameter] mixed $value): bool
+   {
+      // ?:
+      if ($value === null) {
+         return self::DEFAULT_DATETIME;
+      }
+      if (is_bool($value)) {
+         return $value;
+      }
+
+      try {
+         /** @var bool $parsed */
+         $parsed = Casters::Boolean->cast($value, Modes::Strict);
+      }
+      catch (InvalidArgumentException) {
+         throw new InvalidArgumentException('Database `datetime` must be a boolean.');
+      }
+
+      // :
+      return $parsed;
    }
 }

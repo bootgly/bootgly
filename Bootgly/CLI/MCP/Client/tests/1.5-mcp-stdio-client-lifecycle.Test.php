@@ -50,6 +50,7 @@ use Throwable;
 
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\API\RPC\MCP_Client;
+use Bootgly\API\RPC\MCP_Client\Exchange;
 use Bootgly\API\RPC\MCP_Client\Failure;
 use Bootgly\API\RPC\MCP_Client\Failure\Kinds;
 use Bootgly\CLI\MCP\Client;
@@ -128,6 +129,229 @@ return new Test(
       yield assert(
          assertion: $alive($pid) === false && $elapsed < 4 * Client::GRACE + 1,
          description: "a child that ignores the end of stdin is killed ({$elapsed}s)"
+      );
+
+      // @ Stdin EPIPE vs process exit (pipe-buffer-size independent):
+      //   (1) Immediate exit before write completes;
+      //   (2) Handshake confirms PHP booted & closed STDIN, then 2nd send hits
+      //       EPIPE deterministically on every POSIX kernel regardless of pipe size
+      //       (dying child, dying child emitting stdout noise before exit, and
+      //       still-alive child closing only stdin with tight Exchange deadline).
+      $Probe = new Client(['/bin/sh', '-c', 'exit 127'], timeout: 5);
+      $Error = null;
+      try {
+         $Probe->send(new Exchange(message: '{"jsonrpc":"2.0","id":1,"method":"ping"}', id: 1, revision: '2025-11-25'));
+      }
+      catch (Throwable $Throwable) {
+         $Error = $Throwable;
+      }
+      finally {
+         $Probe->close();
+      }
+      yield assert(
+         assertion: $Error instanceof Failure
+            && $Error->kind === Kinds::Transport
+            && str_contains($Error->getMessage(), 'the server process exited'),
+         description: "a child that exited immediately fails with 'the server process exited' (got " . json_encode($Error?->getMessage()) . ')'
+      );
+
+      $handshake = 'fgets(STDIN); fclose(STDIN); fwrite(STDOUT, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n"); fflush(STDOUT); ';
+      // ! Exact 65_536-byte reply fills Client::send()'s single fread(65_536) so
+      //   trailing stdout bytes stay unread in the kernel pipe until the 2nd send()
+      $fullHandshake = 'fgets(STDIN); fclose(STDIN); $p = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"p\":\""; $s = "\"}}\n"; fwrite(STDOUT, $p . str_repeat("a", 65536 - strlen($p) - strlen($s)) . $s); ';
+      foreach ([
+         'closed stdin right before exiting' => [
+            [PHP_BINARY, '-r', $handshake . 'usleep(5000); exit(127);'],
+            'the server process exited',
+            null,
+         ],
+         'closed stdin, wrote stdout noise, then exited' => [
+            [PHP_BINARY, '-r', $fullHandshake . 'fwrite(STDOUT, "noise\n"); fflush(STDOUT); usleep(5000); exit(127);'],
+            'the server process exited',
+            null,
+         ],
+         'closed only stdin while staying alive' => [
+            [PHP_BINARY, '-r', $handshake . 'sleep(10);'],
+            'closed its input',
+            null,
+         ],
+         'closed only stdin with a tight 15 ms deadline' => [
+            [PHP_BINARY, '-r', $handshake . 'sleep(10);'],
+            'closed its input',
+            15_000_000,
+         ],
+      ] as $label => [$command, $expected, $budgetNs]) {
+         $Probe = new Client($command, timeout: 5);
+         $Error = null;
+         $elapsedMs = 0;
+         try {
+            $Probe->send(new Exchange(message: '{"jsonrpc":"2.0","id":1,"method":"ping"}', id: 1, revision: '2025-11-25'));
+            $started = (int) hrtime(true);
+            $deadline = $budgetNs !== null ? $started + $budgetNs : null;
+            $Probe->send(new Exchange(message: '{"jsonrpc":"2.0","id":2,"method":"ping"}', id: 2, revision: '2025-11-25', deadline: $deadline));
+         }
+         catch (Throwable $Throwable) {
+            $Error = $Throwable;
+            $elapsedMs = isset($started) ? intdiv((int) hrtime(true) - $started, 1_000_000) : 0;
+         }
+         finally {
+            $Probe->close();
+         }
+         $bounded = $budgetNs === null || $elapsedMs < 45;
+         yield assert(
+            assertion: $Error instanceof Failure
+               && $Error->kind === Kinds::Transport
+               && str_contains($Error->getMessage(), $expected)
+               && $bounded,
+            description: "a child that {$label} fails with '{$expected}' (got " . json_encode([$Error?->getMessage(), $elapsedMs]) . ')'
+         );
+      }
+
+      // @ Reply / id:null refusal left unread in stdout before stdin EPIPE is preserved
+      //   (65_536-byte id:1 reply keeps the refusal in the kernel pipe; child stays alive
+      //   so send(id:2) always hits EPIPE -> confirm(collect: true) -> returns $Refusal)
+      $Probe = new Client([
+         PHP_BINARY,
+         '-r',
+         $fullHandshake . 'fwrite(STDOUT, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Too big\"}}\n"); fflush(STDOUT); sleep(10);',
+      ], timeout: 5);
+      $Refusal = null;
+      $Error = null;
+      try {
+         $Probe->send(new Exchange(message: '{"jsonrpc":"2.0","id":1,"method":"ping"}', id: 1, revision: '2025-11-25'));
+         $Refusal = $Probe->send(new Exchange(message: '{"jsonrpc":"2.0","id":2,"method":"ping"}', id: 2, revision: '2025-11-25'));
+      }
+      catch (Throwable $Throwable) {
+         $Error = $Throwable;
+      }
+      finally {
+         $Probe->close();
+      }
+      yield assert(
+         assertion: $Error === null && $Refusal !== null && str_contains((string) $Refusal->message, '-32600'),
+         description: 'an id:null refusal written before stdin EPIPE/exit is returned instead of discarded (' . json_encode([$Refusal?->message, $Error?->getMessage()]) . ')'
+      );
+
+      // @ Re-entrant Sink / Reporter closing (or restarting) the transport during send():
+      //   clean Transport Failure on requests, no uncaught ValueError or hang,
+      //   and notifications written before Sink close still return Reply
+      $ClosingReq = null;
+      $ClosingReq = new Client(
+         [PHP_BINARY, '-r', 'fgets(STDIN); fwrite(STDERR, "closing\n"); fflush(STDERR); while (fgets(STDIN) !== false) {}'],
+         timeout: 5,
+         Sink: static function () use (&$ClosingReq): void {
+            $ClosingReq?->close();
+         }
+      );
+      $CloseError = null;
+      try {
+         $ClosingReq->send(new Exchange(message: '{"jsonrpc":"2.0","id":1,"method":"ping"}', id: 1, revision: '2025-11-25'));
+      }
+      catch (Throwable $Throwable) {
+         $CloseError = $Throwable;
+      }
+      finally {
+         $ClosingReq->close();
+      }
+      yield assert(
+         assertion: $CloseError instanceof Failure
+            && $CloseError->kind === Kinds::Transport
+            && str_contains($CloseError->getMessage(), 'was closed'),
+         description: 'a Sink calling close() during a request fails cleanly with Transport Failure (got ' . json_encode([$CloseError !== null ? $CloseError::class : null, $CloseError?->getMessage()]) . ')'
+      );
+
+      $ClosingRep = null;
+      $ClosingRep = new Client(
+         [PHP_BINARY, '-r', $fullHandshake . 'fwrite(STDOUT, "not-json\n"); fflush(STDOUT); sleep(10);'],
+         timeout: 5,
+         Reporter: static function () use (&$ClosingRep): void {
+            $ClosingRep?->close();
+         }
+      );
+      $RepError = null;
+      try {
+         $ClosingRep->send(new Exchange(message: '{"jsonrpc":"2.0","id":1,"method":"ping"}', id: 1, revision: '2025-11-25'));
+         $ClosingRep->send(new Exchange(message: '{"jsonrpc":"2.0","id":2,"method":"ping"}', id: 2, revision: '2025-11-25'));
+      }
+      catch (Throwable $Throwable) {
+         $RepError = $Throwable;
+      }
+      finally {
+         $ClosingRep->close();
+      }
+      yield assert(
+         assertion: $RepError instanceof Failure
+            && $RepError->kind === Kinds::Transport
+            && str_contains($RepError->getMessage(), 'was closed'),
+         description: 'a Reporter calling close() during EPIPE stdout recovery fails cleanly with Transport Failure (got ' . json_encode([$RepError !== null ? $RepError::class : null, $RepError?->getMessage()]) . ')'
+      );
+
+      $Restarting = null;
+      $restarted = false;
+      $innerReply = null;
+      $Restarting = new Client(
+         [PHP_BINARY, '-r', '$l = fgets(STDIN); if (str_contains((string) $l, "outer")) { fwrite(STDERR, "swap\n"); fflush(STDERR); while (fgets(STDIN) !== false) {} } else { fwrite(STDOUT, "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}\n"); fflush(STDOUT); }'],
+         timeout: 5,
+         Sink: static function () use (&$Restarting, &$restarted, &$innerReply): void {
+            if ($restarted) {
+               return;
+            }
+            $restarted = true;
+            $Restarting?->close();
+            $innerReply = $Restarting?->send(new Exchange(message: '{"jsonrpc":"2.0","id":9,"method":"inner"}', id: 9, revision: '2025-11-25'));
+         }
+      );
+      $SwapError = null;
+      $swapStarted = (int) hrtime(true);
+      try {
+         $Restarting->send(new Exchange(message: '{"jsonrpc":"2.0","id":1,"method":"outer"}', id: 1, revision: '2025-11-25'));
+      }
+      catch (Throwable $Throwable) {
+         $SwapError = $Throwable;
+      }
+      finally {
+         $Restarting->close();
+      }
+      $swapMs = intdiv((int) hrtime(true) - $swapStarted, 1_000_000);
+      yield assert(
+         assertion: $innerReply !== null
+            && str_contains((string) $innerReply->message, '"id":9')
+            && $SwapError instanceof Failure
+            && $SwapError->kind === Kinds::Transport
+            && str_contains($SwapError->getMessage(), 'was closed')
+            && $swapMs < 2000,
+         description: 'a Sink closing and restarting the transport fails the outer request immediately without hanging (' . json_encode([$innerReply?->message, $SwapError?->getMessage(), $swapMs]) . ')'
+      );
+
+      $ClosingNotif = null;
+      $armNotifClose = false;
+      $sinkClosed = false;
+      $ClosingNotif = new Client(
+         [PHP_BINARY, '-r', 'fgets(STDIN); fwrite(STDOUT, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n"); fflush(STDOUT); usleep(10_000); fwrite(STDERR, "boot\n"); fflush(STDERR); while (fgets(STDIN) !== false) {}'],
+         timeout: 5,
+         Sink: static function () use (&$ClosingNotif, &$armNotifClose, &$sinkClosed): void {
+            if ($armNotifClose) {
+               $sinkClosed = true;
+               $ClosingNotif?->close();
+            }
+         }
+      );
+      $NotifError = null;
+      try {
+         $ClosingNotif->send(new Exchange(message: '{"jsonrpc":"2.0","id":1,"method":"ping"}', id: 1, revision: '2025-11-25'));
+         $armNotifClose = true;
+         usleep(120_000);
+         $ClosingNotif->send(new Exchange(message: '{"jsonrpc":"2.0","method":"notifications/initialized"}', id: null, revision: '2025-11-25'));
+      }
+      catch (Throwable $Throwable) {
+         $NotifError = $Throwable;
+      }
+      finally {
+         $ClosingNotif->close();
+      }
+      yield assert(
+         assertion: $NotifError === null && $sinkClosed === true && $ClosingNotif->pid === 0,
+         description: 'a notification written before a Sink closes the transport still completes cleanly (got ' . json_encode([$NotifError !== null ? $NotifError::class : null, $NotifError?->getMessage(), $sinkClosed, $ClosingNotif->pid]) . ')'
       );
 
       // @ The environment

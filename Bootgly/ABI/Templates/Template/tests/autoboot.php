@@ -61,5 +61,7 @@ return new Suite(
       '0.1.4-cache-trust',
       // # The compiled cache is written through File->replace(): a write that cannot land fails loudly
       '0.1.5-cache-write_failure',
+      // # 1.5.0: compiled templates isolate per mounted project under storage/projects/<scope>/cache/templates
+      '0.1.6-cache-project_isolation',
    ]
 );

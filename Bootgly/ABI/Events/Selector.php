@@ -11,7 +11,10 @@
 namespace Bootgly\ABI\Events;
 
 
+use const E_WARNING;
+use function array_key_exists;
 use function array_keys;
+use function class_exists;
 use function count;
 use function error_clear_last;
 use function error_get_last;
@@ -20,21 +23,33 @@ use function get_resource_type;
 use function gettype;
 use function intdiv;
 use function is_array;
+use function is_callable;
 use function is_resource;
+use function restore_error_handler;
+use function set_error_handler;
 use function str_contains;
 use function str_ends_with;
 use function str_starts_with;
+use function stream_get_meta_data;
 use function stream_select;
 use function time_nanosleep;
 use ErrorException;
+use StreamPollHandle;
 use Throwable;
 use TypeError;
 use ValueError;
 
 use Bootgly\ABI\Clock;
 use Bootgly\ABI\Events\Selector\Interests;
+use Bootgly\ABI\Events\Selector\Probe;
 use Bootgly\ABI\Events\Selector\Reasons;
 use Bootgly\ABI\Events\Selector\Refusal;
+use Io\Poll\Context;
+use Io\Poll\Event;
+use Io\Poll\FailedHandleAddException;
+use Io\Poll\FailedPollWaitException;
+use Io\Poll\PollException;
+use Time\Duration;
 
 
 /**
@@ -128,6 +143,8 @@ final class Selector
     * signals and wait again with the same deadline to resume.
     */
    public private(set) bool $interrupted = false;
+   // ! Cached availability of PHP 8.6's native `Io\Poll\Context`
+   private static null|bool $pollable = null;
 
 
    /**
@@ -557,5 +574,330 @@ final class Selector
 
       // :
       return array_keys($closed);
+   }
+
+   /**
+    * Wait for read and/or write readiness on `$reads` and `$writes` without an
+    * `FD_SETSIZE` ceiling on PHP 8.6+ (`Io\Poll`), keeping array keys as
+    * `stream_select()` does.
+    *
+    * Runs `stream_select()` on small sets below `FD_SETSIZE` (and everywhere
+    * before PHP 8.6) so zero-time readiness probes keep `select()` cost and
+    * still trigger OpenSSL `SSL_pending()` surfacing; switches to an `Io\Poll`
+    * context automatically when the set has 1 024+ descriptors or when
+    * `stream_select()` fails on `FD_SETSIZE`.
+    *
+    * @param array<int|string,resource> $reads
+    * @param array<int|string,resource> $writes
+    * @param null|int $seconds Maximum whole seconds to wait, or `null` to wait indefinitely.
+    * @param int $microseconds Sub-second wait timeout.
+    * @param bool $interrupted Set to true when a signal interrupted the wait.
+    *
+    * @return int|false Number of ready entries across `$reads` and `$writes` (`0` on timeout), or `false` on interruption/failure.
+    */
+   public static function poll (
+      array &$reads,
+      array &$writes = [],
+      null|int $seconds = 0,
+      int $microseconds = 0,
+      bool &$interrupted = false,
+   ): int|false
+   {
+      $interrupted = false;
+
+      // ?: Nothing watched: no syscall needed (stream_select refuses empty sets)
+      if ($reads === [] && $writes === []) {
+         return 0;
+      }
+      // ?: Reject invalid timeouts uniformly across stream_select() and Io\Poll paths
+      if (
+         ($seconds !== null && ($seconds < 0 || $microseconds < 0))
+         || ($seconds === null && $microseconds !== 0)
+      ) {
+         return false;
+      }
+
+      $canPoll = self::$pollable ??= class_exists(Context::class);
+      if ($canPoll && (count($reads) >= 1024 || count($writes) >= 1024)) {
+         return self::collect($reads, $writes, $seconds, $microseconds, $interrupted, false);
+      }
+
+      $read = $reads ?: null;
+      $write = $writes ?: null;
+      $except = null;
+      $overflow = false;
+
+      $Previous = set_error_handler(
+         static function (
+            int $level,
+            string $message,
+            string $file,
+            int $line,
+         ) use ($canPoll, &$interrupted, &$overflow, &$Previous): bool {
+            if (
+               $level === E_WARNING
+               && str_contains($message, 'stream_select()')
+            ) {
+               if ($canPoll && str_contains($message, 'FD_SETSIZE')) {
+                  $overflow = true;
+
+                  return true;
+               }
+               if (
+                  str_contains($message, 'Unable to select [4]')
+                  || str_contains($message, 'Interrupted system call')
+               ) {
+                  $interrupted = true;
+
+                  return true;
+               }
+            }
+
+            if (is_callable($Previous)) {
+               return $Previous($level, $message, $file, $line) !== false;
+            }
+
+            return false;
+         }
+      );
+      try {
+         $selected = @stream_select($read, $write, $except, $seconds, $microseconds);
+      }
+      catch (TypeError | ValueError $Throwable) {
+         // ? Only failures raised solely by stream_select() itself (including
+         //   PHP 8.6's closed-stream ValueError->TypeError chain) become false;
+         //   async signal or `$Previous` error handler exceptions propagate
+         if (Probe::attribute($Throwable, __FILE__, 'stream_select', chained: true)) {
+            return false;
+         }
+
+         throw $Throwable;
+      }
+      finally {
+         restore_error_handler();
+      }
+
+      if ($overflow) {
+         return self::collect($reads, $writes, $seconds, $microseconds, $interrupted, true);
+      }
+      if ($selected === false) {
+         return false;
+      }
+
+      $reads = $read ?? [];
+      $writes = $write ?? [];
+
+      return $selected;
+   }
+   /**
+    * Execute one-shot readiness polling through `Io\Poll` when descriptors
+    * meet or exceed `FD_SETSIZE`.
+    *
+    * @param array<int|string,resource> $reads
+    * @param array<int|string,resource> $writes
+    */
+   private static function collect (
+      array &$reads,
+      array &$writes,
+      null|int $seconds,
+      int $microseconds,
+      bool &$interrupted,
+      bool $surfaced = false,
+   ): int|false
+   {
+      try {
+         $Context = new Context;
+      }
+      catch (PollException $Exception) {
+         if (Probe::attribute($Exception, __FILE__, '__construct', Context::class) === false) {
+            throw $Exception;
+         }
+
+         return false;
+      }
+
+      /** @var array<int,array{stream:resource,readKeys?:list<int|string>,writeKeys?:list<int|string>}> $entries */
+      $entries = [];
+      $readyReads = [];
+      $readyWrites = [];
+      $ready = 0;
+
+      // @@ Deduplicate streams for Io\Poll while preserving every caller key per interest
+      foreach ($reads as $key => $Stream) {
+         if (
+            is_resource($Stream) === false
+            || str_ends_with(get_resource_type($Stream), 'stream') === false
+         ) {
+            return false;
+         }
+         $id = (int) $Stream;
+         $entries[$id]['stream'] = $Stream;
+         $entries[$id]['readKeys'][] = $key;
+      }
+      foreach ($writes as $key => $Stream) {
+         if (
+            is_resource($Stream) === false
+            || str_ends_with(get_resource_type($Stream), 'stream') === false
+         ) {
+            return false;
+         }
+         $id = (int) $Stream;
+         $entries[$id]['stream'] = $Stream;
+         $entries[$id]['writeKeys'][] = $key;
+      }
+
+      // @ TLS: when `stream_select()` was bypassed (1 024+ descriptors in one
+      //   set), OpenSSL decrypted bytes (`SSL_pending()`) are invisible to
+      //   `Io\Poll`. Surface any crypto read stream whose PHP buffer is empty.
+      if ($surfaced === false) {
+         $crypto = [];
+         foreach ($entries as $entry) {
+            if (array_key_exists('readKeys', $entry) === false) {
+               continue;
+            }
+            try {
+               $meta = stream_get_meta_data($entry['stream']);
+            }
+            catch (TypeError $Throwable) {
+               // ? Closed by an async signal handler between the loop above and here
+               if (Probe::attribute($Throwable, __FILE__, 'stream_get_meta_data')) {
+                  return false;
+               }
+
+               throw $Throwable;
+            }
+            if (isSet($meta['crypto']) && $meta['unread_bytes'] === 0) {
+               $crypto[] = $entry['stream'];
+            }
+         }
+         if ($crypto !== []) {
+            Probe::surface($crypto);
+         }
+      }
+
+      $watched = 0;
+      foreach ($entries as $id => $entry) {
+         $events = [];
+         if (array_key_exists('readKeys', $entry)) {
+            $events[] = Event::Read;
+         }
+         if (array_key_exists('writeKeys', $entry)) {
+            $events[] = Event::Write;
+         }
+
+         try {
+            @$Context->add(new StreamPollHandle($entry['stream']), $events, $id);
+            $watched++;
+         }
+         catch (FailedHandleAddException $Exception) {
+            if (
+               Probe::attribute($Exception, __FILE__, 'add', Context::class) === false
+               && Probe::attribute($Exception, __FILE__, '__construct', StreamPollHandle::class) === false
+            ) {
+               throw $Exception;
+            }
+            if ($Exception->getCode() !== FailedHandleAddException::ERROR_NOSUPPORT) {
+               return false;
+            }
+
+            // ? Kernel EPERM (ERROR_NOSUPPORT): regular files and non-pollable
+            //   character devices (e.g. /dev/null, STDIN </dev/null, php://temp)
+            //   are always ready under select(); reject directories and others.
+            if (Probe::classify($entry['stream']) === false) {
+               return false;
+            }
+
+            if (array_key_exists('readKeys', $entry)) {
+               foreach ($entry['readKeys'] as $key) {
+                  $readyReads[$key] = $entry['stream'];
+               }
+               $ready++;
+            }
+            if (array_key_exists('writeKeys', $entry)) {
+               foreach ($entry['writeKeys'] as $key) {
+                  $readyWrites[$key] = $entry['stream'];
+               }
+               $ready++;
+            }
+         }
+         catch (PollException $Exception) {
+            if (
+               Probe::attribute($Exception, __FILE__, 'add', Context::class) === false
+               && Probe::attribute($Exception, __FILE__, '__construct', StreamPollHandle::class) === false
+            ) {
+               throw $Exception;
+            }
+
+            return false;
+         }
+         catch (TypeError | ValueError $Throwable) {
+            if (
+               Probe::attribute($Throwable, __FILE__, '__construct', StreamPollHandle::class) === false
+               && Probe::attribute($Throwable, __FILE__, 'add', Context::class) === false
+            ) {
+               throw $Throwable;
+            }
+
+            return false;
+         }
+      }
+
+      if ($watched > 0) {
+         $Timeout = null;
+         if ($ready > 0) {
+            $Timeout = Duration::fromNanoseconds(0);
+         }
+         else if ($seconds !== null) {
+            $secs = $seconds + intdiv($microseconds, 1_000_000);
+            $Timeout = $secs >= self::HORIZON
+               ? Duration::fromNanoseconds(self::HORIZON * 1_000_000_000)
+               : Duration::fromNanoseconds($secs * 1_000_000_000 + ($microseconds % 1_000_000) * 1_000);
+         }
+
+         try {
+            $Ready = $Context->wait($Timeout);
+         }
+         catch (FailedPollWaitException $Exception) {
+            if (Probe::attribute($Exception, __FILE__, 'wait', Context::class) === false) {
+               throw $Exception;
+            }
+            if ($Exception->getCode() === FailedPollWaitException::ERROR_INTERRUPTED) {
+               $interrupted = true;
+            }
+
+            return false;
+         }
+
+         foreach ($Ready as $Watcher) {
+            /** @var int $id */
+            $id = $Watcher->getData();
+            $entry = $entries[$id];
+            $hangup = $Watcher->hasTriggered(Event::HangUp) || $Watcher->hasTriggered(Event::Error);
+
+            if (
+               array_key_exists('readKeys', $entry)
+               && ($hangup || $Watcher->hasTriggered(Event::Read))
+            ) {
+               foreach ($entry['readKeys'] as $key) {
+                  $readyReads[$key] = $entry['stream'];
+               }
+               $ready++;
+            }
+            if (
+               array_key_exists('writeKeys', $entry)
+               && ($hangup || $Watcher->hasTriggered(Event::Write))
+            ) {
+               foreach ($entry['writeKeys'] as $key) {
+                  $readyWrites[$key] = $entry['stream'];
+               }
+               $ready++;
+            }
+         }
+      }
+
+      $reads = $readyReads;
+      $writes = $readyWrites;
+
+      return $ready;
    }
 }

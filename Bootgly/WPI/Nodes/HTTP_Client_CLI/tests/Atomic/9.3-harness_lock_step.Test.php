@@ -19,16 +19,6 @@ return new Test(
          return;
       }
 
-      // ! A free loopback port for the child's mock server
-      $Listener = stream_socket_server('tcp://127.0.0.1:0');
-      if ($Listener === false) {
-         yield assert(assertion: false, description: 'No free loopback port');
-         return;
-      }
-      $name = (string) stream_socket_get_name($Listener, false);
-      $port = (int) substr($name, strrpos($name, ':') + 1);
-      fclose($Listener);
-
       // ! Agent environment — the child prints the JSON report
       $environment = getenv();
       foreach ([...array_merge(...array_values(Agent::MARKERS)), 'AI_AGENT', 'BOOTGLY_AGENT_STDOUT_REDIRECTED', 'BOOTGLY_TTY'] as $variable) {
@@ -73,7 +63,8 @@ return new Test(
             . "return new Suite(\n"
             . "   autoBoot: function (Suite \$Suite): true {\n"
             . "      HTTP_Client_CLI::pretest(\$Suite, specs: __DIR__);\n"
-            . "      HTTP_Client_CLI::test({$port});\n"
+            // ! A free port the harness takes itself: none is probed and then released
+            . "      HTTP_Client_CLI::test(0);\n"
             . "      return true;\n"
             . "   },\n"
             . "   suiteName: 'Client',\n"

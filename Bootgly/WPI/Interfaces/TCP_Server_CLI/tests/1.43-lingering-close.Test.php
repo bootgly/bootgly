@@ -47,6 +47,7 @@ use ReflectionMethod;
 use ReflectionProperty;
 use RuntimeException;
 
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\API\Workables\Server as SAPI;
 use Bootgly\WPI\Endpoints\Servers\Decoder;
@@ -250,13 +251,15 @@ return new Test(
          );
 
          // @ A second linger changes nothing: the write side is already shut
-         //   and one deadline timer runs
-         $Timers = new ReflectionProperty(Select::class, 'MonotonicTimers');
-         $timers = count($Timers->getValue($Selector));
+         //   and one deadline timer runs (the loop's deadline timers live in
+         //   the timer engine it composes)
+         $Store = new ReflectionProperty(Select::class, 'Timers')->getValue($Selector);
+         $Timers = new ReflectionProperty(Timers::class, 'MonotonicTimers');
+         $timers = count($Timers->getValue($Store));
          new ReflectionMethod($Connection, 'linger')->invoke($Connection);
 
          yield assert(
-            assertion: count($Timers->getValue($Selector)) === $timers
+            assertion: count($Timers->getValue($Store)) === $timers
                && $Connection->status === Connections::STATUS_ESTABLISHED
                && $Connection->lingering > 0,
             description: 'lingering again on a lingering connection adds no second deadline timer'

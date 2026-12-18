@@ -19,6 +19,7 @@ use function rtrim;
 use function sys_get_temp_dir;
 use SensitiveParameter;
 
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 
@@ -78,12 +79,25 @@ class Config
     */
    private static function locate (): string
    {
+      $project = Context::$project;
+
+      // ?: Project-local storage root takes precedence over BOOTGLY_STORAGE_DIR
+      if ($project !== '' && Context::$root !== '') {
+         return rtrim(Context::locate('files'), '/');
+      }
+
       // ?: Inside a booted Bootgly working dir
       if (defined('BOOTGLY_STORAGE_DIR') === true) {
-         return rtrim(BOOTGLY_STORAGE_DIR, '/');
+         return $project !== ''
+            ? rtrim(Context::locate('files'), '/')
+            : rtrim(BOOTGLY_STORAGE_DIR, '/');
       }
 
       // :
-      return sys_get_temp_dir() . '/bootgly-storage';
+      $temporary = sys_get_temp_dir();
+
+      return $project !== ''
+         ? "{$temporary}/bootgly-storage/projects/{$project}/files"
+         : "{$temporary}/bootgly-storage";
    }
 }

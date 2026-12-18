@@ -100,9 +100,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
     * It bounds the event-local duplicate created while disk-backed tails are
     * framed, even when a peer advertises the RFC maximum flow-control windows.
     *
-    * `Encoder_HTTP2::frame()`'s one-frame lane is `drain()`'s single-frame
-    * case: it takes a body only while that body, as one DATA frame (9 octets
-    * of header plus the body), fits this batch.
+    * `Encoder_HTTP2::frame()`'s direct DATA fast-lane takes a buffered body
+    * only while its framed octets (9 octets of header per peer-sized frame
+    * plus the body) fit this batch alongside both send windows.
     */
    public const int DATA_BATCH = 1024 * 1024;
    // @ Large file segments reopen at most once per 4 KiB of useful credit.
@@ -159,6 +159,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    // @ Per-header-block CONTINUATION frame count cap (bounds empty 9-byte
    //   CONTINUATION floods whose payload adds zero bytes to `$fragments`).
    private const int MAX_CONTINUATIONS = 64;
+   // @ Fixed wall-second window ceiling (`CONTROL_WINDOW`) for zero-payload
+   //   DATA frames without `END_STREAM` (CVE-2019-9518 empty-frame flood; H-HSC-38).
+   private const int MAX_EMPTY_DATA = 32;
 
    // * Config
    /** @var int Advertised + enforced SETTINGS_MAX_CONCURRENT_STREAMS */
@@ -309,6 +312,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    private bool $drainFailed;
    private int $controlWindow;
    private int $controlCount;
+   private int $emptyWindow;
+   private int $emptyCount;
    private int $continuations;
    // # Zero-copy pipeline cursor aliases (`TCP_Packages::$pipelineOffset` / `$pipelineDepth`, H-HSC-27)
    private static bool $bound = false;
@@ -408,6 +413,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $this->drainFailed = false;
       $this->controlWindow = 0;
       $this->controlCount = 0;
+      $this->emptyWindow = 0;
+      $this->emptyCount = 0;
       $this->continuations = 0;
    }
 
@@ -492,6 +499,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       // ? Connection preface (RFC 9113 §3.4) — also sent over TLS-ALPN
       if ($this->prefaced === false) {
          if ($length < 24) {
+            // ? Fail fast when an initial prefix already diverges from `PRI * HTTP/2.0...`
+            if (strncmp($work, HTTP2::PREFACE, $length) !== 0) {
+               return $this->fail($Package, Errors::Protocol, 'invalid preface');
+            }
             if (
                $this->reserve(
                   Buffers::weigh(strlen($work)) + Buffers::weigh(strlen($this->fragments))
@@ -661,6 +672,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                      ) {
                         $dataQuantumHit = true;
                         $this->incompleteSince = $now;
+                        $Package->Connection->used = $now;
                         if ($this->stalledSince === 0) {
                            $this->idleDeadline = 0;
                            $this->guardDeferred = false;
@@ -672,6 +684,19 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                            $this->mark($Package, $now, idle: false);
                         }
                      }
+                  }
+               }
+               else if (($flags & HTTP2::FLAG_END_STREAM) === 0) {
+                  // ? CVE-2019-9518 (H-HSC-38): bound zero-payload DATA frames
+                  //   without END_STREAM inside `CONTROL_WINDOW` (zero extra
+                  //   branches on GET or non-empty DATA).
+                  $now = time();
+                  if ($now - $this->emptyWindow >= self::CONTROL_WINDOW) {
+                     $this->emptyWindow = $now;
+                     $this->emptyCount = 0;
+                  }
+                  if (++$this->emptyCount > self::MAX_EMPTY_DATA) {
+                     return $this->fail($Package, Errors::EnhanceYourCalm, 'too many empty DATA frames');
                   }
                }
 
@@ -1065,19 +1090,19 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                }
 
                // @ Rapid-reset mitigation (CVE-2023-44487): count client
-               //   aborts inside a 10s window.
-               //
-               // ! Charged for every stream still open here, NOT only for
-               //   unanswered ones (audit M4). `responded` is set as soon as a
-               //   response is PARTIALLY emitted, which is the normal outcome
-               //   under a zero send window — the handler ran, the body was
-               //   built and parked in the backlog. Excusing those resets let a
-               //   peer advertise no credit and then cycle
-               //   HEADERS -> handler -> RST without bound, spending server work
-               //   per iteration and never spending budget. A stream that
-               //   reached its local END_STREAM is already closed and removed,
-               //   so its presence in the map IS the proof that work was
-               //   aborted mid-flight.
+               //   aborts inside a 10s window — for BOTH open streams (audit
+               //   M4: even when `responded` was already set under a zero send
+               //   window) AND already-closed streams (`$Stream === null`):
+               //   1. A peer pipelining `HEADERS(END_STREAM) + RST_STREAM`
+               //      against fast synchronous routes closes each stream into
+               //      the 64 KiB send window before the paired `RST_STREAM` is
+               //      parsed; skipping `$Stream === null` let that flood run
+               //      uncapped until the window filled (or forever on 204/HEAD).
+               //   2. Repeated `RST_STREAM` frames on a single already-closed
+               //      stream still spend CPU without opening new streams.
+               //   Isolated late `RST_STREAM` frames (RFC 9113 §5.1) remain
+               //   tolerated up to `static::$resets` per 10s without latching
+               //   `$abortedAt`.
                $Stream = $this->Streams[$stream] ?? null;
                if ($Stream !== null) {
                   $incomplete = $Stream->ended === false;
@@ -1109,6 +1134,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                   }
                   $this->watch();
                   $this->park(false, 0, true, true, $incomplete);
+               }
+               else if ($this->count($Package) !== null) {
+                  return States::Rejected;
                }
                break;
 
@@ -2382,8 +2410,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
     *
     * Called by `pump()` (window credit arrived) and by
     * `Encoder_HTTP2::frame()` (first drain, DATA rides with HEADERS) for
-    * every response its one-frame lane does not take — that lane is this
-    * method's single-frame case, written out.
+    * every response its direct DATA fast-lane (1..N peer-sized frames
+    * fitting both send windows and `DATA_BATCH`) does not take.
     *
     * @param null|int $budget Maximum serialized bytes for this call. `null`
     *                         selects the hard per-callback DATA batch.
@@ -3370,7 +3398,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       if ($this->pumping === false && $this->hold() === false) {
          $this->controlWrote = true;
       }
-      return $Package->writing($Package->Connection->Socket, buffer: $raw);
+      return $Package->writing($Package->Connection->Socket, null, $raw);
    }
 
    /**

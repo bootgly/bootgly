@@ -39,11 +39,11 @@ final class Admissions
     * gate before they call `open()`, which still answers per emitter. Set by
     * `listen()` only, and never cleared (observers are never removed).
     *
-    * Publicly writable only because PHP 8.4 has no asymmetric visibility for
-    * a static property: it is the per-request gate, so it stays a property
-    * read. Never write it — cleared while an observer is registered, every
-    * observer stops being admitted, silently. A spec that darkens it for a
-    * case puts the value it found back in a `finally`.
+    * Kept publicly writable until 2.0 for 1.x SemVer compatibility: it is
+    * the per-request gate, so it stays a property read. Never write it —
+    * cleared while an observer is registered, every observer stops being
+    * admitted, silently. A spec that darkens it for a case puts the value it
+    * found back in a `finally`.
     */
    public static bool $admitting = false;
    /** @var null|WeakMap<Emitter,array<int,Closure(Exchange):void>> */

@@ -14,9 +14,12 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares;
 use const DEBUG_BACKTRACE_IGNORE_ARGS;
 use function chr;
 use function constant;
+use function count;
 use function debug_backtrace;
 use function defined;
+use function extension_loaded;
 use function floor;
+use function function_exists;
 use function hash;
 use function inet_ntop;
 use function inet_pton;
@@ -25,6 +28,7 @@ use function is_int;
 use function is_numeric;
 use function is_string;
 use function max;
+use function posix_geteuid;
 use function str_pad;
 use function str_starts_with;
 use function strlen;
@@ -32,11 +36,19 @@ use function substr;
 use function trim;
 use Closure;
 use InvalidArgumentException;
+use RuntimeException;
+use WeakMap;
 
 use Bootgly\ABI\Clock;
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Resources\Cache;
+use Bootgly\ABI\Resources\Cache\Drivers\Shared;
 use Bootgly\API\Workables\Server\Middleware;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middleware\Refusal;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit\Algorithms;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Sealing;
 
 
 /**
@@ -45,6 +57,14 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit\Algorithms;
  * Counters live in a shared Cache backend (shared-memory by default, or Redis),
  * so the limit is enforced across every worker process — fixing the historical
  * per-worker static-array behavior that multiplied the limit by worker count.
+ *
+ * Register and construct `RateLimit` at server boot (never lazily inside
+ * per-request worker route closures) so missing extensions, SysV owner or
+ * permission mismatches, and exhausted shared-memory segments fail fast before
+ * serving live traffic. When injecting a custom `shared` `Cache`, call
+ * `probe()` during startup. The default `shared` driver is per-host
+ * (cross-worker on one machine); multi-host deployments must pass a
+ * Redis-backed `Cache`.
  *
  * Hardening (audit F-4):
  *  - IPv6 keys are aggregated to a configurable prefix (default `/64`) so an
@@ -60,7 +80,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit\Algorithms;
  *    create independent policies must pass explicit scopes. A shared global
  *    scope is intended for route-disjoint policies, so one request is counted once.
  */
-class RateLimit implements Middleware
+class RateLimit implements Middleware, Sealing
 {
    // * Config
    public private(set) int $limit;
@@ -88,6 +108,17 @@ class RateLimit implements Middleware
    public private(set) string $scope;
    /** Stable identity for its optional aggregate counter. */
    public private(set) string $globalScope;
+   /**
+    * Optional custom refusal callback invoked when a request exceeds the limit.
+    *
+    * Receives `($Request, $Response)` after `X-RateLimit-*` and `Retry-After`
+    * have been set and the response status has been primed to `429`. Returning
+    * a response keeps `429`; throwing (e.g. a `Web\API\Problem`) propagates
+    * cleanly with the rate-limit headers intact.
+    *
+    * @var null|Closure(Request,Response):object
+    */
+   public private(set) null|Closure $Fallback;
 
    // * Data
    protected Cache $Cache;
@@ -99,6 +130,19 @@ class RateLimit implements Middleware
    // * Metadata
    /** Shared cache key for the optional global aggregate counter. */
    private const string GLOBAL_KEY = '__global__';
+   /**
+    * Default `shared` instances constructed under uid 0 whose SysV attach was
+    * deferred until after privilege drop (or root-staying startup) so a root
+    * master never pins a root-owned segment into demoted workers.
+    *
+    * @var null|WeakMap<self,true>
+    */
+   private static null|WeakMap $Deferred = null;
+   /**
+    * Number of default `shared` instances currently awaiting deferred
+    * `verify()` after construction under uid 0.
+    */
+   public private(set) static int $deferred = 0;
 
 
    /**
@@ -112,7 +156,14 @@ class RateLimit implements Middleware
     *    window below 1 would keep them forever, and the sliding algorithm
     *    keeps its counters two windows, which must fit `Cache::HORIZON`.
     *
+    * @param null|Closure(Request,Response):object $Fallback Optional custom
+    *    refusal callback invoked on `429` after `X-RateLimit-*` and
+    *    `Retry-After` have been stamped. When null, the refusal answers
+    *    `application/problem+json` if `Accept` prefers JSON (with
+    *    `Vary: Accept`) and `'Too Many Requests'` otherwise.
+    *
     * @throws InvalidArgumentException When `$window` is below 1 or above half of `Cache::HORIZON`.
+    * @throws RuntimeException When the default `shared` store cannot attach or lacks ext-sysvshm/ext-sysvsem.
     */
    public function __construct (
       int $limit = 60,
@@ -125,7 +176,8 @@ class RateLimit implements Middleware
       null|Clock|Closure $clock = null,
       null|Cache $Cache = null,
       null|string $scope = null,
-      null|string $globalScope = null
+      null|string $globalScope = null,
+      null|Closure $Fallback = null
    )
    {
       // ?
@@ -177,6 +229,7 @@ class RateLimit implements Middleware
       $this->globalScope = $globalScope === null
          ? $this->scope
          : self::validate($globalScope, 'globalScope');
+      $this->Fallback = $Fallback;
 
       // @ Version and domain separation prevent a custom principal named
       //   `__global__` from reaching the aggregate counter. Window/algorithm
@@ -186,18 +239,95 @@ class RateLimit implements Middleware
          ? 'sliding'
          : 'fixed';
       $this->principalNamespace = 'v2:p:'
-         . hash('sha256', $this->scope)
+         . hash('sha256', Context::qualify($this->scope))
          . ":{$algorithmKey}:{$this->window}:";
       $this->globalNamespace = 'v2:g:'
-         . hash('sha256', $this->globalScope)
+         . hash('sha256', Context::qualify($this->globalScope))
          . ":{$this->window}:";
 
       // * Data
       $this->Cache = $Cache ?? new Cache([
          'driver' => 'shared',
-         'prefix' => 'ratelimit:',
+         'prefix' => Context::qualify('ratelimit:'),
          'clock' => $this->Clock,
       ]);
+
+      // @ Verify the default shared-memory store eagerly so missing extensions
+      //   or SysV owner/permission mismatches surface at startup instead of as
+      //   HTTP 500 on the first live request. Under uid 0, check extensions
+      //   only so a root master registering global middlewares before
+      //   fork()+demote() never pins a root-owned segment into demoted workers;
+      //   workers (and non-root servers) attach immediately, and callers may
+      //   also invoke probe() explicitly.
+      if ($Cache === null) {
+         if (function_exists('posix_geteuid') === false || posix_geteuid() !== 0) {
+            $this->probe();
+         }
+         else {
+            if (extension_loaded('sysvshm') === false || extension_loaded('sysvsem') === false) {
+               throw new RuntimeException('The Shared-memory cache driver requires ext-sysvshm and ext-sysvsem.');
+            }
+            if (self::$Deferred === null) {
+               /** @var WeakMap<self,true> $Deferred */
+               $Deferred = new WeakMap();
+               self::$Deferred = $Deferred;
+            }
+            self::$Deferred[$this] = true;
+            self::$deferred = count(self::$Deferred);
+         }
+      }
+   }
+
+   /**
+    * Probe every default `shared` instance whose SysV attach was deferred
+    * under uid 0.
+    *
+    * Invoked by the server once the runtime identity is established (inside a
+    * demoted startup child or directly when staying root) so SysV ownership,
+    * permission or attach failures abort startup before workers serve traffic.
+    *
+    * @throws RuntimeException When any deferred `shared` store cannot attach or fails its SysV guard.
+    */
+   public static function verify (): void
+   {
+      // ? Nothing deferred
+      if (self::$Deferred === null) {
+         self::$deferred = 0;
+
+         return;
+      }
+
+      // @@ Snapshot pending instances so verified entries can be cleared safely
+      $Pending = [];
+      foreach (self::$Deferred as $Instance => $_) {
+         $Pending[] = $Instance;
+      }
+      try {
+         foreach ($Pending as $Instance) {
+            $Instance->probe();
+            unset(self::$Deferred[$Instance]);
+         }
+      }
+      finally {
+         self::$deferred = count(self::$Deferred);
+      }
+   }
+
+   /**
+    * Eagerly attach and verify the counter store before serving live requests.
+    *
+    * When backed by the `shared` SysV driver, calls `Shared::probe()` so
+    * missing extensions, SysV owner/permission/attach errors and exhausted
+    * segment capacity surface at startup rather than on the first request.
+    * No-op for other drivers.
+    *
+    * @throws RuntimeException When the `shared` driver cannot attach, fails its SysV guard, or has no writable capacity.
+    */
+   public function probe (): void
+   {
+      if ($this->Cache->Driver instanceof Shared) {
+         $this->Cache->Driver->probe();
+      }
    }
 
    public function process (object $Request, object $Response, Closure $next): object
@@ -239,15 +369,31 @@ class RateLimit implements Middleware
       $remaining = $this->limit - $count;
 
       // @ Set rate limit headers
-      $Response->Header->set('X-RateLimit-Limit', (string) $this->limit); // @phpstan-ignore-line
-      $Response->Header->set('X-RateLimit-Remaining', (string) max(0, (int) floor($remaining))); // @phpstan-ignore-line
-      $Response->Header->set('X-RateLimit-Reset', (string) $reset); // @phpstan-ignore-line
+      $limitHeader = (string) $this->limit;
+      $remainingHeader = (string) max(0, (int) floor($remaining));
+      $resetHeader = (string) $reset;
+      $Response->Header->set('X-RateLimit-Limit', $limitHeader); // @phpstan-ignore-line
+      $Response->Header->set('X-RateLimit-Remaining', $remainingHeader); // @phpstan-ignore-line
+      $Response->Header->set('X-RateLimit-Reset', $resetHeader); // @phpstan-ignore-line
 
       // ? Per-key limit exceeded
       if ($remaining < 0) {
-         $Response->Header->set('Retry-After', (string) max(1, $reset - $now)); // @phpstan-ignore-line
+         $retryHeader = (string) max(1, $reset - $now);
+         $Response->Header->set('Retry-After', $retryHeader); // @phpstan-ignore-line
 
-         return $Response(code: 429, body: 'Too Many Requests'); // @phpstan-ignore-line
+         return Refusal::respond(
+            $Request,
+            $Response,
+            code: 429,
+            body: 'Too Many Requests',
+            Fallback: $this->Fallback,
+            headers: [
+               'X-RateLimit-Limit' => $limitHeader,
+               'X-RateLimit-Remaining' => $remainingHeader,
+               'X-RateLimit-Reset' => $resetHeader,
+               'Retry-After' => $retryHeader,
+            ]
+         );
       }
 
       // ? Optional global ceiling (audit F-4): an aggregate cross-worker cap a
@@ -259,14 +405,37 @@ class RateLimit implements Middleware
          if ($globalCount > $this->globalLimit) {
             $globalTTL = $this->Cache->remain($globalKey);
             $retry = $globalTTL > 0 ? $globalTTL : $this->window;
-            $Response->Header->set('Retry-After', (string) max(1, $retry)); // @phpstan-ignore-line
+            $retryHeader = (string) max(1, $retry);
+            $Response->Header->set('Retry-After', $retryHeader); // @phpstan-ignore-line
 
-            return $Response(code: 429, body: 'Too Many Requests'); // @phpstan-ignore-line
+            return Refusal::respond(
+               $Request,
+               $Response,
+               code: 429,
+               body: 'Too Many Requests',
+               Fallback: $this->Fallback,
+               headers: [
+                  'X-RateLimit-Limit' => $limitHeader,
+                  'X-RateLimit-Remaining' => $remainingHeader,
+                  'X-RateLimit-Reset' => $resetHeader,
+                  'Retry-After' => $retryHeader,
+               ]
+            );
          }
       }
 
       // :
       return $next($Request, $Response);
+   }
+
+   /**
+    * Seal a deferred `429` refusal produced by a custom `$Fallback` so
+    * `X-RateLimit-*` and `Retry-After` stay attached and an accidental 2xx/3xx
+    * status is normalized back to `429`.
+    */
+   public function seal (Request $Request, Response $Response): void
+   {
+      Refusal::seal($Request, $Response, 429);
    }
 
    /**

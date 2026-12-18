@@ -1784,7 +1784,7 @@ return new Test(
                   $stopConfigAfter['state'] === $stopConfigBefore['state'],
                   array_values(array_filter(
                      $stopConfigAfter['state'],
-                     static fn (string $file): bool => is_file($file),
+                     static fn (string $file): bool => str_contains($file, "\0") === false && is_file($file),
                   )),
                   $stopConfigAfter['children'] === $stopConfigBefore['children'],
                   $stopConfigAfter['socketInitialized']
@@ -2008,7 +2008,7 @@ return new Test(
                   $stopStartAfter['state'] === $stopStartBefore['state'],
                   array_values(array_filter(
                      $stopStartAfter['state'],
-                     static fn (string $file): bool => is_file($file),
+                     static fn (string $file): bool => str_contains($file, "\0") === false && is_file($file),
                   )),
                   $stopStartAfter['children'],
                   is_resource($stopStartAfter['socket']),

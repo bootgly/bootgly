@@ -11,11 +11,17 @@
 namespace Bootgly\WPI\Events;
 
 
+use function spl_object_id;
 use Closure;
+use Fiber;
 use Throwable;
 use WeakMap;
+use WeakReference;
 
 use Bootgly\WPI\Endpoints\Servers\Disconnecting;
+use Bootgly\WPI\Endpoints\Servers\Ownership;
+use Bootgly\WPI\Endpoints\Servers\Ownership\Scope;
+use Bootgly\WPI\Events\Cancellation\Lease;
 
 
 /**
@@ -28,27 +34,100 @@ use Bootgly\WPI\Endpoints\Servers\Disconnecting;
  */
 final class Cancellation implements Disconnecting
 {
-   private const int ACTIVE = 0;
-   private const int FINISHED = 1;
-   private const int CANCELLED = 2;
-
    // * Metadata
-   /** @var null|WeakMap<object,self> */
+   /** @var null|WeakMap<object,null|self> */
    private static null|WeakMap $Owners = null;
+   /** @var array<class-string,Closure(object):(null|self)> */
+   private static array $Readers = [];
+   /** @var array<class-string,Closure(object):void> */
+   private static array $Clearers = [];
 
-   /** @var null|WeakMap<object,true> */
-   private null|WeakMap $Aliases = null;
-   private int $state = self::ACTIVE;
+   /**
+    * Whether this generation has reached a terminal state (finished or cancelled).
+    */
+   public private(set) bool $settled = false;
    /**
     * Whether this generation ended by cancellation — as opposed to a normal
     * completion or a handoff, which settle it the same way for `check()`.
     */
-   public bool $cancelled {
-      get => $this->state === self::CANCELLED;
-   }
+   public private(set) bool $cancelled = false;
+
+   /** @var null|WeakReference<object> */
+   private null|WeakReference $FirstAlias = null;
+   /** @var null|WeakReference<object> */
+   private null|WeakReference $SecondAlias = null;
+   /** @var null|WeakMap<object,true> */
+   private null|WeakMap $ExtraAliases = null;
+
+   private null|object $GuardTarget = null;
+   /** @var null|WeakReference<Fiber<mixed,mixed,mixed,mixed>> */
+   private null|WeakReference $GuardReference = null;
+   /** @var null|Closure(object,WeakReference<Fiber<mixed,mixed,mixed,mixed>>,bool):void */
+   private null|Closure $GuardHandler = null;
+
+   private null|Scope $PrimaryScope = null;
+   private null|Scope $SecondaryScope = null;
+   /** @var array<int,Scope> */
+   private array $ExtraScopes = [];
+
+   /** @var null|Closure(Fiber<mixed,mixed,mixed,mixed>,self,int):void */
+   private null|Closure $Evict = null;
+   /** @var null|WeakReference<Fiber<mixed,mixed,mixed,mixed>> */
+   private null|WeakReference $EvictFiber = null;
+   private int $evictBinding = 0;
+
+   private null|Disconnecting $CancelTarget = null;
+   /** @var array<int,Disconnecting> */
+   private array $ExtraCancelTargets = [];
+
    /** @var array<int,Closure(self,bool):void> */
    private array $Observers = [];
 
+
+   /**
+    * Register a class-level direct reader consulted by `fetch()` on cache miss
+    * so non-final framework entities (`Response`, `Request`) can keep their
+    * active generation on a private property without inserting short-lived
+    * clones into `self::$Owners` or adding public properties/methods.
+    *
+    * @param class-string $class
+    * @param Closure(object):(null|self) $Reader
+    * @param null|Closure(object):void $Clearer
+    *
+    * @internal
+    */
+   public static function register (string $class, Closure $Reader, null|Closure $Clearer = null): void
+   {
+      self::$Readers[$class] = $Reader;
+      if ($Clearer !== null) {
+         self::$Clearers[$class] = $Clearer;
+      }
+      else {
+         unset(self::$Clearers[$class]);
+      }
+   }
+
+   /**
+    * Resolve the registered reader/clearer pair for `$Owner`, if any.
+    *
+    * @return null|array{0:Closure(object):(null|self),1:null|Closure(object):void}
+    */
+   private static function resolve (object $Owner): null|array
+   {
+      $class = $Owner::class;
+      $Reader = self::$Readers[$class] ?? null;
+      if ($Reader !== null) {
+         return [$Reader, self::$Clearers[$class] ?? null];
+      }
+
+      foreach (self::$Readers as $candidateClass => $Candidate) {
+         if ($Owner instanceof $candidateClass) {
+            return [$Candidate, self::$Clearers[$candidateClass] ?? null];
+         }
+      }
+
+      return null;
+   }
 
    /**
     * Open and publish a fresh generation for one owner.
@@ -66,35 +145,89 @@ final class Cancellation implements Disconnecting
     */
    public static function link (object $Owner, self $Token): void
    {
-      if ($Token->state !== self::ACTIVE) { // @phpstan-ignore notIdentical.alwaysFalse
+      if ($Token->settled) { // @phpstan-ignore if.alwaysFalse
+         return;
+      }
+
+      if ($Owner instanceof Lease) {
+         while (true) {
+            $Previous = $Owner->Lease;
+            if ($Previous instanceof self === false || $Previous->settled || $Previous === $Token) {
+               break;
+            }
+            $Previous->cancel();
+         }
+
+         if ($Token->settled) { // @phpstan-ignore if.alwaysFalse
+            return;
+         }
+
+         $Owner->claim($Token);
+
          return;
       }
 
       $Owners = self::$Owners ??= new WeakMap;
 
-      // ! Cancel and fully drain a previous generation before publishing the
-      //   requested one. Its observers may re-enter link(); the loop removes
-      //   every intervening generation without letting a stale callback win.
-      while (true) {
-         $Previous = $Owners[$Owner] ?? null;
-         if ($Previous === null || $Previous === $Token) {
-            break;
+      $Previous = $Owners[$Owner] ?? null;
+      if ($Previous !== null && $Previous !== $Token) {
+         self::drain($Owners, $Owner, $Token, $Previous);
+      }
+      if (self::$Readers !== []) {
+         $Slot = self::resolve($Owner);
+         if ($Slot !== null) {
+            [$Reader, $Clearer] = $Slot;
+            while (true) {
+               $Prior = $Reader($Owner);
+               if ($Prior === null || $Prior->settled || $Prior === $Token) {
+                  break;
+               }
+               if ($Clearer !== null) {
+                  $Clearer($Owner);
+               }
+               $Prior->cancel();
+               $Reentered = $Owners[$Owner] ?? null;
+               if ($Reentered !== null && $Reentered !== $Token) {
+                  self::drain($Owners, $Owner, $Token, $Reentered);
+               }
+            }
          }
-
-         unset($Owners[$Owner]);
-         if ($Previous->Aliases !== null) {
-            unset($Previous->Aliases[$Owner]);
-         }
-         $Previous->cancel();
       }
 
-      if ($Token->state !== self::ACTIVE) { // @phpstan-ignore notIdentical.alwaysFalse
+      if ($Token->settled) { // @phpstan-ignore if.alwaysFalse
          return;
       }
 
       $Owners[$Owner] = $Token;
-      $Aliases = $Token->Aliases ??= new WeakMap;
-      $Aliases[$Owner] = true;
+      $Token->record($Owner);
+   }
+
+   /**
+    * Cancel and fully drain any previous generation linked to `$Owner`
+    * (cold helper keeping `link()` free of a 0-iteration `while` loop for JIT).
+    *
+    * @param WeakMap<object,null|self> $Owners
+    */
+   private static function drain (WeakMap $Owners, object $Owner, self $Token, self $Previous): void
+   {
+      // ! Cancel and fully drain a previous generation before publishing the
+      //   requested one. Its observers may re-enter link(); the loop removes
+      //   every intervening generation without letting a stale callback win.
+      while (true) {
+         if ($Owner instanceof Fiber) {
+            $Owners[$Owner] = null;
+         }
+         else {
+            unset($Owners[$Owner]);
+         }
+         $Previous->forget($Owner);
+         $Previous->cancel();
+
+         $Previous = $Owners[$Owner] ?? null;
+         if ($Previous === null || $Previous === $Token) {
+            break;
+         }
+      }
    }
 
    /**
@@ -107,10 +240,28 @@ final class Cancellation implements Disconnecting
     */
    public static function claim (object $Owner, self $Token): null|self
    {
+      if ($Owner instanceof Lease) {
+         $Previous = $Owner->claim($Token);
+
+         return $Previous instanceof self ? $Previous : null;
+      }
+
       $Owners = self::$Owners ??= new WeakMap;
       $Previous = $Owners[$Owner] ?? null;
+      $SlotClearer = null;
+      if ($Previous === null && self::$Readers !== []) {
+         $Slot = self::resolve($Owner);
+         if ($Slot !== null) {
+            [$Reader, $Clearer] = $Slot;
+            $Prior = $Reader($Owner);
+            if ($Prior !== null && $Prior->settled === false) {
+               $Previous = $Prior;
+               $SlotClearer = $Clearer;
+            }
+         }
+      }
 
-      if ($Token->state !== self::ACTIVE) {
+      if ($Token->settled) {
          return $Previous;
       }
       if ($Previous === $Token) {
@@ -118,15 +269,34 @@ final class Cancellation implements Disconnecting
       }
 
       if ($Previous !== null) {
-         unset($Owners[$Owner]);
-         if ($Previous->Aliases !== null) {
-            unset($Previous->Aliases[$Owner]);
+         if ($SlotClearer !== null) {
+            $SlotClearer($Owner);
          }
+         else {
+            if ($Owner instanceof Fiber) {
+               $Owners[$Owner] = null;
+            }
+            else {
+               unset($Owners[$Owner]);
+            }
+            // ? Also clear any registered reader-backed slot (e.g. after an
+            //   idempotent link($Owner, $Previous)) so finishing $Token never
+            //   resurrects $Previous.
+            if (self::$Readers !== []) {
+               $Slot = self::resolve($Owner);
+               if ($Slot !== null && $Slot[1] !== null) {
+                  $SlotToken = ($Slot[0])($Owner);
+                  if ($SlotToken !== null && $SlotToken !== $Token) {
+                     ($Slot[1])($Owner);
+                  }
+               }
+            }
+         }
+         $Previous->forget($Owner);
       }
 
       $Owners[$Owner] = $Token;
-      $Aliases = $Token->Aliases ??= new WeakMap;
-      $Aliases[$Owner] = true;
+      $Token->record($Owner);
 
       return $Previous;
    }
@@ -136,18 +306,271 @@ final class Cancellation implements Disconnecting
     */
    public static function fetch (object $Owner): null|self
    {
-      $Owners = self::$Owners;
+      if ($Owner instanceof Lease) {
+         $Token = $Owner->Lease;
+         if ($Token instanceof self && $Token->settled === false) {
+            return $Token;
+         }
+      }
 
-      return $Owners === null ? null : ($Owners[$Owner] ?? null);
+      $Owners = self::$Owners;
+      if ($Owners !== null) {
+         $Token = $Owners[$Owner] ?? null;
+         if ($Token !== null) {
+            return $Token;
+         }
+      }
+
+      if (self::$Readers !== []) {
+         $Slot = self::resolve($Owner);
+         if ($Slot !== null) {
+            $Token = ($Slot[0])($Owner);
+            if ($Token !== null && $Token->settled === false) {
+               return $Token;
+            }
+         }
+      }
+
+      return null;
    }
 
+
+   /**
+    * Record one weak owner alias in the inline slots (spilling to a WeakMap
+    * only past two aliases).
+    */
+   private function record (object $Owner): void
+   {
+      if ($this->FirstAlias === null) {
+         $this->FirstAlias = WeakReference::create($Owner);
+
+         return;
+      }
+      $First = $this->FirstAlias->get();
+      if ($First === $Owner) {
+         return;
+      }
+      if ($First === null) {
+         $this->FirstAlias = WeakReference::create($Owner);
+
+         return;
+      }
+      if ($this->SecondAlias === null) {
+         $this->SecondAlias = WeakReference::create($Owner);
+
+         return;
+      }
+      $Second = $this->SecondAlias->get();
+      if ($Second === $Owner) {
+         return;
+      }
+      if ($Second === null) {
+         $this->SecondAlias = WeakReference::create($Owner);
+
+         return;
+      }
+
+      $Extra = $this->ExtraAliases ??= new WeakMap;
+      $Extra[$Owner] = true;
+   }
+
+   /**
+    * Forget one weak owner alias previously recorded on this token.
+    */
+   private function forget (object $Owner): void
+   {
+      if ($this->FirstAlias !== null) {
+         $First = $this->FirstAlias->get();
+         if ($First === null || $First === $Owner) {
+            $this->FirstAlias = null;
+         }
+      }
+      if ($this->SecondAlias !== null) {
+         $Second = $this->SecondAlias->get();
+         if ($Second === null || $Second === $Owner) {
+            $this->SecondAlias = null;
+         }
+      }
+      if ($this->ExtraAliases !== null) {
+         unset($this->ExtraAliases[$Owner]);
+      }
+   }
 
    /**
     * Check whether this generation is terminal.
     */
    public function check (): bool
    {
-      return $this->state !== self::ACTIVE;
+      return $this->settled;
+   }
+
+   /**
+    * Attach this generation to one `Ownership` teardown scope and detach it
+    * directly on settlement without allocating a closure or doing a second
+    * WeakMap lookup. When the caller already resolved a live `$State` via
+    * `Ownership::fetch()`, attaches straight into `$State->Owners`.
+    *
+    * @internal
+    */
+   public function retain (object $Scope, null|Scope $State = null): bool
+   {
+      if ($this->settled) {
+         return false;
+      }
+
+      if ($State !== null && $State->closed === false) {
+         $State->Owners[spl_object_id($this)] = $this;
+      }
+      else {
+         $State = Ownership::join($Scope, $this);
+         if ($State === null) {
+            return false;
+         }
+      }
+
+      if ($this->settled) { // @phpstan-ignore if.alwaysFalse
+         if ($State->closed === false) {
+            unset($State->Owners[spl_object_id($this)]);
+         }
+
+         return false;
+      }
+
+      if ($this->PrimaryScope === null) {
+         $this->PrimaryScope = $State;
+      }
+      else if ($this->SecondaryScope === null) {
+         $this->SecondaryScope = $State;
+      }
+      else {
+         $this->ExtraScopes[] = $State;
+      }
+
+      return true;
+   }
+
+   /**
+    * Register the primary generation teardown guard (e.g., Response deadline
+    * disarming, Fiber unseating, and cancelled-snapshot cleanup) using a
+    * worker-shared closure so `defer()` allocates no per-request closure.
+    *
+    * @param WeakReference<Fiber<mixed,mixed,mixed,mixed>> $Reference
+    * @param Closure(object,WeakReference<Fiber<mixed,mixed,mixed,mixed>>,bool):void $Handler
+    *
+    * @internal
+    */
+   public function guard (object $Target, WeakReference $Reference, Closure $Handler): bool
+   {
+      if ($this->settled) {
+         try {
+            $Handler($Target, $Reference, $this->cancelled);
+         }
+         catch (Throwable) {
+            // Terminal observers are isolated from one another.
+         }
+
+         return false;
+      }
+
+      if ($this->GuardHandler === null && $this->Observers === []) {
+         $this->GuardTarget = $Target;
+         $this->GuardReference = $Reference;
+         $this->GuardHandler = $Handler;
+
+         return true;
+      }
+
+      $this->Observers[] = static function (self $Observed, bool $cancelled) use ($Target, $Reference, $Handler): void {
+         $Handler($Target, $Reference, $cancelled);
+      };
+
+      return true;
+   }
+
+   /**
+    * Register one scheduler eviction callback for a weakly-held Fiber without
+    * allocating a per-binding closure.
+    *
+    * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param Closure(Fiber<mixed,mixed,mixed,mixed>,self,int):void $Evict
+    *
+    * @internal
+    */
+   public function evict (Fiber $Fiber, Closure $Evict, int $binding = 0): bool
+   {
+      if ($this->settled) {
+         try {
+            $Evict($Fiber, $this, $binding);
+         }
+         catch (Throwable) {
+            // Terminal observers are isolated from one another.
+         }
+
+         return false;
+      }
+
+      if ($this->Evict === null && $this->Observers === []) {
+         $this->Evict = $Evict;
+         $GuardRef = $this->GuardReference;
+         $this->EvictFiber = ($GuardRef !== null && $GuardRef->get() === $Fiber)
+            ? $GuardRef
+            : WeakReference::create($Fiber);
+         $this->evictBinding = $binding;
+
+         return true;
+      }
+
+      $Reference = WeakReference::create($Fiber);
+      $this->Observers[] = static function (self $Observed) use ($Reference, $Evict, $binding): void {
+         $Target = $Reference->get();
+         if ($Target !== null) {
+            $Evict($Target, $Observed, $binding);
+         }
+      };
+
+      return true;
+   }
+
+   /**
+    * Bind one teardown target notified via `disconnect()` only when this
+    * generation ends by cancellation (never on normal completion).
+    *
+    * @internal
+    */
+   public function relay (Disconnecting $Target): bool
+   {
+      if ($this->settled) {
+         if ($this->cancelled) {
+            try {
+               $Target->disconnect();
+            }
+            catch (Throwable) {
+               // Terminal observers are isolated from one another.
+            }
+         }
+
+         return false;
+      }
+
+      if ($this->CancelTarget === null && $this->Observers === []) {
+         $this->CancelTarget = $Target;
+
+         return true;
+      }
+
+      if ($this->Observers === []) {
+         $this->ExtraCancelTargets[] = $Target;
+
+         return true;
+      }
+
+      $this->Observers[] = static function (self $Observed, bool $cancelled) use ($Target): void {
+         if ($cancelled) {
+            $Target->disconnect();
+         }
+      };
+
+      return true;
    }
 
    /**
@@ -158,9 +581,9 @@ final class Cancellation implements Disconnecting
     */
    public function observe (Closure $Observer): bool
    {
-      if ($this->state !== self::ACTIVE) {
+      if ($this->settled) {
          try {
-            $Observer($this, $this->state === self::CANCELLED);
+            $Observer($this, $this->cancelled);
          }
          catch (Throwable) {
             // Terminal observers are isolated from one another.
@@ -179,7 +602,7 @@ final class Cancellation implements Disconnecting
     */
    public function finish (): bool
    {
-      return $this->settle(self::FINISHED);
+      return $this->settle(false);
    }
 
    /**
@@ -187,7 +610,7 @@ final class Cancellation implements Disconnecting
     */
    public function cancel (): bool
    {
-      return $this->settle(self::CANCELLED);
+      return $this->settle(true);
    }
 
    /**
@@ -201,36 +624,158 @@ final class Cancellation implements Disconnecting
    /**
     * Commit one terminal state and notify a stable observer snapshot.
     */
-   private function settle (int $state): bool
+   private function settle (bool $cancelled): bool
    {
-      if ($this->state !== self::ACTIVE) {
+      if ($this->settled) {
          return false;
       }
 
-      $this->state = $state;
+      $this->settled = true;
+      $this->cancelled = $cancelled;
 
       // ! Unpublish this exact generation before callbacks so pooled owners
       //   can be linked to new work without an old observer touching it.
-      $Aliases = $this->Aliases;
-      $this->Aliases = null;
+      $First = $this->FirstAlias;
+      $Second = $this->SecondAlias;
+      $Extra = $this->ExtraAliases;
+      $this->FirstAlias = null;
+      $this->SecondAlias = null;
+      $this->ExtraAliases = null;
       $Owners = self::$Owners;
-      if ($Aliases !== null && $Owners !== null) {
-         foreach ($Aliases as $Owner => $_) {
-            if (($Owners[$Owner] ?? null) === $this) {
-               unset($Owners[$Owner]);
+      if ($Owners !== null) {
+         if ($First !== null) {
+            $Owner = $First->get();
+            if ($Owner !== null && ($Owners[$Owner] ?? null) === $this) {
+               if ($Owner instanceof Fiber) {
+                  $Owners[$Owner] = null;
+               }
+               else {
+                  unset($Owners[$Owner]);
+               }
+            }
+         }
+         if ($Second !== null) {
+            $Owner = $Second->get();
+            if ($Owner !== null && ($Owners[$Owner] ?? null) === $this) {
+               if ($Owner instanceof Fiber) {
+                  $Owners[$Owner] = null;
+               }
+               else {
+                  unset($Owners[$Owner]);
+               }
+            }
+         }
+         if ($Extra !== null) {
+            foreach ($Extra as $Owner => $_) {
+               if (($Owners[$Owner] ?? null) === $this) {
+                  if ($Owner instanceof Fiber) {
+                     $Owners[$Owner] = null;
+                  }
+                  else {
+                     unset($Owners[$Owner]);
+                  }
+               }
             }
          }
       }
 
+      // ! Snapshot and clear EVERY strong reference before running any
+      //   callback so completed generations are freed synchronously by
+      //   refcounting with zero cycle-collector debt.
+      $GuardTarget = $this->GuardTarget;
+      $GuardReference = $this->GuardReference;
+      $GuardHandler = $this->GuardHandler;
+      $this->GuardTarget = null;
+      $this->GuardReference = null;
+      $this->GuardHandler = null;
+
+      $PrimaryScope = $this->PrimaryScope;
+      $SecondaryScope = $this->SecondaryScope;
+      $ExtraScopes = $this->ExtraScopes;
+      $this->PrimaryScope = null;
+      $this->SecondaryScope = null;
+      $this->ExtraScopes = [];
+
+      $Evict = $this->Evict;
+      $EvictFiber = $this->EvictFiber;
+      $evictBinding = $this->evictBinding;
+      $this->Evict = null;
+      $this->EvictFiber = null;
+      $this->evictBinding = 0;
+
+      $CancelTarget = $this->CancelTarget;
+      $ExtraCancelTargets = $this->ExtraCancelTargets;
+      $this->CancelTarget = null;
+      $this->ExtraCancelTargets = [];
+
       $Observers = $this->Observers;
       $this->Observers = [];
 
-      foreach ($Observers as $Observer) {
+      if ($GuardHandler !== null && $GuardTarget !== null && $GuardReference !== null) {
          try {
-            $Observer($this, $state === self::CANCELLED);
+            $GuardHandler($GuardTarget, $GuardReference, $cancelled);
          }
          catch (Throwable) {
             // Cancellation/cleanup must continue through every observer.
+         }
+      }
+
+      if ($PrimaryScope !== null) {
+         $id = spl_object_id($this);
+         if ($PrimaryScope->closed === false) {
+            unset($PrimaryScope->Owners[$id]);
+         }
+         if ($SecondaryScope !== null && $SecondaryScope->closed === false) {
+            unset($SecondaryScope->Owners[$id]);
+         }
+         if ($ExtraScopes !== []) {
+            foreach ($ExtraScopes as $Scope) {
+               if ($Scope->closed === false) {
+                  unset($Scope->Owners[$id]);
+               }
+            }
+         }
+      }
+
+      if ($Evict !== null && $EvictFiber !== null) {
+         $Target = $EvictFiber->get();
+         if ($Target !== null) {
+            try {
+               $Evict($Target, $this, $evictBinding);
+            }
+            catch (Throwable) {
+               // Cancellation/cleanup must continue through every observer.
+            }
+         }
+      }
+
+      if ($cancelled && $CancelTarget !== null) {
+         try {
+            $CancelTarget->disconnect();
+         }
+         catch (Throwable) {
+            // Cancellation/cleanup must continue through every observer.
+         }
+         if ($ExtraCancelTargets !== []) {
+            foreach ($ExtraCancelTargets as $Target) {
+               try {
+                  $Target->disconnect();
+               }
+               catch (Throwable) {
+                  // Cancellation/cleanup must continue through every observer.
+               }
+            }
+         }
+      }
+
+      if ($Observers !== []) {
+         foreach ($Observers as $Observer) {
+            try {
+               $Observer($this, $cancelled);
+            }
+            catch (Throwable) {
+               // Cancellation/cleanup must continue through every observer.
+            }
          }
       }
 

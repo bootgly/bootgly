@@ -78,10 +78,19 @@ return new Test(
       // # The claim stamp is a `touch()`, which CREATES the file when it is
       //   missing — a reaper that re-readied the claim between the rename and
       //   the stamp would leave a 0-byte record behind. The stamp is placed
-      //   before `load()` precisely so the corrupt-record path absorbs it; this
-      //   pins that path, since losing it would turn the stamp into a leak.
+      //   before `load()` precisely so the corrupt-record path absorbs it:
+      //   quarantining it into `failed/` and throwing instead of leaving it in
+      //   `reserved/` or dropping it silently.
       $Queue->enqueue(new Job(Recorder::class));
       file_put_contents("{$path}/default/ready/00000000001-phantom.job", '');
+
+      $corruptThrew = false;
+      try {
+         $Queue->reserve();
+      }
+      catch (RuntimeException) {
+         $corruptThrew = true;
+      }
 
       $Claimed = $Queue->reserve();
       $held = [];
@@ -92,8 +101,13 @@ return new Test(
       }
 
       yield assert(
+         assertion: $corruptThrew === true
+            && is_file("{$path}/default/failed/corrupt-00000000001-phantom.job") === true,
+         description: 'an empty job record is quarantined into failed/ and reported via RuntimeException'
+      );
+      yield assert(
          assertion: $Claimed instanceof Job,
-         description: 'an empty job record does not stop the claim scan'
+         description: 'after quarantining the empty record, the next reserve() claims the valid job'
       );
       yield assert(
          assertion: in_array('00000000001-phantom.job', $held, true) === false,

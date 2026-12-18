@@ -9,6 +9,7 @@
  */
 
 
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Connections;
@@ -64,7 +65,9 @@ if (! class_exists('U1103Runs', false)) {
 return new Test(
    description: 'TCP-75: an SSE stream whose head write ends in a lingering close never starts',
    test: new Assertions(Case: function (): Generator {
-      $Repeaters = new ReflectionProperty(Select::class, 'Repeaters');
+      // ! The loop keeps its timers in one `Timers` engine
+      $Store = new ReflectionProperty(Select::class, 'Timers');
+      $Repeaters = new ReflectionProperty(Timers::class, 'Repeaters');
 
       // ! Statics this case writes
       $OldEvent = isset(TCP_Server_CLI::$Event) ? TCP_Server_CLI::$Event : null;
@@ -163,8 +166,8 @@ return new Test(
       };
       // ! The recurring timers on the loop — none for a stream that never
       //   started
-      $Count = static function (Select $Select) use ($Repeaters): int {
-         $Set = $Repeaters->getValue($Select);
+      $Count = static function (Select $Select) use ($Store, $Repeaters): int {
+         $Set = $Repeaters->getValue($Store->getValue($Select));
 
          return is_array($Set) ? count($Set) : -1;
       };

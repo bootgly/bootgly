@@ -81,7 +81,7 @@ return new Test(
             description: 'a cache tree behind a link of its own to a safe target is not reported (' . var_export($safe, true) . ')'
          );
          yield assert(
-            assertion: $shared === ["{$base}/shared", 'mode'],
+            assertion: $shared === ["{$base}/shared", 'group'],
             description: 'a cache tree behind a link of its own to a target under a group-writable directory reports that '
                . 'directory (' . var_export($shared, true) . ')'
          );

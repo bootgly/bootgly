@@ -56,7 +56,9 @@ $probe = function (callable $call): array {
 };
 
 // ! The single job the stub server holds in its ready set
-$Payload = serialize(new Job('send-invoice', ['id' => 42]));
+$Job = new Job('send-invoice', ['id' => 42]);
+$JobToken = sprintf('%020d:%s', 1, $Job->id);
+$Payload = serialize($Job);
 
 /**
  * Fork a stub server that answers by command VERB, so one script stays valid whatever
@@ -117,7 +119,7 @@ $scenario = function (array $answers, callable $drive, float $delay = 0.0): arra
             $first = false;
 
             $answer = $answers[$verb] ?? null;
-            @fwrite($Peer, $answer === null ? "+OK\r\n" : $answer($counts[$verb]));
+            @fwrite($Peer, $answer === null ? "+OK\r\n" : $answer($counts[$verb], $command));
          }
 
          @fclose($Peer);
@@ -210,14 +212,21 @@ $config = function (int $port, float $timeout, array $extra = []): array {
    ] + $extra;
 };
 
-// ! One job in the ready set: the first ZRANGEBYSCORE offers it, later ones are empty
+// ! One job in the ready set: the first reserve EVAL offers it, later ones are empty; enqueue/complete return :1
+$reserveSeen = 0;
 $answers = [
-   'ZCARD'         => fn (int $seen): string => ":1\r\n",
-   'ZRANGEBYSCORE' => fn (int $seen): string => $seen === 1
-      ? "*1\r\n$" . strlen($Payload) . "\r\n{$Payload}\r\n"
-      : "*0\r\n",
-   'ZREM'          => fn (int $seen): string => ":1\r\n",
-   'ZADD'          => fn (int $seen): string => ":1\r\n",
+   'ZCARD' => fn (int $seen, string $raw): string => ":1\r\n",
+   'EVAL'  => function (int $seen, string $raw) use (&$reserveSeen, $JobToken, $Payload): string {
+      if (str_contains($raw, 'ZRANGEBYSCORE') === true) {
+         $reserveSeen++;
+
+         return $reserveSeen === 1
+            ? "*3\r\n$" . strlen($JobToken) . "\r\n{$JobToken}\r\n$" . strlen($Payload) . "\r\n{$Payload}\r\n:0\r\n"
+            : "*0\r\n";
+      }
+
+      return ":1\r\n";
+   },
 ];
 
 // @ One slow first reply with a sub-second configured timeout: the abandoned reply used

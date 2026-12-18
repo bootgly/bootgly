@@ -66,5 +66,9 @@ return new Suite(
       '1.15-apcu-ttl-horizon',
       // # 1.4.0: an APCu tag index keeps the longest lifetime written to it
       '1.16-apcu-tag-index-lifetime',
+      // # 1.5.0: per-project File/Redis/Shared isolation, /tmp fallback warning & eager probe()
+      '1.17-project-isolation',
+      '5.10-shared-project-isolation',
+      '1.18-config-root-and-warn',
    ]
 );

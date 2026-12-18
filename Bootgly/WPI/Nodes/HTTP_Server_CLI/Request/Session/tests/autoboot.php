@@ -37,5 +37,7 @@ return new Suite(
       '6.2-session_trace_redaction',
       // # 1.4.0: the Cache handler refuses a lifetime below 1 second
       '7.1-cache-handler-lifetime_floor',
+      // # 1.5.0: File and Cache session handlers isolate per mounted project
+      '8.1-project_isolation',
    ]
 );

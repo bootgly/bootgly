@@ -22,7 +22,7 @@ return new Suite(
 
       // @ A project context is required for the process state lock.
       if ( ! defined('BOOTGLY_PROJECT') ) {
-         $projectFile = BOOTGLY_ROOT_DIR . 'projects/Demo/WS_Server_CLI/WS_Server_CLI.Project.php';
+         $projectFile = BOOTGLY_ROOT_DIR . 'projects/Demo/HTTP_Server_CLI/HTTP_Server_CLI.Project.php';
          $TestProject = require $projectFile;
          define('BOOTGLY_PROJECT', $TestProject);
       }
@@ -75,6 +75,8 @@ return new Suite(
       '3.1-validation',
       '4.1-channels',
       // # H-WS-1 — permessage-deflate without context takeover
-      '5.1-compression'
+      '5.1-compression',
+      // # 1.5.0 (OL-POLL-1): >64 KiB WebSocket frame burst under edge-triggered Poll
+      '5.2-edge_frame_burst',
    ]
 );

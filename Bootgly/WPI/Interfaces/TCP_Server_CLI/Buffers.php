@@ -50,10 +50,10 @@ final class Buffers
 {
    /**
     * The slots PHP's variable parser (`parse_str()`) starts each nested
-    * array with: one since PHP 8.4.27 and 8.5.12 (`array_init_singleton()`),
-    * the 8-slot minimum before.
+    * array with: one since PHP 8.5.12 (`array_init_singleton()`), the
+    * 8-slot minimum before.
     */
-   public const int NESTED = PHP_VERSION_ID >= 80512 || (PHP_VERSION_ID >= 80427 && PHP_VERSION_ID < 80500) ? 1 : 8;
+   public const int NESTED = PHP_VERSION_ID >= 80512 ? 1 : 8;
    /** Zend MM small-allocation bin sizes, in bytes. */
    private const array BINS = [
       8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256,
@@ -148,6 +148,9 @@ final class Buffers
       // !
       $wanted = max(0, $bytes);
       $growth = $wanted - $this->retained;
+      if ($growth === 0) {
+         return true;
+      }
       $share = $this->Share->value;
 
       // ? Growth must fit the budget and this owner's share of it.
@@ -161,8 +164,11 @@ final class Buffers
          // ? `Shares::Transport` (value 0) is capped by the whole budget,
          //   which the line above already tests: its share never exceeds
          //   the total (`held[s] <= total`), so only another share is checked
-         if ($share !== 0 && $growth > $this->limit($limit) - self::$held[$share]) {
-            return false;
+         if ($share !== 0) {
+            $cap = $share === 1 ? intdiv($limit, 2) : intdiv($limit, 4);
+            if ($growth > $cap - self::$held[$share]) {
+               return false;
+            }
          }
       }
 
@@ -174,6 +180,20 @@ final class Buffers
 
       // :
       return true;
+   }
+
+   /**
+    * Bytes currently held in the worker ledger for one `$Share`, or across
+    * transient (`Transport` + `Inbound`) shares when `$Share` is `null`.
+    */
+   public static function measure (null|Shares $Share = null): int
+   {
+      if ($Share !== null) {
+         return self::$held[$Share->value];
+      }
+
+      // :
+      return self::$held[Shares::Transport->value] + self::$held[Shares::Inbound->value];
    }
 
    /** Cap this owner's share of a worker budget of `$budget` bytes. */
@@ -338,14 +358,14 @@ final class Buffers
    /** Return this owner's complete reservation. Idempotent. */
    public function release (): void
    {
+      if ($this->retained === 0) {
+         return;
+      }
       // ? A token reserved before the last reset() holds nothing in this ledger
       if ($this->stamp !== self::$epoch) {
          $this->stamp = self::$epoch;
          $this->retained = 0;
 
-         return;
-      }
-      if ($this->retained === 0) {
          return;
       }
 
@@ -376,6 +396,8 @@ final class Buffers
 
    public function __destruct ()
    {
-      $this->release();
+      if ($this->retained !== 0) {
+         $this->release();
+      }
    }
 }

@@ -1,0 +1,141 @@
+<?php
+/*
+ * --------------------------------------------------------------------------
+ * Bootgly PHP Framework
+ * Developed by Rodrigo Vieira (@rodrigoslayertech)
+ * Copyright (c) 2023-present Bootgly and contributors
+ * Licensed under MIT
+ * --------------------------------------------------------------------------
+ */
+
+// The PHP 8.6 readiness API (`Io\Poll`) as `Bootgly\WPI\Events\Poll` uses it, for an
+// analysis pinned to PHP 8.5 (and for level-9 list shapes on PHP 8.6). Signatures read
+// by reflection on PHP 8.6.0.
+//
+// PHPStan's bundled stubs mark `StreamPollHandle` and `Time\Duration` `@since 8.6`, so
+// the 8.5 target does not know them; they also declare `Context::add()`,
+// `Context::wait()` and the `Watcher` event lists as bare arrays, and `Context`'s
+// default backend as `Epoll` (PHP 8.6.0: `Auto`).
+
+
+namespace {
+   final class StreamPollHandle implements \Io\Poll\Handle
+   {
+      /**
+       * @param resource $stream
+       */
+      public function __construct ($stream) {}
+
+      /**
+       * @return resource
+       */
+      public function getStream () {}
+
+      public function isValid (): bool {}
+   }
+}
+
+namespace Time {
+   final readonly class Duration
+   {
+      public int $seconds;
+      public int $nanoseconds;
+      public bool $negative;
+
+
+      private function __construct () {}
+
+      /**
+       * @param array<string,mixed> $data
+       */
+      public function __unserialize (array $data): void {}
+
+      public static function fromSeconds (int $seconds, int $nanoseconds = 0): Duration {}
+
+      public static function fromNanoseconds (int $nanoseconds): Duration {}
+
+      public static function fromMicroseconds (int $microseconds): Duration {}
+
+      public static function fromMilliseconds (int $milliseconds): Duration {}
+
+      public static function fromMinutes (int $minutes): Duration {}
+
+      public static function fromHours (int $hours): Duration {}
+
+      public static function fromIso8601DurationString (string $specification): Duration {}
+
+      public function negate (): Duration {}
+
+      public function absolute (): Duration {}
+
+      public function add (Duration $duration): Duration {}
+
+      public function sub (Duration $duration): Duration {}
+
+      public function multiplyBy (int $factor): Duration {}
+
+      public function divideBy (int $divisor): Duration {}
+
+      public static function compare (Duration $a, Duration $b): int {}
+   }
+}
+
+namespace Io\Poll {
+   final class Context
+   {
+      public function __construct (Backend $backend = Backend::Auto) {}
+
+      /**
+       * @param list<Event> $events
+       */
+      public function add (Handle $handle, array $events, mixed $data = null): Watcher {}
+
+      /**
+       * @return list<Watcher>
+       *
+       * @throws FailedPollWaitException
+       */
+      public function wait (null|\Time\Duration $timeout = null, null|int $maxEvents = null): array {}
+
+      public function getBackend (): Backend {}
+   }
+
+   final class Watcher
+   {
+      final private function __construct () {}
+
+      public function getHandle (): Handle {}
+
+      /**
+       * @return list<Event>
+       */
+      public function getWatchedEvents (): array {}
+
+      /**
+       * @return list<Event>
+       */
+      public function getTriggeredEvents (): array {}
+
+      public function getData (): mixed {}
+
+      public function hasTriggered (Event $event): bool {}
+
+      public function isActive (): bool {}
+
+      /**
+       * @param list<Event> $events
+       */
+      public function modify (array $events, mixed $data = null): void {}
+
+      /**
+       * @param list<Event> $events
+       */
+      public function modifyEvents (array $events): void {}
+
+      public function modifyData (mixed $data): void {}
+
+      public function remove (): void {}
+   }
+
+   class HandleAlreadyWatchedException extends PollException {}
+}

@@ -11,6 +11,9 @@ return new Suite(
    autoReport: true,
    autoSummarize: true,
    exitOnFailure: true,
+   // ! PHP 8.5's tracing JIT hits a NULL-dereference SIGSEGV in 3.5-worker-loop
+   //   (an engine defect): run this suite with the JIT off until that is fixed
+   JIT: false,
    // * Data
    suiteName: __NAMESPACE__,
    tests: [
@@ -49,5 +52,15 @@ return new Suite(
       '1.13-config-dump',
       '1.14-config-trace',
       '4.5-redis-auth-trace',
+      // # 1.5.0: Sync test driver, promoted Worker loop and supervised multi-worker consumption
+      '5.1-sync-driver',
+      '3.5-worker-loop',
+      '3.6-worker-supervised',
+      // # 1.5.0: Phase 3 — FIFO tie-breaking, file hardening, project isolation, fail-loud worker, atomic Redis Lua
+      '1.15-same-second-fifo',
+      '1.16-file-hardening-and-durability',
+      '1.17-project-isolation',
+      '3.7-worker-fail-loud',
+      '4.6-redis-lua-and-ext-errors',
    ]
 );

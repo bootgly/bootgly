@@ -54,10 +54,16 @@ return new Suite(
       // # Terminal control sequences never reach the operator (M9)
       '3.3-formatter-controls',
       '8.6-viewer-controls',
-      // # 1.0.x (LOGS-1, LOGS-9, LOGS-14, LOGS-15): rotation under the append lock
+      // # 1.0.x: rotation under the append lock
       '7.2-file-rotation-lock',
       '7.3-file-rotation-policy',
-      // # 1.3.x (LOGS-3): Display::NONE mutes only the Stream handlers
+      // # 1.3.x: Display::NONE mutes only the Stream handlers
       '2.3-logger-display-none',
+      // # 1.5.x: a lost creation race never creates through a dangling link
+      '9.8-file-creation-race',
+      // # 1.5.x: where hard links fail, a log is created in place only in a directory nobody else can write
+      '9.9-file-linkless-creation',
+      // # 1.5.0: Backlog discovers storage/projects/<scope>/logs and storage/logs/<project> without following symlinks
+      '10.4-backlog-project-discovery',
    ]
 );

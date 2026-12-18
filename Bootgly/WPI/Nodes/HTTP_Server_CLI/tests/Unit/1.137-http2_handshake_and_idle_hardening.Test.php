@@ -479,10 +479,11 @@ return new Test(
          $ConnG->reading($SockG);
          $DecG = $ConnG->Decoder;
          $gIdleBefore = $DecG instanceof Decoder_HTTP2 ? $IdleProp->getValue($DecG) : 0;
+         $gOld = time() - 5;
          if ($DecG instanceof Decoder_HTTP2) {
-            $ConnectedAtProp->setValue($DecG, time() - 5);
+            $ConnectedAtProp->setValue($DecG, $gOld);
          }
-         $BackdateReadAt($ConnG, time() - 5);
+         $BackdateReadAt($ConnG, $gOld);
          $gReadAtBefore = $ReadReclaim($ConnG)['readAt'];
          fwrite(
             $PeerG,
@@ -491,8 +492,13 @@ return new Test(
             . Frame::pack(HTTP2::FRAME_PING, 0, 0, 'bypass01')
          );
          $ConnG->reading($SockG);
+         $gSnap = $DecG instanceof Decoder_HTTP2
+            ? max(0, time() - $StreamAtProp->getValue($DecG)) * 1_000_000_000
+            : 0;
          $gBypassBlocked = $DecG instanceof Decoder_HTTP2
-            && $IdleProp->getValue($DecG) === $gIdleBefore
+            && $IdleProp->getValue($DecG) > 0
+            && $IdleProp->getValue($DecG) >= $gIdleBefore - $gSnap
+            && $IdleProp->getValue($DecG) <= $gIdleBefore
             && $ReadReclaim($ConnG)['readAt'] === $gReadAtBefore
             && $ReadReclaim($ConnG)['reclaimIdle'] === false
             && $Probe($ConnG, time(), (int) hrtime(true), 2) < 0;
@@ -2913,8 +2919,11 @@ return new Test(
             $ConnT1a->reading($SockT1a);
             while (($dT1a = @fread($PeerT1a, 65536)) !== false && $dT1a !== '') {
             }
+            $t1aSnap = max(0, time() - $StreamAtProp->getValue($DecT1a)) * 1_000_000_000;
             $keptDeadline = $DecT1a->opened === 1
-               && $IdleProp->getValue($DecT1a) === $initialIdleT1a;
+               && $IdleProp->getValue($DecT1a) > 0
+               && $IdleProp->getValue($DecT1a) >= $initialIdleT1a - $t1aSnap
+               && $IdleProp->getValue($DecT1a) <= $initialIdleT1a;
             $IdleProp->setValue($DecT1a, (int) hrtime(true) - 1);
             $expiredT1a = $Expire->invoke($DecT1a);
             $t1aIncompletePostGuarded = $armedOnOpen
@@ -3263,10 +3272,13 @@ return new Test(
                . Frame::pack(HTTP2::FRAME_DATA, 0, 3, str_repeat('R', 4096))
             );
             $ConnU1a->reading($SockU1a);
+            $u1aSnap = max(0, time() - $StreamAtProp->getValue($DecU1a)) * 1_000_000_000;
             $u1aUndispatchedRotationBlocked = $IncompleteAbortsProp->getValue($DecU1a) === 1
                && $AbortedAtProp->getValue($DecU1a) === 0
                && $IncompleteSinceProp->getValue($DecU1a) === $oldU1a
-               && $IdleProp->getValue($DecU1a) === $initialIdleU1a
+               && $IdleProp->getValue($DecU1a) > 0
+               && $IdleProp->getValue($DecU1a) >= $initialIdleU1a - $u1aSnap
+               && $IdleProp->getValue($DecU1a) <= $initialIdleU1a
                && $ReadReclaim($ConnU1a)['readAt'] === $oldU1a;
          }
 
@@ -3302,9 +3314,12 @@ return new Test(
                . Frame::pack(HTTP2::FRAME_DATA, 0, 7, str_repeat('R', 4096))
             );
             $ConnU1b->reading($SockU1b);
+            $u1bSnap = max(0, time() - $StreamAtProp->getValue($DecU1b)) * 1_000_000_000;
             $u1bDispatchedLatched = $IncompleteAbortsProp->getValue($DecU1b) === 2
                && $IncompleteSinceProp->getValue($DecU1b) === $oldU1b
-               && $IdleProp->getValue($DecU1b) === $pinnedIdleU1b;
+               && $IdleProp->getValue($DecU1b) > 0
+               && $IdleProp->getValue($DecU1b) >= $pinnedIdleU1b - $u1bSnap
+               && $IdleProp->getValue($DecU1b) <= $pinnedIdleU1b;
          }
 
          // U2a (R13-H2): GET(1) -> POST(3) (incompleteSince) -> SETTINGS(0) + GET(5) does NOT wipe

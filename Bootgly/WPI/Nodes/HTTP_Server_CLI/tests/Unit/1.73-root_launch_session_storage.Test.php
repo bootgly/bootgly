@@ -47,8 +47,8 @@ return new Test(
       $from = (int) strpos($source, 'function __construct (');
       $body = substr($source, $from, (int) strpos($source, 'function read (', $from) - $from);
       yield assert(
-         assertion: str_contains($body, "if (\$cache['driver'] === 'file' && is_string(\$cache['path'] ?? null) === false) { \$cache['path'] = self::store(BOOTGLY_STORAGE_DIR . 'sessions'); }"),
-         description: 'the default file store (no path) is prepared by store() under storage/sessions'
+         assertion: str_contains($body, "if (\$cache['driver'] === 'file' && is_string(\$cache['path'] ?? null) === false) { \$cache['path'] = self::store(Context::locate('sessions')); }"),
+         description: 'the default file store (no path) is prepared by store() under Context::locate(\'sessions\')'
       );
 
       // @ store() itself, on a scratch storage

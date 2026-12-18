@@ -213,15 +213,19 @@ PHP;
             if (is_resource($Pin)) {
                fclose($Pin);
             }
-            $Expect("(PID: {$pinned}) recycled.", 3.0);
-            usleep(1_100_000);
+            $Expect("(PID: {$pinned}) recycled.", 5.0);
+            usleep(1_500_000);
             // # A connection the current worker accepts: it will drain it
             $Pin = $Pins[] = $Connect();
             usleep(100_000);
             $forks = substr_count($Read(), 'recycling, forking its replacement');
             // @@ Requests until one triggers the recycle (Connection: close)
             $closed = false;
+            $served = 0;
+            $switched = false;
+            $switchStarted = 0;
             for ($request = 0; $closed === false && $request < 4; $request++) {
+               $requestStarted = hrtime(true);
                $Client = $Connect();
                if ($Client === false) {
                   break;
@@ -229,30 +233,60 @@ PHP;
                @fwrite($Client, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
                $buffer = '';
                $deadline = hrtime(true) + 3_000_000_000;
-               while (hrtime(true) < $deadline && str_contains($buffer, "\r\n\r\n") === false) {
-                  $chunk = @fread($Client, 8192);
-                  if ($chunk === false || $chunk === '') {
-                     usleep(5_000);
-
-                     continue;
-                  }
-                  $buffer .= $chunk;
-               }
-               $closed = preg_match('/^Connection:\s*close/mi', $buffer) === 1;
-               // ! The worker that recycles in this cycle: its answer's body
-               $stop = hrtime(true) + 1_000_000_000;
-               while ($closed && hrtime(true) < $stop && preg_match('/\r\n\r\n(\d+)$/', $buffer) !== 1) {
+               while (hrtime(true) < $deadline) {
                   $chunk = @fread($Client, 8192);
                   if ($chunk !== false && $chunk !== '') {
                      $buffer .= $chunk;
+                     $head = strpos($buffer, "\r\n\r\n");
+                     if (
+                        $head !== false
+                        && preg_match('/^Content-Length:\s*(\d+)/mi', $buffer, $Match) === 1
+                        && strlen($buffer) >= $head + 4 + (int) $Match[1]
+                     ) {
+                        break;
+                     }
+
+                     continue;
+                  }
+                  if (feof($Client)) {
+                     break;
+                  }
+                  usleep(5_000);
+               }
+               $head = strpos($buffer, "\r\n\r\n");
+               if ($head !== false) {
+                  $body = (int) substr($buffer, $head + 4);
+                  if ($body > 0) {
+                     if ($served === 0) {
+                        $served = $body;
+                     }
+                     else if ($body !== $served) {
+                        // ? The worker that accepted our pin already started
+                        //   draining mid-loop and its replacement answered:
+                        //   stop here so we do not burn requests on it
+                        $switched = true;
+                        $switchStarted = $requestStarted;
+                        fclose($Client);
+                        break;
+                     }
                   }
                }
-               if ($closed && preg_match('/\r\n\r\n(\d+)$/', $buffer, $Match) === 1) {
-                  $pinned = (int) $Match[1];
-               }
+               $closed = preg_match('/^Connection:\s*close/mi', $buffer) === 1;
                fclose($Client);
             }
-            $triggered = hrtime(true);
+            // ! Always track the actual worker serving this cycle (never leave
+            //   $pinned stale as an earlier recycled PID if the gate held)
+            if ($served > 0) {
+               $pinned = $served;
+            }
+            // ? If scheduling jitter kept the worker gated until after the
+            //   requests, wait for its own `await()` recycle notice before
+            //   timing the master's Interactive fork latency (never fold the
+            //   worker's 1 s ticker into the master prompt latency)
+            if ($closed === false && $pinned > 0) {
+               $Expect("Worker (PID: {$pinned}) recycling:", 3.0);
+            }
+            $triggered = $switched ? $switchStarted : hrtime(true);
             while (
                substr_count($Read(), 'recycling, forking its replacement') === $forks
                && hrtime(true) - $triggered < 2_000_000_000

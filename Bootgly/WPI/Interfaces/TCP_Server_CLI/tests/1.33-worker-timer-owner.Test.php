@@ -12,6 +12,7 @@ use Bootgly\ACI\Events\Loops;
 use Bootgly\ACI\Events\Scheduler;
 use Bootgly\ACI\Events\Timer;
 use Bootgly\ACI\Events\Timer\Registry;
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Events;
 use Bootgly\WPI\Events\Select;
@@ -31,7 +32,9 @@ return new Test(
    test: function () {
       $Reflection = new ReflectionClass(Select::class);
       $tick = $Reflection->getMethod('tick');
-      $Repeaters = $Reflection->getProperty('Repeaters');
+      // ! The loop's recurring timers live in the timer engine it composes
+      $Timers = $Reflection->getProperty('Timers');
+      $Repeaters = new ReflectionProperty(Timers::class, 'Repeaters');
       // ! A loop with no timers of its own
       $Legacy = new class implements Events, Loops, Scheduler {
          public int $asked = 0;
@@ -72,7 +75,7 @@ return new Test(
             $runs++;
          });
          $Evidence['loop'] = [
-            array_values(array_column($Repeaters->getValue($Loop), 'interval')),
+            array_values(array_column($Repeaters->getValue($Timers->getValue($Loop)), 'interval')),
             Registry::snapshot(),
          ];
 
@@ -85,12 +88,12 @@ return new Test(
          $first = $runs;
          $wait($registered + (int) (2.05 * $NS));
          $tick->invoke($Loop);
-         $Evidence['runs'] = [$early, $first, $runs, count($Repeaters->getValue($Loop))];
+         $Evidence['runs'] = [$early, $first, $runs, count($Repeaters->getValue($Timers->getValue($Loop)))];
 
          // @ C) A loop without the capability: one persistent static Timer task
          TCP_Server_CLI::$Event = $Legacy;
          $Repeat->invoke($Server, 30, static function (): void {});
-         $Evidence['legacy'] = [count(Registry::snapshot()), $Legacy->asked, count($Repeaters->getValue($Loop))];
+         $Evidence['legacy'] = [count(Registry::snapshot()), $Legacy->asked, count($Repeaters->getValue($Timers->getValue($Loop)))];
          Timer::del();
 
          // @ D) Pin: `repeat()` is the one place that adds a static Timer task

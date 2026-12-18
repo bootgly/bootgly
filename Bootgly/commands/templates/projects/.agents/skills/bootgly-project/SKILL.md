@@ -11,11 +11,11 @@ Commands are written `bootgly …`. Without the global wrapper, run `php ../boot
 The rules live in `<kit>/projects/.agents/rules/`; this skill links them as `../../../.agents/rules/<Section>.md`.
 Read them first, above all [Organizational_structures.md](../../../.agents/rules/Organizational_structures.md) and
 [Workflow_pipelines.md](../../../.agents/rules/Workflow_pipelines.md); the flag reference is `<kit>/AGENTS.md`. Work from
-`<kit>/projects/` (or the kit root): started inside `projects/<Name>/`, agents stop at the project repository and miss the
-rules. Never commit in the kit repository. Never edit `Bootgly/`, `Console/`, `Web/`, `projects/Bootgly.projects.php`,
-`projects/AGENTS.md` or `projects/.agents/`. The `bootgly-` prefix in `projects/.agents/skills/` is reserved: `kit boot`
-rewrites or removes each skill it stamped (and its `projects/.claude/skills/` link), and one of the user's under a name
-Bootgly ships keeps that Bootgly skill out — so a skill of the user's own takes another name.
+the kit root, `<kit>/projects/`, or a booted `projects/<Name>/` (`project <Name> boot` requires `kit boot` ready and
+equips the project with `AGENTS.md` and `.agents/`). Never commit in the kit repository. Never edit `Bootgly/`,
+`Console/`, `Web/`, `projects/Bootgly.projects.php`, `projects/AGENTS.md` or `.agents/` (kit, `projects/` or project).
+The `bootgly-` prefix in `.agents/skills/` is reserved: `kit boot` rewrites or removes each skill it stamped, and one of
+the user's under a name Bootgly ships keeps that Bootgly skill out — so a skill of the user's own takes another name.
 
 ## 1. Decide first
 
@@ -47,9 +47,10 @@ bootgly projects create Tool --interfaces=CLI --yes               # console app
 projects/Shop/
 ├── Shop.Project.php          ← the signature: returns the Project; named after the LAST path segment
 ├── router/                   ← WPI only: router.index.php lists route sets → routes/Welcome.routes.php
-├── schedule.php              ← cron jobs: `project Shop schedule run|list`
+├── schedule.php              ← cron jobs: `project Shop schedule run|list`; add `queues.php` for `project Shop queue run|list`
 ├── tests/autoboot.php        ← the Suites registry → tests/example/
-└── .gitignore                ← /vendor/ and configs/**/.env
+├── AGENTS.md                 ← project agent guide (yours to extend; `.agents/` is gitignored & kit-managed)
+└── .gitignore                ← /vendor/, /.agents/, *.local.md, *.override.md and configs/**/.env
 ```
 
 Create migrations and seeders with `bootgly project Shop migrate create <name>` and `seed create <name>`
@@ -106,10 +107,9 @@ bootgly projects import https://github.com/acme/shop.git Shop --interfaces=WPI -
 
 ## 5. Adopt a project: `boot`
 
-`bootgly project MyNotes boot` turns a `--from` copy, a shipped example or a `--no-git` project into its own
-git repository, with the current files as the first commit. A nested project inside another project's
-repository (`App/API` inside a booted `App`) joins that repository instead. After `project MyNotes boot`, before
-any git write of your own, `git -C MyNotes rev-parse --show-toplevel` must print the project directory; if not, stop and ask.
+`bootgly project MyNotes boot` verifies `kit boot`, equips `AGENTS.md` and gitignored `.agents/`, and turns a `--from`
+copy, example or `--no-git` project into its own git repo (first commit). Nested projects (`App/API` under a booted
+`App`) join that repo instead. Before any git write, check `git -C MyNotes rev-parse --show-toplevel` matches it.
 
 ## 6. The signature
 
@@ -159,18 +159,18 @@ bootgly project Shop show                  # its running instances; if you did n
 PORT=18080 bootgly project Shop start      # WPI: daemonizes, prints the banner, returns
 curl -s http://localhost:18080/
 bootgly project Shop logs --since=15m      # past records; `logs -f` never exits
+bootgly project Shop queue run             # queue worker (from `queues.php`; `queue list` inspects)
 bootgly project Shop reload 18080          # hot-reload code (SIGUSR2)
 bootgly project Shop restart 18080
 bootgly project Shop stop 18080            # that instance only; no port = every instance
+bootgly project Shop startup               # systemd units: server, `.schedule` (`ExecReload`), `.queue`
 bootgly projects show --json               # every running instance in the kit
 ```
 
 - `start -f` (foreground), `-i` and `-m` keep the terminal busy, so run them only as a background task.
-- A CLI project runs `boot` in the foreground; its instance is its PID (`stop <PID>`). Interactivity is read from
-  STDIN, so a stdout pipe alone does not stop a full-screen program: `BOOTGLY_TTY=0` makes it run headless — the
-  platform's build skill gives its smoke test.
-- "Project not registered": create or import the project. Never hand-edit the registry.
-  "No project file found": the signature file is not named `<Leaf>.Project.php`.
+- A CLI project runs `boot` in the foreground (`stop <PID>`). Interactivity reads STDIN, so set `BOOTGLY_TTY=0`
+  to run headless — the platform's build skill gives its smoke test.
+- "Project not registered": create or import it (never edit the registry). "No project file found": check `<Leaf>.Project.php`.
 
 ## 8. Composer, per project
 

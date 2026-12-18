@@ -11,6 +11,7 @@
 
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Frame;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Header;
 
 
@@ -57,13 +58,19 @@ return new Test(
       // ! A Header that held a head and was cleared
       $Cleared = new Header;
       $Cleared->define("host: a\r\n");
+      $definedWeight = $Cleared->weigh();
+      $expectedWeight = Frame::weigh($Cleared->raw, $Cleared->fields);
       $Cleared->clear();
       $Header = new Header;
 
       yield assert(
          assertion: [$Header->raw, $Header->length] === [$Cleared->raw, $Cleared->length]
-            && isSet($Header->raw, $Header->length),
-         description: 'A fresh Header equals a cleared one, and both slots are set',
+            && isSet($Header->raw, $Header->length)
+            && $Header->weigh() === 0
+            && $Cleared->weigh() === 0
+            && $definedWeight === $expectedWeight
+            && $definedWeight > 0,
+         description: 'A fresh Header equals a cleared one, both slots are set, and weigh() matches Frame::weigh()',
       );
    }
 );

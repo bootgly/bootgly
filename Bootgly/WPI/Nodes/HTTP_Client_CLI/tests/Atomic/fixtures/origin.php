@@ -29,6 +29,16 @@ return static function (string $address, Closure $Answer, string $log, array $TL
       return $PID;
    }
 
+   // ! Reset SIGTERM to default so an inherited server signal handler in the
+   //   parent test runner cannot prevent the caller's cleanup SIGTERM from
+   //   terminating this helper.
+   if (function_exists('pcntl_async_signals')) {
+      pcntl_async_signals(false);
+   }
+   if (function_exists('pcntl_signal')) {
+      pcntl_signal(SIGTERM, SIG_DFL);
+   }
+
    $scheme = $TLS === [] ? 'tcp' : 'tls';
    $Context = stream_context_create($TLS === [] ? [] : ['ssl' => $TLS]);
    $Server = @stream_socket_server(

@@ -11,6 +11,9 @@ return new Suite(
    autoReport: true,
    autoSummarize: true,
    exitOnFailure: true,
+   // ! PHP 8.5's tracing JIT crashes long-running CLI suites with SIGSEGV
+   //   (PHP-7 engine defect): run this suite with the JIT off until fixed
+   JIT: false,
    // * Data
    suiteName: __NAMESPACE__,
    tests: [
@@ -109,5 +112,17 @@ return new Suite(
       '1.58-gathered-encoder-length',
       '1.59-gathered-unwound-read',
       '1.60-gathered-doomed-write',
+      // # 1.5.0 (multi-listener): several listeners under one master and one worker pool
+      '1.61-multi-listener-configs',
+      '1.62-multi-listener-transport',
+      '1.63-multi-listener-lifecycle',
+      // # 1.5.0 (OL-POLL-1): Edge-triggered epoll Drain contract, FIN+data ReadHangUp, accept backlog & TLS records
+      '1.64-edge-drained-flag',
+      '1.65-edge-fin-with-data',
+      '1.66-edge-accept-backlog',
+      '1.67-edge-tls-records',
+      // # 1.5.0: a master outlives a process-state save it cannot make — reported, then saved by a later turn
+      '1.68-revive-state-refusal',
+      '1.69-pause-resume-state-refusal',
    ]
 );

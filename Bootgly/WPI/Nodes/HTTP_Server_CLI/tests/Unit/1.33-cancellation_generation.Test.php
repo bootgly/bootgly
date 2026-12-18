@@ -4,7 +4,10 @@
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Events\Cancellation;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 
 
 return new Test(
@@ -484,6 +487,131 @@ return new Test(
                'cancelled' => true,
             ]],
             'disconnect_owner_purged' => true,
+         ])
+         ->assert();
+
+      // # Backed public private(set) state properties match check() and stay sealed
+      $ActiveProp = Cancellation::open(new stdClass);
+      $FinishedProp = Cancellation::open(new stdClass);
+      $FinishedProp->finish();
+      $CancelledProp = Cancellation::open(new stdClass);
+      $CancelledProp->cancel();
+
+      $settledSealed = false;
+      try {
+         $ActiveProp->settled = true; // @phpstan-ignore assign.propertyReadOnly
+      }
+      catch (Error) {
+         $settledSealed = true;
+      }
+      $cancelledSealed = false;
+      try {
+         $ActiveProp->cancelled = true; // @phpstan-ignore assign.propertyReadOnly
+      }
+      catch (Error) {
+         $cancelledSealed = true;
+      }
+      $SettledRef = new ReflectionProperty(Cancellation::class, 'settled');
+      $CancelledRef = new ReflectionProperty(Cancellation::class, 'cancelled');
+
+      yield new Assertion(
+         description: 'settled and cancelled are backed public private(set) properties matching terminal state',
+      )
+         ->expect([
+            'active' => [$ActiveProp->settled, $ActiveProp->cancelled],
+            'finished' => [$FinishedProp->settled, $FinishedProp->cancelled],
+            'cancelled' => [$CancelledProp->settled, $CancelledProp->cancelled],
+            'settled_sealed' => $settledSealed && $SettledRef->isPrivateSet() && $SettledRef->isVirtual() === false,
+            'cancelled_sealed' => $cancelledSealed && $CancelledRef->isPrivateSet() && $CancelledRef->isVirtual() === false,
+         ])
+         ->to->be([
+            'active' => [false, false],
+            'finished' => [true, false],
+            'cancelled' => [true, true],
+            'settled_sealed' => true,
+            'cancelled_sealed' => true,
+         ])
+         ->assert();
+
+      // # Ownership::fetch() -> Ownership::close() -> Cancellation::retain($Scope, $State) closed-scope race
+      $RaceScope = new stdClass;
+      $WarmToken = Cancellation::open(new stdClass);
+      $WarmToken->retain($RaceScope);
+      $FetchedState = Ownership::fetch($RaceScope);
+      Ownership::close($RaceScope);
+      $LateToken = Cancellation::open(new stdClass);
+      $lateRetained = $LateToken->retain($RaceScope, $FetchedState);
+
+      // # Exchange::finish(200) with an unsettled lease still cancels on late relay()
+      $LateExchange = new Exchange;
+      $UnsettledLease = Cancellation::open(new stdClass);
+      $LateExchange->claim($UnsettledLease);
+      $LateExchange->finish(200);
+      $LateExchange->relay($UnsettledLease);
+
+      // # Cancellation::link() and claim() displace $Readers-backed owners (Response)
+      $RespInit = new ReflectionMethod(Response::class, 'initialize');
+      $RespInit->invoke(null);
+      $RespOwner = new Response;
+      $RespTokProp = new ReflectionProperty(Response::class, 'Cancellation');
+      $RespLinkedProp = new ReflectionProperty(Response::class, 'linked');
+      $Tok1 = Cancellation::open(new stdClass);
+      $RespTokProp->setValue($RespOwner, $Tok1);
+      $RespLinkedProp->setValue($RespOwner, true);
+      $Tok2 = Cancellation::open(new stdClass);
+      $claimedPrior = Cancellation::claim($RespOwner, $Tok2);
+      $fetchedAfterClaim = Cancellation::fetch($RespOwner);
+      $Tok2->finish();
+      $fetchedAfterClaimFinish = Cancellation::fetch($RespOwner);
+
+      $Tok3 = Cancellation::open(new stdClass);
+      $RespTokProp->setValue($RespOwner, $Tok3);
+      $RespLinkedProp->setValue($RespOwner, true);
+      $Tok4 = Cancellation::open(new stdClass);
+      Cancellation::link($RespOwner, $Tok4);
+      $tok3CancelledOnLink = $Tok3->cancelled;
+      $Tok4->finish();
+      $fetchedAfterLinkFinish = Cancellation::fetch($RespOwner);
+
+      // ! When $linked === false (reader returns null), claiming a new owner-map
+      //   token on $UnlinkedParent must NOT wipe its unlinked $Cancellation property.
+      $UnlinkedParent = new Response;
+      $ChildTok = Cancellation::open(new stdClass);
+      $RespTokProp->setValue($UnlinkedParent, $ChildTok);
+      $RespLinkedProp->setValue($UnlinkedParent, false);
+      $ClaimA = Cancellation::open(new stdClass);
+      $ClaimB = Cancellation::open(new stdClass);
+      Cancellation::claim($UnlinkedParent, $ClaimA);
+      Cancellation::claim($UnlinkedParent, $ClaimB);
+      $unlinkedPreserved = $RespTokProp->getValue($UnlinkedParent) === $ChildTok;
+      $ClaimB->finish();
+
+      yield new Assertion(
+         description: 'retain() handles closed pre-fetched scopes, late relay() cancels unsettled leases, and link()/claim() displace Readers-backed owners without wiping unlinked slots',
+      )
+         ->expect([
+            'late_retained' => $lateRetained,
+            'late_cancelled' => $LateToken->cancelled,
+            'race_owners_empty' => $FetchedState !== null && $FetchedState->Owners === [],
+            'late_relay_cancelled' => $UnsettledLease->cancelled,
+            'claim_returned_prior' => $claimedPrior === $Tok1,
+            'claim_visible' => $fetchedAfterClaim === $Tok2,
+            'claim_no_resurrection' => $fetchedAfterClaimFinish === null,
+            'link_cancelled_prior' => $tok3CancelledOnLink,
+            'link_no_resurrection' => $fetchedAfterLinkFinish === null,
+            'unlinked_preserved' => $unlinkedPreserved,
+         ])
+         ->to->be([
+            'late_retained' => false,
+            'late_cancelled' => true,
+            'race_owners_empty' => true,
+            'late_relay_cancelled' => true,
+            'claim_returned_prior' => true,
+            'claim_visible' => true,
+            'claim_no_resurrection' => true,
+            'link_cancelled_prior' => true,
+            'link_no_resurrection' => true,
+            'unlinked_preserved' => true,
          ])
          ->assert();
    }),

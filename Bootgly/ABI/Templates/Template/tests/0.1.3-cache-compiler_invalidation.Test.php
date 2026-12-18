@@ -1,5 +1,7 @@
 <?php
 
+use Bootgly\ABI\IO\FS\File;
+use Bootgly\ABI\Resources\Cache\Config;
 use Bootgly\ABI\Templates\Directives;
 use Bootgly\ABI\Templates\Template;
 use Bootgly\ACI\Tests\Suite\Test;
@@ -11,9 +13,13 @@ return new Test(
       // ! Directives is a process-wide static and extend() mutates it in place with no
       //   way back, so the shipped set is rebuilt on the way out — every later test
       //   must see the directives it expects
+      $storage = Config::locate() . '/templates/';
+      $beforeCaches = array_flip(glob($storage . '*.php') ?: []);
+      $file = sys_get_temp_dir() . '/bootgly-' . uniqid() . '.template.php';
       try {
          // ! A token no shipped directive matches
          $source = '@probe; and text';
+         file_put_contents($file, $source);
 
          // @ Valid
          $Template1 = new Template($source);
@@ -24,8 +30,16 @@ return new Test(
             description: "An unregistered token must stay literal: \n`{$Template1->output}`"
          );
 
+         $FileTemplate1 = new Template(new File($file));
+         $FileTemplate1->render();
+         yield assert(
+            assertion: $FileTemplate1->output === '@probe; and text',
+            description: "File template unregistered token must stay literal: \n`{$FileTemplate1->output}`"
+         );
+
          // Registering a directive changes what this very source compiles to, so the
-         // entry cached a moment ago must not be reused for it (TPL-15)
+         // entry cached a moment ago must not be reused for it (TPL-15), including
+         // file-backed templates whose cache key is memoized in `Template::$keys`
          Template::$Directives->extend(
             '/@probe;/',
             static fn (): string => '<?php echo "PROBED"; ?>',
@@ -39,6 +53,15 @@ return new Test(
             assertion: $Template2->output === 'PROBED and text',
             description: 'Registering a directive must recompile the same source, got: '
                . "\n`{$Template2->output}`"
+         );
+
+         $FileTemplate2 = new Template(new File($file));
+         $FileTemplate2->render();
+
+         yield assert(
+            assertion: $FileTemplate2->output === 'PROBED and text',
+            description: 'Registering a directive must recompile file-backed templates (memoized key), got: '
+               . "\n`{$FileTemplate2->output}`"
          );
 
          // @ Neutral
@@ -73,8 +96,12 @@ return new Test(
          // ...
       }
       finally {
-         // ! Restore the shipped directive set
+         // ! Restore the shipped directive set and clean up temporary template + caches
          Template::$Directives = new Directives();
+         @unlink($file);
+         foreach (array_keys(array_diff_key(array_flip(glob($storage . '*.php') ?: []), $beforeCaches)) as $cache) {
+            @unlink($cache);
+         }
       }
    }
 );

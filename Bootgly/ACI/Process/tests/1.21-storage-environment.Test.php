@@ -253,7 +253,7 @@ return new Test(
          $states = [
             'none' => 'OK',
             'link-root' => 'symbolic link: %s',
-            'mode-root' => 'group/world-writable (0775): %s',
+            'mode-root' => 'group-writable without sticky bit (0775; chmod +t %1$s (1775) or chmod g-w %1$s): %1$s',
             'link-pids' => 'symbolic link: %s/pids',
          ];
          // ? root repairs the mode and owner of `pids` instead of refusing them

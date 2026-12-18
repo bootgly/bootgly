@@ -81,17 +81,30 @@ return new Test(
          // ? null = nothing on the wire within the window; '' is a REAL
          //   zero-byte datagram (the peer socket selected readable)
          $receive = function (int $microseconds) use (&$Server): null|string {
-            $reads = [$Server];
-            $writes = null;
-            $excepts = null;
-            $ready = stream_select($reads, $writes, $excepts, 0, $microseconds);
-            if ($ready === false || $ready === 0) {
-               return null;
+            $deadline = microtime(true) + ($microseconds / 1_000_000);
+            while (true) {
+               $remaining = $deadline - microtime(true);
+               if ($remaining <= 0.0) {
+                  return null;
+               }
+               $seconds = (int) $remaining;
+               $usecs = (int) (($remaining - $seconds) * 1_000_000);
+               $reads = [$Server];
+               $writes = null;
+               $excepts = null;
+               $ready = @stream_select($reads, $writes, $excepts, $seconds, $usecs);
+               if ($ready === false) {
+                  // ? Retry on transient EINTR (interrupted system call)
+                  continue;
+               }
+               if ($ready === 0) {
+                  return null;
+               }
+
+               $datagram = stream_socket_recvfrom($Server, 65535);
+
+               return $datagram === false ? null : $datagram;
             }
-
-            $datagram = stream_socket_recvfrom($Server, 65535);
-
-            return $datagram === false ? null : $datagram;
          };
 
          // # Case A — one queued datagram, two level-triggered wakeups

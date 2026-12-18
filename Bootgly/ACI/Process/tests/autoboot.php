@@ -41,5 +41,16 @@ return new Suite(
       '1.21-storage-environment',
       '1.22-storage-entrypoint',
       '1.23-storage-owners',
+      // # 1.5.0: consolidated process lifecycle (check, demote, daemonize/announce) and Supervisor
+      '1.24-process-check',
+      '1.25-process-demote',
+      '1.26-process-daemonize',
+      '1.27-supervisor-lifecycle',
+      // # 1.5.0: state save cleans up temporary files on rename refusal, rolls back partial in-place rewrites, and guards check() if rollback fails
+      '1.28-state-save-resilience',
+      // # 1.5.0: per-project pids/ isolation, global States discovery, and POSIX group ACL storage policy
+      '1.29-state-project-isolation',
+      // # 1.5.0: reusable TCP/Unix/Closure readiness waiter
+      '1.30-waiter',
    ]
 );

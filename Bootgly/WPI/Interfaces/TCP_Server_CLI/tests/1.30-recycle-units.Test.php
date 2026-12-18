@@ -10,6 +10,7 @@
 
 
 use const Bootgly\CLI;
+use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Process;
 use Bootgly\ACI\Tests\Assertion;
@@ -301,6 +302,98 @@ return new Test(
             TCP_Server_CLI::$Event = $Event;
          }
       }
+
+      // @@ drain(): a throwing shed() is notified and never prevents loop exit
+      //    (both initial empty-worker `phase=shed` and recurring `phase=tick` drain timer)
+      $Reported = [];
+      $PriorReporters = Throwables::$reporters;
+      Throwables::$reporters[] = static function (Throwable $T, array $ctx) use (&$Reported): void {
+         $Reported[] = [$ctx['origin'] ?? null, $ctx['phase'] ?? null, $T->getMessage()];
+      };
+      $ThrowSpy = new class extends TCP_Server_CLI {
+         /** @var list<Closure> */
+         public array $Tasks = [];
+         public function __construct () {}
+         protected function shed (): void { throw new RuntimeException('shed-boom'); }
+         protected function repeat (int $interval, Closure $Task): void { $this->Tasks[] = $Task; }
+      };
+      $DrainSafe = [];
+      $drainTimeout = TCP_Server_CLI::$drainTimeout;
+      try {
+         $Worker2 = new Process('RecycleUnitsDrainThrow', (string) getmypid());
+         Closure::bind(function (): void {
+            $this->master = posix_getppid();
+         }, $Worker2, Process::class)();
+         Closure::bind(function (Process $W): void {
+            $this->Process = $W;
+         }, $ThrowSpy, TCP_Server_CLI::class)($Worker2);
+
+         // 1) Empty worker: initial shed() throws -> notified and loop still ends
+         $Select2 = (new ReflectionClass(Select::class))->newInstanceWithoutConstructor();
+         TCP_Server_CLI::$Event = $Select2;
+         Connections::$Connections = [];
+         TCP_Server_CLI::$recycling = true;
+         TCP_Server_CLI::$draining = false;
+         Display::show(Display::NONE);
+
+         Closure::bind(fn () => $this->drain(), $ThrowSpy, TCP_Server_CLI::class)();
+         $emptyEnded = $Select2->loop === false;
+
+         // 2) Non-empty worker: drain registers repeat(1) tick -> tick shed() throws -> notified and loop ends
+         $Select3 = (new ReflectionClass(Select::class))->newInstanceWithoutConstructor();
+         TCP_Server_CLI::$Event = $Select3;
+         $DummyConn = (new ReflectionClass(Connections\Connection::class))->newInstanceWithoutConstructor();
+         $DummyConn->decoded = null;
+         Connections::$Connections = [1 => $DummyConn];
+         Closure::bind(function (): void {
+            $this->Status = Status::Running;
+         }, $ThrowSpy, TCP_Server_CLI::class)();
+         TCP_Server_CLI::$recycling = true;
+         TCP_Server_CLI::$draining = false;
+         TCP_Server_CLI::$drainTimeout = 0;
+         $ThrowSpy->Tasks = [];
+
+         Closure::bind(fn () => $this->drain(), $ThrowSpy, TCP_Server_CLI::class)();
+         $tickTasks = count($ThrowSpy->Tasks);
+         $loopBeforeTick = $Select3->loop;
+         if ($tickTasks > 0) {
+            ($ThrowSpy->Tasks[0])();
+         }
+
+         $DrainSafe = [
+            'empty loop ends despite shed throw' => $emptyEnded,
+            'tick registered' => $tickTasks === 1 && $loopBeforeTick === true,
+            'tick loop ends despite shed throw' => $Select3->loop === false,
+            'reported phases' => $Reported,
+         ];
+      }
+      finally {
+         Throwables::$reporters = $PriorReporters;
+         Display::show($segments);
+         TCP_Server_CLI::$recycling = $recycling;
+         TCP_Server_CLI::$draining = $draining;
+         TCP_Server_CLI::$drainTimeout = $drainTimeout;
+         Connections::$Connections = $Peers;
+         if ($Event !== null) {
+            TCP_Server_CLI::$Event = $Event;
+         }
+      }
+
+      yield new Assertion(
+         description: 'drain() contains shed() throws in both initial and recurring tick phases, notifies Throwables, and still ends the loop',
+      )
+         ->expect($DrainSafe)
+         ->to->be([
+            'empty loop ends despite shed throw' => true,
+            'tick registered' => true,
+            'tick loop ends despite shed throw' => true,
+            'reported phases' => [
+               ['worker.drain', 'shed', 'shed-boom'],
+               ['worker.drain', 'shed', 'shed-boom'],
+               ['worker.drain', 'tick', 'shed-boom'],
+            ],
+         ])
+         ->assert();
 
       // @@ pair(): close-on-exec beacon ends
       if (defined('SOCK_CLOEXEC') && function_exists('socket_create_pair') && function_exists('shell_exec')) {

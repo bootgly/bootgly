@@ -17,6 +17,7 @@ use SensitiveParameter;
 
 use Bootgly\ABI\Argument;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Configs as TCPConfigs;
+use Bootgly\WPI\Modules\HTTP\Origin;
 
 
 /**
@@ -70,6 +71,17 @@ class Configs extends TCPConfigs
    public private(set) bool $compression;
    /** @var array<object> Handshake authentication guards. */
    public private(set) array $Guards;
+   /**
+    * Browser origins allowed to upgrade, as serialized origins
+    * (`scheme://host[:port]`, lowercased with default `http`/`https` ports made
+    * explicit). Empty keeps origin checking off (preserving cross-origin
+    * dedicated servers by default); non-empty refuses any browser handshake
+    * whose `Origin` is not listed with `403` before guards run (clients that
+    * send no `Origin` are still admitted).
+    *
+    * @var array<int,string>
+    */
+   public private(set) array $origins;
    // # Connection-exhaustion caps
    /** Maximum established connections per worker. */
    public private(set) null|int $maxConnections;
@@ -98,12 +110,14 @@ class Configs extends TCPConfigs
     * @param null|array<string,mixed> $secure Secure SSL/TLS Stream Context options.
     * @param array<string> $subprotocols Server-supported subprotocols, in preference order.
     * @param array<object> $Guards Handshake authentication guards.
+    * @param array<string> $origins Browser origins allowed to upgrade (`scheme://host[:port]`, an ASCII host — an IDN in punycode —, no wildcard, path, trailing slash or userinfo); empty keeps origin checking off.
     * @param int $maxRequests Dispatches after which a worker recycles (`0` = never) — see `TCP_Server_CLI\Configs`.
     * @param float $jitter Spread of each worker's limit, a fraction from `0` to `1`.
     * @param int|string $maxMemory Memory ceiling of a worker in bytes, or a size such as `"512M"`; `0` = none.
     * @param bool $collectors Register the transport and loop-lag probes in each worker — see `TCP_Server_CLI\Configs`.
+    * @param array<array-key,mixed> $Listeners Additional listeners (`TCP_Server_CLI\Configs\Listener`) served under the same master and worker pool.
     *
-    * @throws InvalidArgumentException When a recycling option is out of range (see `TCP_Server_CLI\Configs`).
+    * @throws InvalidArgumentException When an `origins` entry is not a valid serialized origin, a recycling option is out of range, or `Listeners` is invalid (see `TCP_Server_CLI\Configs`).
     */
    public function __construct (
       Argument $Named = Argument::Undefined,
@@ -121,6 +135,7 @@ class Configs extends TCPConfigs
       array $subprotocols = [],
       bool $compression = true,
       array $Guards = [],
+      array $origins = [],
       null|int $maxConnections = null,
       null|int $maxConnectionsPerIP = null,
       null|int $headroom = null,
@@ -129,7 +144,8 @@ class Configs extends TCPConfigs
       int $maxRequests = 0,
       float $jitter = 0.1,
       int|string $maxMemory = 0,
-      bool $collectors = false
+      bool $collectors = false,
+      array $Listeners = []
    )
    {
       parent::__construct(
@@ -142,7 +158,8 @@ class Configs extends TCPConfigs
          maxRequests: $maxRequests,
          jitter: $jitter,
          maxMemory: $maxMemory,
-         collectors: $collectors
+         collectors: $collectors,
+         Listeners: $Listeners
       );
 
       // * Config
@@ -156,6 +173,7 @@ class Configs extends TCPConfigs
       $this->subprotocols = $subprotocols;
       $this->compression = $compression;
       $this->Guards = $Guards;
+      $this->origins = Origin::normalize($origins, label: 'WS_Server_CLI origin');
       // # Connection-exhaustion caps
       $this->maxConnections = $maxConnections;
       $this->maxConnectionsPerIP = $maxConnectionsPerIP;

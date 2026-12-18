@@ -1,7 +1,7 @@
 <?php
 
 use const Bootgly\CLI;
-// use const BOOTGLY_STORAGE_DIR;
+// use Bootgly\ABI\Context;
 // use Bootgly\ACI\Logs\Handlers;
 // use Bootgly\ACI\Logs\Handlers\File;
 // use Bootgly\ACI\Logs\Logger;
@@ -25,9 +25,9 @@ return new Project(
    boot: function (array $arguments = [], array $options = []): void
    {
       // ? Persistent logs — global (server) channels write JSON lines here in every mode.
-      //   Without this, Daemon mode auto-persists to storage/logs/{channel}.log.
+      //   Without this, Daemon mode auto-persists per project to projects/<Name>/storage/logs/{channel}.log.
       // Logger::$Sinks ??= new Handlers;
-      // Logger::$Sinks->push(new File(BOOTGLY_STORAGE_DIR . 'logs/{project}/{channel}.log'));
+      // Logger::$Sinks->push(new File(Context::locate('logs/{channel}.log')));
 
       $Server = new HTTP_Server_CLI(Mode: match (true) {
          isSet($options['f']) => Modes::Foreground,

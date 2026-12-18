@@ -1,7 +1,9 @@
 <?php
 
+use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\WPI\Connections;
 use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Events\Select;
 
@@ -190,6 +192,104 @@ return new Test(
                && $after === ['reads' => 0, 'ticks' => 1],
             description: 'the admission rejection still reaches the wait point and re-parks the Fiber — observed: '
                . json_encode(['rescheduled' => $rescheduled, 'message' => $seen?->getMessage(), 'seats' => $after])
+         );
+
+         // @@ G) Double rejected I/O resource cancels token and unwinds synchronously even with zend.exception_ignore_args=0
+         $mem = fopen('php://memory', 'r+');
+         if ($mem === false) {
+            throw new RuntimeException('Could not open php://memory.');
+         }
+         $rejLog = [];
+         $rejLoopLog = [];
+         $rejLoopUnwoundBeforeDestroy = false;
+         $previousIgnoreArgs = ini_get('zend.exception_ignore_args');
+         ini_set('zend.exception_ignore_args', '0');
+         try {
+            $RejConnections = new class implements Connections {
+               public function connect (): bool { return true; }
+            };
+            $SelectRej = new Select($RejConnections);
+            $Double = new Fiber(static function () use ($mem, &$rejLog): void {
+               try {
+                  Fiber::suspend(Readiness::read($mem));
+               }
+               catch (RuntimeException $Exception) {
+                  $rejLog[] = 'caught-1:' . (str_contains($Exception->getMessage(), 'selector admission') ? 'ok' : 'wrong');
+                  try {
+                     Fiber::suspend(Readiness::read($mem));
+                     $rejLog[] = 'resumed-2';
+                  }
+                  finally {
+                     $rejLog[] = 'finally-2';
+                  }
+               }
+            });
+            $TokenRej = Cancellation::open($Double);
+            $SelectRej->bind($Double, static function (): void {}, static function (): void {});
+            $firstRej = $Double->start();
+            $scheduledRej = $SelectRej->schedule($Double, $firstRej);
+            unset($Double);
+            $SelectRej->destroy();
+
+            // G2) Same double rejection triggered from Select::loop() after caller drops $Double
+            $SelectLoopRej = new Select($RejConnections);
+            $WakePair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            if ($WakePair === false) {
+               throw new RuntimeException('Could not create socket pair.');
+            }
+            try {
+               stream_set_blocking($WakePair[0], false);
+               stream_set_blocking($WakePair[1], false);
+               $DoubleLoop = new Fiber(static function () use ($WakePair, $mem, &$rejLoopLog, $SelectLoopRej): void {
+                  Fiber::suspend(Readiness::read($WakePair[0]));
+                  try {
+                     Fiber::suspend(Readiness::read($mem));
+                  }
+                  catch (RuntimeException $Exception) {
+                     $rejLoopLog[] = 'caught-1:' . (str_contains($Exception->getMessage(), 'selector admission') ? 'ok' : 'wrong');
+                     try {
+                        Fiber::suspend(Readiness::read($mem));
+                        $rejLoopLog[] = 'resumed-2';
+                     }
+                     finally {
+                        $rejLoopLog[] = 'finally-2';
+                        $SelectLoopRej->loop = false;
+                     }
+                  }
+               });
+               $TokenLoopRej = Cancellation::open($DoubleLoop);
+               $SelectLoopRej->bind($DoubleLoop, static function (): void {}, static function (): void {});
+               $SelectLoopRej->schedule($DoubleLoop, $DoubleLoop->start());
+               unset($DoubleLoop);
+               fwrite($WakePair[1], 'w');
+               $SelectLoopRej->defer(microtime(true) + 5.0, static function () use ($SelectLoopRej): void {
+                  $SelectLoopRej->loop = false;
+               });
+               $t0LoopRej = hrtime(true);
+               $SelectLoopRej->loop();
+               $loopRejMs = (hrtime(true) - $t0LoopRej) / 1_000_000;
+               $rejLoopUnwoundBeforeDestroy = $TokenLoopRej->cancelled === true
+                  && $rejLoopLog === ['caught-1:ok', 'finally-2']
+                  && $loopRejMs < 500.0;
+               $SelectLoopRej->destroy();
+            }
+            finally {
+               fclose($WakePair[0]);
+               fclose($WakePair[1]);
+            }
+         }
+         finally {
+            ini_set('zend.exception_ignore_args', $previousIgnoreArgs === false ? '1' : $previousIgnoreArgs);
+            fclose($mem);
+         }
+
+         yield assert(
+            assertion: $scheduledRej === false
+               && $TokenRej->cancelled === true
+               && $rejLog === ['caught-1:ok', 'finally-2']
+               && $rejLoopUnwoundBeforeDestroy === true,
+            description: 'Double rejected I/O resource cancels token and unwinds cleanly without exception-trace cycle — observed: '
+               . json_encode([$scheduledRej, $TokenRej->cancelled, $rejLog, $rejLoopUnwoundBeforeDestroy, $TokenLoopRej->cancelled, $loopRejMs, $rejLoopLog])
          );
       }
       finally {

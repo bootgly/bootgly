@@ -58,7 +58,7 @@ return new Test(
       $entry = "{$directory}/bootgly";
 
       // ! Runner — optional stdin feed for the picker probe
-      $run = static function (array $environment, string $cwd, null|string $stdin = null) use ($entry) : array {
+      $run = static function (array $environment, string $cwd, null|string $stdin = null, array $arguments = []) use ($entry) : array {
          $descriptors = [
             1 => ['pipe', 'w'],
             2 => ['pipe', 'w'],
@@ -68,7 +68,7 @@ return new Test(
          }
 
          $Process = proc_open(
-            [PHP_BINARY, $entry, 'test'],
+            [PHP_BINARY, $entry, 'test', ...$arguments],
             $descriptors,
             $pipes,
             $cwd,
@@ -150,7 +150,9 @@ return new Test(
          }
 
          // @ From projects/: one merged run — the set first, totals honest
-         [$status, $output] = $run($human, "{$directory}/projects");
+         //   (`--output=case`: the case names are the witness, and a piped
+         //   full run prints suites)
+         [$status, $output] = $run($human, "{$directory}/projects", arguments: ['--output=case']);
          yield assert(
             assertion: $status === 0
                && str_contains($output, '[test] projects: 3 registered, 2 executed')

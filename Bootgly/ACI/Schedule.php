@@ -11,6 +11,7 @@
 namespace Bootgly\ACI;
 
 
+use function intdiv;
 use function microtime;
 use Closure;
 use Throwable;
@@ -44,6 +45,26 @@ class Schedule
 
    // * Metadata
    /**
+    * Whether any registered job declares a 6-field sub-minute cron expression.
+    */
+   public bool $subminute {
+      get {
+         foreach ($this->Jobs as $Job) {
+            if (isSet($Job->Cron) && $Job->Cron->subminute === true) {
+               return true;
+            }
+         }
+
+         return false;
+      }
+   }
+   /**
+    * Last dispatched whole-minute slot per 5-field job on mixed sub-minute schedules.
+    *
+    * @var array<int,int>
+    */
+   private array $dispatched = [];
+   /**
     * Last-run persistence (catch-up policy + bookkeeping).
     */
    private State $State;
@@ -71,17 +92,33 @@ class Schedule
    }
 
    /**
-    * Dispatch every job whose cadence matches the given minute.
+    * Dispatch every job whose cadence matches the given timestamp.
+    *
+    * On mixed schedules containing at least one 6-field sub-minute job,
+    * 5-field jobs fire at most once per matching minute even on a late wakeup
+    * after `:00`, while pure 5-field schedules keep minute-level dispatch.
     */
    public function tick (int $timestamp): void
    {
-      foreach ($this->Jobs as $Job) {
+      $subminute = $this->subminute;
+      $minute = intdiv($timestamp, 60);
+
+      foreach ($this->Jobs as $key => $Job) {
          // ? Skip jobs that never had a cadence declared
          if (isSet($Job->Cron) === false) {
             continue;
          }
 
+         // ? Keep 5-field jobs at once per matching minute on mixed sub-minute schedules
+         if ($subminute === true && $Job->Cron->subminute === false && ($this->dispatched[$key] ?? null) === $minute) {
+            continue;
+         }
+
          if ($Job->Cron->check($timestamp)) {
+            if ($subminute === true && $Job->Cron->subminute === false) {
+               $this->dispatched[$key] = $minute;
+            }
+
             $this->dispatch($Job, $timestamp);
          }
       }
@@ -144,10 +181,17 @@ class Schedule
       // ? Overlap prevention: bail out when another holder owns the lock
       $Lock = null;
       if ($Job->locked) {
-         $Lock = new Lock($Job->id);
+         try {
+            $Lock = new Lock($Job->id);
 
-         if ($Lock->acquire() === false) {
-            $Emitter->check(Events::Skipped) && $Emitter->emit(Events::Skipped, $Job->id, 'overlap');
+            if ($Lock->acquire() === false) {
+               $Emitter->check(Events::Skipped) && $Emitter->emit(Events::Skipped, $Job->id, 'overlap');
+               return;
+            }
+         }
+         catch (Throwable $Throwable) {
+            $Lock?->release();
+            $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job->id, $Throwable);
             return;
          }
       }
@@ -167,9 +211,12 @@ class Schedule
          $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job->id, $Throwable);
       }
       finally {
-         $this->State->update($Job->id, $now);
-
-         $Lock?->release();
+         try {
+            $this->State->update($Job->id, $now);
+         }
+         finally {
+            $Lock?->release();
+         }
       }
    }
 }

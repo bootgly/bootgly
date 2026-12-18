@@ -129,10 +129,13 @@ return new Test(
          );
          return 'Route cache replayed the no-Origin representation before CORS policy';
       }
-      foreach ([$corsBase1, $corsAllowed, $corsDenied, $corsBase2] as $response) {
+      foreach ([$corsBase1, $corsAllowed, $corsBase2] as $response) {
          if (! str_contains($response, "Vary: Origin\r\n")) {
             return 'Non-wildcard CORS representation omitted Vary: Origin';
          }
+      }
+      if (! str_contains($corsDenied, "Vary: Origin, Accept\r\n")) {
+         return 'Negotiated CORS refusal omitted Vary: Origin, Accept';
       }
 
       if (

@@ -45,6 +45,7 @@ use function stream_socket_accept;
 use function stream_socket_enable_crypto;
 use function stream_socket_get_name;
 use function stream_socket_pair;
+use function stream_socket_recvfrom;
 use function stream_socket_server;
 use function strlen;
 use function strrpos;
@@ -165,7 +166,11 @@ $drive = static function (string $driver) use ($delay, $greet): array {
          }
          $request = '';
          while (strlen($request) < $expected) {
-            $chunk = @fread($Peer, $expected - strlen($request));
+            // ! Read unbuffered directly from the socket: fread() pulls up to
+            //   8 KiB into PHP's stream read buffer and can swallow the
+            //   MySQL ClientHello queued right behind the 36-byte SSLRequest,
+            //   starving stream_socket_enable_crypto() into a 5s deadlock.
+            $chunk = @stream_socket_recvfrom($Peer, $expected - strlen($request));
             if ($chunk === false || $chunk === '') {
                break;
             }

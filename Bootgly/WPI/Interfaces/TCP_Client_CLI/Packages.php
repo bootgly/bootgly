@@ -17,6 +17,7 @@ use function fread;
 use function fwrite;
 use function get_resource_type;
 use function hrtime;
+use function is_finite;
 use function is_resource;
 use function microtime;
 use function restore_error_handler;
@@ -39,7 +40,7 @@ use Bootgly\WPI\Interfaces\TCP_Client_CLI\Connections\Connection;
  * The wire bytes of a client connection carry its credential headers, so a
  * debug dump masks them.
  */
-class Packages implements WPI\Connections\Packages
+class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
 {
    use Redactable;
 
@@ -74,6 +75,16 @@ class Packages implements WPI\Connections\Packages
    public array $errors;
    // # Expiration
    public bool $expired;
+   /**
+    * Whether the `reading()` dispatch that just ended proved the socket drained.
+    */
+   public private(set) bool $drained = false;
+   /**
+    * Whether `Connections::connect()` proved PHP's stream read buffer is `0` on
+    * this socket. Stamped by `Connections::connect()` through a closure bound
+    * to `Connection`'s scope.
+    */
+   protected bool $unbuffered = false;
 
    public Connection $Connection;
 
@@ -318,14 +329,16 @@ class Packages implements WPI\Connections\Packages
     * 
     * @param resource $Socket
     * @param null|int<1,max> $length
-    * @param null|int<0,max> $timeout
+    * @param null|int<0,max>|float $timeout
     *
     * @return bool
     */
    public function reading (
-      &$Socket, null|int $length = null, null|int $timeout = null
+      &$Socket, null|int $length = null, null|int|float $timeout = null
    ): bool
    {
+      $this->drained = false;
+
       // ? Reactor fast lane: an ordinary plain TCP dispatch is unsized and
       //   untimed. Adopt its one nonblocking read directly; TLS retains the
       //   generic drain because OpenSSL may hold decrypted bytes outside the
@@ -344,8 +357,11 @@ class Packages implements WPI\Connections\Packages
 
          $input = $buffer === false ? '' : $buffer;
          $received = $buffer === false ? 0 : strlen($buffer);
-         if ($buffer === '') {
+         if ($buffer === '' && @feof($Socket) === false) {
             $this->expired = true;
+         }
+         if ($buffer !== false && $this->unbuffered && $received < 65535) {
+            $this->drained = true;
          }
       }
       else {
@@ -396,22 +412,23 @@ class Packages implements WPI\Connections\Packages
     *
     * @param resource $Socket
     * @param null|int<1,max> $length
-    * @param null|int<0,max> $timeout
+    * @param null|int<0,max>|float $timeout
     *
     * @return array{false|string,string,int}
     */
    private function receive (
       &$Socket,
       null|int $length,
-      null|int $timeout
+      null|int|float $timeout
    ): array
    {
       $input = '';
       $received = 0;
       $total = $length ?? 0;
 
+      $timed = $timeout !== null && is_finite((float) $timeout) && $timeout > 0;
       $started = 0;
-      if ($length > 0 || $timeout > 0) {
+      if ($length > 0 || $timed) {
          $started = microtime(true);
       }
 
@@ -426,12 +443,15 @@ class Packages implements WPI\Connections\Packages
 
             if ($buffer === false) break;
             if ($buffer === '') {
-               if (! $timeout > 0 || microtime(true) - $started >= $timeout) {
+               if (@feof($Socket)) {
+                  break;
+               }
+               if ($timeout === null || $timed === false || microtime(true) - $started >= $timeout) {
                   $this->expired = true;
                   break;
                }
 
-               continue; // TODO check EOF?
+               continue;
             }
 
             // ? Dominant path: the whole response arrives in one read — adopt

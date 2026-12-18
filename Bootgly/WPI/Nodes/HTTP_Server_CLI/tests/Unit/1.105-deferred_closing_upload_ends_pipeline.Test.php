@@ -11,6 +11,7 @@
 
 use const Bootgly\WPI;
 use Bootgly\ABI\Data\Language;
+use Bootgly\ACI\Events\Timers;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Connections;
@@ -130,7 +131,9 @@ return new Test(
       $WPI = WPI;
       $Parked = new ReflectionProperty(Response::class, 'Pool');
       $Contexts = new ReflectionProperty(Language::class, 'Contexts');
-      $Timers = new ReflectionProperty(Select::class, 'MonotonicTimers');
+      // ! The loop keeps its timers in one `Timers` engine
+      $Store = new ReflectionProperty(Select::class, 'Timers');
+      $Timers = new ReflectionProperty(Timers::class, 'MonotonicTimers');
       $WriteTimer = new ReflectionProperty(TCPPackages::class, 'writeTimer');
 
       // ! Statics this case writes — directly, or through defer() and the
@@ -235,15 +238,15 @@ return new Test(
       // ! Whether the release ran with the upload still owed: the one
       //   one-shot left on the loop is the write deadline of `$Connection`,
       //   which stands only while output is owed
-      $Settled = static function (Select $Select, Connection $Connection) use ($Timers, $WriteTimer): bool {
-         $Set = $Timers->getValue($Select);
+      $Settled = static function (Select $Select, Connection $Connection) use ($Store, $Timers, $WriteTimer): bool {
+         $Set = $Timers->getValue($Store->getValue($Select));
          $timer = $WriteTimer->getValue($Connection);
 
          return is_array($Set) && $timer > 0 && array_keys($Set) === [$timer];
       };
       // ! The one-shots left on the loop
-      $Count = static function (Select $Select) use ($Timers): int {
-         $Set = $Timers->getValue($Select);
+      $Count = static function (Select $Select) use ($Store, $Timers): int {
+         $Set = $Timers->getValue($Store->getValue($Select));
 
          return is_array($Set) ? count($Set) : -1;
       };

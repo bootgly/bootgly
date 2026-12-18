@@ -17,12 +17,13 @@ use function array_slice;
 use function assert;
 use function count;
 use function fake_skip;
+use function fclose;
 use function fopen;
 use function fwrite;
 use function gc_collect_cycles;
+use function hrtime;
 use function in_array;
 use function memory_get_usage;
-use function microtime;
 use function rewind;
 use function str_contains;
 use function str_repeat;
@@ -94,18 +95,18 @@ return new Test(
             description: 'After a timeout a write of exactly the budget goes, found: ' . var_export($Job->result, true)
          );
 
-         // ! Cut the write once `$operation` reached the store; `$Job->cut` is when
-         $cut = static function (object $Job, string $operation = 'CompleteMultipartUpload') use ($Fake): Closure {
+         // ! Cut the write once `$operation` reached the store after `$baseline` logged calls; `$Job->cut` is when
+         $cut = static function (object $Job, string $operation = 'CompleteMultipartUpload', int $baseline = 0) use ($Fake): Closure {
             $Job->cut = 0.0;
 
-            return static function (float $elapsed) use ($Job, $Fake, $operation): void {
-               $Operations = array_column($Fake->log(), 'operation');
+            return static function (float $elapsed) use ($Job, $Fake, $operation, $baseline): void {
+               $Operations = array_slice(array_column($Fake->log(), 'operation'), $baseline);
                if (
                   $Job->cut === 0.0
                   && $Job->Fiber->isSuspended() === true
-                  && ($Operations[count($Operations) - 1] ?? '') === $operation
+                  && in_array($operation, $Operations, true)
                ) {
-                  $Job->cut = microtime(true);
+                  $Job->cut = hrtime(true) / 1_000_000_000;
                   $Job->Fiber->throw(new Timeout(0.3));
                }
             };
@@ -113,8 +114,9 @@ return new Test(
 
          // # Cut during a completion the store took: the object is stored, and `$Failure` stays null
          $Fake->delay('CompleteMultipartUpload', 3.0);
+         $baseline = count($Fake->log());
          $Job = launch(static fn (): bool => $S3->write('big/joined.bin', $bytes, ['type' => 'text/joined']));
-         spin($Rig, [$Job], 8.0, $cut($Job));
+         spin($Rig, [$Job], 8.0, $cut($Job, 'CompleteMultipartUpload', $baseline));
          $Operations = array_column($Fake->log(), 'operation');
          yield assert(
             assertion: $Job->result instanceof Timeout
@@ -130,8 +132,9 @@ return new Test(
          // # Cut during a completion the store refused: the upload is aborted and nothing stored
          $Fake->delay('CompleteMultipartUpload', 3.0);
          $Fake->inject('CompleteMultipartUpload', 500);
+         $baseline = count($Fake->log());
          $Job = launch(static fn (): bool => $S3->write('big/refused.bin', $bytes));
-         spin($Rig, [$Job], 8.0, $cut($Job));
+         spin($Rig, [$Job], 8.0, $cut($Job, 'CompleteMultipartUpload', $baseline));
          yield assert(
             assertion: $Job->result instanceof Timeout
                && $S3->Failure !== null
@@ -145,8 +148,9 @@ return new Test(
          // # Cut during a completion the store took, but the store will not show the object: unknown
          $Fake->delay('CompleteMultipartUpload', 3.0);
          $Fake->inject('HeadObject', 403, 'AccessDenied', 'Access Denied');
+         $baseline = count($Fake->log());
          $Job = launch(static fn (): bool => $S3->write('big/blind.bin', $bytes));
-         spin($Rig, [$Job], 8.0, $cut($Job));
+         spin($Rig, [$Job], 8.0, $cut($Job, 'CompleteMultipartUpload', $baseline));
          yield assert(
             assertion: $Job->result instanceof Timeout
                && str_contains($S3->error, 'outcome is unknown')
@@ -161,8 +165,9 @@ return new Test(
          $saved = $Orphans->getValue();
          $Orphans->setValue(null, [[$Writer, $Writer->locate('orphan/left.bin'), 'left-1', 0]]);
          $Fake->delay('AbortMultipartUpload', 3.0);
+         $baseline = count($Fake->log());
          $Job = launch(static fn (): bool => $S3->write('small/swept.txt', 'hi'));
-         spin($Rig, [$Job], 8.0, $cut($Job, 'AbortMultipartUpload'));
+         spin($Rig, [$Job], 8.0, $cut($Job, 'AbortMultipartUpload', $baseline));
          $Operations = array_column($Fake->log(), 'operation');
          $Orphans->setValue(null, $saved);
          yield assert(
@@ -185,14 +190,19 @@ return new Test(
                fwrite($source, $content);
                rewind($source);
             }
+            $baseline = count($Fake->log());
             $Job = launch(static fn (): bool => $S3->write("small/{$kind}.txt", $source));
-            spin($Rig, [$Job], 8.0, $cut($Job, 'PutObject'));
+            spin($Rig, [$Job], 8.0, $cut($Job, 'PutObject', $baseline));
+            if ($kind === 'stream' && $source !== false) {
+               fclose($source);
+            }
             yield assert(
                assertion: $Job->result instanceof Timeout
+                  && str_contains($S3->error, "small/{$kind}.txt")
                   && str_contains($S3->error, 'outcome is unknown')
                   && $Fake->fetch("small/{$kind}.txt") === $content
                   && measure() === 0,
-               description: "A single PUT ({$kind}) cut in flight says its outcome is unknown, found: " . var_export([$Job->result instanceof Timeout, $S3->error], true)
+               description: "A single PUT ({$kind}) cut in flight says its outcome is unknown, found: " . var_export([$Job->result instanceof Timeout, $S3->error, $Fake->fetch("small/{$kind}.txt"), measure()], true)
             );
          }
 
@@ -202,8 +212,9 @@ return new Test(
          $Fake->inject('ListParts', 500);
          $Fake->inject('HeadObject', 500);
          $Fake->delay('AbortMultipartUpload', 3.0);
+         $baseline = count($Fake->log());
          $Job = launch(static fn (): bool => $S3->write('big/lost.bin', $bytes));
-         spin($Rig, [$Job], 10.0, $cut($Job, 'AbortMultipartUpload'));
+         spin($Rig, [$Job], 10.0, $cut($Job, 'AbortMultipartUpload', $baseline));
          $Operations = array_column($Fake->log(), 'operation');
          yield assert(
             assertion: $Job->result instanceof Timeout
@@ -220,9 +231,10 @@ return new Test(
          //   come back
          $Fake->delay('CompleteMultipartUpload', 3.0);
          $Fake->delay('HeadObject', 30.0);
+         $baseline = count($Fake->log());
          $Job = launch(static fn (): bool => $S3->write('big/stall.bin', $bytes));
-         spin($Rig, [$Job], 15.0, $cut($Job));
-         $ended = microtime(true);
+         spin($Rig, [$Job], 15.0, $cut($Job, 'CompleteMultipartUpload', $baseline));
+         $ended = hrtime(true) / 1_000_000_000;
          $Client = (new ReflectionProperty(S3::class, 'Client'))->getValue($S3);
          yield assert(
             assertion: $Job->result instanceof Timeout
@@ -239,8 +251,9 @@ return new Test(
          $Fake->delay('CompleteMultipartUpload', 3.0);
          $Fake->inject('CompleteMultipartUpload', 500);
          $Fake->inject('HeadObject', 403, 'AccessDenied', 'Access Denied');
+         $baseline = count($Fake->log());
          $Job = launch(static fn (): bool => $S3->write('big/hidden.bin', $bytes));
-         spin($Rig, [$Job], 8.0, $cut($Job));
+         spin($Rig, [$Job], 8.0, $cut($Job, 'CompleteMultipartUpload', $baseline));
          yield assert(
             assertion: $Job->result instanceof Timeout
                && str_contains($S3->error, 'outcome is unknown')
@@ -253,17 +266,18 @@ return new Test(
          // # Cut during the completion, then cut again during its abort: still unknown
          $Fake->delay('CompleteMultipartUpload', 3.0);
          $Fake->delay('AbortMultipartUpload', 3.0);
+         $baseline = count($Fake->log());
          $Job = launch(static fn (): bool => $S3->write('big/twice.bin', $bytes));
-         $first = $cut($Job);
+         $first = $cut($Job, 'CompleteMultipartUpload', $baseline);
          $second = false;
-         spin($Rig, [$Job], 10.0, static function (float $elapsed) use ($Job, $Fake, $first, &$second): void {
+         spin($Rig, [$Job], 10.0, static function (float $elapsed) use ($Job, $Fake, $first, $baseline, &$second): void {
             $first($elapsed);
-            $Operations = array_column($Fake->log(), 'operation');
+            $Operations = array_slice(array_column($Fake->log(), 'operation'), $baseline);
             if (
                $second === false
                && $Job->cut > 0.0
                && $Job->Fiber?->isSuspended() === true
-               && ($Operations[count($Operations) - 1] ?? '') === 'AbortMultipartUpload'
+               && in_array('AbortMultipartUpload', $Operations, true)
             ) {
                $second = true;
                $Job->Fiber->throw(new Timeout(0.3));
@@ -284,17 +298,18 @@ return new Test(
          $memory = memory_get_usage();
          $Fake->delay('UploadPart', 3.0);
          $Fake->delay('AbortMultipartUpload', 3.0);
+         $baseline = count($Fake->log());
          $Job = launch(static fn (): bool => $S3->write('big/parts.bin', $bytes));
-         $first = $cut($Job, 'UploadPart');
+         $first = $cut($Job, 'UploadPart', $baseline);
          $during = null;
-         spin($Rig, [$Job], 10.0, static function (float $elapsed) use ($Job, $Fake, $first, $memory, &$during): void {
+         spin($Rig, [$Job], 10.0, static function (float $elapsed) use ($Job, $Fake, $first, $baseline, $memory, &$during): void {
             $first($elapsed);
-            $Operations = array_column($Fake->log(), 'operation');
+            $Operations = array_slice(array_column($Fake->log(), 'operation'), $baseline);
             if (
                $during === null
                && $Job->cut > 0.0
                && $Job->Fiber?->isSuspended() === true
-               && ($Operations[count($Operations) - 1] ?? '') === 'AbortMultipartUpload'
+               && in_array('AbortMultipartUpload', $Operations, true)
             ) {
                $during = [measure(), memory_get_usage() - $memory];
             }

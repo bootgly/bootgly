@@ -161,6 +161,14 @@ return new Test(
       catch (\Error) {
          $endSealed = true;
       }
+      $finishedSealed = false;
+      try {
+         $Exchange->finished = false;
+      }
+      catch (\Error) {
+         $finishedSealed = true;
+      }
+      $FinishedRef = new \ReflectionProperty(Exchange::class, 'finished');
       // ! A second exchange, opened after the clock moved, carries its own
       //   stamp — not the first one's
       while (hrtime(true) - $opened < 1_000_000);
@@ -179,10 +187,13 @@ return new Test(
             'seen' => $seen === $ended,
             'end_kept' => $Exchange->ended === $ended,
             'end_sealed' => $endSealed,
+            'finished_prop' => $Exchange->finished,
+            'finished_sealed' => $finishedSealed && $FinishedRef->isPrivateSet(),
             'own' => $Second->started >= $reopening
                && $Second->started <= $reopened
                && $Second->started > $started,
             'second_open' => $Second->ended,
+            'second_finished' => $Second->finished,
          ])
          ->to->be([
             'within' => true,
@@ -193,8 +204,11 @@ return new Test(
             'seen' => true,
             'end_kept' => true,
             'end_sealed' => true,
+            'finished_prop' => true,
+            'finished_sealed' => true,
             'own' => true,
             'second_open' => 0,
+            'second_finished' => false,
          ])
          ->assert();
 

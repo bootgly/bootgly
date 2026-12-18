@@ -56,6 +56,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authenticating;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authentication;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authentication\Bearer;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Decompression;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Deferred\Routes;
 
 
@@ -140,9 +141,24 @@ return new Suite(
             return $identity;
          }
       )), deferred: true, timeout: 1.5);
+      $Decompression = new Decompression;
+      $DecompressionLayered = new Decompression(maxLayers: 2);
       $HTTP_Server_CLI->on(
          Events::RequestReceived,
-         function ($Request, Response $Response) use (&$hooked, &$holdHooks, &$capSent, &$capHooks, &$armed, &$Pressure, &$connectionCap, &$Retained, $Teardown, $Mode): Response {
+         function ($Request, Response $Response) use (&$hooked, &$holdHooks, &$capSent, &$capHooks, &$armed, &$Pressure, &$connectionCap, &$Retained, $Teardown, $Mode, $Decompression, $DecompressionLayered): Response {
+            if ($Request->URI === '/decompression' || $Request->URI === '/decompression/layered') {
+               $Middleware = $Request->URI === '/decompression/layered' ? $DecompressionLayered : $Decompression;
+
+               return $Middleware->process($Request, $Response, static function (Request $Request, Response $Response): Response {
+                  return $Response->send((string) json_encode([
+                     'input' => $Request->input(),
+                     'enc' => $Request->Header->get('Content-Encoding'),
+                     'len' => $Request->Header->get('Content-Length'),
+                     'bodyLength' => $Request->Body->length,
+                     'raw' => $Request->raw,
+                  ]));
+               });
+            }
             if ($Request->URI === '/auth-mode') {
                return $Mode->process($Request, $Response, static function (Request $Request, Response $Response): Response {
                   $Generation = Cancellation::fetch($Request);
@@ -525,6 +541,24 @@ return new Suite(
                return $Response->send((string) json_encode($Report));
             }
 
+            // @ Timer park (8.9): the work sleeps on the loop's timers, so the
+            //   streams it shares a connection with go on meanwhile
+            if ($Request->URI === '/sleep/deferred') {
+               return $Response->defer(static function (Response $Response): void {
+                  $Response->sleep(0.3);
+
+                  $Response->send('slept');
+               });
+            }
+            // ! ... and its budget keeps running while it sleeps
+            if ($Request->URI === '/sleep/budget') {
+               return $Response->defer(static function (Response $Response): void {
+                  $Response->sleep(5);
+
+                  $Response->send('late');
+               }, timeout: 0.3);
+            }
+
             // @ Deferred interleave (8.7): the work parks, so the streams after
             //   this one are answered first, then answers what the live
             //   Request it captured reads now and what its own snapshot reads
@@ -673,6 +707,12 @@ return new Suite(
       //   past its stream reads no credentials, cookies, fields or URI, and
       //   a deferral's captured live Request reads none of a later stream's
       '8.6-retained_request_head',
-      '8.7-deferred_interleave_head'
+      '8.7-deferred_interleave_head',
+      '8.8-decompression_middleware',
+      // # 1.5.0: Response::sleep() parks deferred work on the loop's timers,
+      //   multiplexed across the streams of one connection
+      '8.9-deferred_sleep_multiplex',
+      // # 1.5.0 (OL-POLL-1): HTTP/2 DATA upload bursts > 64 KiB under edge-triggered Poll
+      '8.10-edge_upload_burst',
    ]
 );

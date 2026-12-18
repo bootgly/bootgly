@@ -1012,18 +1012,28 @@ return new Test(
             ->assert();
 
          // # c) PCRE failing anyway refuses: what cannot be priced is not
-         //   decoded (`pcre.backtrack_limit` 1 fails the string pass)
+         //   decoded (`pcre.backtrack_limit` 1 fails the string pass once the
+         //   budget is tight enough OR the body exceeds the fast-skip cutoff, H-HSC-36)
          $Small = $Build('application/json', $small);
+         TCP_Server_CLI::$maxWorkerPendingBytes = 4_096;
          ini_set('pcre.backtrack_limit', '1');
          $failed = $Small->check();
          ini_set('pcre.backtrack_limit', (string) $backtrack);
          $passed = $Small->check();
+         TCP_Server_CLI::$maxWorkerPendingBytes = $default;
+
+         $AboveCutoff = $Build('application/json', '{"k":"' . str_repeat('a', 160_000) . '"}');
+         ini_set('pcre.backtrack_limit', '1');
+         $failedDefault = $AboveCutoff->check();
+         ini_set('pcre.backtrack_limit', (string) $backtrack);
+         $passedDefault = $AboveCutoff->check();
+         unset($AboveCutoff);
 
          yield new Assertion(
-            description: 'A small valid JSON body is refused when PCRE fails on its shape (pcre.backtrack_limit 1), and passes otherwise',
+            description: 'Valid JSON is refused when PCRE fails on its shape (both under tight budget and above fast-skip cutoff at default budget), and passes otherwise',
          )
-            ->expect([$failed, $passed])
-            ->to->be([false, true])
+            ->expect([$failed, $passed, $failedDefault, $passedDefault])
+            ->to->be([false, true, false, true])
             ->assert();
 
          // # d) ~10 MB of escape-dense strings, decided in a child (20 s

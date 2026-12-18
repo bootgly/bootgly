@@ -24,7 +24,6 @@ use function lstat;
 use function mkdir;
 use function opendir;
 use function posix_geteuid;
-use function posix_kill;
 use function preg_match;
 use function random_bytes;
 use function readdir;
@@ -42,6 +41,8 @@ use Generator;
 use InvalidArgumentException;
 use RuntimeException;
 use Throwable;
+
+use Bootgly\ACI\Process;
 
 
 /**
@@ -301,17 +302,24 @@ class Temporaries
 
    /**
     * Tell whether the process a name is tagged with (`<pid>-…`) is alive —
-    * false for a name with no PID, or without ext-posix to probe it.
+    * false for a name with no PID; fail-safe true when neither `posix_kill`
+    * nor `/proc` is available to probe a positive PID.
     */
    private static function check (string $base): bool
    {
       $separator = strpos($base, '-');
       $PID = $separator === false ? 0 : (int) substr($base, 0, $separator);
+      if ($PID <= 0) {
+         return false;
+      }
+
+      // ? Without ext-posix or /proc, never reap a live-looking PID early — let OWNED_TTL age it out
+      if (function_exists('posix_kill') === false && @is_dir('/proc') === false) {
+         return true;
+      }
 
       // :
-      return $PID > 0
-         && function_exists('posix_kill')
-         && @posix_kill($PID, 0) === true;
+      return Process::check($PID);
    }
 
    /**

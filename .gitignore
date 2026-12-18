@@ -73,30 +73,17 @@ projects/**/configs/**/.env.*
 /scripts/_*.php
 
 #- /storage
-# Ignore all files here
-/storage/*.*
-# Ignore all folder starting with @ here
-/storage/@*/
-# Ignore known folders
-/storage/cache/*
-/storage/cache-*/
-/storage/pids/*
-/storage/locks/*
-/storage/logs/*
-/storage/queues/*
-/storage/schedule/*
-/storage/security/*
-/storage/systemd/*
-/storage/temp/*
-/storage/tests/*
-/storage/tests/snapshots/*
-/storage/sessions/*
+# Ignore everything here: runtime working data, never source (a benchmark
+# sweep counts any untracked, non-ignored file as a source change)
+/storage/*
+projects/**/storage/
 # Keep the community health files (`*.md` above ignores them)
 !.github/CONTRIBUTING.md
 !.github/PULL_REQUEST_TEMPLATE.md
 # Keep the agent rules and skills a kit mirrors into its projects/ (`.agents/`, `*.md` above ignore them)
 !Bootgly/commands/templates/projects/.agents/
 !Bootgly/commands/templates/projects/**/*.md
+!Bootgly/commands/stubs/project.AGENTS.md
 # Ignore IA folders/files
 .agent/*
 .codex

@@ -17,6 +17,8 @@ use SensitiveParameter;
 
 use Bootgly\ABI\Argument;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Configs as TCPConfigs;
+use Bootgly\WPI\Modules\HTTP\Protocols;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs\Listener;
 
 
 /**
@@ -32,10 +34,19 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Configs as TCPConfigs;
  */
 class Configs extends TCPConfigs
 {
+   /** @var class-string<Listener> Exact Listener Configs class accepted in `$Listeners`. */
+   protected const string LISTENER = Listener::class;
+
    // * Config
    /** Auto-TLS runtime; mutually exclusive with a manual `secure` context. */
    public private(set) null|AutoTLS $AutoTLS;
-   /** HTTP/2 support: `false` serves HTTP/1.x only (no ALPN offer, no h2c preface). */
+   /** Served HTTP protocol mode (`Auto`, `HTTP1`, or `HTTP2`). */
+   public private(set) Protocols $protocols;
+   /**
+    * HTTP/2 support: `false` serves HTTP/1.x only (no ALPN offer, no h2c preface).
+    *
+    * @deprecated 1.5.0 Use `$protocols` (`Protocols::HTTP1`); removed in 2.0.0.
+    */
    public private(set) null|bool $enableHTTP2;
    /** Health endpoint path (e.g. `/health`); `null` keeps it off. */
    public private(set) null|string $health;
@@ -49,7 +60,13 @@ class Configs extends TCPConfigs
    public private(set) null|int $maxConnectionsPerIP;
    /** Selector entries each worker keeps free for its own dependency I/O (see `TCP_Server_CLI::$headroom`). */
    public private(set) null|int $headroom;
-   /** Seconds of transport silence before a connection is closed (`0` disables). */
+   /**
+    * Seconds an established connection may stay idle (no completed write, no
+    * >= 4 KiB inbound body/DATA progress, and no retained deferred work) before
+    * it is closed (`0` disables idle expiration; HTTP/1.1 5 s header, 30 s
+    * chunked / 5 s trailer, and 60 s Content-Length / multipart body deadlines
+    * remain enforced).
+    */
    public private(set) null|int $connectionIdleTimeout;
    // # Memory budget
    /**
@@ -66,17 +83,23 @@ class Configs extends TCPConfigs
    /**
     * @param Argument $Named Guard slot — never pass it; it only rejects positional calls.
     * @param null|array<string,mixed> $secure Secure SSL/TLS Stream Context options.
+    * @param null|Protocols $protocols Served HTTP protocol mode (`Protocols::Auto` by default; `Protocols::HTTP1` for HTTP/1.x-only; `Protocols::HTTP2` for HTTP/2-only).
+    * @param null|bool $enableHTTP2 Deprecated since 1.5.0 (removed in 2.0.0): use `protocols` instead (`false` maps to `Protocols::HTTP1`).
     * @param int $maxRequests Dispatches after which a worker recycles (`0` = never) — see `TCP_Server_CLI\Configs`.
     * @param float $jitter Spread of each worker's limit, a fraction from `0` to `1`.
     * @param int|string $maxMemory Memory ceiling of a worker in bytes, or a size such as `"512M"`; `0` = none.
     * @param bool $collectors Register the transport and loop-lag probes in each worker — see `TCP_Server_CLI\Configs`. Implied by `metrics`.
     * @param null|string $metrics Path of the built-in metrics endpoint (Prometheus text, e.g. `'/metrics'`), answered before the middleware pipeline to the scrapers `Access` allows; `null` keeps it off. Turns `collectors` on.
     * @param null|Access $Access Who may scrape `metrics` — the socket peers and an optional Bearer token; `null` = this host's loopback addresses, no token.
+    * @param array<array-key,mixed> $Listeners Additional HTTP listeners (`HTTP_Server_CLI\Configs\Listener`) served under the same master and worker pool.
     *
     * @throws InvalidArgumentException When both `secure` and `AutoTLS` are given,
+    *         both `protocols` and `enableHTTP2` are given,
     *         a recycling option is out of range (see `TCP_Server_CLI\Configs`),
     *         `metrics` is not an absolute path without query, fragment,
-    *         whitespace, empty segment or trailing slash (or equals `health`), or `Access` is given without `metrics`.
+    *         whitespace, empty segment or trailing slash (or equals `health`),
+    *         `Access` is given without `metrics`, or `Listeners` contains an
+    *         invalid entry, conflicting `host:port`, or two distinct `AutoTLS` instances.
     */
    public function __construct (
       Argument $Named = Argument::Undefined,
@@ -87,6 +110,7 @@ class Configs extends TCPConfigs
       null|string $user = null,
       null|string $group = null,
       null|AutoTLS $AutoTLS = null,
+      null|Protocols $protocols = null,
       null|bool $enableHTTP2 = null,
       null|string $health = null,
       null|int $maxConnections = null,
@@ -99,7 +123,8 @@ class Configs extends TCPConfigs
       int|string $maxMemory = 0,
       bool $collectors = false,
       null|string $metrics = null,
-      null|Access $Access = null
+      null|Access $Access = null,
+      array $Listeners = []
    )
    {
       // ? One TLS source — a manual context and Auto-TLS cannot both own it
@@ -108,6 +133,33 @@ class Configs extends TCPConfigs
 
          throw new InvalidArgumentException(
             "{$Configs} accepts either `secure` or `AutoTLS`, never both."
+         );
+      }
+
+      // ? One protocol selector — `protocols` replaces the deprecated `enableHTTP2`
+      if ($protocols !== null && $enableHTTP2 !== null) {
+         $Configs = static::class;
+
+         throw new InvalidArgumentException(
+            "{$Configs} accepts either `protocols` or the deprecated `enableHTTP2`, never both."
+         );
+      }
+
+      $Protocols = $protocols ?? ($enableHTTP2 === false ? Protocols::HTTP1 : Protocols::Auto);
+
+      // ? HTTP/2-only mode cannot advertise non-`h2` ALPN tokens
+      $alpn = $AutoTLS !== null
+         ? ($AutoTLS->options['alpn_protocols'] ?? null)
+         : ($secure['alpn_protocols'] ?? null);
+      if (
+         $Protocols === Protocols::HTTP2
+         && $alpn !== null
+         && $alpn !== 'h2'
+      ) {
+         $Configs = static::class;
+
+         throw new InvalidArgumentException(
+            "{$Configs} with Protocols::HTTP2 only supports `alpn_protocols` = 'h2'."
          );
       }
 
@@ -142,12 +194,33 @@ class Configs extends TCPConfigs
          jitter: $jitter,
          maxMemory: $maxMemory,
          // ! The endpoint exposes what the collectors register — one switch
-         collectors: $collectors || $metrics !== null
+         collectors: $collectors || $metrics !== null,
+         Listeners: $Listeners
       );
+
+      // ? At most one distinct AutoTLS runtime per server — the same AutoTLS
+      //   instance may be shared across multiple TLS listeners, while distinct
+      //   instances would require independent ACME helpers and swap state.
+      $ActiveAutoTLS = $AutoTLS;
+      foreach ($this->Listeners as $Listener) {
+         if ($Listener instanceof Listener && $Listener->AutoTLS !== null) {
+            if ($ActiveAutoTLS === null) {
+               $ActiveAutoTLS = $Listener->AutoTLS;
+            }
+            else if ($Listener->AutoTLS !== $ActiveAutoTLS) {
+               $Configs = static::class;
+
+               throw new InvalidArgumentException(
+                  "{$Configs} supports at most one distinct AutoTLS instance across its listeners (reuse the same AutoTLS instance to share one certificate across multiple listeners)."
+               );
+            }
+         }
+      }
 
       // * Config
       $this->AutoTLS = $AutoTLS;
 
+      $this->protocols = $Protocols;
       $this->enableHTTP2 = $enableHTTP2;
       $this->health = $health;
       $this->metrics = $metrics;

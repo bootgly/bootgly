@@ -19,6 +19,7 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI as TCPServer;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCPPackages;
+use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
@@ -168,6 +169,7 @@ return new Test(
       $OldRequest = $WPI->Request ?? null;
       $OldDecoder = TCPServer::$Decoder;
       $OldEncoder = TCPServer::$Encoder;
+      $OldProtocols = HTTP_Server_CLI::$protocols;
       $oldHTTP2 = HTTP_Server_CLI::$enableHTTP2;
 
       $Connection = new U1115Connection($Socket);
@@ -175,6 +177,7 @@ return new Test(
 
       TCPServer::$Decoder = new Decoder_;
       TCPServer::$Encoder = new U1115Encoder;
+      HTTP_Server_CLI::$protocols = Protocols::Auto;
       HTTP_Server_CLI::$enableHTTP2 = true;
 
       try {
@@ -203,6 +206,7 @@ return new Test(
       finally {
          TCPServer::$Decoder = $OldDecoder;
          TCPServer::$Encoder = $OldEncoder;
+         HTTP_Server_CLI::$protocols = $OldProtocols;
          HTTP_Server_CLI::$enableHTTP2 = $oldHTTP2;
          $Package->Buffers->release();
          if ($OldRequest !== null) {

@@ -25,5 +25,6 @@ return new Suite(
       '3.5-embedded_fresh_process',
       '3.6-ipv6_hosts',
       '3.7-embedded_unwatchable_socket',
+      '3.8-shutdown_hook_fork_isolation',
    ]
 );

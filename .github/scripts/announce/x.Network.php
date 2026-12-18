@@ -23,7 +23,7 @@
 //
 // Environment:
 //   X_CLIENT_ID          OAuth 2.0 client of the X app (scopes: tweet.read,
-//   X_CLIENT_SECRET      tweet.write, users.read, offline.access)
+//   X_CLIENT_SECRET      tweet.write, users.read, media.write, offline.access)
 //   X_REFRESH_TOKEN      its current refresh token (rotated by every run)
 //   X_ENVIRONMENT        environment holding the X secrets (default: none,
 //                        repository secrets)
@@ -40,13 +40,22 @@ return new class implements Network
 
 
    /**
-    * @param array{tag: string, kind: string, summary: string, sections: list<array{string, list<string>}>, post: string, link: string, URL: string, upgrade: string} $content
+    * @param array<string,mixed> $content
     *
     * @return array<string,mixed>
     */
    public function compose (array $content): array
    {
+      if (($content['mode'] ?? 'release') === 'highlight') {
+         /** @var array<string,string> $copy */
+         $copy = is_array($content['copy'] ?? null) ? $content['copy'] : [];
+
+         // :
+         return ['text' => $this->flatten((string) ($copy['x'] ?? ''))];
+      }
+
       // !
+      /** @var array{tag: string, kind: string, summary: string, sections: list<array{string, list<string>}>, post: string, link: string, URL: string, upgrade: string} $content */
       ['tag' => $tag, 'kind' => $kind, 'summary' => $summary, 'post' => $post, 'link' => $link, 'URL' => $URL, 'upgrade' => $upgrade] = $content;
 
       // @ One link, and the summary only when it fits whole
@@ -89,15 +98,32 @@ return new class implements Network
    }
 
    /**
+    * @param null|array{path: string, filename: string, mime: string, bytes: int, sha256: string, alt: string} $media
+    *
     * @return array{string,bool}
     */
-   public function post (string $body, string $repository): array
+   public function post (string $body, string $repository, null|array $media = null): array
    {
       // ! A bearer token traded for the refresh token, rotated on the way
       [$access, $saved] = $this->authorize($repository);
       // ? Not traded (reported)
       if ($access === null) {
          return ['not authorized', true];
+      }
+
+      // @ Upload PNG via X API v2 chunked media upload when highlight carries an image
+      if ($media !== null) {
+         [$mediaId, $uploadFailure] = $this->upload($access, $media);
+         if ($uploadFailure !== null) {
+            if ($saved === false) {
+               report('error', 'x: media upload failed and the rotated refresh token was not saved — authorize the app again and set X_REFRESH_TOKEN.');
+            }
+            return $uploadFailure;
+         }
+         $payload = json_decode($body, true);
+         $payload = is_array($payload) ? $payload : [];
+         $payload['media'] = ['media_ids' => [$mediaId]];
+         $body = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
       }
 
       // @
@@ -109,6 +135,9 @@ return new class implements Network
       );
       // ? Not posted (reported)
       if ($failure !== null) {
+         if ($saved === false) {
+            report('error', 'x: post failed and the rotated refresh token was not saved — authorize the app again and set X_REFRESH_TOKEN.');
+         }
          return $failure;
       }
       // ? Posted, but X's next refresh token is lost: re-running this job would only fail
@@ -118,7 +147,94 @@ return new class implements Network
       }
 
       // :
-      return ['posted', false];
+      return [$media !== null ? 'posted (image)' : 'posted', false];
+   }
+
+   /**
+    * Uploads a verified PNG (<= 5 MiB) via X API v2 chunked media upload:
+    *   1. POST /2/media/upload/initialize (JSON) -> data.id
+    *   2. POST /2/media/upload/{id}/append (multipart/form-data, segment_index=0)
+    *   3. POST /2/media/upload/{id}/finalize
+    *
+    * @param array{path: string, filename: string, mime: string, bytes: int, sha256: string, alt: string} $media
+    *
+    * @return array{null|string, null|array{string,bool}}
+    */
+   private function upload (#[SensitiveParameter] string $access, array $media): array
+   {
+      $authHeader = "Authorization: Bearer {$access}";
+
+      // @ 1. Initialize
+      $initBody = json_encode([
+         'media_type' => $media['mime'],
+         'total_bytes' => $media['bytes'],
+         'media_category' => 'tweet_image',
+      ], JSON_THROW_ON_ERROR);
+      [$status, $response, $error] = request('POST', 'https://api.x.com/2/media/upload/initialize', [
+         'Content-Type: application/json',
+         $authHeader,
+      ], $initBody);
+      $answer = json_decode($response, true);
+      $data = is_array($answer) ? ($answer['data'] ?? null) : null;
+      $mediaId = is_array($data) ? ($data['id'] ?? null) : null;
+      if ($status < 200 || $status >= 300 || is_string($mediaId) === false || preg_match('/^\d+$/D', $mediaId) !== 1) {
+         $hint = $status === 403 ? ' (re-authorize the X app with the media.write scope — see announce.yml)' : '';
+         $reason = is_array($answer) ? ($answer['detail'] ?? $answer['title'] ?? $answer['message'] ?? '') : '';
+         $reason = is_string($reason) ? $reason : '';
+         report('error', "x: media upload initialize failed (HTTP {$status}) {$reason} {$error}{$hint}");
+         return [null, ["media init failed (HTTP {$status})", true]];
+      }
+
+      // @ 2. Append (single <= 5 MiB segment; 204 No Content has an empty body)
+      [$appendStatus, $appendResponse, $appendError] = request('POST', "https://api.x.com/2/media/upload/{$mediaId}/append", [
+         $authHeader,
+      ], [
+         'segment_index' => '0',
+         'media' => new CURLFile($media['path'], $media['mime'], $media['filename']),
+      ]);
+      if ($appendStatus < 200 || $appendStatus >= 300) {
+         $appendAnswer = json_decode($appendResponse, true);
+         $reason = is_array($appendAnswer) ? ($appendAnswer['detail'] ?? $appendAnswer['title'] ?? '') : '';
+         $reason = is_string($reason) ? $reason : '';
+         report('error', "x: media upload append failed (HTTP {$appendStatus}) {$reason} {$appendError}");
+         return [null, ["media append failed (HTTP {$appendStatus})", true]];
+      }
+
+      // @ 3. Finalize (suppress libcurl's automatic form Content-Type on bodyless POST)
+      [$finalStatus, $finalResponse, $finalError] = request('POST', "https://api.x.com/2/media/upload/{$mediaId}/finalize", [
+         $authHeader,
+         'Content-Type:',
+      ], '');
+      if ($finalStatus < 200 || $finalStatus >= 300) {
+         $finalAnswer = json_decode($finalResponse, true);
+         $reason = is_array($finalAnswer) ? ($finalAnswer['detail'] ?? $finalAnswer['title'] ?? '') : '';
+         $reason = is_string($reason) ? $reason : '';
+         report('error', "x: media upload finalize failed (HTTP {$finalStatus}) {$reason} {$finalError}");
+         return [null, ["media finalize failed (HTTP {$finalStatus})", true]];
+      }
+
+      // @ 4. Accessibility alt text (best-effort: never abort posting after token rotation)
+      if ($media['alt'] !== '') {
+         $metaBody = json_encode([
+            'id' => $mediaId,
+            'metadata' => [
+               'alt_text' => ['text' => mb_substr($media['alt'], 0, 1000, 'UTF-8')],
+            ],
+         ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
+         [$metaStatus, $metaResponse, $metaError] = request('POST', 'https://api.x.com/2/media/metadata', [
+            'Content-Type: application/json',
+            $authHeader,
+         ], $metaBody);
+         if ($metaStatus < 200 || $metaStatus >= 300) {
+            $metaAnswer = json_decode($metaResponse, true);
+            $reason = is_array($metaAnswer) ? ($metaAnswer['detail'] ?? $metaAnswer['title'] ?? '') : '';
+            $reason = is_string($reason) ? $reason : '';
+            report('warning', "x: media alt text metadata failed (HTTP {$metaStatus}) {$reason} {$metaError}");
+         }
+      }
+
+      // :
+      return [$mediaId, null];
    }
 
    /**

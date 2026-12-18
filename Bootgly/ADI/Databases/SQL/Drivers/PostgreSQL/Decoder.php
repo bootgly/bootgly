@@ -11,11 +11,18 @@
 namespace Bootgly\ADI\Databases\SQL\Drivers\PostgreSQL;
 
 
+use function count;
+use function hex2bin;
 use function ord;
+use function str_contains;
+use function str_starts_with;
+use function stripcslashes;
 use function strlen;
 use function strpos;
 use function substr;
+use DateTimeImmutable;
 use InvalidArgumentException;
+use Throwable;
 
 use Bootgly\ADI\Databases\SQL\Drivers\PostgreSQL\Message;
 
@@ -65,7 +72,13 @@ class Decoder
    public function decode (string $bytes): array
    {
       if ($bytes !== '') {
-         $this->buffer .= $bytes;
+         if ($this->buffer === '') {
+            $this->buffer = $bytes;
+            $this->offset = 0;
+         }
+         else {
+            $this->buffer .= $bytes;
+         }
       }
 
       $buffer = $this->buffer;
@@ -121,8 +134,12 @@ class Decoder
          };
       }
 
-      // @ Compact the buffer only when the consumed prefix grows large.
-      if ($offset >= self::COMPACT_THRESHOLD) {
+      // @ Reclaim consumed buffer immediately when drained, else when head grows large.
+      if ($offset === $size) {
+         $this->buffer = '';
+         $this->offset = 0;
+      }
+      elseif ($offset >= self::COMPACT_THRESHOLD) {
          $this->buffer = substr($buffer, $offset);
          $this->offset = 0;
       }
@@ -131,6 +148,195 @@ class Decoder
       }
 
       return $Messages;
+   }
+
+   /**
+    * Append raw bytes to the incremental decode buffer.
+    */
+   public function feed (string $bytes): void
+   {
+      // ?
+      if ($bytes === '') {
+         return;
+      }
+
+      // @ Avoid copying when starting from an empty buffer.
+      if ($this->buffer === '') {
+         $this->buffer = $bytes;
+         $this->offset = 0;
+
+         return;
+      }
+
+      $this->buffer .= $bytes;
+   }
+
+   /**
+    * Pull the next non-row backend message from the buffer, streaming any
+    * preceding DataRow (`D`) messages directly into `$rows` (or discarding them
+    * when `$discard` is `true`) and skipping extended-query no-ops (`2`, `s`, `3`).
+    *
+    * Avoids allocating per-row `Message`, wrapper array and intermediate field
+    * array on the hot result-set path.
+    *
+    * @param array<int,array<string,mixed>> $rows
+    * @param array<int,string> $columns
+    * @param array<int,int> $types
+    */
+   public function pull (array &$rows, array $columns = [], array $types = [], bool $discard = false): null|Message
+   {
+      $buffer = $this->buffer;
+      $offset = $this->offset;
+      $size = strlen($buffer);
+      $columnCount = count($columns);
+      $Message = null;
+
+      // @@
+      while ($size - $offset >= 5) {
+         $type = $buffer[$offset];
+         $length = (ord($buffer[$offset + 1]) << 24)
+                 | (ord($buffer[$offset + 2]) << 16)
+                 | (ord($buffer[$offset + 3]) << 8)
+                 | ord($buffer[$offset + 4]);
+
+         if ($length < 4) {
+            $this->buffer = '';
+            $this->offset = 0;
+
+            throw new InvalidArgumentException('PostgreSQL message length is invalid.');
+         }
+
+         $total = $length + 1;
+
+         if ($size - $offset < $total) {
+            break;
+         }
+
+         $base = $offset + 5;
+         $offset += $total;
+
+         // @ Hot path: stream DataRow straight into `$rows` with inline scalar casts.
+         if ($type === 'D') {
+            if ($discard) {
+               continue;
+            }
+
+            $end = $base + $length - 4;
+
+            if ($base + 2 > $end) {
+               $rows[] = [];
+
+               continue;
+            }
+
+            $count = (ord($buffer[$base]) << 8) | ord($buffer[$base + 1]);
+            $cursor = $base + 2;
+            $row = [];
+
+            for ($index = 0; $index < $count; $index++) {
+               if ($cursor + 4 > $end) {
+                  break;
+               }
+
+               $fieldLength = (ord($buffer[$cursor]) << 24)
+                            | (ord($buffer[$cursor + 1]) << 16)
+                            | (ord($buffer[$cursor + 2]) << 8)
+                            | ord($buffer[$cursor + 3]);
+               $cursor += 4;
+
+               $key = $index < $columnCount ? $columns[$index] : (string) $index;
+
+               if ($fieldLength === 0xFFFFFFFF) {
+                  $row[$key] = null;
+
+                  continue;
+               }
+
+               if ($cursor + $fieldLength > $end) {
+                  break;
+               }
+
+               $value = substr($buffer, $cursor, $fieldLength);
+               $cursor += $fieldLength;
+               $oid = $index < $columnCount ? $types[$index] : 0;
+
+               $row[$key] = match ($oid) {
+                  25, 1043, 1042, 114, 3802, 1700, 0 => $value,
+                  20, 21, 23 => (int) $value,
+                  700, 701 => (float) $value,
+                  16 => $value === 't' || $value === 'true' || $value === '1',
+                  17, 1082, 1083, 1114, 1184, 1266 => self::cast($value, $oid),
+                  default => $value,
+               };
+            }
+
+            $rows[] = $row;
+
+            continue;
+         }
+
+         // @ Extended query no-ops — BindComplete / PortalSuspended / CloseComplete.
+         if ($type === '2' || $type === 's' || $type === '3') {
+            continue;
+         }
+
+         $Message = match ($type) {
+            'Z' => new Message($type, '', [
+               'status' => $buffer[$base] ?? '',
+            ]),
+            'C' => new Message($type, '', [
+               'command' => substr($buffer, $base, $length - 5),
+            ]),
+            'T' => new Message($type, '', [
+               'columns' => $this->describe($buffer, $base, $base + $length - 4),
+            ]),
+            '1' => new Message($type, '', [
+               'status' => 'parse',
+            ]),
+            default => $this->parse($type, substr($buffer, $base, $length - 4)),
+         };
+
+         break;
+      }
+
+      // @ Reclaim consumed buffer immediately when drained, else when head grows large.
+      if ($offset === $size) {
+         $this->buffer = '';
+         $this->offset = 0;
+      }
+      elseif ($offset >= self::COMPACT_THRESHOLD) {
+         $this->buffer = substr($buffer, $offset);
+         $this->offset = 0;
+      }
+      else {
+         $this->offset = $offset;
+      }
+
+      // :
+      return $Message;
+   }
+
+   /**
+    * Cast cold-path PostgreSQL text values (bytea and temporal OIDs).
+    */
+   private static function cast (string $value, int $type): DateTimeImmutable|string
+   {
+      if ($type === 17) {
+         if (str_starts_with($value, '\\x')) {
+            $binary = hex2bin(substr($value, 2));
+
+            return $binary === false ? $value : $binary;
+         }
+
+         return str_contains($value, '\\') ? stripcslashes($value) : $value;
+      }
+
+      try {
+         return new DateTimeImmutable($value);
+      }
+      catch (Throwable) {
+         return $value;
+      }
    }
 
    /**

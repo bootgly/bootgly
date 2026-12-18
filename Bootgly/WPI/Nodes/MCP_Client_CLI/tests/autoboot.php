@@ -50,9 +50,9 @@ return new Suite(
       $HTTP_Server_CLI = new HTTP_Server_CLI(Mode: Modes::Test);
       $HTTP_Server_CLI->configure(new HTTP_Server_CLI\Configs(
          host: '0.0.0.0',
-         // ? 8106 — the ports up to 8105 belong to the other E2E suites (see
-         //   the Router/MCP manifest)
-         port: 8106,
+         // ? 8116 — dedicated port outside DNS_Client_CLI E2E (8106) and the
+         //   other E2E suites (8081-8115) so suites can run in parallel
+         port: 8116,
          workers: 1,
          health: '/health'
       ));
@@ -87,5 +87,6 @@ return new Suite(
       '1.4-mcp-http-client-token',
       '1.5-mcp-http-client-sse',
       '1.6-mcp-http-client-deferral',
+      '1.7-mcp-http-client-oauth',
    ]
 );

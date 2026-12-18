@@ -7,6 +7,7 @@ use const STREAM_PF_UNIX;
 use const STREAM_SOCK_STREAM;
 use function array_shift;
 use function assert;
+use function class_exists;
 use function count;
 use function fclose;
 use function feof;
@@ -15,6 +16,7 @@ use function fwrite;
 use function gc_disable;
 use function gc_enable;
 use function gc_enabled;
+use function getenv;
 use function ini_set;
 use function is_resource;
 use function json_encode;
@@ -53,10 +55,12 @@ use Bootgly\ADI\Databases\SQL;
 use Bootgly\ADI\Databases\SQL\Drivers\PostgreSQL;
 use Bootgly\ADI\Databases\SQL\Operation;
 use Bootgly\ADI\Databases\SQL\Transaction;
+use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\Database;
+use Io\Poll\Context;
 
 
 /**
@@ -298,6 +302,15 @@ final class Reactor extends Select
 return new Test(
    description: 'Resources: a Database wait that never comes back withdraws its operations, and a transaction left open is adopted, not severed',
    test: function () {
+      // ! The loops this spec runs on: `Select` always, `Poll` where PHP ships `Io\Poll` (8.6+);
+      //   `BOOTGLY_REQUIRE_IO_POLL=1` turns a missing `Io\Poll` into a failure
+      $Loops = class_exists(Context::class) ? [Select::class, Poll::class] : [Select::class];
+
+      yield assert(
+         assertion: class_exists(Context::class) || getenv('BOOTGLY_REQUIRE_IO_POLL') !== '1',
+         description: 'Io\Poll is available where BOOTGLY_REQUIRE_IO_POLL=1 asks for it'
+      );
+
       // ! Statics survive the suite: snapshot every one this case writes —
       //   the server constructor sets the debugging Vars and installs its own
       //   selector, and each Connections constructor resets the census
@@ -1069,12 +1082,12 @@ return new Test(
 
          $close($SQL);
 
-         // ! The real worker reactor for the legs (i)/(i2): Select::loop()
+         // ! The real worker reactor for the legs (i)/(i2): its loop()
          //   driven in short slices — each ended by a one-shot stop — with
          //   the peer pumped between them, until `$done` holds or `$bound`
          //   passes. Bounded: a lost resume fails the leg, never hangs it.
          $Loop = new Select($Connections);
-         $loop = static function (Peer $Peer, Closure $Done, float $bound = 2.0) use ($Loop): void {
+         $loop = static function (Select|Poll $Loop, Peer $Peer, Closure $Done, float $bound = 2.0): void {
             $deadline = microtime(true) + $bound;
 
             // @@
@@ -1091,57 +1104,68 @@ return new Test(
          };
 
          // # (i) transact(): the real reactor runs the adopter
-         //   Select parks the adopter's admission on its tick queue, resumes
+         //   The loop parks the adopter's admission on its tick queue, resumes
          //   it there, seats its readiness wait, and resumes it again once
          //   the ROLLBACK's answer arrives.
-         $Peer = $Peers[] = new Peer('answer');
-         $SQL = $open($Peer);
-         $Resource = new Database($SQL)->schedule($suspend);
+         // @@ The same leg on every loop — on Select, the reactor (i2) saturates next
+         foreach ($Loops as $Class) {
+            $name = $Class === Poll::class ? 'Poll' : 'Select';
+            $Real = $Class === Select::class ? $Loop : new $Class($Connections);
 
-         $Fiber = new Fiber(static function () use ($Resource): void {
-            $Resource->transact(static function (): void {
-               Fiber::suspend('parked');
+            $Peer = $Peers[] = new Peer('answer');
+            $SQL = $open($Peer);
+            $Resource = new Database($SQL)->schedule($suspend);
+
+            $Fiber = new Fiber(static function () use ($Resource): void {
+               $Resource->transact(static function (): void {
+                  Fiber::suspend('parked');
+               });
             });
-         });
 
-         $held = $drive($Fiber, $Fiber->start(), $Peer);
-         TCP_Server_CLI::$Event = $Loop;
+            $held = $drive($Fiber, $Fiber->start(), $Peer);
+            TCP_Server_CLI::$Event = $Real;
 
-         try {
-            gc_disable();
-            $Fiber = null;
-            $kept = $census($SQL);
-            if ($collectable) {
-               gc_enable();
+            try {
+               gc_disable();
+               $Fiber = null;
+               $kept = $census($SQL);
+               if ($collectable) {
+                  gc_enable();
+               }
+
+               $loop($Real, $Peer, static fn (): bool => count($SQL->Pool->idle) === 1);
+               $settle($Peer);
+            }
+            finally {
+               TCP_Server_CLI::$Event = $Reactor;
             }
 
-            $loop($Peer, static fn (): bool => count($SQL->Pool->idle) === 1);
-            $settle($Peer);
+            /** @var array<int,float> $quarantine */
+            $quarantine = $Quarantine->getValue($SQL->Pool);
+            $state = [
+               'held' => $held,
+               'kept' => [$kept['created'], $kept['busy'], $kept['locked']],
+               'queries' => $Peer->queries,
+               'session' => is_resource($Peer->clients[0] ?? null),
+               'quarantine' => count($quarantine),
+            ] + $census($SQL);
+
+            yield assert(
+               assertion: $state === [
+                  'held' => 'parked',
+                  'kept' => [1, 1, 1],
+                  'queries' => ['BEGIN', 'ROLLBACK', $reset],
+               ] + $adopted,
+               description: "[{$name}] transact(): under the real reactor the adopter rolls the transaction back on its session and releases it, found: " . json_encode($state)
+            );
+
+            $close($SQL);
+
+            // ? (i2) reuses — and destroys — the Select; nothing reuses the Poll
+            if ($Real instanceof Poll) {
+               $Real->destroy();
+            }
          }
-         finally {
-            TCP_Server_CLI::$Event = $Reactor;
-         }
-
-         /** @var array<int,float> $quarantine */
-         $quarantine = $Quarantine->getValue($SQL->Pool);
-         $state = [
-            'held' => $held,
-            'kept' => [$kept['created'], $kept['busy'], $kept['locked']],
-            'queries' => $Peer->queries,
-            'session' => is_resource($Peer->clients[0] ?? null),
-            'quarantine' => count($quarantine),
-         ] + $census($SQL);
-
-         yield assert(
-            assertion: $state === [
-               'held' => 'parked',
-               'kept' => [1, 1, 1],
-               'queries' => ['BEGIN', 'ROLLBACK', $reset],
-            ] + $adopted,
-            description: 'transact(): under the real reactor the adopter rolls the transaction back on its session and releases it, found: ' . json_encode($state)
-         );
-
-         $close($SQL);
 
          // # (i2) transact(): the real selector refuses the adopter's readiness wait
          //   Admitted, the adopter is on its own. With the selector's read
@@ -1150,6 +1174,10 @@ return new Test(
          //   point: the adopter withdraws the transaction as it was before
          //   adoption — the ROLLBACK severs the session, quarantined until its
          //   deadline — instead of polling by ticks, which spins the reactor.
+         // ? Select only: the full table is its FD_SETSIZE budget
+         //   (Select::CAPACITY entries); Poll has no such table — its
+         //   capacity is the process's RLIMIT_NOFILE headroom, and synthetic
+         //   entries never reach its kernel set
          $Peer = $Peers[] = new Peer('answer');
          $SQL = $open($Peer);
          $Resource = new Database($SQL)->schedule($suspend);
@@ -1198,7 +1226,7 @@ return new Test(
                gc_enable();
             }
 
-            $loop($Peer, static fn (): bool => $SQL->Pool->created === 0);
+            $loop($Loop, $Peer, static fn (): bool => $SQL->Pool->created === 0);
             $settle($Peer);
          }
          finally {

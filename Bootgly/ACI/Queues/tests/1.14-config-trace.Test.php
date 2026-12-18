@@ -11,7 +11,6 @@
 namespace Bootgly\ACI\Queues;
 
 
-use const PHP_VERSION_ID;
 use function array_slice;
 use function assert;
 use function count;
@@ -32,18 +31,16 @@ use Throwable;
 
 use Bootgly\ABI\Debugging\Data\Vars\Dumper;
 use Bootgly\ACI\Queues;
-use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Suite\Test;
 
 
 /**
  * Queues\Config has no throw of its own: what throws under its constructor is a
  * warning the framework escalates (ABI's error handler turns every reported
- * warning into an ErrorException). On PHP 8.5+ casting a float that int cannot
- * hold warns, so a `port` of `1e100` throws from under `Queues->__construct()`
- * and `Config->__construct()` — the frames that receive the config array, and
- * with it the Redis password. Older PHP raises nothing there: the marks are
- * pinned by their attributes.
+ * warning into an ErrorException). Casting a float that int cannot hold warns,
+ * so a `port` of `1e100` throws from under `Queues->__construct()` and
+ * `Config->__construct()` — the frames that receive the config array, and with
+ * it the Redis password.
  */
 return new Test(
    description: 'Queues\Config: the config array keeps the Redis password out of the stack trace',
@@ -135,13 +132,6 @@ return new Test(
             assertion: count($shown) === count($Channels),
             description: "An unmarked frame shows the password in each channel — the trace settings took effect (shown: [{$listed}])"
          );
-
-         // ? PHP < 8.5 warns about nothing under the constructors
-         if (PHP_VERSION_ID < 80500) {
-            yield (new Assertion(description: 'PHP < 8.5: nothing throws under the Queues constructors — their marks are pinned by attribute only'))->skip();
-
-            return;
-         }
 
          // @ The real chain: the escalated cast warning throws from under both constructors
          set_error_handler(static function (int $level, string $message, string $file, int $line): never {

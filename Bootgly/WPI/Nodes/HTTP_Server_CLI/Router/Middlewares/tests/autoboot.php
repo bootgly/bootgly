@@ -55,5 +55,13 @@ return new Suite(
       '2.6-rate_limit_window_floor',
       // # 1.4.0: a window above half of Cache::HORIZON is refused at construction
       '2.7-rate_limit_window_horizon',
+      // # 1.5.0: bounded request Content-Encoding decompression
+      '14.1-decompression',
+      '14.2-decompression_security_and_limits',
+      // # 1.5.0: RFC 9457 problem+json refusals and Fallback on CORS and RateLimit
+      '1.4-cors_problem_refusal',
+      '2.8-rate_limit_problem_refusal',
+      // # 1.5.0: RateLimit isolates per-project segments/prefixes and fails fast on SysV errors
+      '2.9-rate_limit_project_isolation_and_preflight',
    ]
 );

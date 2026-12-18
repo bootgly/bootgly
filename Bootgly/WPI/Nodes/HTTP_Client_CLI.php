@@ -47,11 +47,13 @@ use function stream_get_meta_data;
 use function stream_set_blocking;
 use function stream_socket_accept;
 use function stream_socket_enable_crypto;
+use function stream_socket_get_name;
 use function stream_socket_pair;
 use function stream_socket_server;
 use function stripos;
 use function strlen;
 use function strpos;
+use function strrpos;
 use function strtolower;
 use function strtotime;
 use function strtoupper;
@@ -3007,45 +3009,52 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    /**
     * Run E2E tests using a mock TCP server.
     *
-    * @param int $port Mock server port.
+    * The mock server's listener is bound before the server is forked, so the
+    * client's first connection queues on it however late the forked server
+    * reaches its first accept; a port that cannot be bound fails the run at
+    * once instead of leaving the client to dial nothing.
+    *
+    * @param int $port Mock server port; `0` takes a free port, which the client dials.
    * @param array<string,mixed>|null $secure Secure SSL/TLS context for mock server (local_cert, local_pk, etc.)
+    *
+    * @throws RuntimeException When the mock server cannot listen on the port.
     *
     * @return bool True if tests completed.
     */
    public static function test (int $port = 9999, #[SensitiveParameter] null|array $secure = null): bool
    {
+      // ! The listener, bound before the fork: connections queue on it from now on
+      $serverContext = $secure !== null
+         ? stream_context_create(['ssl' => $secure])
+         : stream_context_create();
+      $server = @stream_socket_server(
+         "tcp://127.0.0.1:{$port}",
+         $errno,
+         $errstr,
+         STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
+         $serverContext
+      );
+      // ? A mock server that cannot listen fails the run loudly
+      if ($server === false) {
+         throw new RuntimeException("The HTTP client E2E mock server cannot listen on 127.0.0.1:{$port}: {$errstr} ({$errno}).");
+      }
+      // ! The port bound (a free one when `0` was asked) is the one the client dials
+      $address = (string) stream_socket_get_name($server, false);
+      $port = (int) substr($address, (int) strrpos($address, ':') + 1);
+
       Display::show(Display::NONE);
 
       // @ Start mock TCP server in background (fork)
       $process_id = pcntl_fork();
       if ($process_id === -1) {
+         fclose($server);
+
          return false;
       }
 
       // # Server
       if ($process_id === 0) {
-         // @ Child process: run mock TCP server
-         // @ Create SSL context for server if needed
-         if ($secure !== null) {
-            $serverContext = stream_context_create(['ssl' => $secure]);
-         }
-         else {
-            $serverContext = stream_context_create();
-         }
-
-         // @ Create simple TCP server socket (blocking, synchronous)
-         $server = stream_socket_server(
-            "tcp://127.0.0.1:{$port}",
-            $errno,
-            $errstr,
-            STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
-            $serverContext
-         );
-
-         if ($server === false) {
-            exit(1);
-         }
-
+         // @ Child process: run mock TCP server on the inherited listener (blocking, synchronous)
          $specIndex = 0;
          $requestIndex = 0;
 
@@ -3162,8 +3171,9 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       }
 
       // # Client (parent process)
-      // @ Parent process: wait for server to start
-      usleep(100000); // 100ms
+      // ! The listener is the mock server's alone: its connections queue there
+      //   until it accepts them, so the client dials at once
+      fclose($server);
 
       // @ Run tests as client
       self::testing($port, $secure !== null ? [

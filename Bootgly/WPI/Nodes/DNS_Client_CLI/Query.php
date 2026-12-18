@@ -33,7 +33,6 @@ use function random_int;
 use function str_contains;
 use function str_ends_with;
 use function strcasecmp;
-use function stream_select;
 use function stream_set_blocking;
 use function stream_socket_pair;
 use function strlen;
@@ -51,6 +50,7 @@ use Bootgly\ABI\Data\DNS\Faults;
 use Bootgly\ABI\Data\DNS\Message;
 use Bootgly\ABI\Data\DNS\Message\Question;
 use Bootgly\ABI\Data\DNS\Message\Record;
+use Bootgly\ABI\Events\Selector;
 use Bootgly\ACI\Events\Loops;
 use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Events\Scheduler;
@@ -732,15 +732,14 @@ final class Query
          return false;
       }
 
-      // ? Blocking: one select over what is left
+      // ? Blocking: one wait over what is left
       if ($Wait === null) {
          $read = $flag === Scheduler::SCHEDULE_READ ? [$Socket] : [];
          $write = $flag === Scheduler::SCHEDULE_WRITE ? [$Socket] : [];
-         $except = null;
          $remaining = $limit - $now;
          $seconds = (int) $remaining;
 
-         return @stream_select($read, $write, $except, $seconds, (int) (($remaining - $seconds) * 1_000_000)) === 1;
+         return Selector::poll($read, $write, $seconds, (int) (($remaining - $seconds) * 1_000_000)) === 1;
       }
 
       // @ Park through the bridge, in slices of at most one second

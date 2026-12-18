@@ -159,100 +159,132 @@ PHP;
 
       $Results = [];
       foreach (['http', 'ws'] as $node) {
-         // @ Reserve a free loopback port.
-         $Reservation = stream_socket_server('tcp://127.0.0.1:0', $code, $message);
-         $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-         $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-         if (is_resource($Reservation)) {
-            fclose($Reservation);
-         }
-         $Storage = Temporaries::reserve("upgrade-live-jit-{$node}");
-         $log = "{$Storage}/server.log";
-         $flag = "{$Storage}/jit.json";
-
-         $Environment = (array) getenv();
-         $Environment['WSU_JIT_AUTOBOOT'] = BOOTGLY_ROOT_DIR . 'autoboot.php';
-         $Environment['WSU_JIT_PORT'] = (string) $port;
-         $Environment['WSU_JIT_NODE'] = $node;
-         $Environment['WSU_JIT_FLAG'] = $flag;
-         $Environment['BOOTGLY_STORAGE_DIR'] = "{$Storage}/";
-
          $Observed = ['jit on' => null, 'frames echoed' => 0, 'no crash logged' => false, 'group clean' => false];
-         $master = 0;
-         $Process = null;
-         $Pipes = [];
-         try {
-            // ! Production assertions: the suites' `zend.assertions=1` with the JIT is a separate PHP crash
-            $Process = proc_open(
-               [PHP_BINARY, '-d', 'opcache.enable_cli=1', '-d', 'opcache.jit=tracing', '-d', 'zend.assertions=-1', '-r', $Script],
-               [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log, 'a'], 2 => ['file', $log, 'a']],
-               $Pipes,
-               BOOTGLY_ROOT_BASE,
-               $Environment,
-            );
-            $master = is_resource($Process) ? (int) proc_get_status($Process)['pid'] : 0;
 
-            // @ Wait until the port accepts
-            $up = false;
-            $deadline = hrtime(true) + 10_000_000_000;
-            while ($master > 0 && $up === false && hrtime(true) < $deadline) {
-               usleep(50_000);
-               $Probe = @stream_socket_client("tcp://127.0.0.1:{$port}", $code, $message, 0.5);
-               if ($Probe !== false) {
-                  fclose($Probe);
-                  $up = true;
-               }
+         // @@ Retry up to 3 ephemeral ports on TOCTOU port-bind races under parallel CI suites
+         for ($attempt = 0; $attempt < 3; $attempt++) {
+            // @ Reserve a free loopback port.
+            $Reservation = stream_socket_server('tcp://127.0.0.1:0', $code, $message);
+            $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
+            $port = (int) substr($name, (int) strrpos($name, ':') + 1);
+            if (is_resource($Reservation)) {
+               fclose($Reservation);
             }
+            $Storage = Temporaries::reserve("upgrade-live-jit-{$node}-{$attempt}");
+            $log = "{$Storage}/server.log";
+            $flag = "{$Storage}/jit.json";
 
-            if ($up) {
-               // @@ 100 sessions, one after the other, 20 frames each
-               for ($round = 0; $round < 100; $round++) {
-                  $echoed = $Session($port, 20);
-                  if ($echoed !== 20) {
+            $Environment = (array) getenv();
+            $Environment['WSU_JIT_AUTOBOOT'] = BOOTGLY_ROOT_DIR . 'autoboot.php';
+            $Environment['WSU_JIT_PORT'] = (string) $port;
+            $Environment['WSU_JIT_NODE'] = $node;
+            $Environment['WSU_JIT_FLAG'] = $flag;
+            $Environment['BOOTGLY_STORAGE_DIR'] = "{$Storage}/";
+
+            $Observed = ['jit on' => null, 'frames echoed' => 0, 'no crash logged' => false, 'group clean' => false];
+            $master = 0;
+            $Process = null;
+            $Pipes = [];
+            $portRace = false;
+            try {
+               // ! Production assertions: the suites' `zend.assertions=1` with the JIT is a separate PHP crash
+               $Process = proc_open(
+                  [PHP_BINARY, '-d', 'opcache.enable_cli=1', '-d', 'opcache.jit=tracing', '-d', 'zend.assertions=-1', '-r', $Script],
+                  [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log, 'a'], 2 => ['file', $log, 'a']],
+                  $Pipes,
+                  BOOTGLY_ROOT_BASE,
+                  $Environment,
+               );
+               $master = is_resource($Process) ? (int) proc_get_status($Process)['pid'] : 0;
+
+               // @ Wait until our child wrote its JIT flag and responds to a real upgrade handshake
+               $deadline = hrtime(true) + 10_000_000_000;
+               $firstEchoed = -1;
+               while ($master > 0 && hrtime(true) < $deadline) {
+                  if (is_resource($Process) && proc_get_status($Process)['running'] === false) {
+                     $portRace = true;
                      break;
                   }
-                  $Observed['frames echoed'] += $echoed;
-               }
-            }
-            $Observed['jit on'] = json_decode((string) @file_get_contents($flag));
-         }
-         finally {
-            // ! The whole session group; never PID 0/-1 (this runner's group)
-            if ($master > 0) {
-               posix_kill(-$master, SIGKILL);
-            }
-            if (is_resource($Process)) {
-               proc_close($Process);
-            }
-            $cleanup = hrtime(true) + 2_000_000_000;
-            while ($master > 0 && posix_kill(-$master, 0) && hrtime(true) < $cleanup) {
-               usleep(10_000);
-            }
-            $Observed['group clean'] = $master > 0 && posix_kill(-$master, 0) === false;
-            $output = (string) @file_get_contents($log);
-            $Observed['no crash logged'] = $output !== '' && str_contains($output, 'crashed') === false;
-
-            // ! Remove only inside the reserved storage, which sits under its root
-            $real = realpath($Storage);
-            $root = realpath(dirname($Storage));
-            if ($real !== false && $root !== false && str_starts_with($real, "{$root}/")) {
-               $Entries = new RecursiveIteratorIterator(
-                  new RecursiveDirectoryIterator($real, FilesystemIterator::SKIP_DOTS),
-                  RecursiveIteratorIterator::CHILD_FIRST
-               );
-               foreach ($Entries as $Entry) {
-                  $path = $Entry->getPathname();
-                  if (str_starts_with($path, "{$real}/") === false) {
+                  if (is_file($flag) === false) {
+                     usleep(50_000);
                      continue;
                   }
-                  if ($Entry->isDir() && $Entry->isLink() === false) {
-                     @rmdir($path);
+                  $firstEchoed = $Session($port, 20);
+                  if ($firstEchoed === 20) {
+                     break;
                   }
-                  else {
-                     @unlink($path);
+                  if ($firstEchoed >= 0) {
+                     // ! Upgraded (HTTP 101) and broke before 20 frames: real server fault, do not retry
+                     break;
+                  }
+                  usleep(50_000);
+               }
+
+               if ($firstEchoed === 20) {
+                  $Observed['frames echoed'] += 20;
+                  // @@ Remaining 99 sessions, one after the other, 20 frames each
+                  for ($round = 1; $round < 100; $round++) {
+                     $echoed = $Session($port, 20);
+                     if ($echoed !== 20) {
+                        break;
+                     }
+                     $Observed['frames echoed'] += $echoed;
                   }
                }
-               @rmdir($real);
+               else if ($firstEchoed > 0) {
+                  $Observed['frames echoed'] += $firstEchoed;
+               }
+               else if ($portRace === false && is_resource($Process) && proc_get_status($Process)['running'] === false) {
+                  $portRace = true;
+               }
+               $Observed['jit on'] = json_decode((string) @file_get_contents($flag));
+            }
+            finally {
+               // ! The whole session group; never PID 0/-1 (this runner's group)
+               if ($master > 0) {
+                  posix_kill(-$master, SIGKILL);
+               }
+               if (is_resource($Process)) {
+                  proc_close($Process);
+               }
+               $cleanup = hrtime(true) + 2_000_000_000;
+               while ($master > 0 && posix_kill(-$master, 0) && hrtime(true) < $cleanup) {
+                  usleep(10_000);
+               }
+               $Observed['group clean'] = $master > 0 && posix_kill(-$master, 0) === false;
+               $output = (string) @file_get_contents($log);
+               $Observed['no crash logged'] = $output !== '' && str_contains($output, 'crashed') === false;
+
+               // ! Remove only inside the reserved storage, which sits under its root
+               $real = realpath($Storage);
+               $root = realpath(dirname($Storage));
+               if ($real !== false && $root !== false && str_starts_with($real, "{$root}/")) {
+                  $Entries = new RecursiveIteratorIterator(
+                     new RecursiveDirectoryIterator($real, FilesystemIterator::SKIP_DOTS),
+                     RecursiveIteratorIterator::CHILD_FIRST
+                  );
+                  foreach ($Entries as $Entry) {
+                     $path = $Entry->getPathname();
+                     if (str_starts_with($path, "{$real}/") === false) {
+                        continue;
+                     }
+                     if ($Entry->isDir() && $Entry->isLink() === false) {
+                        @rmdir($path);
+                     }
+                     else {
+                        @unlink($path);
+                     }
+                  }
+                  @rmdir($real);
+               }
+            }
+
+            if (
+               $portRace === false
+               || $Observed['no crash logged'] === false
+               || $Observed['frames echoed'] > 0
+            ) {
+               break;
             }
          }
          $Results[$node] = $Observed;

@@ -73,8 +73,9 @@ class Environment
     */
    public static function load (string $file): bool
    {
-      // ? Missing or not a regular file (a directory, a FIFO): nothing is applied
-      if (is_file($file) === false) {
+      // ? Missing, NUL-bearing (throws `ValueError` in `is_file()` on PHP 8.6+)
+      //   or not a regular file (a directory, a FIFO): nothing is applied
+      if (str_contains($file, "\0") || is_file($file) === false) {
          return false;
       }
       // ? Unreadable, or a NUL byte — where the INI parser stops, silently dropping the rest
@@ -180,7 +181,13 @@ class Environment
     */
    public static function get (string $key, null|string|false $default = null): false|string
    {
-      $value = getenv(self::compose($key));
+      // ? NUL-bearing names throw `ValueError` in `getenv()` on PHP 8.6+
+      $name = self::compose($key);
+      if (str_contains($name, "\0")) {
+         return $default ?? false;
+      }
+
+      $value = getenv($name);
 
       if ($value === false && $default !== null) {
          return $default;

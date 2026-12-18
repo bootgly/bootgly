@@ -86,6 +86,8 @@ use RuntimeException;
 use SensitiveParameter;
 use Throwable;
 
+use Bootgly\ABI\Context;
+
 
 /**
  * ACME certificate store — bootstrap, inspection and versioned installs.
@@ -198,6 +200,10 @@ class Certificates
       bool $allowBootstrap = true
    ): null|CertificateSnapshot
    {
+      if (Context::prepare($this->path, create: false) === false) {
+         return null;
+      }
+
       $manifest = $this->trust();
       if ($manifest !== null) {
          $recorded = $manifest['generation'] ?? null;
@@ -735,6 +741,10 @@ class Certificates
     */
    private function manifest (): null|array
    {
+      if (Context::prepare($this->path, create: false) === false) {
+         return null;
+      }
+
       $file = "{$this->path}" . self::MANIFEST;
 
       // ? A symlinked store (or manifest) is never read through
@@ -938,10 +948,17 @@ class Certificates
          }
       }
 
-      if (is_dir($directory) === false && mkdir($directory, 0700, true) === false) {
+      if (Context::prepare($directory) === false) {
          throw new RuntimeException(
-            "ACME storage directory `{$directory}` could not be created."
+            "ACME storage directory `{$directory}` could not be prepared safely."
          );
+      }
+      if (is_dir($directory) === false) {
+         if (mkdir($directory, 0700, true) === false && is_dir($directory) === false) {
+            throw new RuntimeException(
+               "ACME storage directory `{$directory}` could not be created."
+            );
+         }
       }
       if ($this->contain($directory) === false || chmod($directory, 0700) === false) {
          throw new RuntimeException(

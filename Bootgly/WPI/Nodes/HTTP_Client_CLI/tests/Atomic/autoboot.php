@@ -107,5 +107,7 @@ return new Suite(
       '8.6-embedded-drain_throw',
       // # 1.4.x: a response timeout beyond the nanosecond range is never an overflowed deadline
       '13.1-response_timeout_range',
+      // # 1.5.0: the E2E harness listens before it forks its mock server
+      '9.5-harness-listen_refusal',
    ]
 );

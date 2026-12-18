@@ -18,9 +18,9 @@ use function max;
 use function microtime;
 use function min;
 use function mt_rand;
-use function stream_select;
 use function stream_socket_recvfrom;
 
+use Bootgly\ABI\Events\Selector;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Client_CLI\Connections\Connection;
 
@@ -282,8 +282,7 @@ class Pool
       // @ Probe readability without blocking
       $read = [$Socket];
       $write = [];
-      $except = null;
-      $selected = @stream_select($read, $write, $except, 0, 0);
+      $selected = Selector::poll($read, $write, 0, 0);
 
       // ? Probe failure — the connection cannot be trusted
       if ($selected === false) {

@@ -24,19 +24,27 @@ use function closedir;
 use function decoct;
 use function dirname;
 use function explode;
+use function file_get_contents;
+use function function_exists;
 use function getcwd;
+use function hexdec;
 use function implode;
 use function in_array;
 use function is_array;
+use function is_link;
+use function is_string;
+use function is_writable;
 use function lchgrp;
 use function lchown;
 use function lstat;
 use function mkdir;
 use function opendir;
+use function posix_geteuid;
 use function posix_getgrgid;
 use function posix_getgrnam;
 use function posix_getpwnam;
 use function posix_getuid;
+use function preg_match;
 use function readdir;
 use function realpath;
 use function register_shutdown_function;
@@ -44,7 +52,11 @@ use function rmdir;
 use function rtrim;
 use function str_replace;
 use function str_starts_with;
+use function substr;
+use function trim;
+use function umask;
 
+use Bootgly\ABI\Context;
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Logs\Data\Levels;
 use Bootgly\ACI\Logs\Data\Record;
@@ -150,7 +162,7 @@ trait Demotable
 
       // ! Daemon fallback — one JSON file per channel under the storage dir
       if ($Sinks === null && $this->Mode === Modes::Daemon) {
-         $path = BOOTGLY_STORAGE_DIR . 'logs/{channel}.log';
+         $path = Context::locate('logs/{channel}.log');
          $this->Fallback = new FileHandler($path);
          $Sinks = new Handlers;
          $Sinks->push($this->Fallback);
@@ -251,7 +263,17 @@ trait Demotable
 
       // ! The sinks still install at settle() whatever is found — the runtime
       //   identity may be able to write there on its own
-      $issue = $this->decide('logs', 0o775, $UID, $GID);
+      $issue = null;
+      $pinned = null;
+      if (Context::$project !== '' && Context::$root !== '') {
+         [$localCause, $pinned] = $this->confirm($this->base(), $UID);
+         if ($localCause !== null) {
+            $issue = "{$this->prefix()}logs could not be created safely ({$localCause}).";
+         }
+      }
+      if ($issue === null) {
+         $issue = $this->decide('logs', 0o775, $UID, $GID, $pinned);
+      }
       if ($issue !== null) {
          $issue = "{$issue}@.;";
       }
@@ -287,7 +309,7 @@ trait Demotable
     * in a warning, not refused: the server still starts.
     *
     * @param array<string,int> $directories Directory name under the storage root (`{uid}` is the runtime uid) => the mode it is created with.
-    * @param bool $strict Whether a directory that cannot be prepared refuses the launch; otherwise it is said in a warning (the workers keep what goes there in a private temporary directory).
+    * @param bool $strict Whether a directory that cannot be prepared refuses the launch; otherwise it is said in a warning (caches fall back to a private temporary directory; other directories stay unwritable).
     *
     * @return null|string Why the launch must be refused, or `null` to go on.
     */
@@ -312,49 +334,66 @@ trait Demotable
          }
       }
 
+      $local = Context::$project !== '' && Context::$root !== '';
+      $base = $this->base();
+      $prefix = $this->prefix();
+      $localCause = null;
+      $pinned = null;
+      if ($local === true) {
+         [$localCause, $pinned] = $this->confirm($base, $UID);
+      }
+
       // @@
       foreach ($directories as $name => $mode) {
          // ! A per-identity directory names the runtime uid (`cache-{uid}`)
          $name = str_replace('{uid}', (string) $UID, $name);
-         $path = BOOTGLY_STORAGE_DIR . $name;
+         $sessions = $name === 'sessions';
+         $cache = str_starts_with($name, 'cache');
+         $name = $this->qualify($name);
+         $path = $local ? Context::locate($name) : BOOTGLY_STORAGE_DIR . $name;
 
          $refusal = null;
-         $issue = $this->decide($name, $mode, $UID, $GID);
-         if ($issue !== null) {
-            $entry = @lstat($path);
-            // ? A link: a worker's directory is never a target somebody chose
-            if (is_array($entry) && ((int) $entry['mode'] & 0170000) === 0120000) {
-               $refusal = "storage/{$name} is a link: it must be a plain directory of {$this->user}'s, and root follows no link to make it one. Replace the link with that directory before starting.";
+         if ($localCause !== null) {
+            $refusal = "{$prefix}{$name} could not be created safely ({$localCause}).";
+         }
+         if ($refusal === null) {
+            $issue = $this->decide($name, $mode, $UID, $GID, $pinned);
+            if ($issue !== null) {
+               $entry = @lstat($path);
+               // ? A link: a worker's directory is never a target somebody chose
+               if (is_array($entry) && ((int) $entry['mode'] & 0170000) === 0120000) {
+                  $refusal = "{$prefix}{$name} is a link: it must be a plain directory of {$this->user}'s, and root follows no link to make it one. Replace the link with that directory before starting.";
+               }
+               else {
+                  // ? A directory of somebody else's: the one case a chown fixes
+                  //   (never for an ancestor's issue: its own remedy says it all)
+                  $foreign = is_array($entry)
+                     && ((int) $entry['mode'] & 0170000) === 0040000
+                     && (int) $entry['uid'] !== $UID
+                     && str_starts_with($issue, "{$prefix}{$name} ");
+                  $refusal = $foreign
+                     ? "{$issue} The workers run as {$this->user} and write there: `chown -R {$this->user}: {$path}` before starting."
+                     : $issue;
+               }
             }
             else {
-               // ? A directory of somebody else's: the one case a chown fixes
-               //   (never for an ancestor's issue: its own remedy says it all)
-               $foreign = is_array($entry)
+               // ? The runtime identity's, but opener than its workers require: the
+               //   session handler refuses a group/world-writable key directory
+               //   (a directory of its own only: what a runtime identity keeps
+               //   below an ancestor of its own — a link included — is left to
+               //   it, and what lies below an ancestor root makes nothing under
+               //   was already said in a warning)
+               $entry = @lstat($path);
+               $open = is_array($entry)
                   && ((int) $entry['mode'] & 0170000) === 0040000
-                  && (int) $entry['uid'] !== $UID
-                  && str_starts_with($issue, "storage/{$name} ");
-               $refusal = $foreign
-                  ? "{$issue} The workers run as {$this->user} and write there: `chown -R {$this->user}: {$path}` before starting."
-                  : $issue;
-            }
-         }
-         else {
-            // ? The runtime identity's, but opener than its workers require: the
-            //   session handler refuses a group/world-writable key directory
-            //   (a directory of its own only: what a runtime identity keeps
-            //   below an ancestor of its own — a link included — is left to
-            //   it, and what lies below an ancestor root makes nothing under
-            //   was already said in a warning)
-            $entry = @lstat($path);
-            $open = is_array($entry)
-               && ((int) $entry['mode'] & 0170000) === 0040000
-               && (int) $entry['uid'] === $UID
-               ? (int) $entry['mode'] & 0o022 & ~$mode
-               : 0;
-            if ($open !== 0) {
-               $found = decoct((int) $entry['mode'] & 0o777);
-               $wanted = decoct($mode);
-               $refusal = "storage/{$name} is group/world-writable ({$found}): its workers require {$wanted}. Run `chmod {$wanted} {$path}` as {$this->user} — it owns it — before starting.";
+                  && (int) $entry['uid'] === $UID
+                  ? (int) $entry['mode'] & 0o022 & ~$mode
+                  : 0;
+               if ($open !== 0) {
+                  $found = decoct((int) $entry['mode'] & 0o777);
+                  $wanted = decoct($mode);
+                  $refusal = "{$prefix}{$name} is group/world-writable ({$found}): its workers require {$wanted}. Run `chmod {$wanted} {$path}` as {$this->user} — it owns it — before starting.";
+               }
             }
          }
          if ($refusal !== null) {
@@ -362,8 +401,12 @@ trait Demotable
             if ($strict) {
                return $refusal;
             }
-            // ? One they can: said, and they make do elsewhere
-            $this->Logger->log(warning: "@\;{$refusal} Until then the workers keep it in a private temporary directory.@\;");
+            // ? One they can: caches fall back to a private temporary
+            //   directory; other directories simply stay unwritable
+            $fallback = $cache
+               ? 'Until then the workers keep it in a private temporary directory.'
+               : "Until then the workers cannot write to {$prefix}{$name}.";
+            $this->Logger->log(warning: "@\;{$refusal} {$fallback}@\;");
 
             continue;
          }
@@ -375,7 +418,6 @@ trait Demotable
          //   resolves the storage root), the session store never does
          //   — and only once it exists: below an ancestor of the runtime
          //   identity's, the workers make the rest of a nested one themselves
-         $sessions = $name === 'sessions';
          $found = @lstat($path) === false
             ? null
             : $this->inspect($path, $UID, links: $sessions === false);
@@ -396,7 +438,7 @@ trait Demotable
             $this->ancestors["{$name}:{$ancestor}"] = false;
             $fails = match (true) {
                $sessions => 'the session store refuses such a path, so every session access will fail',
-               str_starts_with($name, 'cache') => "the workers' caches cannot be kept there and move to a private temporary directory",
+               $cache => "the workers' caches cannot be kept there and move to a private temporary directory",
                // ! Nothing else re-checks its path: whoever can replace the
                //   ancestor chooses where the workers write
                default => 'whoever can replace it chooses where the workers write',
@@ -405,16 +447,274 @@ trait Demotable
                'link' => "is a symbolic link — {$fails}: point the storage directory at the real path",
                'kind' => "is not a directory — {$fails}",
                'owner' => "is owned by neither root nor {$this->user} — {$fails}. Give it to root: `chown root: {$ancestor}`",
+               'group' => "is group-writable without the sticky bit — {$fails}. `chmod +t {$ancestor}` (1775) or `chmod g-w {$ancestor}`",
+               'world' => "is world-writable — {$fails}. `chmod o-w {$ancestor}`",
                default => "is group/world-writable without the sticky bit — {$fails}. `chmod go-w {$ancestor}`",
             };
             $this->Logger->log(
-               warning: "@\;storage/{$name}: its ancestor {$ancestor} {$cause}.@\;"
+               warning: "@\;{$prefix}{$name}: its ancestor {$ancestor} {$cause}.@\;"
             );
          }
       }
 
       // :
       return null;
+   }
+
+   /**
+    * Verify a project-local storage root (and every ancestor up to `/`) before
+    * `provision()` calls `decide()`: reject symlinks anywhere in the chain,
+    * create a missing root only through `Context::prepare()`, and require an
+    * existing root to be a plain directory owned by root or the runtime
+    * identity without group/world write bits (`0022`) under trusted ancestors
+    * without world-write (except sticky `/tmp`, `/var/tmp`, `/dev/shm`) or
+    * non-sticky group-write.
+    *
+    * @param string $base Project-local storage root path (`Context::$root`).
+    * @param int $UID Runtime user ID allowed to own an existing local root or ancestor.
+    *
+    * @return array{0:null|string,1:null|array{dev:int,ino:int,uid:int}} Refusal cause (or `null` when safe) and the verified `(dev, ino, uid)` of `$localBase`.
+    */
+   private function confirm (string $base, int $UID): array
+   {
+      $localBase = rtrim($base, DIRECTORY_SEPARATOR);
+      if ($localBase === '') {
+         return ['project storage root cannot be /', null];
+      }
+
+      // @ Single upward walk: refresh per-cursor stat cache, reject symlinks,
+      //   and (when `$localBase` already exists) verify kind, owner and modes
+      clearstatcache(true, DIRECTORY_SEPARATOR);
+      $rootState = @lstat(DIRECTORY_SEPARATOR);
+      $rootUID = is_array($rootState) ? (int) $rootState['uid'] : 0;
+      $localMissing = false;
+      $localState = null;
+      $sawRuntimeOwner = false;
+      /** @var array<int,array{0:string,1:int}> $unverifiedRoot */
+      $unverifiedRoot = [];
+      $cursor = $localBase;
+      while (true) {
+         clearstatcache(true, $cursor);
+         $state = @lstat($cursor);
+         $isLocal = $cursor === $localBase;
+         $label = $isLocal ? 'directory' : 'ancestor';
+         if (is_array($state) && ((int) $state['mode'] & 0170000) === 0120000) {
+            return ["{$label} {$cursor} is a symbolic link", null];
+         }
+         if ($isLocal === true) {
+            if (is_array($state) === false) {
+               $localMissing = true;
+            }
+            else {
+               $localState = $state;
+            }
+         }
+         if ($localMissing === false) {
+            if (is_array($state) === false) {
+               return ["{$label} {$cursor} could not be inspected", null];
+            }
+            $mode = (int) $state['mode'];
+            $type = $mode & 0170000;
+            if ($type !== 0040000) {
+               return ["{$label} {$cursor} is not a directory", null];
+            }
+            $owner = (int) $state['uid'];
+            if (in_array($owner, [0, $rootUID, $UID], true) === false) {
+               return ["{$label} {$cursor} is owned by uid {$owner} (expected root or {$this->user})", null];
+            }
+            if ($UID !== 0 && $owner === $UID) {
+               $sawRuntimeOwner = true;
+            }
+            $octal = decoct($mode & 0o7777);
+            $world = ($mode & 0o002) !== 0;
+            $group = ($mode & 0o020) !== 0;
+            $sticky = ($mode & 0o1000) !== 0;
+            $isStickyTemp = $isLocal === false
+               && $sticky
+               && in_array($cursor, ['/tmp', '/var/tmp', '/dev/shm'], true);
+            if ($isLocal === true) {
+               if (($mode & 0o022) !== 0) {
+                  $remedy = match (true) {
+                     $world && $group => "chmod go-w {$cursor}",
+                     $world => "chmod o-w {$cursor}",
+                     default => "chmod g-w {$cursor}",
+                  };
+
+                  return ["directory {$cursor} is group/world-writable (0{$octal}); run `{$remedy}`", null];
+               }
+            }
+            elseif (($world && $isStickyTemp === false) || ($group && $sticky === false)) {
+               return [
+                  match (true) {
+                     $world && $group && $sticky === false =>
+                        "ancestor {$cursor} is group-writable without the sticky bit and world-writable (0{$octal}); run `chmod +t {$cursor}` (1775) or `chmod g-w {$cursor}` and `chmod o-w {$cursor}`",
+                     $world =>
+                        "ancestor {$cursor} is world-writable (0{$octal}); run `chmod o-w {$cursor}`",
+                     default =>
+                        "ancestor {$cursor} is group-writable without the sticky bit (0{$octal}); run `chmod +t {$cursor}` (1775) or `chmod g-w {$cursor}`",
+                  },
+                  null,
+               ];
+            }
+            if (
+               $rootUID !== 0
+               && $owner === $rootUID
+               && $owner !== $UID
+               && $cursor !== DIRECTORY_SEPARATOR
+               && $isStickyTemp === false
+            ) {
+               $unverifiedRoot[] = [$cursor, $mode];
+            }
+         }
+
+         if ($cursor === DIRECTORY_SEPARATOR) {
+            break;
+         }
+         $parent = dirname($cursor);
+         if ($parent === $cursor) {
+            break;
+         }
+         $cursor = $parent;
+      }
+
+      // ?: Absent local root — create and validate through Context::prepare()
+      if ($localMissing === true) {
+         if (Context::prepare($base) !== true) {
+            return [
+               Context::$reason !== ''
+                  ? Context::$reason
+                  : "project storage root {$localBase} could not be prepared safely",
+               null,
+            ];
+         }
+         clearstatcache(true, $localBase);
+         $localState = @lstat($localBase);
+         if (
+            is_link($localBase) === true
+            || is_array($localState) === false
+            || ((int) $localState['mode'] & 0170000) !== 0040000
+         ) {
+            return ["project storage root {$localBase} could not be inspected", null];
+         }
+
+         return [
+            null,
+            [
+               'dev' => (int) $localState['dev'],
+               'ino' => (int) $localState['ino'],
+               'uid' => (int) $localState['uid'],
+            ],
+         ];
+      }
+
+      // ?: Non-zero rootUID on existing non-sticky entries: verify it is truly
+      //    unmapped host-root (delegate to Context::prepare() when no entry is
+      //    owned by the runtime UID; otherwise verify each entry directly)
+      if ($unverifiedRoot !== []) {
+         if ($sawRuntimeOwner === false) {
+            if (Context::prepare($base, create: false) !== true) {
+               return [
+                  Context::$reason !== ''
+                     ? Context::$reason
+                     : "project storage root {$localBase} could not be prepared safely",
+                  null,
+               ];
+            }
+         }
+         else {
+            foreach ($unverifiedRoot as [$path, $mode]) {
+               if ($this->trust($path, $mode, $rootUID) === false) {
+                  $label = $path === $localBase ? 'directory' : 'ancestor';
+
+                  return ["{$label} {$path} is owned by uid {$rootUID} (expected root or {$this->user})", null];
+               }
+            }
+         }
+         clearstatcache(true, $localBase);
+         $refreshed = @lstat($localBase);
+         if (
+            is_link($localBase) === true
+            || is_array($refreshed) === false
+            || is_array($localState) === false
+            || ((int) $refreshed['mode'] & 0170000) !== 0040000
+            || ((int) $refreshed['mode'] & 0o022) !== 0
+            || (int) $refreshed['uid'] !== (int) $localState['uid']
+            || (int) $refreshed['dev'] !== (int) $localState['dev']
+            || (int) $refreshed['ino'] !== (int) $localState['ino']
+         ) {
+            return ["project storage root {$localBase} changed during verification", null];
+         }
+         $localState = $refreshed;
+      }
+
+      if (is_array($localState) === false) {
+         return ["project storage root {$localBase} could not be inspected", null];
+      }
+
+      // :
+      return [
+         null,
+         [
+            'dev' => (int) $localState['dev'],
+            'ino' => (int) $localState['ino'],
+            'uid' => (int) $localState['uid'],
+         ],
+      ];
+   }
+
+   /**
+    * Verify that an existing non-sticky directory carrying a non-zero root UID
+    * inside a user namespace is truly unmapped host-root rather than a mapped
+    * user (matching `Context::trust()`).
+    */
+   private function trust (string $cursor, int $cursorMode, int $rootUID): bool
+   {
+      $uidMap = @file_get_contents('/proc/self/uid_map');
+      if (is_string($uidMap) === false || trim($uidMap) === '') {
+         return false;
+      }
+
+      $mapped = false;
+      foreach (explode("\n", $uidMap) as $line) {
+         $line = trim($line);
+         if ($line === '') {
+            continue;
+         }
+         if (preg_match('/^(\d+)\s+(\d+)\s+(\d+)$/', $line, $parts) !== 1) {
+            return false;
+         }
+         $inside = (int) $parts[1];
+         $length = (int) $parts[3];
+         if ($length > 0 && $rootUID >= $inside && ($rootUID - $inside) < $length) {
+            $mapped = true;
+
+            break;
+         }
+      }
+      if ($mapped === false) {
+         return true;
+      }
+
+      $EUID = function_exists('posix_geteuid') === true ? posix_geteuid() : -1;
+      if ($EUID !== 0) {
+         return false;
+      }
+      $status = @file_get_contents('/proc/self/status');
+      if (
+         is_string($status) === false
+         || preg_match('/^CapEff:\s*([0-9a-fA-F]+)$/m', $status, $cap) !== 1
+      ) {
+         return false;
+      }
+      if (((int) hexdec(substr($cap[1], -1)) & 0x2) === 0) {
+         return false;
+      }
+      if (($cursorMode & 0o002) !== 0) {
+         return false;
+      }
+      clearstatcache(true, $cursor);
+
+      return is_writable($cursor) === false;
    }
 
    /**
@@ -428,7 +728,7 @@ trait Demotable
     * @param int $UID The runtime identity.
     * @param bool $links Whether a link of root's or the runtime identity's is walked through — and then where it leads — (the cache trees: their storage root is resolved) instead of refused (the session store).
     *
-    * @return null|array{0:string,1:string} The offending ancestor and why (`link`, `kind`, `owner` or `mode`), or `null` when every one is safe.
+    * @return null|array{0:string,1:string} The offending ancestor and why (`link`, `kind`, `owner`, `group`, `world` or `mode`), or `null` when every one is safe.
     */
    private function inspect (string $path, int $UID, bool $links = false): null|array
    {
@@ -454,7 +754,13 @@ trait Demotable
             return [$ancestor, 'owner'];
          }
          if ($type === 0040000 && ($mode & 0o022) !== 0 && ($mode & 0o1000) === 0) {
-            return [$ancestor, 'mode'];
+            $kind = match (true) {
+               ($mode & 0o002) !== 0 && ($mode & 0o020) !== 0 => 'mode',
+               ($mode & 0o002) !== 0 => 'world',
+               default => 'group',
+            };
+
+            return [$ancestor, $kind];
          }
 
          $parent = dirname($ancestor);
@@ -477,6 +783,43 @@ trait Demotable
    }
 
    /**
+    * Resolve the active storage root directory (`Context::$root` when a
+    * project-local root is bound, otherwise `BOOTGLY_STORAGE_DIR`).
+    */
+   private function base (): string
+   {
+      return Context::$project !== '' && Context::$root !== ''
+         ? Context::$root
+         : BOOTGLY_STORAGE_DIR;
+   }
+
+   /**
+    * Resolve the display prefix for storage diagnostics and refusals.
+    */
+   private function prefix (): string
+   {
+      return Context::$project !== '' && Context::$root !== ''
+         ? Context::$root
+         : 'storage/';
+   }
+
+   /**
+    * Scope a relative storage directory name to the active project subtree
+    * (`projects/<scope>/<name>`) when using kit-level storage, or keep it
+    * as-is when unmounted or backed by a project-local `Context::$root`.
+    */
+   private function qualify (string $name): string
+   {
+      $project = Context::$project;
+      if ($project === '' || Context::$root !== '') {
+         return $name;
+      }
+      $prefix = "projects/{$project}/";
+
+      return str_starts_with($name, $prefix) ? $name : "{$prefix}{$name}";
+   }
+
+   /**
     * Decide one directory under the storage root for the runtime identity —
     * create it when absent and hand over what this launch created, by inode.
     *
@@ -489,23 +832,87 @@ trait Demotable
     * @param int $mode The mode it is created with when absent.
     * @param int $UID The runtime identity.
     * @param int $GID Its group.
+    * @param null|array{dev:int,ino:int,uid:int} $pinned Verified device/inode/owner of a project-local storage root (`Context::$root`).
     *
     * @return null|string What keeps the directory from being the runtime identity's, or `null` when it is.
     */
-   private function decide (string $name, int $mode, int $UID, int $GID): null|string
+   private function decide (string $name, int $mode, int $UID, int $GID, null|array $pinned = null): null|string
    {
-      $directory = BOOTGLY_STORAGE_DIR . $name;
+      $name = $this->qualify($name);
+      $base = $this->base();
+      $directory = $base . $name;
 
       // ? A nested directory: decided from inside its parent, entered by inode
       $parents = explode('/', $name);
       $leaf = array_pop($parents);
+      if ($pinned === null && Context::$project !== '' && Context::$root !== '') {
+         [$localCause, $pinned] = $this->confirm($base, $UID);
+         if ($localCause !== null || $pinned === null) {
+            $prefix = $this->prefix();
+            $reason = $localCause ?? "project storage root could not be verified";
+
+            return "{$prefix}{$name} could not be created safely ({$reason}).";
+         }
+      }
       if ($parents === []) {
-         return $this->assign($directory, $name, $mode, $UID, $GID);
+         if ($pinned === null) {
+            return $this->assign($directory, $name, $mode, $UID, $GID);
+         }
+         // ! A launcher whose working directory is gone comes back to `/`
+         $previous = getcwd();
+         $localBase = rtrim($base, DIRECTORY_SEPARATOR);
+         $prefix = $this->prefix();
+         if (@chdir($base) === false) {
+            return "{$prefix}{$name} could not be created: is the storage directory there?";
+         }
+         try {
+            clearstatcache(true);
+            $here = @lstat('.');
+            if (
+               is_link($localBase) === true
+               || is_array($here) === false
+               || ((int) $here['mode'] & 0170000) !== 0040000
+               || ((int) $here['mode'] & 0o022) !== 0
+               || (int) $here['uid'] !== $pinned['uid']
+               || (int) $here['dev'] !== $pinned['dev']
+               || (int) $here['ino'] !== $pinned['ino']
+            ) {
+               return "{$prefix}{$name} was not handed to {$this->user}: project storage root {$localBase} changed during provisioning.";
+            }
+            if ($UID !== 0 && (int) $here['uid'] === $UID) {
+               clearstatcache(true, $leaf);
+               $existing = @lstat($leaf);
+               if (is_array($existing) === false) {
+                  return "{$prefix}{$name} could not be created safely: project storage root {$localBase} is owned by {$this->user}; create {$prefix}{$name} as {$this->user} before starting.";
+               }
+               $existingKind = (int) $existing['mode'] & 0170000;
+               if ($existingKind === 0120000) {
+                  return "{$prefix}{$name} is a link and was left as found: its target must be writable by {$this->user}.";
+               }
+               if ($existingKind !== 0040000) {
+                  return "{$prefix}{$name} was not handed to {$this->user}: not a plain directory.";
+               }
+               if ((int) $existing['uid'] !== $UID) {
+                  return "{$prefix}{$name} is not {$this->user}'s and was left as found: make it {$this->user}'s yourself.";
+               }
+
+               return null;
+            }
+
+            // :
+            return $this->assign($leaf, $name, $mode, $UID, $GID);
+         }
+         finally {
+            // ! Back where the launcher was — by name, the only way there is
+            if ($previous === false || @chdir($previous) === false) {
+               @chdir('/');
+            }
+         }
       }
       // ! A launcher whose working directory is gone comes back to `/`
       $previous = getcwd();
       try {
-         $reached = $this->reach($parents, $leaf, $UID, $GID);
+         $reached = $this->reach($parents, $leaf, $UID, $GID, $pinned);
 
          // :
          return $reached === true
@@ -536,15 +943,62 @@ trait Demotable
     * @param string $leaf The directory itself.
     * @param int $UID The runtime identity.
     * @param int $GID Its group.
+    * @param null|array{dev:int,ino:int,uid:int} $pinned Verified device/inode/owner of a project-local storage root (`Context::$root`).
     *
     * @return true|null|string `true` once inside the parent; `null` when the runtime identity owns an ancestor (nothing for root to do); otherwise why the directory cannot be the runtime identity's.
     */
-   private function reach (array $parents, string $leaf, int $UID, int $GID): true|null|string
+   private function reach (array $parents, string $leaf, int $UID, int $GID, null|array $pinned = null): true|null|string
    {
+      $local = Context::$project !== '' && Context::$root !== '';
+      $base = $this->base();
+      $prefix = $this->prefix();
       $name = implode('/', [...$parents, $leaf]);
-      if (@chdir(BOOTGLY_STORAGE_DIR) === false) {
-         return "storage/{$name} could not be created: is the storage directory there?";
+      if (@chdir($base) === false) {
+         return "{$prefix}{$name} could not be created: is the storage directory there?";
       }
+      clearstatcache(true);
+      $storageEntry = @lstat('.');
+      if ($pinned !== null) {
+         $localBase = rtrim($base, DIRECTORY_SEPARATOR);
+         if (
+            is_link($localBase) === true
+            || is_array($storageEntry) === false
+            || ((int) $storageEntry['mode'] & 0170000) !== 0040000
+            || ((int) $storageEntry['mode'] & 0o022) !== 0
+            || (int) $storageEntry['uid'] !== $pinned['uid']
+            || (int) $storageEntry['dev'] !== $pinned['dev']
+            || (int) $storageEntry['ino'] !== $pinned['ino']
+         ) {
+            return "{$prefix}{$name} was not handed to {$this->user}: project storage root {$localBase} changed during provisioning.";
+         }
+         if ($UID !== 0 && (int) $storageEntry['uid'] === $UID) {
+            $below = '';
+            foreach ([...$parents, $leaf] as $next) {
+               $below = $below === '' ? $next : "{$below}/{$next}";
+               clearstatcache(true, $below);
+               $found = @lstat($below);
+               if ($found === false) {
+                  return "{$prefix}{$name} could not be created safely: project storage root {$localBase} is owned by {$this->user}; create {$prefix}{$name} as {$this->user} before starting.";
+               }
+               $foundKind = (int) $found['mode'] & 0170000;
+               if ($foundKind === 0120000) {
+                  return "{$prefix}{$below} is a link and was left as found: its target must be writable by {$this->user}.";
+               }
+               if ($foundKind !== 0040000) {
+                  return "{$prefix}{$below} was not handed to {$this->user}: not a plain directory.";
+               }
+               if ((int) $found['uid'] !== $UID) {
+                  return "{$prefix}{$below} is not {$this->user}'s and was left as found: make it {$this->user}'s yourself.";
+               }
+            }
+
+            return null;
+         }
+      }
+      $storagePerms = is_array($storageEntry) ? ((int) $storageEntry['mode'] & 0o7777) : 0;
+      $stickyStorage = ($storagePerms & 0o020) !== 0
+         && ($storagePerms & 0o1000) !== 0
+         && ($storagePerms & 0o002) === 0;
       // ! Whether the runtime identity may enter a directory it does not own:
       //   as the kernel decides — group-execute when it is in the directory's
       //   group (its own, or one it is a member of), other-execute otherwise
@@ -564,27 +1018,36 @@ trait Demotable
       $walked = '';
       foreach ($parents as $index => $segment) {
          $walked = $walked === '' ? $segment : "{$walked}/{$segment}";
-         $path = BOOTGLY_STORAGE_DIR . $walked;
+         $path = $base . $walked;
 
          $entry = @lstat($segment);
          $created = false;
+         $stickyProjectContainer = $local === false && $walked === 'projects' && $stickyStorage === true;
+         $createdMode = $stickyProjectContainer === true ? 0o1775 : 0o755;
          if ($entry === false) {
-            // ! Root's, traversable once entered: made only where nobody else
-            //   may write
-            $created = @mkdir($segment, 0o755);
+            // ! Root's, traversable atomically even under umask(0077): made
+            //   only where nobody else may write; `storage/projects` inherits
+            //   sticky group-write (`01775`) on shared-group kits
+            $previousMask = umask($stickyProjectContainer === true ? 0o002 : 0o022);
+            try {
+               $created = @mkdir($segment, $createdMode);
+            }
+            finally {
+               umask($previousMask);
+            }
             // @phpstan-ignore function.impossibleType (stat()/lstat() are never cached; PHPStan 2.3 remembers them until clearstatcache())
             $entry = @lstat($segment);
          }
          if ($entry === false) {
-            return "storage/{$walked} could not be created: storage/{$name} is made below it.";
+            return "{$prefix}{$walked} could not be created: {$prefix}{$name} is made below it.";
          }
          $kind = (int) $entry['mode'] & 0170000;
          $permissions = (int) $entry['mode'] & 0o7777;
          if ($kind === 0120000) {
-            return "storage/{$walked} is a link: storage/{$name} is reached only through plain directories, and root follows no link to make it. Replace the link with a directory before starting.";
+            return "{$prefix}{$walked} is a link: {$prefix}{$name} is reached only through plain directories, and root follows no link to make it. Replace the link with a directory before starting.";
          }
          if ($kind !== 0040000) {
-            return "storage/{$walked} is not a plain directory: storage/{$name} is made below it.";
+            return "{$prefix}{$walked} is not a plain directory: {$prefix}{$name} is made below it.";
          }
 
          // ?: The runtime identity's from here: root makes nothing below it,
@@ -597,12 +1060,12 @@ trait Demotable
             $below = $walked;
             foreach ([...array_slice($parents, $index + 1), $leaf] as $next) {
                $below = "{$below}/{$next}";
-               $found = @lstat(BOOTGLY_STORAGE_DIR . $below);
+               $found = @lstat($base . $below);
                if ($found === false) {
                   break;
                }
                if ((int) $found['uid'] !== $UID) {
-                  return "storage/{$below} is not {$this->user}'s and was left as found: make it {$this->user}'s yourself.";
+                  return "{$prefix}{$below} is not {$this->user}'s and was left as found: make it {$this->user}'s yourself.";
                }
                // ? A link or a file of its own: nothing below it is looked at
                //   (a name past a link would be resolved through it)
@@ -616,14 +1079,22 @@ trait Demotable
          // ?: Another identity's, or open to others — a host account's
          //    bind-mounted tree, typically: a name made below it could be
          //    swapped for a link before it is handed over, so root makes
-         //    nothing there. Said, not refused: everything else still works
-         if ($created === false && ((int) $entry['uid'] !== 0 || ($permissions & 0o022) !== 0)) {
+         //    nothing there. A root-owned sticky group-writable (non-world-
+         //    writable) `storage/projects` container is safe to descend into
+         //    because the sticky bit prevents non-owners from replacing root's
+         //    entries. Said, not refused: everything else still works
+         $stickyProjects = $local === false
+            && $walked === 'projects'
+            && (int) $entry['uid'] === 0
+            && ($permissions & 0o002) === 0
+            && ($permissions & 0o1000) !== 0;
+         if ($created === false && $stickyProjects === false && ((int) $entry['uid'] !== 0 || ($permissions & 0o022) !== 0)) {
             // ? The directory already the runtime identity's — a plain one,
             //   given by hand — and every directory on the way there one its
             //   workers can enter (plain directories, looked at by name,
             //   outermost first):
             //   nothing for root to make, nothing to say here
-            $target = @lstat(BOOTGLY_STORAGE_DIR . $name);
+            $target = @lstat($base . $name);
             if (
                is_array($target)
                && (int) $target['uid'] === $UID
@@ -633,7 +1104,7 @@ trait Demotable
                $step = $walked;
                foreach ([null, ...array_slice($parents, $index + 1)] as $next) {
                   $step = $next === null ? $step : "{$step}/{$next}";
-                  $state = @lstat(BOOTGLY_STORAGE_DIR . $step);
+                  $state = @lstat($base . $step);
                   if (
                      $state === false
                      || ((int) $state['mode'] & 0170000) !== 0040000
@@ -647,18 +1118,38 @@ trait Demotable
                   return null;
                }
             }
-            $owned = (int) $entry['uid'] !== 0;
+            $projectRootSegment = $local === false && $index === 1 && ($parents[0] ?? null) === 'projects';
+            $owned = (int) $entry['uid'] !== 0 && ($local || ($walked !== 'projects' && $projectRootSegment === false));
             if (isSet($this->ancestors["{$name}:{$path}"]) === false) {
                $this->ancestors["{$name}:{$path}"] = $owned;
                $found = decoct($permissions);
                // ! Another account's tree is given away; a shared directory of
-               //   root's is closed, or the directory made the runtime
-               //   identity's by hand — never every account's files handed over
-               $remedy = $owned
-                  ? "it is {$this->user}'s: `chown -R {$this->user}: {$path}`"
-                  : "it is closed to others (`chmod go-w {$path}`) or storage/{$name} is made {$this->user}'s by hand, with every directory above it one {$this->user} can enter";
+               //   root's, the shared multi-project `storage/projects`
+               //   container, or a project root `storage/projects/<scope>` is
+               //   never handed recursively to one runtime user
+               if ($local === false && $walked === 'projects') {
+                  $projectRoot = isSet($parents[1])
+                     ? $base . "projects/{$parents[1]}"
+                     : null;
+                  $keepRoot = $projectRoot !== null
+                     ? ", keeping `{$projectRoot}` root-owned (`0755`),"
+                     : '';
+                  $remedy = (int) $entry['uid'] !== 0
+                     ? "it belongs to root with traversable permissions (`chown root: {$path}` and `chmod 755 {$path}`, or `chmod 1775 {$path}` for shared-group kits) and{$keepRoot} only {$prefix}{$name} is made {$this->user}'s"
+                     : "it is closed to others (`chmod 755 {$path}`, or `chmod 1775 {$path}` for shared-group kits) and{$keepRoot} only {$prefix}{$name} is made {$this->user}'s by hand";
+               }
+               elseif ($projectRootSegment) {
+                  $remedy = (int) $entry['uid'] !== 0
+                     ? "it belongs to root with traversable permissions (`chown root: {$path}` and `chmod 755 {$path}`) and only {$prefix}{$name} is made {$this->user}'s"
+                     : "it is closed to others (`chmod 755 {$path}`) and only {$prefix}{$name} is made {$this->user}'s by hand";
+               }
+               else {
+                  $remedy = $owned
+                     ? "it is {$this->user}'s: `chown -R {$this->user}: {$path}`"
+                     : "it is closed to others (`chmod go-w {$path}`) or {$prefix}{$name} is made {$this->user}'s by hand, with every directory above it one {$this->user} can enter";
+               }
                $this->Logger->log(
-                  warning: "@\;storage/{$walked} ({$found}) is neither root's and closed to others nor {$this->user}'s: root makes nothing below it, so the workers cannot write storage/{$name} until {$remedy}.@\;"
+                  warning: "@\;{$prefix}{$walked} ({$found}) is neither root's and closed to others nor {$this->user}'s: root makes nothing below it, so the workers cannot write {$prefix}{$name} until {$remedy}.@\;"
                );
             }
 
@@ -672,57 +1163,71 @@ trait Demotable
             $below = $walked;
             foreach (array_slice($parents, $index + 1) as $next) {
                $below = "{$below}/{$next}";
-               $deeper = @lstat(BOOTGLY_STORAGE_DIR . $below);
+               $deeper = @lstat($base . $below);
                if ($deeper === false || ((int) $deeper['mode'] & 0170000) !== 0040000) {
                   break;
                }
                if ((int) $deeper['uid'] === 0 && $traversable($deeper) === false) {
-                  $closed[] = BOOTGLY_STORAGE_DIR . $below;
+                  $closed[] = $base . $below;
                }
             }
             $chmod = implode(' ', $closed);
             $own = '';
-            $target = BOOTGLY_STORAGE_DIR . implode('/', $parents) . "/{$leaf}";
+            $target = $base . implode('/', $parents) . "/{$leaf}";
             $found = @lstat($target);
             if (is_array($found) && (int) $found['uid'] !== $UID) {
                $own = " and `chown -R {$this->user}: {$target}`";
             }
             $modes = decoct($permissions);
 
-            return "storage/{$walked} ({$modes}) cannot be entered by {$this->user}, who writes into storage/{$name}: `chmod 755 {$chmod}`{$own} before starting.";
+            return "{$prefix}{$walked} ({$modes}) cannot be entered by {$this->user}, who writes into {$prefix}{$name}: `chmod 755 {$chmod}`{$own} before starting.";
          }
 
          // @ Entered by inode — never a name that came to resolve elsewhere
          if (@chdir($segment) === false) {
-            return "storage/{$name} was not handed to {$this->user}: storage/{$walked} could not be entered as decided.";
+            return "{$prefix}{$name} was not handed to {$this->user}: {$prefix}{$walked} could not be entered as decided.";
          }
          clearstatcache(true);
          $here = @lstat('.');
          if (is_array($here) === false || $here['dev'] !== $entry['dev'] || $here['ino'] !== $entry['ino']) {
-            return "storage/{$name} was not handed to {$this->user}: storage/{$walked} could not be entered as decided.";
+            return "{$prefix}{$name} was not handed to {$this->user}: {$prefix}{$walked} could not be entered as decided.";
          }
          if ($created) {
-            // ? Made by this launch: still root's and empty, or the name was
-            //   swapped for a directory of somebody's choosing before it was
-            //   read — the rule cede() applies to what it hands over
-            $listing = (int) $here['uid'] === 0 ? @opendir('.') : false;
-            $empty = $listing !== false;
-            while ($listing !== false && ($entryName = readdir($listing)) !== false) {
-               if ($entryName !== '.' && $entryName !== '..') {
-                  $empty = false;
+            // ! Already born root-owned with the exact target mode (ignoring
+            //   kernel-inherited S_ISGID 0o2000 while still checking rwx,
+            //   sticky 0o1000 and S_ISUID 0o4000): no widening is needed, so a
+            //   concurrent cold boot populating a sibling project under it
+            //   never trips a post-mkdir emptiness check.
+            if (
+               (int) $here['uid'] !== 0
+               || ((int) $here['mode'] & 0o5777) !== $createdMode
+            ) {
+               // ? Widening or fixing mode (e.g. Linux mkdir stripping 01000
+               //   on sticky `storage/projects`): still root's and empty, or
+               //   the name was swapped for a directory of somebody's choosing
+               //   before it was read — the rule cede() applies to what it
+               //   hands over
+               $listing = (int) $here['uid'] === 0 ? @opendir('.') : false;
+               $empty = $listing !== false;
+               while ($listing !== false && ($entryName = readdir($listing)) !== false) {
+                  if ($entryName !== '.' && $entryName !== '..') {
+                     $empty = false;
 
-                  break;
+                     break;
+                  }
                }
-            }
-            if ($listing !== false) {
-               closedir($listing);
-            }
-            if ($empty === false) {
-               return "storage/{$name} was not handed to {$this->user}: storage/{$walked} could not be entered as decided.";
-            }
-            // ! Traversable whatever the umask — by inode
-            if (@chmod('.', 0o755) === false) {
-               return "storage/{$walked} could not be made traversable for {$this->user}: storage/{$name} is made below it.";
+               if ($listing !== false) {
+                  closedir($listing);
+               }
+               if ($empty === false) {
+                  return "{$prefix}{$name} was not handed to {$this->user}: {$prefix}{$walked} could not be entered as decided.";
+               }
+               // ! Traversable whatever the umask — by inode (preserving sticky
+               //   group-write for `storage/projects` on shared-group kits and
+               //   any kernel-inherited setgid bit)
+               if (@chmod('.', (((int) $here['mode']) & 0o2000) | $createdMode) === false) {
+                  return "{$prefix}{$walked} could not be made traversable for {$this->user}: {$prefix}{$name} is made below it.";
+               }
             }
          }
       }
@@ -745,6 +1250,7 @@ trait Demotable
     */
    private function assign (string $directory, string $name, int $mode, int $UID, int $GID): null|string
    {
+      $prefix = $this->prefix();
       // ! Inside the parent reach() entered: its inode, so a failed handover
       //   removes only from there (cede() comes back to it by name)
       $parent = $directory[0] === '/' ? null : @lstat('.');
@@ -761,7 +1267,7 @@ trait Demotable
       if ($entry === false) {
          // ?: Nothing there and nothing could be made there — the storage
          //    root itself is missing
-         return "storage/{$name} could not be created: is the storage directory there?";
+         return "{$prefix}{$name} could not be created: is the storage directory there?";
       }
       if (((int) $entry['mode'] & 0170000) === 0120000) {
          // ?: A link where the directory should be: root follows nothing and
@@ -770,12 +1276,12 @@ trait Demotable
          //    by that identity. A link to a directory of root's would otherwise
          //    let the runtime identity pick which directory of root's changes
          //    hands, through any component it controls along the way.
-         return "storage/{$name} is a link and was left as found: its target must be writable by {$this->user}.";
+         return "{$prefix}{$name} is a link and was left as found: its target must be writable by {$this->user}.";
       }
       if (((int) $entry['mode'] & 0170000) !== 0040000) {
          // ?: An inode of another kind where the directory should be: root
          //    touches nothing under it
-         return "storage/{$name} was not handed to {$this->user}: not a plain directory.";
+         return "{$prefix}{$name} was not handed to {$this->user}: not a plain directory.";
       }
       if ($created === false) {
          // ?: Already the runtime identity's: used as is — never chowned again
@@ -788,7 +1294,7 @@ trait Demotable
          //    runtime identity's — root's from before, or anybody else's: of
          //    unknown provenance. The runtime identity may own the name it
          //    sits under and can rename any tree onto it, so it is left as found
-         return "storage/{$name} is not {$this->user}'s and was left as found: make it {$this->user}'s yourself.";
+         return "{$prefix}{$name} is not {$this->user}'s and was left as found: make it {$this->user}'s yourself.";
       }
       if ($this->cede($directory, (int) $entry['dev'], (int) $entry['ino'], $UID, $GID, $created) === false) {
          // ?: The name came to resolve elsewhere between the decision and the
@@ -806,7 +1312,7 @@ trait Demotable
             @rmdir($directory);
          }
 
-         return "storage/{$name} was not handed to {$this->user}: it could not be entered as decided.";
+         return "{$prefix}{$name} was not handed to {$this->user}: it could not be entered as decided.";
       }
 
       // :

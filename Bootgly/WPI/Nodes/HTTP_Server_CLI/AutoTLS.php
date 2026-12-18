@@ -11,7 +11,6 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI;
 
 
-use const BOOTGLY_STORAGE_DIR;
 use const FILTER_VALIDATE_EMAIL;
 use const JSON_INVALID_UTF8_SUBSTITUTE;
 use const JSON_THROW_ON_ERROR;
@@ -67,6 +66,7 @@ use InvalidArgumentException;
 use RuntimeException;
 use Throwable;
 
+use Bootgly\ABI\Context;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\Account;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\Certificates;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\CertificateSnapshot;
@@ -122,7 +122,7 @@ class AutoTLS
     */
    public private(set) string $directory;
    /**
-    * Storage base path (default: `BOOTGLY_STORAGE_DIR . 'security/tls/'`).
+    * Storage base path (default: `Context::locate('security/tls/')`).
     */
    public private(set) string $path;
    /**
@@ -371,7 +371,7 @@ class AutoTLS
       // ? Validate the storage path — the privileged boot writes into and
       //   hands off this tree; it must be a dedicated absolute directory,
       //   never `/`, a relative path or a traversal-equivalent one
-      $base = rtrim($path ?? BOOTGLY_STORAGE_DIR . 'security/tls/', '/');
+      $base = rtrim($path ?? Context::locate('security/tls/'), '/');
       if (
          $base === ''
          || str_starts_with($base, '/') === false
@@ -550,6 +550,10 @@ class AutoTLS
       bool $allowBootstrap = true
    ): null|CertificateSnapshot
    {
+      if (Context::prepare($this->path, create: false) === false) {
+         return null;
+      }
+
       return $this->Certificates->snapshot(
          $this->domains,
          $generation,
@@ -565,6 +569,12 @@ class AutoTLS
     */
    public function forge (): void
    {
+      if (Context::prepare($this->path, create: false) === false) {
+         throw new RuntimeException(
+            "Auto-TLS storage directory `{$this->path}` could not be prepared safely."
+         );
+      }
+
       $Snapshot = $this->snapshot();
       if ($Snapshot !== null && $Snapshot->expires > time()) {
          return;
@@ -593,14 +603,17 @@ class AutoTLS
             "AutoTLS storage path `{$this->path}` crosses a symlink — refusing to operate through it."
          );
       }
-      if (
-         is_dir($this->path) === false
-         && mkdir($this->path, 0700, true) === false
-         && is_dir($this->path) === false
-      ) {
+      if (Context::prepare($this->path) === false) {
          throw new RuntimeException(
-            "AutoTLS storage directory `{$this->path}` could not be created."
+            "AutoTLS storage directory `{$this->path}` could not be prepared safely."
          );
+      }
+      if (is_dir($this->path) === false) {
+         if (mkdir($this->path, 0700, true) === false && is_dir($this->path) === false) {
+            throw new RuntimeException(
+               "AutoTLS storage directory `{$this->path}` could not be created."
+            );
+         }
       }
       // @phpstan-ignore identical.alwaysFalse (intentional post-mkdir containment recheck)
       if ($this->contain("{$this->path}renew.lock") === false) {
@@ -835,8 +848,13 @@ class AutoTLS
          return; // the boundary is violated — never write through it
       }
 
+      if (Context::prepare($this->Certificates->path) === false) {
+         return; // project storage ancestors are unsafe — never operate through them
+      }
       if (is_dir($this->Certificates->path) === false) {
-         mkdir($this->Certificates->path, 0700, true);
+         if (mkdir($this->Certificates->path, 0700, true) === false && is_dir($this->Certificates->path) === false) {
+            return;
+         }
       }
 
       // ! The diagnostic is hostile input (a CA/proxy body can reach ~1 MiB
