@@ -157,10 +157,55 @@ return new Test(
             }
 
             // # Foreign-owned leaf directories (both outside and inside project scope) are refused
-            $canMapAuto = function_exists('shell_exec')
-               && function_exists('exec')
-               && trim((string) shell_exec('unshare --user --map-root-user --map-auto true >/dev/null 2>&1 && echo yes')) === 'yes';
-            if ($canMapAuto === true) {
+            $probeNs = static function (array $command): bool {
+               if (function_exists('proc_open') === false) {
+                  return false;
+               }
+               $Process = @proc_open(
+                  $command,
+                  [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
+                  $pipes
+               );
+               if (is_resource($Process) === false) {
+                  return false;
+               }
+               $deadline = microtime(true) + 5;
+               do {
+                  $status = proc_get_status($Process);
+                  if ($status['running'] === false) {
+                     proc_close($Process);
+
+                     return $status['exitcode'] === 0;
+                  }
+                  usleep(10_000);
+               }
+               while (microtime(true) < $deadline);
+               proc_terminate($Process, 9);
+               proc_close($Process);
+
+               return false;
+            };
+
+            $nsPrefix = null;
+            if (function_exists('exec')) {
+               $chownProbe = "{$lab}/chown-probe";
+               mkdir($chownProbe, 0o755);
+               if (
+                  function_exists('posix_geteuid')
+                  && posix_geteuid() === 0
+                  && $probeNs(['sh', '-c', 'chown 1:1 "$0" && chown 0:0 "$0"', $chownProbe])
+               ) {
+                  $nsPrefix = '';
+               }
+               elseif (
+                  $probeNs(['unshare', '--user', '--map-root-user', 'true'])
+                  && $probeNs(['unshare', '--user', '--map-root-user', '--map-auto', 'sh', '-c', 'chown 1:1 "$0" && chown 0:0 "$0"', $chownProbe])
+               ) {
+                  $nsPrefix = 'unshare --user --map-root-user --map-auto ';
+               }
+               @rmdir($chownProbe);
+            }
+            if ($nsPrefix !== null) {
                $foreignBase = "{$lab}/foreign-leaf";
                $foreignStorage = "{$foreignBase}/storage";
                mkdir($foreignStorage, 0o755, true);
@@ -280,7 +325,7 @@ return new Test(
                $lines = [];
                $rc = 1;
                exec(
-                  'unshare --user --map-root-user --map-auto '
+                  $nsPrefix
                      . escapeshellarg(PHP_BINARY)
                      . ' -d opcache.jit=0 '
                      . escapeshellarg($scriptFile)
@@ -324,7 +369,7 @@ return new Test(
             }
             else {
                yield (new Assertion(
-                  description: 'Foreign-owned leaf directory leg: unshare --user --map-root-user --map-auto unavailable'
+                  description: 'Foreign-owned leaf directory leg: unshare --user --map-root-user --map-auto with CAP_CHOWN unavailable'
                ))->skip();
             }
             // # Symlink swap in a child process (stale parent stat cache) + trailing-slash path rejection
