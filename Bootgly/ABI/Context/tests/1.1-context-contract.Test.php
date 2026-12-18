@@ -914,9 +914,9 @@ return new Test(
             // @ 4. UID-0 mode rules under unshare --user --map-root-user (when available)
             $canUnshare = trim((string) shell_exec(
                'unshare --user --map-root-user ' . escapeshellarg(PHP_BINARY)
-               . ' -r ' . escapeshellarg('echo function_exists("posix_geteuid") ? posix_geteuid() : -1;')
-               . ' 2>/dev/null'
-            )) === '0';
+               . ' -d opcache.jit=0 -r ' . escapeshellarg('exit((function_exists("posix_geteuid") && posix_geteuid() === 0) ? 0 : 1);')
+               . ' >/dev/null 2>&1 && echo ok'
+            )) === 'ok';
             if ($canUnshare === true) {
                $rootFresh = "{$scratch}/root-fresh/storage";
                $rootPlain = "{$scratch}/root-plain";
@@ -1004,11 +1004,33 @@ return new Test(
                );
             }
 
-            $canUnshareAuto = trim((string) shell_exec(
-               'unshare --user --map-root-user --map-auto ' . escapeshellarg(PHP_BINARY)
-               . ' -r ' . escapeshellarg('echo (function_exists("posix_geteuid") && posix_geteuid() === 0 && is_string($m = @file_get_contents("/proc/self/uid_map")) && str_contains($m, "65536")) ? "ok" : "no";')
-               . ' 2>/dev/null'
-            )) === 'ok';
+            // ! Guard --map-auto behind plain unshare (on hosts where seccomp denies CLONE_NEWUSER,
+            //   util-linux `unshare --map-auto` can orphan its helper child on an eventfd) and
+            //   probe real chown(65534)/chown(0) so AppArmor unprivileged_userns skips cleanly.
+            $canUnshareAuto = false;
+            if ($canUnshare === true) {
+               $chownProbe = "{$scratch}/unshare-auto-probe";
+               mkdir($chownProbe, 0755, true);
+               try {
+                  $probeCode = 'exit(('
+                     . 'function_exists("posix_geteuid")'
+                     . ' && posix_geteuid() === 0'
+                     . ' && is_string($m = @file_get_contents("/proc/self/uid_map"))'
+                     . ' && str_contains($m, "65536")'
+                     . ' && @chown($argv[1], 65534) === true'
+                     . ' && @chown($argv[1], 0) === true'
+                     . ') ? 0 : 1);';
+                  $canUnshareAuto = trim((string) shell_exec(
+                     'unshare --user --map-root-user --map-auto ' . escapeshellarg(PHP_BINARY)
+                     . ' -d opcache.jit=0 -r ' . escapeshellarg($probeCode)
+                     . ' ' . escapeshellarg($chownProbe)
+                     . ' >/dev/null 2>&1 && echo ok'
+                  )) === 'ok';
+               }
+               finally {
+                  @rmdir($chownProbe);
+               }
+            }
             if ($canUnshareAuto === true) {
                $nobodyLab = "{$scratch}/userns-nobody";
                mkdir($nobodyLab, 0755, true);

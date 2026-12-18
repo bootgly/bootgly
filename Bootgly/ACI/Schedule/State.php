@@ -186,12 +186,15 @@ final class State
                is_array($before) === true
                && (
                   ((int) $before['mode'] & 0170000) !== 0100000
-                  || (int) $before['nlink'] !== 1
+                  || (int) $before['nlink'] > 1
                   || ($EUID >= 0 && (int) $before['uid'] !== $EUID)
                )
             )
          ) {
             throw new RuntimeException("Refusing symlinked, non-regular, hardlinked, or foreign-owned schedule state lock file: {$this->lock}");
+         }
+         if (is_array($before) === true && (int) $before['nlink'] === 0) {
+            continue;
          }
 
          $previousMask = umask(0077);
@@ -273,6 +276,7 @@ final class State
             if (
                is_array($current) === false
                || is_array($held) === false
+               || (int) $held['nlink'] === 0
                || $current['dev'] !== $held['dev']
                || $current['ino'] !== $held['ino']
             ) {
@@ -281,7 +285,7 @@ final class State
             if (
                is_link($this->lock) === true
                || ((int) $held['mode'] & 0170000) !== 0100000
-               || (int) $held['nlink'] !== 1
+               || (int) $held['nlink'] > 1
                || ($EUID >= 0 && (int) $held['uid'] !== $EUID)
             ) {
                throw new RuntimeException("Refusing non-regular, hardlinked, foreign-owned, or swapped schedule state lock file: {$this->lock}");
@@ -482,7 +486,7 @@ final class State
          throw new RuntimeException("Refusing symlinked or non-regular schedule state file: {$this->file}");
       }
 
-      for ($attempt = 0; $attempt < 2; $attempt++) {
+      for ($attempt = 0; $attempt < 5; $attempt++) {
          clearstatcache(true, $this->lock);
          $lockStat = @lstat($this->lock);
 
@@ -502,10 +506,13 @@ final class State
 
          // ? Refuse hardlinked or foreign-owned lock file before opening or locking so another UID cannot stall read()
          if (
-            (int) $lockStat['nlink'] !== 1
+            (int) $lockStat['nlink'] > 1
             || ($EUID >= 0 && (int) $lockStat['uid'] !== $EUID)
          ) {
             throw new RuntimeException("Refusing hardlinked or foreign-owned schedule state lock file: {$this->lock}");
+         }
+         if ((int) $lockStat['nlink'] === 0) {
+            continue;
          }
 
          $handle = @fopen($this->lock, 'r');

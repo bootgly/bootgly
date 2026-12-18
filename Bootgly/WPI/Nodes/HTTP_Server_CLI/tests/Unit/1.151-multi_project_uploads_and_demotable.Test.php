@@ -2336,7 +2336,7 @@ return new Test(
                $ownRootFlags = '';
             }
          }
-         elseif (trim((string) shell_exec('unshare --user --map-root-user --map-auto sh -c ' . escapeshellarg('chown 1 "$0" && chown 0 "$0"') . ' ' . escapeshellarg($chownProbe) . ' >/dev/null 2>&1 && echo yes')) === 'yes') {
+         elseif ($canUnshare && trim((string) shell_exec('unshare --user --map-root-user --map-auto sh -c ' . escapeshellarg('chown 1 "$0" && chown 0 "$0"') . ' ' . escapeshellarg($chownProbe) . ' >/dev/null 2>&1 && echo yes')) === 'yes') {
             $ownRootFlags = '--user --map-root-user --map-auto';
          }
          @rmdir($chownProbe);

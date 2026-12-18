@@ -574,6 +574,7 @@ return new Test(
             }
             elseif (
                posix_geteuid() !== 0
+               && $canUnshare
                && $probeNs(['unshare', '--user', '--map-root-user', '--map-auto', 'sh', '-c', 'chown 1 "$0" && chown 0 "$0"', $chownProbe])
             ) {
                $nsPrefix = ['unshare', '--user', '--map-root-user', '--map-auto'];
