@@ -87,5 +87,6 @@ return new Suite(
       '1.4-mcp-http-client-token',
       '1.5-mcp-http-client-sse',
       '1.6-mcp-http-client-deferral',
+      '1.7-mcp-http-client-oauth',
    ]
 );
