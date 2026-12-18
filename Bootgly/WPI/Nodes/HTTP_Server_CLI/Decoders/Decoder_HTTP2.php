@@ -1090,19 +1090,19 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                }
 
                // @ Rapid-reset mitigation (CVE-2023-44487): count client
-               //   aborts inside a 10s window.
-               //
-               // ! Charged for every stream still open here, NOT only for
-               //   unanswered ones (audit M4). `responded` is set as soon as a
-               //   response is PARTIALLY emitted, which is the normal outcome
-               //   under a zero send window — the handler ran, the body was
-               //   built and parked in the backlog. Excusing those resets let a
-               //   peer advertise no credit and then cycle
-               //   HEADERS -> handler -> RST without bound, spending server work
-               //   per iteration and never spending budget. A stream that
-               //   reached its local END_STREAM is already closed and removed,
-               //   so its presence in the map IS the proof that work was
-               //   aborted mid-flight.
+               //   aborts inside a 10s window — for BOTH open streams (audit
+               //   M4: even when `responded` was already set under a zero send
+               //   window) AND already-closed streams (`$Stream === null`):
+               //   1. A peer pipelining `HEADERS(END_STREAM) + RST_STREAM`
+               //      against fast synchronous routes closes each stream into
+               //      the 64 KiB send window before the paired `RST_STREAM` is
+               //      parsed; skipping `$Stream === null` let that flood run
+               //      uncapped until the window filled (or forever on 204/HEAD).
+               //   2. Repeated `RST_STREAM` frames on a single already-closed
+               //      stream still spend CPU without opening new streams.
+               //   Isolated late `RST_STREAM` frames (RFC 9113 §5.1) remain
+               //   tolerated up to `static::$resets` per 10s without latching
+               //   `$abortedAt`.
                $Stream = $this->Streams[$stream] ?? null;
                if ($Stream !== null) {
                   $incomplete = $Stream->ended === false;
@@ -1134,6 +1134,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                   }
                   $this->watch();
                   $this->park(false, 0, true, true, $incomplete);
+               }
+               else if ($this->count($Package) !== null) {
+                  return States::Rejected;
                }
                break;
 

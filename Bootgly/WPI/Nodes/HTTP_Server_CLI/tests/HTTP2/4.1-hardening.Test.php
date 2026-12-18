@@ -229,6 +229,101 @@ return new Test(
          ->assert();
       $Client->close();
 
+      // @ Pipelined rapid-reset flood with END_STREAM against a fast sync
+      //   route (CVE-2023-44487): each stream closes into the 64 KiB send
+      //   window before the paired RST_STREAM is parsed, yet the reset budget
+      //   must still trip GOAWAY(ENHANCE_YOUR_CALM).
+      $Client = new Client;
+      $Client->preface();
+      $Client->expect(HTTP2::FRAME_SETTINGS);
+      $burst = '';
+      for ($stream = 1; $stream <= 141; $stream += 2) {
+         $burst .= Frame::pack(
+            HTTP2::FRAME_HEADERS,
+            HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM,
+            $stream,
+            $request('/flood')
+         ) . Frame::pack(
+            HTTP2::FRAME_RST_STREAM,
+            0,
+            $stream,
+            pack('N', Errors::Cancel->value)
+         );
+      }
+      $Client->send($burst);
+      $goaway = $Client->expect(HTTP2::FRAME_GOAWAY, 3.0);
+      $error = null;
+      if (strlen($goaway['payload'] ?? '') >= 8) {
+         /** @var array{last: int, error: int} $parts */
+         $parts = unpack('Nlast/Nerror', $goaway['payload']);
+         $error = $parts['error'];
+      }
+      yield new Assertion(
+         description: '71 sync END_STREAM+RST_STREAM cycles → GOAWAY(ENHANCE_YOUR_CALM)',
+      )
+         ->expect($error)
+         ->to->be(Errors::EnhanceYourCalm->value)
+         ->assert();
+      $Client->close();
+
+      // @ Repeated RST_STREAM flood on a single already-closed stream → GOAWAY
+      $Client = new Client;
+      $Client->preface();
+      $Client->expect(HTTP2::FRAME_SETTINGS);
+      $Client->send(Frame::pack(
+         HTTP2::FRAME_HEADERS,
+         HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM,
+         1,
+         $request('/closed-rst')
+      ));
+      $Client->expect(HTTP2::FRAME_DATA);
+      $Client->send(str_repeat(
+         Frame::pack(HTTP2::FRAME_RST_STREAM, 0, 1, pack('N', Errors::Cancel->value)),
+         65
+      ));
+      $goaway = $Client->expect(HTTP2::FRAME_GOAWAY, 3.0);
+      $error = null;
+      if (strlen($goaway['payload'] ?? '') >= 8) {
+         /** @var array{last: int, error: int} $parts */
+         $parts = unpack('Nlast/Nerror', $goaway['payload']);
+         $error = $parts['error'];
+      }
+      yield new Assertion(
+         description: '65 RST_STREAM frames on a closed stream → GOAWAY(ENHANCE_YOUR_CALM)',
+      )
+         ->expect($error)
+         ->to->be(Errors::EnhanceYourCalm->value)
+         ->assert();
+      $Client->close();
+
+      // @ Single late RST_STREAM on an already-closed stream stays tolerated
+      //   (RFC 9113 §5.1) — connection stays healthy and answers PING.
+      $Client = new Client;
+      $Client->preface();
+      $Client->expect(HTTP2::FRAME_SETTINGS);
+      $Client->send(Frame::pack(
+         HTTP2::FRAME_HEADERS,
+         HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM,
+         1,
+         $request('/late-rst')
+      ));
+      $Client->expect(HTTP2::FRAME_DATA);
+      $Client->send(
+         Frame::pack(HTTP2::FRAME_RST_STREAM, 0, 1, pack('N', Errors::Cancel->value))
+         . Frame::pack(HTTP2::FRAME_PING, 0, 0, 'late-rst')
+      );
+      $pong = $Client->expect(HTTP2::FRAME_PING, 2.0);
+      yield new Assertion(
+         description: 'Single late RST_STREAM on closed stream → tolerated, PING ACK received',
+      )
+         ->expect([
+            $pong['flags'] ?? null,
+            $pong['payload'] ?? null,
+         ])
+         ->to->be([HTTP2::FLAG_ACK, 'late-rst'])
+         ->assert();
+      $Client->close();
+
       // @ Header block above the list cap → GOAWAY (compression/list guard)
       $Client = new Client;
       $Client->preface();
