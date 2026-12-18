@@ -72,5 +72,5 @@
   zero `critical`/`high` outside test files (a test-only one is fixed, with no new round).
 - **SHOULD** — Commit only when asked; an approval covers that commit only; never push unless asked.
 - **RECOMMEND** — Follow the project's commit convention; with none, use Conventional Commits
-  (`feat(cart): add item quantities`).
+  (`feat(cart): add item quantities`). Never add a `Co-Authored-By` trailer to commit messages.
 - **RECOMMEND** — Document the public API of reusable classes with PHPDoc, array shapes included.
