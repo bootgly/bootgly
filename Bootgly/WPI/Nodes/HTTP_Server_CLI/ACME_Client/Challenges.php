@@ -49,6 +49,8 @@ use function umask;
 use function unlink;
 use InvalidArgumentException;
 
+use Bootgly\ABI\Context;
+
 
 /**
  * HTTP-01 key-authorization files — the cross-process challenge contract.
@@ -126,6 +128,9 @@ class Challenges
          return false;
       }
 
+      if (Context::prepare($path) === false) {
+         return false;
+      }
       if (is_dir($path) === false) {
          if (mkdir($path, 0700, true) === false && is_dir($path) === false) {
             return false;
@@ -190,6 +195,9 @@ class Challenges
    public static function load (string $token): null|string
    {
       foreach (self::collect() as $path) {
+         if (Context::prepare($path, create: false) === false) {
+            continue;
+         }
          $file = self::locate($token, $path);
          if ($file === null || is_link($file) || is_file($file) === false) {
             continue;
@@ -245,7 +253,13 @@ class Challenges
    {
       $path = self::select($path);
       $file = $path !== null ? self::locate($token, $path) : null;
-      if ($file === null || (is_file($file) === false && is_link($file) === false)) {
+      if ($path === null || $file === null) {
+         return false;
+      }
+      if (Context::prepare($path, create: false) === false) {
+         return false;
+      }
+      if (is_file($file) === false && is_link($file) === false) {
          return false;
       }
 

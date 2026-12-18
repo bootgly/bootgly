@@ -15,6 +15,9 @@ use const BOOTGLY_PROJECT;
 use const BOOTGLY_WORKING_DIR;
 use const FILTER_VALIDATE_INT;
 use const PHP_EOL;
+use const SIG_DFL;
+use const SIG_IGN;
+use const SIGUSR2;
 use const STDERR;
 use function defined;
 use function filter_var;
@@ -31,6 +34,8 @@ use function is_resource;
 use function is_string;
 use function mb_scrub;
 use function memory_get_usage;
+use function pcntl_signal;
+use function pcntl_signal_get_handler;
 use function scandir;
 use InvalidArgumentException;
 use Throwable;
@@ -105,19 +110,45 @@ class QueueCommand extends Command
             return false;
          }
 
-         $Config = $this->boot();
-         $name = $arguments[1] ?? 'default';
+         // ! Defense in depth: queue supervisors do not hot-reload on SIGUSR2;
+         //   ignore it so an accidental signal never kills the supervisor and orphans children
+         $ignoreReload = function_exists('pcntl_signal');
+         $previousReload = null;
+         if ($ignoreReload) {
+            if (function_exists('pcntl_signal_get_handler')) {
+               $previousReload = pcntl_signal_get_handler(SIGUSR2);
+            }
+            @pcntl_signal(SIGUSR2, SIG_IGN);
+         }
 
-         // :
-         return $this->work(
-            $Config,
-            $name,
-            $settings['workers'],
-            $settings['memory'],
-            $settings['stopWhenEmpty'],
-            $settings['drain'],
-            $settings['sleep']
-         );
+         try {
+            try {
+               $Config = $this->boot();
+            }
+            catch (Throwable $Throwable) {
+               $this->fail($this->clean(URI::redact($Throwable->getMessage())));
+               $this->report('queue.boot', $Throwable);
+
+               return false;
+            }
+            $name = $arguments[1] ?? 'default';
+
+            // :
+            return $this->work(
+               $Config,
+               $name,
+               $settings['workers'],
+               $settings['memory'],
+               $settings['stopWhenEmpty'],
+               $settings['drain'],
+               $settings['sleep']
+            );
+         }
+         finally {
+            if ($ignoreReload) {
+               @pcntl_signal(SIGUSR2, $previousReload ?? SIG_DFL);
+            }
+         }
       }
 
       // ? List queues and their ready counts
@@ -126,21 +157,29 @@ class QueueCommand extends Command
             return false;
          }
 
-         $Queues = new Queues($this->boot());
+         try {
+            $Queues = new Queues($this->boot());
 
-         $path = $Queues->Config->path;
-         $names = is_dir($path) === true ? $this->scan($path) : [];
+            $path = $Queues->Config->path;
+            $names = is_dir($path) === true ? $this->scan($path) : [];
 
-         // ?
-         if ($names === []) {
-            $Output->render('@.;@#Black:No queues found.@;@.;' . PHP_EOL);
+            // ?
+            if ($names === []) {
+               $Output->render('@.;@#Black:No queues found.@;@.;' . PHP_EOL);
 
-            return true;
+               return true;
+            }
+
+            foreach ($names as $name) {
+               $count = $Queues->fetch($name)->count();
+               $Output->render("@#cyan:{$name}@;\t@#Black:ready: {$count}@;" . PHP_EOL);
+            }
          }
+         catch (Throwable $Throwable) {
+            $this->fail($this->clean(URI::redact($Throwable->getMessage())));
+            $this->report('queue.list', $Throwable);
 
-         foreach ($names as $name) {
-            $count = $Queues->fetch($name)->count();
-            $Output->render("@#cyan:{$name}@;\t@#Black:ready: {$count}@;" . PHP_EOL);
+            return false;
          }
 
          // :
@@ -253,27 +292,32 @@ class QueueCommand extends Command
    }
 
    /**
-    * Build the queue configuration from the first `queues.php` found.
+    * Build the queue configuration from the active `queues.php` file.
     *
-    * Looks in the booted project directory, then the current working directory
-    * (so a worker started inside a project loads that project's config and
-    * handlers), then the Bootgly working directory. Falls back to defaults.
+    * When a project is mounted (`BOOTGLY_PROJECT`), only that project's own
+    * `queues.php` is consulted (preventing cross-project bleed from `$cwd` or
+    * the kit root). Standalone invocations fall back from `$cwd` to
+    * `BOOTGLY_WORKING_DIR`, then defaults.
     *
     * Returns `Config` rather than an open `Queue`/`Driver` so supervised
     * workers each build their own backend connection after `pcntl_fork()`.
+    *
+    * @throws InvalidArgumentException When an existing `queues.php` does not return an array or `Config`.
     */
    private function boot (): Config
    {
-      // ! Candidate base directories, in priority order
-      $bases = [];
+      // ! Mounted projects stay strictly inside their own directory; standalone checks cwd then kit root
       if (defined('BOOTGLY_PROJECT')) {
-         $bases[] = BOOTGLY_PROJECT->path;
+         $bases = [BOOTGLY_PROJECT->path];
       }
-      $cwd = getcwd();
-      if ($cwd !== false) {
-         $bases[] = "{$cwd}/";
+      else {
+         $bases = [];
+         $cwd = getcwd();
+         if ($cwd !== false) {
+            $bases[] = "{$cwd}/";
+         }
+         $bases[] = BOOTGLY_WORKING_DIR;
       }
-      $bases[] = BOOTGLY_WORKING_DIR;
 
       // @ First file wins (requiring it also loads any handlers it pulls in)
       foreach ($bases as $base) {
@@ -294,10 +338,10 @@ class QueueCommand extends Command
             return new Config($config);
          }
 
-         break;
+         throw new InvalidArgumentException("Queue configuration at {$file} must return an array or Config instance.");
       }
 
-      // : No usable config file — run with defaults (file driver, storage/queues)
+      // : No config file — run with defaults (file driver, project-scoped via Context)
       return new Config();
    }
 
@@ -402,13 +446,18 @@ class QueueCommand extends Command
             $Queues = new Queues($Config);
             $Queue = $Queues->fetch($name);
             $Worker = new Worker($Queue, $Queues->Config);
-            $Worker->run(
+            $status = $Worker->run(
                sleep: $sleep,
                memory: 0,
                stopWhenEmpty: $stopWhenEmpty
             );
-            $ok = true;
+            $ok = $status === 0;
          }
+      }
+      catch (Throwable $Throwable) {
+         $this->fail($this->clean(URI::redact($Throwable->getMessage())));
+         $this->report('queue.worker', $Throwable);
+         $ok = false;
       }
       finally {
          Throwables::$reporters = $previousReporters;
@@ -418,6 +467,17 @@ class QueueCommand extends Command
 
       // :
       return $ok;
+   }
+
+   /**
+    * Write a sanitized, URI-redacted diagnostic line to STDERR.
+    */
+   private function report (string $origin, Throwable $Throwable): void
+   {
+      if (defined('STDERR') && is_resource(STDERR)) {
+         $message = Controls::escape(mb_scrub(URI::redact($Throwable->getMessage()), 'UTF-8'));
+         @fwrite(STDERR, "[{$origin}] {$message}" . PHP_EOL);
+      }
    }
 
    /**

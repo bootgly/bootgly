@@ -43,7 +43,6 @@ use function strtotime;
 use function substr;
 use function usleep;
 use Generator;
-use Throwable;
 
 use const Bootgly\CLI;
 use Bootgly\ACI\Logs\Backlog;
@@ -56,7 +55,6 @@ use Bootgly\ACI\Logs\Filters\Channel;
 use Bootgly\ACI\Logs\Filters\Level;
 use Bootgly\ACI\Logs\Formatters\JSON;
 use Bootgly\ACI\Logs\Formatters\Line;
-use Bootgly\ACI\Process\State;
 use Bootgly\ACI\Process\States;
 use Bootgly\API\Projects;
 use Bootgly\CLI\Command;
@@ -280,10 +278,8 @@ class LogsCommand extends Command
 
             // ! The tap pathname is RECOMPUTED from the instance identity — the state
             //   JSON's `tap` field is advisory, never a trusted connect target
-            try {
-               $State = new State($id, (string) $qualifier !== '' ? (string) $qualifier : null);
-            }
-            catch (Throwable) {
+            $State = States::resolve($id, (string) $qualifier !== '' ? (string) $qualifier : null);
+            if ($State === null) {
                continue;
             }
 

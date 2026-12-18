@@ -114,10 +114,19 @@ class PostgreSQL extends Dialect
 
    /**
     * Compile one PostgreSQL text matching predicate.
+    *
+    * Literal modes emit `ESCAPE '!'` so `!`, `%`, `_` and `\` match literally
+    * under both `standard_conforming_strings = on` and `off`.
     */
    public function match (string $column, string $placeholder, Matches $Match): string
    {
       return match ($Match) {
+         Matches::Contains,
+         Matches::EndsWith,
+         Matches::StartsWith => "{$column} LIKE {$placeholder} ESCAPE '!'",
+         Matches::ContainsInsensitive,
+         Matches::EndsWithInsensitive,
+         Matches::StartsWithInsensitive => "{$column} ILIKE {$placeholder} ESCAPE '!'",
          Matches::Insensitive => "{$column} ILIKE {$placeholder}",
          Matches::Like => "{$column} LIKE {$placeholder}",
          Matches::Text => "to_tsvector('simple', {$column}) @@ plainto_tsquery('simple', {$placeholder})",

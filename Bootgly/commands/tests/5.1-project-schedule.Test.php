@@ -8,10 +8,13 @@ use const PHP_BINARY;
 use function assert;
 use function escapeshellarg;
 use function file_put_contents;
-use function glob;
+use function is_dir;
+use function is_file;
+use function is_link;
 use function mkdir;
 use function rewind;
 use function rmdir;
+use function scandir;
 use function shell_exec;
 use function str_contains;
 use function stream_get_contents;
@@ -67,101 +70,99 @@ return new Test(
       // # The real flow (mount + list) — BOOTGLY_PROJECT is once-per-process,
       //   so it runs in a child over a scratch working base
       $base = sys_get_temp_dir() . '/bootgly-schedule-' . uniqid();
-      mkdir("$base/projects/Sched", 0o775, true);
-      mkdir("$base/storage", 0o755, true);
-
-      file_put_contents(
-         "$base/projects/Bootgly.projects.php",
-         "<?php return ['Sched' => ['interfaces' => ['CLI']]];"
-      );
-      file_put_contents("$base/projects/Sched/Sched.Project.php", <<<'PROJECT'
-      <?php
-
-      use Bootgly\API\Projects\Project;
-
-      return new Project(
-         boot: static function (): void {
-            echo 'entry-ran;';
-         },
-         exportable: false,
-         name: 'Sched'
-      );
-      PROJECT);
-      file_put_contents("$base/projects/Sched/schedule.php", <<<'SCHEDULE'
-      <?php
-
-      use Bootgly\ACI\Schedule;
-
-      return static function (Schedule $Schedule): void {
-         $Schedule->add('sched.probe', static function (): void {})->repeat('*/5 * * * *');
+      $removeTree = static function (string $path) use (&$removeTree): void {
+         if (is_link($path) || is_file($path)) {
+            @unlink($path);
+            return;
+         }
+         $entries = @scandir($path);
+         if ($entries === false) {
+            return;
+         }
+         foreach ($entries as $entry) {
+            if ($entry === '.' || $entry === '..') {
+               continue;
+            }
+            $removeTree("{$path}/{$entry}");
+         }
+         @rmdir($path);
       };
-      SCHEDULE);
 
-      $environment = 'BOOTGLY_SCHEDULE_ROOT=' . escapeshellarg(BOOTGLY_ROOT_BASE)
-         . ' BOOTGLY_SCHEDULE_BASE=' . escapeshellarg($base);
-      $fixture = escapeshellarg(__DIR__ . '/fixtures/schedule_probe.php');
-      $output = (string) shell_exec("$environment " . escapeshellarg(PHP_BINARY) . " $fixture 2>/dev/null");
+      try {
+         mkdir("{$base}/projects/Sched", 0o775, true);
+         mkdir("{$base}/storage", 0o755, true);
 
-      yield assert(
-         assertion: str_contains($output, 'sched.probe') && str_contains($output, '*/5 * * * *'),
-         description: 'the project\'s schedule.php resolves and its jobs list — got: ' . trim($output)
-      );
+         file_put_contents(
+            "{$base}/projects/Bootgly.projects.php",
+            "<?php return ['Sched' => ['interfaces' => ['CLI']]];"
+         );
+         file_put_contents("{$base}/projects/Sched/Sched.Project.php", <<<'PROJECT'
+         <?php
 
-      yield assert(
-         assertion: str_contains($output, 'mounted:Sched;') && str_contains($output, 'entry-ran;') === false,
-         description: 'the project is mounted (constant defined) and its boot entry never runs'
-      );
+         use Bootgly\API\Projects\Project;
 
-      yield assert(
-         assertion: str_contains($output, 'stamp:;'),
-         description: '`schedule list` mounts the project but never claims an instance: records stay unstamped'
-      );
+         return new Project(
+            boot: static function (): void {
+               echo 'entry-ran;';
+            },
+            exportable: false,
+            name: 'Sched'
+         );
+         PROJECT);
+         file_put_contents("{$base}/projects/Sched/schedule.php", <<<'SCHEDULE'
+         <?php
 
-      yield assert(
-         assertion: str_contains($output, 'enrolled:pid;'),
-         description: 'enroll() (the `run` branch) stamps the worker PID as the record instance after the mount'
-      );
+         use Bootgly\ACI\Schedule;
 
-      // # A from-scratch create scaffolds schedule.php (tokens filled, zero jobs → hint)
-      $output = (string) shell_exec(
-         "$environment BOOTGLY_SCHEDULE_CREATE=1 " . escapeshellarg(PHP_BINARY) . " $fixture 2>/dev/null"
-      );
+         return static function (Schedule $Schedule): void {
+            $Schedule->add('sched.probe', static function (): void {})->repeat('*/5 * * * *');
+         };
+         SCHEDULE);
 
-      yield assert(
-         assertion: str_contains($output, 'scaffold:yes;') && str_contains($output, 'token:filled;'),
-         description: 'projects create materializes a schedule.php with its run instructions — got: '
-            . trim($output)
-      );
+         $environment = 'BOOTGLY_SCHEDULE_ROOT=' . escapeshellarg(BOOTGLY_ROOT_BASE)
+            . ' BOOTGLY_SCHEDULE_BASE=' . escapeshellarg($base);
+         $fixture = escapeshellarg(__DIR__ . '/fixtures/schedule_probe.php');
+         $output = (string) shell_exec("{$environment} " . escapeshellarg(PHP_BINARY) . " {$fixture} 2>/dev/null");
 
-      yield assert(
-         assertion: str_contains($output, 'No jobs registered'),
-         description: 'the scaffolded (all-commented) schedule lists a hint instead of silence'
-      );
+         yield assert(
+            assertion: str_contains($output, 'sched.probe') && str_contains($output, '*/5 * * * *'),
+            description: 'the project\'s schedule.php resolves and its jobs list — got: ' . trim($output)
+         );
 
-      // @ Cleanup (the created project included)
-      foreach ((array) glob("$base/storage/pids/*") as $file) {
-         @unlink((string) $file);
+         yield assert(
+            assertion: str_contains($output, 'mounted:Sched;') && str_contains($output, 'entry-ran;') === false,
+            description: 'the project is mounted (constant defined) and its boot entry never runs'
+         );
+
+         yield assert(
+            assertion: str_contains($output, 'stamp:;')
+               && is_dir("{$base}/storage/projects/Sched/schedule") === false,
+            description: '`schedule list` mounts the project without claiming an instance or creating schedule/ state dir'
+         );
+
+         yield assert(
+            assertion: str_contains($output, 'enrolled:pid;'),
+            description: 'enroll() (the `run` branch) stamps the worker PID as the record instance after the mount'
+         );
+
+         // # A from-scratch create scaffolds schedule.php (tokens filled, zero jobs → hint)
+         $output = (string) shell_exec(
+            "{$environment} BOOTGLY_SCHEDULE_CREATE=1 " . escapeshellarg(PHP_BINARY) . " {$fixture} 2>/dev/null"
+         );
+
+         yield assert(
+            assertion: str_contains($output, 'scaffold:yes;') && str_contains($output, 'token:filled;'),
+            description: 'projects create materializes a schedule.php with its run instructions — got: '
+               . trim($output)
+         );
+
+         yield assert(
+            assertion: str_contains($output, 'No jobs registered'),
+            description: 'the scaffolded (all-commented) schedule lists a hint instead of silence'
+         );
       }
-      foreach ((array) glob("$base/projects/Fresh/tests/example/*") as $file) {
-         @unlink((string) $file);
+      finally {
+         $removeTree($base);
       }
-      foreach ((array) glob("$base/projects/Fresh/tests/*") as $file) {
-         @unlink((string) $file);
-      }
-      foreach (['tests/example', 'tests'] as $dir) {
-         @rmdir("$base/projects/Fresh/$dir");
-      }
-      foreach ((array) glob("$base/projects/Fresh/*") as $file) {
-         @unlink((string) $file);
-      }
-      @rmdir("$base/projects/Fresh");
-      @unlink("$base/projects/Sched/schedule.php");
-      @unlink("$base/projects/Sched/Sched.Project.php");
-      @unlink("$base/projects/Bootgly.projects.php");
-      @rmdir("$base/projects/Sched");
-      @rmdir("$base/projects");
-      @rmdir("$base/storage/pids");
-      @rmdir("$base/storage");
-      @rmdir($base);
    }
 );

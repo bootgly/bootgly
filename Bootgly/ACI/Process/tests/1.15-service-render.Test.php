@@ -38,6 +38,7 @@ return new Test(
          assertion: Service::identify('Demo/HTTP_Server_CLI') === 'bootgly-Demo-HTTP_Server_CLI'
             && Service::identify('App') === 'bootgly-App'
             && Service::identify('App/API', 'schedule') === 'bootgly-App-API.schedule'
+            && Service::identify('App/API', 'queue') === 'bootgly-App-API.queue'
             && Service::identify('App-API') === 'bootgly-App:2DAPI'
             && Service::identify('Weird Name/#1') === 'bootgly-Weird:20Name-:231',
          description: 'identify() joins path segments with dashes, keeps case and hex-encodes what a unit name cannot carry — a dash included'
@@ -68,28 +69,52 @@ return new Test(
       );
       $unit = $Service->render();
 
+      $expectedBackoff = Service::detect() >= 254
+         ? "RestartSteps=5\nRestartMaxDelaySec=60\n"
+         : '';
+
       yield assert(
          assertion: $Service->unit === 'bootgly-App.service'
             && str_contains($unit, "[Unit]\nDescription=Bootgly project App\n")
             && str_contains($unit, "X-Bootgly-Project=App\nX-Bootgly-Kit=/srv/my kit\n")
             && str_contains($unit, "After=network-online.target postgresql.service\n")
             && str_contains($unit, "Wants=network-online.target\n")
-            && str_contains($unit, "StartLimitIntervalSec=300\nStartLimitBurst=10\n")
+            && str_contains($unit, "StartLimitIntervalSec=0\n")
+            && str_contains($unit, 'StartLimitBurst=') === false
             && str_contains($unit, "[Service]\nType=simple\nUser=deploy\n")
             && str_contains($unit, "WorkingDirectory=/srv/my kit\n")
             && str_contains($unit, "ExecStart=/usr/bin/php \"/srv/my kit/bootgly\" project App start -f\n")
             && str_contains($unit, "ExecReload=/bin/kill -USR2 \$MAINPID\n")
-            && str_contains($unit, "Restart=on-failure\nRestartSec=5\nKillMode=mixed\nTimeoutStopSec=30\n")
+            && str_contains($unit, "Restart=on-failure\nRestartSec=5\n{$expectedBackoff}KillMode=mixed\nTimeoutStopSec=30\n")
             && str_contains($unit, "[Install]\nWantedBy=multi-user.target\n"),
-         description: 'render() writes the unit, quoting only the ExecStart words that need it and never a path setting'
+         description: 'render() writes the unit with StartLimitIntervalSec=0, auto-detected backoff, quoting only the ExecStart words that need it and never a path setting'
       );
 
-      // # A worker unit has no reload line — SIGUSR2 would kill a process that does not handle it
-      $Worker = new Service('bootgly-App.schedule', 'App', '/srv/kit', 'x', ['/usr/bin/php', 'schedule', 'run'], 'deploy');
+      // # Explicit restart backoff control (systemd >= 254 vs older systemd)
+      $WithBackoff = new Service('bootgly-App', 'App', '/srv/kit', 'x', ['/bin/true'], 'deploy', backoff: true);
+      $WithoutBackoff = new Service('bootgly-App', 'App', '/srv/kit', 'x', ['/bin/true'], 'deploy', backoff: false);
+      $withBackoff = $WithBackoff->render();
+      $withoutBackoff = $WithoutBackoff->render();
 
       yield assert(
-         assertion: str_contains($Worker->render(), 'ExecReload=') === false,
-         description: 'a service without a reload command renders no ExecReload= line'
+         assertion: Service::detect() >= 0
+            && str_contains($withBackoff, "StartLimitIntervalSec=0\n")
+            && str_contains($withBackoff, "Restart=on-failure\nRestartSec=5\nRestartSteps=5\nRestartMaxDelaySec=60\nKillMode=mixed\n")
+            && str_contains($withoutBackoff, "StartLimitIntervalSec=0\n")
+            && str_contains($withoutBackoff, "Restart=on-failure\nRestartSec=5\nKillMode=mixed\n")
+            && str_contains($withoutBackoff, 'RestartSteps=') === false
+            && str_contains($withoutBackoff, 'RestartMaxDelaySec=') === false,
+         description: 'backoff: true emits RestartSteps/RestartMaxDelaySec; backoff: false omits them for older systemd'
+      );
+
+      // # A worker unit without reload omits ExecReload=; a schedule unit with reload emits it
+      $Worker = new Service('bootgly-App.queue', 'App', '/srv/kit', 'x', ['/usr/bin/php', 'queue', 'run'], 'deploy');
+      $Scheduler = new Service('bootgly-App.schedule', 'App', '/srv/kit', 'x', ['/usr/bin/php', 'schedule', 'run'], 'deploy', reload: '/bin/kill -USR2 $MAINPID');
+
+      yield assert(
+         assertion: str_contains($Worker->render(), 'ExecReload=') === false
+            && str_contains($Scheduler->render(), "ExecReload=/bin/kill -USR2 \$MAINPID\n"),
+         description: 'a service without a reload command renders no ExecReload= line; a schedule unit with reload renders ExecReload='
       );
 
       // # Environment — one quoted line per variable before the command, none when there is none

@@ -49,10 +49,10 @@
 - **MUST** — Run the kit's own launcher: `bootgly` when the global wrapper is installed, otherwise
   `php ../bootgly` from `projects/` and `php ../../bootgly` from `projects/<Name>/` (one more `../` per
   nested segment). In the `bootgly/bootgly.kit` image: `docker exec -w /bootgly/projects/<Name> <container> bootgly …`.
-- **MUST** — Run every `bootgly` command with the `BOOTGLY_STORAGE_DIR` value its instance was started
-  with: without it, `show`, `logs` and `stop` read the default storage and find nothing. `sudo` drops it
-  (put `env BOOTGLY_STORAGE_DIR=…` right after `sudo`), a `docker exec` needs its own `-e` unless the
-  container was created with it, and a service needs its unit's `Environment=` line.
+- **MUST** — Pass the same `BOOTGLY_STORAGE_DIR` to every `bootgly` command (`show`, `logs`, `stop`):
+  mounted projects isolate state under `storage/projects/<project>/`, and a different root finds nothing
+  (`sudo` drops it — put `env BOOTGLY_STORAGE_DIR=…` after `sudo`; `docker exec` needs `-e`; systemd units
+  capture it in `Environment=`).
 - **MUST** — Never leave a defect you found only in chat or a note: fix it in the change, or record it,
   reproduced, where the project tracks its issues (ask where when it has none) — a documented caveat
   does not close it. Found a framework or host-language/runtime bug, vulnerability or missing feature

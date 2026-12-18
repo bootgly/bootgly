@@ -12,14 +12,16 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handlers;
 
 
 use const BOOTGLY_STORAGE_DIR;
-use const BOOTGLY_WORKING_DIR;
 use const DIRECTORY_SEPARATOR;
+use function array_pop;
 use function base64_decode;
 use function base64_encode;
 use function bin2hex;
 use function chmod;
 use function count;
+use function defined;
 use function dirname;
+use function explode;
 use function fclose;
 use function fflush;
 use function file_get_contents;
@@ -27,9 +29,11 @@ use function fopen;
 use function fsync;
 use function function_exists;
 use function fwrite;
+use function getcwd;
 use function hash;
 use function hash_equals;
 use function hash_hmac;
+use function implode;
 use function is_array;
 use function is_dir;
 use function is_file;
@@ -42,7 +46,9 @@ use function mkdir;
 use function posix_geteuid;
 use function preg_match;
 use function random_bytes;
+use function rtrim;
 use function str_contains;
+use function str_starts_with;
 use function strlen;
 use function substr;
 use function trim;
@@ -53,6 +59,7 @@ use InvalidArgumentException;
 use RuntimeException;
 use SensitiveParameter;
 
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Resources\Cache as CacheResource;
 use Bootgly\API\Security\Encrypter;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session;
@@ -99,7 +106,7 @@ class Cache implements Committing
       $material = self::load($settings);
       $digest = hash_hmac(
          'sha256',
-         "bootgly.session\0" . BOOTGLY_WORKING_DIR,
+         "bootgly.session\0" . Context::identify(),
          $material
       );
 
@@ -134,7 +141,7 @@ class Cache implements Committing
       //   that does not own the tree (root, over a runtime-owned one) refuses
       //   it instead of following what its owner planted there.
       if ($cache['driver'] === 'file' && is_string($cache['path'] ?? null) === false) {
-         $cache['path'] = self::store(BOOTGLY_STORAGE_DIR . 'sessions');
+         $cache['path'] = self::store(Context::locate('sessions'));
       }
 
       if ($cache['driver'] === 'shared') {
@@ -150,7 +157,7 @@ class Cache implements Committing
          ) {
             $bytes = hash_hmac(
                'sha256',
-               "bootgly.session.segment\0" . BOOTGLY_WORKING_DIR,
+               "bootgly.session.segment\0" . Context::identify(),
                $material,
                true
             );
@@ -455,7 +462,7 @@ class Cache implements Committing
 
       $path = is_string($config['secret_path'] ?? null)
          ? $config['secret_path']
-         : BOOTGLY_STORAGE_DIR . 'sessions/.cache.key';
+         : Context::locate('sessions/.cache.key');
       if ($path === '' || str_contains($path, "\0")) {
          throw new InvalidArgumentException(
             'Session Cache key paths must be non-empty and contain no NUL bytes.'
@@ -492,6 +499,16 @@ class Cache implements Committing
       if (is_link($directory)) {
          throw new RuntimeException('Session Cache key directory must not be a symbolic link.');
       }
+      if (Context::prepare($directory, create: false) === false) {
+         throw new RuntimeException('Failed to prepare the Session Cache key directory.');
+      }
+      // ? Refuse symlinked, non-directory or replaceable existing ancestors
+      //   BEFORE creating any project or key directories so unsafe ancestors
+      //   above kit storage or custom parents fail closed without mutating disk.
+      $directory = self::inspect($directory, ancestors: true);
+      if (Context::prepare($directory) === false) {
+         throw new RuntimeException('Failed to prepare the Session Cache key directory.');
+      }
       $created = false;
       if (is_dir($directory) === false) {
          $mask = umask(0077);
@@ -522,13 +539,24 @@ class Cache implements Committing
     */
    private static function store (string $directory): string
    {
+      if ($directory === '') {
+         throw new RuntimeException('Session Cache store directory `` could not be created.');
+      }
+
       $records = "{$directory}/cache";
       foreach ([$directory => true, $records => false] as $path => $rooted) {
+         if (Context::prepare($path) === false) {
+            throw new RuntimeException("Session Cache store directory `{$path}` could not be prepared safely.");
+         }
+         // ? Refuse symlinked or non-directory kit-storage ancestors BEFORE
+         //   mkdir() so an unmounted symlinked BOOTGLY_STORAGE_DIR fails closed
+         //   without creating directories outside storage.
+         self::inspect($path);
          // ! Created owner-only here, not 0775 by the File driver on first write
          if (@lstat($path) === false) {
             $mask = umask(0077);
             try {
-               @mkdir($path, 0700);
+               @mkdir($path, 0700, true);
             }
             finally {
                umask($mask);
@@ -543,6 +571,277 @@ class Cache implements Committing
    }
 
    /**
+    * Refuse symlinked or non-directory intermediate ancestors under kit storage,
+    * and (when `$ancestors` is `true`) refuse symlinked, non-directory or
+    * replaceable existing ancestors anywhere along the normalized target path
+    * (including any directory popped by `..`), returning the normalized path.
+    *
+    * When `$existing` is `false` (pre-mkdir check), absent ancestors are
+    * allowed so a fresh kit or custom key directory can still be created, while
+    * any existing unsafe ancestor fails closed before `mkdir()`.
+    */
+   private static function inspect (
+      string $path,
+      bool $existing = false,
+      bool $ancestors = false
+   ): string
+   {
+      // ! Resolve relative paths against cwd and canonicalize kit storage
+      $candidate = $path;
+      if (str_starts_with($candidate, DIRECTORY_SEPARATOR) === false) {
+         $cwd = getcwd();
+         if (is_string($cwd) === false) {
+            throw new RuntimeException("Session Cache store directory `{$path}` could not be resolved.");
+         }
+         $candidate = rtrim($cwd, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . $candidate;
+      }
+
+      $storage = '';
+      $prefix = '';
+      if (defined('BOOTGLY_STORAGE_DIR') === true) {
+         [$storage] = self::normalize(BOOTGLY_STORAGE_DIR);
+         if ($storage !== '') {
+            $prefix = $storage === DIRECTORY_SEPARATOR
+               ? DIRECTORY_SEPARATOR
+               : $storage . DIRECTORY_SEPARATOR;
+         }
+      }
+
+      [$normalized, $traversed, $touchedStorage, $popped] = self::normalize(
+         $candidate,
+         $storage,
+         $prefix
+      );
+      if ($normalized === '' || ($traversed === true && $touchedStorage === true)) {
+         throw new RuntimeException("Session Cache store directory `{$path}` contains an invalid path component.");
+      }
+
+      $EUID = null;
+      $rootUID = 0;
+      if ($ancestors === true) {
+         $EUID = function_exists('posix_geteuid') ? posix_geteuid() : null;
+         $rootState = @lstat(DIRECTORY_SEPARATOR);
+         $rootUID = is_array($rootState) ? (int) $rootState['uid'] : 0;
+      }
+
+      // ? A `..` segment over a symlink, non-directory or replaceable directory
+      //   changes kernel resolution relative to lexical normalization — refuse
+      //   before creating any directory or importing a key.
+      foreach ($popped as $traversedPrefix) {
+         $traversedState = @lstat($traversedPrefix);
+         if (is_array($traversedState) === false) {
+            throw new RuntimeException("Session Cache store directory `{$path}` has an unsafe ancestor `{$traversedPrefix}`.");
+         }
+         $traversedMode = (int) $traversedState['mode'];
+         $traversedType = $traversedMode & 0170000;
+         if ($traversedType === 0120000) {
+            throw new RuntimeException("Session Cache store directory `{$path}` has a symbolic link ancestor `{$traversedPrefix}`.");
+         }
+         if ($traversedType !== 0040000) {
+            throw new RuntimeException("Session Cache store directory `{$path}` has an unsafe ancestor `{$traversedPrefix}`.");
+         }
+         if ($ancestors === true) {
+            $traversedOwner = (int) $traversedState['uid'];
+            if (
+               ($EUID !== null && $traversedOwner !== 0 && $traversedOwner !== $rootUID && $traversedOwner !== $EUID)
+               || (($traversedMode & 0022) !== 0 && ($traversedMode & 01000) === 0)
+            ) {
+               throw new RuntimeException('Session Cache key path ancestor is replaceable.');
+            }
+         }
+      }
+
+      // @ Kit storage root and intermediate segments beneath it
+      if (
+         $storage !== ''
+         && ($normalized === $storage || str_starts_with($normalized, $prefix) === true)
+      ) {
+         if ($storage !== DIRECTORY_SEPARATOR) {
+            $storageState = @lstat($storage);
+            if (is_array($storageState) === true) {
+               $storageType = (int) $storageState['mode'] & 0170000;
+               if ($storageType === 0120000) {
+                  throw new RuntimeException("Session Cache store directory `{$path}` has a symbolic link ancestor `{$storage}`.");
+               }
+               if ($storageType !== 0040000) {
+                  throw new RuntimeException("Session Cache store directory `{$path}` has an unsafe ancestor `{$storage}`.");
+               }
+            }
+            elseif ($existing === true) {
+               throw new RuntimeException("Session Cache store directory `{$path}` has an unsafe ancestor `{$storage}`.");
+            }
+         }
+
+         if ($normalized !== $storage) {
+            $relative = substr($normalized, strlen($prefix));
+            $segments = explode(DIRECTORY_SEPARATOR, $relative);
+            array_pop($segments);
+            $walk = $storage === DIRECTORY_SEPARATOR ? '' : $storage;
+            foreach ($segments as $segment) {
+               $walk .= DIRECTORY_SEPARATOR . $segment;
+               $ancestorState = @lstat($walk);
+               if (is_array($ancestorState) === false) {
+                  if ($existing === true) {
+                     throw new RuntimeException("Session Cache store directory `{$path}` has an unsafe ancestor `{$walk}`.");
+                  }
+                  continue;
+               }
+               $ancestorType = (int) $ancestorState['mode'] & 0170000;
+               if ($ancestorType === 0120000) {
+                  throw new RuntimeException("Session Cache store directory `{$path}` has a symbolic link ancestor `{$walk}`.");
+               }
+               if ($ancestorType !== 0040000) {
+                  throw new RuntimeException("Session Cache store directory `{$path}` has an unsafe ancestor `{$walk}`.");
+               }
+            }
+         }
+      }
+
+      // ?: For key-directory creation and import, also validate every existing
+      //   ancestor along the normalized path (mirroring `secure()`) BEFORE
+      //   `mkdir()` so symlinked or replaceable parents fail closed.
+      if ($ancestors === false) {
+         return $normalized;
+      }
+
+      $cursor = $normalized;
+      while (true) {
+         $state = @lstat($cursor);
+         if (is_array($state) === false) {
+            if ($existing === true) {
+               throw new RuntimeException('Session Cache key path ancestor is unsafe.');
+            }
+         }
+         else {
+            $mode = (int) $state['mode'];
+            $type = $mode & 0170000;
+            if ($cursor === $normalized) {
+               if ($type === 0120000) {
+                  throw new RuntimeException('Session Cache key directory must not be a symbolic link.');
+               }
+               if ($type !== 0040000) {
+                  throw new RuntimeException('Session Cache key directory has unsafe metadata.');
+               }
+            }
+            else {
+               if ($type === 0120000) {
+                  throw new RuntimeException("Session Cache key directory `{$path}` has a symbolic link ancestor `{$cursor}`.");
+               }
+               if ($type !== 0040000) {
+                  throw new RuntimeException('Session Cache key path ancestor is unsafe.');
+               }
+
+               $owner = (int) $state['uid'];
+               if (
+                  ($EUID !== null && $owner !== 0 && $owner !== $rootUID && $owner !== $EUID)
+                  || (($mode & 0022) !== 0 && ($mode & 01000) === 0)
+               ) {
+                  throw new RuntimeException('Session Cache key path ancestor is replaceable.');
+               }
+            }
+         }
+
+         if ($cursor === DIRECTORY_SEPARATOR) {
+            break;
+         }
+
+         $parent = dirname($cursor);
+         if ($parent === $cursor) {
+            break;
+         }
+
+         $cursor = $parent;
+      }
+
+      // :
+      return $normalized;
+   }
+
+   /**
+    * Lexically normalize a POSIX path without touching the filesystem,
+    * collapsing repeated `/` and `.` segments, resolving `..`, tracking
+    * whether any prefix touched `$storage`, and recording any absolute prefix
+    * popped by `..`.
+    *
+    * @return array{0:string,1:bool,2:bool,3:array<int,string>}
+    */
+   private static function normalize (
+      string $path,
+      string $storage = '',
+      string $storagePrefix = ''
+   ): array
+   {
+      if ($path === '') {
+         return ['', false, false, []];
+      }
+
+      $absolute = str_starts_with($path, DIRECTORY_SEPARATOR);
+      $parts = [];
+      $popped = [];
+      $traversed = false;
+      $touchedStorage = $storage === DIRECTORY_SEPARATOR && $absolute === true;
+
+      $matchesStorage = static function () use (
+         &$parts,
+         $absolute,
+         $storage,
+         $storagePrefix
+      ): bool {
+         if ($storage === '') {
+            return false;
+         }
+         $current = ($absolute ? DIRECTORY_SEPARATOR : '') . implode(DIRECTORY_SEPARATOR, $parts);
+         if ($absolute && $current === '') {
+            $current = DIRECTORY_SEPARATOR;
+         }
+
+         return $current === $storage
+            || str_starts_with($current . DIRECTORY_SEPARATOR, $storagePrefix) === true;
+      };
+
+      foreach (explode(DIRECTORY_SEPARATOR, $path) as $segment) {
+         if ($segment === '' || $segment === '.') {
+            continue;
+         }
+         if ($segment === '..') {
+            $traversed = true;
+            if ($touchedStorage === false && $matchesStorage() === true) {
+               $touchedStorage = true;
+            }
+            if ($parts !== [] && $parts[count($parts) - 1] !== '..') {
+               if ($absolute === true) {
+                  $popped[] = DIRECTORY_SEPARATOR . implode(DIRECTORY_SEPARATOR, $parts);
+               }
+               array_pop($parts);
+            }
+            elseif ($absolute === false) {
+               $parts[] = '..';
+            }
+            if ($touchedStorage === false && $matchesStorage() === true) {
+               $touchedStorage = true;
+            }
+
+            continue;
+         }
+         $parts[] = $segment;
+         if ($touchedStorage === false && $matchesStorage() === true) {
+            $touchedStorage = true;
+         }
+      }
+
+      $normalized = ($absolute ? DIRECTORY_SEPARATOR : '') . implode(DIRECTORY_SEPARATOR, $parts);
+      if ($absolute && $normalized === '') {
+         $normalized = DIRECTORY_SEPARATOR;
+      }
+      if ($touchedStorage === false && $matchesStorage() === true) {
+         $touchedStorage = true;
+      }
+
+      // :
+      return [$normalized, $traversed, $touchedStorage, $popped];
+   }
+
+   /**
     * Refuse a session store directory that is not this process's own — with
     * the reason and its remedy.
     *
@@ -551,6 +850,9 @@ class Cache implements Committing
     */
    private static function vet (string $path, bool $rooted): void
    {
+      // ? Refuse symlinked or non-directory intermediate ancestors under kit storage
+      self::inspect($path, existing: true);
+
       $state = @lstat($path);
       if (is_array($state) === false) {
          throw new RuntimeException("Session Cache store directory `{$path}` could not be created.");
@@ -624,6 +926,10 @@ class Cache implements Committing
       if (is_link($path)) {
          throw new RuntimeException('Session Cache key path must not be a symbolic link.');
       }
+      if (Context::prepare(dirname($path), create: false) === false) {
+         throw new RuntimeException('Session Cache key path ancestor is unsafe.');
+      }
+      self::inspect(dirname($path), existing: true, ancestors: true);
       self::secure(dirname($path));
 
       $state = @lstat($path);
@@ -654,11 +960,30 @@ class Cache implements Committing
       if (is_link($directory)) {
          throw new RuntimeException('Session Cache key directory must not be a symbolic link.');
       }
-      if ($created && @chmod($directory, 0700) === false) {
+
+      // ! Resolve relative paths against cwd and normalize before walking
+      //   ancestors so relative key paths always inspect every ancestor up to `/`.
+      $candidate = $directory;
+      if (str_starts_with($candidate, DIRECTORY_SEPARATOR) === false) {
+         $cwd = getcwd();
+         if (is_string($cwd) === false) {
+            throw new RuntimeException('Session Cache key path ancestor is unsafe.');
+         }
+         $candidate = rtrim($cwd, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . $candidate;
+      }
+      [$normalized, , , $popped] = self::normalize($candidate);
+      if ($normalized === '') {
+         throw new RuntimeException('Session Cache key directory has unsafe metadata.');
+      }
+
+      if (is_link($normalized)) {
+         throw new RuntimeException('Session Cache key directory must not be a symbolic link.');
+      }
+      if ($created && @chmod($normalized, 0700) === false) {
          throw new RuntimeException('Failed to protect the Session Cache key directory.');
       }
 
-      $state = @lstat($directory);
+      $state = @lstat($normalized);
       $EUID = function_exists('posix_geteuid') ? posix_geteuid() : null;
       if (
          is_array($state) === false
@@ -688,7 +1013,31 @@ class Cache implements Committing
       $rootState = @lstat(DIRECTORY_SEPARATOR);
       $rootUID = is_array($rootState) ? (int) $rootState['uid'] : 0;
 
-      $ancestor = dirname($directory);
+      // ? Also validate any absolute prefix popped by `..` in `$directory`
+      foreach ($popped as $traversedPrefix) {
+         $traversedState = @lstat($traversedPrefix);
+         if (
+            is_array($traversedState) === false
+            || ((int) $traversedState['mode'] & 0170000) !== 0040000
+         ) {
+            throw new RuntimeException('Session Cache key path ancestor is unsafe.');
+         }
+
+         $traversedMode = (int) $traversedState['mode'];
+         $traversedOwner = (int) $traversedState['uid'];
+         if (
+            ($EUID !== null && $traversedOwner !== 0 && $traversedOwner !== $rootUID && $traversedOwner !== $EUID)
+            || (($traversedMode & 0022) !== 0 && ($traversedMode & 01000) === 0)
+         ) {
+            throw new RuntimeException('Session Cache key path ancestor is replaceable.');
+         }
+      }
+
+      if ($normalized === DIRECTORY_SEPARATOR) {
+         return;
+      }
+
+      $ancestor = dirname($normalized);
       while (true) {
          $state = @lstat($ancestor);
          if (

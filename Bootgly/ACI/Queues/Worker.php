@@ -47,7 +47,10 @@ use Bootgly\ACI\Queues\Queue;
  *
  * A handler failure never escapes — it is caught and turned into a retry
  * (release + backoff) or a dead-letter (bury) once attempts are exhausted,
- * surfacing as `Processed` / `Failed` events.
+ * surfacing as `Processed` / `Failed` events. Driver transition failures
+ * (`complete()`, `release()`, `bury()`) emit `Failed` with a concrete
+ * `RuntimeException` cause and throw instead of dropping or duplicating jobs
+ * silently.
  */
 class Worker
 {
@@ -319,13 +322,16 @@ class Worker
 
    /**
     * Run a job's handler under a Throwable guard, then ack / retry / bury.
+    *
+    * Driver transition failures (`complete()`, `release()`, `bury()` returning
+    * `false` or throwing) emit `Events::Failed` with a concrete cause and throw
+    * `RuntimeException` — never silently emitting `Processed` or dropping a job.
     */
    private function process (Job $Job): void
    {
       $Emitter = Emitter::$Instance;
       $started = microtime(true);
-      $succeeded = false;
-      $duration = 0.0;
+      $Failed = null;
 
       try {
          $class = $Job->Handler;
@@ -341,30 +347,98 @@ class Worker
 
          $Handler = new $class();
          $Handler->handle($Job);
-
-         $this->Queue->complete($Job);
-
-         $duration = (microtime(true) - $started) * 1000;
-         $succeeded = true;
       }
       catch (Throwable $Throwable) {
-         // ? Exhausted attempts → dead-letter; otherwise requeue with backoff
-         $failures = $Job->attempts + 1;
-
-         if ($failures >= $this->Config->attempts) {
-            $this->Queue->bury($Job);
-            $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $Throwable, false);
-         }
-         else {
-            $delay = $this->Config->backoff->delay($failures, $this->Config->base);
-            $this->Queue->release($Job, $delay);
-            $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $Throwable, true);
-         }
+         $Failed = $Throwable;
       }
 
-      // @ Emit Processed outside the retry try so a failing listener never re-executes a completed job
-      if ($succeeded) {
+      // ?: Handler succeeded — acknowledge outside the handler try so an ack failure never retries a completed handler
+      if ($Failed === null) {
+         try {
+            $completed = $this->Queue->complete($Job);
+         }
+         catch (Throwable $AckError) {
+            $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $AckError, false);
+
+            throw $AckError;
+         }
+
+         if ($completed === false) {
+            $AckError = new RuntimeException(
+               "Failed to acknowledge completed job {$Job->id} on queue {$this->Queue->name}."
+            );
+            $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $AckError, false);
+
+            throw $AckError;
+         }
+
+         $duration = (microtime(true) - $started) * 1000;
+         // @ Emit Processed outside any retry try so a failing listener never re-executes a completed job
          $Emitter->check(Events::Processed) && $Emitter->emit(Events::Processed, $Job, $duration);
+
+         return;
       }
+
+      // ? Exhausted attempts → dead-letter; otherwise requeue with backoff
+      $failures = $Job->attempts + 1;
+
+      if ($failures >= $this->Config->attempts) {
+         try {
+            $buried = $this->Queue->bury($Job);
+         }
+         catch (Throwable $DriverError) {
+            $Error = new RuntimeException(
+               "Failed to bury job {$Job->id} on queue {$this->Queue->name}: {$DriverError->getMessage()}",
+               0,
+               $DriverError
+            );
+            $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $Error, false);
+
+            throw $Error;
+         }
+
+         if ($buried === false) {
+            $Error = new RuntimeException(
+               "Failed to bury job {$Job->id} on queue {$this->Queue->name}.",
+               0,
+               $Failed
+            );
+            $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $Error, false);
+
+            throw $Error;
+         }
+
+         $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $Failed, false);
+
+         return;
+      }
+
+      $delay = $this->Config->backoff->delay($failures, $this->Config->base);
+      try {
+         $released = $this->Queue->release($Job, $delay);
+      }
+      catch (Throwable $DriverError) {
+         $Error = new RuntimeException(
+            "Failed to release job {$Job->id} on queue {$this->Queue->name}: {$DriverError->getMessage()}",
+            0,
+            $DriverError
+         );
+         $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $Error, false);
+
+         throw $Error;
+      }
+
+      if ($released === false) {
+         $Error = new RuntimeException(
+            "Failed to release job {$Job->id} on queue {$this->Queue->name}.",
+            0,
+            $Failed
+         );
+         $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $Error, false);
+
+         throw $Error;
+      }
+
+      $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $Failed, true);
    }
 }

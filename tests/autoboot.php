@@ -296,5 +296,8 @@ return new Suites(
       // # 1.5.0: API/Security/OAuth — OAuth 2.1 client (PKCE S256, RFC 9728/8414/7591/8707/9207, step-up)
       //   (appended last to keep every suite index above stable)
       'Bootgly/API/Security/OAuth/',
+      // # 1.5.0: ABI/Context — process-scoped project isolation seam
+      //   (appended last to keep every suite index above stable)
+      'Bootgly/ABI/Context/',
    ]
 );

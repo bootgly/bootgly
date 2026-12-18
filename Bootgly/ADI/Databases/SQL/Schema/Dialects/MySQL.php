@@ -461,13 +461,27 @@ class MySQL extends Dialect
     */
    private function cast (Column|Change $Column): string
    {
+      if ($Column->Type === Types::Decimal) {
+         // ? Bare DECIMAL in MySQL defaults to DECIMAL(10, 0), silently rounding
+         //   fractional values to integers on CREATE and MODIFY COLUMN.
+         if ($Column->precision <= 0) {
+            throw new InvalidArgumentException('Types::Decimal requires ->size(precision, scale).');
+         }
+
+         if ($Column->scale < 0 || $Column->scale > $Column->precision) {
+            throw new InvalidArgumentException(
+               "Types::Decimal scale ({$Column->scale}) must be between 0 and precision ({$Column->precision})."
+            );
+         }
+
+         // :
+         return "DECIMAL({$Column->precision}, {$Column->scale})";
+      }
+
       return match ($Column->Type) {
          Types::BigInteger => 'BIGINT',
          Types::Boolean => 'BOOLEAN',
          Types::Date => 'DATE',
-         Types::Decimal => $Column->precision > 0
-            ? "DECIMAL({$Column->precision}, {$Column->scale})"
-            : 'DECIMAL',
          Types::Float => 'DOUBLE',
          Types::Integer => 'INT',
          Types::Json => 'JSON',

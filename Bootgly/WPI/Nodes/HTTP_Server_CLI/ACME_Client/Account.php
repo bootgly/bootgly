@@ -53,6 +53,7 @@ use JsonException;
 use RuntimeException;
 use SensitiveParameter;
 
+use Bootgly\ABI\Context;
 use Bootgly\API\Security\JWT\Key;
 use Bootgly\API\Security\JWT\Segments;
 
@@ -149,16 +150,18 @@ class Account
 
       // * Data
       // ! The persisted kid is read under the SAME containment policy as
-      //   every other account access — a symlinked account directory never
-      //   sources (nor later deletes) state outside the tree
-      $URL = $this->contain("{$this->path}url") && is_file("{$this->path}url")
+      //   every other account access — a symlinked account directory or
+      //   unsafe project storage ancestor never sources (nor later deletes)
+      //   state outside the trusted tree
+      $safe = Context::prepare($this->path, create: false) !== false;
+      $URL = $safe && $this->contain("{$this->path}url") && is_file("{$this->path}url")
          ? file_get_contents("{$this->path}url", false, null, 0, 8193)
          : false;
       $URL = is_string($URL) && strlen($URL) <= 8192 ? trim($URL) : '';
       $this->URL = $this->validate($URL)
          ? $URL
          : null;
-      $contact = $this->contain("{$this->path}contact") && is_file("{$this->path}contact")
+      $contact = $safe && $this->contain("{$this->path}contact") && is_file("{$this->path}contact")
          ? file_get_contents("{$this->path}contact", false, null, 0, 8193)
          : false;
       $this->contact = is_string($contact) && strlen($contact) <= 8192 && trim($contact) !== ''
@@ -227,6 +230,11 @@ class Account
     */
    public function reset (): void
    {
+      if (Context::prepare($this->path, create: false) === false) {
+         throw new RuntimeException(
+            "ACME account directory `{$this->path}` could not be prepared safely."
+         );
+      }
       // ? Deletes honor the containment boundary too — a symlinked account
       //   directory must never aim the unlink outside the tree
       if ($this->contain("{$this->path}url") && is_file("{$this->path}url")) {
@@ -281,6 +289,11 @@ class Account
       if ($this->contain($file) === false) {
          throw new RuntimeException(
             "ACME account path `{$this->path}` crosses a symlink — refusing to load or persist the account key."
+         );
+      }
+      if (Context::prepare($this->path) === false) {
+         throw new RuntimeException(
+            "ACME account directory `{$this->path}` could not be prepared safely."
          );
       }
 
@@ -338,10 +351,12 @@ class Account
 
       // @ Persist with 0600 before the key reaches its final name — the
       //   temporary name is unpredictable (no pre-planted symlink target)
-      if (is_dir($this->path) === false && mkdir($this->path, 0700, true) === false) {
-         throw new RuntimeException(
-            "ACME account directory `{$this->path}` could not be created."
-         );
+      if (is_dir($this->path) === false) {
+         if (mkdir($this->path, 0700, true) === false && is_dir($this->path) === false) {
+            throw new RuntimeException(
+               "ACME account directory `{$this->path}` could not be created."
+            );
+         }
       }
       $this->persist($file, $PEM);
 
@@ -389,10 +404,17 @@ class Account
             "ACME account file `{$file}` crosses a symbolic link."
          );
       }
-      if (is_dir($this->path) === false && mkdir($this->path, 0700, true) === false && is_dir($this->path) === false) {
+      if (Context::prepare($this->path) === false) {
          throw new RuntimeException(
-            "ACME account directory `{$this->path}` could not be created."
+            "ACME account directory `{$this->path}` could not be prepared safely."
          );
+      }
+      if (is_dir($this->path) === false) {
+         if (mkdir($this->path, 0700, true) === false && is_dir($this->path) === false) {
+            throw new RuntimeException(
+               "ACME account directory `{$this->path}` could not be created."
+            );
+         }
       }
       // @phpstan-ignore identical.alwaysFalse (intentional post-mkdir containment recheck)
       if ($this->contain($file) === false || chmod($this->path, 0700) === false) {

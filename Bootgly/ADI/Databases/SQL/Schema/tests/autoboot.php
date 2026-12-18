@@ -30,5 +30,6 @@ return new Suite(
       '10.12-schema_mysql_inline_reference',
       '10.13-schema_mysql_datetime',
       '10.14-schema_mysql_datetime_live',
+      '10.15-schema_decimal_size',
    ]
 );

@@ -144,10 +144,17 @@ class Schedule
       // ? Overlap prevention: bail out when another holder owns the lock
       $Lock = null;
       if ($Job->locked) {
-         $Lock = new Lock($Job->id);
+         try {
+            $Lock = new Lock($Job->id);
 
-         if ($Lock->acquire() === false) {
-            $Emitter->check(Events::Skipped) && $Emitter->emit(Events::Skipped, $Job->id, 'overlap');
+            if ($Lock->acquire() === false) {
+               $Emitter->check(Events::Skipped) && $Emitter->emit(Events::Skipped, $Job->id, 'overlap');
+               return;
+            }
+         }
+         catch (Throwable $Throwable) {
+            $Lock?->release();
+            $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job->id, $Throwable);
             return;
          }
       }
@@ -167,9 +174,12 @@ class Schedule
          $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job->id, $Throwable);
       }
       finally {
-         $this->State->update($Job->id, $now);
-
-         $Lock?->release();
+         try {
+            $this->State->update($Job->id, $now);
+         }
+         finally {
+            $Lock?->release();
+         }
       }
    }
 }

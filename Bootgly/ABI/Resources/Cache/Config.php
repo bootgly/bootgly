@@ -12,14 +12,22 @@ namespace Bootgly\ABI\Resources\Cache;
 
 
 use const BOOTGLY_STORAGE_DIR;
+use const PHP_EOL;
+use const STDERR;
 use function array_diff;
 use function array_key_exists;
 use function array_keys;
 use function array_unique;
 use function array_values;
+use function chdir;
+use function chmod;
+use function clearstatcache;
+use function decoct;
 use function defined;
 use function dirname;
+use function error_log;
 use function function_exists;
+use function fwrite;
 use function getcwd;
 use function hash;
 use function implode;
@@ -51,6 +59,7 @@ use RuntimeException;
 use SensitiveParameter;
 
 use Bootgly\ABI\Clock;
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 
@@ -205,12 +214,18 @@ class Config
    /** Whether `path` is the located default rather than a given one. */
    public private(set) bool $located = false;
    /**
-    * The located cache directory of the booted storage root, per identity,
-    * with the private temporary directory it sits in (null: the storage tree)
-    * and the entry watched above it (null: none, see guard()).
-    * @var array<int,array{0:string,1:null|string,2:null|array{0:string,1:int,2:int,3:int}}>
+    * The located cache directory of the booted storage root, per identity (and
+    * active project), with the private temporary directory it sits in (null:
+    * the storage tree) and the entry watched above it (null: none, see guard()).
+    * @var array<int|string,array{0:string,1:null|string,2:null|array{0:string,1:int,2:int,3:int}}>
     */
    private static array $directories = [];
+   /**
+    * Storage roots for which a fallback-to-temporary warning has already been
+    * emitted in this process, keyed by `<euid>\0<root>`.
+    * @var array<string,true>
+    */
+   private static array $warned = [];
 
 
    /**
@@ -241,8 +256,9 @@ class Config
       }
 
       // !
+      $defaultPrefix = Context::qualify(self::DEFAULT_PREFIX);
       $driver = $config['driver'] ?? self::DEFAULT_DRIVER;
-      $prefix = $config['prefix'] ?? self::DEFAULT_PREFIX;
+      $prefix = $config['prefix'] ?? $defaultPrefix;
       $TTL = $config['TTL'] ?? self::DEFAULT_TTL;
       $classes = $config['classes'] ?? self::DEFAULT_CLASSES;
       $path = $config['path'] ?? null;
@@ -260,7 +276,7 @@ class Config
 
       // * Config
       $this->driver = is_scalar($driver) ? (string) $driver : self::DEFAULT_DRIVER;
-      $this->prefix = is_scalar($prefix) ? (string) $prefix : self::DEFAULT_PREFIX;
+      $this->prefix = is_scalar($prefix) ? (string) $prefix : $defaultPrefix;
       $this->TTL = is_scalar($TTL) ? (int) $TTL : self::DEFAULT_TTL;
       $this->classes = self::filter($classes);
       $this->located = is_scalar($path) === false;
@@ -322,23 +338,36 @@ class Config
     */
    public static function locate (null|string $storage = null): string
    {
+      $project = Context::$project;
+
       // ! No identity to tell apart (no posix, e.g. Windows): today's paths
       if (function_exists('posix_geteuid') === false) {
-         return $storage === null && defined('BOOTGLY_STORAGE_DIR') === false
-            ? sys_get_temp_dir() . '/bootgly-cache'
-            : rtrim($storage ?? BOOTGLY_STORAGE_DIR, '/') . '/cache';
+         if ($storage === null && defined('BOOTGLY_STORAGE_DIR') === false) {
+            $temporaryBase = sys_get_temp_dir();
+
+            return $project !== ''
+               ? "{$temporaryBase}/bootgly-cache/{$project}"
+               : "{$temporaryBase}/bootgly-cache";
+         }
+
+         $base = $storage !== null
+            ? rtrim($storage, '/')
+            : rtrim(Context::locate(), '/');
+
+         return "{$base}/cache";
       }
       $EUID = posix_geteuid();
 
-      // ? The booted storage root: located once per identity. A location in the
-      //   storage tree under directories only root or this user can change is
-      //   handed out as is (a consumer that finds it gone calls forget()); under
-      //   a sticky shared one (`/tmp/app/storage`) the entry just below it is
-      //   watched by inode — removed, anyone could recreate the name; a private
-      //   temporary one is proven again on every use, for the same reason
+      // ? The booted storage root: located once per identity (and active project).
+      //   A location in the storage tree under directories only root or this user
+      //   can change is handed out as is (a consumer that finds it gone calls
+      //   forget()); under a sticky shared one (`/tmp/app/storage`) the entry just
+      //   below it is watched by inode — removed, anyone could recreate the name;
+      //   a private temporary one is proven again on every use, for the same reason
       $booted = $storage === null;
-      if ($booted && isSet(self::$directories[$EUID])) {
-         [$located, $temporary, $guard] = self::$directories[$EUID];
+      $memo = $project === '' ? $EUID : "{$EUID}\0{$project}";
+      if ($booted && isSet(self::$directories[$memo])) {
+         [$located, $temporary, $guard] = self::$directories[$memo];
          $state = $guard === null ? null : @lstat($guard[0]);
          $kept = $temporary === null
             ? $guard === null || (
@@ -353,12 +382,13 @@ class Config
          if ($kept) {
             return $located;
          }
-         unset(self::$directories[$EUID]);
+         unset(self::$directories[$memo]);
       }
 
       // !
       $candidates = [];
       $root = '';
+      $reason = null;
       if ($booted === false || defined('BOOTGLY_STORAGE_DIR')) {
          $root = rtrim($storage ?? BOOTGLY_STORAGE_DIR, '/');
          // ! The filesystem root itself, and relative to the working directory
@@ -367,29 +397,45 @@ class Config
             $root = '/';
          }
          else if ($root[0] !== '/') {
-            $root = rtrim((string) getcwd(), '/') . "/{$root}";
+            $cwd = rtrim((string) getcwd(), '/');
+            $root = "{$cwd}/{$root}";
          }
          // ! The configured path is checked as written before it is resolved: a
          //   component someone else could replace would choose where it leads
-         $steady = self::steady($root, $EUID);
+         $steady = self::steady($root, $EUID, reason: $reason);
          $resolved = realpath($root);
          $root = $resolved === false ? $root : $resolved;
-         if ($steady) {
+
+         // @ Mounted project on the booted storage root: isolate under
+         //   `storage/projects/<scope>/` (created safely inside a trusted root)
+         if ($booted && $project !== '') {
+            $tree = rtrim($root, '/');
+            $root = "{$tree}/projects/{$project}";
+            if ($steady && self::prepare($tree, $project, $EUID, $reason)) {
+               $candidates[] = "{$root}/cache";
+               $candidates[] = "{$root}/cache-{$EUID}";
+            }
+         }
+         else if ($steady) {
             $tree = rtrim($root, '/');
             $candidates[] = "{$tree}/cache";
             $candidates[] = "{$tree}/cache-{$EUID}";
          }
       }
-      // ! The private fallback: one per user AND storage root — two apps of one
-      //   user never share a store, nor clear each other's. Resolved, since
-      //   the system temporary directory is a link on some hosts (macOS); and
-      //   `/tmp` itself after it (a root process that inherited a user's
-      //   private TMPDIR through `sudo -E` cannot trust that one)
-      $application = substr(hash('sha256', $root === '' ? 'unbooted' : $root), 0, 16);
+      // ! The private fallback: one per user AND storage root (and project) —
+      //   two apps or two projects of one user never share a store, nor clear
+      //   each other's. Resolved, since the system temporary directory is a link
+      //   on some hosts (macOS); and `/tmp` itself after it (a root process that
+      //   inherited a user's private TMPDIR through `sudo -E` cannot trust that one)
+      $hashInput = $root !== ''
+         ? $root
+         : ($project !== '' ? "unbooted\0{$project}" : 'unbooted');
+      $application = substr(hash('sha256', $hashInput), 0, 16);
       $temporaries = [];
       foreach ([sys_get_temp_dir(), '/tmp'] as $system) {
          $resolved = realpath($system);
-         $temporaries[] = rtrim($resolved === false ? $system : $resolved, '/') . "/bootgly-{$EUID}";
+         $base = rtrim($resolved === false ? $system : $resolved, '/');
+         $temporaries[] = "{$base}/bootgly-{$EUID}";
       }
       $temporaries = array_values(array_unique($temporaries));
 
@@ -415,11 +461,17 @@ class Config
             $tried = implode(', ', $temporaries);
             throw new RuntimeException("No cache directory this process (uid {$EUID}) can trust: neither the storage tree nor {$tried}.");
          }
+
+         if ($root !== '') {
+            $tree = rtrim($root, '/');
+            $reason ??= "neither {$tree}/cache nor {$tree}/cache-{$EUID} can be created or trusted by uid {$EUID}";
+            self::warn($EUID, $root, $located, $reason);
+         }
       }
 
       // :
       if ($booted) {
-         self::$directories[$EUID] = [$located, $temporary, $temporary === null ? self::guard($located) : null];
+         self::$directories[$memo] = [$located, $temporary, $temporary === null ? self::guard($located) : null];
       }
 
       return $located;
@@ -434,7 +486,158 @@ class Config
    public static function forget (): void
    {
       if (function_exists('posix_geteuid')) {
-         unset(self::$directories[posix_geteuid()]);
+         $EUID = posix_geteuid();
+         $project = Context::$project;
+         $memo = $project === '' ? $EUID : "{$EUID}\0{$project}";
+         unset(self::$directories[$memo]);
+      }
+   }
+
+   /**
+    * Ensure `projects/` and `projects/<project>/` exist and can be trusted
+    * inside an already-verified storage root.
+    *
+    * The shared `projects/` container is created traversable (`01775` when the
+    * storage root is sticky group-writable, `0755` otherwise — never `0700`).
+    * The project's own root (`projects/<project>/`) is created `0755` for root
+    * and `0700` for non-root inside an exclusively owned or sticky
+    * group-writable `projects/` container owned by root or this process.
+    */
+   private static function prepare (string $tree, string $project, int $EUID, null|string &$reason = null): bool
+   {
+      $rootState = @lstat('/');
+      $rootUID = is_array($rootState) ? (int) $rootState['uid'] : 0;
+      $projects = "{$tree}/projects";
+      $projectDir = "{$projects}/{$project}";
+
+      // @@
+      foreach ([$projects => true, $projectDir => false] as $directory => $container) {
+         $state = @lstat($directory);
+         if ($state === false) {
+            $parent = dirname($directory);
+            $parentState = @lstat($parent);
+            $parentMode = is_array($parentState) ? (int) $parentState['mode'] : 0;
+            $parentOwner = is_array($parentState) ? (int) $parentState['uid'] : -1;
+            $parentTrustedOwner = in_array($parentOwner, [0, $rootUID, $EUID], true);
+            $ownParent = $parentOwner === $EUID && ($parentMode & 0022) === 0;
+            $stickyGroupParent = $parentTrustedOwner
+               && ($parentMode & 0020) !== 0
+               && ($parentMode & 01000) !== 0
+               && ($parentMode & 0002) === 0;
+            if (
+               is_array($parentState) === false
+               || ($parentMode & 0170000) !== 0040000
+               || ($ownParent === false && $stickyGroupParent === false)
+            ) {
+               $reason = "directory {$directory} does not exist and parent {$parent} is not writable exclusively by uid {$EUID}";
+
+               return false;
+            }
+
+            if ($container) {
+               $dirMode = $stickyGroupParent ? 01775 : 0755;
+               $dirMask = $stickyGroupParent ? 0002 : 0022;
+            }
+            else {
+               $dirMode = $EUID === 0 ? 0755 : 0700;
+               $dirMask = $EUID === 0 ? 0022 : 0077;
+            }
+
+            $mask = umask($dirMask);
+            $created = false;
+            try {
+               $created = @mkdir($directory, $dirMode);
+            }
+            finally {
+               umask($mask);
+            }
+
+            // ! Linux mkdir(2) may strip the sticky bit; apply 01775 by inode via chdir
+            if ($container && $created && $stickyGroupParent) {
+               clearstatcache(true, $directory);
+               $createdState = @lstat($directory);
+               if (
+                  is_array($createdState)
+                  && ((int) $createdState['mode'] & 0170000) === 0040000
+                  && ((int) $createdState['mode'] & 01000) === 0
+                  && (int) $createdState['uid'] === $EUID
+               ) {
+                  $cwd = getcwd();
+                  if (@chdir($directory)) {
+                     try {
+                        clearstatcache(true);
+                        $here = @lstat('.');
+                        if (
+                           is_array($here)
+                           && $here['dev'] === $createdState['dev']
+                           && $here['ino'] === $createdState['ino']
+                           && (int) $here['uid'] === $EUID
+                        ) {
+                           @chmod('.', 01775);
+                        }
+                     }
+                     finally {
+                        if (is_string($cwd)) {
+                           @chdir($cwd);
+                        }
+                     }
+                  }
+               }
+            }
+
+            clearstatcache(true, $directory);
+            $state = @lstat($directory);
+         }
+
+         if (is_array($state) === false) {
+            $reason = "directory {$directory} could not be created or inspected";
+
+            return false;
+         }
+         $type = (int) $state['mode'] & 0170000;
+         if ($type !== 0040000) {
+            $kind = $type === 0120000 ? 'symbolic link' : 'non-directory';
+            $reason = "ancestor {$directory} is a {$kind}";
+
+            return false;
+         }
+         if (in_array((int) $state['uid'], [0, $rootUID, $EUID], true) === false) {
+            $reason = "ancestor {$directory} is owned by uid {$state['uid']} (expected root or uid {$EUID})";
+
+            return false;
+         }
+         if (((int) $state['mode'] & 0022) !== 0 && ((int) $state['mode'] & 01000) === 0) {
+            $mode = decoct((int) $state['mode'] & 07777);
+            $reason = "ancestor {$directory} is group/world-writable without the sticky bit (0{$mode})";
+
+            return false;
+         }
+      }
+
+      // :
+      return true;
+   }
+
+   /**
+    * Emit a once-per-root warning when locate() falls back from a rejected
+    * storage tree to a private temporary directory.
+    */
+   private static function warn (int $EUID, string $root, string $located, string $reason): void
+   {
+      $key = "{$EUID}\0{$root}";
+      if (isSet(self::$warned[$key])) {
+         return;
+      }
+      self::$warned[$key] = true;
+
+      $message = "Bootgly: Cache\\Config::locate() fell back to temporary directory `{$located}` "
+         . "because storage root `{$root}` cannot be trusted ({$reason}).";
+
+      if (defined('STDERR') === true) {
+         @fwrite(STDERR, $message . PHP_EOL);
+      }
+      else {
+         error_log($message);
       }
    }
 
@@ -483,10 +686,12 @@ class Config
     * @param int $EUID
     * @param int $hops How deep in link targets this walk is (refused past 40 nested links).
     */
-   private static function steady (string $path, int $EUID, int $hops = 0): bool
+   private static function steady (string $path, int $EUID, int $hops = 0, null|string &$reason = null): bool
    {
       // ?
       if ($hops > 40) {
+         $reason = "symbolic link depth exceeded at {$path}";
+
          return false;
       }
 
@@ -500,25 +705,37 @@ class Config
       $component = $component === '' ? '/' : $component;
       while (true) {
          $state = @lstat($component);
-         $type = is_array($state) ? (int) $state['mode'] & 0170000 : 0;
-         if (
-            is_array($state) === false
-            || in_array((int) $state['uid'], [0, $rootUID, $EUID], true) === false
-            || ($type === 0040000 && ((int) $state['mode'] & 0022) !== 0 && ((int) $state['mode'] & 01000) === 0)
-         ) {
+         if (is_array($state) === false) {
+            $reason = "component {$component} does not exist or cannot be inspected";
+
+            return false;
+         }
+         $type = (int) $state['mode'] & 0170000;
+         if (in_array((int) $state['uid'], [0, $rootUID, $EUID], true) === false) {
+            $reason = "ancestor {$component} is owned by uid {$state['uid']} (expected root or uid {$EUID})";
+
+            return false;
+         }
+         if ($type === 0040000 && ((int) $state['mode'] & 0022) !== 0 && ((int) $state['mode'] & 01000) === 0) {
+            $mode = decoct((int) $state['mode'] & 07777);
+            $reason = "ancestor {$component} is group/world-writable without the sticky bit (0{$mode})";
+
             return false;
          }
          // ? A link: where it leads is held to the same rule
          if ($type === 0120000) {
             $target = readlink($component);
             if ($target === false) {
+               $reason = "symbolic link {$component} cannot be read";
+
                return false;
             }
             // ! A relative target from the link's parent as resolved — the walk
             //   below checks that parent as written, so nothing is walked twice
             $parent = realpath(dirname($component));
-            $target = $target[0] === '/' ? $target : ($parent === false ? dirname($component) : rtrim($parent, '/')) . "/{$target}";
-            if (self::steady($target, $EUID, $hops + 1) === false) {
+            $parentBase = $parent === false ? dirname($component) : rtrim($parent, '/');
+            $target = $target[0] === '/' ? $target : "{$parentBase}/{$target}";
+            if (self::steady($target, $EUID, $hops + 1, $reason) === false) {
                return false;
             }
          }

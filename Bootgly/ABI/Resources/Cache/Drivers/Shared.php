@@ -16,10 +16,8 @@ use const FILE_SKIP_EMPTY_LINES;
 use function array_key_exists;
 use function array_key_first;
 use function array_keys;
-use function constant;
 use function count;
 use function crc32;
-use function defined;
 use function extension_loaded;
 use function file;
 use function function_exists;
@@ -49,6 +47,7 @@ use SysvSemaphore;
 use SysvSharedMemory;
 use Throwable;
 
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Resources\Cache\Atomic;
 use Bootgly\ABI\Resources\Cache\Driver;
 
@@ -594,6 +593,19 @@ class Shared extends Driver implements Atomic
    }
 
    /**
+    * Eagerly attach and verify the shared-memory segment and semaphore.
+    *
+    * Lets startup preflights surface missing extensions, SysV permission or
+    * ownership mismatches, and attach failures before serving live traffic.
+    *
+    * @throws RuntimeException When extensions are missing or SysV attach/guard fails.
+    */
+   public function probe (): void
+   {
+      $this->attach();
+   }
+
+   /**
     * Remove the shared-memory segment and semaphore from the host.
     *
     * Frees the OS resources for the whole host (not just this worker); a later
@@ -1086,13 +1098,15 @@ class Shared extends Driver implements Atomic
       return $count;
    }
 
-   /** Derive a stable per-application key when no explicit segment is configured. */
+   /** Derive a stable per-project, per-identity key when no explicit segment is configured. */
    private function derive (): int
    {
-      $scope = defined('BOOTGLY_WORKING_DIR')
-         ? (string) constant('BOOTGLY_WORKING_DIR')
-         : $this->Config->path;
-      $key = crc32("bootgly.shared\0{$scope}\0" . __FILE__)
+      $scope = Context::identify();
+      if ($scope === '' && $this->Config->located === false) {
+         $scope = $this->Config->path;
+      }
+      $EUID = function_exists('posix_geteuid') ? posix_geteuid() : 0;
+      $key = crc32("bootgly.shared\0{$scope}\0{$EUID}\0" . __FILE__)
          & 0x7fffffff;
 
       return $key > 0 ? $key : 1;

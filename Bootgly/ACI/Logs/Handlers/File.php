@@ -68,6 +68,7 @@ use function unlink;
 use function usleep;
 use Throwable;
 
+use Bootgly\ABI\Context;
 use Bootgly\ACI\Logs\Data\Levels;
 use Bootgly\ACI\Logs\Data\Record;
 use Bootgly\ACI\Logs\Formatter;
@@ -165,6 +166,9 @@ class File extends Handler
       $directory = dirname($path);
       if (@is_dir($directory) === false) {
          if ($this->trust($path, $directory) === false) {
+            return false;
+         }
+         if (Context::prepare($directory) === false) {
             return false;
          }
          // ! A privileged writer creates a directory its own walk accepts —

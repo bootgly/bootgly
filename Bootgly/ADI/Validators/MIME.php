@@ -11,7 +11,6 @@
 namespace Bootgly\ADI\Validators;
 
 
-use const BOOTGLY_UPLOADS_DIR;
 use function array_map;
 use function dirname;
 use function function_exists;
@@ -28,6 +27,7 @@ use function substr;
 use function trim;
 use RuntimeException;
 
+use Bootgly\ABI\Context;
 use Bootgly\ABI\IO\FS\File;
 use Bootgly\ADI\Validation\Condition;
 
@@ -37,10 +37,11 @@ use Bootgly\ADI\Validation\Condition;
  *
  * The type is sniffed from the bytes the server received (libmagic, through
  * the `fileinfo` extension) — the record's `type` is the client's declared
- * hint and is never read. Only a regular file directly inside
- * `BOOTGLY_UPLOADS_DIR`, where the HTTP server streams multipart uploads, is
- * inspected: a record whose `tmp_name` points anywhere else fails, so a
- * hand-built record cannot turn the rule into a probe of the filesystem.
+ * hint and is never read. Only a regular file directly inside the active
+ * uploads directory (`Context::upload()`), where the HTTP server streams
+ * multipart uploads, is inspected: a record whose `tmp_name` points anywhere
+ * else fails, so a hand-built record cannot turn the rule into a probe of
+ * the filesystem.
  *
  * A sniff names the format the bytes start with; it does not prove the file
  * is harmless. A polyglot (`GIF89a<?php …`) sniffs as its image type, and an
@@ -103,7 +104,7 @@ class MIME extends Condition
       // ? Only a regular file the server wrote — checked before `realpath()`
       //   (and after the NUL guard above, since `is_link()`/`is_file()` throw
       //   `ValueError` on NUL bytes on PHP 8.6+)
-      $directory = realpath(BOOTGLY_UPLOADS_DIR);
+      $directory = realpath(Context::upload());
       if ($directory === false || is_link($path) || is_file($path) === false) {
          return false;
       }

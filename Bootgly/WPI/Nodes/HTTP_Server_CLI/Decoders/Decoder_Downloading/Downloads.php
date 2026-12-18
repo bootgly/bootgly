@@ -11,7 +11,6 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Downloading;
 
 
-use const BOOTGLY_UPLOADS_DIR;
 use const LOCK_EX;
 use const LOCK_SH;
 use const LOCK_UN;
@@ -55,10 +54,12 @@ use function unlink;
 use function unpack;
 use Throwable;
 
+use Bootgly\ABI\Context;
+
 
 /**
  * Cross-worker aggregate counter of bytes currently held in the
- *   download temp directory (`BOOTGLY_UPLOADS_DIR`).
+ *   active download temp directory (`Context::upload()`).
  *   Closes the per-file × N-workers blowup that lets a coordinated
  *   client fill the disk while every individual download still
  *   respects `$maxFileSize`.
@@ -749,10 +750,10 @@ final class Downloads
     */
    public static function sweep (int $minAge = 0): void
    {
-      $dir = BOOTGLY_UPLOADS_DIR;
+      $dir = Context::upload();
 
       // ?:
-      if (! is_dir($dir)) {
+      if ($dir === '' || ! is_dir($dir)) {
          return;
       }
 
@@ -789,10 +790,10 @@ final class Downloads
     */
    private static function measure (): int
    {
-      $dir = BOOTGLY_UPLOADS_DIR;
+      $dir = Context::upload();
 
       // ?:
-      if (! is_dir($dir)) {
+      if ($dir === '' || ! is_dir($dir)) {
          return 0;
       }
 

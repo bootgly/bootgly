@@ -61,5 +61,7 @@ return new Suite(
       // # 1.5.0: RFC 9457 problem+json refusals and Fallback on CORS and RateLimit
       '1.4-cors_problem_refusal',
       '2.8-rate_limit_problem_refusal',
+      // # 1.5.0: RateLimit isolates per-project segments/prefixes and fails fast on SysV errors
+      '2.9-rate_limit_project_isolation_and_preflight',
    ]
 );

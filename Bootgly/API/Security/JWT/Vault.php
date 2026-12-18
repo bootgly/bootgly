@@ -11,7 +11,6 @@
 namespace Bootgly\API\Security\JWT;
 
 
-use const BOOTGLY_STORAGE_DIR;
 use const DIRECTORY_SEPARATOR;
 use const JSON_BIGINT_AS_STRING;
 use const JSON_THROW_ON_ERROR;
@@ -49,6 +48,7 @@ use JsonException;
 use RuntimeException;
 use SensitiveParameter;
 
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\Resources\Cache as Storage;
@@ -108,9 +108,10 @@ class Vault implements Cache
     * Create a JWT cache on a storage backend.
     *
     * @param null|string|Storage $storage Directory for the default file
-    * backend, or a prepared Cache facade whose driver implements the atomic
-    * create/swap/evict contract.
-    * @param string $prefix Storage key prefix.
+    * backend (defaults to `Context::locate('security/jwt')`), or a prepared
+    * Cache facade whose driver implements the atomic create/swap/evict contract.
+    * @param string $prefix Storage key prefix (the default `'jwt_'` is
+    * qualified with the active project via `Context::qualify()` when mounted).
     * @param null|string $secret Shared HMAC secret (>= 32 bytes); null derives
     * a per-host secret file — allowed only for the host-local `file`,
     * `memory` and `shared` drivers. A sensitive parameter: exception traces
@@ -142,9 +143,11 @@ class Vault implements Cache
       $this->path = $this->prepare(
          is_string($storage)
             ? $storage
-            : BOOTGLY_STORAGE_DIR . 'security/jwt'
+            : Context::locate('security/jwt')
       );
-      $this->prefix = $prefix;
+      $this->prefix = $prefix === 'jwt_'
+         ? Context::qualify($prefix)
+         : $prefix;
       $this->Storage = $storage instanceof Storage
          ? $storage
          : new Storage([
@@ -166,7 +169,7 @@ class Vault implements Cache
          && $Driver instanceof Shared === false
       ) {
          throw new InvalidArgumentException(
-            "JWT cache secret is required for a storage backend other hosts can reach; pass the contents of {$this->path}{$prefix}.secret to keep existing records."
+            "JWT cache secret is required for a storage backend other hosts can reach; pass the contents of {$this->path}{$this->prefix}.secret to keep existing records."
          );
       }
 
@@ -508,8 +511,12 @@ class Vault implements Cache
          $path .= DIRECTORY_SEPARATOR;
       }
 
+      if (Context::prepare($path) === false) {
+         throw new RuntimeException('JWT cache path could not be prepared safely.');
+      }
+
       if (is_dir($path) === false) {
-         mkdir($path, 0700, true);
+         @mkdir($path, 0700, true);
       }
 
       if (is_dir($path) === false || is_writable($path) === false) {

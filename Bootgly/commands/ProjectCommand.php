@@ -58,6 +58,7 @@ use function function_exists;
 use function fwrite;
 use function getenv;
 use function glob;
+use function hash;
 use function implode;
 use function in_array;
 use function intdiv;
@@ -81,6 +82,8 @@ use function posix_getpid;
 use function posix_getuid;
 use function posix_kill;
 use function posix_strerror;
+use function preg_match;
+use function preg_quote;
 use function preg_replace;
 use function putenv;
 use function random_bytes;
@@ -96,14 +99,17 @@ use function str_replace;
 use function str_starts_with;
 use function strlen;
 use function substr;
+use function sys_get_temp_dir;
 use function time;
 use function trim;
+use function umask;
 use function unlink;
 use function usleep;
 use InvalidArgumentException;
 use Throwable;
 
 use const Bootgly\CLI;
+use Bootgly\ABI\Context;
 use Bootgly\ACI\Logs\Data\Record;
 use Bootgly\ACI\Process;
 use Bootgly\ACI\Process\Inits;
@@ -220,6 +226,14 @@ class ProjectCommand extends Command
             '<action>' => 'run (minute-aligned worker loop) or list'
          ]
       ],
+      'queue' => [
+         'description' => 'Run a project\'s queue workers',
+         'arguments'   => [
+            '<name>'   => 'Project name',
+            '<action>' => 'run or list',
+            '[queue]'  => 'Queue name for run (default: default)'
+         ]
+      ],
       'startup' => [
          'description' => 'Install the OS service that boots the project at startup (systemd)',
          'arguments'   => [
@@ -247,6 +261,11 @@ class ProjectCommand extends Command
       'Preview the run without executing SQL (seed)' => ['--dry-run'],
       'Keep following new records — unrelated to `start -f` (logs)' => ['-f', '--follow'],
       'Log filters and output shape (logs)' => ['--instance=<id>', '--channel=<channel>', '--level=<level>', '--since=<time>', '--json'],
+      'Number of supervised worker processes — default: 1 (queue)' => ['--workers=N'],
+      'Memory ceiling per worker before clean recycle, e.g. 128M, 512MB, 1G (queue)' => ['--memory=SIZE'],
+      'Stop cleanly once the queue has no due job (queue)' => ['--stop-when-empty'],
+      'Graceful drain timeout in seconds before SIGKILL — default: 30 (queue)' => ['--drain=SECONDS'],
+      'Idle poll interval in seconds — default: 0.1 (queue)' => ['--sleep=SECONDS'],
       'Account the OS service runs as — the current one by default (startup)' => ['--user=<name>'],
       'Enable and start the OS service right away (startup)' => ['--now'],
    ];
@@ -312,6 +331,10 @@ class ProjectCommand extends Command
             $options
          ),
          'schedule' => $this->schedule(
+            array_slice($arguments, 1),
+            $options
+         ),
+         'queue' => $this->queue(
             array_slice($arguments, 1),
             $options
          ),
@@ -773,7 +796,7 @@ class ProjectCommand extends Command
       //   port-qualified State inside the server; TUI apps adopt this entry (Input).
       $interfaces = Projects::read()[$projectName]['interfaces'] ?? [];
       if ($interfaces === ['CLI']) {
-         $this->enroll($projectName);
+         $this->enroll($projectName, role: 'cli');
       }
 
       $Project->boot($bootArguments, $options);
@@ -786,16 +809,20 @@ class ProjectCommand extends Command
     * tombstoning it on exit — the identity `show`/`stop`/`logs` address — and
     * stamp that PID as the instance of every record this process writes.
     */
-   private function enroll (string $projectName): void
+   private function enroll (string $projectName, string $role = 'cli'): void
    {
       try {
+         $encoded = Projects::encode($projectName);
+         Context::bind($encoded);
+
          $ownerPID = posix_getpid();
-         $State = new State(Projects::encode($projectName), (string) $ownerPID);
+         $State = new State($encoded, (string) $ownerPID);
          if ($State->lock(LOCK_EX | LOCK_NB) === true) {
             $State->save([
                'master'  => $ownerPID,
                'workers' => [$ownerPID],
                'type'    => 'CLI',
+               'role'    => $role,
                'started' => time(),
                'project' => $projectName
             ]);
@@ -1205,6 +1232,11 @@ class ProjectCommand extends Command
 
       $reloaded = 0;
       foreach ($instances as $instance => $PIDs) {
+         // ? Only WPI servers and schedule workers trap SIGUSR2 for live reload;
+         //   queue supervisors and plain CLI/TUI processes must never receive it
+         if ($PIDs['type'] === 'CLI' && ($PIDs['role'] ?? '') !== 'schedule') {
+            continue;
+         }
          if (
             $this->authenticate($projectName, $instance, $PIDs['master']) === false
             || posix_kill($PIDs['master'], SIGUSR2) === false
@@ -1742,11 +1774,67 @@ class ProjectCommand extends Command
       // @ The worker is a long-lived console process: give it the registry
       //   identity `show`/`stop`/`logs` address (PID-qualified, like `start`)
       if ($action === 'run') {
-         $this->enroll($projectName);
+         $this->enroll($projectName, role: 'schedule');
       }
 
       // : One implementation — the kit `schedule` command, project-mounted
       return CLI->Commands->find('schedule')?->run([$action], $options) ?? false;
+   }
+
+   /**
+    * Run or list a project's queue workers — the project-scoped face of
+    * `bootgly queue`.
+    *
+    * Mounts the project environment (`BOOTGLY_PROJECT`, `ABI\Context`,
+    * configs, catalogs, autoload) WITHOUT running its boot entry, so
+    * `QueueCommand` resolves `<project>/queues.php` and project-isolated
+    * queue storage — a WPI project's server never starts.
+    *
+    * @param array<string> $arguments
+    * @param array<string, bool|int|string> $options
+    *
+    * @return bool
+    */
+   public function queue (array $arguments, array $options): bool
+   {
+      // ? Refuse flags this subcommand/action does not implement before mounting
+      $action = $arguments[1] ?? null;
+      $allowed = $action === 'list'
+         ? []
+         : ['workers', 'memory', 'stop-when-empty', 'drain', 'sleep'];
+      if ($this->admit($allowed, $options) === false) {
+         return false;
+      }
+
+      // ? Require project name and action
+      $projectName = $arguments[0] ?? null;
+      if (
+         $projectName === null || $projectName === ''
+         || ($action !== 'run' && $action !== 'list')
+      ) {
+         return $this->help(['queue']);
+      }
+
+      // @ Mount the project environment (no boot entry — no server)
+      $Project = $this->open($projectName);
+      if ($Project === null) {
+         return false;
+      }
+      $Project->mount();
+
+      // @ The worker supervisor is a long-lived console process: give it the
+      //   registry identity `show`/`stop`/`logs` address (PID-qualified, like `schedule`)
+      if ($action === 'run') {
+         $this->enroll($projectName, role: 'queue');
+      }
+
+      $queueArguments = [$action];
+      if ($action === 'run' && isSet($arguments[2]) && $arguments[2] !== '') {
+         $queueArguments[] = $arguments[2];
+      }
+
+      // : One implementation — the kit `queue` command, project-mounted
+      return CLI->Commands->find('queue')?->run($queueArguments, $options) ?? false;
    }
 
    /**
@@ -1758,10 +1846,11 @@ class ProjectCommand extends Command
     * The unit runs `project <Name> start -f` — foreground, so `Type=simple`
     * holds the process and the journal keeps its output — as `--user` (the
     * current account by default) from this kit, restarted on failure; a
-    * project carrying a `schedule.php` gets a second unit for its worker.
-    * Root installs under /etc/systemd/system and, with `--now`, enables and
-    * starts right away. Anyone else gets the units staged under
-    * storage/systemd/ and the exact commands that install them.
+    * project carrying `schedule.php` or `queues.php` gets dedicated worker
+    * units too. Root installs under /etc/systemd/system and, with `--now`,
+    * enables and starts right away. Anyone else gets the units staged under
+    * `storage/projects/<scope>/systemd/` and the exact commands that install
+    * them.
     *
     * @param array<string> $arguments
     * @param array<string, bool|int|string> $options
@@ -1835,12 +1924,12 @@ class ProjectCommand extends Command
          return false;
       }
 
-      // ! Units — the server, and the schedule worker when the project has one
+      // ! Units — the server, schedule worker, and queue worker when present
       $Services = $this->compose($projectName, $projectDir, $user);
       if ($Services === []) {
          $Alert = new Alert($Output);
          $Alert->Type::Failure->set();
-         $Alert->message = "Nothing to boot at startup: @#cyan:{$projectName}@; is a console project without a schedule.php.";
+         $Alert->message = "Nothing to boot at startup: @#cyan:{$projectName}@; is a console project without a schedule.php or queues.php.";
          $Alert->render();
 
          return false;
@@ -1848,9 +1937,11 @@ class ProjectCommand extends Command
       $units = implode(' ', array_map(static fn (Service $Service): string => $Service->unit, $Services));
       if ($user === 'root') {
          foreach ($Services as $Service) {
-            $Output->render($Service->reload !== ''
-               ? '@#yellow:Note:@; the server runs as @#cyan:root@; — it demotes itself to the @#cyan:user@;/@#cyan:group@; of its own configure().@.;'
-               : '@#yellow:Warning:@; the schedule worker runs as @#cyan:root@; and never demotes — pass @#cyan:--user=<name>@;.@.;');
+            $Output->render(match (true) {
+               str_ends_with($Service->name, '.schedule') => '@#yellow:Warning:@; the schedule worker runs as @#cyan:root@; and never demotes — pass @#cyan:--user=<name>@;.@.;',
+               str_ends_with($Service->name, '.queue') => '@#yellow:Warning:@; the queue worker runs as @#cyan:root@; and never demotes — pass @#cyan:--user=<name>@;.@.;',
+               default => '@#yellow:Note:@; the server runs as @#cyan:root@; — it demotes itself to the @#cyan:user@;/@#cyan:group@; of its own configure().@.;',
+            });
          }
       }
 
@@ -1900,41 +1991,194 @@ class ProjectCommand extends Command
 
       // ! What is already running — a rewritten unit reaches it only through a
       //   restart, and an instance started by hand holds the port and the state
-      //   record the unit would claim (per unit: a server state against the
-      //   server unit, a console state against the worker unit)
+      //   record the unit would claim (per unit and role: WPI against the server
+      //   unit, schedule against `.schedule`, queue against `.queue`)
       $now = isSet($options['now']);
       $running = [];
-      $conflicts = [];
-      $instances = States::scan(Projects::encode($projectName));
       foreach ($Services as $Service) {
          $running[$Service->unit] = $Service->installed && $Service->inspect()['active'] === 'active';
-         $kind = $Service->reload !== '' ? 'WPI' : 'CLI';
+      }
+      $activeUnits = array_keys(array_filter($running));
+      $conflicts = [];
+      $instances = $this->scan($projectName);
+      foreach ($Services as $Service) {
+         if ($running[$Service->unit] === true) {
+            continue;
+         }
+         $expectedRole = match (true) {
+            str_ends_with($Service->name, '.schedule') => 'schedule',
+            str_ends_with($Service->name, '.queue') => 'queue',
+            default => null,
+         };
          foreach ($instances as $qualifier => $data) {
-            if ($running[$Service->unit] === false && $data['type'] === $kind) {
+            if ($expectedRole === null) {
+               if ($data['type'] === 'WPI') {
+                  $conflicts[$Service->unit] = (string) $qualifier;
+               }
+               continue;
+            }
+            if ($data['type'] !== 'CLI') {
+               continue;
+            }
+            $role = $data['role'] ?? '';
+            if ($role === $expectedRole) {
                $conflicts[$Service->unit] = (string) $qualifier;
+               continue;
+            }
+            // ? Legacy pre-role CLI state can only conflict with `.schedule`,
+            //   and never when another active unit of this project owns its PID
+            if ($expectedRole === 'schedule' && $role === '') {
+               $cgroup = (string) @file_get_contents("/proc/{$data['master']}/cgroup");
+               $ownedElsewhere = false;
+               foreach ($activeUnits as $activeUnit) {
+                  if (preg_match('#/' . preg_quote($activeUnit, '#') . '(?:/|\R|$)#', $cgroup) === 1) {
+                     $ownedElsewhere = true;
+                     break;
+                  }
+               }
+               if ($ownedElsewhere === false) {
+                  $conflicts[$Service->unit] = (string) $qualifier;
+               }
             }
          }
       }
 
       // ? Anyone but root gets the units staged and the commands that install them
       if (posix_geteuid() !== 0) {
-         // ! The staging directory is this account's alone: root will copy out
-         //   of it, so a link, a foreign owner or a mode others can write is
-         //   refused, never followed — the storage directory itself included
-         $staging = BOOTGLY_STORAGE_DIR . 'systemd/';
+         // ! The staging directory is scoped per project and belongs to this account
+         //   alone: root will copy out of it, so a link on any ancestor, a foreign
+         //   owner, or a mode others can enter/write is refused, never followed.
+         //   Scoping under `projects/<scope>/systemd/` lets distinct non-root users
+         //   in the same kit stage their own projects without fighting over one dir;
+         //   when an ancestor above the project dir is untrusted (e.g. non-sticky
+         //   group-writable `/var/www` or foreign-owned `storage/`), fall back to a
+         //   verified 0700 directory under root-owned sticky `sys_get_temp_dir()`.
+         $EUID = posix_geteuid();
+         $encoded = Projects::encode($projectName);
          $storage = rtrim(BOOTGLY_STORAGE_DIR, '/');
-         if (is_link($storage) === false && is_dir($staging) === false && is_link(rtrim($staging, '/')) === false) {
-            @mkdir($staging, 0700, true);
+         $projects = "{$storage}/projects";
+         $projectStorage = "{$projects}/{$encoded}";
+         $stagingDir = "{$projectStorage}/systemd";
+         $staging = "{$stagingDir}/";
+
+         // ? Explicit symlinks along the project staging path are refused outright
+         $explicitLink = is_link($storage) === true
+            || is_link($projects) === true
+            || is_link($projectStorage) === true
+            || is_link($stagingDir) === true;
+
+         // ? An existing leaf directory with unsafe ownership/mode is refused outright
+         $existingLeaf = $explicitLink === false ? @lstat($stagingDir) : false;
+         $unsafeLeaf = is_array($existingLeaf) === true
+            && (
+               ((int) $existingLeaf['mode'] & 0170000) !== 0040000
+               || (int) $existingLeaf['uid'] !== $EUID
+               || ((int) $existingLeaf['mode'] & 0077) !== 0
+            );
+
+         $ready = false;
+         if ($explicitLink === false && $unsafeLeaf === false) {
+            if (is_dir($storage) === false && $this->trust($storage) === true) {
+               @mkdir($storage, 0755, true);
+            }
+            if (
+               is_dir($storage) === true
+               && $this->trust("{$storage}/_") === true
+               && Context::prepare($stagingDir) === true
+               && $this->trust($stagingDir) === true
+            ) {
+               if (@lstat($stagingDir) === false) {
+                  $previousMask = umask(0077);
+                  try {
+                     @mkdir($stagingDir, 0700);
+                  }
+                  finally {
+                     umask($previousMask);
+                  }
+               }
+               clearstatcache(true, $stagingDir);
+               $stat = @lstat($stagingDir);
+               $ready = is_array($stat) === true
+                  && ((int) $stat['mode'] & 0170000) === 0040000
+                  && (int) $stat['uid'] === $EUID
+                  && ((int) $stat['mode'] & 0077) === 0
+                  && $this->trust($stagingDir) === true;
+            }
+
+            // ? Primary path failed due to untrusted/unwritable ancestors: fall back
+            //   to a verified 0700 directory under root-owned sticky sys_get_temp_dir() or /tmp
+            if ($ready === false) {
+               $rootState = @lstat('/');
+               $rootUID = is_array($rootState) ? (int) $rootState['uid'] : 0;
+               $digest = substr(hash('sha256', BOOTGLY_STORAGE_DIR . "\0" . $encoded), 0, 16);
+               $tempCandidates = [];
+               foreach ([sys_get_temp_dir(), '/tmp'] as $candidate) {
+                  $normalized = rtrim($candidate, '/');
+                  if ($normalized === '') {
+                     $normalized = '/';
+                  }
+                  if (in_array($normalized, $tempCandidates, true) === false) {
+                     $tempCandidates[] = $normalized;
+                  }
+               }
+
+               foreach ($tempCandidates as $tempRoot) {
+                  $tempRootState = is_link($tempRoot) === false ? @lstat($tempRoot) : false;
+                  $tempMode = is_array($tempRootState) ? (int) $tempRootState['mode'] : 0;
+                  $tempOwner = is_array($tempRootState) ? (int) $tempRootState['uid'] : -1;
+                  $tempOwn = $tempOwner === $EUID && ($tempMode & 0022) === 0;
+                  $tempShared = in_array($tempOwner, [0, $rootUID], true) === true && ($tempMode & 01000) !== 0;
+                  $tempTrusted = is_array($tempRootState) === true
+                     && ($tempMode & 0170000) === 0040000
+                     && ($tempOwn === true || $tempShared === true)
+                     && $this->trust("{$tempRoot}/_") === true;
+
+                  if ($tempTrusted === false) {
+                     continue;
+                  }
+
+                  $userTemp = "{$tempRoot}/bootgly-{$EUID}";
+                  $fallbackDir = "{$userTemp}/systemd-{$digest}";
+
+                  $previousMask = umask(0077);
+                  try {
+                     if (is_link($userTemp) === false && @lstat($userTemp) === false) {
+                        @mkdir($userTemp, 0700);
+                     }
+                     clearstatcache(true, $userTemp);
+                     $userTempState = is_link($userTemp) === false ? @lstat($userTemp) : false;
+                     $userTempOk = is_array($userTempState) === true
+                        && ((int) $userTempState['mode'] & 0170000) === 0040000
+                        && (int) $userTempState['uid'] === $EUID
+                        && ((int) $userTempState['mode'] & 0077) === 0;
+
+                     if ($userTempOk === true && is_link($fallbackDir) === false && @lstat($fallbackDir) === false) {
+                        @mkdir($fallbackDir, 0700);
+                     }
+                  }
+                  finally {
+                     umask($previousMask);
+                  }
+
+                  clearstatcache(true, $fallbackDir);
+                  $fallbackState = is_link($fallbackDir) === false ? @lstat($fallbackDir) : false;
+                  if (
+                     is_array($fallbackState) === true
+                     && ((int) $fallbackState['mode'] & 0170000) === 0040000
+                     && (int) $fallbackState['uid'] === $EUID
+                     && ((int) $fallbackState['mode'] & 0077) === 0
+                     && $this->trust($fallbackDir) === true
+                  ) {
+                     $stagingDir = $fallbackDir;
+                     $staging = "{$fallbackDir}/";
+                     $ready = true;
+                     break;
+                  }
+               }
+            }
          }
-         $stat = @lstat(rtrim($staging, '/'));
-         if (
-            is_link($storage) === true
-            || is_link(rtrim($staging, '/')) === true
-            || $stat === false
-            || ($stat['mode'] & 0170000) !== 0040000
-            || $stat['uid'] !== posix_geteuid()
-            || ($stat['mode'] & 0077) !== 0
-         ) {
+
+         if ($ready === false) {
             $Alert = new Alert($Output);
             $Alert->Type::Failure->set();
             $Alert->message = "Refusing to stage into @#cyan:{$staging}@;.";
@@ -1945,20 +2189,26 @@ class ProjectCommand extends Command
          }
 
          $files = [];
-         foreach ($Services as $Service) {
-            $file = $staging . $Service->unit;
-            if (is_link($file) === true || @file_put_contents($file, $Service->render()) === false) {
-               $Alert = new Alert($Output);
-               $Alert->Type::Failure->set();
-               $Alert->message = "Could not write @#cyan:{$file}@;.";
-               $Alert->render();
+         $previousMask = umask(0077);
+         try {
+            foreach ($Services as $Service) {
+               $file = $staging . $Service->unit;
+               if (is_link($file) === true || @file_put_contents($file, $Service->render()) === false) {
+                  $Alert = new Alert($Output);
+                  $Alert->Type::Failure->set();
+                  $Alert->message = "Could not write @#cyan:{$file}@;.";
+                  $Alert->render();
 
-               return false;
+                  return false;
+               }
+               // ! The staged unit is the caller's alone until root installs it
+               @chmod($file, 0600);
+               $files[] = escapeshellarg($file);
+               $Output->render("@#green:Generated@; @#cyan:{$file}@;@.;");
             }
-            // ! The staged unit is the caller's alone until root installs it
-            @chmod($file, 0600);
-            $files[] = escapeshellarg($file);
-            $Output->render("@#green:Generated@; @#cyan:{$file}@;@.;");
+         }
+         finally {
+            umask($previousMask);
          }
 
          $Output->render('@#yellow:Warning:@; installing under @#cyan:/etc/systemd/system@; needs root — the units were staged instead.@.;');
@@ -2257,6 +2507,51 @@ class ProjectCommand extends Command
 
    // @ Helpers
    /**
+    * Verify that every ancestor of `$directory` up to `/` is a plain directory
+    * (never a symlink) owned by root (uid 0 or the owner of `/`) or the
+    * effective user, and is never group- or world-writable without the sticky
+    * bit.
+    *
+    * @phpstan-impure Filesystem ownership, permissions and symlinks can change between checks.
+    */
+   private function trust (string $directory): bool
+   {
+      if (str_starts_with($directory, '/') === false) {
+         return false;
+      }
+
+      $EUID = posix_geteuid();
+      $rootState = @lstat('/');
+      $rootUID = is_array($rootState) ? (int) $rootState['uid'] : 0;
+
+      // @@ Walk every ancestor up to `/`
+      $ancestor = dirname($directory);
+      while (true) {
+         if (is_link($ancestor) === true) {
+            return false;
+         }
+         $state = @lstat($ancestor);
+         if (
+            is_array($state) === false
+            || ((int) $state['mode'] & 0170000) !== 0040000
+            || in_array((int) $state['uid'], [0, $rootUID, $EUID], true) === false
+            || (((int) $state['mode'] & 0022) !== 0 && ((int) $state['mode'] & 01000) === 0)
+         ) {
+            return false;
+         }
+
+         $parent = dirname($ancestor);
+         if ($parent === $ancestor) {
+            break;
+         }
+         $ancestor = $parent;
+      }
+
+      // :
+      return true;
+   }
+
+   /**
     * Confirm this machine is booted by systemd — the only init `startup`
     * manages. Anything else is named, with the command a hand-written service
     * must run, so no platform is refused in silence.
@@ -2346,14 +2641,15 @@ class ProjectCommand extends Command
    }
 
    /**
-    * Compose the units one project needs: its server (a WPI project) and its
-    * schedule worker (a project carrying `schedule.php`) — or both candidates
-    * regardless, with `$every`, to find what an earlier install left.
+    * Compose the units one project needs: its server (a WPI project), its
+    * schedule worker (a project carrying `schedule.php`), and its queue worker
+    * (a project carrying `queues.php`) — or all three candidates regardless,
+    * with `$every`, to find what an earlier install left.
     *
     * @param string $projectName Canonical project path.
     * @param string $projectDir Resolved project directory, with a trailing separator.
     * @param string $user Account the units run as.
-    * @param bool $every Both candidates, whatever the project carries today.
+    * @param bool $every All candidate units, whatever the project carries today.
     *
     * @return array<Service>
     */
@@ -2361,10 +2657,18 @@ class ProjectCommand extends Command
    {
       $launcher = BOOTGLY_WORKING_DIR . 'bootgly';
       $directory = rtrim(BOOTGLY_WORKING_DIR, '/');
-      // ! A project with a database starts after the usual servers, when they exist
-      $after = is_dir("{$projectDir}configs/database") === true
-         ? ['postgresql.service', 'mysql.service', 'mysqld.service', 'mariadb.service']
-         : [];
+      // ! A project with a database or Redis/Valkey backend starts after the usual services, when they exist
+      $after = [];
+      if (is_dir("{$projectDir}configs/database") === true) {
+         $after = [...$after, 'postgresql.service', 'mysql.service', 'mysqld.service', 'mariadb.service'];
+      }
+      if (
+         is_file("{$projectDir}queues.php") === true
+         || is_dir("{$projectDir}configs/kv") === true
+         || is_dir("{$projectDir}configs/cache") === true
+      ) {
+         $after = [...$after, 'redis.service', 'redis-server.service', 'valkey.service'];
+      }
       // ! A storage directory this boot took from the environment goes into the
       //   units: a service starts with none of the caller's variables, and would
       //   keep its state in the default directory instead
@@ -2397,6 +2701,20 @@ class ProjectCommand extends Command
             kit: $directory,
             description: "Bootgly project {$projectName} — schedule worker",
             command: [PHP_BINARY, $launcher, 'project', $projectName, 'schedule', 'run'],
+            user: $user,
+            after: $after,
+            // ! The worker reloads schedule.php live on SIGUSR2 — `systemctl reload`
+            reload: '/bin/kill -USR2 $MAINPID',
+            environment: $environment
+         );
+      }
+      if ($every === true || is_file("{$projectDir}queues.php") === true) {
+         $Services[] = new Service(
+            name: Service::identify($projectName, 'queue'),
+            project: $projectName,
+            kit: $directory,
+            description: "Bootgly project {$projectName} — queue worker",
+            command: [PHP_BINARY, $launcher, 'project', $projectName, 'queue', 'run'],
             user: $user,
             after: $after,
             environment: $environment
@@ -2711,7 +3029,7 @@ class ProjectCommand extends Command
     * @param string $projectName
     * @param null|string $instance Optional instance qualifier — the bound port (e.g. '8080').
     *
-    * @return null|array{master:int,workers:array<int>,retirees:array<int>,started:int,status?:string,type:string,host?:string,port?:int,AutoTLS?:array<string,mixed>}
+    * @return null|array{master:int,workers:array<int>,retirees:array<int>,started:int,status?:string,type:string,role?:string,host?:string,port?:int,tap?:string,project?:string,AutoTLS?:array<string,mixed>}
     */
    private function locate (string $projectName, null|string $instance = null): null|array
    {
@@ -2723,10 +3041,13 @@ class ProjectCommand extends Command
    private function scrub (string $projectName, string $instance, int $masterPID): bool
    {
       try {
-         $State = new State(
+         $State = States::resolve(
             Projects::encode($projectName),
             $instance !== '' ? $instance : null
          );
+         if ($State === null) {
+            return false;
+         }
          // ! Cleanup authority comes from acquiring the exact stable lock,
          //   not merely from observing an unauthenticated/stale JSON snapshot.
          //   A replacement master or surviving lineage keeps this acquisition
@@ -2742,9 +3063,13 @@ class ProjectCommand extends Command
             $State->lock(LOCK_UN);
             return false;
          }
-         $State->clean();
 
-         return true;
+         $cleaned = $State->clean();
+         if ($cleaned === false) {
+            $State->lock(LOCK_UN);
+         }
+
+         return $cleaned;
       }
       catch (Throwable) {
          // ? State cleanup has always been best-effort here. An unsafe storage
@@ -2758,7 +3083,7 @@ class ProjectCommand extends Command
     *
     * @param string $projectName
     *
-    * @return array<string, array{master:int,workers:array<int>,retirees:array<int>,started:int,status?:string,type:string,host?:string,port?:int,AutoTLS?:array<string,mixed>}>
+    * @return array<string, array{master:int,workers:array<int>,retirees:array<int>,started:int,status?:string,type:string,role?:string,host?:string,port?:int,tap?:string,project?:string,AutoTLS?:array<string,mixed>}>
     *         Keys are instance qualifiers ('' for legacy unqualified files, the bound port otherwise)
     */
    private function scan (string $projectName): array
@@ -2799,12 +3124,15 @@ class ProjectCommand extends Command
    {
       $encoded = Projects::encode($projectName);
       $states = array_merge(
+         glob(BOOTGLY_STORAGE_DIR . "projects/{$encoded}/pids/{$encoded}.json") ?: [],
+         glob(BOOTGLY_STORAGE_DIR . "projects/{$encoded}/pids/{$encoded}.*.json") ?: [],
          glob(BOOTGLY_STORAGE_DIR . "pids/{$encoded}.json") ?: [],
          glob(BOOTGLY_STORAGE_DIR . "pids/{$encoded}.*.json") ?: []
       );
 
       // @@
       $unreachable = [];
+      $seen = [];
       foreach ($states as $state) {
          // ? The project's own clean-stop marker
          $size = @filesize($state);
@@ -2816,9 +3144,13 @@ class ProjectCommand extends Command
          $instance = strlen($basename) > strlen($encoded)
             ? substr($basename, strlen($encoded) + 1)
             : '';
+         if (isSet($seen[$instance]) === true) {
+            continue;
+         }
 
          // ? Verified — the command can act on it
          if (States::locate($encoded, $instance === '' ? null : $instance) !== null) {
+            $seen[$instance] = true;
             continue;
          }
 
@@ -2826,7 +3158,7 @@ class ProjectCommand extends Command
          //   absent) lock means nobody runs that instance, whatever the JSON
          //   claims — a crash, a zombie or a reused PID all leave it free.
          //   The probe never seals or keeps the lock; it only asks.
-         $lock = BOOTGLY_STORAGE_DIR . "pids/{$encoded}" . ($instance === '' ? '' : ".{$instance}") . '.lock';
+         $lock = dirname($state) . "/{$basename}.lock";
          if (is_link($lock) === false) {
             $Probe = @fopen($lock, 'r+b');
             if ($Probe === false) {
@@ -2847,12 +3179,14 @@ class ProjectCommand extends Command
          // ? No state document the framework writes is this large — a padded
          //   one beside a HELD lock is something this account must not trust
          if ($size > 65536) {
+            $seen[$instance] = true;
             $unreachable[] = $instance;
             continue;
          }
 
          // ? Unreadable here is a boundary in itself
          if (is_readable($state) === false) {
+            $seen[$instance] = true;
             $unreachable[] = $instance;
             continue;
          }
@@ -2874,6 +3208,7 @@ class ProjectCommand extends Command
          // ? Alive — ours yet refused by identity, or another account's (EPERM);
          //   zombies and absent PIDs return false.
          if (Process::check($master)) {
+            $seen[$instance] = true;
             $unreachable[] = $instance;
          }
       }
@@ -3044,6 +3379,7 @@ class ProjectCommand extends Command
          $exampleLines .= "@#Blue:{$prefix}bootgly project Demo/HTTP_Server_CLI info@;" . PHP_EOL;
          $exampleLines .= "@#Blue:{$prefix}bootgly project Demo/HTTP_Server_CLI logs -f@; @#Black:(follow live — unrelated to `start -f`)@;" . PHP_EOL;
          $exampleLines .= "@#Blue:{$prefix}bootgly project Demo/HTTP_Server_CLI schedule run@; @#Black:(cron-style worker — no server started)@;" . PHP_EOL;
+         $exampleLines .= "@#Blue:{$prefix}bootgly project Demo/HTTP_Server_CLI queue run@; @#Black:(queue worker — no server started)@;" . PHP_EOL;
          $exampleLines .= "@#Blue:{$prefix}bootgly project Demo/HTTP_Server_CLI startup --now@; @#Black:(systemd service — boots at startup)@;" . PHP_EOL;
          $exampleLines .= "@#Blue:{$prefix}bootgly project Demo/HTTP_Server_CLI status@;" . PHP_EOL;
          $exampleLines .= PHP_EOL;

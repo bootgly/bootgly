@@ -258,6 +258,11 @@ class SQLite extends Dialect
 
    /**
     * Compile one column type.
+    *
+    * `Types::Decimal` compiles to SQLite's `NUMERIC` affinity (ignoring any
+    * `->size(precision, scale)`): SQLite has no fixed-point decimal storage
+    * class and stores fractional values as IEEE-754 `REAL` (`0.1 + 0.2 !== 0.3`).
+    * For exact monetary arithmetic on SQLite, store minor units as `Types::BigInteger`.
     */
    private function cast (Column|Change $Column): string
    {

@@ -106,14 +106,16 @@ return new Test(
       $expected = [
          // * Regenerable records — atomic, never synced
          'Bootgly/ABI/Resources/Cache/Drivers/File.php' => ['false'],
-         'Bootgly/ACI/Queues/Drivers/File.php'          => ['false'],
          // * What a user would lose — durable
          'Bootgly/API/Environment.php'                  => ['default', 'true'],
          'Bootgly/ABI/Templates/Template.php'           => ['default', 'true'],
          'Bootgly/API/Projects.php'                     => ['default', 'true'],
          'Bootgly/commands/LintCommand.php'             => ['default', 'true'],
-         // * The caller's choice — `dump()`'s own `$durable`, durable by default (below)
+         // * The caller's choice — `Observability::dump()` (`true` default) and `Queues\Drivers\File::write()` (`Config::DEFAULT_DURABLE = false`)
          'Bootgly/ACI/Observability.php'                => ['$durable'],
+         'Bootgly/ACI/Queues/Drivers/File.php'          => ['$durable'],
+         // * Primary state durable, sibling backup regenerable (in that order, below)
+         'Bootgly/ACI/Schedule/State.php'               => ['default', 'false'],
          // * Worker snapshots regenerable, retired totals durable (in that order, below)
          'Bootgly/WPI/Nodes/HTTP_Server_CLI/Census.php' => ['false', 'true'],
       ];
@@ -126,6 +128,13 @@ return new Test(
                . ' — expected only ' . json_encode($allowed) . ' (and at least one call)!'
          );
       }
+
+      // @ The schedule state writes its primary state first (synced), its sibling backup second and corrupt snapshot third (neither synced)
+      $found = $durabilities("{$base}/Bootgly/ACI/Schedule/State.php");
+      yield assert(
+         assertion: $found === ['default', 'false', 'false'],
+         description: 'Schedule\\State: primary state is synced, sibling backup and corrupt snapshot are not — got ' . json_encode($found)
+      );
 
       // @ The census writes its snapshot first (not synced), its retired totals second (synced)
       $found = $durabilities("{$base}/Bootgly/WPI/Nodes/HTTP_Server_CLI/Census.php");

@@ -16,10 +16,22 @@ return new Test(
       file_put_contents($dir . '/00000000000-evil.job', serialize(new ArrayObject(['x' => 1])));
 
       // ? unserialize() is restricted to Job via allowed_classes — the foreign object
-      //   is never reconstructed, so reserve() drops it instead of returning a live gadget
+      //   is never reconstructed, so reserve() quarantines it into failed/ and throws
+      $threw = false;
+      $Claimed = null;
+      try {
+         $Claimed = $Queue->reserve();
+      }
+      catch (RuntimeException) {
+         $threw = true;
+      }
+
       yield assert(
-         assertion: $Queue->reserve() === null,
-         description: 'a non-Job payload is never deserialized into a live object'
+         assertion: $threw === true
+            && $Claimed === null
+            && is_file("{$path}/default/failed/corrupt-00000000000-evil.job") === true
+            && $Queue->reserve() === null,
+         description: 'a non-Job payload is never deserialized into a live object and is quarantined into failed/'
       );
    }
 );

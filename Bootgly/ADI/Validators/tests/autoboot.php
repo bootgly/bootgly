@@ -22,5 +22,7 @@ return new Suite(
       // # 1.2.0: JSON Schema keywords of the shipped rules (Validation\Renderer)
       '1.5-validators_describe',
       '1.6-validators_types',
+      // # 1.5.0: MIME confines uploads to the mounted project's Context::upload() directory
+      '1.7-validators_MIME_project_isolation',
    ]
 );

@@ -57,7 +57,7 @@ return new Test(
       //   reply as its candidate list: the job was removed and never delivered (QUEUE-1)
       $loss = $observed['loss'];
       $delivered = $loss['first']['job'] === true || $loss['second']['job'] === true;
-      $removals = substr_count($loss['served'], 'ZREM');
+      $removals = substr_count($loss['served'], 'EVAL');
 
       yield assert(
          assertion: $loss['first']['throw'] === null,

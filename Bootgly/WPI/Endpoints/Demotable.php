@@ -44,7 +44,9 @@ use function rmdir;
 use function rtrim;
 use function str_replace;
 use function str_starts_with;
+use function umask;
 
+use Bootgly\ABI\Context;
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Logs\Data\Levels;
 use Bootgly\ACI\Logs\Data\Record;
@@ -150,7 +152,7 @@ trait Demotable
 
       // ! Daemon fallback — one JSON file per channel under the storage dir
       if ($Sinks === null && $this->Mode === Modes::Daemon) {
-         $path = BOOTGLY_STORAGE_DIR . 'logs/{channel}.log';
+         $path = Context::locate('logs/{channel}.log');
          $this->Fallback = new FileHandler($path);
          $Sinks = new Handlers;
          $Sinks->push($this->Fallback);
@@ -287,7 +289,7 @@ trait Demotable
     * in a warning, not refused: the server still starts.
     *
     * @param array<string,int> $directories Directory name under the storage root (`{uid}` is the runtime uid) => the mode it is created with.
-    * @param bool $strict Whether a directory that cannot be prepared refuses the launch; otherwise it is said in a warning (the workers keep what goes there in a private temporary directory).
+    * @param bool $strict Whether a directory that cannot be prepared refuses the launch; otherwise it is said in a warning (caches fall back to a private temporary directory; other directories stay unwritable).
     *
     * @return null|string Why the launch must be refused, or `null` to go on.
     */
@@ -316,6 +318,9 @@ trait Demotable
       foreach ($directories as $name => $mode) {
          // ! A per-identity directory names the runtime uid (`cache-{uid}`)
          $name = str_replace('{uid}', (string) $UID, $name);
+         $sessions = $name === 'sessions';
+         $cache = str_starts_with($name, 'cache');
+         $name = $this->qualify($name);
          $path = BOOTGLY_STORAGE_DIR . $name;
 
          $refusal = null;
@@ -362,8 +367,12 @@ trait Demotable
             if ($strict) {
                return $refusal;
             }
-            // ? One they can: said, and they make do elsewhere
-            $this->Logger->log(warning: "@\;{$refusal} Until then the workers keep it in a private temporary directory.@\;");
+            // ? One they can: caches fall back to a private temporary
+            //   directory; other directories simply stay unwritable
+            $fallback = $cache
+               ? 'Until then the workers keep it in a private temporary directory.'
+               : "Until then the workers cannot write to storage/{$name}.";
+            $this->Logger->log(warning: "@\;{$refusal} {$fallback}@\;");
 
             continue;
          }
@@ -375,7 +384,6 @@ trait Demotable
          //   resolves the storage root), the session store never does
          //   — and only once it exists: below an ancestor of the runtime
          //   identity's, the workers make the rest of a nested one themselves
-         $sessions = $name === 'sessions';
          $found = @lstat($path) === false
             ? null
             : $this->inspect($path, $UID, links: $sessions === false);
@@ -396,7 +404,7 @@ trait Demotable
             $this->ancestors["{$name}:{$ancestor}"] = false;
             $fails = match (true) {
                $sessions => 'the session store refuses such a path, so every session access will fail',
-               str_starts_with($name, 'cache') => "the workers' caches cannot be kept there and move to a private temporary directory",
+               $cache => "the workers' caches cannot be kept there and move to a private temporary directory",
                // ! Nothing else re-checks its path: whoever can replace the
                //   ancestor chooses where the workers write
                default => 'whoever can replace it chooses where the workers write',
@@ -477,6 +485,21 @@ trait Demotable
    }
 
    /**
+    * Scope a relative storage directory name to the active project subtree
+    * (`projects/<scope>/<name>`) when mounted, or keep it as-is when unmounted.
+    */
+   private function qualify (string $name): string
+   {
+      $project = Context::$project;
+      if ($project === '') {
+         return $name;
+      }
+      $prefix = "projects/{$project}/";
+
+      return str_starts_with($name, $prefix) ? $name : "{$prefix}{$name}";
+   }
+
+   /**
     * Decide one directory under the storage root for the runtime identity —
     * create it when absent and hand over what this launch created, by inode.
     *
@@ -494,6 +517,7 @@ trait Demotable
     */
    private function decide (string $name, int $mode, int $UID, int $GID): null|string
    {
+      $name = $this->qualify($name);
       $directory = BOOTGLY_STORAGE_DIR . $name;
 
       // ? A nested directory: decided from inside its parent, entered by inode
@@ -545,6 +569,12 @@ trait Demotable
       if (@chdir(BOOTGLY_STORAGE_DIR) === false) {
          return "storage/{$name} could not be created: is the storage directory there?";
       }
+      clearstatcache(true);
+      $storageEntry = @lstat('.');
+      $storagePerms = is_array($storageEntry) ? ((int) $storageEntry['mode'] & 0o7777) : 0;
+      $stickyStorage = ($storagePerms & 0o020) !== 0
+         && ($storagePerms & 0o1000) !== 0
+         && ($storagePerms & 0o002) === 0;
       // ! Whether the runtime identity may enter a directory it does not own:
       //   as the kernel decides — group-execute when it is in the directory's
       //   group (its own, or one it is a member of), other-execute otherwise
@@ -568,10 +598,19 @@ trait Demotable
 
          $entry = @lstat($segment);
          $created = false;
+         $stickyProjectContainer = $walked === 'projects' && $stickyStorage === true;
+         $createdMode = $stickyProjectContainer === true ? 0o1775 : 0o755;
          if ($entry === false) {
-            // ! Root's, traversable once entered: made only where nobody else
-            //   may write
-            $created = @mkdir($segment, 0o755);
+            // ! Root's, traversable atomically even under umask(0077): made
+            //   only where nobody else may write; `storage/projects` inherits
+            //   sticky group-write (`01775`) on shared-group kits
+            $previousMask = umask($stickyProjectContainer === true ? 0o002 : 0o022);
+            try {
+               $created = @mkdir($segment, $createdMode);
+            }
+            finally {
+               umask($previousMask);
+            }
             // @phpstan-ignore function.impossibleType (stat()/lstat() are never cached; PHPStan 2.3 remembers them until clearstatcache())
             $entry = @lstat($segment);
          }
@@ -616,8 +655,15 @@ trait Demotable
          // ?: Another identity's, or open to others — a host account's
          //    bind-mounted tree, typically: a name made below it could be
          //    swapped for a link before it is handed over, so root makes
-         //    nothing there. Said, not refused: everything else still works
-         if ($created === false && ((int) $entry['uid'] !== 0 || ($permissions & 0o022) !== 0)) {
+         //    nothing there. A root-owned sticky group-writable (non-world-
+         //    writable) `storage/projects` container is safe to descend into
+         //    because the sticky bit prevents non-owners from replacing root's
+         //    entries. Said, not refused: everything else still works
+         $stickyProjects = $walked === 'projects'
+            && (int) $entry['uid'] === 0
+            && ($permissions & 0o002) === 0
+            && ($permissions & 0o1000) !== 0;
+         if ($created === false && $stickyProjects === false && ((int) $entry['uid'] !== 0 || ($permissions & 0o022) !== 0)) {
             // ? The directory already the runtime identity's — a plain one,
             //   given by hand — and every directory on the way there one its
             //   workers can enter (plain directories, looked at by name,
@@ -647,16 +693,36 @@ trait Demotable
                   return null;
                }
             }
-            $owned = (int) $entry['uid'] !== 0;
+            $projectRootSegment = $index === 1 && ($parents[0] ?? null) === 'projects';
+            $owned = (int) $entry['uid'] !== 0 && $walked !== 'projects' && $projectRootSegment === false;
             if (isSet($this->ancestors["{$name}:{$path}"]) === false) {
                $this->ancestors["{$name}:{$path}"] = $owned;
                $found = decoct($permissions);
                // ! Another account's tree is given away; a shared directory of
-               //   root's is closed, or the directory made the runtime
-               //   identity's by hand — never every account's files handed over
-               $remedy = $owned
-                  ? "it is {$this->user}'s: `chown -R {$this->user}: {$path}`"
-                  : "it is closed to others (`chmod go-w {$path}`) or storage/{$name} is made {$this->user}'s by hand, with every directory above it one {$this->user} can enter";
+               //   root's, the shared multi-project `storage/projects`
+               //   container, or a project root `storage/projects/<scope>` is
+               //   never handed recursively to one runtime user
+               if ($walked === 'projects') {
+                  $projectRoot = isSet($parents[1])
+                     ? BOOTGLY_STORAGE_DIR . "projects/{$parents[1]}"
+                     : null;
+                  $keepRoot = $projectRoot !== null
+                     ? ", keeping `{$projectRoot}` root-owned (`0755`),"
+                     : '';
+                  $remedy = (int) $entry['uid'] !== 0
+                     ? "it belongs to root with traversable permissions (`chown root: {$path}` and `chmod 755 {$path}`, or `chmod 1775 {$path}` for shared-group kits) and{$keepRoot} only storage/{$name} is made {$this->user}'s"
+                     : "it is closed to others (`chmod 755 {$path}`, or `chmod 1775 {$path}` for shared-group kits) and{$keepRoot} only storage/{$name} is made {$this->user}'s by hand";
+               }
+               elseif ($projectRootSegment) {
+                  $remedy = (int) $entry['uid'] !== 0
+                     ? "it belongs to root with traversable permissions (`chown root: {$path}` and `chmod 755 {$path}`) and only storage/{$name} is made {$this->user}'s"
+                     : "it is closed to others (`chmod 755 {$path}`) and only storage/{$name} is made {$this->user}'s by hand";
+               }
+               else {
+                  $remedy = $owned
+                     ? "it is {$this->user}'s: `chown -R {$this->user}: {$path}`"
+                     : "it is closed to others (`chmod go-w {$path}`) or storage/{$name} is made {$this->user}'s by hand, with every directory above it one {$this->user} can enter";
+               }
                $this->Logger->log(
                   warning: "@\;storage/{$walked} ({$found}) is neither root's and closed to others nor {$this->user}'s: root makes nothing below it, so the workers cannot write storage/{$name} until {$remedy}.@\;"
                );
@@ -702,27 +768,41 @@ trait Demotable
             return "storage/{$name} was not handed to {$this->user}: storage/{$walked} could not be entered as decided.";
          }
          if ($created) {
-            // ? Made by this launch: still root's and empty, or the name was
-            //   swapped for a directory of somebody's choosing before it was
-            //   read — the rule cede() applies to what it hands over
-            $listing = (int) $here['uid'] === 0 ? @opendir('.') : false;
-            $empty = $listing !== false;
-            while ($listing !== false && ($entryName = readdir($listing)) !== false) {
-               if ($entryName !== '.' && $entryName !== '..') {
-                  $empty = false;
+            // ! Already born root-owned with the exact target mode (ignoring
+            //   kernel-inherited S_ISGID 0o2000 while still checking rwx,
+            //   sticky 0o1000 and S_ISUID 0o4000): no widening is needed, so a
+            //   concurrent cold boot populating a sibling project under it
+            //   never trips a post-mkdir emptiness check.
+            if (
+               (int) $here['uid'] !== 0
+               || ((int) $here['mode'] & 0o5777) !== $createdMode
+            ) {
+               // ? Widening or fixing mode (e.g. Linux mkdir stripping 01000
+               //   on sticky `storage/projects`): still root's and empty, or
+               //   the name was swapped for a directory of somebody's choosing
+               //   before it was read — the rule cede() applies to what it
+               //   hands over
+               $listing = (int) $here['uid'] === 0 ? @opendir('.') : false;
+               $empty = $listing !== false;
+               while ($listing !== false && ($entryName = readdir($listing)) !== false) {
+                  if ($entryName !== '.' && $entryName !== '..') {
+                     $empty = false;
 
-                  break;
+                     break;
+                  }
                }
-            }
-            if ($listing !== false) {
-               closedir($listing);
-            }
-            if ($empty === false) {
-               return "storage/{$name} was not handed to {$this->user}: storage/{$walked} could not be entered as decided.";
-            }
-            // ! Traversable whatever the umask — by inode
-            if (@chmod('.', 0o755) === false) {
-               return "storage/{$walked} could not be made traversable for {$this->user}: storage/{$name} is made below it.";
+               if ($listing !== false) {
+                  closedir($listing);
+               }
+               if ($empty === false) {
+                  return "storage/{$name} was not handed to {$this->user}: storage/{$walked} could not be entered as decided.";
+               }
+               // ! Traversable whatever the umask — by inode (preserving sticky
+               //   group-write for `storage/projects` on shared-group kits and
+               //   any kernel-inherited setgid bit)
+               if (@chmod('.', (((int) $here['mode']) & 0o2000) | $createdMode) === false) {
+                  return "storage/{$walked} could not be made traversable for {$this->user}: storage/{$name} is made below it.";
+               }
             }
          }
       }

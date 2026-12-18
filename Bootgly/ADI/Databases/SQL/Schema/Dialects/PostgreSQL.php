@@ -383,13 +383,27 @@ class PostgreSQL extends Dialect
     */
    private function cast (Column|Change $Column): string
    {
+      if ($Column->Type === Types::Decimal) {
+         // ? Require explicit precision and scale uniformly across dialects so a
+         //   portable decimal column never compiles to bare DECIMAL(10, 0) on MySQL.
+         if ($Column->precision <= 0) {
+            throw new InvalidArgumentException('Types::Decimal requires ->size(precision, scale).');
+         }
+
+         if ($Column->scale < 0 || $Column->scale > $Column->precision) {
+            throw new InvalidArgumentException(
+               "Types::Decimal scale ({$Column->scale}) must be between 0 and precision ({$Column->precision})."
+            );
+         }
+
+         // :
+         return "NUMERIC({$Column->precision}, {$Column->scale})";
+      }
+
       return match ($Column->Type) {
          Types::BigInteger => 'BIGINT',
          Types::Boolean => 'BOOLEAN',
          Types::Date => 'DATE',
-         Types::Decimal => $Column->precision > 0
-            ? "NUMERIC({$Column->precision}, {$Column->scale})"
-            : 'NUMERIC',
          Types::Float => 'DOUBLE PRECISION',
          Types::Integer => 'INTEGER',
          Types::Json => 'JSON',

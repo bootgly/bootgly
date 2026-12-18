@@ -1,5 +1,6 @@
 <?php
 
+use Bootgly\ABI\Context;
 use Bootgly\ACI\Logs\Data\Record;
 use Bootgly\API\Projects\Project;
 
@@ -25,6 +26,7 @@ $Project->mount();
 
 echo 'constant:' . (defined('BOOTGLY_PROJECT') && BOOTGLY_PROJECT === $Project ? 'yes' : 'no') . ';';
 echo 'provenance:' . Record::$provenance . ';';
+echo 'context:' . Context::$project . ';';
 
 // @ A boot after mount must throw (once per process)
 try {

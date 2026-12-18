@@ -24,6 +24,11 @@ return new Test(
       );
 
       yield assert(
+         assertion: str_contains($output, 'context:Mount~Sample;'),
+         description: 'mount() stamps Bootgly\\ABI\\Context::$project with the encoded project slug'
+      );
+
+      yield assert(
          assertion: str_contains($output, 'entry-ran;') === false,
          description: 'the boot entry closure never runs on a mount'
       );

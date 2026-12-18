@@ -72,6 +72,8 @@ use InvalidArgumentException;
 use JsonException;
 use Throwable;
 
+use Bootgly\ABI\Context;
+
 
 /**
  * Generation-aware hot-swap rendezvous, namespaced per running server.
@@ -189,7 +191,10 @@ final class Swaps
    /** Join an initialized namespace, or create it only for a publisher. */
    private function enter (bool $create): bool
    {
-      if ($this->authorize() === false) {
+      if (
+         $this->authorize() === false
+         || Context::prepare($this->base, create: false) === false
+      ) {
          return false;
       }
       if (is_resource($this->Lease)) {
@@ -238,12 +243,13 @@ final class Swaps
       ) {
          return false;
       }
-      if (
-         is_dir($this->base) === false
-         && @mkdir($this->base, 0700, true) === false
-         && is_dir($this->base) === false
-      ) {
+      if (Context::prepare($this->base) === false) {
          return false;
+      }
+      if (is_dir($this->base) === false) {
+         if (@mkdir($this->base, 0700, true) === false && is_dir($this->base) === false) {
+            return false;
+         }
       }
       if (
          posix_geteuid() === 0
@@ -1434,8 +1440,13 @@ final class Swaps
       if ($this->validate($directory) === false) {
          return false;
       }
-      if (is_dir($directory) === false && @mkdir($directory, 0700, true) === false && is_dir($directory) === false) {
+      if (Context::prepare($directory) === false) {
          return false;
+      }
+      if (is_dir($directory) === false) {
+         if (@mkdir($directory, 0700, true) === false && is_dir($directory) === false) {
+            return false;
+         }
       }
       // @phpstan-ignore identical.alwaysFalse (intentional post-mkdir TOCTOU recheck)
       if ($this->validate($directory) === false || chmod($directory, 0700) === false) {
@@ -1543,6 +1554,12 @@ final class Swaps
          str_starts_with($file, $root) === false
          || str_contains("{$file}/", '/../')
          || str_contains("{$file}/", '/./')
+      ) {
+         return false;
+      }
+      if (
+         Context::prepare($this->base, create: false) === false
+         || Context::prepare($file, create: false) === false
       ) {
          return false;
       }

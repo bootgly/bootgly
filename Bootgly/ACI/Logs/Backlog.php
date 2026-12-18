@@ -11,9 +11,16 @@
 namespace Bootgly\ACI\Logs;
 
 
+use const BOOTGLY_STORAGE_DIR;
 use const SEEK_END;
 use function array_keys;
+use function array_unique;
+use function array_values;
+use function basename;
 use function clearstatcache;
+use function ctype_digit;
+use function defined;
+use function dirname;
 use function fclose;
 use function feof;
 use function fgets;
@@ -26,11 +33,15 @@ use function fread;
 use function fseek;
 use function fstat;
 use function ftell;
-use function glob;
 use function is_array;
+use function is_dir;
+use function is_file;
+use function is_link;
 use function json_decode;
 use function rtrim;
+use function scandir;
 use function str_ends_with;
+use function str_starts_with;
 use function strlen;
 use function strrpos;
 use function substr;
@@ -53,22 +64,38 @@ class Backlog
    // * Config
    public string $directory;
    public bool $rotations;
+   /**
+    * Additional log directories scanned alongside `$directory`.
+    *
+    * @var array<int,string>
+    */
+   public array $directories;
 
 
    /**
     * @param string $directory Directory holding `*.log` JSON-line files (e.g. `storage/logs/`).
     * @param bool $rotations Whether rotated archives (`*.log.N`) join the backlog.
+    * @param array<int,string> $directories Additional log directories scanned alongside `$directory`.
     */
-   public function __construct (string $directory, bool $rotations = true)
+   public function __construct (string $directory, bool $rotations = true, array $directories = [])
    {
       // * Config
       $this->directory = rtrim($directory, '/') . '/';
       $this->rotations = $rotations;
+      $this->directories = [];
+      foreach ($directories as $extra) {
+         $this->directories[] = rtrim($extra, '/') . '/';
+      }
    }
 
    /**
     * List the log files in the directory — rotated archives (oldest first) before their
     * active file, so per-file order follows append order.
+    *
+    * Discovers active `.log` files in `$directory`, its immediate non-symlink
+    * subdirectories (`<dir>/<project>/*.log`), any explicit `$directories`, and
+    * — when `$directory` is the kit's `storage/logs/` — every non-symlink
+    * `storage/projects/<scope>/logs/` subtree. Symbolic links are never followed.
     *
     * @param float $since Skip rotated archives last modified before this UNIX timestamp (0 = all).
     * @return array<int,string> Absolute file paths.
@@ -76,11 +103,11 @@ class Backlog
    public function scan (float $since = 0.0): array
    {
       // ! Active files + rotations, grouped per active file
-      $actives = glob("{$this->directory}*.log") ?: [];
+      $actives = $this->discover();
       $files = [];
       foreach ($actives as $active) {
          if ($this->rotations === true) {
-            $archives = glob("$active.[0-9]*") ?: [];
+            $archives = $this->rotate($active);
             // @ Highest numeric suffix = oldest content (x.log.3 before x.log.1)
             usort($archives, static function (string $a, string $b): int {
                $an = (int) substr($a, (int) strrpos($a, '.') + 1);
@@ -89,7 +116,7 @@ class Backlog
             });
             foreach ($archives as $archive) {
                // ? Bound --since reads: a rotation finished before the cutoff holds nothing newer
-               if ($since > 0.0 && (float) filemtime($archive) < $since) {
+               if ($since > 0.0 && (float) @filemtime($archive) < $since) {
                   continue;
                }
                $files[] = $archive;
@@ -100,6 +127,140 @@ class Backlog
 
       // :
       return $files;
+   }
+
+   /**
+    * Discover every active non-symlink `.log` file across `$directory` (top-level
+    * plus direct non-symlink subdirectories), any explicit `$directories`, and
+    * per-project `storage/projects/<scope>/logs/` directories when reading the
+    * kit's `storage/logs/`.
+    *
+    * @return array<int,string>
+    */
+   private function discover (): array
+   {
+      $files = $this->collect($this->directory);
+
+      foreach ($this->directories as $extra) {
+         foreach ($this->collect($extra) as $file) {
+            $files[] = $file;
+         }
+      }
+
+      // @ Kit log root also discovers every mounted project's isolated `logs/` subtree
+      if (defined('BOOTGLY_STORAGE_DIR') === true) {
+         $storage = rtrim(BOOTGLY_STORAGE_DIR, '/');
+         if ($this->directory === "{$storage}/logs/") {
+            $projects = "{$storage}/projects";
+            if (is_link($storage) === false && is_link($projects) === false && is_dir($projects)) {
+               $entries = @scandir($projects);
+               if ($entries !== false) {
+                  foreach ($entries as $entry) {
+                     if ($entry === '.' || $entry === '..') {
+                        continue;
+                     }
+                     $projectDir = "{$projects}/{$entry}";
+                     if (is_link($projectDir) || is_dir($projectDir) === false) {
+                        continue;
+                     }
+                     foreach ($this->collect("{$projectDir}/logs/") as $file) {
+                        $files[] = $file;
+                     }
+                  }
+               }
+            }
+         }
+      }
+
+      // :
+      return array_values(array_unique($files));
+   }
+
+   /**
+    * Collect non-symlink active `.log` files in one directory and its direct
+    * non-symlink subdirectories (bounded depth 1).
+    *
+    * @return array<int,string>
+    */
+   private function collect (string $directory): array
+   {
+      $root = rtrim($directory, '/');
+      if ($root === '' || is_link($root) || is_dir($root) === false) {
+         return [];
+      }
+
+      $entries = @scandir($root);
+      if ($entries === false) {
+         return [];
+      }
+
+      $files = [];
+      foreach ($entries as $entry) {
+         if ($entry === '.' || $entry === '..') {
+            continue;
+         }
+         $path = "{$root}/{$entry}";
+         if (is_link($path)) {
+            continue;
+         }
+         if (is_file($path) && str_ends_with($entry, '.log')) {
+            $files[] = $path;
+            continue;
+         }
+         // @ Bounded depth (1): immediate non-symlink subdirectories (`logs/{project}/{channel}.log`)
+         if (is_dir($path)) {
+            $children = @scandir($path);
+            if ($children === false) {
+               continue;
+            }
+            foreach ($children as $child) {
+               if ($child === '.' || $child === '..') {
+                  continue;
+               }
+               $nested = "{$path}/{$child}";
+               if (is_link($nested) === false && is_file($nested) && str_ends_with($child, '.log')) {
+                  $files[] = $nested;
+               }
+            }
+         }
+      }
+
+      return $files;
+   }
+
+   /**
+    * Collect non-symlink numeric rotation archives (`<active>.<N>`) beside an active file.
+    *
+    * @return array<int,string>
+    */
+   private function rotate (string $active): array
+   {
+      $dir = dirname($active);
+      $base = basename($active);
+      $prefix = "{$base}.";
+      $prefixLen = strlen($prefix);
+
+      $entries = @scandir($dir);
+      if ($entries === false) {
+         return [];
+      }
+
+      $archives = [];
+      foreach ($entries as $entry) {
+         if (str_starts_with($entry, $prefix) === false) {
+            continue;
+         }
+         $suffix = substr($entry, $prefixLen);
+         if ($suffix === '' || ctype_digit($suffix) === false) {
+            continue;
+         }
+         $path = "{$dir}/{$entry}";
+         if (is_link($path) === false && is_file($path)) {
+            $archives[] = $path;
+         }
+      }
+
+      return $archives;
    }
 
    /**
@@ -192,6 +353,9 @@ class Backlog
       /** @var array<string,array{0:resource,1:int}> $Handles path => [handle, inode] */
       $Handles = [];
       $open = static function (string $file, bool $end) use (&$Handles): void {
+         if (is_link($file)) {
+            return;
+         }
          $Handle = @fopen($file, 'rb');
          if ($Handle === false) {
             return;
@@ -203,7 +367,7 @@ class Backlog
          $Handles[$file] = [$Handle, (int) ($stat['ino'] ?? 0)];
       };
 
-      foreach (glob("{$this->directory}*.log") ?: [] as $file) {
+      foreach ($this->discover() as $file) {
          $open($file, true);
       }
 
@@ -215,7 +379,7 @@ class Backlog
          // ? New channel files appear mid-follow; rotated files change inode;
          //   copy+truncate keeps the inode but shrinks below our offset
          $chunk = '';
-         foreach (glob("{$this->directory}*.log") ?: [] as $file) {
+         foreach ($this->discover() as $file) {
             if (isSet($Handles[$file]) === false) {
                $open($file, false);
                continue;

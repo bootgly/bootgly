@@ -29,7 +29,9 @@ configs/
 - A scope name is one segment of `A-Z a-z 0-9 _ -`. A directory, file or `scope:` that does not match is
   never registered: `get('payments')` answers `null`, silently.
 - Some scopes are read by the framework under a fixed name: `database` (the SQL connection — its keys are
-  in bootgly-build's `references/database.md`) and `kv`. Every other scope is yours to name.
+  in bootgly-build's `references/database.md`), `kv` and `cache` (`configs/database`, `configs/kv`,
+  `configs/cache` and `queues.php` also add DB/Redis/Valkey `After=` dependencies to `project <Name> startup`
+  units). Every other scope is yours to name.
 - A `.Config.php` file is trusted PHP that runs when the scope loads: never write one from user input.
 
 ## 2. Declare the tree

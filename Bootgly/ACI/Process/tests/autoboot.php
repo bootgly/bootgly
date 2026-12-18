@@ -48,5 +48,7 @@ return new Suite(
       '1.27-supervisor-lifecycle',
       // # 1.5.0: state save cleans up temporary files on rename refusal, rolls back partial in-place rewrites, and guards check() if rollback fails
       '1.28-state-save-resilience',
+      // # 1.5.0: per-project pids/ isolation, global States discovery, and POSIX group ACL storage policy
+      '1.29-state-project-isolation',
    ]
 );

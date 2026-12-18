@@ -150,10 +150,21 @@ class MySQL extends Dialect
 
    /**
     * Compile one MySQL text matching predicate.
+    *
+    * Literal modes emit `ESCAPE '!'` so `!`, `%`, `_` and `\` match literally
+    * under both default `sql_mode` and `NO_BACKSLASH_ESCAPES` / `ANSI`.
+    * Case-insensitive modes keep `LOWER()` so `_cs` and `_bin` columns remain
+    * case-insensitive.
     */
    public function match (string $column, string $placeholder, Matches $Match): string
    {
       return match ($Match) {
+         Matches::Contains,
+         Matches::EndsWith,
+         Matches::StartsWith => "{$column} LIKE {$placeholder} ESCAPE '!'",
+         Matches::ContainsInsensitive,
+         Matches::EndsWithInsensitive,
+         Matches::StartsWithInsensitive => "LOWER({$column}) LIKE LOWER({$placeholder}) ESCAPE '!'",
          Matches::Insensitive => "LOWER({$column}) LIKE LOWER({$placeholder})",
          Matches::Like => "{$column} LIKE {$placeholder}",
          Matches::Text => "MATCH ({$column}) AGAINST ({$placeholder} IN NATURAL LANGUAGE MODE)",

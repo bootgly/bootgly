@@ -2,6 +2,7 @@
 
 use function Bootgly\ABI\remove_recursively;
 use Bootgly\ACI\Queues;
+use Bootgly\ACI\Queues\Drivers\File;
 use Bootgly\ACI\Queues\Job;
 use Bootgly\ACI\Queues\tests\Recorder;
 use Bootgly\ACI\Tests\Doubles\Fake\Clock;
@@ -12,7 +13,7 @@ require_once __DIR__ . '/Recorder.php';
 
 
 return new Test(
-   description: 'File driver writes jobs through File->replace(): plain-write mode, lazy directories, link replaced, no temporary left',
+   description: 'File driver writes jobs through File->replace(): private 0600 mode, lazy directories, link replaced, no temporary left',
    test: function () {
       // ! The permission bits of an entry
       $mode = static function (string $path): int {
@@ -27,25 +28,36 @@ return new Test(
 
          return $entries;
       };
+      // ! Find a job file by due timestamp prefix and job id
+      $find = static function (string $directory, int $available, string $id) use ($list): null|string {
+         $pattern = '/^' . sprintf('%011d', $available) . '-[0-9a-f]{16}-' . preg_quote($id, '/') . '\.job$/';
+         foreach ($list($directory) as $entry) {
+            if (preg_match($pattern, $entry) === 1) {
+               return $entry;
+            }
+         }
+
+         return null;
+      };
       $directory = Temporaries::reserve('queue-write-replace');
       $previous = umask(0027);
 
       try {
          $Queues = new Queues(['path' => "{$directory}/queues", 'clock' => new Clock(1_000_000_000)]);
 
-         // @ The first enqueue creates `ready/` lazily and gets the plain-write mode
+         // @ The first enqueue creates `ready/` lazily and gets private 0600 mode
          $Queue = $Queues->fetch('default');
          $Job = new Job(Recorder::class, ['n' => 1]);
          $enqueued = $Queue->enqueue($Job);
          $ready = "{$directory}/queues/default/ready";
-         $name = sprintf('%011d-%s.job', 1_000_000_000, $Job->id);
+         $name = $find($ready, 1_000_000_000, $Job->id);
          yield assert(
-            assertion: $enqueued === true && is_file("{$ready}/{$name}") && $mode("{$ready}/{$name}") === 0640,
-            description: 'enqueue() creates ready/ lazily and writes the job with 0666 minus the umask (0640 under 0027), got: '
-               . (is_file("{$ready}/{$name}") ? decoct($mode("{$ready}/{$name}")) : 'no file')
+            assertion: $enqueued === true && $name !== null && is_file("{$ready}/{$name}") && $mode("{$ready}/{$name}") === 0600,
+            description: 'enqueue() creates ready/ lazily and writes the job with private 0600 permissions under umask 0027, got: '
+               . ($name !== null && is_file("{$ready}/{$name}") ? decoct($mode("{$ready}/{$name}")) : 'no file')
          );
          yield assert(
-            assertion: $list($ready) === [$name],
+            assertion: $name !== null && $list($ready) === [$name],
             description: 'no temporary is left beside the job, got: ' . json_encode($list($ready))
          );
 
@@ -53,9 +65,15 @@ return new Test(
          $victim = "{$directory}/victim.txt";
          file_put_contents($victim, 'untouched');
          $Linked = new Job(Recorder::class, ['n' => 2]);
-         $linked = sprintf('%011d-%s.job', 1_000_000_000, $Linked->id);
+         $linked = sprintf('%011d-%016x-%s.job', 1_000_000_000, 1, $Linked->id);
          symlink($victim, "{$ready}/{$linked}");
-         $replaced = $Queue->enqueue($Linked);
+         $Driver = $Queues->Drivers->fetch();
+         $Write = Closure::bind(
+            fn (string $dir, string $file, string $bytes): bool => $this->write($dir, $file, $bytes),
+            $Driver,
+            File::class
+         );
+         $replaced = $Write($ready, $linked, serialize($Linked));
          clearstatcache(true);
          yield assert(
             assertion: $replaced === true
@@ -68,10 +86,10 @@ return new Test(
          // @ release() rewrites the job into ready/ through the same writer
          $Reserved = $Queue->reserve();
          $released = $Reserved instanceof Job && $Queue->release($Reserved, 60);
-         $rewritten = $Reserved instanceof Job ? sprintf('%011d-%s.job', 1_000_000_060, $Reserved->id) : '';
+         $rewritten = $Reserved instanceof Job ? $find($ready, 1_000_000_060, $Reserved->id) : null;
          yield assert(
-            assertion: $released === true && is_file("{$ready}/{$rewritten}") && $mode("{$ready}/{$rewritten}") === 0640,
-            description: 'release() rewrites the job into ready/ with the plain-write mode'
+            assertion: $released === true && $rewritten !== null && is_file("{$ready}/{$rewritten}") && $mode("{$ready}/{$rewritten}") === 0600,
+            description: 'release() rewrites the job into ready/ with private 0600 mode'
          );
 
          // @ A queue whose root cannot hold directories refuses the write

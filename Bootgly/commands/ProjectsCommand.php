@@ -12,7 +12,6 @@ namespace Bootgly\commands;
 
 
 use const BOOTGLY_ROOT_DIR;
-use const BOOTGLY_STORAGE_DIR;
 use const BOOTGLY_TTY;
 use const BOOTGLY_WORKING_DIR;
 use const GLOB_ONLYDIR;
@@ -81,12 +80,10 @@ use function trim;
 use function unlink;
 use Exception;
 use RuntimeException;
-use Throwable;
 
 use const Bootgly\ABI\BOOTSTRAP_FILENAME;
 use const Bootgly\CLI;
 use Bootgly\ACI\Logs\Data\Record;
-use Bootgly\ACI\Process\State;
 use Bootgly\ACI\Process\States;
 use Bootgly\ACI\VCS\Git;
 use Bootgly\ACI\VCS\Remotes;
@@ -832,24 +829,18 @@ class ProjectsCommand extends Command
          if ($all === false) {
             continue;
          }
-         $files = glob(BOOTGLY_STORAGE_DIR . "pids/{$id}.*.json") ?: [];
-         if (is_file(BOOTGLY_STORAGE_DIR . "pids/{$id}.json") === true) {
-            $files[] = BOOTGLY_STORAGE_DIR . "pids/{$id}.json";
-         }
-         foreach ($files as $file) {
+         $seen = [];
+         foreach (States::list($id) as $file) {
             $basename = basename($file, '.json');
             $qualifier = $basename === $id ? '' : substr($basename, strlen($id) + 1);
-            if (array_key_exists($qualifier, $instances) === true) {
+            if (array_key_exists($qualifier, $instances) === true || isSet($seen[$qualifier]) === true) {
                continue;
             }
+            $seen[$qualifier] = true;
             // ! A tombstone (empty document) has nothing left to show but its
             //   qualifier; a stale document keeps what its master last wrote
-            try {
-               $data = new State($id, $qualifier !== '' ? $qualifier : null)->read();
-            }
-            catch (Throwable) {
-               $data = null;
-            }
+            $State = States::resolve($id, $qualifier !== '' ? $qualifier : null);
+            $data = $State?->read();
             $rows[] = $this->shape($path, $id, $qualifier, $data, alive: false);
          }
       }
@@ -942,12 +933,8 @@ class ProjectsCommand extends Command
       //   document's `tap` field is advisory, never a trusted path
       $tap = false;
       if ($alive === true && $type === 'WPI') {
-         try {
-            $tap = file_exists(new State($id, $qualifier !== '' ? $qualifier : null)->tapFile);
-         }
-         catch (Throwable) {
-            $tap = false;
-         }
+         $State = States::resolve($id, $qualifier !== '' ? $qualifier : null);
+         $tap = $State !== null && file_exists($State->tapFile);
       }
 
       // :
@@ -1060,8 +1047,8 @@ class ProjectsCommand extends Command
       }
 
       // ? Only when a documented (non-tombstone) state file actually exists
-      foreach (glob(BOOTGLY_STORAGE_DIR . 'pids/*.json') ?: [] as $file) {
-         if ((int) filesize($file) > 0) {
+      foreach (States::list() as $file) {
+         if ((int) @filesize($file) > 0) {
             CLI->Terminal->Output->render(
                '@#Green:Tip:@; state files exist but could not be verified — run @#Blue:projects show@; as the service account that started those projects (never @#red:sudo bootgly@;).@..;'
             );

@@ -67,8 +67,11 @@ return new Test(
       };
 
       $project = 'Demo/HTTP_Server_CLI';
+      $encoded = Projects::encode($project);
       $unit = 'bootgly-Demo-HTTP_Server_CLI.service';
-      $staging = BOOTGLY_STORAGE_DIR . 'systemd';
+      $projectsRoot = BOOTGLY_STORAGE_DIR . 'projects';
+      $projectRoot = "{$projectsRoot}/{$encoded}";
+      $staging = "{$projectRoot}/systemd";
       $staged = "{$staging}/{$unit}";
       $systemd = Inits::detect() === Inits::Systemd;
       // ! A box where the feature was used for real has the unit installed:
@@ -97,10 +100,10 @@ return new Test(
             description: 'a bare --user is refused, not ignored'
          );
 
-         // # A storage directory the boot took from the environment travels in both
-         //   units — server and schedule worker: a service starts with none of the
-         //   caller's variables — with or without its trailing separator; one the
-         //   boot did not take (a pre-defined constant won) does not
+         // # A storage directory the boot took from the environment travels in all
+         //   units — server, schedule worker, and queue worker: a service starts with
+         //   none of the caller's variables — with or without its trailing separator;
+         //   one the boot did not take (a pre-defined constant won) does not
          $base = rtrim(BOOTGLY_STORAGE_DIR, '/');
          $Compose = new ReflectionMethod(ProjectCommand::class, 'compose');
          $compose = static function (string $value) use ($Command, $Compose, $project): array {
@@ -115,14 +118,19 @@ return new Test(
             return array_map(static fn (Service $Service): array => $Service->environment, $Services);
          };
          $carried = ['BOOTGLY_STORAGE_DIR' => $base];
+         $allCandidates = $Compose->invoke($Command, $project, BOOTGLY_WORKING_DIR . "projects/{$project}/", 'deploy', true);
 
          yield assert(
-            assertion: $compose($base) === [$carried, $carried]
-               && $compose("{$base}/") === [$carried, $carried]
-               && $compose('/somewhere/else') === [[], []]
-               && $compose('') === [[], []]
-               && $Compose->invoke($Command, $project, BOOTGLY_WORKING_DIR . "projects/{$project}/", 'deploy', true)[1]->environment === [],
-            description: 'the server and the schedule units carry the storage directory the boot took from the environment, and nothing otherwise'
+            assertion: $compose($base) === [$carried, $carried, $carried]
+               && $compose("{$base}/") === [$carried, $carried, $carried]
+               && $compose('/somewhere/else') === [[], [], []]
+               && $compose('') === [[], [], []]
+               && $allCandidates[1]->environment === []
+               && $allCandidates[1]->reload === '/bin/kill -USR2 $MAINPID'
+               && $allCandidates[2]->unit === 'bootgly-Demo-HTTP_Server_CLI.queue.service'
+               && $allCandidates[2]->reload === ''
+               && $allCandidates[2]->environment === [],
+            description: 'the server, schedule and queue units carry the storage directory the boot took from the environment; schedule carries ExecReload and queue omits it'
          );
 
          // # The platform decides the rest
@@ -138,13 +146,15 @@ return new Test(
                   && str_contains($rendered, "User={$user}\n")
                   && str_contains($rendered, 'ExecStart=' . PHP_BINARY . ' ')
                   && str_contains($rendered, " project {$project} start -f\n")
-                  && str_contains($rendered, 'After=network-online.target postgresql.service')
+                  && str_contains($rendered, 'After=network-online.target postgresql.service mysql.service mysqld.service mariadb.service redis.service redis-server.service valkey.service')
+                  && str_contains($rendered, "StartLimitIntervalSec=0\n")
+                  && str_contains($rendered, 'StartLimitBurst=') === false
                   && str_contains($rendered, 'Environment=') === false
                   && str_contains($output, 'needs root')
                   && str_contains($output, 'sudo install -m 0644 -o root -g root ')
                   && str_contains($output, "sudo systemctl enable {$unit}")
                   && str_contains($output, '--now') === false,
-               description: 'without root the unit is staged under storage/systemd with the install commands, enable without --now — got: ' . $output
+               description: 'without root the unit is staged under storage/projects/<scope>/systemd with resilient StartLimitIntervalSec=0, DB+Redis After=, and install commands — got: ' . $output
             );
 
             // # …and `--now` reaches the printed command only when asked for
@@ -326,12 +336,15 @@ return new Test(
          putenv($inherited !== false ? "BOOTGLY_STORAGE_DIR={$inherited}" : 'BOOTGLY_STORAGE_DIR');
          @unlink($staged);
          @unlink("{$staging}/bootgly-Demo-HTTP_Server_CLI.schedule.service");
+         @unlink("{$staging}/bootgly-Demo-HTTP_Server_CLI.queue.service");
          if (is_link($staging)) {
             @unlink($staging);
          }
          else {
             @rmdir($staging);
          }
+         @rmdir($projectRoot);
+         @rmdir($projectsRoot);
       }
    },
    // ! Root takes the install branch for real — never from a test suite

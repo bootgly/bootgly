@@ -73,5 +73,7 @@ return new Suite(
       '8.15-s3-reader-inspect',
       // # 1.4.6: the wait of a disk, and the completion's floor
       '7.13-s3-fake-timeout',
+      // # 1.5.0: default local Storage disk isolates mounted projects under storage/projects/<scope>/files
+      '3.2-project-isolation',
    ]
 );

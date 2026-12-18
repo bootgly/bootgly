@@ -17,7 +17,9 @@ use const LOCK_NB;
 use const LOCK_SH;
 use const LOCK_UN;
 use function bin2hex;
+use function chdir;
 use function chmod;
+use function clearstatcache;
 use function closedir;
 use function ctype_digit;
 use function decoct;
@@ -34,8 +36,9 @@ use function ftell;
 use function ftruncate;
 use function function_exists;
 use function fwrite;
+use function getcwd;
+use function in_array;
 use function is_array;
-use function is_dir;
 use function is_file;
 use function is_link;
 use function is_resource;
@@ -72,6 +75,8 @@ use RuntimeException;
 use Throwable;
 use WeakReference;
 
+use Bootgly\ABI\Context;
+
 
 class State
 {
@@ -93,6 +98,8 @@ class State
    public string $tapFile;
 
    // * Metadata
+   private string $project;
+   private bool $discover;
    private string $pidsDir;
    /** @var resource|null */
    private mixed $lockHandle = null;
@@ -132,12 +139,37 @@ class State
    }
 
 
-   public function __construct (string $id, null|string $instance = null)
+   public function __construct (
+      string $id,
+      null|string $instance = null,
+      null|string $project = null
+   )
    {
-      $this->pidsDir = BOOTGLY_STORAGE_DIR . 'pids/';
+      $this->discover = $project !== null;
+      if ($project === null) {
+         $this->project = Context::$project;
+         $this->pidsDir = Context::locate('pids/');
+      }
+      else {
+         if (
+            $project !== ''
+            && (
+               strlen($project) > 255
+               || preg_match('/^(?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2})+$/D', $project) !== 1
+               || preg_match('/^\.+$/D', $project) === 1
+            )
+         ) {
+            throw new RuntimeException("Unsafe process state project slug: {$project}");
+         }
+         $this->project = $project;
+         $storage = rtrim(BOOTGLY_STORAGE_DIR, '/') . '/';
+         $this->pidsDir = $project !== ''
+            ? "{$storage}projects/{$project}/pids/"
+            : "{$storage}pids/";
+      }
 
-      if (is_dir($this->pidsDir) === false) {
-         @mkdir($this->pidsDir, 0755, true);
+      if ($this->discover === false) {
+         $this->prepare();
       }
       // ! Upgrade repair: an older release delegated the shared directory to
       //   the configured runtime UID. A privileged launch reclaims that exact
@@ -226,6 +258,12 @@ class State
       }
 
       if ($this->lockHandle !== null && $this->ownerPID !== $currentPID) {
+         return false;
+      }
+      if ($this->guard() === false) {
+         return false;
+      }
+      if ($this->discover === true && $this->protect(true) !== null) {
          return false;
       }
 
@@ -369,9 +407,16 @@ class State
     */
    public function save (array $data): void
    {
+      clearstatcache(true, $this->pidFile);
       $JSON = json_encode($data);
-      if ($JSON === false || is_link($this->pidFile)) {
+      if ($JSON === false || $this->guard() === false || is_link($this->pidFile)) {
          throw new RuntimeException("Can not save process state to {$this->pidFile}");
+      }
+      if ($this->discover === true) {
+         $refusal = $this->protect(true);
+         if ($refusal !== null) {
+            throw new RuntimeException("Can not save process state to {$this->pidFile}: {$refusal}");
+         }
       }
 
       $temporary = "{$this->pidFile}." . bin2hex(random_bytes(8)) . '.tmp';
@@ -411,7 +456,10 @@ class State
          }
 
          if ($written) {
-            $renamed = @rename($temporary, $this->pidFile);
+            clearstatcache(true, $this->pidFile);
+            if ($this->guard() && is_link($this->pidFile) === false) {
+               $renamed = @rename($temporary, $this->pidFile);
+            }
          }
       }
       finally {
@@ -721,7 +769,7 @@ class State
    {
       // ? Re-run immediately before handoff as a final identity/mode check and
       //   to repair a legacy runtime-owned directory on an upgraded root boot.
-      if ($this->protect() !== null) {
+      if ($this->guard() === false || $this->protect($this->discover) !== null) {
          return false;
       }
       $pids = rtrim($this->pidsDir, '/');
@@ -816,6 +864,13 @@ class State
     */
    public function sweep (int $minAge = self::ORPHAN_TTL): int
    {
+      if ($this->guard() === false) {
+         return 0;
+      }
+      if ($this->discover === true && $this->protect(true) !== null) {
+         return 0;
+      }
+
       // ? The same contract `tombstone()` enforces: a real, contained,
       //   non-symlinked directory this process administers.
       $pids = rtrim($this->pidsDir, '/');
@@ -938,11 +993,14 @@ class State
 
    public function clean (): bool
    {
+      $Handle = $this->lockHandle;
       if (
          $this->locked === false
-         || $this->lockHandle === null
+         || $Handle === null
          || $this->ownerPID !== posix_getpid()
-         || $this->verify($this->lockHandle) === false
+         || $this->guard() === false
+         || ($this->discover === true && $this->protect(true) !== null)
+         || $this->verify($Handle) === false
       ) {
          return false;
       }
@@ -974,7 +1032,10 @@ class State
       //   SIGKILL). It already has pathname authority by contract, so allow it
       //   to remove only a still-regular, contained PID/command inode when an
       //   in-place tombstone is impossible. The lock file never takes this path.
-      $storage = @lstat(rtrim(BOOTGLY_STORAGE_DIR, '/'));
+      $root = $this->project !== ''
+         ? rtrim(BOOTGLY_STORAGE_DIR, '/') . "/projects/{$this->project}"
+         : rtrim(BOOTGLY_STORAGE_DIR, '/');
+      $storage = @lstat($root);
       $directory = @lstat(rtrim($this->pidsDir, '/'));
       $state = @lstat($file);
       if (
@@ -994,38 +1055,238 @@ class State
    }
 
    /**
-    * Validate the shared state directory and reclaim legacy ownership on a
-    * privileged launch. Its trusted owner/group are inherited from the storage
-    * root, preserving an ordinary non-root project administrator's ability to
-    * create new instances without granting a distinct runtime UID authority
-    * over every service pathname.
+    * Create the process state directory (and project subtree when mounted)
+    * without leaving group-write bits behind under a permissive umask or
+    * stripping a shared POSIX group ACL mask, and never traversing a symlink.
+    */
+   private function prepare (): void
+   {
+      $storage = rtrim(BOOTGLY_STORAGE_DIR, '/');
+      $pids = rtrim($this->pidsDir, '/');
+      $EUID = posix_geteuid();
+      $rootState = @lstat('/');
+      $rootUID = is_array($rootState) ? (int) $rootState['uid'] : 0;
+      $trustedOwners = $EUID === 0 ? [0, $rootUID] : [0, $rootUID, $EUID];
+
+      // ?: Unmounted / legacy kit-level `storage/pids/`
+      if ($this->project === '') {
+         if (is_link($storage) || is_link($pids)) {
+            return;
+         }
+         $storageState = @lstat($storage);
+         if (is_array($storageState)) {
+            if (
+               ((int) $storageState['mode'] & 0170000) !== 0040000
+               || ((int) $storageState['mode'] & 0022) !== 0
+            ) {
+               return;
+            }
+         }
+         if (@lstat($pids) === false) {
+            $previousMask = umask(0022);
+            try {
+               @mkdir($pids, 0755, true);
+            }
+            finally {
+               umask($previousMask);
+            }
+         }
+
+         return;
+      }
+
+      // !
+      $projects = "{$storage}/projects";
+      $projectRoot = "{$projects}/{$this->project}";
+
+      // ? Never create inside a symlinked ancestor or pids leaf (protect() reports it)
+      if (
+         is_link($storage)
+         || is_link($projects)
+         || is_link($projectRoot)
+         || is_link($pids)
+      ) {
+         return;
+      }
+
+      // ? Validate pre-existing kit storage/ and storage/projects/ — when storage/
+      //   is missing on a fresh kit, let Context::prepare() create it safely
+      foreach ([$storage, $projects] as $ancestor) {
+         $state = @lstat($ancestor);
+         if (is_array($state) === false) {
+            continue;
+         }
+         $modeBits = (int) $state['mode'];
+         if (
+            ($modeBits & 0170000) !== 0040000
+            || ($modeBits & 0002) !== 0
+            || (($modeBits & 0020) !== 0 && ($modeBits & 01000) === 0)
+            || in_array((int) $state['uid'], $trustedOwners, true) === false
+         ) {
+            return;
+         }
+      }
+
+      $projectState = @lstat($projectRoot);
+      if (is_array($projectState)) {
+         if (
+            ((int) $projectState['mode'] & 0170000) !== 0040000
+            || ((int) $projectState['mode'] & 0022) !== 0
+            || in_array((int) $projectState['uid'], $trustedOwners, true) === false
+         ) {
+            return;
+         }
+      }
+
+      // @ Ensure `storage/`, `storage/projects` and `storage/projects/<scope>` exist
+      //   with safe multi-user permissions without stripping a group ACL mask
+      if (Context::prepare($this->pidsDir) === false) {
+         return;
+      }
+
+      clearstatcache(true, $pids);
+      if (is_link($pids) === false && @lstat($pids) === false) {
+         $previousMask = umask(0022);
+         try {
+            @mkdir($pids, 0755);
+         }
+         finally {
+            umask($previousMask);
+         }
+      }
+   }
+
+   /**
+    * Verify that `pids/` and every storage ancestor under this state scope are
+    * plain paths (never symbolic links) immediately before a mutating
+    * filesystem operation.
+    *
+    * @phpstan-impure Filesystem symlink state can change between checks.
+    */
+   private function guard (): bool
+   {
+      $storage = rtrim(BOOTGLY_STORAGE_DIR, '/');
+      $pids = rtrim($this->pidsDir, '/');
+      $paths = $this->project !== ''
+         ? [$storage, "{$storage}/projects", "{$storage}/projects/{$this->project}", $pids]
+         : [$storage, $pids];
+
+      foreach ($paths as $path) {
+         clearstatcache(true, $path);
+         if (is_link($path)) {
+            return false;
+         }
+      }
+
+      // :
+      return true;
+   }
+
+   /**
+    * Validate the state directory and reclaim legacy ownership on a
+    * privileged launch. Its trusted owner/group are inherited from the project
+    * storage root (when mounted) or kit storage root (when unmounted),
+    * preserving an ordinary non-root administrator's ability to create new
+    * instances without granting a distinct runtime UID authority over another
+    * project's pathnames.
+    *
+    * @param bool $enforceOwner Enforce trusted ancestor/project ownership even on a discovery-mode State.
     *
     * @return null|string `null` when the directory is safe; otherwise the
     *    check that refused it, naming the offending path (for the operator).
     */
-   private function protect (): null|string
+   private function protect (bool $enforceOwner = false): null|string
    {
       $storage = rtrim(BOOTGLY_STORAGE_DIR, '/');
       $pids = rtrim($this->pidsDir, '/');
-      // ? Never follow a link at either level.
-      foreach ([$storage, $pids] as $path) {
-         if (is_link($path)) {
-            return "symbolic link: {$path}";
+      $EUID = posix_geteuid();
+      $checkOwner = $this->discover === false || $enforceOwner === true;
+      $rootState = @lstat('/');
+      $rootUID = is_array($rootState) ? (int) $rootState['uid'] : 0;
+      $trustedOwners = $EUID === 0 ? [0, $rootUID] : [0, $rootUID, $EUID];
+      $ownerReason = $EUID === 0 ? 'is not root' : "is neither root nor effective user ({$EUID})";
+
+      if ($this->project !== '') {
+         $projects = "{$storage}/projects";
+         $projectRoot = "{$projects}/{$this->project}";
+
+         // ? Never follow a link at any level.
+         foreach ([$storage, $projects, $projectRoot, $pids] as $path) {
+            clearstatcache(true, $path);
+            if (is_link($path)) {
+               return "symbolic link: {$path}";
+            }
+         }
+
+         // ? Kit-level storage/ and storage/projects/ may carry a sticky
+         //   group-writable mode (e.g. 1775 under a shared group ACL); world-writable
+         //   (even with sticky) and non-sticky group-writable are always refused.
+         foreach ([$storage, $projects] as $ancestor) {
+            $state = @lstat($ancestor);
+            if (is_array($state) === false) {
+               return "cannot be inspected (lstat failed): {$ancestor}";
+            }
+            $modeBits = (int) $state['mode'];
+            if (($modeBits & 0170000) !== 0040000) {
+               return "not a directory: {$ancestor}";
+            }
+            if (($modeBits & 0002) !== 0) {
+               $mode = decoct($modeBits & 07777);
+               return "world-writable (0{$mode}): {$ancestor}";
+            }
+            if (($modeBits & 0020) !== 0 && ($modeBits & 01000) === 0) {
+               $mode = decoct($modeBits & 07777);
+               return "group/world-writable without sticky bit (0{$mode}): {$ancestor}";
+            }
+            if ($checkOwner && in_array((int) $state['uid'], $trustedOwners, true) === false) {
+               return "owner {$state['uid']} {$ownerReason}: {$ancestor}";
+            }
+         }
+
+         // ? The project's own storage root is its trusted administrator:
+         //   a real directory nobody else may write into, owned by root (on a
+         //   root launch) or by root/effective user (on a non-root launch).
+         $administrator = @lstat($projectRoot);
+         if (is_array($administrator) === false) {
+            return "cannot be inspected (lstat failed): {$projectRoot}";
+         }
+         if (((int) $administrator['mode'] & 0170000) !== 0040000) {
+            return "not a directory: {$projectRoot}";
+         }
+         if (((int) $administrator['mode'] & 0022) !== 0) {
+            $mode = decoct((int) $administrator['mode'] & 07777);
+            return "group/world-writable (0{$mode}): {$projectRoot}";
+         }
+         if ($checkOwner && in_array((int) $administrator['uid'], $trustedOwners, true) === false) {
+            return "owner {$administrator['uid']} {$ownerReason}: {$projectRoot}";
          }
       }
-      // ? The storage root is the trusted administrator: a real directory
-      //   that nobody else may write into.
-      $administrator = @lstat($storage);
-      if (is_array($administrator) === false) {
-         return "cannot be inspected (lstat failed): {$storage}";
+      else {
+         // ? Never follow a link at either level.
+         foreach ([$storage, $pids] as $path) {
+            clearstatcache(true, $path);
+            if (is_link($path)) {
+               return "symbolic link: {$path}";
+            }
+         }
+         // ? The storage root is the trusted administrator: a real directory
+         //   that nobody else may write into.
+         $administrator = @lstat($storage);
+         if (is_array($administrator) === false) {
+            return "cannot be inspected (lstat failed): {$storage}";
+         }
+         if (((int) $administrator['mode'] & 0170000) !== 0040000) {
+            return "not a directory: {$storage}";
+         }
+         if (((int) $administrator['mode'] & 0022) !== 0) {
+            $mode = decoct((int) $administrator['mode'] & 07777);
+            return "group/world-writable (0{$mode}): {$storage}";
+         }
+         if ($enforceOwner && in_array((int) $administrator['uid'], $trustedOwners, true) === false) {
+            return "owner {$administrator['uid']} {$ownerReason}: {$storage}";
+         }
       }
-      if (((int) $administrator['mode'] & 0170000) !== 0040000) {
-         return "not a directory: {$storage}";
-      }
-      if (((int) $administrator['mode'] & 0022) !== 0) {
-         $mode = decoct((int) $administrator['mode'] & 07777);
-         return "group/world-writable (0{$mode}): {$storage}";
-      }
+
       $before = @lstat($pids);
       if (is_array($before) === false) {
          return "cannot be inspected (lstat failed): {$pids}";
@@ -1034,17 +1295,39 @@ class State
          return "not a directory: {$pids}";
       }
 
-      // @ Reclaim a legacy runtime-owned directory on a privileged launch.
-      $EUID = posix_geteuid();
-      if ($EUID === 0) {
+      // @ Reclaim a legacy runtime-owned directory on a privileged launch
+      //   (never during read-only discovery, and never via pathname chmod).
+      if ($this->discover === false && $EUID === 0) {
          if (@lchown($pids, (int) $administrator['uid']) === false) {
             return "lchown failed: {$pids}";
          }
          if (@lchgrp($pids, (int) $administrator['gid']) === false) {
             return "lchgrp failed: {$pids}";
          }
-         if (@chmod($pids, 0755) === false) {
+
+         $previous = getcwd();
+         if (@chdir($pids) === false) {
             return "chmod failed: {$pids}";
+         }
+         try {
+            clearstatcache(true);
+            $here = @lstat('.');
+            if (
+               is_array($here) === false
+               || $here['dev'] !== $before['dev']
+               || $here['ino'] !== $before['ino']
+               || (int) $here['uid'] !== (int) $administrator['uid']
+            ) {
+               return "replaced while being checked: {$pids}";
+            }
+            if (@chmod('.', 0755) === false) {
+               return "chmod failed: {$pids}";
+            }
+         }
+         finally {
+            if (is_string($previous) === false || @chdir($previous) === false) {
+               @chdir('/');
+            }
          }
       }
 
@@ -1069,7 +1352,8 @@ class State
       ) {
          $owner = "{$after['uid']}:{$after['gid']}";
          $trusted = "{$administrator['uid']}:{$administrator['gid']}";
-         return "owner {$owner} differs from the storage root's {$trusted}: {$pids}";
+         $label = $this->project !== '' ? 'project storage root\'s' : 'storage root\'s';
+         return "owner {$owner} differs from the {$label} {$trusted}: {$pids}";
       }
 
       // :
@@ -1079,6 +1363,13 @@ class State
    /** @return resource|null Open a regular lock file without following links. */
    private function open (string $file): mixed
    {
+      if ($this->guard() === false) {
+         return null;
+      }
+      if ($this->discover === true && $this->protect(true) !== null) {
+         return null;
+      }
+      clearstatcache(true, $file);
       if (is_link($file)) {
          return null;
       }

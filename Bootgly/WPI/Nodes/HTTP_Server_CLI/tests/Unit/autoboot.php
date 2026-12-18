@@ -305,5 +305,7 @@ return new Suite(
       '1.149-autotls-state-refusal',
       // # 1.5.0 (TCP-91 & H-HSC-19): 4 KiB inbound upload idle renewal and sweep-polled 408 body deadlines
       '1.150-upload_idle_and_body_deadlines',
+      // # 1.5.0: per-project upload sweep/measure isolation and Demotable scoping
+      '1.151-multi_project_uploads_and_demotable',
    ]
 );

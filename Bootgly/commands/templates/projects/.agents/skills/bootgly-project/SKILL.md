@@ -47,7 +47,7 @@ bootgly projects create Tool --interfaces=CLI --yes               # console app
 projects/Shop/
 ├── Shop.Project.php          ← the signature: returns the Project; named after the LAST path segment
 ├── router/                   ← WPI only: router.index.php lists route sets → routes/Welcome.routes.php
-├── schedule.php              ← cron jobs: `project Shop schedule run|list`
+├── schedule.php              ← cron jobs: `project Shop schedule run|list`; add `queues.php` for `project Shop queue run|list`
 ├── tests/autoboot.php        ← the Suites registry → tests/example/
 ├── AGENTS.md                 ← project agent guide (yours to extend; `.agents/` is gitignored & kit-managed)
 └── .gitignore                ← /vendor/, /.agents/, *.local.md, *.override.md and configs/**/.env
@@ -159,18 +159,18 @@ bootgly project Shop show                  # its running instances; if you did n
 PORT=18080 bootgly project Shop start      # WPI: daemonizes, prints the banner, returns
 curl -s http://localhost:18080/
 bootgly project Shop logs --since=15m      # past records; `logs -f` never exits
+bootgly project Shop queue run             # queue worker (from `queues.php`; `queue list` inspects)
 bootgly project Shop reload 18080          # hot-reload code (SIGUSR2)
 bootgly project Shop restart 18080
 bootgly project Shop stop 18080            # that instance only; no port = every instance
+bootgly project Shop startup               # systemd units: server, `.schedule` (`ExecReload`), `.queue`
 bootgly projects show --json               # every running instance in the kit
 ```
 
 - `start -f` (foreground), `-i` and `-m` keep the terminal busy, so run them only as a background task.
-- A CLI project runs `boot` in the foreground; its instance is its PID (`stop <PID>`). Interactivity is read from
-  STDIN, so a stdout pipe alone does not stop a full-screen program: `BOOTGLY_TTY=0` makes it run headless — the
-  platform's build skill gives its smoke test.
-- "Project not registered": create or import the project. Never hand-edit the registry.
-  "No project file found": the signature file is not named `<Leaf>.Project.php`.
+- A CLI project runs `boot` in the foreground (`stop <PID>`). Interactivity reads STDIN, so set `BOOTGLY_TTY=0`
+  to run headless — the platform's build skill gives its smoke test.
+- "Project not registered": create or import it (never edit the registry). "No project file found": check `<Leaf>.Project.php`.
 
 ## 8. Composer, per project
 

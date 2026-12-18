@@ -105,5 +105,10 @@ return new Suite(
       '13.1-queue-command',
       // # kit: project boot requires kit boot ready (host + Docker), physical per-project .agents/
       '8.14-kit-project-boot-guard',
+      // # 1.5.0: schedule live reload (SIGUSR2/SIGHUP) and project queue CLI + resilient systemd units
+      '5.2-project-schedule-reload',
+      '13.2-project-queue-and-startup-units',
+      // # 1.5.0: end-to-end two-project kit isolation across all 9 acceptance criteria
+      '14.1-multi-project-isolation-e2e',
    ]
 );

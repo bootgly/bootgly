@@ -68,6 +68,7 @@ return new Migration(
 );
 ```
 - Columns are `NOT NULL` by default; `nullable`/`default` are properties, assigned last. Types: `BigInteger Integer String Text Boolean Decimal Float Date Time Timestamp Timestamptz Json JsonB Uuid`; keys: `Primary Unique`.
+- `Types::Decimal` MUST call `->size(precision, scale)` on MySQL and PostgreSQL (bare `Decimal` throws `InvalidArgumentException`); SQLite uses `NUMERIC` affinity (IEEE-754 floats for fractions — use `Types::BigInteger` minor units for exact money).
 - Foreign key: `->reference('users')` on the column; delete rules via `$Table->reference('team_id', 'teams', 'id')->delete(References::Cascade)`. Unique index: `$Schema->index('votes', ['poll_id', 'voter'], unique: true)` in the list.
 - Schema changes go in a **new** migration (`$Schema->alter('notes', function (Blueprint $Table): void { … })`). Never edit or rename one that ran. `Down` reverses `Up`; MySQL DDL commits as it goes, PostgreSQL/SQLite roll back the list.
 - `migrate sync` rewrites history without running anything and needs an interactive confirmation. Leave it to the user.
@@ -155,6 +156,7 @@ $page = $Response->Database->paginate(Note::class); // reads ?page/?limit, sets 
 ```
 - Raw placeholders: `$1, $2` (PostgreSQL, SQLite), `?` (MySQL). The Builder writes them for you: `table(new Identifier('notes'))
   ->select(…)->filter(new Identifier('id'), Operators::Equal, $id)`, plus `order()`, `join()`, `aggregate()`, `lock(Locks::Update)`; `update()`/`delete()` require a `filter()`.
+- Literal text search: `->match($col, $term, Matches::Contains|StartsWith|EndsWith)` (or `*Insensitive` variants from `Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Matches`) escapes `!`, `%` and `_` with `ESCAPE '!'` across all dialects (leaving literal `\` intact regardless of MySQL `NO_BACKSLASH_ESCAPES` or PostgreSQL `standard_conforming_strings`, and using `LOWER(...) LIKE LOWER(...) ESCAPE '!'` on SQLite `*Insensitive` so `PRAGMA case_sensitive_like = ON` stays case-insensitive); `Matches::Like`/`Insensitive` keep raw `LIKE` wildcards.
 - `->output(new Identifier('id'))` (`RETURNING`) is **PostgreSQL only**; MySQL/SQLite throw, so read `->inserted`.
 - Relations: `$Notes->select()->filter(…)->load('Items')`. Outside a route (a command, a CLI project), build `$Database`
   as in §2 and follow the DBAL guide; a transaction there takes the blocking form below.

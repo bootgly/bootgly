@@ -14,9 +14,12 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares;
 use const DEBUG_BACKTRACE_IGNORE_ARGS;
 use function chr;
 use function constant;
+use function count;
 use function debug_backtrace;
 use function defined;
+use function extension_loaded;
 use function floor;
+use function function_exists;
 use function hash;
 use function inet_ntop;
 use function inet_pton;
@@ -25,6 +28,7 @@ use function is_int;
 use function is_numeric;
 use function is_string;
 use function max;
+use function posix_geteuid;
 use function str_pad;
 use function str_starts_with;
 use function strlen;
@@ -32,9 +36,13 @@ use function substr;
 use function trim;
 use Closure;
 use InvalidArgumentException;
+use RuntimeException;
+use WeakMap;
 
 use Bootgly\ABI\Clock;
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Resources\Cache;
+use Bootgly\ABI\Resources\Cache\Drivers\Shared;
 use Bootgly\API\Workables\Server\Middleware;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
@@ -114,6 +122,19 @@ class RateLimit implements Middleware, Sealing
    // * Metadata
    /** Shared cache key for the optional global aggregate counter. */
    private const string GLOBAL_KEY = '__global__';
+   /**
+    * Default `shared` instances constructed under uid 0 whose SysV attach was
+    * deferred until after privilege drop (or root-staying startup) so a root
+    * master never pins a root-owned segment into demoted workers.
+    *
+    * @var null|WeakMap<self,true>
+    */
+   private static null|WeakMap $Deferred = null;
+   /**
+    * Number of default `shared` instances currently awaiting deferred
+    * `verify()` after construction under uid 0.
+    */
+   public private(set) static int $deferred = 0;
 
 
    /**
@@ -134,6 +155,7 @@ class RateLimit implements Middleware, Sealing
     *    `Vary: Accept`) and `'Too Many Requests'` otherwise.
     *
     * @throws InvalidArgumentException When `$window` is below 1 or above half of `Cache::HORIZON`.
+    * @throws RuntimeException When the default `shared` store cannot attach or lacks ext-sysvshm/ext-sysvsem.
     */
    public function __construct (
       int $limit = 60,
@@ -209,18 +231,94 @@ class RateLimit implements Middleware, Sealing
          ? 'sliding'
          : 'fixed';
       $this->principalNamespace = 'v2:p:'
-         . hash('sha256', $this->scope)
+         . hash('sha256', Context::qualify($this->scope))
          . ":{$algorithmKey}:{$this->window}:";
       $this->globalNamespace = 'v2:g:'
-         . hash('sha256', $this->globalScope)
+         . hash('sha256', Context::qualify($this->globalScope))
          . ":{$this->window}:";
 
       // * Data
       $this->Cache = $Cache ?? new Cache([
          'driver' => 'shared',
-         'prefix' => 'ratelimit:',
+         'prefix' => Context::qualify('ratelimit:'),
          'clock' => $this->Clock,
       ]);
+
+      // @ Verify the default shared-memory store eagerly so missing extensions
+      //   or SysV owner/permission mismatches surface at startup instead of as
+      //   HTTP 500 on the first live request. Under uid 0, check extensions
+      //   only so a root master registering global middlewares before
+      //   fork()+demote() never pins a root-owned segment into demoted workers;
+      //   workers (and non-root servers) attach immediately, and callers may
+      //   also invoke probe() explicitly.
+      if ($Cache === null) {
+         if (function_exists('posix_geteuid') === false || posix_geteuid() !== 0) {
+            $this->probe();
+         }
+         else {
+            if (extension_loaded('sysvshm') === false || extension_loaded('sysvsem') === false) {
+               throw new RuntimeException('The Shared-memory cache driver requires ext-sysvshm and ext-sysvsem.');
+            }
+            if (self::$Deferred === null) {
+               /** @var WeakMap<self,true> $Deferred */
+               $Deferred = new WeakMap();
+               self::$Deferred = $Deferred;
+            }
+            self::$Deferred[$this] = true;
+            self::$deferred = count(self::$Deferred);
+         }
+      }
+   }
+
+   /**
+    * Probe every default `shared` instance whose SysV attach was deferred
+    * under uid 0.
+    *
+    * Invoked by the server once the runtime identity is established (inside a
+    * demoted startup child or directly when staying root) so SysV ownership,
+    * permission or attach failures abort startup before workers serve traffic.
+    *
+    * @throws RuntimeException When any deferred `shared` store cannot attach or fails its SysV guard.
+    */
+   public static function verify (): void
+   {
+      // ? Nothing deferred
+      if (self::$Deferred === null) {
+         self::$deferred = 0;
+
+         return;
+      }
+
+      // @@ Snapshot pending instances so verified entries can be cleared safely
+      $Pending = [];
+      foreach (self::$Deferred as $Instance => $_) {
+         $Pending[] = $Instance;
+      }
+      try {
+         foreach ($Pending as $Instance) {
+            $Instance->probe();
+            unset(self::$Deferred[$Instance]);
+         }
+      }
+      finally {
+         self::$deferred = count(self::$Deferred);
+      }
+   }
+
+   /**
+    * Eagerly attach and verify the counter store before serving live requests.
+    *
+    * When backed by the `shared` SysV driver, calls `Shared::probe()` so
+    * missing extensions and SysV owner/permission/attach errors surface at
+    * startup rather than on the first request. No-op for other drivers.
+    *
+    * @throws RuntimeException When the `shared` driver cannot attach or fails its SysV guard.
+    */
+   public function probe (): void
+   {
+      if ($this->Cache->Driver instanceof Shared) {
+         $this->Cache->Driver->probe();
+      }
    }
 
    public function process (object $Request, object $Response, Closure $next): object

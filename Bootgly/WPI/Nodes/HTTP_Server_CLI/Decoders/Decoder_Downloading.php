@@ -11,7 +11,6 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders;
 
 
-use const BOOTGLY_UPLOADS_DIR;
 use const PHP_MAXPATHLEN;
 use const UPLOAD_ERR_CANT_WRITE;
 use const UPLOAD_ERR_FORM_SIZE;
@@ -59,6 +58,7 @@ use function urlencode;
 use Throwable;
 
 use const Bootgly\WPI;
+use Bootgly\ABI\Context;
 use Bootgly\WPI\Endpoints\Servers\Decoder\States;
 use Bootgly\WPI\Endpoints\Servers\Disconnecting;
 use Bootgly\WPI\Endpoints\Servers\Packages;
@@ -1332,24 +1332,31 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                      // ? A record that already carries an error — the no-file
                      //   part above — skips every filesystem step: the two
                      //   guards below already read the same condition.
+                     $uploadsDir = Context::upload();
                      if (
                         $file['error'] === 0
-                        && ! is_dir(BOOTGLY_UPLOADS_DIR)
-                        && ! mkdir(BOOTGLY_UPLOADS_DIR, 0700, true)
-                        && ! is_dir(BOOTGLY_UPLOADS_DIR)
+                        && Context::prepare($uploadsDir) === false
                      ) {
                         $file['error'] = UPLOAD_ERR_CANT_WRITE;
                      }
+                     if (
+                        $file['error'] === 0
+                        && ! is_dir($uploadsDir)
+                     ) {
+                        if (! mkdir($uploadsDir, 0700, true) && ! is_dir($uploadsDir)) {
+                           $file['error'] = UPLOAD_ERR_CANT_WRITE;
+                        }
+                     }
 
                      if ($file['error'] === 0) {
-                        $freeSpace = disk_free_space(BOOTGLY_UPLOADS_DIR);
+                        $freeSpace = disk_free_space($uploadsDir);
                         if ($freeSpace !== false && $freeSpace < 1048576) {
                            $file['error'] = UPLOAD_ERR_CANT_WRITE;
                         }
                      }
 
                      if ($file['error'] === 0) {
-                        $tempFile = BOOTGLY_UPLOADS_DIR
+                        $tempFile = $uploadsDir
                            . bin2hex(random_bytes(16));
 
                         $handle = fopen($tempFile, 'x+b');
@@ -2147,7 +2154,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
       $this->bytesSinceDiskCheck += $chunkLength;
       if ($this->bytesSinceDiskCheck >= 1048576) {
          try {
-            $freeSpace = disk_free_space(BOOTGLY_UPLOADS_DIR);
+            $freeSpace = disk_free_space(Context::upload());
             if ($freeSpace !== false && $freeSpace < 1048576) {
                $file['error'] = UPLOAD_ERR_CANT_WRITE;
                $this->close();

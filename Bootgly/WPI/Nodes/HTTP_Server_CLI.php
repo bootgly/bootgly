@@ -13,6 +13,8 @@ namespace Bootgly\WPI\Nodes;
 
 use const BOOTGLY_ROOT_DIR;
 use const BOOTGLY_STORAGE_DIR;
+use const LOCK_EX;
+use const LOCK_NB;
 use const LOCK_SH;
 use const LOCK_UN;
 use const PCNTL_EINTR;
@@ -44,9 +46,11 @@ use const WNOHANG;
 use function array_chunk;
 use function array_key_first;
 use function array_keys;
-use function array_reverse;
+use function array_pop;
+use function array_shift;
 use function array_values;
 use function basename;
+use function chdir;
 use function clearstatcache;
 use function cli_set_process_title;
 use function count;
@@ -62,10 +66,11 @@ use function fread;
 use function fstat;
 use function function_exists;
 use function fwrite;
+use function getcwd;
 use function getenv;
-use function glob;
 use function hash;
 use function hash_equals;
+use function hexdec;
 use function hrtime;
 use function implode;
 use function in_array;
@@ -80,10 +85,12 @@ use function is_link;
 use function is_numeric;
 use function is_resource;
 use function is_string;
+use function is_writable;
 use function json_decode;
 use function lchgrp;
 use function lchown;
 use function lstat;
+use function ltrim;
 use function max;
 use function microtime;
 use function min;
@@ -108,6 +115,8 @@ use function posix_getuid;
 use function posix_kill;
 use function preg_match;
 use function preg_split;
+use function readlink;
+use function realpath;
 use function round;
 use function rtrim;
 use function scandir;
@@ -115,6 +124,7 @@ use function spl_object_id;
 use function sprintf;
 use function stat;
 use function str_contains;
+use function str_ends_with;
 use function str_replace;
 use function str_starts_with;
 use function stream_context_create;
@@ -134,6 +144,7 @@ use function substr;
 use function substr_count;
 use function time;
 use function trim;
+use function umask;
 use function usleep;
 use BackedEnum;
 use Closure;
@@ -152,12 +163,15 @@ use Throwable;
 use const Bootgly\ABI\BOOTSTRAP_FILENAME;
 use const Bootgly\WPI;
 use Bootgly\ABI\Configs as Configuring;
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Debugging\Data\Throwables\Exceptions;
 use Bootgly\ABI\Events\Selector;
 use Bootgly\ABI\IO\FS\File;
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Observability;
+use Bootgly\ACI\Process\State;
+use Bootgly\ACI\Process\States;
 use Bootgly\ACI\Tests\Fixture;
 use Bootgly\ACI\Tests\Suite;
 use Bootgly\ACI\Tests\Suite\Test;
@@ -194,6 +208,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Events;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Telemetry;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test as E2ETest;
 
@@ -400,6 +415,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
       // \
       parent::__construct($Mode);
+      Context::anchor();
       $this->challengeOwner = static::class . '#' . spl_object_id($this);
       // * Config
       $this->socket = $this->secure !== null
@@ -1055,6 +1071,18 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          );
       }
 
+      // @ On a mounted-project root launch with a runtime user, softly
+      //   provision the remaining per-project runtime directories so demoted
+      //   workers can write under a root-owned project storage subtree.
+      if (Context::$project !== '' && posix_getuid() === 0 && $this->user !== null) {
+         $this->provision([
+            'files' => 0o700,
+            'queues' => 0o700,
+            'schedule' => 0o700,
+            'security/jwt' => 0o700,
+         ], strict: false);
+      }
+
       // @ Keep the controller inode under the protected per-service process
       //   state namespace. Workers and a re-executed demoted master reopen
       //   independent descriptors without gaining pathname replacement rights.
@@ -1080,6 +1108,16 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $this->census();
       }
       $this->purge();
+      // @ A root server that does not demote verifies deferred RateLimit SysV
+      //   stores directly before forking workers.
+      if (posix_getuid() === 0 && $this->user === null) {
+         try {
+            RateLimit::verify();
+         }
+         catch (Throwable $Error) {
+            $this->refuse(Reporter::defuse($Error->getMessage()));
+         }
+      }
       // ? A root launch: the instance directory was made by the purge's
       //   demoted child — the workers must find it, the runtime user's own
       if (self::$Census !== null && posix_getuid() === 0 && $this->user !== null) {
@@ -1159,7 +1197,11 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          'observability' => 0o700,
          "observability/{$instance}" => 0o700,
       ];
-      $directory = BOOTGLY_STORAGE_DIR . "observability/{$instance}";
+      $base = Context::locate();
+      $prefix = Context::$project !== ''
+         ? 'projects/' . Context::$project . '/'
+         : '';
+      $directory = "{$base}observability/{$instance}";
 
       // @
       $demoted = posix_getuid() === 0 && $this->user !== null;
@@ -1172,38 +1214,72 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $user = posix_getpwnam((string) $this->user);
             $UID = $user === false ? -1 : (int) $user['uid'];
          }
-         foreach ($directories as $name => $mode) {
-            $path = BOOTGLY_STORAGE_DIR . $name;
-            if ($created === false && @lstat($path) === false) {
-               @mkdir($path, $mode);
+         // ? Prepare project ancestors fail-closed and verify every ancestor
+         //   inside kit storage is a plain directory (never a symlink)
+         if ($created === false && Context::prepare($directory) === false) {
+            $refusal = "storage/{$prefix}observability could not be prepared safely: the metrics endpoint keeps its snapshots there.";
+         }
+         if ($refusal === null) {
+            $storage = BOOTGLY_STORAGE_DIR === '/'
+               ? '/'
+               : rtrim(BOOTGLY_STORAGE_DIR, '/');
+            $ancestors = [$storage];
+            if (Context::$project !== '') {
+               $projectsRoot = $storage === '/'
+                  ? '/projects'
+                  : "{$storage}/projects";
+               $ancestors[] = $projectsRoot;
+               $ancestors[] = "{$projectsRoot}/" . Context::$project;
             }
-            clearstatcache(true, $path);
-            $entry = @lstat($path);
-            if (is_array($entry) === false || ((int) $entry['mode'] & 0170000) !== 0040000) {
-               $made = $created
-                  ? "the startup child running as {$this->user} did not create it — see the cleanup line above"
-                  : 'a link, another kind of file, or it could not be created';
-               $refusal = "storage/{$name} is not a plain directory ({$made}): the metrics endpoint keeps its snapshots there.";
-               break;
+            foreach ($ancestors as $ancestor) {
+               clearstatcache(true, $ancestor);
+               $ancestorState = @lstat($ancestor);
+               if (
+                  is_array($ancestorState) === false
+                  || ((int) $ancestorState['mode'] & 0170000) !== 0040000
+               ) {
+                  $refusal = "storage/{$prefix}observability has an unsafe ancestor (`{$ancestor}`): the metrics endpoint keeps its snapshots there.";
+                  break;
+               }
             }
-            if ((int) $entry['uid'] !== $UID) {
-               $refusal = "storage/{$name} belongs to another user: the metrics endpoint's snapshots must be this process' own.";
-               break;
-            }
-            if (((int) $entry['mode'] & 0o077) !== 0) {
-               $refusal = "storage/{$name} is open to other users: run `chmod 700 {$path}` before starting.";
-               break;
+         }
+         if ($refusal === null) {
+            foreach ($directories as $name => $mode) {
+               $path = "{$base}{$name}";
+               $label = "{$prefix}{$name}";
+               if ($created === false && @lstat($path) === false) {
+                  $previousMask = umask(0077);
+                  try {
+                     @mkdir($path, $mode);
+                  }
+                  finally {
+                     umask($previousMask);
+                  }
+               }
+               clearstatcache(true, $path);
+               $entry = @lstat($path);
+               if (is_array($entry) === false || ((int) $entry['mode'] & 0170000) !== 0040000) {
+                  $made = $created
+                     ? "the startup child running as {$this->user} did not create it — see the cleanup line above"
+                     : 'a link, another kind of file, or it could not be created';
+                  $refusal = "storage/{$label} is not a plain directory ({$made}): the metrics endpoint keeps its snapshots there.";
+                  break;
+               }
+               if ((int) $entry['uid'] !== $UID) {
+                  $refusal = "storage/{$label} belongs to another user: the metrics endpoint's snapshots must be this process' own.";
+                  break;
+               }
+               if (((int) $entry['mode'] & 0o077) !== 0) {
+                  $refusal = "storage/{$label} is open to other users: run `chmod 700 {$path}` before starting.";
+                  break;
+               }
             }
          }
       }
       // ? Without its snapshot directory the endpoint could only answer
       //   this worker's own metrics: the launch is refused
       if ($refusal !== null) {
-         $this->Logger->log(critical: "@\\;Server not started: {$refusal}@\\;");
-         if (Display::$segments === Display::NONE) {
-            fwrite(STDERR, "Server not started: {$refusal}\n");
-         }
-         exit(1);
+         $this->refuse($refusal);
       }
 
       // ? The check after the purge: the endpoint is ready
@@ -1255,14 +1331,28 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       // real-root launch. Never attempt the sweep under an ambiguous setuid
       // identity or when no runtime user was configured.
       if (posix_getuid() !== 0 || $this->user === null) {
+         if (posix_getuid() !== 0 && posix_geteuid() === 0 && RateLimit::$deferred > 0) {
+            $this->refuse('deferred RateLimit shared-memory verification cannot demote safely from a setuid-root process.');
+         }
          $this->Logger->log(
             critical: '@\;Startup upload orphan cleanup skipped: no safe non-root runtime identity is available.@.;'
          );
          return;
       }
 
+      // ! Preload Reporter and its sanitizers before fork()+demote() in case
+      //   the framework tree is not readable by the runtime identity.
+      Reporter::defuse('');
+      $Pair = @stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
       $PID = pcntl_fork();
       if ($PID < 0) {
+         if (is_array($Pair)) {
+            fclose($Pair[0]);
+            fclose($Pair[1]);
+         }
+         if (RateLimit::$deferred > 0) {
+            $this->refuse('privilege-separation fork failed before deferred RateLimit verification.');
+         }
          $this->Logger->log(
             critical: '@\;Startup upload orphan cleanup skipped: privilege-separation fork failed.@.;'
          );
@@ -1270,6 +1360,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       if ($PID === 0) {
+         if (is_array($Pair)) {
+            fclose($Pair[0]);
+         }
          // Auxiliary children must not retain descriptors that represent the
          // serving process or share the upload controller's flock identity.
          // ! An auxiliary child's exit is a handoff — the project keeps serving
@@ -1307,7 +1400,35 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
          $this->demote();
          if (posix_geteuid() === 0) {
+            if (is_array($Pair)) {
+               @fclose($Pair[1]);
+            }
             exit(1);
+         }
+
+         // @ Verify deferred RateLimit SysV shared-memory stores under the
+         //   real runtime UID before workers serve live traffic.
+         try {
+            RateLimit::verify();
+         }
+         catch (Throwable $Error) {
+            $message = trim(Reporter::defuse($Error->getMessage()));
+            if ($message === '') {
+               $message = 'Deferred RateLimit verification failed.';
+            }
+            $message = substr($message, 0, 4092);
+            if (is_array($Pair)) {
+               @fwrite($Pair[1], "ERR:{$message}");
+               @fclose($Pair[1]);
+            }
+            elseif (defined('STDERR') && is_resource(STDERR)) {
+               @fwrite(STDERR, "Server not started: {$message}\n");
+            }
+            exit(1);
+         }
+         if (is_array($Pair)) {
+            @fwrite($Pair[1], "OK\n");
+            @fclose($Pair[1]);
          }
 
          // @ The metrics endpoint's instance directory first — the sweep may
@@ -1325,6 +1446,10 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          exit(0);
       }
 
+      if (is_array($Pair)) {
+         fclose($Pair[1]);
+      }
+
       $status = 0;
       $reaped = $this->await($PID, $status, 5_000_000_000);
       $timedOut = $reaped === 0;
@@ -1338,20 +1463,36 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $reaped = $this->await($PID, $status, 1_000_000_000);
       }
 
+      $payload = '';
+      if (is_array($Pair)) {
+         stream_set_blocking($Pair[0], false);
+         $raw = @stream_get_contents($Pair[0], 4096);
+         if (is_string($raw)) {
+            $payload = $raw;
+         }
+         fclose($Pair[0]);
+      }
+
       // Never start workers while an untracked cleanup child may still be
       // traversing the upload tree. Parent exit also lets the system reaper
       // adopt a child stuck in uninterruptible kernel I/O.
       if ($reaped !== $PID && $reaped !== -1) {
-         $this->Logger->log(
-            critical: '@\;Startup aborted: the upload cleanup child could not be stopped and reaped safely.@.;'
-         );
-         exit(1);
+         $this->refuse('the upload cleanup child could not be stopped and reaped safely.');
       }
       if ($reaped === -1) {
-         $this->Logger->log(
-            critical: '@\;Startup aborted: the upload cleanup child status could not be verified.@.;'
-         );
-         exit(1);
+         $this->refuse('the upload cleanup child status could not be verified.');
+      }
+
+      if (str_starts_with($payload, 'ERR:')) {
+         $reason = trim(substr($payload, 4));
+         $this->refuse($reason !== '' ? $reason : 'Deferred RateLimit verification failed.');
+      }
+
+      $verified = is_array($Pair)
+         ? trim($payload) === 'OK'
+         : ($timedOut === false && pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0);
+      if (RateLimit::$deferred > 0 && $verified === false) {
+         $this->refuse('Deferred RateLimit verification did not complete in the demoted child.');
       }
 
       if (
@@ -1363,7 +1504,39 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $this->Logger->log(
             critical: '@\;Startup upload orphan cleanup was not completed by the demoted child.@.;'
          );
+         // ? An explicit exit(1) from the demoted child signals a fatal
+         //   startup preflight failure (demotion or deferred RateLimit probe):
+         //   abort before forking workers.
+         if ($timedOut === false && pcntl_wifexited($status) && pcntl_wexitstatus($status) === 1) {
+            if (is_resource($this->daemonReady)) {
+               @fwrite($this->daemonReady, 'fail!Startup upload orphan cleanup was not completed by the demoted child.');
+               @fclose($this->daemonReady);
+               $this->daemonReady = null;
+            }
+            exit(1);
+         }
       }
+   }
+
+   /**
+    * Refuse startup, reporting a sanitized reason to the logger, the daemon
+    * readiness channel (when detached) and STDERR (when display is silenced and
+    * STDERR is still open) before exiting.
+    */
+   private function refuse (string $reason): never
+   {
+      $defused = Reporter::defuse($reason);
+      $this->Logger->log(critical: "@\\;Server not started: {$defused}@\\;");
+      if (is_resource($this->daemonReady)) {
+         @fwrite($this->daemonReady, substr("fail!Server not started: {$defused}", 0, 1029));
+         @fclose($this->daemonReady);
+         $this->daemonReady = null;
+      }
+      if (Display::$segments === Display::NONE && defined('STDERR') && is_resource(STDERR)) {
+         @fwrite(STDERR, "Server not started: {$defused}\n");
+      }
+
+      exit(1);
    }
 
    /**
@@ -2147,6 +2320,13 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          );
       }
 
+      // ? Validate/prepare project storage ancestors before handing off the tree
+      if (Context::prepare($AutoTLS->path) === false) {
+         throw new RuntimeException(
+            "Auto-TLS storage tree `{$AutoTLS->path}` could not be prepared safely."
+         );
+      }
+
       // @ Hand the storage tree to the demoted runtime user
       if ($this->own($AutoTLS->path) === false) {
          throw new RuntimeException(
@@ -2171,10 +2351,17 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       if (str_starts_with($AutoTLS->challenges, $AutoTLS->path) === false) {
-         if (is_dir($AutoTLS->challenges) === false && mkdir($AutoTLS->challenges, 0700, true) === false) {
+         if (Context::prepare($AutoTLS->challenges) === false) {
             throw new RuntimeException(
-               "Auto-TLS challenge directory `{$AutoTLS->challenges}` could not be created."
+               "Auto-TLS challenge directory `{$AutoTLS->challenges}` could not be prepared safely."
             );
+         }
+         if (is_dir($AutoTLS->challenges) === false) {
+            if (mkdir($AutoTLS->challenges, 0700, true) === false && is_dir($AutoTLS->challenges) === false) {
+               throw new RuntimeException(
+                  "Auto-TLS challenge directory `{$AutoTLS->challenges}` could not be created."
+               );
+            }
          }
          if ($this->own($AutoTLS->challenges) === false) {
             throw new RuntimeException(
@@ -2297,10 +2484,104 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       $this->validator = 0;
       $this->helperReady = false;
 
-      foreach (glob(BOOTGLY_STORAGE_DIR . 'pids/*.json') ?: [] as $state) {
-         if (is_link($state) || $state === $this->Process->State->pidFile) {
+      $storage = rtrim(BOOTGLY_STORAGE_DIR, '/');
+      $projectsPrefix = "{$storage}/projects/";
+      $legacyPrefix = "{$storage}/pids/";
+      $activeProject = Context::$project;
+      $projectRoot = $activeProject !== '' ? Context::locate() : '';
+      $isolatedSpool = $projectRoot !== ''
+         && str_starts_with($AutoTLS->challenges, $projectRoot);
+      $EUID = posix_geteuid();
+      $allowedUIDs = [0, $EUID];
+      if ($this->user !== null) {
+         $userInfo = posix_getpwnam($this->user);
+         if (is_array($userInfo)) {
+            $allowedUIDs[] = (int) $userInfo['uid'];
+         }
+      }
+
+      foreach (States::list() as $state) {
+         if (
+            is_link($state)
+            || $state === $this->Process->State->pidFile
+            || str_ends_with($state, '.json') === false
+         ) {
             continue;
          }
+
+         // ? Resolve candidate project scope and state basename
+         $candidateProject = null;
+         $basename = '';
+         if (str_starts_with($state, $projectsPrefix)) {
+            $relative = substr($state, strlen($projectsPrefix));
+            $parts = explode('/', $relative);
+            if (count($parts) === 3 && $parts[1] === 'pids' && str_ends_with($parts[2], '.json')) {
+               $candidateProject = $parts[0];
+               $basename = substr($parts[2], 0, -5);
+            }
+         }
+         elseif (str_starts_with($state, $legacyPrefix)) {
+            $relative = substr($state, strlen($legacyPrefix));
+            if (str_contains($relative, '/') === false && str_ends_with($relative, '.json')) {
+               $candidateProject = '';
+               $basename = substr($relative, 0, -5);
+            }
+         }
+         if ($candidateProject === null || $basename === '') {
+            continue;
+         }
+
+         // ? Per-project isolated challenge spool: never delegate across projects
+         if ($isolatedSpool && $candidateProject !== $activeProject) {
+            continue;
+         }
+
+         // ? Verify the sibling .lock file is regular/0600 and owned by root,
+         //   this process or the configured runtime user
+         $lockFile = substr($state, 0, -5) . '.lock';
+         if (is_link($lockFile)) {
+            continue;
+         }
+         $lockBefore = @lstat($lockFile);
+         if (
+            is_array($lockBefore) === false
+            || ((int) $lockBefore['mode'] & 0170000) !== 0100000
+            || ((int) $lockBefore['mode'] & 0777) !== 0600
+            || in_array((int) $lockBefore['uid'], $allowedUIDs, true) === false
+         ) {
+            continue;
+         }
+
+         // ? Confirm the lock is actively held (contended) without following links
+         $Lock = @fopen($lockFile, 'rb');
+         if ($Lock !== false) {
+            try {
+               $lockOpened = @fstat($Lock);
+               clearstatcache(true, $lockFile);
+               $lockAfter = @lstat($lockFile);
+               if (
+                  is_array($lockOpened) === false
+                  || is_array($lockAfter) === false
+                  || $lockOpened['dev'] !== $lockBefore['dev']
+                  || $lockOpened['ino'] !== $lockBefore['ino']
+                  || $lockAfter['dev'] !== $lockBefore['dev']
+                  || $lockAfter['ino'] !== $lockBefore['ino']
+               ) {
+                  continue;
+               }
+               if (@flock($Lock, LOCK_EX | LOCK_NB)) {
+                  @flock($Lock, LOCK_UN);
+                  continue;
+               }
+            }
+            finally {
+               fclose($Lock);
+            }
+         }
+         elseif ((int) $lockBefore['uid'] === $EUID) {
+            continue;
+         }
+
          $decoded = $this->decode($state);
          $master = is_array($decoded) ? ($decoded['master'] ?? null) : null;
          $lease = is_array($decoded) ? ($decoded['AutoTLS'] ?? null) : null;
@@ -2318,12 +2599,42 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             continue;
          }
 
-         $status = file_get_contents("/proc/{$helper}/status");
+         // ? Canonical kernel-backed authentication proving $master holds this lock
+         try {
+            $CandidateState = new State($basename, null, project: $candidateProject);
+         }
+         catch (Throwable) {
+            continue;
+         }
+         if (
+            $CandidateState->pidFile !== $state
+            || $CandidateState->pidLockFile !== $lockFile
+            || $CandidateState->authenticate($master) === false
+         ) {
+            continue;
+         }
+
+         // ? Verify $helper is a live, non-zombie direct child of $master with
+         //   trusted UID and the ACME helper process title
+         $status = @file_get_contents("/proc/{$helper}/status");
          if (
             is_string($status) === false
             || preg_match('/^State:\s+Z/m', $status) === 1
-            || preg_match('/^PPid:\t(\d+)$/m', $status, $matches) !== 1
+            || preg_match('/^PPid:\s+(\d+)\s*$/m', $status, $matches) !== 1
             || (int) $matches[1] !== $master
+            || preg_match('/^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$/m', $status, $helperUIDs) !== 1
+            || (int) $helperUIDs[1] !== (int) $helperUIDs[2]
+            || (int) $helperUIDs[2] !== (int) $helperUIDs[3]
+            || (int) $helperUIDs[3] !== (int) $helperUIDs[4]
+            || in_array((int) $helperUIDs[1], $allowedUIDs, true) === false
+         ) {
+            continue;
+         }
+
+         $cmdline = @file_get_contents("/proc/{$helper}/cmdline");
+         if (
+            is_string($cmdline) === false
+            || str_contains($cmdline, ': ACME helper') === false
          ) {
             continue;
          }
@@ -3554,6 +3865,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     * (the demoted certifier and helper must read/write it). Root-created
     * ancestors inside the storage dir are handed over too — the runtime
     * identity must be able to TRAVERSE into its own tree.
+    *
+    * Shared project containers (`storage/projects` and
+    * `storage/projects/<scope>`) are never chowned: a target equal to either
+    * is refused, and ancestor handoff for any target beneath
+    * `storage/projects/<scope>/` is capped at `storage/projects/<scope>` even
+    * when no project context is mounted.
     */
    private function own (string $directory): bool
    {
@@ -3562,7 +3879,146 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          return true;
       }
 
-      if (is_link($directory) || is_dir($directory) === false) {
+      clearstatcache(true);
+
+      if ($directory === '' || str_contains($directory, "\0")) {
+         return false;
+      }
+
+      // ! Derive the canonical kit storage root and shared projects container
+      $kitStorage = '';
+      $kitPrefix = '';
+      $projects = '';
+      $relativePrefixes = [];
+      $anchor = null;
+      if (defined('BOOTGLY_STORAGE_DIR')) {
+         $rawStorage = BOOTGLY_STORAGE_DIR;
+         $rawPrefix = rtrim($rawStorage, '/');
+         $storageAbsolute = str_starts_with($rawStorage, '/');
+         if ($rawPrefix !== '' || $storageAbsolute) {
+            if (str_contains($rawStorage, "\0")) {
+               return false;
+            }
+            // ! Capture the shared process-wide relative anchor before early validation returns
+            $anchor = $storageAbsolute === false ? Context::anchor() : null;
+            $sawNamedSegment = false;
+            foreach (explode('/', $rawStorage) as $segment) {
+               if ($segment === '' || $segment === '.') {
+                  continue;
+               }
+               if ($segment === '..') {
+                  if ($storageAbsolute || $sawNamedSegment) {
+                     return false;
+                  }
+                  continue;
+               }
+               $sawNamedSegment = true;
+            }
+
+            if ($storageAbsolute) {
+               [$kitStorage] = self::normalize($rawStorage);
+            }
+            else {
+               if ($anchor === null) {
+                  return false;
+               }
+
+               $relativePrefixes[] = $rawPrefix;
+               [$lexicalStorage] = self::normalize($rawStorage);
+               if (
+                  $lexicalStorage !== ''
+                  && in_array($lexicalStorage, $relativePrefixes, true) === false
+               ) {
+                  $relativePrefixes[] = $lexicalStorage;
+               }
+
+               $anchorBase = rtrim($anchor, '/');
+               [$kitStorage] = self::normalize("{$anchorBase}/{$rawStorage}");
+            }
+
+            if ($kitStorage !== '') {
+               $kitPrefix = $kitStorage === '/' ? '/' : "{$kitStorage}/";
+               $projects = $kitStorage === '/' ? '/projects' : "{$kitStorage}/projects";
+            }
+         }
+      }
+
+      // ! Resolve relative paths against cwd (anchoring relative storage prefixes) and lexically normalize
+      $candidate = $directory;
+      if (str_starts_with($candidate, '/') === false) {
+         $currentCwd = getcwd();
+         if (is_string($currentCwd) === false) {
+            return false;
+         }
+
+         $rewritten = false;
+         if ($relativePrefixes !== [] && $currentCwd === $anchor) {
+            $stripped = $candidate;
+            while (str_starts_with($stripped, './') === true) {
+               $stripped = substr($stripped, 2);
+            }
+            $candidates = $stripped !== '' && $stripped !== $candidate
+               ? [$candidate, $stripped]
+               : [$candidate];
+            foreach ($candidates as $candidatePath) {
+               foreach ($relativePrefixes as $prefix) {
+                  if ($candidatePath === $prefix || str_starts_with($candidatePath, "{$prefix}/")) {
+                     $tail = substr($candidatePath, strlen($prefix));
+                     $candidate = $tail === ''
+                        ? $kitStorage
+                        : ($kitStorage === '/' ? $tail : "{$kitStorage}{$tail}");
+                     $rewritten = true;
+
+                     break 2;
+                  }
+               }
+            }
+         }
+         if ($rewritten === false) {
+            $cwdBase = rtrim($currentCwd, '/');
+            $candidate = "{$cwdBase}/{$candidate}";
+         }
+      }
+
+      [$normalized, $traversed, $touchedStorage] = self::normalize(
+         $candidate,
+         $kitStorage,
+         $kitPrefix
+      );
+      if ($normalized === '' || $normalized === '/' || ($traversed && $touchedStorage)) {
+         return false;
+      }
+
+      // ? Never chown `/`, kit storage, any ancestor of `storage/projects`,
+      //   `storage/projects`, or a direct project root `storage/projects/<scope>`,
+      //   and cap ancestor handoff at the project root for any target inside
+      //   `storage/projects/<scope>/` while keeping kit-level targets capped at
+      //   kit storage even when a project context is mounted.
+      $storage = $kitStorage;
+      $effectiveKit = $kitStorage;
+      $effectiveProjects = $projects;
+      if ($projects !== '') {
+         if (
+            $normalized === '/'
+            || $normalized === $kitStorage
+            || $normalized === $projects
+            || str_starts_with("{$projects}/", "{$normalized}/")
+         ) {
+            return false;
+         }
+
+         $projectsPrefix = "{$projects}/";
+         if (str_starts_with($normalized, $projectsPrefix)) {
+            $tail = explode('/', substr($normalized, strlen($projectsPrefix)), 2);
+            if (count($tail) < 2) {
+               return false;
+            }
+
+            $storage = "{$projects}/{$tail[0]}";
+         }
+      }
+
+      if (is_link($normalized) || is_dir($normalized) === false) {
          return false;
       }
 
@@ -3570,7 +4026,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       //   user with write access could aim a privileged recursive chown
       //   elsewhere (containment; name-based, re-checked per boot)
       $walk = '';
-      foreach (explode('/', trim($directory, '/')) as $segment) {
+      foreach (explode('/', trim($normalized, '/')) as $segment) {
          if ($segment === '') {
             continue;
          }
@@ -3581,13 +4037,143 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          }
       }
 
+      // ! Resolve the configured runtime user to its numeric UID (`0` when
+      //   only a group is configured); refuse if a named user cannot resolve.
+      $targetUID = 0;
+      if ($this->user !== null) {
+         $userInfo = posix_getpwnam($this->user);
+         if (is_array($userInfo)) {
+            $targetUID = (int) $userInfo['uid'];
+         }
+         elseif (preg_match('/^[0-9]+$/', $this->user) === 1) {
+            $targetUID = (int) $this->user;
+         }
+         else {
+            return false;
+         }
+      }
+
+      // ! Inspect `/` and process UID-map/capabilities once so canonical kit
+      //   resolution and ancestor verification share the same host-root model.
+      $rootStatus = @lstat('/');
+      $hostRootUID = is_array($rootStatus) ? (int) $rootStatus['uid'] : 0;
+      $hostRootMapped = true;
+      $hasDacOverride = false;
+      if ($hostRootUID !== 0) {
+         $uidMap = @file_get_contents('/proc/self/uid_map');
+         if (is_string($uidMap)) {
+            $parsedMap = false;
+            $mapped = false;
+            foreach (explode("\n", $uidMap) as $line) {
+               if (preg_match('/^\s*(\d+)\s+\d+\s+(\d+)/', $line, $matches) !== 1) {
+                  continue;
+               }
+               $parsedMap = true;
+               $insideStart = (int) $matches[1];
+               $rangeLength = (int) $matches[2];
+               if ($hostRootUID >= $insideStart && ($hostRootUID - $insideStart) < $rangeLength) {
+                  $mapped = true;
+
+                  break;
+               }
+            }
+            if ($parsedMap) {
+               $hostRootMapped = $mapped;
+            }
+         }
+         if ($hostRootMapped) {
+            $procStatus = @file_get_contents('/proc/self/status');
+            if (
+               is_string($procStatus)
+               && preg_match('/^CapEff:\s*([0-9a-fA-F]+)/m', $procStatus, $matches) === 1
+            ) {
+               $hasDacOverride = (((int) hexdec(substr($matches[1], -1))) & 0x2) !== 0;
+            }
+         }
+      }
+
+      // ? Also enforce the same boundary against realpath aliases (e.g. when
+      //   `BOOTGLY_STORAGE_DIR` crosses a symlinked prefix such as `/var/run`
+      //   and the target is passed through its canonical real path). Resolve
+      //   `$kitStorage` component by component so every ancestor and symlink
+      //   hop is authenticated as trusted root/host-root even before `storage/`
+      //   exists on disk.
+      if ($projects !== '') {
+         $realTarget = realpath($normalized);
+         if ($realTarget === false || $realTarget === '/' || $realTarget !== $normalized) {
+            return false;
+         }
+         $realKit = self::canonicalize(
+            $kitStorage,
+            $targetUID,
+            $hostRootUID,
+            $hostRootMapped,
+            $hasDacOverride
+         );
+         if ($realKit !== null) {
+            $realKitPrefix = $realKit === '/' ? '/' : "{$realKit}/";
+            if ($traversed && $realKit !== $kitStorage) {
+               [, , $touchedRealStorage] = self::normalize(
+                  $candidate,
+                  $realKit,
+                  $realKitPrefix
+               );
+               if ($touchedRealStorage) {
+                  return false;
+               }
+            }
+            if (
+               $realTarget === $realKit
+               || str_starts_with($realKitPrefix, "{$realTarget}/")
+            ) {
+               return false;
+            }
+            if ($storage === $kitStorage && str_starts_with($realTarget, $realKitPrefix)) {
+               $storage = $realKit;
+               $effectiveKit = $realKit;
+            }
+
+            // ? Bootgly forbids `storage/projects` from being a symlink
+            //   (`Context::prepare()` and `Storage\Drivers\Local` reject
+            //   `is_link($projects)`). Never follow a symlink at
+            //   `storage/projects` here either — derive `$realProjects` solely
+            //   from the verified canonical `$realKit`.
+            $realProjects = $realKit === '/' ? '/projects' : "{$realKit}/projects";
+            $realProjectsPrefix = "{$realProjects}/";
+            if (
+               $realTarget === $realProjects
+               || str_starts_with($realProjectsPrefix, "{$realTarget}/")
+            ) {
+               return false;
+            }
+
+            if (str_starts_with($realTarget, $realProjectsPrefix)) {
+               $realTail = explode('/', substr($realTarget, strlen($realProjectsPrefix)), 2);
+               if (count($realTail) < 2) {
+                  return false;
+               }
+
+               $realScope = "{$realProjectsPrefix}{$realTail[0]}";
+               $storagePrefix = $storage === '/' ? '/' : "{$storage}/";
+               if (
+                  $storage === ''
+                  || str_starts_with($realTarget, $storagePrefix) === false
+                  || strlen($realScope) > strlen($storage)
+               ) {
+                  $storage = $realScope;
+                  $effectiveKit = $realKit;
+                  $effectiveProjects = $realProjects;
+               }
+            }
+         }
+      }
+
       // ! Root-created ancestors (a privileged recursive mkdir defaults them
       //   to 0700 root) would strand the demoted runtime outside its own
-      //   tree. Hand every root-owned ancestor inside the storage dir over
-      //   as well — the directories themselves only, never their contents.
-      $storage = rtrim(BOOTGLY_STORAGE_DIR, '/');
+      //   tree. Hand every root-owned ancestor inside the capped storage root
+      //   over as well — the directories themselves only, never their contents.
       $chain = [];
-      $ancestor = rtrim($directory, '/');
+      $ancestor = $normalized;
       while (true) {
          $ancestor = dirname($ancestor);
          if (
@@ -3600,69 +4186,693 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          }
          $chain[] = $ancestor;
       }
-      // ---
-
-      // @ Hand the tree itself over first (audit C6). Every ancestor handoff
-      //   below GRANTS the runtime identity write access, so it must never
-      //   run while this walk is still resolving names underneath it.
-      if ($this->walk($directory) === false) {
-         return false;
+      $inStorage = $storage !== '' && $storage !== '/' && $ancestor === $storage;
+      if ($inStorage === false) {
+         $chain = [];
       }
 
-      // ---
+      // ? Verify the target directory, every intermediate ancestor in `$chain`,
+      //   the storage cap (or custom parent outside storage), and every
+      //   ancestor above them up to `/` BEFORE walking the target tree —
+      //   reject symlinks, non-directories, unsafe permissions, foreign owners,
+      //   and any root-owned intermediate ancestor beneath a non-root-owned
+      //   parent (while still allowing a newly minted root-owned target leaf
+      //   beneath an already runtime-owned `$chain`).
+      clearstatcache(true, $normalized);
+      $targetStatus = @lstat($normalized);
+      if (
+         is_array($targetStatus) === false
+         || ((int) $targetStatus['mode'] & 0170000) !== 0040000
+      ) {
+         return false;
+      }
+      $targetDirUID = (int) $targetStatus['uid'];
+      if ($targetDirUID !== 0 && $targetDirUID !== $targetUID) {
+         return false;
+      }
+      $sawRoot = false;
+      $chainEntries = [];
+      foreach ($chain as $parent) {
+         clearstatcache(true, $parent);
+         $status = @lstat($parent);
+         if (
+            is_array($status) === false
+            || ((int) $status['mode'] & 0170000) !== 0040000
+            || ((int) $status['mode'] & 0022) !== 0
+         ) {
+            return false;
+         }
+         $parentUID = (int) $status['uid'];
+         if ($parentUID !== 0 && $parentUID !== $targetUID) {
+            return false;
+         }
+         if ($parentUID === 0) {
+            $sawRoot = true;
+         }
+         elseif ($sawRoot) {
+            return false;
+         }
+         $chainEntries[] = [$parent, $status['dev'], $status['ino']];
+      }
 
-      if ($ancestor === $storage) {
-         foreach (array_reverse($chain) as $parent) {
-            $status = @stat($parent);
-            if ($status === false) {
+      // ? Validate the storage cap directories (or the immediate parent of a
+      //   custom path outside kit storage) and all ancestors above them up to `/`.
+      if ($inStorage) {
+         $caps = [$storage];
+         $capCursor = $storage;
+         while (
+            $effectiveKit !== ''
+            && $effectiveKit !== '/'
+            && $capCursor !== $effectiveKit
+            && strlen($capCursor) > strlen($effectiveKit)
+            && str_starts_with($capCursor, "{$effectiveKit}/")
+         ) {
+            $capCursor = dirname($capCursor);
+            $caps[] = $capCursor;
+         }
+         if (
+            $effectiveProjects !== ''
+            && $effectiveProjects !== '/'
+            && in_array($effectiveProjects, $caps, true) === false
+            && str_starts_with($storage, "{$effectiveProjects}/")
+         ) {
+            $caps[] = $effectiveProjects;
+         }
+
+         foreach ($caps as $cap) {
+            clearstatcache(true, $cap);
+            $capStatus = @lstat($cap);
+            if (
+               is_array($capStatus) === false
+               || ((int) $capStatus['mode'] & 0170000) !== 0040000
+            ) {
                return false;
             }
-            if ($status['uid'] !== 0) {
-               continue;
-            }
-            if ($this->user !== null && lchown($parent, $this->user) === false) {
+            $capUID = (int) $capStatus['uid'];
+            if ($capUID !== 0 && $capUID !== $targetUID) {
                return false;
             }
-            if ($this->group !== null && lchgrp($parent, $this->group) === false) {
+            if ($capUID === 0) {
+               $sawRoot = true;
+            }
+            elseif ($sawRoot) {
                return false;
             }
+            $capMode = (int) $capStatus['mode'];
+            if (($capMode & 0002) !== 0) {
+               return false;
+            }
+            if (($capMode & 0020) !== 0) {
+               $sharedRoot = $cap === $effectiveKit
+                  || ($effectiveProjects !== '' && $cap === $effectiveProjects);
+               if ($sharedRoot === false || ($capMode & 01000) === 0 || $capUID !== 0) {
+                  return false;
+               }
+            }
+         }
+
+         $above = $caps[count($caps) - 1];
+      }
+      else {
+         $customParent = dirname($normalized);
+         if ($customParent !== '/' && $customParent !== '.') {
+            clearstatcache(true, $customParent);
+            $parentStatus = @lstat($customParent);
+            if (
+               is_array($parentStatus) === false
+               || ((int) $parentStatus['mode'] & 0170000) !== 0040000
+               || ((int) $parentStatus['mode'] & 0022) !== 0
+            ) {
+               return false;
+            }
+            $customParentUID = (int) $parentStatus['uid'];
+            if ($customParentUID !== 0 && $customParentUID !== $targetUID) {
+               return false;
+            }
+            if ($customParentUID === 0) {
+               $sawRoot = true;
+            }
+            $above = $customParent;
+         }
+         else {
+            $above = $normalized;
          }
       }
 
-      return true;
+      while ($above !== '/' && $above !== '.') {
+         $above = dirname($above);
+         clearstatcache(true, $above);
+         $aboveStatus = @lstat($above);
+         if (
+            is_array($aboveStatus) === false
+            || ((int) $aboveStatus['mode'] & 0170000) !== 0040000
+         ) {
+            return false;
+         }
+         $aboveMode = (int) $aboveStatus['mode'];
+         if (($aboveMode & 0022) !== 0 && ($aboveMode & 01000) === 0) {
+            return false;
+         }
+         $aboveUID = (int) $aboveStatus['uid'];
+         $isHostRoot = $aboveUID === 0;
+         $verifiedToRoot = false;
+         if ($isHostRoot === false && $hostRootUID !== 0 && $aboveUID === $hostRootUID) {
+            if ($hostRootMapped === false) {
+               // ! When `$hostRootUID` is absent from `/proc/self/uid_map`, every
+               //   inode reporting it is an unmapped host UID (e.g. host root).
+               $isHostRoot = true;
+            }
+            elseif ($above === '/') {
+               // ! `/` itself defined `$hostRootUID` via `lstat('/')`.
+               $isHostRoot = true;
+            }
+            elseif (
+               in_array($above, ['/tmp', '/var/tmp', '/dev/shm'], true)
+               && ($aboveMode & 01000) !== 0
+               && ($aboveMode & 0002) !== 0
+            ) {
+               // ! Sticky world-writable system temp roots: verify every strict
+               //   ancestor up to `/` is a real, non-writable root/host-root dir.
+               $chainValid = true;
+               $tempAncestor = dirname($above);
+               while (true) {
+                  clearstatcache(true, $tempAncestor);
+                  if (is_link($tempAncestor) === true) {
+                     $chainValid = false;
+
+                     break;
+                  }
+                  $tempStatus = @lstat($tempAncestor);
+                  if (
+                     is_array($tempStatus) === false
+                     || ((int) $tempStatus['mode'] & 0170000) !== 0040000
+                     || ((int) $tempStatus['mode'] & 0022) !== 0
+                  ) {
+                     $chainValid = false;
+
+                     break;
+                  }
+                  $tempUID = (int) $tempStatus['uid'];
+                  if (in_array($tempUID, [0, $hostRootUID], true) === false) {
+                     $chainValid = false;
+
+                     break;
+                  }
+                  if (
+                     $tempUID === $hostRootUID
+                     && (
+                        ($hasDacOverride === true && is_writable($tempAncestor) === true)
+                        || ($hasDacOverride === false && $tempAncestor !== '/')
+                     )
+                  ) {
+                     $chainValid = false;
+
+                     break;
+                  }
+                  if ($tempAncestor === '/') {
+                     break;
+                  }
+                  $tempParent = dirname($tempAncestor);
+                  if ($tempParent === $tempAncestor) {
+                     $chainValid = false;
+
+                     break;
+                  }
+                  $tempAncestor = $tempParent;
+               }
+               $isHostRoot = $chainValid;
+               $verifiedToRoot = $chainValid;
+            }
+            elseif ($hasDacOverride && ($aboveMode & 0002) === 0) {
+               // ! With CAP_DAC_OVERRIDE intact, container UID 0 cannot write
+               //   unmapped host-root 0755/0555 dirs (is_writable === false),
+               //   whereas mapped nobody (65534) dirs report is_writable === true.
+               clearstatcache(true, $above);
+               $isHostRoot = is_writable($above) === false;
+            }
+         }
+         if ($isHostRoot === false && $aboveUID !== $targetUID) {
+            return false;
+         }
+         if (($aboveMode & 0022) !== 0 && $isHostRoot === false) {
+            return false;
+         }
+         if ($isHostRoot) {
+            $sawRoot = true;
+         }
+         elseif ($sawRoot) {
+            return false;
+         }
+         if ($above === '/' || $verifiedToRoot) {
+            break;
+         }
+      }
+      // ---
+
+      $previousCwd = getcwd();
+      if (is_string($previousCwd) === false) {
+         return false;
+      }
+
+      try {
+         // @ Pin the verified target directory inode before walking it (audit C6).
+         //   Every ancestor handoff below GRANTS the runtime identity write
+         //   access, so it must never run while this walk is still active.
+         if ($this->descend($normalized) === false) {
+            return false;
+         }
+         clearstatcache(true);
+         $here = @lstat('.');
+         if (
+            is_array($here) === false
+            || ((int) $here['mode'] & 0170000) !== 0040000
+            || $here['dev'] !== $targetStatus['dev']
+            || $here['ino'] !== $targetStatus['ino']
+         ) {
+            return false;
+         }
+         if ($this->walk($targetUID) === false) {
+            return false;
+         }
+
+         // ---
+
+         // @ Hand over root-owned ancestors bottom-up on each pinned inode so
+         //   no multi-component pathname lookup crosses an attacker-writable dir.
+         $sawRoot = false;
+         foreach ($chainEntries as [$parent, $expectedDev, $expectedIno]) {
+            if ($this->descend($parent) === false) {
+               return false;
+            }
+            clearstatcache(true);
+            $status = @lstat('.');
+            if (
+               is_array($status) === false
+               || ((int) $status['mode'] & 0170000) !== 0040000
+               || ((int) $status['mode'] & 0022) !== 0
+               || $status['dev'] !== $expectedDev
+               || $status['ino'] !== $expectedIno
+            ) {
+               return false;
+            }
+            $parentUID = (int) $status['uid'];
+            if ($parentUID !== 0 && $parentUID !== $targetUID) {
+               return false;
+            }
+            if ($parentUID !== 0) {
+               if ($sawRoot) {
+                  return false;
+               }
+               continue;
+            }
+            $sawRoot = true;
+            if ($this->user !== null && @lchown('.', $targetUID) === false) {
+               return false;
+            }
+            if ($this->group !== null && @lchgrp('.', $this->group) === false) {
+               return false;
+            }
+         }
+
+         // :
+         return true;
+      }
+      finally {
+         if (@chdir($previousCwd) === false) {
+            @chdir('/');
+         }
+      }
    }
 
    /**
-    * Hand one managed subtree to the runtime identity, contents before the
-    * directory that holds them (audit C6).
+    * Pin the current working directory to `$path` by descending one path
+    * component at a time from `/`, verifying at each step that the entry is a
+    * real directory whose `dev`/`ino` and kernel-resolved `getcwd()` match.
+    */
+   private function descend (string $path): bool
+   {
+      if (str_starts_with($path, '/') === false || @chdir('/') === false) {
+         return false;
+      }
+
+      $built = '';
+      foreach (explode('/', ltrim($path, '/')) as $segment) {
+         if ($segment === '') {
+            continue;
+         }
+         if ($segment === '.' || $segment === '..') {
+            return false;
+         }
+
+         $built .= "/{$segment}";
+         clearstatcache(true);
+         $before = @lstat($segment);
+         if (
+            is_array($before) === false
+            || ((int) $before['mode'] & 0170000) !== 0040000
+         ) {
+            return false;
+         }
+         if (@chdir($segment) === false) {
+            return false;
+         }
+         clearstatcache(true);
+         $after = @lstat('.');
+         if (
+            is_array($after) === false
+            || ((int) $after['mode'] & 0170000) !== 0040000
+            || $after['dev'] !== $before['dev']
+            || $after['ino'] !== $before['ino']
+         ) {
+            return false;
+         }
+         if (getcwd() !== $built) {
+            return false;
+         }
+      }
+
+      // :
+      return $built !== '';
+   }
+
+   /**
+    * Lexically normalize a POSIX path without touching the filesystem,
+    * collapsing repeated `/` and `.` segments, resolving `..`, and optionally
+    * tracking whether any intermediate or final prefix touched `$storage`.
+    *
+    * @return array{0:string,1:bool,2:bool} `[normalizedPath, sawParentTraversal, touchedStorage]`
+    */
+   private static function normalize (
+      string $path,
+      string $storage = '',
+      string $storagePrefix = ''
+   ): array
+   {
+      if ($path === '') {
+         return ['', false, false];
+      }
+
+      $absolute = str_starts_with($path, '/');
+      $parts = [];
+      $traversed = false;
+      $touchedStorage = $storage === '/' && $absolute;
+
+      $matchesStorage = static function () use (
+         &$parts,
+         $absolute,
+         $storage,
+         $storagePrefix
+      ): bool {
+         if ($storage === '') {
+            return false;
+         }
+         $current = ($absolute ? '/' : '') . implode('/', $parts);
+         if ($current === '') {
+            $current = $absolute ? '/' : '.';
+         }
+
+         return $current === $storage
+            || str_starts_with("{$current}/", $storagePrefix);
+      };
+
+      foreach (explode('/', $path) as $segment) {
+         if ($segment === '' || $segment === '.') {
+            continue;
+         }
+         if ($segment === '..') {
+            $traversed = true;
+            if ($touchedStorage === false && $matchesStorage()) {
+               $touchedStorage = true;
+            }
+            if ($parts !== [] && $parts[count($parts) - 1] !== '..') {
+               array_pop($parts);
+            }
+            elseif ($absolute === false) {
+               $parts[] = '..';
+            }
+            if ($touchedStorage === false && $matchesStorage()) {
+               $touchedStorage = true;
+            }
+
+            continue;
+         }
+         $parts[] = $segment;
+         if ($touchedStorage === false && $matchesStorage()) {
+            $touchedStorage = true;
+         }
+      }
+
+      $normalized = ($absolute ? '/' : '') . implode('/', $parts);
+      if ($normalized === '') {
+         $normalized = $absolute ? '/' : '.';
+      }
+      if ($touchedStorage === false && $matchesStorage()) {
+         $touchedStorage = true;
+      }
+
+      // :
+      return [$normalized, $traversed, $touchedStorage];
+   }
+
+   /**
+    * Resolve `$path` component by component into its canonical filesystem path,
+    * authenticating every strict ancestor directory and every symlink hop as
+    * trusted root/host-root. Allows absent trailing segments only from literal
+    * `$path` components (never through a dangling symlink) and leaves the final
+    * existing directory's owner and mode to the caller's cap checks.
+    */
+   private static function canonicalize (
+      string $path,
+      int $targetUID,
+      int $hostRootUID,
+      bool $hostRootMapped,
+      bool $hasDacOverride
+   ): null|string
+   {
+      if (str_starts_with($path, '/') === false) {
+         return null;
+      }
+
+      clearstatcache(true, '/');
+      $rootStat = @lstat('/');
+      if (
+         is_array($rootStat) === false
+         || ((int) $rootStat['mode'] & 0170000) !== 0040000
+      ) {
+         return null;
+      }
+
+      $rootMode = (int) $rootStat['mode'];
+      $rootIsHostRoot = $hostRootUID !== 0 && (int) $rootStat['uid'] === $hostRootUID;
+
+      $current = '/';
+      $parentMode = $rootMode;
+      $parentIsHostRoot = $rootIsHostRoot;
+      $inRuntimeDir = false;
+      $missing = false;
+      $expansions = 0;
+
+      $queue = [];
+      foreach (explode('/', ltrim($path, '/')) as $segment) {
+         if ($segment === '' || $segment === '.') {
+            continue;
+         }
+         $queue[] = [$segment, false];
+      }
+
+      // @@ Walk each path segment, authenticating ancestors and symlink hops
+      while ($queue !== []) {
+         [$segment, $fromLink] = array_shift($queue);
+         if ($segment === '..') {
+            if ($missing || $inRuntimeDir) {
+               return null;
+            }
+            $current = dirname($current);
+            clearstatcache(true, $current);
+            $parentStat = @lstat($current);
+            if (
+               is_array($parentStat) === false
+               || ((int) $parentStat['mode'] & 0170000) !== 0040000
+            ) {
+               return null;
+            }
+            $parentMode = (int) $parentStat['mode'];
+            $parentIsHostRoot = $hostRootUID !== 0
+               && (int) $parentStat['uid'] === $hostRootUID;
+
+            continue;
+         }
+
+         $next = $current === '/' ? "/{$segment}" : "{$current}/{$segment}";
+         if ($missing) {
+            if ($fromLink) {
+               return null;
+            }
+            $current = $next;
+
+            continue;
+         }
+
+         clearstatcache(true, $next);
+         $stat = @lstat($next);
+         if (is_array($stat) === false) {
+            if ($fromLink) {
+               return null;
+            }
+            $missing = true;
+            $current = $next;
+
+            continue;
+         }
+
+         $mode = (int) $stat['mode'];
+         $type = $mode & 0170000;
+         $uid = (int) $stat['uid'];
+
+         // ?: Existing directory component
+         if ($type === 0040000) {
+            // ?: Final directory of `$path` — its owner and mode are strictly
+            //    validated by `$caps` so unsafe `storage/` caps still reject
+            //    instead of falling back to custom-path handling.
+            if ($queue === []) {
+               $current = $next;
+
+               break;
+            }
+
+            $isSystemTempRoot = in_array($next, ['/tmp', '/var/tmp', '/dev/shm'], true)
+               && ($mode & 01000) !== 0
+               && ($mode & 0002) !== 0;
+
+            $isTrustedRoot = $uid === 0;
+            if ($isTrustedRoot === false && $hostRootUID !== 0 && $uid === $hostRootUID) {
+               if ($hostRootMapped === false) {
+                  $isTrustedRoot = true;
+               }
+               elseif ($isSystemTempRoot) {
+                  $isTrustedRoot = true;
+               }
+               elseif (($mode & 0002) === 0 && $hasDacOverride && is_writable($next) === false) {
+                  $isTrustedRoot = true;
+               }
+            }
+            if ($isTrustedRoot === false) {
+               if (
+                  $targetUID !== 0
+                  && $uid === $targetUID
+                  && ($mode & 0022) === 0
+               ) {
+                  $inRuntimeDir = true;
+               }
+               else {
+                  return null;
+               }
+            }
+            elseif (($mode & 0022) !== 0 && ($mode & 01000) === 0) {
+               return null;
+            }
+
+            $current = $next;
+            $parentMode = $mode;
+            $parentIsHostRoot = $hostRootUID !== 0 && $uid === $hostRootUID;
+
+            continue;
+         }
+
+         // ?: Symlink component — authenticate hop and expand inline
+         if ($type === 0120000) {
+            if ($inRuntimeDir) {
+               return null;
+            }
+            $isTrustedLink = $uid === 0
+               || (
+                  $hostRootUID !== 0
+                  && $uid === $hostRootUID
+                  && ($parentMode & 0022) === 0
+                  && $parentIsHostRoot
+               );
+            if ($isTrustedLink === false) {
+               return null;
+            }
+            if (++$expansions > 16) {
+               return null;
+            }
+            $linkTarget = @readlink($next);
+            if (is_string($linkTarget) === false) {
+               return null;
+            }
+            if (str_starts_with($linkTarget, '/')) {
+               $current = '/';
+               $parentMode = $rootMode;
+               $parentIsHostRoot = $rootIsHostRoot;
+            }
+
+            $linkSegments = [];
+            foreach (explode('/', ltrim($linkTarget, '/')) as $linkSegment) {
+               if ($linkSegment === '' || $linkSegment === '.') {
+                  continue;
+               }
+               $linkSegments[] = [$linkSegment, true];
+            }
+            if ($linkSegments !== []) {
+               $queue = [...$linkSegments, ...$queue];
+            }
+
+            continue;
+         }
+
+         // : Non-directory, non-symlink component
+         return null;
+      }
+
+      if ($missing === false) {
+         clearstatcache(true, $path);
+         if (realpath($path) !== $current) {
+            return null;
+         }
+      }
+
+      // :
+      return $current;
+   }
+
+   /**
+    * Hand the currently pinned directory (`.`) to the runtime identity,
+    * contents before the directory that holds them (audit C6).
     *
     * A privileged walk is only safe while the runtime identity cannot rewrite
-    * the names it resolves. Two invariants keep it that way: a directory is
-    * only ever entered while it is still root-owned and root-only-writable,
-    * and it is only chowned AFTER everything inside it — so it never becomes
-    * attacker-writable while this walk is still working within it.
+    * the names it resolves. All operations stay strictly on `.` and single
+    * child components inside the pinned directory: a directory is only ever
+    * entered while it is still root-owned and root-only-writable, verified by
+    * `dev`/`ino` across `chdir()`, and chowned only AFTER everything inside it.
     */
-   private function walk (string $directory): bool
+   private function walk (int $targetUID): bool
    {
-      $status = @lstat($directory);
-      if ($status === false) {
+      clearstatcache(true);
+      $status = @lstat('.');
+      if (
+         is_array($status) === false
+         || ((int) $status['mode'] & 0170000) !== 0040000
+      ) {
          return false;
       }
 
       // ?: Already the runtime identity's — this subtree was handed over by an
       //    earlier boot and there is nothing left to transfer. Descending would
       //    resolve names inside a directory that identity can rewrite, which is
-      //    precisely the check/use window this ordering exists to close.
-      if ($status['uid'] !== 0) {
-         return true;
+      //    precisely the check/use window this ordering exists to close. Refuse
+      //    any foreign-owned subtree outright.
+      $uid = (int) $status['uid'];
+      if ($uid !== 0) {
+         return $uid === $targetUID;
       }
 
       // ? Root-owned but group/other-writable is equally rewritable.
-      if (($status['mode'] & 0022) !== 0) {
+      if (((int) $status['mode'] & 0022) !== 0) {
          return false;
       }
 
-      $entries = scandir($directory);
+      $entries = @scandir('.');
       if ($entries === false) {
          return false;
       }
@@ -3673,43 +4883,84 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             continue;
          }
 
-         $path = "{$directory}/{$entry}";
+         clearstatcache(true, $entry);
+         $entryStatus = @lstat($entry);
+         if (is_array($entryStatus) === false) {
+            return false;
+         }
+         $entryType = (int) $entryStatus['mode'] & 0170000;
 
          // ? A symlink anywhere in the managed tree makes the handoff
          //   ambiguous. Refuse the boot instead of silently skipping it.
-         if (is_link($path)) {
+         if ($entryType === 0120000) {
             return false;
          }
 
-         // @ Descend before owning: walk() chowns the subdirectory itself once
-         //   its own contents are done, so no directory on the path currently
-         //   being resolved is ever writable by the runtime identity.
-         if (is_dir($path)) {
-            if ($this->walk($path) === false) {
+         // @ Descend before owning: walk() chowns the pinned subdirectory itself
+         //   once its own contents are done, so no directory on the path being
+         //   resolved is ever writable by the runtime identity.
+         if ($entryType === 0040000) {
+            $entryUID = (int) $entryStatus['uid'];
+            if ($entryUID !== 0) {
+               if ($entryUID !== $targetUID) {
+                  return false;
+               }
+
+               continue;
+            }
+            if (((int) $entryStatus['mode'] & 0022) !== 0) {
+               return false;
+            }
+            if (@chdir($entry) === false) {
+               return false;
+            }
+            clearstatcache(true);
+            $child = @lstat('.');
+            if (
+               is_array($child) === false
+               || ((int) $child['mode'] & 0170000) !== 0040000
+               || $child['dev'] !== $entryStatus['dev']
+               || $child['ino'] !== $entryStatus['ino']
+            ) {
+               @chdir('..');
+               return false;
+            }
+            $ok = $this->walk($targetUID);
+            if (@chdir('..') === false) {
+               return false;
+            }
+            if ($ok === false) {
                return false;
             }
 
             continue;
          }
 
-         if ($this->user !== null && lchown($path, $this->user) === false) {
+         $entryUID = (int) $entryStatus['uid'];
+         if ($entryUID !== 0 && $entryUID !== $targetUID) {
             return false;
          }
-         if ($this->group !== null && lchgrp($path, $this->group) === false) {
-            return false;
+         if ($entryUID === 0) {
+            if ($this->user !== null && @lchown($entry, $targetUID) === false) {
+               return false;
+            }
+            if ($this->group !== null && @lchgrp($entry, $this->group) === false) {
+               return false;
+            }
          }
       }
 
       // ---
 
-      // @ The directory last — after this it belongs to the runtime identity.
-      if ($this->user !== null && lchown($directory, $this->user) === false) {
+      // @ The pinned directory last — after this it belongs to the runtime identity.
+      if ($this->user !== null && @lchown('.', $targetUID) === false) {
          return false;
       }
-      if ($this->group !== null && lchgrp($directory, $this->group) === false) {
+      if ($this->group !== null && @lchgrp('.', $this->group) === false) {
          return false;
       }
 
+      // :
       return true;
    }
 

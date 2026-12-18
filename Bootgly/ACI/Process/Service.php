@@ -69,8 +69,15 @@ class Service
    public private(set) string $reload;
    /** @var array<string,string> Environment variables the command starts with, by name. */
    public private(set) array $environment;
+   /**
+    * Whether to emit systemd ≥ 254 restart backoff directives (`RestartSteps`,
+    * `RestartMaxDelaySec`); `null` auto-detects from `systemctl --version`.
+    */
+   public private(set) null|bool $backoff;
 
    // * Metadata
+   /** Cached systemd major version reported by `systemctl --version` (`0` when absent). */
+   private static null|int $systemd = null;
    public string $unit {
       get => "{$this->name}.service";
    }
@@ -130,6 +137,7 @@ class Service
     * @param array<string> $after Units this one starts after, when they exist.
     * @param string $reload The `ExecReload=` line, verbatim — `''` when the service cannot reload.
     * @param array<string,string> $environment Environment variables the command starts with, by name.
+    * @param null|bool $backoff Emit systemd ≥ 254 restart backoff directives (`null` auto-detects).
     */
    public function __construct (
       string $name,
@@ -140,7 +148,8 @@ class Service
       string $user,
       array $after = [],
       string $reload = '',
-      array $environment = []
+      array $environment = [],
+      null|bool $backoff = null
    )
    {
       $this->name = $name;
@@ -152,6 +161,27 @@ class Service
       $this->after = $after;
       $this->reload = $reload;
       $this->environment = $environment;
+      $this->backoff = $backoff;
+   }
+
+   /**
+    * Detect the installed systemd major version via `systemctl --version`,
+    * cached for the process (`0` when systemd is absent or unparseable).
+    */
+   public static function detect (): int
+   {
+      // ?
+      if (self::$systemd !== null) {
+         return self::$systemd;
+      }
+
+      [$status, $output] = self::run(['--version']);
+      if ($status === 0 && preg_match('/^systemd\s+(\d+)\b/m', $output, $matches) === 1) {
+         return self::$systemd = (int) $matches[1];
+      }
+
+      // :
+      return self::$systemd = 0;
    }
 
    /**
@@ -207,11 +237,10 @@ class Service
          'X-Bootgly-Kit=' . self::escape($this->kit),
          "After={$after}",
          'Wants=network-online.target',
-         // ! A service that keeps dying stops being retried after ten starts in
-         //   five minutes — `systemctl reset-failed` arms it again (systemd ≥ 230
-         //   reads these in [Unit]; older managers ignore them and keep 5 in 10 s)
-         'StartLimitIntervalSec=300',
-         'StartLimitBurst=10',
+         // ! Disable the start-rate burst cliff so a temporary DB/Redis outage
+         //   longer than ~50 s never wedges the unit permanently in `failed`
+         //   (`start-limit-hit`); restarts are paced via RestartSec/backoff below
+         'StartLimitIntervalSec=0',
          '',
          '[Service]',
          'Type=simple',
@@ -242,13 +271,18 @@ class Service
          $lines[] = "ExecReload={$this->reload}";
       }
 
+      $lines[] = 'Restart=on-failure';
+      // ! Base restart delay; paired with growing backoff on systemd ≥ 254
+      $lines[] = 'RestartSec=5';
+      $backoff = $this->backoff ?? (self::detect() >= 254);
+      if ($backoff === true) {
+         $lines[] = 'RestartSteps=5';
+         $lines[] = 'RestartMaxDelaySec=60';
+      }
+
       // :
       return implode(PHP_EOL, [
          ...$lines,
-         'Restart=on-failure',
-         // ! Spaced past systemd's default start-rate window (5 in 10 s), so a
-         //   port taken for a moment never wedges the unit in `failed`
-         'RestartSec=5',
          'KillMode=mixed',
          'TimeoutStopSec=30',
          '',

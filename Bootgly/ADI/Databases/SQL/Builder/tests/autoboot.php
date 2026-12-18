@@ -29,5 +29,6 @@ return new Suite(
       '9.11-sql_builder_slice',
       '9.12-sql_builder_aggregates',
       '9.13-sql_builder_assignments',
+      '9.14-sql_builder_literal_match',
    ]
 );
