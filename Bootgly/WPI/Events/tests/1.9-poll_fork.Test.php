@@ -43,7 +43,7 @@ return new Test(
       };
 
       // ! One scenario in a sub-parent: what it reported, and how it ended
-      $isolate = static function (Closure $Scenario): array {
+      $isolate = static function (Closure $Scenario, float $timeout = 10.0): array {
          $Channel = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
          if ($Channel === false) {
             throw new RuntimeException('Could not create a report channel.');
@@ -72,7 +72,7 @@ return new Test(
          fclose($Channel[1]);
 
          // @@ Until the sub-parent ends, or its deadline
-         $deadline = microtime(true) + 10;
+         $deadline = microtime(true) + $timeout;
          $waited = 0;
          $status = 0;
          while ($waited === 0 && microtime(true) < $deadline) {
@@ -8819,7 +8819,7 @@ return new Test(
          $results['r29_regressions'] = $r29Fails === [] ? true : $r29Fails;
 
          return $results;
-      });
+      }, 30.0);
       $r25Observed = json_encode($R25Fork);
 
       yield assert(

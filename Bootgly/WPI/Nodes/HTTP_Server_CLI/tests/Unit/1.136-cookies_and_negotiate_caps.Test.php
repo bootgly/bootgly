@@ -102,6 +102,8 @@ echo json_encode([$total, count($buckets)]);
 PHP;
          $cmd = [
             PHP_BINARY,
+            '-d', 'display_errors=0',
+            '-d', 'display_startup_errors=0',
             '-d', 'opcache.enable=1',
             '-d', 'opcache.enable_cli=1',
             '-d', 'opcache.jit=tracing',

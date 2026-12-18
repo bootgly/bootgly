@@ -916,10 +916,6 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
             $wait = $this->tick();
          }
 
-         if ($this->loop === false) {
-            break;
-         }
-
          // ! `stream_select()` takes each set by reference and rewrites it with
          //   the ready subset, so every non-null set is separated and rebuilt
          //   on every wakeup. An HTTP worker registers writes only under
@@ -932,8 +928,8 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
 
          if ($read || $write) {
             try {
-               // @ Non-blocking poll if Fibers are suspended, otherwise block
-               $timeout = $this->Fibers ? 0 : null;
+               // @ Non-blocking poll if Fibers are suspended or loop is stopping, otherwise block
+               $timeout = ($this->Fibers || $this->loop === false) ? 0 : null;
                $microseconds = null;
 
                if ($timeout === null && $wait !== null) {
@@ -952,6 +948,9 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
             }
          }
          else {
+            if ($this->loop === false) {
+               break;
+            }
             if ($this->Fibers) {
                continue;
             }
