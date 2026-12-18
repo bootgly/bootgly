@@ -14,7 +14,6 @@ namespace Bootgly\commands;
 use const ARRAY_FILTER_USE_KEY;
 use const BOOTGLY_ROOT_DIR;
 use const BOOTGLY_STORAGE_BASE;
-use const BOOTGLY_STORAGE_DIR;
 use const BOOTGLY_WORKING_DIR;
 use const INI_SCANNER_RAW;
 use const LOCK_EX;
@@ -34,6 +33,7 @@ use function array_keys;
 use function array_map;
 use function array_merge;
 use function array_slice;
+use function array_unique;
 use function array_values;
 use function basename;
 use function bin2hex;
@@ -46,6 +46,7 @@ use function dirname;
 use function escapeshellarg;
 use function explode;
 use function fclose;
+use function feof;
 use function file_exists;
 use function file_get_contents;
 use function file_put_contents;
@@ -59,21 +60,27 @@ use function fwrite;
 use function getenv;
 use function glob;
 use function hash;
+use function hrtime;
 use function implode;
 use function in_array;
 use function intdiv;
 use function is_array;
+use function is_bool;
 use function is_dir;
 use function is_file;
+use function is_finite;
 use function is_int;
 use function is_link;
 use function is_numeric;
 use function is_readable;
+use function is_resource;
 use function is_string;
 use function json_decode;
 use function json_encode;
 use function lstat;
+use function max;
 use function microtime;
+use function min;
 use function mkdir;
 use function parse_ini_file;
 use function posix_get_last_error;
@@ -85,6 +92,10 @@ use function posix_strerror;
 use function preg_match;
 use function preg_quote;
 use function preg_replace;
+use function proc_close;
+use function proc_get_status;
+use function proc_open;
+use function proc_terminate;
 use function putenv;
 use function random_bytes;
 use function realpath;
@@ -97,6 +108,8 @@ use function str_ends_with;
 use function str_pad;
 use function str_replace;
 use function str_starts_with;
+use function stream_select;
+use function stream_set_blocking;
 use function strlen;
 use function substr;
 use function sys_get_temp_dir;
@@ -110,6 +123,7 @@ use Throwable;
 
 use const Bootgly\CLI;
 use Bootgly\ABI\Context;
+use Bootgly\ACI\Events\Watcher;
 use Bootgly\ACI\Logs\Data\Record;
 use Bootgly\ACI\Process;
 use Bootgly\ACI\Process\Inits;
@@ -117,6 +131,8 @@ use Bootgly\ACI\Process\Service;
 use Bootgly\ACI\Process\State;
 use Bootgly\ACI\Process\States;
 use Bootgly\ACI\Process\User;
+use Bootgly\ACI\Process\Waiter;
+use Bootgly\ACI\Queues\Config as QueueConfig;
 use Bootgly\ADI\Databases\SQL;
 use Bootgly\ADI\Databases\SQL\Schema\Migrations;
 use Bootgly\ADI\Databases\SQL\Schema\Runner as MigrationRunner;
@@ -124,6 +140,7 @@ use Bootgly\ADI\Databases\SQL\Seed\Runner as SeedRunner;
 use Bootgly\ADI\Databases\SQL\Seed\Seeders;
 use Bootgly\API\Environment\Build;
 use Bootgly\API\Environment\Configs\DatabaseConfig;
+use Bootgly\API\Environment\Configs\KVConfig;
 use Bootgly\API\Projects;
 use Bootgly\API\Projects\Configs;
 use Bootgly\API\Projects\Project;
@@ -268,6 +285,9 @@ class ProjectCommand extends Command
       'Idle poll interval in seconds — default: 0.1 (queue)' => ['--sleep=SECONDS'],
       'Account the OS service runs as — the current one by default (startup)' => ['--user=<name>'],
       'Enable and start the OS service right away (startup)' => ['--now'],
+      'Wait for dependency targets before booting — auto or comma-separated host:port / unix:///path (start) (schedule) (queue) (startup)' => ['--wait=auto|targets'],
+      'Readiness wait timeout in seconds — default: 60 (start) (schedule) (queue) (startup)' => ['--wait-timeout=<seconds>'],
+      'Skip readiness waiting and omit --wait from generated systemd units (start) (schedule) (queue) (startup)' => ['--no-wait'],
    ];
    // # Project boot seams
    protected string $base = Projects::CONSUMER_DIR;
@@ -757,6 +777,12 @@ class ProjectCommand extends Command
          return false;
       }
 
+      // ? Validate readiness wait options before loading project code
+      $waitPlan = $this->plan($options);
+      if ($waitPlan === null) {
+         return false;
+      }
+
       // ? No preventive by-name guard here: the port is only known after the
       //   project boot closure runs — the server takes a non-blocking lock on
       //   the port-qualified state files and aborts on a same-port duplicate.
@@ -791,12 +817,18 @@ class ProjectCommand extends Command
          return false;
       }
 
+      // @ Wait for configured or explicit dependency targets before enrolling/booting
+      if ($this->wait($projectDir, $waitPlan) === false) {
+         return false;
+      }
+      unset($options['wait'], $options['wait-timeout'], $options['no-wait']);
+
       // @ Console-interface projects get a registry identity (instance = master PID)
       //   so show/stop/logs can address them. WPI projects register their own
       //   port-qualified State inside the server; TUI apps adopt this entry (Input).
       $interfaces = Projects::read()[$projectName]['interfaces'] ?? [];
       if ($interfaces === ['CLI']) {
-         $this->enroll($projectName, role: 'cli');
+         $this->enroll($projectName, role: 'cli', projectDir: $projectDir);
       }
 
       $Project->boot($bootArguments, $options);
@@ -809,11 +841,14 @@ class ProjectCommand extends Command
     * tombstoning it on exit — the identity `show`/`stop`/`logs` address — and
     * stamp that PID as the instance of every record this process writes.
     */
-   private function enroll (string $projectName, string $role = 'cli'): void
+   private function enroll (string $projectName, string $role = 'cli', string $projectDir = ''): void
    {
       try {
          $encoded = Projects::encode($projectName);
-         Context::bind($encoded);
+         $root = $projectDir !== ''
+            ? rtrim($projectDir, '/') . '/storage/'
+            : (Context::$project === $encoded ? Context::$root : '');
+         Context::bind($encoded, $root);
 
          $ownerPID = posix_getpid();
          $State = new State($encoded, (string) $ownerPID);
@@ -1412,10 +1447,15 @@ class ProjectCommand extends Command
          return false;
       }
 
-      $lockFile = BOOTGLY_STORAGE_DIR . 'locks/migrations/' . Projects::encode($projectName) . '.lock';
-      $Runner = new MigrationRunner($Database, $migrationsPath, $lockFile);
+      $encoded = Projects::encode($projectName);
+      $previousContext = Context::$project;
+      $previousRoot = Context::$root;
+      Context::bind($encoded, rtrim($projectDir, '/') . '/storage/');
 
       try {
+         $lockFile = Context::locate("locks/migrations/{$encoded}.lock");
+         $Runner = new MigrationRunner($Database, $migrationsPath, $lockFile);
+
          if ($action === 'status') {
             $Status = $Runner->report();
 
@@ -1543,6 +1583,9 @@ class ProjectCommand extends Command
 
          return false;
       }
+      finally {
+         Context::bind($previousContext, $previousRoot);
+      }
 
       $Alert = new Alert($Output);
       $Alert->Type::Failure->set();
@@ -1626,58 +1669,67 @@ class ProjectCommand extends Command
                return false;
             }
 
-            $lockFile = BOOTGLY_STORAGE_DIR . 'locks/seeders/' . Projects::encode($projectName) . '.lock';
-            $Runner = new SeedRunner($Database, $seedersPath, $lockFile);
-            $name = $arguments[2] ?? null;
+            $encoded = Projects::encode($projectName);
+            $previousContext = Context::$project;
+            $previousRoot = Context::$root;
+            Context::bind($encoded, rtrim($projectDir, '/') . '/storage/');
+            try {
+               $lockFile = Context::locate("locks/seeders/{$encoded}.lock");
+               $Runner = new SeedRunner($Database, $seedersPath, $lockFile);
+               $name = $arguments[2] ?? null;
 
-            if (isset($options['dry-run'])) {
-               $Preview = $Runner->preview($name === '' ? null : $name);
+               if (isset($options['dry-run'])) {
+                  $Preview = $Runner->preview($name === '' ? null : $name);
 
-               $content = '';
-               $content .= '@#Green:' . str_pad('Seeders', 12) . ' @; ' . count($Preview);
+                  $content = '';
+                  $content .= '@#Green:' . str_pad('Seeders', 12) . ' @; ' . count($Preview);
 
-               foreach ($Preview as $seeder => $queries) {
-                  $content .= PHP_EOL . '@#Green:' . str_pad('Seeder', 12) . " @; {$seeder}";
+                  foreach ($Preview as $seeder => $queries) {
+                     $content .= PHP_EOL . '@#Green:' . str_pad('Seeder', 12) . " @; {$seeder}";
 
-                  if ($queries === []) {
-                     $content .= PHP_EOL . '@#Green:' . str_pad('SQL', 12) . ' @; (none)';
-                     continue;
-                  }
+                     if ($queries === []) {
+                        $content .= PHP_EOL . '@#Green:' . str_pad('SQL', 12) . ' @; (none)';
+                        continue;
+                     }
 
-                  foreach ($queries as $index => $query) {
-                     $number = $index + 1;
-                     $content .= PHP_EOL . '@#Green:' . str_pad("SQL {$number}", 12) . " @; {$query['sql']}";
+                     foreach ($queries as $index => $query) {
+                        $number = $index + 1;
+                        $content .= PHP_EOL . '@#Green:' . str_pad("SQL {$number}", 12) . " @; {$query['sql']}";
 
-                     if ($query['parameters'] !== []) {
-                        $parameters = json_encode($query['parameters']) ?: '[]';
-                        $content .= PHP_EOL . '@#Green:' . str_pad('Parameters', 12) . " @; {$parameters}";
+                        if ($query['parameters'] !== []) {
+                           $parameters = json_encode($query['parameters']) ?: '[]';
+                           $content .= PHP_EOL . '@#Green:' . str_pad('Parameters', 12) . " @; {$parameters}";
+                        }
                      }
                   }
+
+                  $Output->write(PHP_EOL);
+                  $Fieldset = new Fieldset($Output);
+                  $Fieldset->title = '@#Cyan: Seeder Dry Run @;';
+                  $Fieldset->content = $content;
+                  $Fieldset->render();
+                  $Output->write(PHP_EOL);
+
+                  $Alert = new Alert($Output);
+                  $Alert->Type::Attention->set();
+                  $Alert->message = 'Dry run only; no seeder SQL was executed.@.;';
+                  $Alert->render();
+
+                  return true;
                }
 
-               $Output->write(PHP_EOL);
-               $Fieldset = new Fieldset($Output);
-               $Fieldset->title = '@#Cyan: Seeder Dry Run @;';
-               $Fieldset->content = $content;
-               $Fieldset->render();
-               $Output->write(PHP_EOL);
+               $ran = $Runner->run($name === '' ? null : $name);
 
                $Alert = new Alert($Output);
-               $Alert->Type::Attention->set();
-               $Alert->message = 'Dry run only; no seeder SQL was executed.@.;';
+               $Alert->Type::Success->set();
+               $Alert->message = 'Seeders run: @#cyan:' . count($ran) . '@;@.;';
                $Alert->render();
 
                return true;
             }
-
-            $ran = $Runner->run($name === '' ? null : $name);
-
-            $Alert = new Alert($Output);
-            $Alert->Type::Success->set();
-            $Alert->message = 'Seeders run: @#cyan:' . count($ran) . '@;@.;';
-            $Alert->render();
-
-            return true;
+            finally {
+               Context::bind($previousContext, $previousRoot);
+            }
          }
       }
       catch (Throwable $Throwable) {
@@ -1750,13 +1802,16 @@ class ProjectCommand extends Command
    public function schedule (array $arguments, array $options): bool
    {
       // ? Refuse flags this subcommand does not implement
-      if ($this->admit([], $options) === false) {
+      $action = $arguments[1] ?? null;
+      $allowed = $action === 'run'
+         ? ['wait', 'wait-timeout', 'no-wait']
+         : [];
+      if ($this->admit($allowed, $options) === false) {
          return false;
       }
 
       // ? Require project name and action
       $projectName = $arguments[0] ?? null;
-      $action = $arguments[1] ?? null;
       if (
          $projectName === null || $projectName === ''
          || ($action !== 'run' && $action !== 'list')
@@ -1764,11 +1819,23 @@ class ProjectCommand extends Command
          return $this->help(['schedule']);
       }
 
+      $waitPlan = null;
+      if ($action === 'run') {
+         $waitPlan = $this->plan($options);
+         if ($waitPlan === null) {
+            return false;
+         }
+      }
+
       // @ Mount the project environment (no boot entry — no server)
       $Project = $this->open($projectName);
       if ($Project === null) {
          return false;
       }
+      if ($action === 'run' && $this->wait($Project->path, $waitPlan) === false) {
+         return false;
+      }
+      unset($options['wait'], $options['wait-timeout'], $options['no-wait']);
       $Project->mount();
 
       // @ The worker is a long-lived console process: give it the registry
@@ -1801,7 +1868,7 @@ class ProjectCommand extends Command
       $action = $arguments[1] ?? null;
       $allowed = $action === 'list'
          ? []
-         : ['workers', 'memory', 'stop-when-empty', 'drain', 'sleep'];
+         : ['workers', 'memory', 'stop-when-empty', 'drain', 'sleep', 'wait', 'wait-timeout', 'no-wait'];
       if ($this->admit($allowed, $options) === false) {
          return false;
       }
@@ -1815,11 +1882,23 @@ class ProjectCommand extends Command
          return $this->help(['queue']);
       }
 
+      $waitPlan = null;
+      if ($action === 'run') {
+         $waitPlan = $this->plan($options);
+         if ($waitPlan === null) {
+            return false;
+         }
+      }
+
       // @ Mount the project environment (no boot entry — no server)
       $Project = $this->open($projectName);
       if ($Project === null) {
          return false;
       }
+      if ($action === 'run' && $this->wait($Project->path, $waitPlan) === false) {
+         return false;
+      }
+      unset($options['wait'], $options['wait-timeout'], $options['no-wait']);
       $Project->mount();
 
       // @ The worker supervisor is a long-lived console process: give it the
@@ -1849,7 +1928,7 @@ class ProjectCommand extends Command
     * project carrying `schedule.php` or `queues.php` gets dedicated worker
     * units too. Root installs under /etc/systemd/system and, with `--now`,
     * enables and starts right away. Anyone else gets the units staged under
-    * `storage/projects/<scope>/systemd/` and the exact commands that install
+    * `projects/<Name>/storage/systemd/` and the exact commands that install
     * them.
     *
     * @param array<string> $arguments
@@ -1862,7 +1941,7 @@ class ProjectCommand extends Command
       $Output = CLI->Terminal->Output;
 
       // ? Refuse before anything is written
-      if ($this->admit(['user', 'now'], $options) === false) {
+      if ($this->admit(['user', 'now', 'wait', 'wait-timeout', 'no-wait'], $options) === false) {
          return false;
       }
 
@@ -1875,6 +1954,12 @@ class ProjectCommand extends Command
       // ? Validate project exists
       $projectDir = $this->resolve($projectName);
       if ($projectDir === null) {
+         return false;
+      }
+
+      // ? Validate readiness wait options before composing or staging units
+      $waitPlan = $this->plan($options);
+      if ($waitPlan === null) {
          return false;
       }
 
@@ -1925,7 +2010,7 @@ class ProjectCommand extends Command
       }
 
       // ! Units — the server, schedule worker, and queue worker when present
-      $Services = $this->compose($projectName, $projectDir, $user);
+      $Services = $this->compose($projectName, $projectDir, $user, wait: $waitPlan);
       if ($Services === []) {
          $Alert = new Alert($Output);
          $Alert->Type::Failure->set();
@@ -2048,134 +2133,148 @@ class ProjectCommand extends Command
          // ! The staging directory is scoped per project and belongs to this account
          //   alone: root will copy out of it, so a link on any ancestor, a foreign
          //   owner, or a mode others can enter/write is refused, never followed.
-         //   Scoping under `projects/<scope>/systemd/` lets distinct non-root users
+         //   Scoping under `projects/<Name>/storage/systemd/` lets distinct non-root users
          //   in the same kit stage their own projects without fighting over one dir;
          //   when an ancestor above the project dir is untrusted (e.g. non-sticky
-         //   group-writable `/var/www` or foreign-owned `storage/`), fall back to a
+         //   group-writable `/var/www` or foreign-owned project parent/storage), fall back to a
          //   verified 0700 directory under root-owned sticky `sys_get_temp_dir()`.
          $EUID = posix_geteuid();
          $encoded = Projects::encode($projectName);
-         $storage = rtrim(BOOTGLY_STORAGE_DIR, '/');
-         $projects = "{$storage}/projects";
-         $projectStorage = "{$projects}/{$encoded}";
-         $stagingDir = "{$projectStorage}/systemd";
-         $staging = "{$stagingDir}/";
-
-         // ? Explicit symlinks along the project staging path are refused outright
-         $explicitLink = is_link($storage) === true
-            || is_link($projects) === true
-            || is_link($projectStorage) === true
-            || is_link($stagingDir) === true;
-
-         // ? An existing leaf directory with unsafe ownership/mode is refused outright
-         $existingLeaf = $explicitLink === false ? @lstat($stagingDir) : false;
-         $unsafeLeaf = is_array($existingLeaf) === true
-            && (
-               ((int) $existingLeaf['mode'] & 0170000) !== 0040000
-               || (int) $existingLeaf['uid'] !== $EUID
-               || ((int) $existingLeaf['mode'] & 0077) !== 0
-            );
-
+         $previousContext = Context::$project;
+         $previousRoot = Context::$root;
+         Context::bind($encoded, rtrim($projectDir, '/') . '/storage/');
          $ready = false;
-         if ($explicitLink === false && $unsafeLeaf === false) {
-            if (is_dir($storage) === false && $this->trust($storage) === true) {
-               @mkdir($storage, 0755, true);
-            }
-            if (
-               is_dir($storage) === true
-               && $this->trust("{$storage}/_") === true
-               && Context::prepare($stagingDir) === true
-               && $this->trust($stagingDir) === true
-            ) {
-               if (@lstat($stagingDir) === false) {
-                  $previousMask = umask(0077);
-                  try {
-                     @mkdir($stagingDir, 0700);
-                  }
-                  finally {
-                     umask($previousMask);
-                  }
+         $prepareReason = '';
+         try {
+            // ! Ancestors: <parent>/<Name>/storage/systemd
+            $stagingDir = rtrim(Context::locate('systemd'), '/');
+            $projectStorage = dirname($stagingDir);
+            $projects = dirname($projectStorage);
+            $storage = dirname($projects);
+            $staging = "{$stagingDir}/";
+
+            // ? Explicit symlinks along the project staging path are refused outright
+            $explicitLink = is_link($storage) === true
+               || is_link($projects) === true
+               || is_link($projectStorage) === true
+               || is_link($stagingDir) === true;
+
+            // ? An existing leaf directory with unsafe ownership/mode is refused outright
+            $existingLeaf = $explicitLink === false ? @lstat($stagingDir) : false;
+            $unsafeLeaf = is_array($existingLeaf) === true
+               && (
+                  ((int) $existingLeaf['mode'] & 0170000) !== 0040000
+                  || (int) $existingLeaf['uid'] !== $EUID
+                  || ((int) $existingLeaf['mode'] & 0077) !== 0
+               );
+
+            if ($explicitLink === false && $unsafeLeaf === false) {
+               if (is_dir($storage) === false && $this->trust($storage) === true) {
+                  @mkdir($storage, 0755, true);
                }
-               clearstatcache(true, $stagingDir);
-               $stat = @lstat($stagingDir);
-               $ready = is_array($stat) === true
-                  && ((int) $stat['mode'] & 0170000) === 0040000
-                  && (int) $stat['uid'] === $EUID
-                  && ((int) $stat['mode'] & 0077) === 0
-                  && $this->trust($stagingDir) === true;
-            }
-
-            // ? Primary path failed due to untrusted/unwritable ancestors: fall back
-            //   to a verified 0700 directory under root-owned sticky sys_get_temp_dir() or /tmp
-            if ($ready === false) {
-               $rootState = @lstat('/');
-               $rootUID = is_array($rootState) ? (int) $rootState['uid'] : 0;
-               $digest = substr(hash('sha256', BOOTGLY_STORAGE_DIR . "\0" . $encoded), 0, 16);
-               $tempCandidates = [];
-               foreach ([sys_get_temp_dir(), '/tmp'] as $candidate) {
-                  $normalized = rtrim($candidate, '/');
-                  if ($normalized === '') {
-                     $normalized = '/';
+               if (
+                  is_dir($storage) === true
+                  && $this->trust("{$storage}/_") === true
+               ) {
+                  $prepared = Context::prepare($stagingDir);
+                  if ($prepared === false) {
+                     $prepareReason = Context::$reason;
                   }
-                  if (in_array($normalized, $tempCandidates, true) === false) {
-                     $tempCandidates[] = $normalized;
-                  }
-               }
-
-               foreach ($tempCandidates as $tempRoot) {
-                  $tempRootState = is_link($tempRoot) === false ? @lstat($tempRoot) : false;
-                  $tempMode = is_array($tempRootState) ? (int) $tempRootState['mode'] : 0;
-                  $tempOwner = is_array($tempRootState) ? (int) $tempRootState['uid'] : -1;
-                  $tempOwn = $tempOwner === $EUID && ($tempMode & 0022) === 0;
-                  $tempShared = in_array($tempOwner, [0, $rootUID], true) === true && ($tempMode & 01000) !== 0;
-                  $tempTrusted = is_array($tempRootState) === true
-                     && ($tempMode & 0170000) === 0040000
-                     && ($tempOwn === true || $tempShared === true)
-                     && $this->trust("{$tempRoot}/_") === true;
-
-                  if ($tempTrusted === false) {
-                     continue;
-                  }
-
-                  $userTemp = "{$tempRoot}/bootgly-{$EUID}";
-                  $fallbackDir = "{$userTemp}/systemd-{$digest}";
-
-                  $previousMask = umask(0077);
-                  try {
-                     if (is_link($userTemp) === false && @lstat($userTemp) === false) {
-                        @mkdir($userTemp, 0700);
+                  if ($prepared === true && $this->trust($stagingDir) === true) {
+                     if (@lstat($stagingDir) === false) {
+                        $previousMask = umask(0077);
+                        try {
+                           @mkdir($stagingDir, 0700);
+                        }
+                        finally {
+                           umask($previousMask);
+                        }
                      }
-                     clearstatcache(true, $userTemp);
-                     $userTempState = is_link($userTemp) === false ? @lstat($userTemp) : false;
-                     $userTempOk = is_array($userTempState) === true
-                        && ((int) $userTempState['mode'] & 0170000) === 0040000
-                        && (int) $userTempState['uid'] === $EUID
-                        && ((int) $userTempState['mode'] & 0077) === 0;
+                     clearstatcache(true, $stagingDir);
+                     $stat = @lstat($stagingDir);
+                     $ready = is_array($stat) === true
+                        && ((int) $stat['mode'] & 0170000) === 0040000
+                        && (int) $stat['uid'] === $EUID
+                        && ((int) $stat['mode'] & 0077) === 0
+                        && $this->trust($stagingDir) === true;
+                  }
+               }
 
-                     if ($userTempOk === true && is_link($fallbackDir) === false && @lstat($fallbackDir) === false) {
-                        @mkdir($fallbackDir, 0700);
+               // ? Primary path failed due to untrusted/unwritable ancestors: fall back
+               //   to a verified 0700 directory under root-owned sticky sys_get_temp_dir() or /tmp
+               if ($ready === false) {
+                  $rootState = @lstat('/');
+                  $rootUID = is_array($rootState) ? (int) $rootState['uid'] : 0;
+                  $digest = substr(hash('sha256', Context::identify()), 0, 16);
+                  $tempCandidates = [];
+                  foreach ([sys_get_temp_dir(), '/tmp'] as $candidate) {
+                     $normalized = rtrim($candidate, '/');
+                     if ($normalized === '') {
+                        $normalized = '/';
+                     }
+                     if (in_array($normalized, $tempCandidates, true) === false) {
+                        $tempCandidates[] = $normalized;
                      }
                   }
-                  finally {
-                     umask($previousMask);
-                  }
 
-                  clearstatcache(true, $fallbackDir);
-                  $fallbackState = is_link($fallbackDir) === false ? @lstat($fallbackDir) : false;
-                  if (
-                     is_array($fallbackState) === true
-                     && ((int) $fallbackState['mode'] & 0170000) === 0040000
-                     && (int) $fallbackState['uid'] === $EUID
-                     && ((int) $fallbackState['mode'] & 0077) === 0
-                     && $this->trust($fallbackDir) === true
-                  ) {
-                     $stagingDir = $fallbackDir;
-                     $staging = "{$fallbackDir}/";
-                     $ready = true;
-                     break;
+                  foreach ($tempCandidates as $tempRoot) {
+                     $tempRootState = is_link($tempRoot) === false ? @lstat($tempRoot) : false;
+                     $tempMode = is_array($tempRootState) ? (int) $tempRootState['mode'] : 0;
+                     $tempOwner = is_array($tempRootState) ? (int) $tempRootState['uid'] : -1;
+                     $tempOwn = $tempOwner === $EUID && ($tempMode & 0022) === 0;
+                     $tempShared = in_array($tempOwner, [0, $rootUID], true) === true && ($tempMode & 01000) !== 0;
+                     $tempTrusted = is_array($tempRootState) === true
+                        && ($tempMode & 0170000) === 0040000
+                        && ($tempOwn === true || $tempShared === true)
+                        && $this->trust("{$tempRoot}/_") === true;
+
+                     if ($tempTrusted === false) {
+                        continue;
+                     }
+
+                     $userTemp = "{$tempRoot}/bootgly-{$EUID}";
+                     $fallbackDir = "{$userTemp}/systemd-{$digest}";
+
+                     $previousMask = umask(0077);
+                     try {
+                        if (is_link($userTemp) === false && @lstat($userTemp) === false) {
+                           @mkdir($userTemp, 0700);
+                        }
+                        clearstatcache(true, $userTemp);
+                        $userTempState = is_link($userTemp) === false ? @lstat($userTemp) : false;
+                        $userTempOk = is_array($userTempState) === true
+                           && ((int) $userTempState['mode'] & 0170000) === 0040000
+                           && (int) $userTempState['uid'] === $EUID
+                           && ((int) $userTempState['mode'] & 0077) === 0;
+
+                        if ($userTempOk === true && is_link($fallbackDir) === false && @lstat($fallbackDir) === false) {
+                           @mkdir($fallbackDir, 0700);
+                        }
+                     }
+                     finally {
+                        umask($previousMask);
+                     }
+
+                     clearstatcache(true, $fallbackDir);
+                     $fallbackState = is_link($fallbackDir) === false ? @lstat($fallbackDir) : false;
+                     if (
+                        is_array($fallbackState) === true
+                        && ((int) $fallbackState['mode'] & 0170000) === 0040000
+                        && (int) $fallbackState['uid'] === $EUID
+                        && ((int) $fallbackState['mode'] & 0077) === 0
+                        && $this->trust($fallbackDir) === true
+                     ) {
+                        $stagingDir = $fallbackDir;
+                        $staging = "{$fallbackDir}/";
+                        $ready = true;
+                        break;
+                     }
                   }
                }
             }
+         }
+         finally {
+            Context::bind($previousContext, $previousRoot);
          }
 
          if ($ready === false) {
@@ -2183,6 +2282,9 @@ class ProjectCommand extends Command
             $Alert->Type::Failure->set();
             $Alert->message = "Refusing to stage into @#cyan:{$staging}@;.";
             $Alert->render();
+            if ($prepareReason !== '') {
+               $Output->render('Reason: ' . $this->clean($prepareReason) . '@.;');
+            }
             $Output->render('It must be a directory of this account that nobody else can enter, under a @#cyan:storage@; that is not a link — root installs out of it.@.;');
 
             return false;
@@ -2650,32 +2752,62 @@ class ProjectCommand extends Command
     * @param string $projectDir Resolved project directory, with a trailing separator.
     * @param string $user Account the units run as.
     * @param bool $every All candidate units, whatever the project carries today.
+    * @param null|array{mode:null|string,targets:list<string>,timeout:float,timeoutExplicit:bool,disabled:bool} $wait Readiness wait plan from CLI options.
     *
     * @return array<Service>
     */
-   private function compose (string $projectName, string $projectDir, string $user, bool $every = false): array
+   private function compose (
+      string $projectName,
+      string $projectDir,
+      string $user,
+      bool $every = false,
+      null|array $wait = null
+   ): array
    {
       $launcher = BOOTGLY_WORKING_DIR . 'bootgly';
       $directory = rtrim(BOOTGLY_WORKING_DIR, '/');
+      $hasDatabase = is_dir("{$projectDir}configs/database") === true;
+      $hasKV = is_dir("{$projectDir}configs/kv") === true;
+      $queueFile = "{$projectDir}queues.php";
+      $hasQueues = is_link($queueFile) === false && is_file($queueFile) === true;
       // ! A project with a database or Redis/Valkey backend starts after the usual services, when they exist
       $after = [];
-      if (is_dir("{$projectDir}configs/database") === true) {
+      if ($hasDatabase === true) {
          $after = [...$after, 'postgresql.service', 'mysql.service', 'mysqld.service', 'mariadb.service'];
       }
       if (
-         is_file("{$projectDir}queues.php") === true
-         || is_dir("{$projectDir}configs/kv") === true
+         $hasQueues === true
+         || $hasKV === true
          || is_dir("{$projectDir}configs/cache") === true
       ) {
          $after = [...$after, 'redis.service', 'redis-server.service', 'valkey.service'];
       }
-      // ! A storage directory this boot took from the environment goes into the
-      //   units: a service starts with none of the caller's variables, and would
-      //   keep its state in the default directory instead
+      // ! Kit-level storage directory for global `pids/` and unmounted state;
+      //   it never overrides a mounted project's own `projects/<Name>/storage/`
       $storage = getenv('BOOTGLY_STORAGE_DIR');
       $environment = $storage !== false && rtrim($storage, '/') === BOOTGLY_STORAGE_BASE
          ? ['BOOTGLY_STORAGE_DIR' => BOOTGLY_STORAGE_BASE]
          : [];
+
+      // ! Default generated units to `--wait=auto` when DB/KV/queues.php exist unless `--no-wait` is set;
+      //   never execute project code during unit composition (Redis detection runs under the service user at runtime)
+      $waitArgs = [];
+      if ($every === false && ($wait['disabled'] ?? false) === false) {
+         $mode = $wait['mode'] ?? null;
+         if ($mode === 'auto') {
+            $waitArgs[] = '--wait=auto';
+         }
+         else if ($mode === 'targets' && ($wait['targets'] ?? []) !== []) {
+            $waitArgs[] = '--wait=' . implode(',', $wait['targets']);
+         }
+         else if ($hasDatabase === true || $hasKV === true || $hasQueues === true) {
+            $waitArgs[] = '--wait=auto';
+         }
+
+         if ($waitArgs !== [] && ($wait['timeoutExplicit'] ?? false) === true) {
+            $waitArgs[] = '--wait-timeout=' . (string) $wait['timeout'];
+         }
+      }
 
       $Services = [];
 
@@ -2686,7 +2818,7 @@ class ProjectCommand extends Command
             project: $projectName,
             kit: $directory,
             description: "Bootgly project {$projectName}",
-            command: [PHP_BINARY, $launcher, 'project', $projectName, 'start', '-f'],
+            command: [PHP_BINARY, $launcher, 'project', $projectName, 'start', '-f', ...$waitArgs],
             user: $user,
             after: $after,
             // ! The master re-execs on SIGUSR2 — `systemctl reload` is a hot reload
@@ -2700,7 +2832,7 @@ class ProjectCommand extends Command
             project: $projectName,
             kit: $directory,
             description: "Bootgly project {$projectName} — schedule worker",
-            command: [PHP_BINARY, $launcher, 'project', $projectName, 'schedule', 'run'],
+            command: [PHP_BINARY, $launcher, 'project', $projectName, 'schedule', 'run', ...$waitArgs],
             user: $user,
             after: $after,
             // ! The worker reloads schedule.php live on SIGUSR2 — `systemctl reload`
@@ -2714,7 +2846,7 @@ class ProjectCommand extends Command
             project: $projectName,
             kit: $directory,
             description: "Bootgly project {$projectName} — queue worker",
-            command: [PHP_BINARY, $launcher, 'project', $projectName, 'queue', 'run'],
+            command: [PHP_BINARY, $launcher, 'project', $projectName, 'queue', 'run', ...$waitArgs],
             user: $user,
             after: $after,
             environment: $environment
@@ -2723,6 +2855,445 @@ class ProjectCommand extends Command
 
       // :
       return $Services;
+   }
+
+   /**
+    * Parse and validate `--wait`, `--wait-timeout`, and `--no-wait` CLI options.
+    *
+    * @param array<string, bool|int|string> $options
+    *
+    * @return null|array{mode:null|string,targets:list<string>,timeout:float,timeoutExplicit:bool,disabled:bool}
+    */
+   private function plan (array $options): null|array
+   {
+      $Output = CLI->Terminal->Output;
+
+      // # --no-wait
+      $disabled = false;
+      if (isSet($options['no-wait']) === true) {
+         if ($options['no-wait'] !== true) {
+            $Alert = new Alert($Output);
+            $Alert->Type::Failure->set();
+            $Alert->message = 'Invalid @#cyan:--no-wait@; value — it takes no value.';
+            $Alert->render();
+
+            return null;
+         }
+         $disabled = true;
+      }
+
+      // ? Conflicting flags
+      if ($disabled === true && isSet($options['wait']) === true) {
+         $Alert = new Alert($Output);
+         $Alert->Type::Failure->set();
+         $Alert->message = 'Cannot combine @#cyan:--wait@; and @#cyan:--no-wait@;.';
+         $Alert->render();
+
+         return null;
+      }
+
+      // # --wait-timeout=<seconds>
+      $timeout = 60.0;
+      $timeoutExplicit = false;
+      if (isSet($options['wait-timeout']) === true) {
+         $rawTimeout = $options['wait-timeout'];
+         if (
+            is_bool($rawTimeout)
+            || is_numeric($rawTimeout) === false
+            || is_finite((float) $rawTimeout) === false
+            || (float) $rawTimeout < 0.0
+            || (float) $rawTimeout > Watcher::HORIZON
+         ) {
+            $Alert = new Alert($Output);
+            $Alert->Type::Failure->set();
+            $Alert->message = 'Option @#cyan:--wait-timeout@; must be zero or a positive number of seconds up to the horizon.';
+            $Alert->render();
+
+            return null;
+         }
+         $timeout = (float) $rawTimeout;
+         $timeoutExplicit = true;
+      }
+
+      // # --wait[=auto|targets]
+      $mode = null;
+      $targets = [];
+      if ($disabled === false && isSet($options['wait']) === true) {
+         $rawWait = $options['wait'];
+         if ($rawWait === true || $rawWait === 'auto') {
+            $mode = 'auto';
+         }
+         else if (is_string($rawWait) === false || trim($rawWait) === '') {
+            $Alert = new Alert($Output);
+            $Alert->Type::Failure->set();
+            $Alert->message = 'Option @#cyan:--wait@; expects @#cyan:auto@; or comma-separated @#cyan:host:port@; / @#cyan:unix:///path@; targets.';
+            $Alert->render();
+
+            return null;
+         }
+         else {
+            $Validator = new Waiter();
+            foreach (explode(',', $rawWait) as $entry) {
+               $target = trim($entry);
+               if ($target === '') {
+                  $Alert = new Alert($Output);
+                  $Alert->Type::Failure->set();
+                  $Alert->message = 'Option @#cyan:--wait@; contains an empty target.';
+                  $Alert->render();
+
+                  return null;
+               }
+               try {
+                  $Validator->add($target);
+               }
+               catch (InvalidArgumentException $Invalid) {
+                  $Alert = new Alert($Output);
+                  $Alert->Type::Failure->set();
+                  $Alert->message = $this->clean($Invalid->getMessage());
+                  $Alert->render();
+
+                  return null;
+               }
+               $targets[] = $target;
+            }
+            $mode = 'targets';
+         }
+      }
+
+      // :
+      return [
+         'mode' => $mode,
+         'targets' => $targets,
+         'timeout' => $timeout,
+         'timeoutExplicit' => $timeoutExplicit,
+         'disabled' => $disabled,
+      ];
+   }
+
+   /**
+    * Wait until all planned dependency targets accept connections.
+    *
+    * @param array{mode:null|string,targets:list<string>,timeout:float,timeoutExplicit:bool,disabled:bool} $plan
+    */
+   private function wait (string $projectDir, array $plan): bool
+   {
+      if ($plan['disabled'] === true || $plan['mode'] === null) {
+         return true;
+      }
+
+      $deadline = (hrtime(true) / 1_000_000_000) + $plan['timeout'];
+      $targets = $plan['mode'] === 'auto'
+         ? $this->collect($projectDir, $plan['timeout'])
+         : $plan['targets'];
+      if ($targets === []) {
+         return true;
+      }
+
+      $Output = CLI->Terminal->Output;
+      $Waiter = new Waiter();
+      try {
+         foreach ($targets as $target) {
+            $Waiter->add($target);
+         }
+      }
+      catch (InvalidArgumentException $Invalid) {
+         $Alert = new Alert($Output);
+         $Alert->Type::Failure->set();
+         $Alert->message = $this->clean($Invalid->getMessage());
+         $Alert->render();
+
+         return false;
+      }
+
+      $label = $this->clean(implode(', ', $targets));
+      $Output->render("@#Black:Waiting for dependencies:@; {$label}@.;");
+
+      $remaining = max(0.0, $deadline - (hrtime(true) / 1_000_000_000));
+      if ($Waiter->wait(timeout: $remaining) === true) {
+         return true;
+      }
+
+      $Alert = new Alert($Output);
+      $Alert->Type::Failure->set();
+      $Alert->message = $this->clean($Waiter->reason);
+      $Alert->render();
+
+      // :
+      return false;
+   }
+
+   /**
+    * Resolve dependency targets from a project's `database`, `kv`, and Redis
+    * `queues.php` configurations.
+    *
+    * @return list<string>
+    */
+   private function collect (string $projectDir, float $timeout = 5.0): array
+   {
+      $targets = [];
+      $format = static function (string $host, int $port): null|string {
+         $host = trim($host);
+         if ($host === '' || $port < 1 || $port > 65535) {
+            return null;
+         }
+         if (str_contains($host, ':') && str_starts_with($host, '[') === false) {
+            return "[{$host}]:{$port}";
+         }
+
+         return "{$host}:{$port}";
+      };
+
+      $configsDir = "{$projectDir}configs/";
+      $enabledKey = 'Enabled';
+
+      // # Database scope (non-SQLite primary and replicas)
+      if (is_file("{$configsDir}database/database.Config.php") === true) {
+         try {
+            $Configs = new Configs($configsDir);
+            if ($Configs->load('database') === true) {
+               $Scope = $Configs->Scopes->get('database');
+               $enabled = $Scope !== null && ($Scope->check($enabledKey) === false || $Scope->{$enabledKey}->get() !== false);
+               if ($Scope !== null && $enabled === true) {
+                  $Config = new DatabaseConfig($Scope)->configure();
+                  if ($Config->driver !== 'sqlite') {
+                     $primary = $format($Config->host, $Config->port);
+                     if ($primary !== null) {
+                        $targets[] = $primary;
+                     }
+                     foreach ($Config->replicas as $replica) {
+                        $replicaDriver = is_string($replica['driver'] ?? null) ? $replica['driver'] : $Config->driver;
+                        $replicaHost = is_string($replica['host'] ?? null) ? $replica['host'] : '';
+                        $replicaPort = is_int($replica['port'] ?? null) ? $replica['port'] : $Config->port;
+                        if ($replicaDriver !== 'sqlite') {
+                           $endpoint = $format($replicaHost, $replicaPort);
+                           if ($endpoint !== null) {
+                              $targets[] = $endpoint;
+                           }
+                        }
+                     }
+                  }
+               }
+            }
+         }
+         catch (Throwable) {
+         }
+      }
+
+      // # KV scope (Redis)
+      if (is_file("{$configsDir}kv/kv.Config.php") === true) {
+         try {
+            $Configs = new Configs($configsDir);
+            if ($Configs->load('kv') === true) {
+               $Scope = $Configs->Scopes->get('kv');
+               $enabled = $Scope !== null && ($Scope->check($enabledKey) === false || $Scope->{$enabledKey}->get() !== false);
+               if ($Scope !== null && $enabled === true) {
+                  $Config = new KVConfig($Scope)->configure();
+                  $endpoint = $format($Config->host, $Config->port);
+                  if ($endpoint !== null) {
+                     $targets[] = $endpoint;
+                  }
+               }
+            }
+         }
+         catch (Throwable) {
+         }
+      }
+
+      // # Queue configuration (Redis driver only)
+      $redis = $this->detect($projectDir, $timeout);
+      if ($redis !== null) {
+         $targets[] = $redis;
+      }
+
+      // :
+      return array_values(array_unique($targets));
+   }
+
+   /**
+    * Detect the Redis endpoint configured by `<project>/queues.php`, if any.
+    *
+    * Refuses symlinked or escaping files and always evaluates `queues.php` in
+    * an isolated child PHP process with a bounded deadline and stdout cap so
+    * project declarations, constants, or hangs cannot affect the parent CLI.
+    */
+   private function detect (string $projectDir, float $timeout = 5.0): null|string
+   {
+      $queueFile = "{$projectDir}queues.php";
+      clearstatcache(true, $queueFile);
+      if (is_link($queueFile) === true || is_file($queueFile) === false) {
+         return null;
+      }
+
+      $realProject = realpath($projectDir);
+      $realQueue = realpath($queueFile);
+      if (
+         $realProject === false
+         || $realQueue === false
+         || str_starts_with($realQueue, rtrim($realProject, '/') . '/') === false
+      ) {
+         return null;
+      }
+
+      clearstatcache(true, $realQueue);
+      $queueStat = @lstat($realQueue);
+      if (
+         is_array($queueStat) === false
+         || ((int) $queueStat['mode'] & 0170000) !== 0100000
+         || (int) $queueStat['nlink'] !== 1
+      ) {
+         return null;
+      }
+
+      if (
+         function_exists('proc_open') === false
+         || function_exists('proc_get_status') === false
+         || function_exists('proc_terminate') === false
+         || function_exists('proc_close') === false
+         || str_starts_with(PHP_BINARY, '/') === false
+      ) {
+         return null;
+      }
+
+      $budget = is_finite($timeout) ? min(5.0, max(0.5, $timeout)) : 5.0;
+      $probe = <<<'PHP'
+require rtrim($argv[1], '/') . '/autoboot.php';
+clearstatcache(true, $argv[2]);
+if (is_link($argv[2]) === true) {
+   exit(0);
+}
+$stat = @lstat($argv[2]);
+if (
+   is_array($stat) === false
+   || ((int) $stat['mode'] & 0170000) !== 0100000
+   || (int) $stat['nlink'] !== 1
+   || (string) $stat['dev'] !== $argv[3]
+   || (string) $stat['ino'] !== $argv[4]
+) {
+   exit(0);
+}
+try {
+   $cfg = require $argv[2];
+   if ($cfg instanceof Bootgly\ACI\Queues\Config) {
+      echo json_encode(['driver' => $cfg->driver, 'host' => $cfg->host, 'port' => $cfg->port]);
+   }
+   else if (is_array($cfg)) {
+      echo json_encode(['driver' => $cfg['driver'] ?? '', 'host' => $cfg['host'] ?? null, 'port' => $cfg['port'] ?? null]);
+   }
+}
+catch (Throwable) {
+}
+PHP;
+
+      $pipes = [];
+      $Process = @proc_open(
+         [
+            PHP_BINARY,
+            '-r',
+            $probe,
+            BOOTGLY_ROOT_DIR,
+            $realQueue,
+            (string) $queueStat['dev'],
+            (string) $queueStat['ino'],
+         ],
+         [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']],
+         $pipes,
+         $realProject
+      );
+      if (is_resource($Process) === false) {
+         return null;
+      }
+
+      $output = '';
+      $truncated = false;
+      $timedOut = false;
+      $maxBytes = 65536;
+      $selectErrors = 0;
+      $deadline = (hrtime(true) / 1_000_000_000) + $budget;
+      $stdout = $pipes[1] ?? null;
+
+      try {
+         if (is_resource($stdout) === true) {
+            stream_set_blocking($stdout, false);
+            while (true) {
+               $remaining = $deadline - (hrtime(true) / 1_000_000_000);
+               if ($remaining <= 0.0) {
+                  $timedOut = true;
+                  break;
+               }
+               $read = [$stdout];
+               $write = null;
+               $except = null;
+               $sec = (int) $remaining;
+               $usec = (int) (($remaining - $sec) * 1_000_000);
+               $ready = @stream_select($read, $write, $except, $sec, $usec);
+               if ($ready === false) {
+                  if (++$selectErrors < 8 && feof($stdout) === false && $deadline - (hrtime(true) / 1_000_000_000) > 0.0) {
+                     continue;
+                  }
+                  break;
+               }
+               $selectErrors = 0;
+               if ($ready === 0) {
+                  continue;
+               }
+               $chunk = @fread($stdout, 8192);
+               if ($chunk === false || $chunk === '') {
+                  if (feof($stdout) === true) {
+                     break;
+                  }
+                  continue;
+               }
+               $left = $maxBytes - strlen($output);
+               if (strlen($chunk) > $left) {
+                  $output .= substr($chunk, 0, $left);
+                  $truncated = true;
+                  break;
+               }
+               $output .= $chunk;
+            }
+         }
+      }
+      finally {
+         foreach ($pipes as $pipe) {
+            if (is_resource($pipe) === true) {
+               @fclose($pipe);
+            }
+         }
+         $status = @proc_get_status($Process);
+         if ($status['running'] === true) {
+            @proc_terminate($Process, SIGKILL);
+         }
+         @proc_close($Process);
+      }
+
+      if ($timedOut === true || $truncated === true || $output === '') {
+         return null;
+      }
+
+      $decoded = json_decode($output, true);
+      if (is_array($decoded) === false) {
+         return null;
+      }
+
+      $driver = is_string($decoded['driver'] ?? null) ? $decoded['driver'] : '';
+      $host = QueueConfig::DEFAULT_HOST;
+      $port = QueueConfig::DEFAULT_PORT;
+      if (is_string($decoded['host'] ?? null) && trim($decoded['host']) !== '') {
+         $host = trim($decoded['host']);
+      }
+      if (is_int($decoded['port'] ?? null) || (is_string($decoded['port'] ?? null) && is_numeric($decoded['port']))) {
+         $port = (int) $decoded['port'];
+      }
+
+      if ($driver !== 'redis' || $host === '' || $port < 1 || $port > 65535) {
+         return null;
+      }
+      if (str_contains($host, ':') && str_starts_with($host, '[') === false) {
+         return "[{$host}]:{$port}";
+      }
+
+      // :
+      return "{$host}:{$port}";
    }
 
    /**
@@ -3123,12 +3694,7 @@ class ProjectCommand extends Command
    private function audit (string $projectName): array
    {
       $encoded = Projects::encode($projectName);
-      $states = array_merge(
-         glob(BOOTGLY_STORAGE_DIR . "projects/{$encoded}/pids/{$encoded}.json") ?: [],
-         glob(BOOTGLY_STORAGE_DIR . "projects/{$encoded}/pids/{$encoded}.*.json") ?: [],
-         glob(BOOTGLY_STORAGE_DIR . "pids/{$encoded}.json") ?: [],
-         glob(BOOTGLY_STORAGE_DIR . "pids/{$encoded}.*.json") ?: []
-      );
+      $states = States::list($encoded);
 
       // @@
       $unreachable = [];

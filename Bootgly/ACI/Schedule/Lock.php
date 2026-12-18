@@ -72,7 +72,7 @@ final class Lock
    {
       $dir = Context::locate('schedule/');
       if ($dir === '') {
-         throw new RuntimeException('Failed to resolve schedule directory: BOOTGLY_STORAGE_DIR is not defined.');
+         throw new RuntimeException('Failed to resolve schedule directory: storage directory is not configured.');
       }
 
       $this->dir = $dir;
@@ -84,7 +84,8 @@ final class Lock
 
       $dirPath = rtrim($this->dir, '/');
       if (Context::prepare($this->dir) === false) {
-         throw new RuntimeException("Failed to create schedule directory (unsafe project storage): {$this->dir}");
+         $reason = Context::$reason !== '' ? ': ' . Context::$reason : '';
+         throw new RuntimeException("Failed to create schedule directory (unsafe project storage): {$this->dir}{$reason}");
       }
       if (is_dir($this->dir) === false) {
          $previousMask = umask(0077);
@@ -117,7 +118,8 @@ final class Lock
       if ($this->handle === null) {
          $dirPath = rtrim($this->dir, '/');
          if (Context::prepare($dirPath) === false) {
-            throw new RuntimeException("Refusing to open schedule lock file under unsafe storage: {$this->file}");
+            $reason = Context::$reason !== '' ? ': ' . Context::$reason : '';
+            throw new RuntimeException("Refusing to open schedule lock file under unsafe storage: {$this->file}{$reason}");
          }
 
          // ! Verify schedule directory is a plain, owner-owned, non-group/world-writable directory before opening or creating lock files
@@ -248,7 +250,8 @@ final class Lock
 
       // ? Validate project-scoped storage ancestors read-only (no mkdir)
       if (Context::prepare($dirPath, create: false) === false) {
-         throw new RuntimeException("Refusing unsafe schedule storage ancestors: {$this->dir}");
+         $reason = Context::$reason !== '' ? ': ' . Context::$reason : '';
+         throw new RuntimeException("Refusing unsafe schedule storage ancestors: {$this->dir}{$reason}");
       }
 
       // ? Reject symlinked schedule leaf directory

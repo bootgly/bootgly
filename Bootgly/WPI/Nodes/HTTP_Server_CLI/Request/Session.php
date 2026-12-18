@@ -15,6 +15,7 @@ use function array_key_exists;
 use function array_pop;
 use function array_values;
 use function bin2hex;
+use function hash;
 use function ini_get;
 use function is_array;
 use function is_object;
@@ -24,11 +25,13 @@ use function random_bytes;
 use function random_int;
 use function serialize;
 use function session_get_cookie_params;
+use function substr;
 use function unserialize;
 use ReflectionClass;
 use RuntimeException;
 use SensitiveParameter;
 
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\Events\Emitter;
@@ -94,7 +97,7 @@ class Session
    public protected(set) bool $loaded = false;
    protected bool $isSafe = true;
 
-   // ! Tracks whether `Set-Cookie: PHPSID=<id>` has already been appended
+   // ! Tracks whether `Set-Cookie: <name>=<id>` has already been appended
    //   to the current response. Cookie issuance is deferred until the
    //   session is actually mutated (see `emit()`).
    protected bool $cookieEmitted = false;
@@ -314,7 +317,7 @@ class Session
       $this->revision = null;
 
       // @ Update Set-Cookie header on current response
-      $name = static::$name;
+      $name = static::resolve();
       $Cookie = new Cookie($name, $newId);
       // ? Lifetime 0 = browser-session cookie (omit Max-Age) — PHP setcookie semantics
       $Cookie->expiration = static::$cookieLifetime > 0 ? static::$cookieLifetime : null;
@@ -341,7 +344,7 @@ class Session
    }
 
    /**
-    * Emit `Set-Cookie: PHPSID=<id>` on the current response exactly once.
+    * Emit `Set-Cookie: <name>=<id>` on the current response exactly once.
     *
     * Called from every mutator (`set`, `put`, `delete`, `forget`, `flush`)
     * so that cookie issuance is tied to actual session usage rather than
@@ -357,7 +360,7 @@ class Session
          return;
       }
 
-      $Cookie = new Cookie(static::$name, $this->id);
+      $Cookie = new Cookie(static::resolve(), $this->id);
       // ? Lifetime 0 = browser-session cookie (omit Max-Age) — PHP setcookie semantics
       $Cookie->expiration = static::$cookieLifetime > 0 ? static::$cookieLifetime : null;
       $Cookie->path = static::$cookiePath;
@@ -525,6 +528,27 @@ class Session
    }
 
    // ---
+
+   /**
+    * Resolve the active session cookie name.
+    *
+    * Unmounted processes and explicit `Session::$name` overrides keep their
+    * configured name unchanged; mounted projects using the default `'PHPSID'`
+    * receive a deterministic suffix derived from `Context::identify()` so
+    * sibling projects on the same host never overwrite each other's cookie.
+    */
+   public static function resolve (): string
+   {
+      // ?: Custom name override or unmounted process
+      if (static::$name !== 'PHPSID' || Context::$project === '') {
+         return static::$name;
+      }
+
+      // : Mounted project with default name — deterministic 8-hex-char suffix
+      $suffix = substr(hash('sha256', Context::identify()), 0, 8);
+
+      return "PHPSID_{$suffix}";
+   }
 
    /**
     * Init session defaults from PHP config.

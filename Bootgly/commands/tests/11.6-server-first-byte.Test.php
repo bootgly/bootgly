@@ -4,6 +4,7 @@ namespace Bootgly\commands;
 
 use const BOOTGLY_ROOT_BASE;
 use const PHP_BINARY;
+use function array_diff;
 use function assert;
 use function fclose;
 use function fread;
@@ -13,14 +14,18 @@ use function fwrite;
 use function getenv;
 use function glob;
 use function hrtime;
+use function is_array;
 use function is_dir;
 use function is_file;
+use function is_link;
 use function is_resource;
 use function max;
 use function proc_close;
 use function proc_get_status;
 use function proc_open;
 use function proc_terminate;
+use function rmdir;
+use function scandir;
 use function str_contains;
 use function str_starts_with;
 use function stream_select;
@@ -63,6 +68,23 @@ return new Test(
       $worst = 0.0;
       $Process = null;
       $pipes = [];
+      $demoStorage = BOOTGLY_ROOT_BASE . '/projects/Demo/HTTP_Server_CLI/storage';
+      $hadDemoStorage = is_dir($demoStorage) || is_link($demoStorage);
+      $purge = static function (string $path) use (&$purge): void {
+         if (is_link($path) || is_file($path)) {
+            @unlink($path);
+            return;
+         }
+         if (is_dir($path)) {
+            $entries = @scandir($path);
+            if (is_array($entries)) {
+               foreach (array_diff($entries, ['.', '..']) as $entry) {
+                  $purge("{$path}/{$entry}");
+               }
+            }
+            @rmdir($path);
+         }
+      };
       // ! A master that had to be KILLed may leave workers on :8082 — its pid
       //   files then stay, so `project … stop` can still reach them
       $killed = false;
@@ -174,6 +196,9 @@ return new Test(
          if ($killed === false) {
             foreach (glob(BOOTGLY_ROOT_BASE . '/storage/pids/Demo~HTTP_Server_CLI.8082.*') ?: [] as $left) {
                @unlink($left);
+            }
+            if ($hadDemoStorage === false) {
+               $purge($demoStorage);
             }
          }
       }

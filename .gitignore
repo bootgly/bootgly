@@ -76,6 +76,7 @@ projects/**/configs/**/.env.*
 # Ignore everything here: runtime working data, never source (a benchmark
 # sweep counts any untracked, non-ignored file as a source change)
 /storage/*
+projects/**/storage/
 # Keep the community health files (`*.md` above ignores them)
 !.github/CONTRIBUTING.md
 !.github/PULL_REQUEST_TEMPLATE.md

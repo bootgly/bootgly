@@ -258,7 +258,7 @@ $State->save([
 Context::reset();
 
 $Resolved = States::resolve('A~B', '7201');
-$expectedTap = rtrim(BOOTGLY_STORAGE_DIR, '/') . '/projects/A~B/pids/A~B.7201.logs.sock';
+$expectedTap = rtrim(BOOTGLY_STORAGE_DIR, '/') . '/pids/A~B.7201.logs.sock';
 
 $Server = @stream_socket_server("unix://{$State->tapFile}");
 $serverBound = is_resource($Server);
@@ -319,7 +319,176 @@ CODE);
                && ($cmdData['deadRefused'] ?? null) === false
                && ($cmdData['deadSocketsCount'] ?? null) === 0
                && str_contains((string) ($cmdData['deadNotes'][0] ?? ''), 'following files only'),
-            description: 'LogsCommand::attach() resolves per-project storage/projects/<scope>/pids/ via States::resolve() and attaches to the live tap socket (' . var_export([$cmdData, $cmdStderr], true) . ')'
+            description: 'LogsCommand::attach() resolves global storage/pids/ via States::resolve() and attaches to the live tap socket (' . var_export([$cmdData, $cmdStderr], true) . ')'
+         );
+
+         // ## 5c. Project-local projects/<rel>/storage/logs/ discovery (depth <= 4, skips symlinks/.git/vendor/node_modules/storage)
+         $workDir = "{$lab}/work";
+         $localStorage = "{$workDir}/storage";
+         mkdir("{$localStorage}/logs", 0o700, true);
+         mkdir("{$workDir}/projects/Alpha/storage/logs", 0o700, true);
+         mkdir("{$workDir}/projects/Alpha/storage/other/logs", 0o700, true);
+         mkdir("{$workDir}/projects/Alpha/storage/other/storage/logs", 0o700, true);
+         mkdir("{$workDir}/projects/Alpha/sub/storage/logs", 0o700, true);
+         mkdir("{$workDir}/projects/storage/other/storage/logs", 0o700, true);
+         mkdir("{$workDir}/projects/L1/L2/L3/L4/storage/logs", 0o700, true);
+         mkdir("{$workDir}/projects/L1/L2/L3/L4/L5/storage/logs", 0o700, true);
+         mkdir("{$workDir}/projects/.git/storage/logs", 0o700, true);
+         mkdir("{$workDir}/projects/vendor/storage/logs", 0o700, true);
+         mkdir("{$workDir}/projects/node_modules/storage/logs", 0o700, true);
+         $skippedBulky = [];
+         foreach (['tmp', 'public', 'tests', 'cache', 'build', 'dist'] as $bulky) {
+            mkdir("{$workDir}/projects/{$bulky}/storage/logs", 0o700, true);
+            $skipFile = "{$workDir}/projects/{$bulky}/storage/logs/Skip.log";
+            file_put_contents($skipFile, "{\"timestamp\":200.0,\"level\":\"info\",\"channel\":\"Local\",\"message\":\"local\"}\n");
+            $skippedBulky[] = $skipFile;
+         }
+         mkdir("{$lab}/sym-local-proj/storage/logs", 0o700, true);
+         symlink("{$lab}/sym-local-proj", "{$workDir}/projects/SymLocal");
+         mkdir("{$lab}/sym-storage-target/logs", 0o700, true);
+         mkdir("{$workDir}/projects/SymStorage", 0o700, true);
+         symlink("{$lab}/sym-storage-target", "{$workDir}/projects/SymStorage/storage");
+
+         $localLogA = "{$workDir}/projects/Alpha/storage/logs/App.log";
+         $localLogDeepStorage = "{$workDir}/projects/Alpha/storage/other/logs/Hidden.log";
+         $localLogNestedStorage = "{$workDir}/projects/Alpha/storage/other/storage/logs/Hidden.log";
+         $localLogUnderProject = "{$workDir}/projects/Alpha/sub/storage/logs/Nested.log";
+         $localLogRootStorage = "{$workDir}/projects/storage/other/storage/logs/RootHidden.log";
+         $localLogD4 = "{$workDir}/projects/L1/L2/L3/L4/storage/logs/D4.log";
+         $localLogD5 = "{$workDir}/projects/L1/L2/L3/L4/L5/storage/logs/D5.log";
+         $localLogGit = "{$workDir}/projects/.git/storage/logs/Git.log";
+         $localLogVendor = "{$workDir}/projects/vendor/storage/logs/Vendor.log";
+         $localLogNode = "{$workDir}/projects/node_modules/storage/logs/Node.log";
+         $localLogSym = "{$lab}/sym-local-proj/storage/logs/Sym.log";
+         $localLogSymStorage = "{$lab}/sym-storage-target/logs/Secret.log";
+         foreach ([$localLogA, $localLogDeepStorage, $localLogNestedStorage, $localLogUnderProject, $localLogRootStorage, $localLogD4, $localLogD5, $localLogGit, $localLogVendor, $localLogNode, $localLogSym, $localLogSymStorage] as $f) {
+            file_put_contents($f, "{\"timestamp\":200.0,\"level\":\"info\",\"channel\":\"Local\",\"message\":\"local\"}\n");
+         }
+
+         $localScript = "{$lab}/local-scan.php";
+         file_put_contents($localScript, "<?php\n"
+            . 'define("BOOTGLY_WORKING_DIR", ' . var_export("{$workDir}/", true) . ");\n"
+            . 'define("BOOTGLY_STORAGE_DIR", ' . var_export("{$localStorage}/", true) . ");\n"
+            . 'define("BOOTGLY_ROOT_DIR", ' . var_export("{$workDir}/", true) . ");\n"
+            . 'require ' . var_export(BOOTGLY_ROOT_DIR . 'Bootgly/ACI/Logs/Backlog.php', true) . ";\n"
+            . '$Backlog = new Bootgly\\ACI\\Logs\\Backlog(BOOTGLY_STORAGE_DIR . "logs/");' . "\n"
+            . 'echo json_encode($Backlog->scan());' . "\n");
+         $localOut = trim((string) shell_exec(escapeshellarg(PHP_BINARY) . ' -d opcache.jit=0 ' . escapeshellarg($localScript)));
+         @unlink($localScript);
+         $localScanned = json_decode($localOut, true);
+
+         $bulkyAbsent = true;
+         if (is_array($localScanned)) {
+            foreach ($skippedBulky as $skipFile) {
+               if (in_array($skipFile, $localScanned, true) === true) {
+                  $bulkyAbsent = false;
+                  break;
+               }
+            }
+         }
+
+         yield assert(
+            assertion: is_array($localScanned)
+               && in_array($localLogA, $localScanned, true)
+               && in_array($localLogD4, $localScanned, true)
+               && in_array($localLogD5, $localScanned, true) === false
+               && in_array($localLogDeepStorage, $localScanned, true) === false
+               && in_array($localLogNestedStorage, $localScanned, true) === false
+               && in_array($localLogUnderProject, $localScanned, true) === false
+               && in_array($localLogRootStorage, $localScanned, true) === false
+               && in_array($localLogGit, $localScanned, true) === false
+               && in_array($localLogVendor, $localScanned, true) === false
+               && in_array($localLogNode, $localScanned, true) === false
+               && $bulkyAbsent === true
+               && in_array("{$workDir}/projects/SymLocal/storage/logs/Sym.log", $localScanned, true) === false
+               && in_array($localLogSym, $localScanned, true) === false
+               && in_array("{$workDir}/projects/SymStorage/storage/logs/Secret.log", $localScanned, true) === false
+               && in_array($localLogSymStorage, $localScanned, true) === false,
+            description: "Backlog discovers projects/<rel>/storage/logs/ up to depth 4 and skips symlinks, .git, vendor, node_modules, bulky subtrees and nested storage/ ({$localOut})"
+         );
+
+         // ## 5d. Distinct BOOTGLY_WORKING_DIR / BOOTGLY_ROOT_DIR and symlinked duplicate base deduplication
+         $rootBase = "{$lab}/root-base";
+         $rootLink = "{$lab}/root-link";
+         mkdir("{$rootBase}/storage/logs", 0o700, true);
+         mkdir("{$rootBase}/projects/RootApp/storage/logs", 0o700, true);
+         $rootLog = "{$rootBase}/projects/RootApp/storage/logs/Root.log";
+         file_put_contents($rootLog, "{\"timestamp\":200.0,\"level\":\"info\",\"channel\":\"Root\",\"message\":\"root\"}\n");
+         symlink($rootBase, $rootLink);
+
+         $runLocalScan = static function (string $workingDir, string $storageDir, string $rootDir) use ($lab): mixed {
+            $script = "{$lab}/local-scan-" . bin2hex(random_bytes(3)) . '.php';
+            file_put_contents($script, "<?php\n"
+               . 'define("BOOTGLY_WORKING_DIR", ' . var_export("{$workingDir}/", true) . ");\n"
+               . 'define("BOOTGLY_STORAGE_DIR", ' . var_export("{$storageDir}/", true) . ");\n"
+               . 'define("BOOTGLY_ROOT_DIR", ' . var_export("{$rootDir}/", true) . ");\n"
+               . 'require ' . var_export(BOOTGLY_ROOT_DIR . 'Bootgly/ACI/Logs/Backlog.php', true) . ";\n"
+               . '$Backlog = new Bootgly\\ACI\\Logs\\Backlog(BOOTGLY_STORAGE_DIR . "logs/");' . "\n"
+               . 'echo json_encode($Backlog->scan());' . "\n");
+            $out = trim((string) shell_exec(escapeshellarg(PHP_BINARY) . ' -d opcache.jit=0 ' . escapeshellarg($script)));
+            @unlink($script);
+
+            return json_decode($out, true);
+         };
+
+         $distinctScanned = $runLocalScan($workDir, $localStorage, $rootBase);
+         $dedupScanned = $runLocalScan($rootLink, "{$rootBase}/storage", $rootBase);
+
+         yield assert(
+            assertion: is_array($distinctScanned)
+               && in_array($localLogA, $distinctScanned, true)
+               && in_array($rootLog, $distinctScanned, true)
+               && is_array($dedupScanned)
+               && $dedupScanned === [$rootLog],
+            description: 'Backlog scans distinct BOOTGLY_WORKING_DIR and BOOTGLY_ROOT_DIR bases and deduplicates symlinked duplicate bases via realpath()'
+         );
+
+         // ## 5e. following() caches project-local storage/logs/ discovery for LOCAL_RESCAN_TTL (2.0s)
+         //   including pre-existing storage/ without logs/, and skips symlinked storage/logs
+         $ttlBase = "{$lab}/ttl-base";
+         $ttlOutside = "{$lab}/ttl-outside";
+         mkdir("{$ttlBase}/storage/logs", 0o700, true);
+         mkdir("{$ttlBase}/projects/Late/storage", 0o700, true);
+         mkdir("{$ttlBase}/projects/SymLogs/storage", 0o700, true);
+         mkdir($ttlOutside, 0o700, true);
+         file_put_contents(
+            "{$ttlOutside}/SymLocalLogs.log",
+            "{\"timestamp\":200.0,\"level\":\"info\",\"channel\":\"Sym\",\"message\":\"sym-storage-logs\"}\n"
+         );
+         symlink($ttlOutside, "{$ttlBase}/projects/SymLogs/storage/logs");
+
+         $ttlScript = "{$lab}/local-follow-ttl.php";
+         file_put_contents($ttlScript, "<?php\n"
+            . 'define("BOOTGLY_WORKING_DIR", ' . var_export("{$ttlBase}/", true) . ");\n"
+            . 'define("BOOTGLY_STORAGE_DIR", ' . var_export("{$ttlBase}/storage/", true) . ");\n"
+            . 'define("BOOTGLY_ROOT_DIR", ' . var_export("{$ttlBase}/", true) . ");\n"
+            . 'require ' . var_export(BOOTGLY_ROOT_DIR . 'Bootgly/ACI/Logs/Backlog.php', true) . ";\n"
+            . '$Backlog = new Bootgly\\ACI\\Logs\\Backlog(BOOTGLY_STORAGE_DIR . "logs/");' . "\n"
+            . '$scanned = $Backlog->scan();' . "\n"
+            . '$Following = $Backlog->following();' . "\n"
+            . '$initial = (string) $Following->current();' . "\n"
+            . 'file_put_contents(' . var_export("{$ttlOutside}/SymLocalLogs.log", true) . ', "{\"timestamp\":201.0,\"level\":\"info\",\"channel\":\"Sym\",\"message\":\"sym-storage-logs-after\"}\n", FILE_APPEND);' . "\n"
+            . '$lateDir = BOOTGLY_WORKING_DIR . "projects/Late/storage/logs";' . "\n"
+            . 'mkdir($lateDir, 0o700, true);' . "\n"
+            . 'file_put_contents("{$lateDir}/Late.log", "{\"timestamp\":200.0,\"level\":\"info\",\"channel\":\"Late\",\"message\":\"late-local\"}\n");' . "\n"
+            . '$Following->next();' . "\n"
+            . '$beforeTtl = (string) $Following->current();' . "\n"
+            . 'usleep(2_100_000);' . "\n"
+            . '$Following->next();' . "\n"
+            . '$afterTtl = (string) $Following->current();' . "\n"
+            . 'echo json_encode(["scanned" => $scanned, "initial" => $initial, "beforeTtl" => $beforeTtl, "afterTtl" => $afterTtl]);' . "\n");
+         $ttlOut = trim((string) shell_exec(escapeshellarg(PHP_BINARY) . ' -d opcache.jit=0 ' . escapeshellarg($ttlScript)));
+         @unlink($ttlScript);
+         $ttlData = json_decode($ttlOut, true);
+
+         yield assert(
+            assertion: is_array($ttlData)
+               && ($ttlData['scanned'] ?? null) === []
+               && ($ttlData['initial'] ?? null) === ''
+               && ($ttlData['beforeTtl'] ?? null) === ''
+               && str_contains((string) ($ttlData['afterTtl'] ?? ''), 'late-local')
+               && str_contains((string) ($ttlData['afterTtl'] ?? ''), 'sym-storage-logs') === false,
+            description: "Backlog::following() ignores newly created logs/ inside a pre-existing project-local storage/ before LOCAL_RESCAN_TTL (2.0s), picks it up after it elapses, and skips symlinked storage/logs ({$ttlOut})"
          );
       }
       finally {

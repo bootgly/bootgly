@@ -11,7 +11,9 @@
 namespace Bootgly\ACI\Logs;
 
 
+use const BOOTGLY_ROOT_DIR;
 use const BOOTGLY_STORAGE_DIR;
+use const BOOTGLY_WORKING_DIR;
 use const SEEK_END;
 use function array_keys;
 use function array_unique;
@@ -33,11 +35,14 @@ use function fread;
 use function fseek;
 use function fstat;
 use function ftell;
+use function hrtime;
+use function in_array;
 use function is_array;
 use function is_dir;
 use function is_file;
 use function is_link;
 use function json_decode;
+use function realpath;
 use function rtrim;
 use function scandir;
 use function str_ends_with;
@@ -60,6 +65,7 @@ class Backlog
 {
    // Parity with the live tap frame cap (PipeHandler::MAX_FRAME_BYTES).
    public const int MAX_LINE_BYTES = 65536;
+   private const float LOCAL_RESCAN_TTL = 2.0;
 
    // * Config
    public string $directory;
@@ -135,9 +141,11 @@ class Backlog
     * per-project `storage/projects/<scope>/logs/` directories when reading the
     * kit's `storage/logs/`.
     *
+    * @param null|array<int,string> $localDirectories Cached project-local `storage/logs/` directories,
+    *    or `null` to discover them now.
     * @return array<int,string>
     */
-   private function discover (): array
+   private function discover (null|array $localDirectories = null): array
    {
       $files = $this->collect($this->directory);
 
@@ -147,7 +155,8 @@ class Backlog
          }
       }
 
-      // @ Kit log root also discovers every mounted project's isolated `logs/` subtree
+      // @ Kit log root also discovers legacy `storage/projects/<scope>/logs/` and
+      //   project-local `projects/<rel>/storage/logs/` subtrees
       if (defined('BOOTGLY_STORAGE_DIR') === true) {
          $storage = rtrim(BOOTGLY_STORAGE_DIR, '/');
          if ($this->directory === "{$storage}/logs/") {
@@ -169,11 +178,111 @@ class Backlog
                   }
                }
             }
+
+            foreach ($localDirectories ?? $this->locate() as $localLogs) {
+               foreach ($this->collect($localLogs) as $file) {
+                  $files[] = $file;
+               }
+            }
          }
       }
 
       // :
       return array_values(array_unique($files));
+   }
+
+   /**
+    * Discover project-local `projects/<rel>/storage/logs/` directories across
+    * deduplicated working/root base directories.
+    *
+    * @return array<int,string>
+    */
+   private function locate (): array
+   {
+      $candidates = [];
+      if (defined('BOOTGLY_WORKING_DIR') === true) {
+         $candidates[] = rtrim(BOOTGLY_WORKING_DIR, '/');
+      }
+      if (defined('BOOTGLY_ROOT_DIR') === true) {
+         $candidates[] = rtrim(BOOTGLY_ROOT_DIR, '/');
+      }
+
+      $bases = [];
+      foreach ($candidates as $candidate) {
+         if ($candidate === '') {
+            continue;
+         }
+         $resolved = realpath($candidate);
+         $base = $resolved !== false ? rtrim($resolved, '/') : $candidate;
+         if ($base !== '' && in_array($base, $bases, true) === false) {
+            $bases[] = $base;
+         }
+      }
+
+      $directories = [];
+      foreach ($bases as $base) {
+         $localProjects = "{$base}/projects";
+         if (is_link($localProjects) === false && is_dir($localProjects)) {
+            $this->browse($localProjects, 0, $directories);
+         }
+      }
+
+      // :
+      return array_values(array_unique($directories));
+   }
+
+   /**
+    * Recursively locate `projects/<rel>/storage/logs/` directories up to depth 4,
+    * skipping symlinks and bulky non-project subtrees, and stopping beneath any
+    * directory that already contains `storage/`.
+    *
+    * @param array<int,string> $directories
+    */
+   private function browse (string $directory, int $depth, array &$directories): void
+   {
+      if ($depth >= 4 || is_link($directory) || is_dir($directory) === false) {
+         return;
+      }
+
+      $entries = @scandir($directory);
+      if ($entries === false) {
+         return;
+      }
+
+      foreach ($entries as $entry) {
+         if (
+            $entry === '.'
+            || $entry === '..'
+            || $entry === '.git'
+            || $entry === 'vendor'
+            || $entry === 'node_modules'
+            || $entry === 'storage'
+            || $entry === 'tmp'
+            || $entry === 'public'
+            || $entry === 'tests'
+            || $entry === 'cache'
+            || $entry === 'build'
+            || $entry === 'dist'
+         ) {
+            continue;
+         }
+
+         $child = "{$directory}/{$entry}";
+         if (is_link($child) || is_dir($child) === false) {
+            continue;
+         }
+
+         $localStorage = "{$child}/storage";
+         if (is_link($localStorage) === false && is_dir($localStorage)) {
+            $localLogs = "{$localStorage}/logs/";
+            if (is_link(rtrim($localLogs, '/')) === false && is_dir($localLogs)) {
+               $directories[] = $localLogs;
+            }
+            continue;
+         }
+
+         $this->browse($child, $depth + 1, $directories);
+      }
    }
 
    /**
@@ -367,7 +476,12 @@ class Backlog
          $Handles[$file] = [$Handle, (int) ($stat['ino'] ?? 0)];
       };
 
-      foreach ($this->discover() as $file) {
+      $scanLocal = defined('BOOTGLY_STORAGE_DIR') === true
+         && $this->directory === rtrim(BOOTGLY_STORAGE_DIR, '/') . '/logs/';
+      $localDirectories = $scanLocal ? $this->locate() : [];
+      $lastScan = hrtime(true);
+
+      foreach ($this->discover($localDirectories) as $file) {
          $open($file, true);
       }
 
@@ -376,10 +490,17 @@ class Backlog
       while (true) { // @phpstan-ignore-line
          clearstatcache();
 
+         // ? Re-walk project-local `projects/` at most once per TTL instead of every poll cycle
+         $now = hrtime(true);
+         if ($scanLocal === true && ($now - $lastScan) >= self::LOCAL_RESCAN_TTL * 1_000_000_000) {
+            $localDirectories = $this->locate();
+            $lastScan = $now;
+         }
+
          // ? New channel files appear mid-follow; rotated files change inode;
          //   copy+truncate keeps the inode but shrinks below our offset
          $chunk = '';
-         foreach ($this->discover() as $file) {
+         foreach ($this->discover($localDirectories) as $file) {
             if (isSet($Handles[$file]) === false) {
                $open($file, false);
                continue;

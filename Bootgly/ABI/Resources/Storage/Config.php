@@ -81,6 +81,11 @@ class Config
    {
       $project = Context::$project;
 
+      // ?: Project-local storage root takes precedence over BOOTGLY_STORAGE_DIR
+      if ($project !== '' && Context::$root !== '') {
+         return rtrim(Context::locate('files'), '/');
+      }
+
       // ?: Inside a booted Bootgly working dir
       if (defined('BOOTGLY_STORAGE_DIR') === true) {
          return $project !== ''

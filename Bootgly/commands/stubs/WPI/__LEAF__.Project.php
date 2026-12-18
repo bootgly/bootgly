@@ -25,7 +25,7 @@ return new Project(
    boot: function (array $arguments = [], array $options = []): void
    {
       // ? Persistent logs — global (server) channels write JSON lines here in every mode.
-      //   Without this, Daemon mode auto-persists per project to storage/projects/<project>/logs/{channel}.log.
+      //   Without this, Daemon mode auto-persists per project to projects/<Name>/storage/logs/{channel}.log.
       // Logger::$Sinks ??= new Handlers;
       // Logger::$Sinks->push(new File(Context::locate('logs/{channel}.log')));
 

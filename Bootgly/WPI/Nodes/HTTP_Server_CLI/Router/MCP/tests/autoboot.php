@@ -16,7 +16,10 @@ use const BOOTGLY_WORKING_DIR;
 use function crc32;
 use function define;
 use function defined;
+use function function_exists;
+use function posix_geteuid;
 
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Resources\Cache;
 use Bootgly\ABI\Resources\Cache\Drivers\Shared;
 use Bootgly\ACI\Logs\Data\Display;
@@ -72,10 +75,15 @@ return new Suite(
       //   (or refuse) their stores and the stamp segment one spec makes refuse:
       //   shared-memory segments removed so no run leaves state behind
       //   (never the project's own stores or stamps)
-      $scope = BOOTGLY_WORKING_DIR;
+      $scope = Context::identify();
+      if ($scope === '') {
+         $scope = BOOTGLY_WORKING_DIR;
+      }
+      $EUID = function_exists('posix_geteuid') === true ? (string) posix_geteuid() : '';
       $Segments = [0x4d435053 => 16_777_216, 0x4d435054 => 32_768, 0x4d435055 => 32_768, 0x4d435056 => 8_192];
       foreach ([[0x4d435054, 'mcp-spec-1.11:'], [0x4d435055, 'mcp-spec-1.12:'], [0x4d435053, 'mcp-spec-1.29-refuse:']] as [$filled, $prefix]) {
-         $Segments[crc32("bootgly.mcp.sweeps\0{$scope}\0shared\0{$filled}\0{$prefix}") & 0x7fffffff] = 65_536;
+         $stampSegment = crc32("bootgly.mcp.sweeps\0{$scope}\0{$EUID}\0shared\0{$filled}\0{$prefix}") & 0x7fffffff;
+         $Segments[$stampSegment > 0 ? $stampSegment : 1] = 65_536;
       }
       foreach ($Segments as $segment => $size) {
          $Store = new Cache(['driver' => 'shared', 'segment' => $segment, 'size' => $size]);
@@ -146,5 +154,7 @@ return new Suite(
       '1.36-sessionless_cookie_charge',
       // # 1.4.0: a user row (an array or an object) binds a session by its id
       '1.37-identity_rows',
+      // # 1.5.0: project and EUID isolation for default MCP session/stamp stores
+      '1.38-project_isolation',
    ]
 );

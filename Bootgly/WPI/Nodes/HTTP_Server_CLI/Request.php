@@ -450,7 +450,7 @@ class Request
             //   Emitting on read-only access is a session-fixation primitive
             //   and a DoS surface on static assets / API probes. See
             //   Security_Audit_Report §3.
-            $name = Session::$name;
+            $name = Session::resolve();
             $id = $this->Cookies->get($name);
 
             // ! Strict mode for client-supplied session IDs (RFC 6265 + OWASP

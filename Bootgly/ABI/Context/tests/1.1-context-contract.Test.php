@@ -10,6 +10,7 @@
 
 
 use Bootgly\ABI\Context;
+use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
 
@@ -1255,6 +1256,270 @@ return new Test(
                      && is_dir($nobodyLab) === false,
                   description: 'under unshare --user --map-root-user --map-auto, prepare() refuses mapped nobody (65534) across storage ancestors, dropped CAP_DAC_OVERRIDE, and non-root EUID=1 while trusting unmapped host-root /usr, /, and sticky /tmp (' . json_encode($outNobody) . ')'
                );
+            }
+
+            // @ 5. Project-local Context::$root precedence, validation, identify(), prepare() ancestors, Context::$reason & chmod +t guidance
+            $localKit = "{$scratch}/local-kit/storage";
+            $localProj = "{$scratch}/local-proj";
+            mkdir($localKit, 0755, true);
+            mkdir($localProj, 0755, true);
+
+            $localProbe = <<<PHP
+            \$localRoot = '{$localProj}/storage';
+
+            // Reject invalid \$root values and empty slug with non-empty \$root
+            \$invalidRoots = ['', '/..', '/a/../b', 'relative/storage', '/', "/bad\\0root", "/bad\\nroot"];
+            \$rejected = 0;
+            foreach (\$invalidRoots as \$index => \$bad) {
+               try {
+                  if (\$index === 0) {
+                     Bootgly\ABI\Context::bind('', '/valid/storage');
+                  }
+                  else {
+                     Bootgly\ABI\Context::bind('LocalApp', \$bad);
+                  }
+               }
+               catch (InvalidArgumentException) {
+                  \$rejected++;
+               }
+            }
+
+            // Bind with trailing-slash normalization; \$root wins over BOOTGLY_STORAGE_DIR
+            Bootgly\ABI\Context::bind('LocalApp', "{\$localRoot}/./");
+            \$rootProp = Bootgly\ABI\Context::\$root;
+            \$located = Bootgly\ABI\Context::locate('logs/app.log');
+            \$locatedRoot = Bootgly\ABI\Context::locate();
+            \$identity = Bootgly\ABI\Context::identify();
+            \$prepared = Bootgly\ABI\Context::prepare();
+            \$reasonAfterOk = Bootgly\ABI\Context::\$reason;
+            \$localStat = @lstat(\$localRoot);
+            \$localMode = is_array(\$localStat) ? decoct(\$localStat['mode'] & 07777) : null;
+            \$kitProjectsExists = is_dir('{$localKit}/projects');
+
+            // prepare() traversal, relative path inside local root, outside path, and create: false
+            \$escapeOk = Bootgly\ABI\Context::prepare("{\$localRoot}/../escape");
+            \$prevCwd = getcwd();
+            @chdir('{$localProj}');
+            \$relativeOk = Bootgly\ABI\Context::prepare('storage/files');
+            if (is_string(\$prevCwd)) {
+               @chdir(\$prevCwd);
+            }
+            \$outsideOk = Bootgly\ABI\Context::prepare('/outside/path');
+            \$absentLocalRoot = '{$localProj}/absent-storage';
+            Bootgly\ABI\Context::bind('AbsentLocal', \$absentLocalRoot);
+            \$noCreateOk = Bootgly\ABI\Context::prepare('', create: false);
+            \$absentStillMissing = is_dir(\$absentLocalRoot) === false;
+
+            // reset() clears project, root and reason
+            Bootgly\ABI\Context::reset();
+            \$resetOk = Bootgly\ABI\Context::\$project === ''
+               && Bootgly\ABI\Context::\$root === ''
+               && Bootgly\ABI\Context::\$reason === '';
+
+            // bind('') clears both project and root
+            Bootgly\ABI\Context::bind('LocalApp', \$localRoot);
+            Bootgly\ABI\Context::bind('');
+            \$clearedOk = Bootgly\ABI\Context::\$project === '' && Bootgly\ABI\Context::\$root === '';
+
+            echo json_encode([
+               'rejected' => \$rejected,
+               'expectedRejected' => count(\$invalidRoots),
+               'rootProp' => \$rootProp,
+               'located' => \$located,
+               'locatedRoot' => \$locatedRoot,
+               'identity' => \$identity,
+               'prepared' => \$prepared,
+               'reasonAfterOk' => \$reasonAfterOk,
+               'localMode' => \$localMode,
+               'kitProjectsExists' => \$kitProjectsExists,
+               'escapeOk' => \$escapeOk,
+               'relativeOk' => \$relativeOk,
+               'outsideOk' => \$outsideOk,
+               'noCreateOk' => \$noCreateOk,
+               'absentStillMissing' => \$absentStillMissing,
+               'resetOk' => \$resetOk,
+               'clearedOk' => \$clearedOk,
+            ]);
+            PHP;
+            $outLocal = $run($localKit, $localProbe);
+
+            yield assert(
+               assertion: is_array($outLocal)
+                  && $outLocal['rejected'] === $outLocal['expectedRejected']
+                  && $outLocal['rootProp'] === "{$localProj}/storage/"
+                  && $outLocal['located'] === "{$localProj}/storage/logs/app.log"
+                  && $outLocal['locatedRoot'] === "{$localProj}/storage/"
+                  && $outLocal['identity'] === "{$localProj}/storage\0LocalApp"
+                  && $outLocal['prepared'] === true
+                  && $outLocal['reasonAfterOk'] === ''
+                  && $outLocal['localMode'] === $expectedScopeMode
+                  && $outLocal['kitProjectsExists'] === false
+                  && $outLocal['escapeOk'] === false
+                  && $outLocal['relativeOk'] === true
+                  && $outLocal['outsideOk'] === null
+                  && $outLocal['noCreateOk'] === true
+                  && $outLocal['absentStillMissing'] === true
+                  && $outLocal['resetOk'] === true
+                  && $outLocal['clearedOk'] === true,
+               description: 'Context::bind() validates and normalizes $root, takes precedence over BOOTGLY_STORAGE_DIR, scopes identify()/prepare(), and reset()/bind("") clear $project/$root/$reason (' . json_encode($outLocal) . ')'
+            );
+
+            // @ 5b. Unbooted Context::$root works without BOOTGLY_STORAGE_DIR
+            $unbootedRootScript = 'require $argv[1];'
+               . ' Bootgly\ABI\Context::bind("Solo", $argv[2]);'
+               . ' $ok = Bootgly\ABI\Context::prepare();'
+               . ' echo json_encode([Bootgly\ABI\Context::locate("files"), Bootgly\ABI\Context::identify(), $ok, Bootgly\ABI\Context::$reason]);';
+            $unbootedLocalRoot = "{$scratch}/unbooted-local/storage";
+            $outUnbootedLocal = json_decode(trim((string) shell_exec(
+               escapeshellarg(PHP_BINARY) . ' -d opcache.jit=0 -r ' . escapeshellarg($unbootedRootScript)
+               . ' ' . escapeshellarg($contextFile)
+               . ' ' . escapeshellarg($unbootedLocalRoot)
+            )), true);
+
+            yield assert(
+               assertion: $outUnbootedLocal === ["{$unbootedLocalRoot}/files", "{$unbootedLocalRoot}\0Solo", true, ''],
+               description: 'without BOOTGLY_STORAGE_DIR, Context::$root still resolves locate(), identify() and prepare() (' . json_encode($outUnbootedLocal) . ')'
+            );
+
+            // @ 5c. Context::$reason distinguishes non-sticky group-writable (chmod +t / g-w) vs world-writable (chmod o-w)
+            $gwParent = "{$scratch}/local-gw";
+            $wwParent = "{$scratch}/local-ww";
+            $localSym = "{$scratch}/local-sym";
+            mkdir($gwParent, 0755, true);
+            mkdir($wwParent, 0755, true);
+            mkdir($localSym, 0755, true);
+            symlink($localProj, "{$localSym}/storage");
+            chmod($gwParent, 0775);
+            chmod($wwParent, 0757);
+
+            $reasonProbe = <<<PHP
+            Bootgly\ABI\Context::bind('Gw', '{$gwParent}/storage');
+            \$gwOk = Bootgly\ABI\Context::prepare();
+            \$gwReason = Bootgly\ABI\Context::\$reason;
+
+            Bootgly\ABI\Context::bind('Ww', '{$wwParent}/storage');
+            \$wwOk = Bootgly\ABI\Context::prepare();
+            \$wwReason = Bootgly\ABI\Context::\$reason;
+
+            Bootgly\ABI\Context::bind('Sym', '{$localSym}/storage');
+            \$symOk = Bootgly\ABI\Context::prepare();
+            \$symReason = Bootgly\ABI\Context::\$reason;
+
+            // Subsequent successful prepare() clears Context::\$reason
+            Bootgly\ABI\Context::bind('Ok', '{$localProj}/storage');
+            \$afterOk = Bootgly\ABI\Context::prepare();
+            \$clearedReason = Bootgly\ABI\Context::\$reason;
+
+            echo json_encode([
+               'gwOk' => \$gwOk,
+               'gwReason' => \$gwReason,
+               'wwOk' => \$wwOk,
+               'wwReason' => \$wwReason,
+               'symOk' => \$symOk,
+               'symReason' => \$symReason,
+               'afterOk' => \$afterOk,
+               'clearedReason' => \$clearedReason,
+            ]);
+            PHP;
+            $outReason = $run($localKit, $reasonProbe);
+            chmod($gwParent, 0755);
+            chmod($wwParent, 0755);
+
+            yield assert(
+               assertion: is_array($outReason)
+                  && $outReason['gwOk'] === false
+                  && str_contains($outReason['gwReason'], "chmod +t {$gwParent}")
+                  && str_contains($outReason['gwReason'], '1775')
+                  && str_contains($outReason['gwReason'], "chmod g-w {$gwParent}")
+                  && $outReason['wwOk'] === false
+                  && str_contains($outReason['wwReason'], "chmod o-w {$wwParent}")
+                  && str_contains($outReason['wwReason'], 'chmod +t') === false
+                  && $outReason['symOk'] === false
+                  && str_contains($outReason['symReason'], 'symbolic link')
+                  && $outReason['afterOk'] === true
+                  && $outReason['clearedReason'] === '',
+               description: 'Context::$reason distinguishes non-sticky group-writable (chmod +t / 1775 / chmod g-w) from world-writable (chmod o-w), explains symlink refusal, and clears on entry (' . json_encode($outReason) . ')'
+            );
+
+            // @ 5d. Real setfacl -d check (with canary proving FS honors default ACL)
+            $aclDir = "{$scratch}/acl-parent";
+            mkdir($aclDir, 0755, true);
+            $aclSupported = false;
+            if (trim((string) shell_exec('command -v setfacl 2>/dev/null')) !== '') {
+               $aclOut = [];
+               $aclRc = 1;
+               @exec('setfacl -d -m u::rwX,g::rwX,o::rX ' . escapeshellarg($aclDir) . ' 2>/dev/null', $aclOut, $aclRc);
+               if ($aclRc === 0) {
+                  $canaryFile = "{$aclDir}/.acl-canary";
+                  $previousMask = umask(0077);
+                  try {
+                     $canary = @fopen($canaryFile, 'x+b');
+                     if (is_resource($canary)) {
+                        fclose($canary);
+                     }
+                  }
+                  finally {
+                     umask($previousMask);
+                  }
+                  clearstatcache(true, $canaryFile);
+                  $canaryStat = @lstat($canaryFile);
+                  $canaryMode = is_array($canaryStat) ? ((int) $canaryStat['mode'] & 0777) : 0;
+                  @unlink($canaryFile);
+                  $aclSupported = ($canaryMode & 0077) !== 0;
+               }
+            }
+            if ($aclSupported === true) {
+               $aclInherited = "{$aclDir}/inherited";
+               $previousMask = umask(0077);
+               try {
+                  mkdir($aclInherited, 0777);
+               }
+               finally {
+                  umask($previousMask);
+               }
+               clearstatcache(true, $aclInherited);
+               $inheritedStat = @lstat($aclInherited);
+               $inheritedMode = is_array($inheritedStat) ? ((int) $inheritedStat['mode'] & 07777) : -1;
+
+               $aclProbe = <<<PHP
+               umask(0077);
+               Bootgly\ABI\Context::bind('AclInherited', '{$aclInherited}');
+               \$inheritedOk = Bootgly\ABI\Context::prepare();
+               \$inheritedReason = Bootgly\ABI\Context::\$reason;
+
+               Bootgly\ABI\Context::bind('AclLocal', '{$aclDir}/storage');
+               \$ok = Bootgly\ABI\Context::prepare();
+               \$reason = Bootgly\ABI\Context::\$reason;
+               \$stat = @lstat('{$aclDir}/storage');
+               \$mode = is_array(\$stat) ? ((int) \$stat['mode'] & 07777) : -1;
+               echo json_encode([
+                  'inheritedOk' => \$inheritedOk,
+                  'inheritedReason' => \$inheritedReason,
+                  'ok' => \$ok,
+                  'reason' => \$reason,
+                  'mode' => \$mode,
+               ]);
+               PHP;
+               $outAcl = $run($localKit, $aclProbe);
+               $freshGroupWrite = is_array($outAcl) && (($outAcl['mode'] ?? -1) & 0020) !== 0;
+               $expectedIntMode = posix_geteuid() === 0 ? 0755 : 0700;
+               yield assert(
+                  assertion: is_array($outAcl)
+                     && ($inheritedMode & 0020) !== 0
+                     && $outAcl['inheritedOk'] === false
+                     && str_contains((string) $outAcl['inheritedReason'], 'group-writable')
+                     && (
+                        $freshGroupWrite === true
+                           ? ($outAcl['ok'] === false && str_contains((string) $outAcl['reason'], 'group-writable'))
+                           : ($outAcl['ok'] === true && $outAcl['mode'] === $expectedIntMode)
+                     ),
+                  description: 'under real setfacl -d default ACL (verified by canary), Context::prepare() refuses mkdir()-inherited group-write with group-writable reason and keeps fresh local root restricted or fails closed (' . json_encode(['inheritedMode' => decoct($inheritedMode), 'outAcl' => $outAcl]) . ')'
+               );
+            }
+            else {
+               yield (new Assertion(
+                  description: 'Default ACL leg: setfacl unavailable or filesystem refused/ignored default ACLs'
+               ))->skip();
             }
          }
          finally {

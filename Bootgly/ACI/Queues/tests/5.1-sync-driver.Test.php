@@ -173,7 +173,7 @@ return new Test(
          ])
          ->assert();
 
-      // # 6. QUEUE-9: failed File enqueue must NOT emit Events::Dispatch
+      // # 6. Failed File enqueue throws RuntimeException and must NOT emit Events::Dispatch
       $dir = Temporaries::reserve('queue9');
       $filePath = "{$dir}/not-a-dir";
       file_put_contents($filePath, 'blocker');
@@ -183,20 +183,24 @@ return new Test(
          $dispatched++;
       };
       $Emitter->listen(Events::Dispatch, $countDispatch);
+      $enqueueError = '';
       try {
          $FileQueues = new Queues(['driver' => 'file', 'path' => $filePath]);
-         $failedWrite = $FileQueues->fetch('default')->enqueue(new Job(Q51FlakyHandler::class));
+         $FileQueues->fetch('default')->enqueue(new Job(Q51FlakyHandler::class));
+      }
+      catch (RuntimeException $Exception) {
+         $enqueueError = $Exception->getMessage();
       }
       finally {
          $Emitter->forget(Events::Dispatch, $countDispatch);
       }
 
-      yield new Assertion(description: 'Queue::enqueue() does not emit Dispatch when the driver fails to store the job (QUEUE-9)')
+      yield new Assertion(description: 'Queue::enqueue() throws RuntimeException and does not emit Dispatch when ready/ cannot be created')
          ->expect([
-            'enqueued' => $failedWrite,
+            'error' => $enqueueError,
             'dispatched' => $dispatched,
          ], Op::Identical, [
-            'enqueued' => false,
+            'error' => "Failed to create queue directory: {$filePath}/default/ready",
             'dispatched' => 0,
          ])
          ->assert();

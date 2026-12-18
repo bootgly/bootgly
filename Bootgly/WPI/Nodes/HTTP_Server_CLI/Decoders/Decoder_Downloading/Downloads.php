@@ -301,13 +301,14 @@ final class Downloads
          }
       }
 
+      $creating = $before === false && $mode === 'c+b';
       $previousMask = umask(0077);
       try {
          // ! The initial master is the sole valid creator under the acquired
          //   service-state lock. Exclusive creation avoids following a name
          //   that appeared after lstat(); recovered/reloaded processes open
          //   only the already-validated stable inode.
-         $counter = $before === false && $mode === 'c+b'
+         $counter = $creating
             ? @fopen($path, 'x+b')
             : @fopen($path, $mode);
       }
@@ -321,19 +322,59 @@ final class Downloads
          return false;
       }
 
+      $EUID = posix_geteuid();
+      // ! Default POSIX ACLs can override umask(0077) on exclusive creation;
+      //   verify ownership/links and clamp the newly created inode to 0600
+      //   before the shared descriptor/path validation below.
+      if ($creating === true) {
+         $opened = @fstat($counter);
+         clearstatcache(true, $path);
+         $current = @lstat($path);
+         if (
+            $opened === false
+            || $current === false
+            || (($opened['mode'] & 0170000) !== 0100000)
+            || (($current['mode'] & 0170000) !== 0100000)
+            || $opened['dev'] !== $current['dev']
+            || $opened['ino'] !== $current['ino']
+            || (int) $opened['nlink'] !== 1
+            || (int) $opened['uid'] !== $EUID
+         ) {
+            try { @fclose($counter); } catch (Throwable) {}
+            return false;
+         }
+         if (($opened['mode'] & 0777) !== 0600) {
+            if (is_link($path) || @chmod($path, 0600) === false) {
+               try { @fclose($counter); } catch (Throwable) {}
+               return false;
+            }
+            clearstatcache(true, $path);
+            $reopened = @fstat($counter);
+            if (
+               $reopened === false
+               || (int) $reopened['nlink'] !== 1
+               || (int) $reopened['uid'] !== $EUID
+            ) {
+               try { @fclose($counter); } catch (Throwable) {}
+               return false;
+            }
+         }
+      }
+
       $opened = @fstat($counter);
       clearstatcache(true, $path);
       $current = @lstat($path);
       if (
          $opened === false
          || $current === false
+         || (($opened['mode'] & 0170000) !== 0100000)
          || (($current['mode'] & 0170000) !== 0100000)
          || $opened['dev'] !== $current['dev']
          || $opened['ino'] !== $current['ino']
-         || (($opened['mode'] & 0777) !== 0600)
-         || (($current['mode'] & 0777) !== 0600)
          || (self::$device !== 0 && (int) $opened['dev'] !== self::$device)
          || (self::$inode !== 0 && (int) $opened['ino'] !== self::$inode)
+         || (($opened['mode'] & 0777) !== 0600)
+         || (($current['mode'] & 0777) !== 0600)
       ) {
          try { @fclose($counter); } catch (Throwable) {}
          return false;

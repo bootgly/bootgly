@@ -153,19 +153,21 @@ class MySQL extends Dialect
     *
     * Literal modes emit `ESCAPE '!'` so `!`, `%`, `_` and `\` match literally
     * under both default `sql_mode` and `NO_BACKSLASH_ESCAPES` / `ANSI`.
-    * Case-insensitive modes keep `LOWER()` so `_cs` and `_bin` columns remain
-    * case-insensitive.
+    * Case-insensitive modes omit `LOWER()` and rely on MySQL's default `_ci`
+    * column collation so B-Tree indexes remain usable; on `_cs` or `_bin`
+    * columns, `LIKE` stays case-sensitive unless matched with an explicit
+    * `COLLATE` clause or lowercase expression.
     */
    public function match (string $column, string $placeholder, Matches $Match): string
    {
       return match ($Match) {
          Matches::Contains,
-         Matches::EndsWith,
-         Matches::StartsWith => "{$column} LIKE {$placeholder} ESCAPE '!'",
          Matches::ContainsInsensitive,
+         Matches::EndsWith,
          Matches::EndsWithInsensitive,
-         Matches::StartsWithInsensitive => "LOWER({$column}) LIKE LOWER({$placeholder}) ESCAPE '!'",
-         Matches::Insensitive => "LOWER({$column}) LIKE LOWER({$placeholder})",
+         Matches::StartsWith,
+         Matches::StartsWithInsensitive => "{$column} LIKE {$placeholder} ESCAPE '!'",
+         Matches::Insensitive,
          Matches::Like => "{$column} LIKE {$placeholder}",
          Matches::Text => "MATCH ({$column}) AGAINST ({$placeholder} IN NATURAL LANGUAGE MODE)",
       };

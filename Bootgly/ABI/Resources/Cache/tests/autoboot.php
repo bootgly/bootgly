@@ -69,5 +69,6 @@ return new Suite(
       // # 1.5.0: per-project File/Redis/Shared isolation, /tmp fallback warning & eager probe()
       '1.17-project-isolation',
       '5.10-shared-project-isolation',
+      '1.18-config-root-and-warn',
    ]
 );

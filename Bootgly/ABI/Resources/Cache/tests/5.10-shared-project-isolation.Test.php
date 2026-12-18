@@ -12,6 +12,7 @@
 use Bootgly\ABI\Context;
 use Bootgly\ABI\Resources\Cache;
 use Bootgly\ABI\Resources\Cache\Drivers\Shared;
+use Bootgly\ACI\Tests\Doubles\Fake\Clock;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
 
@@ -181,6 +182,149 @@ return new Test(
                   && str_contains($probeError, 'unexpected owner or permissions'),
                description: "Shared::probe() fails fast on permission mismatch ({$probeError})"
             );
+         }
+
+         // # 6. probe() cleans up PROBE_BAND (including stale entries) on healthy segments
+         $healthyKey = random_int(0x20000000, 0x6fffffff);
+         while ($healthyKey === $probeKey || $healthyKey === $keyA || $healthyKey === $keyB) {
+            $healthyKey = random_int(0x20000000, 0x6fffffff);
+         }
+         $HealthyCache = new Cache([
+            'driver' => 'shared',
+            'segment' => $healthyKey,
+            'size' => 32_768,
+            'permissions' => 0600,
+         ]);
+         $HealthyDriver = $HealthyCache->Driver;
+         $probeBand = 17179869184;
+         try {
+            if ($HealthyDriver instanceof Shared) {
+               $HealthyDriver->probe();
+               $Segment = (fn (): SysvSharedMemory => $this->Segment)->call($HealthyDriver);
+               $cleanAfterProbe = shm_has_var($Segment, $probeBand) === false;
+               // @ Plant a stale probe var and confirm the next probe() removes it
+               shm_put_var($Segment, $probeBand, 'stale');
+               $HealthyDriver->probe();
+               $cleanAfterStale = shm_has_var($Segment, $probeBand) === false;
+            }
+            else {
+               $cleanAfterProbe = false;
+               $cleanAfterStale = false;
+            }
+            yield assert(
+               assertion: $cleanAfterProbe === true && $cleanAfterStale === true,
+               description: 'Shared::probe() writes and removes PROBE_BAND cleanly and clears stale probe markers'
+            );
+         }
+         finally {
+            if ($HealthyDriver instanceof Shared) {
+               $HealthyDriver->destroy();
+            }
+         }
+
+         // # 7. probe() throws CAPACITY_ERROR when a segment is genuinely full of live entries
+         $fullKey = random_int(0x20000000, 0x6fffffff);
+         while ($fullKey === $probeKey || $fullKey === $healthyKey || $fullKey === $keyA || $fullKey === $keyB) {
+            $fullKey = random_int(0x20000000, 0x6fffffff);
+         }
+         $FullCache = new Cache([
+            'driver' => 'shared',
+            'segment' => $fullKey,
+            'size' => 32_768,
+            'permissions' => 0600,
+         ]);
+         $FullDriver = $FullCache->Driver;
+         try {
+            $FullCache->store('sentinel', 'alive');
+            foreach ([1_024, 256, 64, 1] as $chunkSize) {
+               for ($i = 0; $i < 256; $i++) {
+                  try {
+                     $FullCache->store("live-{$chunkSize}-{$i}", str_repeat('x', $chunkSize));
+                  }
+                  catch (RuntimeException) {
+                     break;
+                  }
+               }
+            }
+            $capacityCode = 0;
+            $capacityMessage = '';
+            try {
+               if ($FullDriver instanceof Shared) {
+                  $FullDriver->probe();
+               }
+            }
+            catch (RuntimeException $Exception) {
+               $capacityCode = $Exception->getCode();
+               $capacityMessage = $Exception->getMessage();
+            }
+            $probeLeftover = $FullDriver instanceof Shared
+               && shm_has_var((fn (): SysvSharedMemory => $this->Segment)->call($FullDriver), $probeBand);
+            yield assert(
+               assertion: $capacityCode === 1
+                  && str_contains($capacityMessage, 'Shared-memory capacity exhausted during probe')
+                  && $probeLeftover === false
+                  && $FullCache->fetch('sentinel') === 'alive',
+               description: "Shared::probe() throws CAPACITY_ERROR on a full live segment without leaving PROBE_BAND or disturbing live data ({$capacityCode}: {$capacityMessage})"
+            );
+         }
+         finally {
+            if ($FullDriver instanceof Shared) {
+               $FullDriver->destroy();
+            }
+         }
+
+         // # 8. probe() reclaims expired entries and succeeds when space can be recovered
+         $expKey = random_int(0x20000000, 0x6fffffff);
+         while ($expKey === $probeKey || $expKey === $healthyKey || $expKey === $fullKey || $expKey === $keyA || $expKey === $keyB) {
+            $expKey = random_int(0x20000000, 0x6fffffff);
+         }
+         $Clock = new Clock(5_000_000);
+         $ExpiredCache = new Cache([
+            'driver' => 'shared',
+            'segment' => $expKey,
+            'size' => 32_768,
+            'permissions' => 0600,
+            'clock' => $Clock,
+         ]);
+         $ExpiredDriver = $ExpiredCache->Driver;
+         try {
+            $ExpiredCache->store('keep', 'permanent');
+            foreach ([1_024, 256, 64, 1] as $chunkSize) {
+               for ($i = 0; $i < 256; $i++) {
+                  try {
+                     $ExpiredCache->store("exp-{$chunkSize}-{$i}", str_repeat('e', $chunkSize), 5);
+                  }
+                  catch (RuntimeException) {
+                     break;
+                  }
+               }
+            }
+            $Clock->advance(6);
+            $recovered = false;
+            $recoverError = '';
+            try {
+               if ($ExpiredDriver instanceof Shared) {
+                  $ExpiredDriver->probe();
+                  $recovered = true;
+               }
+            }
+            catch (RuntimeException $Exception) {
+               $recoverError = $Exception->getMessage();
+            }
+            $probeLeftover = $ExpiredDriver instanceof Shared
+               && shm_has_var((fn (): SysvSharedMemory => $this->Segment)->call($ExpiredDriver), $probeBand);
+            yield assert(
+               assertion: $recovered === true
+                  && $probeLeftover === false
+                  && $ExpiredCache->fetch('keep') === 'permanent'
+                  && $ExpiredCache->purge() === 0,
+               description: "Shared::probe() reclaims expired entries on capacity pressure and succeeds cleanly ({$recoverError})"
+            );
+         }
+         finally {
+            if ($ExpiredDriver instanceof Shared) {
+               $ExpiredDriver->destroy();
+            }
          }
       }
       finally {

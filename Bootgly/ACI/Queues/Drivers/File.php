@@ -825,7 +825,12 @@ class File extends Driver
    private function verify (string $dir, bool $create = false): void
    {
       if (Context::prepare($dir, create: $create) === false) {
-         throw new RuntimeException("Queue directory could not be prepared safely: {$dir}");
+         $reason = Context::$reason;
+         $message = $reason !== ''
+            ? "Queue directory could not be prepared safely: {$dir} ({$reason})"
+            : "Queue directory could not be prepared safely: {$dir}";
+
+         throw new RuntimeException($message);
       }
    }
 
@@ -846,6 +851,12 @@ class File extends Driver
       }
       finally {
          umask($previous);
+      }
+
+      // ? Fail closed when directory creation fails (e.g. unwritable parent or file obstacle)
+      clearstatcache(true, $dir);
+      if (is_dir($dir) === false) {
+         throw new RuntimeException("Failed to create queue directory: {$dir}");
       }
    }
 

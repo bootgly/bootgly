@@ -39,11 +39,11 @@ use InvalidArgumentException;
 
 /**
  * One OS service — a systemd unit that keeps a command running as a given
- * user from a working directory, restarted on failure — and the `systemctl`
- * verbs that manage it. The unit is rendered from what the caller knows and
- * stamped with the project and kit it belongs to; nothing here decides what
- * the service runs, and a unit another project or kit stamped is never
- * written over or removed.
+ * user from a working directory, always restarted when it exits — and the
+ * `systemctl` verbs that manage it. The unit is rendered from what the caller
+ * knows and stamped with the project and kit it belongs to; nothing here
+ * decides what the service runs, and a unit another project or kit stamped is
+ * never written over or removed.
  */
 class Service
 {
@@ -271,7 +271,7 @@ class Service
          $lines[] = "ExecReload={$this->reload}";
       }
 
-      $lines[] = 'Restart=on-failure';
+      $lines[] = 'Restart=always';
       // ! Base restart delay; paired with growing backoff on systemd ≥ 254
       $lines[] = 'RestartSec=5';
       $backoff = $this->backoff ?? (self::detect() >= 254);

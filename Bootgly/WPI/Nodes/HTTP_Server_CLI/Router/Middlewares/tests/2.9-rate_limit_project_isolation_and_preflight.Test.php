@@ -41,6 +41,8 @@ return new Test(
          => (fn (): int => $this->derive())->call($Driver);
       $IsAttached = static fn (Shared $Driver): bool
          => (fn (): bool => isset($this->Segment))->call($Driver);
+      $HasProbeVar = static fn (Shared $Driver): bool
+         => (fn (): bool => isset($this->Segment) && shm_has_var($this->Segment, self::PROBE_BAND))->call($Driver);
       $Send = static function (RateLimit $RateLimit, string $peer) use ($CreateMocks, $Passthrough): int {
          [$Request, $Response] = $CreateMocks(requestProps: ['peer' => $peer]);
          $Result = $RateLimit->process($Request, $Response, $Passthrough);
@@ -459,6 +461,109 @@ return new Test(
                   && ($uid0Data['deferredAfterBadVerify'] ?? 0) === 1,
                description: "UID-0 RateLimit defers SysV attach, tracks RateLimit::\$deferred, verifies cleanly and throws on colliding 0666 segment ({$uid0Out})"
             );
+         }
+
+         // # 7. RateLimit::probe() fails with CAPACITY_ERROR on a full live segment,
+         //   leaves PROBE_BAND absent, and recovers when TTL entries expire while keeping a sentinel intact
+         Context::reset();
+         $capKey = random_int(0x20000000, 0x6fffffff);
+         while ($capKey === $keyA || $capKey === $keyB) {
+            $capKey = random_int(0x20000000, 0x6fffffff);
+         }
+         $CapClock = new Clock(20_000);
+         $CapCache = new Cache([
+            'driver' => 'shared',
+            'segment' => $capKey,
+            'size' => 32_768,
+            'permissions' => 0600,
+            'clock' => $CapClock,
+         ]);
+         $CapDriver = $CapCache->Driver;
+         try {
+            $sentinelStored = $CapCache->store('rl-sentinel', 'alive', 0);
+            foreach ([1_024, 256, 64, 1] as $chunkSize) {
+               $misses = 0;
+               for ($i = 0; $i < 256; $i++) {
+                  try {
+                     $CapCache->store("rl-full-{$chunkSize}-{$i}", str_repeat('r', $chunkSize), 10);
+                     $misses = 0;
+                  }
+                  catch (RuntimeException) {
+                     if (++$misses >= 16) {
+                        break;
+                     }
+                  }
+               }
+            }
+            $FullLimit = new RateLimit(limit: 5, window: 60, Cache: $CapCache, scope: 'probe-capacity-full');
+            $fullCode = 0;
+            $fullMessage = '';
+            try {
+               $FullLimit->probe();
+            }
+            catch (RuntimeException $Exception) {
+               $fullCode = $Exception->getCode();
+               $fullMessage = $Exception->getMessage();
+            }
+            $probeAbsentBeforeExpiry = $CapDriver instanceof Shared && $HasProbeVar($CapDriver) === false;
+
+            // @ Same-second repeat probe must throttle reclaim even when an entry is already expired at t=20_000
+            $PastCache = new Cache([
+               'driver' => 'shared',
+               'segment' => $capKey,
+               'size' => 32_768,
+               'permissions' => 0600,
+               'clock' => new Clock(19_989),
+            ]);
+            $PastDriver = $PastCache->Driver;
+            $expiredRenewed = $PastDriver instanceof Shared && $PastDriver->renew('rl-full-1024-0', 1);
+            $expiredVisible = $CapCache->fetch('rl-full-1024-0');
+            $repeatCode = 0;
+            $repeatMessage = '';
+            try {
+               $FullLimit->probe();
+            }
+            catch (RuntimeException $Exception) {
+               $repeatCode = $Exception->getCode();
+               $repeatMessage = $Exception->getMessage();
+            }
+            $probeAbsentAfterRepeat = $CapDriver instanceof Shared && $HasProbeVar($CapDriver) === false;
+
+            // @ Advance fake clock by 1s (20_001, before remaining entries expire at 20_010)
+            //   and verify probe() now reclaims the expired entry and cleans PROBE_BAND
+            $CapClock->advance(1);
+            $recovered = true;
+            $recoverError = '';
+            try {
+               $FullLimit->probe();
+            }
+            catch (RuntimeException $Exception) {
+               $recovered = false;
+               $recoverError = $Exception->getMessage();
+            }
+            $sentinelAfterRecovery = $CapCache->fetch('rl-sentinel');
+            $probeAbsentAfterRecovery = $CapDriver instanceof Shared && $HasProbeVar($CapDriver) === false;
+
+            yield assert(
+               assertion: $sentinelStored === true
+                  && $fullCode === 1
+                  && str_contains($fullMessage, 'Shared-memory capacity exhausted')
+                  && $probeAbsentBeforeExpiry === true
+                  && $expiredRenewed === true
+                  && $expiredVisible === null
+                  && $repeatCode === 1
+                  && str_contains($repeatMessage, 'Shared-memory capacity exhausted')
+                  && $probeAbsentAfterRepeat === true
+                  && $recovered === true
+                  && $sentinelAfterRecovery === 'alive'
+                  && $probeAbsentAfterRecovery === true,
+               description: "RateLimit::probe() surfaces CAPACITY_ERROR before expiry, throttles same-second repeat reclaim even with an expired entry, recovers on the next second, keeps permanent sentinel intact, and removes PROBE_BAND ({$fullCode}: {$fullMessage}; repeat={$repeatCode}: {$repeatMessage}; renewed=" . ($expiredRenewed ? '1' : '0') . "; recover={$recoverError})"
+            );
+         }
+         finally {
+            if ($CapDriver instanceof Shared) {
+               $CapDriver->destroy();
+            }
          }
       }
       finally {

@@ -23,6 +23,7 @@ use function clearstatcache;
 use function closedir;
 use function ctype_digit;
 use function decoct;
+use function dirname;
 use function fclose;
 use function fflush;
 use function file_exists;
@@ -37,6 +38,7 @@ use function ftruncate;
 use function function_exists;
 use function fwrite;
 use function getcwd;
+use function hrtime;
 use function in_array;
 use function is_array;
 use function is_file;
@@ -57,6 +59,7 @@ use function posix_getpid;
 use function preg_match;
 use function random_bytes;
 use function readdir;
+use function realpath;
 use function rename;
 use function rewind;
 use function rewinddir;
@@ -71,6 +74,7 @@ use function substr;
 use function time;
 use function umask;
 use function unlink;
+use function usleep;
 use RuntimeException;
 use Throwable;
 use WeakReference;
@@ -101,6 +105,7 @@ class State
    private string $project;
    private bool $discover;
    private string $pidsDir;
+   private string $prepareReason = '';
    /** @var resource|null */
    private mixed $lockHandle = null;
    /** The local handle represents an acquired instance lock. */
@@ -147,8 +152,8 @@ class State
    {
       $this->discover = $project !== null;
       if ($project === null) {
-         $this->project = Context::$project;
-         $this->pidsDir = Context::locate('pids/');
+         $this->project = '';
+         $this->pidsDir = rtrim(BOOTGLY_STORAGE_DIR, '/') . '/pids/';
       }
       else {
          if (
@@ -178,7 +183,8 @@ class State
       //   another service's lock/state during boot.
       $refusal = $this->protect();
       if ($refusal !== null) {
-         throw new RuntimeException("Unsafe process state directory at {$this->pidsDir}: {$refusal}");
+         $detail = $this->prepareReason !== '' ? " ({$this->prepareReason})" : '';
+         throw new RuntimeException("Unsafe process state directory at {$this->pidsDir}: {$refusal}{$detail}");
       }
 
       // @ Extract short class name from FQCN (e.g. Bootgly\WPI\Nodes\HTTP_Server_CLI → HTTP_Server_CLI)
@@ -230,7 +236,7 @@ class State
       $file = $this->pidLockFile;
       $currentPID = posix_getpid();
 
-      if ($flag === LOCK_UN) {
+      if (($flag & ~LOCK_NB) === LOCK_UN) {
          if ($this->lockHandle === null) {
             $this->locked = false;
             $this->ownerPID = null;
@@ -260,61 +266,155 @@ class State
       if ($this->lockHandle !== null && $this->ownerPID !== $currentPID) {
          return false;
       }
-      if ($this->guard() === false) {
-         return false;
-      }
-      if ($this->discover === true && $this->protect(true) !== null) {
-         return false;
-      }
-
-      $this->lockHandle = $this->lockHandle ?: $this->open($file);
-
-      // ! Lock file unavailable/unsafe: fail closed. Proceeding unguarded
-      //   would permit two SO_REUSEPORT masters for one instance identity.
-      if ($this->lockHandle === null) {
-         return false;
+      if ($this->lockHandle !== null) {
+         if ($this->guard() === false) {
+            return false;
+         }
+         if ($this->discover === true && $this->protect(true) !== null) {
+            return false;
+         }
       }
 
-      // ! `open()` applies its mask only when it CREATES the inode, so a lock
-      //   restored from a backup, pre-created by a deploy or left behind by
-      //   another UID arrives with whatever mode it had. `authenticate()`
-      //   demands exactly 0600, so serving on such an inode would publish an
-      //   instance no control command could ever verify — it would start,
-      //   bind and answer while `stop`/`show`/`reload` all report it absent.
-      //   Repair it here; fail closed when the repair is impossible.
-      if ($this->seal($this->lockHandle) === false) {
-         fclose($this->lockHandle);
+      $EUID = function_exists('posix_geteuid') === true ? posix_geteuid() : -1;
+      $attempts = $this->lockHandle === null ? 4 : 1;
+      for ($attempt = 0; $attempt < $attempts; $attempt++) {
+         $fresh = $this->lockHandle === null;
+         if ($fresh) {
+            if ($this->guard() === false) {
+               return false;
+            }
+            if ($this->discover === true && $this->protect(true) !== null) {
+               return false;
+            }
+            $reclaimed = $this->reclaim($file, $flag);
+            if ($reclaimed === false) {
+               return false;
+            }
+            if (is_resource($reclaimed)) {
+               $this->lockHandle = $reclaimed;
+               $this->locked = true;
+               $this->ownerPID = $currentPID;
+               $this->torn = false;
+               self::$holders[$file] = WeakReference::create($this);
 
-         $this->lockHandle = null;
-         $this->locked = false;
-         $this->ownerPID = null;
+               return true;
+            }
 
-         return false;
-      }
+            $this->lockHandle = $this->open($file);
+         }
 
-      $locked = flock($this->lockHandle, $flag);
+         // ! Lock file unavailable/unsafe: fail closed. Proceeding unguarded
+         //   would permit two SO_REUSEPORT masters for one instance identity.
+         if ($this->lockHandle === null) {
+            if ($EUID === 0 && ($flag & ~LOCK_NB) === LOCK_EX && $attempt + 1 < $attempts) {
+               clearstatcache(true, $file);
+               $cur = @lstat($file);
+               if (
+                  is_array($cur)
+                  && ((int) $cur['mode'] & 0170000) === 0100000
+                  && ((int) $cur['uid'] !== 0 || (int) $cur['nlink'] === 1)
+               ) {
+                  continue;
+               }
+            }
 
-      // ? Lock held by another process (LOCK_NB): release the handle
-      if ($locked === false) {
-         fclose($this->lockHandle);
+            return false;
+         }
 
-         $this->lockHandle = null;
-         $this->ownerPID = null;
-      }
-      // Only the exclusive instance lock is eligible for exec handoff; a
-      // shared/read lock must never be promoted into serving authority.
-      $this->locked = $locked && ($flag & LOCK_EX) === LOCK_EX;
-      $this->ownerPID = $locked ? $currentPID : null;
-      if ($locked) {
+         // ! `open()` applies its mask only when it CREATES the inode, so a lock
+         //   restored from a backup, pre-created by a deploy or left behind by
+         //   another UID arrives with whatever mode it had. `authenticate()`
+         //   demands exactly 0600, so serving on such an inode would publish an
+         //   instance no control command could ever verify — it would start,
+         //   bind and answer while `stop`/`show`/`reload` all report it absent.
+         //   Repair it here; fail closed when the repair is impossible.
+         if ($this->seal($this->lockHandle) === false) {
+            fclose($this->lockHandle);
+
+            $this->lockHandle = null;
+            $this->locked = false;
+            $this->ownerPID = null;
+            if ((self::$holders[$file] ?? null)?->get() === $this) {
+               unset(self::$holders[$file]);
+            }
+
+            if ($fresh && $EUID === 0 && ($flag & ~LOCK_NB) === LOCK_EX && $attempt + 1 < $attempts) {
+               clearstatcache(true, $file);
+               $cur = @lstat($file);
+               if (
+                  is_array($cur)
+                  && ((int) $cur['mode'] & 0170000) === 0100000
+                  && ((int) $cur['uid'] !== 0 || (int) $cur['nlink'] === 1)
+               ) {
+                  continue;
+               }
+            }
+
+            return false;
+         }
+
+         $locked = flock($this->lockHandle, $flag);
+
+         // ? Lock held by another process (LOCK_NB): release the handle
+         if ($locked === false) {
+            fclose($this->lockHandle);
+
+            $this->lockHandle = null;
+            $this->locked = false;
+            $this->ownerPID = null;
+            if ((self::$holders[$file] ?? null)?->get() === $this) {
+               unset(self::$holders[$file]);
+            }
+
+            return false;
+         }
+
+         // ! Re-verify after flock(): a concurrent root restart may have
+         //   rotated or delegated the inode while we opened or waited in flock().
+         $st = @fstat($this->lockHandle);
+         if (
+            $this->verify($this->lockHandle) === false
+            || is_array($st) === false
+            || (int) $st['nlink'] !== 1
+            || ($EUID >= 0 && (int) $st['uid'] !== $EUID)
+            || ((int) $st['mode'] & 0777) !== 0600
+         ) {
+            flock($this->lockHandle, LOCK_UN);
+            fclose($this->lockHandle);
+
+            $this->lockHandle = null;
+            $this->locked = false;
+            $this->ownerPID = null;
+            if ((self::$holders[$file] ?? null)?->get() === $this) {
+               unset(self::$holders[$file]);
+            }
+
+            if ($fresh) {
+               continue;
+            }
+
+            return false;
+         }
+
+         // ! Only the exclusive instance lock is eligible for exec handoff; a
+         //   shared/read lock must never be promoted into serving authority.
+         $this->locked = ($flag & ~LOCK_NB) === LOCK_EX;
+         $this->ownerPID = $currentPID;
          $this->torn = false;
-      }
-      // @ Claim the instance lock for this process
-      if ($this->locked) {
-         self::$holders[$file] = WeakReference::create($this);
+         // @ Claim the instance lock for this process
+         if ($this->locked) {
+            self::$holders[$file] = WeakReference::create($this);
+         }
+         else if ((self::$holders[$file] ?? null)?->get() === $this) {
+            unset(self::$holders[$file]);
+         }
+
+         // :
+         return true;
       }
 
       // :
-      return $locked;
+      return false;
    }
 
    /**
@@ -956,6 +1056,47 @@ class State
 
          $extension = substr($entry, $suffix + 1);
          if (
+            str_starts_with($extension, 'reclaim-')
+            && $suffix > 5
+            && str_ends_with(substr($entry, 0, $suffix), '.lock')
+         ) {
+            $file = "{$this->pidsDir}{$entry}";
+            clearstatcache(true, $file);
+            $pre = @lstat($file);
+            if (
+               is_array($pre) === false
+               || ((int) $pre['mode'] & 0170000) !== 0100000
+               || (int) $pre['mtime'] > $cutoff
+            ) {
+               continue;
+            }
+            $probe = @fopen($file, 'r+b');
+            if ($probe === false) {
+               continue;
+            }
+            $free = @flock($probe, LOCK_EX | LOCK_NB);
+            if ($free) {
+               clearstatcache(true, $file);
+               $opened = @fstat($probe);
+               $current = @lstat($file);
+               if (
+                  is_array($opened)
+                  && is_array($current)
+                  && ((int) $current['mode'] & 0170000) === 0100000
+                  && $opened['dev'] === $current['dev']
+                  && $opened['ino'] === $current['ino']
+                  && (int) $opened['mtime'] <= $cutoff
+               ) {
+                  if (@unlink($file)) {
+                     $swept++;
+                  }
+               }
+               @flock($probe, LOCK_UN);
+            }
+            @fclose($probe);
+            continue;
+         }
+         if (
             $extension !== 'json' && $extension !== 'command'
             && $extension !== 'downloads' && $extension !== 'sock'
          ) {
@@ -1061,6 +1202,7 @@ class State
     */
    private function prepare (): void
    {
+      $this->prepareReason = '';
       $storage = rtrim(BOOTGLY_STORAGE_DIR, '/');
       $pids = rtrim($this->pidsDir, '/');
       $EUID = posix_geteuid();
@@ -1075,9 +1217,12 @@ class State
          }
          $storageState = @lstat($storage);
          if (is_array($storageState)) {
+            $storageMode = (int) $storageState['mode'];
             if (
-               ((int) $storageState['mode'] & 0170000) !== 0040000
-               || ((int) $storageState['mode'] & 0022) !== 0
+               ($storageMode & 0170000) !== 0040000
+               || ($storageMode & 0002) !== 0
+               || (($storageMode & 0020) !== 0 && ($storageMode & 01000) === 0)
+               || in_array((int) $storageState['uid'], $trustedOwners, true) === false
             ) {
                return;
             }
@@ -1141,6 +1286,8 @@ class State
       // @ Ensure `storage/`, `storage/projects` and `storage/projects/<scope>` exist
       //   with safe multi-user permissions without stripping a group ACL mask
       if (Context::prepare($this->pidsDir) === false) {
+         $this->prepareReason = Context::$reason;
+
          return;
       }
 
@@ -1278,11 +1425,16 @@ class State
          if (((int) $administrator['mode'] & 0170000) !== 0040000) {
             return "not a directory: {$storage}";
          }
-         if (((int) $administrator['mode'] & 0022) !== 0) {
-            $mode = decoct((int) $administrator['mode'] & 07777);
-            return "group/world-writable (0{$mode}): {$storage}";
+         $adminMode = (int) $administrator['mode'];
+         if (($adminMode & 0002) !== 0) {
+            $mode = decoct($adminMode & 07777);
+            return "world-writable (0{$mode}; chmod o-w {$storage}): {$storage}";
          }
-         if ($enforceOwner && in_array((int) $administrator['uid'], $trustedOwners, true) === false) {
+         if (($adminMode & 0020) !== 0 && ($adminMode & 01000) === 0) {
+            $mode = decoct($adminMode & 07777);
+            return "group-writable without sticky bit (0{$mode}; chmod +t {$storage} (1775) or chmod g-w {$storage}): {$storage}";
+         }
+         if ($checkOwner && in_array((int) $administrator['uid'], $trustedOwners, true) === false) {
             return "owner {$administrator['uid']} {$ownerReason}: {$storage}";
          }
       }
@@ -1294,21 +1446,28 @@ class State
       if (((int) $before['mode'] & 0170000) !== 0040000) {
          return "not a directory: {$pids}";
       }
+      if (
+         ((int) $before['mode'] & 01000) !== 0
+         && ($this->discover === true || $EUID !== 0)
+      ) {
+         return "quarantined after failed reclaim: {$pids}";
+      }
+
+      $healthy = in_array((int) $before['uid'], $trustedOwners, true)
+         && (int) $before['uid'] === (int) $administrator['uid']
+         && (int) $before['gid'] === (int) $administrator['gid']
+         && ((int) $before['mode'] & 07777) === 0755;
 
       // @ Reclaim a legacy runtime-owned directory on a privileged launch
       //   (never during read-only discovery, and never via pathname chmod).
-      if ($this->discover === false && $EUID === 0) {
-         if (@lchown($pids, (int) $administrator['uid']) === false) {
-            return "lchown failed: {$pids}";
-         }
-         if (@lchgrp($pids, (int) $administrator['gid']) === false) {
-            return "lchgrp failed: {$pids}";
-         }
-
+      if ($this->discover === false && $EUID === 0 && $healthy === false) {
+         $storageAbs = realpath(dirname($pids));
+         $reclaimDir = is_string($storageAbs) ? $storageAbs : '';
          $previous = getcwd();
          if (@chdir($pids) === false) {
-            return "chmod failed: {$pids}";
+            return "chdir failed: {$pids}";
          }
+         $ReclaimLock = null;
          try {
             clearstatcache(true);
             $here = @lstat('.');
@@ -1316,15 +1475,329 @@ class State
                is_array($here) === false
                || $here['dev'] !== $before['dev']
                || $here['ino'] !== $before['ino']
-               || (int) $here['uid'] !== (int) $administrator['uid']
             ) {
                return "replaced while being checked: {$pids}";
             }
-            if (@chmod('.', 0755) === false) {
-               return "chmod failed: {$pids}";
+            clearstatcache(true, '.reclaim-quarantine');
+            if (@lstat('.reclaim-quarantine') !== false) {
+               return "quarantined after failed reclaim: {$pids}";
+            }
+            $needsAudit = in_array((int) $here['uid'], $trustedOwners, true) === false
+               || ((int) $here['mode'] & 0022) !== 0
+               || ((int) $here['mode'] & 01000) !== 0;
+            if ($needsAudit === true) {
+               // @ Serialize concurrent privileged legacy reclaims on a lock inside
+               //   a root-only 0700 guard directory (`<storage>/.pids-reclaim/lock`).
+               //   `mkdir(..., 0700)` applies mode 0700 atomically to the kernel
+               //   (intersecting any POSIX default ACL mask to `mask::---`), closing
+               //   both default-ACL `0664` creation windows and unprivileged `flock`
+               //   squatting without `link()`/`rename()` races.
+               $reclaimStat = $reclaimDir !== '' ? @lstat($reclaimDir) : false;
+               $reclaimMode = is_array($reclaimStat) ? (int) $reclaimStat['mode'] : 0;
+               $canSerialize = is_array($reclaimStat)
+                  && $reclaimStat['dev'] === $administrator['dev']
+                  && $reclaimStat['ino'] === $administrator['ino']
+                  && ($reclaimMode & 0170000) === 0040000
+                  && (int) $reclaimStat['uid'] === 0
+                  && (
+                     ($reclaimMode & 0022) === 0
+                     || (($reclaimMode & 01020) === 01020 && ($reclaimMode & 0002) === 0)
+                  );
+               if ($canSerialize === false) {
+                  $reclaimTarget = $reclaimDir !== '' ? $reclaimDir : dirname($pids);
+
+                  return "cannot serialize reclaim: {$reclaimTarget}";
+               }
+
+               $reclaimLockDir = "{$reclaimDir}/.pids-reclaim";
+               $reclaimLockPath = "{$reclaimLockDir}/lock";
+               clearstatcache(true, $reclaimLockDir);
+               $dirStat = @lstat($reclaimLockDir);
+               if ($dirStat === false) {
+                  $previousMask = umask(0077);
+                  try {
+                     @mkdir($reclaimLockDir, 0700);
+                  }
+                  finally {
+                     umask($previousMask);
+                  }
+                  clearstatcache(true, $reclaimLockDir);
+                  // @phpstan-ignore identical.alwaysFalse (stat()/lstat() are never cached; PHPStan 2.3 remembers them until clearstatcache())
+                  $dirStat = @lstat($reclaimLockDir);
+                  if ($dirStat === false) {
+                     return "cannot create reclaim lock directory: {$reclaimLockDir}";
+                  }
+               }
+               if (((int) $dirStat['mode'] & 0170000) === 0120000) {
+                  return "cannot serialize reclaim (symbolic link): {$reclaimLockDir}";
+               }
+               if (
+                  ((int) $dirStat['mode'] & 0170000) !== 0040000
+                  || (int) $dirStat['uid'] !== 0
+                  || ((int) $dirStat['mode'] & 05777) !== 0700
+               ) {
+                  return "cannot serialize reclaim: {$reclaimLockDir}";
+               }
+
+               $openFailures = 0;
+               $deadline = hrtime(true) + 5_000_000_000;
+               while (hrtime(true) < $deadline) {
+                  clearstatcache(true, $reclaimLockDir);
+                  $dirCheck = @lstat($reclaimLockDir);
+                  if (
+                     is_array($dirCheck) === false
+                     || $dirCheck['dev'] !== $dirStat['dev']
+                     || $dirCheck['ino'] !== $dirStat['ino']
+                     || ((int) $dirCheck['mode'] & 0170000) !== 0040000
+                     || (int) $dirCheck['uid'] !== 0
+                     || ((int) $dirCheck['mode'] & 05777) !== 0700
+                  ) {
+                     return "cannot serialize reclaim: {$reclaimLockDir}";
+                  }
+
+                  clearstatcache(true, $reclaimLockPath);
+                  $lockBefore = @lstat($reclaimLockPath);
+                  if (is_array($lockBefore)) {
+                     if (((int) $lockBefore['mode'] & 0170000) === 0120000) {
+                        return "cannot serialize reclaim (symbolic link): {$reclaimLockPath}";
+                     }
+                     if (
+                        ((int) $lockBefore['mode'] & 0170000) !== 0100000
+                        || (int) $lockBefore['nlink'] !== 1
+                        || (int) $lockBefore['uid'] !== 0
+                     ) {
+                        return "cannot lock reclaim sibling: {$reclaimLockPath}";
+                     }
+                  }
+
+                  $previousMask = umask(0077);
+                  try {
+                     $ReclaimHandle = @fopen($reclaimLockPath, 'c+b');
+                  }
+                  finally {
+                     umask($previousMask);
+                  }
+                  if ($ReclaimHandle === false) {
+                     $openFailures++;
+                     if ($openFailures >= 3) {
+                        return "cannot open reclaim lock: {$reclaimLockPath}";
+                     }
+                     usleep(5_000);
+                     continue;
+                  }
+                  $openFailures = 0;
+
+                  $lockOpened = @fstat($ReclaimHandle);
+                  if (
+                     is_array($lockOpened) === false
+                     || ((int) $lockOpened['mode'] & 0170000) !== 0100000
+                     || (int) $lockOpened['nlink'] !== 1
+                     || (int) $lockOpened['uid'] !== 0
+                     || (
+                        is_array($lockBefore)
+                        && ($lockOpened['dev'] !== $lockBefore['dev'] || $lockOpened['ino'] !== $lockBefore['ino'])
+                     )
+                  ) {
+                     fclose($ReclaimHandle);
+
+                     return "cannot lock reclaim sibling: {$reclaimLockPath}";
+                  }
+                  if ($this->seal($ReclaimHandle, $reclaimLockPath) === false) {
+                     fclose($ReclaimHandle);
+
+                     return "cannot seal reclaim lock: {$reclaimLockPath}";
+                  }
+                  if (flock($ReclaimHandle, LOCK_EX | LOCK_NB) === false) {
+                     fclose($ReclaimHandle);
+                     usleep(5_000);
+                     continue;
+                  }
+
+                  clearstatcache(true, $reclaimLockDir);
+                  $dirAfter = @lstat($reclaimLockDir);
+                  clearstatcache(true, $reclaimLockPath);
+                  $lockAfter = @lstat($reclaimLockPath);
+                  if (
+                     is_array($dirAfter) === false
+                     || $dirAfter['dev'] !== $dirStat['dev']
+                     || $dirAfter['ino'] !== $dirStat['ino']
+                     || ((int) $dirAfter['mode'] & 0170000) !== 0040000
+                     || (int) $dirAfter['uid'] !== 0
+                     || ((int) $dirAfter['mode'] & 05777) !== 0700
+                     || is_array($lockAfter) === false
+                     || $lockAfter['dev'] !== $lockOpened['dev']
+                     || $lockAfter['ino'] !== $lockOpened['ino']
+                     || ((int) $lockAfter['mode'] & 0170000) !== 0100000
+                     || (int) $lockAfter['nlink'] !== 1
+                     || (int) $lockAfter['uid'] !== 0
+                     || ((int) $lockAfter['mode'] & 07777) !== 0600
+                  ) {
+                     flock($ReclaimHandle, LOCK_UN);
+                     fclose($ReclaimHandle);
+
+                     return "cannot lock reclaim sibling: {$reclaimLockPath}";
+                  }
+
+                  $ReclaimLock = $ReclaimHandle;
+                  // ! Re-check the pinned directory inode under the lock; another
+                  //   starter may have already reclaimed or quarantined it.
+                  clearstatcache(true);
+                  $here = @lstat('.');
+                  if (
+                     is_array($here) === false
+                     || $here['dev'] !== $before['dev']
+                     || $here['ino'] !== $before['ino']
+                  ) {
+                     return "replaced while being checked: {$pids}";
+                  }
+                  clearstatcache(true, '.reclaim-quarantine');
+                  // @phpstan-ignore notIdentical.alwaysFalse (stat()/lstat() are never cached; PHPStan 2.3 remembers them until clearstatcache())
+                  if (@lstat('.reclaim-quarantine') !== false) {
+                     return "quarantined after failed reclaim: {$pids}";
+                  }
+                  if (((int) $here['mode'] & 01000) !== 0) {
+                     return "quarantined after failed reclaim: {$pids}";
+                  }
+                  $needsAudit = in_array((int) $here['uid'], $trustedOwners, true) === false
+                     || ((int) $here['mode'] & 0022) !== 0;
+                  if ($needsAudit === true) {
+                     $auditRefusal = $this->audit($pids, $trustedOwners, 'before');
+                     if ($auditRefusal !== null) {
+                        return $auditRefusal;
+                     }
+                  }
+                  break;
+               }
+               if ($ReclaimLock === null) {
+                  return "cannot lock reclaim sibling (timed out): {$reclaimLockPath}";
+               }
+            }
+            if ($needsAudit === true) {
+               // @ Lock out all non-root writers (including non-root $administrator)
+               //   with root-owned sticky 01700 BEFORE running audit('after').
+               if (@chmod('.', 01700) === false) {
+                  return "chmod failed: {$pids}";
+               }
+               if (@lchown('.', 0) === false) {
+                  return "lchown failed: {$pids}";
+               }
+               if (@chmod('.', 01700) === false) {
+                  return "chmod failed: {$pids}";
+               }
+               if (@lchgrp('.', 0) === false) {
+                  return "lchgrp failed: {$pids}";
+               }
+               clearstatcache(true);
+               $here = @lstat('.');
+               if (
+                  // @phpstan-ignore function.alreadyNarrowedType, identical.alwaysFalse (stat()/lstat() are never cached; PHPStan 2.3 remembers them until clearstatcache())
+                  is_array($here) === false
+                  || $here['dev'] !== $before['dev']
+                  || $here['ino'] !== $before['ino']
+               ) {
+                  return "replaced while being checked: {$pids}";
+               }
+               if (
+                  (int) $here['uid'] !== 0
+                  || (int) $here['gid'] !== 0
+                  || ((int) $here['mode'] & 07777) !== 01700
+               ) {
+                  return "metadata update failed: {$pids}";
+               }
+               // ? Re-audit while 0:0 01700 is durably active on disk; leave 0:0 01700 on failure
+               $auditRefusal = $this->audit($pids, $trustedOwners, 'after');
+               if ($auditRefusal !== null) {
+                  $quarantineLabel = "mode 01700 on {$pids}";
+                  $markerExists = false;
+                  $previousMask = umask(0077);
+                  try {
+                     $Handle = @fopen('.reclaim-quarantine', 'xb');
+                     if (is_resource($Handle)) {
+                        @fclose($Handle);
+                        $markerExists = true;
+                     }
+                  }
+                  finally {
+                     umask($previousMask);
+                  }
+                  if ($markerExists === false) {
+                     clearstatcache(true, '.reclaim-quarantine');
+                     // @phpstan-ignore notIdentical.alwaysFalse (stat()/lstat() are never cached; PHPStan 2.3 remembers them until clearstatcache())
+                     $markerExists = @lstat('.reclaim-quarantine') !== false;
+                  }
+                  if ($markerExists === true) {
+                     $quarantineLabel = "{$pids}/.reclaim-quarantine and mode 01700 on {$pids}";
+                  }
+
+                  return "{$auditRefusal} (quarantined: {$quarantineLabel})";
+               }
+               if ((int) $administrator['uid'] !== 0 && @lchown('.', (int) $administrator['uid']) === false) {
+                  return "lchown failed: {$pids}";
+               }
+               if ((int) $administrator['gid'] !== 0 && @lchgrp('.', (int) $administrator['gid']) === false) {
+                  return "lchgrp failed: {$pids}";
+               }
+               if (@chmod('.', 0755) === false) {
+                  return "chmod failed: {$pids}";
+               }
+               clearstatcache(true);
+               $here = @lstat('.');
+               if (
+                  // @phpstan-ignore function.alreadyNarrowedType, identical.alwaysFalse (stat()/lstat() are never cached; PHPStan 2.3 remembers them until clearstatcache())
+                  is_array($here) === false
+                  || $here['dev'] !== $before['dev']
+                  || $here['ino'] !== $before['ino']
+               ) {
+                  return "replaced while being checked: {$pids}";
+               }
+               if (
+                  (int) $here['uid'] !== (int) $administrator['uid']
+                  || (int) $here['gid'] !== (int) $administrator['gid']
+                  || ((int) $here['mode'] & 07777) !== 0755
+               ) {
+                  return "metadata update failed: {$pids}";
+               }
+            }
+            else {
+               $needsMetadata = (int) $here['uid'] !== (int) $administrator['uid']
+                  || (int) $here['gid'] !== (int) $administrator['gid']
+                  || ((int) $here['mode'] & 07777) !== 0755;
+               if ($needsMetadata === true) {
+                  if (@lchown('.', (int) $administrator['uid']) === false) {
+                     return "lchown failed: {$pids}";
+                  }
+                  if (@chmod('.', 0755) === false) {
+                     return "chmod failed: {$pids}";
+                  }
+                  if (@lchgrp('.', (int) $administrator['gid']) === false) {
+                     return "lchgrp failed: {$pids}";
+                  }
+                  clearstatcache(true);
+                  $here = @lstat('.');
+               }
+               if (
+                  // @phpstan-ignore function.alreadyNarrowedType, identical.alwaysFalse (stat()/lstat() are never cached; PHPStan 2.3 remembers them until clearstatcache())
+                  is_array($here) === false
+                  || $here['dev'] !== $before['dev']
+                  || $here['ino'] !== $before['ino']
+               ) {
+                  return "replaced while being checked: {$pids}";
+               }
+               if (
+                  (int) $here['uid'] !== (int) $administrator['uid']
+                  || (int) $here['gid'] !== (int) $administrator['gid']
+                  || ((int) $here['mode'] & 0022) !== 0
+                  || ((int) $here['mode'] & 01000) !== 0
+               ) {
+                  return "metadata update failed: {$pids}";
+               }
             }
          }
          finally {
+            if (is_resource($ReclaimLock)) {
+               flock($ReclaimLock, LOCK_UN);
+               fclose($ReclaimLock);
+            }
             if (is_string($previous) === false || @chdir($previous) === false) {
                @chdir('/');
             }
@@ -1342,6 +1815,9 @@ class State
       ) {
          return "replaced while being checked: {$pids}";
       }
+      if (((int) $after['mode'] & 01000) !== 0) {
+         return "quarantined after failed reclaim: {$pids}";
+      }
       if (((int) $after['mode'] & 0022) !== 0) {
          $mode = decoct((int) $after['mode'] & 07777);
          return "group/world-writable (0{$mode}): {$pids}";
@@ -1354,6 +1830,45 @@ class State
          $trusted = "{$administrator['uid']}:{$administrator['gid']}";
          $label = $this->project !== '' ? 'project storage root\'s' : 'storage root\'s';
          return "owner {$owner} differs from the {$label} {$trusted}: {$pids}";
+      }
+      clearstatcache(true, "{$pids}/.reclaim-quarantine");
+      if (@lstat("{$pids}/.reclaim-quarantine") !== false) {
+         return "quarantined after failed reclaim: {$pids}";
+      }
+
+      // :
+      return null;
+   }
+
+   /**
+    * Verify every entry in the current working directory (`pids/`) is owned
+    * by a trusted root owner during a privileged reclaim.
+    *
+    * @param list<int> $trustedOwners
+    */
+   private function audit (string $pids, array $trustedOwners, string $when): null|string
+   {
+      $Handle = @opendir('.');
+      if ($Handle === false) {
+         return "cannot inspect entries {$when} reclaim: {$pids}";
+      }
+      try {
+         while (($entry = readdir($Handle)) !== false) {
+            if ($entry === '.' || $entry === '..') {
+               continue;
+            }
+            clearstatcache(true, $entry);
+            $entryStat = @lstat($entry);
+            if (
+               is_array($entryStat) === false
+               || in_array((int) $entryStat['uid'], $trustedOwners, true) === false
+            ) {
+               return "contains non-root entry {$when} reclaim: {$pids}/{$entry}";
+            }
+         }
+      }
+      finally {
+         closedir($Handle);
       }
 
       // :
@@ -1401,9 +1916,12 @@ class State
          fclose($Handle);
          return null;
       }
+      $EUID = function_exists('posix_geteuid') === true ? posix_geteuid() : -1;
       $same = $opened['dev'] === $after['dev']
          && $opened['ino'] === $after['ino']
-         && ((int) $opened['mode'] & 0170000) === 0100000;
+         && ((int) $opened['mode'] & 0170000) === 0100000
+         && (int) $opened['nlink'] === 1
+         && ($EUID < 0 || (int) $opened['uid'] === $EUID);
       if (is_array($before)) {
          $same = $same
             && $before['dev'] === $opened['dev']
@@ -1418,16 +1936,221 @@ class State
    }
 
    /**
+    * Atomically rotate a delegated (non-root) regular lock inode back to a
+    * fresh root-owned 0600 inode on a privileged exclusive lock acquisition.
+    *
+    * @param int<0,7> $flag
+    *
+    * @return resource|bool|null The locked replacement handle, `false` when
+    *    contended or refused, or `null` when normal `open()` should proceed.
+    */
+   private function reclaim (string $file, int $flag): mixed
+   {
+      if (
+         ($flag & ~LOCK_NB) !== LOCK_EX
+         || (function_exists('posix_geteuid') === true ? posix_geteuid() : -1) !== 0
+      ) {
+         return null;
+      }
+      $pids = rtrim($this->pidsDir, '/');
+      if (dirname($file) !== $pids) {
+         return null;
+      }
+
+      for ($attempt = 0; $attempt < 2; $attempt++) {
+         clearstatcache(true, $file);
+         $st = @lstat($file);
+         if (
+            is_array($st) === false
+            || ((int) $st['mode'] & 0170000) !== 0100000
+            || (int) $st['nlink'] < 1
+            || (int) $st['uid'] === 0
+         ) {
+            return null;
+         }
+
+         if ($this->guard() === false) {
+            return false;
+         }
+         if ($this->discover === true && $this->protect(true) !== null) {
+            return false;
+         }
+         clearstatcache(true, $pids);
+         $dir = @lstat($pids);
+         if (
+            is_link($pids)
+            || is_array($dir) === false
+            || ((int) $dir['mode'] & 0170000) !== 0040000
+            || (int) $dir['uid'] !== 0
+            || ((int) $dir['mode'] & 0022) !== 0
+            || ((int) $dir['mode'] & 01000) !== 0
+         ) {
+            return false;
+         }
+         clearstatcache(true, "{$pids}/.reclaim-quarantine");
+         if (@lstat("{$pids}/.reclaim-quarantine") !== false) {
+            return false;
+         }
+
+         $Old = @fopen($file, 'r+b');
+         if ($Old === false) {
+            clearstatcache(true, $file);
+            if (@lstat($file) === false) {
+               return null;
+            }
+            continue;
+         }
+         $opened = @fstat($Old);
+         if (
+            is_array($opened) === false
+            || ((int) $opened['mode'] & 0170000) !== 0100000
+         ) {
+            fclose($Old);
+
+            return false;
+         }
+         if (
+            $opened['dev'] !== $st['dev']
+            || $opened['ino'] !== $st['ino']
+            || (int) $opened['nlink'] < 1
+         ) {
+            fclose($Old);
+            continue;
+         }
+
+         $lockFlag = ($flag & LOCK_NB) === LOCK_NB ? (LOCK_EX | LOCK_NB) : LOCK_EX;
+         if (flock($Old, $lockFlag) === false) {
+            fclose($Old);
+
+            return false;
+         }
+
+         // ! Re-verify the locked inode is still the path target; a concurrent
+         //   root reclaimer may have rotated it while we waited on LOCK_EX.
+         clearstatcache(true, $file);
+         $current = @lstat($file);
+         if (
+            is_array($current) === false
+            || $current['dev'] !== $opened['dev']
+            || $current['ino'] !== $opened['ino']
+            || ((int) $current['mode'] & 0170000) !== 0100000
+            || (int) $current['nlink'] < 1
+         ) {
+            flock($Old, LOCK_UN);
+            fclose($Old);
+            continue;
+         }
+
+         $tmpPath = "{$file}.reclaim-" . bin2hex(random_bytes(8));
+         $previousMask = umask(0077);
+         try {
+            $New = @fopen($tmpPath, 'x+b');
+         }
+         finally {
+            umask($previousMask);
+         }
+         if ($New === false) {
+            flock($Old, LOCK_UN);
+            fclose($Old);
+
+            return false;
+         }
+
+         $renamed = false;
+         $returned = false;
+         try {
+            if (flock($New, LOCK_EX | LOCK_NB) === false || $this->seal($New, $tmpPath) === false) {
+               return false;
+            }
+
+            // ! Confirm directory & target inode once more before atomic replacement
+            if ($this->guard() === false || ($this->discover === true && $this->protect(true) !== null)) {
+               return false;
+            }
+            clearstatcache(true, $pids);
+            $dirAfter = @lstat($pids);
+            clearstatcache(true, "{$pids}/.reclaim-quarantine");
+            clearstatcache(true, $file);
+            $beforeRename = @lstat($file);
+            if (
+               is_link($pids)
+               || is_array($dirAfter) === false
+               || $dirAfter['dev'] !== $dir['dev']
+               || $dirAfter['ino'] !== $dir['ino']
+               || (int) $dirAfter['uid'] !== 0
+               || ((int) $dirAfter['mode'] & 0022) !== 0
+               || ((int) $dirAfter['mode'] & 01000) !== 0
+               // @phpstan-ignore notIdentical.alwaysFalse (stat()/lstat() are never cached; PHPStan 2.3 remembers them until clearstatcache())
+               || @lstat("{$pids}/.reclaim-quarantine") !== false
+            ) {
+               return false;
+            }
+            if (
+               is_array($beforeRename) === false
+               || $beforeRename['dev'] !== $opened['dev']
+               || $beforeRename['ino'] !== $opened['ino']
+               || ((int) $beforeRename['mode'] & 0170000) !== 0100000
+               || (int) $beforeRename['nlink'] < 1
+            ) {
+               continue;
+            }
+
+            if (@rename($tmpPath, $file) === false) {
+               return false;
+            }
+            $renamed = true;
+
+            flock($Old, LOCK_UN);
+            fclose($Old);
+            $Old = null;
+
+            if ($this->verify($New) === false) {
+               return false;
+            }
+
+            $returned = true;
+
+            // :
+            return $New;
+         }
+         finally {
+            if ($returned === false) {
+               @flock($New, LOCK_UN);
+               @fclose($New);
+            }
+            if ($renamed === false) {
+               @unlink($tmpPath);
+            }
+            if ($Old !== null) {
+               @flock($Old, LOCK_UN);
+               @fclose($Old);
+            }
+         }
+      }
+
+      // :
+      return false;
+   }
+
+   /**
     * Force the instance lock inode to the exact 0600 mode `authenticate()`
     * demands, on the descriptor `open()` already proved to be the regular
     * file it validated.
     *
     * @param resource $Handle
     */
-   private function seal (mixed $Handle): bool
+   private function seal (mixed $Handle, null|string $path = null): bool
    {
+      $path ??= $this->pidLockFile;
       $opened = @fstat($Handle);
       if (is_array($opened) === false) {
+         return false;
+      }
+      $EUID = function_exists('posix_geteuid') === true ? posix_geteuid() : -1;
+      if (
+         (int) $opened['nlink'] !== 1
+         || ($EUID >= 0 && (int) $opened['uid'] !== $EUID)
+      ) {
          return false;
       }
 
@@ -1436,11 +2159,17 @@ class State
          return true;
       }
 
-      // ? Only the owner can repair it, and never through a symlink
+      // ? Only the owner can repair it, and never through a symlink or swapped/hardlinked path
+      clearstatcache(true, $path);
+      $current = @lstat($path);
       if (
-         (int) $opened['uid'] !== posix_geteuid()
-         || is_link($this->pidLockFile)
-         || @chmod($this->pidLockFile, 0600) === false
+         is_array($current) === false
+         || $current['dev'] !== $opened['dev']
+         || $current['ino'] !== $opened['ino']
+         || ((int) $current['mode'] & 0170000) !== 0100000
+         || (int) $current['nlink'] !== 1
+         || ($EUID >= 0 && (int) $current['uid'] !== $EUID)
+         || @chmod($path, 0600) === false
       ) {
          return false;
       }
@@ -1451,18 +2180,26 @@ class State
       $sealed = @fstat($Handle);
 
       // :
-      return is_array($sealed) && ((int) $sealed['mode'] & 0777) === 0600;
+      return is_array($sealed)
+         && ((int) $sealed['mode'] & 0777) === 0600
+         && (int) $sealed['nlink'] === 1
+         && ($EUID < 0 || (int) $sealed['uid'] === $EUID);
    }
 
    /** @param resource $Handle */
    private function verify (mixed $Handle): bool
    {
-      if (is_resource($Handle) === false || is_link($this->pidLockFile)) {
+      if (is_resource($Handle) === false) {
+         return false;
+      }
+      clearstatcache(true, $this->pidLockFile);
+      if (is_link($this->pidLockFile)) {
          return false;
       }
 
       $before = @lstat($this->pidLockFile);
       $opened = @fstat($Handle);
+      clearstatcache(true, $this->pidLockFile);
       $after = @lstat($this->pidLockFile);
 
       return is_array($before)
@@ -1471,6 +2208,7 @@ class State
          && ((int) $before['mode'] & 0170000) === 0100000
          && ((int) $opened['mode'] & 0170000) === 0100000
          && ((int) $after['mode'] & 0170000) === 0100000
+         && (int) $opened['nlink'] === 1
          && $before['dev'] === $opened['dev']
          && $before['ino'] === $opened['ino']
          && $after['dev'] === $opened['dev']

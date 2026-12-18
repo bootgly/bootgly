@@ -157,8 +157,9 @@ class Project
       //   Record and storage/cache/IPC scope built from here on carries this
       //   project's canonical identity (ABI/ACI must never read BOOTGLY_PROJECT)
       $identity = $this->folder !== '' ? $this->folder : $this->name;
+      $projectStorage = rtrim($this->path, '/') . '/storage/';
       Record::$provenance = $identity;
-      Context::bind(Projects::encode($identity));
+      Context::bind(Projects::encode($identity), $projectStorage);
 
       // @ Configs
       $configsDir = "{$this->path}configs/";

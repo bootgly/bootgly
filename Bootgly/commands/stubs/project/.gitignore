@@ -1,5 +1,7 @@
 # Composer — per-project dependencies (composer.lock is committed)
 /vendor/
+# Per-project runtime storage
+/storage/
 # Config environment files (secrets) — bound through Config `->bind(key: …)`
 configs/**/.env
 configs/**/.env.*

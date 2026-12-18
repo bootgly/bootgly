@@ -11,6 +11,7 @@
 namespace Bootgly\WPI\Services;
 
 
+use RuntimeException;
 use SensitiveParameter;
 
 use Bootgly\ACI\Mail\Config;
@@ -70,6 +71,8 @@ class Mail
     *
     * @param Message $Message Message to deliver in the queue worker.
     * @param string $queue Target queue name.
+    *
+    * @throws RuntimeException When the backing queue driver fails to enqueue the mail job.
     */
    public static function dispatch (Message $Message, string $queue = 'mail'): Job
    {

@@ -9,6 +9,7 @@
  */
 
 
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Resources\Cache;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertions;
@@ -69,13 +70,18 @@ $Probe->answers['origins'] = $Transport->origins;
 $Probe->answers['defaults'] = [$Transport->TTL, $Transport->body, $Transport->streams, $Transport->Server === $Server];
 // ! The default store (built lazily: nothing attaches here) is a segment of its own
 $Default = (new ReflectionProperty(MCP::class, 'Cache'))->getValue(new MCP($Server));
-$scope = defined('BOOTGLY_WORKING_DIR') ? (string) constant('BOOTGLY_WORKING_DIR') : '';
+$scope = Context::identify();
+if ($scope === '') {
+   $scope = defined('BOOTGLY_WORKING_DIR') ? (string) constant('BOOTGLY_WORKING_DIR') : '';
+}
+$EUID = function_exists('posix_geteuid') === true ? (string) posix_geteuid() : '';
+$expectedSegment = crc32("bootgly.mcp.sessions\0{$scope}\0{$EUID}") & 0x7fffffff;
 $Probe->answers['store'] = $Default instanceof Cache
    ? [
       $Default->Driver->Config->driver,
-      $Default->Driver->Config->segment === (crc32("bootgly.mcp.sessions\0{$scope}") & 0x7fffffff),
+      $Default->Driver->Config->segment === ($expectedSegment > 0 ? $expectedSegment : 1),
       $Default->Driver->Config->size,
-      $Default->Driver->Config->prefix
+      $Default->Driver->Config->prefix === Context::qualify('mcp:')
    ]
    : null;
 
@@ -126,7 +132,7 @@ return new Test(
          fallback: "Failed — {$evidence}"
       )
          ->expect($A['store'])
-         ->to->be(['shared', true, 1_048_576, 'mcp:'])
+         ->to->be(['shared', true, 1_048_576, true])
          ->assert();
    })
 );

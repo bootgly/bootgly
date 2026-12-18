@@ -40,7 +40,6 @@
 namespace Demo\HTTP_Server_CLI\router;
 
 
-use const BOOTGLY_STORAGE_DIR;
 use const GET;
 use const POST;
 use function array_map;
@@ -58,6 +57,7 @@ use function rewind;
 use function round;
 use function stream_get_contents;
 
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Resources\Storage;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
@@ -143,7 +143,7 @@ return static function
       // ! A disk to persist into — local 'scratch' here; swap driver for s3
       $Storage = new Storage([
          'disks' => [
-            'scratch' => ['driver' => 'local', 'root' => BOOTGLY_STORAGE_DIR . 'tests/store'],
+            'scratch' => ['driver' => 'local', 'root' => Context::locate('tests/store')],
          ],
       ]);
       $Disk = $Storage->open('scratch');

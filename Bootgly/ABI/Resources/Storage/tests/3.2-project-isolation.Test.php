@@ -88,6 +88,87 @@ return new Test(
             description: 'explicit local disk root is preserved even when a project context is mounted'
          );
 
+         // # Project-local Context::$root takes precedence in Storage\Config and writes (booted and unbooted)
+         $localBase = Temporaries::reserve('storage-local-config');
+         $localRoot = "{$localBase}/storage";
+         $localSlug = 'StoreLocal~' . bin2hex(random_bytes(3));
+         Context::bind($localSlug, $localRoot);
+         $LocalConfig = new Storage\Config();
+         $LocalStorage = new Storage();
+         $LocalStorage->write('local.txt', source('local-payload'));
+         $bootedLocalRoot = $LocalConfig->disks['local']['root'] ?? null;
+         $bootedLocalData = grab($LocalStorage->open(), 'local.txt');
+         $bootedLocalFile = is_file("{$localRoot}/files/local.txt");
+         $purge($localBase);
+
+         yield assert(
+            assertion: $bootedLocalRoot === rtrim($localRoot, '/') . '/files'
+               && $bootedLocalData === 'local-payload'
+               && $bootedLocalFile === true,
+            description: 'booted Storage\Config and Storage resolve and write inside Context::$root/files'
+         );
+
+         if (function_exists('proc_open') === true) {
+            $unbootedBase = Temporaries::reserve('storage-unbooted-local');
+            $unbootedRoot = "{$unbootedBase}/storage";
+            $unbootedScript = <<<'PHP'
+spl_autoload_register(static function (string $class): void {
+   if (str_starts_with($class, 'Bootgly\\')) {
+      $file = $GLOBALS['argv'][1] . '/' . str_replace('\\', '/', $class) . '.php';
+      if (is_file($file)) {
+         require $file;
+      }
+   }
+});
+$hasConst = defined('BOOTGLY_STORAGE_DIR');
+Bootgly\ABI\Context::bind($argv[2], $argv[3]);
+$Config = new Bootgly\ABI\Resources\Storage\Config();
+$Storage = new Bootgly\ABI\Resources\Storage();
+$stream = fopen('php://temp', 'r+');
+fwrite($stream, 'unbooted-payload');
+rewind($stream);
+$wrote = $Storage->write('sub.txt', $stream);
+fclose($stream);
+echo json_encode([
+   'hasConst' => $hasConst,
+   'root' => $Config->disks['local']['root'] ?? null,
+   'wrote' => $wrote,
+   'file' => is_file(rtrim($argv[3], '/') . '/files/sub.txt')
+      ? file_get_contents(rtrim($argv[3], '/') . '/files/sub.txt')
+      : null,
+]);
+PHP;
+            $descriptors = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+            $env = getenv();
+            unset($env['BOOTGLY_STORAGE_DIR']);
+            $Proc = proc_open(
+               [PHP_BINARY, '-d', 'opcache.jit=0', '-r', $unbootedScript, dirname(__DIR__, 5), $localSlug, $unbootedRoot],
+               $descriptors,
+               $pipes,
+               null,
+               $env
+            );
+            $unbootedData = null;
+            if (is_resource($Proc)) {
+               fclose($pipes[0]);
+               $stdout = trim((string) stream_get_contents($pipes[1]));
+               fclose($pipes[1]);
+               fclose($pipes[2]);
+               proc_close($Proc);
+               $unbootedData = json_decode($stdout, true);
+            }
+            $purge($unbootedBase);
+
+            yield assert(
+               assertion: is_array($unbootedData)
+                  && ($unbootedData['hasConst'] ?? true) === false
+                  && ($unbootedData['root'] ?? null) === rtrim($unbootedRoot, '/') . '/files'
+                  && ($unbootedData['wrote'] ?? false) === true
+                  && ($unbootedData['file'] ?? null) === 'unbooted-payload',
+               description: 'unbooted child without BOOTGLY_STORAGE_DIR resolves Storage\Config and writes inside Context::$root/files'
+            );
+         }
+
          // # Isolated storage context safety: symlinked storage/projects (missing + pre-existing target dirs),
          //   0777 storage/projects/<scope>, unmounted Local(BOOTGLY_STORAGE_DIR), and non-writable 0555 storage/projects
          if (DIRECTORY_SEPARATOR !== '\\' && function_exists('proc_open') === true) {

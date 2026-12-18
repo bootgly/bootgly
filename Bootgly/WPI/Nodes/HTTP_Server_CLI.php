@@ -178,6 +178,7 @@ use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\API\Endpoints\Server\Status;
 use Bootgly\API\Environments;
+use Bootgly\API\Projects;
 use Bootgly\API\Workables\Server as SAPI;
 use Bootgly\API\Workables\Server\Middlewares;
 use Bootgly\WPI\Endpoints\Servers\Ownership;
@@ -1198,9 +1199,15 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          "observability/{$instance}" => 0o700,
       ];
       $base = Context::locate();
-      $prefix = Context::$project !== ''
+      $localRoot = Context::$project !== '' && Context::$root !== ''
+         ? rtrim(Context::$root, '/')
+         : '';
+      $prefix = Context::$project !== '' && $localRoot === ''
          ? 'projects/' . Context::$project . '/'
          : '';
+      $displayPrefix = $localRoot !== ''
+         ? "{$localRoot}/"
+         : "storage/{$prefix}";
       $directory = "{$base}observability/{$instance}";
 
       // @
@@ -1215,21 +1222,28 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $UID = $user === false ? -1 : (int) $user['uid'];
          }
          // ? Prepare project ancestors fail-closed and verify every ancestor
-         //   inside kit storage is a plain directory (never a symlink)
+         //   inside project/kit storage is a plain directory (never a symlink)
          if ($created === false && Context::prepare($directory) === false) {
-            $refusal = "storage/{$prefix}observability could not be prepared safely: the metrics endpoint keeps its snapshots there.";
+            $cause = Context::$reason;
+            $reason = $cause !== '' ? " ({$cause})" : '';
+            $refusal = "{$displayPrefix}observability could not be prepared safely{$reason}: the metrics endpoint keeps its snapshots there.";
          }
          if ($refusal === null) {
-            $storage = BOOTGLY_STORAGE_DIR === '/'
-               ? '/'
-               : rtrim(BOOTGLY_STORAGE_DIR, '/');
-            $ancestors = [$storage];
-            if (Context::$project !== '') {
-               $projectsRoot = $storage === '/'
-                  ? '/projects'
-                  : "{$storage}/projects";
-               $ancestors[] = $projectsRoot;
-               $ancestors[] = "{$projectsRoot}/" . Context::$project;
+            if ($localRoot !== '') {
+               $ancestors = [$localRoot];
+            }
+            else {
+               $storage = BOOTGLY_STORAGE_DIR === '/'
+                  ? '/'
+                  : rtrim(BOOTGLY_STORAGE_DIR, '/');
+               $ancestors = [$storage];
+               if (Context::$project !== '') {
+                  $projectsRoot = $storage === '/'
+                     ? '/projects'
+                     : "{$storage}/projects";
+                  $ancestors[] = $projectsRoot;
+                  $ancestors[] = "{$projectsRoot}/" . Context::$project;
+               }
             }
             foreach ($ancestors as $ancestor) {
                clearstatcache(true, $ancestor);
@@ -1238,7 +1252,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                   is_array($ancestorState) === false
                   || ((int) $ancestorState['mode'] & 0170000) !== 0040000
                ) {
-                  $refusal = "storage/{$prefix}observability has an unsafe ancestor (`{$ancestor}`): the metrics endpoint keeps its snapshots there.";
+                  $refusal = "{$displayPrefix}observability has an unsafe ancestor (`{$ancestor}`): the metrics endpoint keeps its snapshots there.";
                   break;
                }
             }
@@ -1246,7 +1260,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          if ($refusal === null) {
             foreach ($directories as $name => $mode) {
                $path = "{$base}{$name}";
-               $label = "{$prefix}{$name}";
+               $label = $name;
                if ($created === false && @lstat($path) === false) {
                   $previousMask = umask(0077);
                   try {
@@ -1262,15 +1276,15 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                   $made = $created
                      ? "the startup child running as {$this->user} did not create it — see the cleanup line above"
                      : 'a link, another kind of file, or it could not be created';
-                  $refusal = "storage/{$label} is not a plain directory ({$made}): the metrics endpoint keeps its snapshots there.";
+                  $refusal = "{$displayPrefix}{$label} is not a plain directory ({$made}): the metrics endpoint keeps its snapshots there.";
                   break;
                }
                if ((int) $entry['uid'] !== $UID) {
-                  $refusal = "storage/{$label} belongs to another user: the metrics endpoint's snapshots must be this process' own.";
+                  $refusal = "{$displayPrefix}{$label} belongs to another user: the metrics endpoint's snapshots must be this process' own.";
                   break;
                }
                if (((int) $entry['mode'] & 0o077) !== 0) {
-                  $refusal = "storage/{$label} is open to other users: run `chmod 700 {$path}` before starting.";
+                  $refusal = "{$displayPrefix}{$label} is open to other users: run `chmod 700 {$path}` before starting.";
                   break;
                }
             }
@@ -2532,8 +2546,15 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          }
 
          // ? Per-project isolated challenge spool: never delegate across projects
-         if ($isolatedSpool && $candidateProject !== $activeProject) {
-            continue;
+         if ($isolatedSpool) {
+            if ($candidateProject !== '') {
+               if ($candidateProject !== $activeProject) {
+                  continue;
+               }
+            }
+            elseif ($basename !== $activeProject && str_starts_with($basename, "{$activeProject}.") === false) {
+               continue;
+            }
          }
 
          // ? Verify the sibling .lock file is regular/0600 and owned by root,
@@ -2583,6 +2604,17 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          }
 
          $decoded = $this->decode($state);
+         if (
+            $isolatedSpool
+            && $candidateProject === ''
+            && (
+               is_string($decoded['project'] ?? null) === false
+               || $decoded['project'] === ''
+               || Projects::encode($decoded['project']) !== $activeProject
+            )
+         ) {
+            continue;
+         }
          $master = is_array($decoded) ? ($decoded['master'] ?? null) : null;
          $lease = is_array($decoded) ? ($decoded['AutoTLS'] ?? null) : null;
          $helper = is_array($lease) ? ($lease['helper'] ?? null) : null;
@@ -3997,7 +4029,22 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       $storage = $kitStorage;
       $effectiveKit = $kitStorage;
       $effectiveProjects = $projects;
-      if ($projects !== '') {
+      $localRoot = '';
+      if (Context::$project !== '' && Context::$root !== '') {
+         [$normalizedRoot] = self::normalize(Context::$root);
+         if ($normalizedRoot !== '' && $normalizedRoot !== '/') {
+            $localRoot = $normalizedRoot;
+         }
+      }
+      if ($localRoot !== '' && ($normalized === $localRoot || str_starts_with("{$localRoot}/", "{$normalized}/"))) {
+         return false;
+      }
+      if ($localRoot !== '' && str_starts_with($normalized, "{$localRoot}/")) {
+         $storage = $localRoot;
+         $effectiveKit = $localRoot;
+         $effectiveProjects = '';
+      }
+      elseif ($projects !== '') {
          if (
             $normalized === '/'
             || $normalized === $kitStorage
@@ -4098,7 +4145,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       //   `$kitStorage` component by component so every ancestor and symlink
       //   hop is authenticated as trusted root/host-root even before `storage/`
       //   exists on disk.
-      if ($projects !== '') {
+      if ($effectiveProjects !== '') {
          $realTarget = realpath($normalized);
          if ($realTarget === false || $realTarget === '/' || $realTarget !== $normalized) {
             return false;
@@ -4283,8 +4330,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                return false;
             }
             if (($capMode & 0020) !== 0) {
-               $sharedRoot = $cap === $effectiveKit
-                  || ($effectiveProjects !== '' && $cap === $effectiveProjects);
+               $sharedRoot = $effectiveProjects !== ''
+                  && ($cap === $effectiveKit || $cap === $effectiveProjects);
                if ($sharedRoot === false || ($capMode & 01000) === 0 || $capUID !== 0) {
                   return false;
                }

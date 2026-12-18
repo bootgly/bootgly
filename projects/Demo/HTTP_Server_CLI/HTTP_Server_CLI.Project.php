@@ -12,10 +12,10 @@ namespace Demo\HTTP_Server_CLI;
 
 
 use const BOOTGLY_PROJECT;
-use const BOOTGLY_STORAGE_DIR;
 use function getenv;
 
 use const Bootgly\CLI;
+use Bootgly\ABI\Context;
 use Bootgly\ACI\Events\Timer;
 use Bootgly\ACI\Logs\Handlers;
 use Bootgly\ACI\Logs\Handlers\File;
@@ -42,10 +42,10 @@ return new Project(
    // # Project Boot Function
    boot: function (array $arguments = [], array $options = []): void
    {
-      // @ Per-module logs — opted-in (global) loggers persist to storage/logs/<channel>.log in
+      // @ Per-module logs — opted-in (global) loggers persist to projects/<Name>/storage/logs/<channel>.log in
       //   every mode. Registered before fork so workers inherit it; JSON lines, daily + size rotation.
       Logger::$Sinks ??= new Handlers;
-      Logger::$Sinks->push(new File(BOOTGLY_STORAGE_DIR . 'logs/{channel}.log'));
+      Logger::$Sinks->push(new File(Context::locate('logs/{channel}.log')));
 
       $HTTP_Server_CLI = new HTTP_Server_CLI(Mode: match (true) {
          isset($options['f']) => Modes::Foreground,

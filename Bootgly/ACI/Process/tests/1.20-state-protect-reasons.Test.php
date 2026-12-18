@@ -73,8 +73,8 @@ return new Test(
          chmod("{$base}/mode", 0775);
          $message = $construct("{$base}/mode");
          yield assert(
-            assertion: $message === "Unsafe process state directory at {$base}/mode/pids/: group/world-writable (0775): {$base}/mode",
-            description: 'a group-writable storage root is refused with its mode'
+            assertion: $message === "Unsafe process state directory at {$base}/mode/pids/: group-writable without sticky bit (0775; chmod +t {$base}/mode (1775) or chmod g-w {$base}/mode): {$base}/mode",
+            description: 'a group-writable storage root is refused with its mode and remediation guidance'
          );
 
          // @ The mode keeps its special bits (a sticky, world-writable root).
@@ -82,8 +82,8 @@ return new Test(
          chmod("{$base}/sticky", 01777);
          $message = $construct("{$base}/sticky");
          yield assert(
-            assertion: $message === "Unsafe process state directory at {$base}/sticky/pids/: group/world-writable (01777): {$base}/sticky",
-            description: 'a sticky world-writable storage root is reported with its full mode'
+            assertion: $message === "Unsafe process state directory at {$base}/sticky/pids/: world-writable (01777; chmod o-w {$base}/sticky): {$base}/sticky",
+            description: 'a sticky world-writable storage root is reported with its full mode and remediation guidance'
          );
 
          // @ `pids` is not a directory.

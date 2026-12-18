@@ -1,7 +1,8 @@
 <?php
 
-use Bootgly\ACI\Tests\Suite\Test\Separator;
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Resources\Storage;
+use Bootgly\ACI\Tests\Suite\Test\Separator;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
@@ -40,7 +41,7 @@ return new Test(
       // ! A disk to persist into — local 'scratch' rooted under storage/tests/store
       $Storage = new Storage([
          'disks' => [
-            'scratch' => ['driver' => 'local', 'root' => BOOTGLY_STORAGE_DIR . 'tests/store'],
+            'scratch' => ['driver' => 'local', 'root' => Context::locate('tests/store')],
          ],
       ]);
       $Disk = $Storage->open('scratch');

@@ -259,18 +259,35 @@ class SQLite extends Dialect
    /**
     * Compile one column type.
     *
-    * `Types::Decimal` compiles to SQLite's `NUMERIC` affinity (ignoring any
-    * `->size(precision, scale)`): SQLite has no fixed-point decimal storage
-    * class and stores fractional values as IEEE-754 `REAL` (`0.1 + 0.2 !== 0.3`).
-    * For exact monetary arithmetic on SQLite, store minor units as `Types::BigInteger`.
+    * `Types::Decimal` requires explicit `->size(precision, scale)` uniformly
+    * across dialects and compiles to `TEXT` so exact decimal strings preserve
+    * precision and trailing scale digits without IEEE-754 float rounding.
     */
    private function cast (Column|Change $Column): string
    {
+      if ($Column->Type === Types::Decimal) {
+         // ? Require explicit precision and scale uniformly across dialects so a
+         //   portable decimal column never compiles to bare DECIMAL(10, 0) on MySQL.
+         if ($Column->precision <= 0) {
+            throw new InvalidArgumentException(
+               "Types::Decimal column \"{$Column->name}\" requires ->size(precision, scale)."
+            );
+         }
+
+         if ($Column->scale < 0 || $Column->scale > $Column->precision) {
+            throw new InvalidArgumentException(
+               "Types::Decimal column \"{$Column->name}\" scale ({$Column->scale}) must be between 0 and precision ({$Column->precision})."
+            );
+         }
+
+         // :
+         return 'TEXT';
+      }
+
       return match ($Column->Type) {
          Types::BigInteger => 'INTEGER',
          Types::Boolean => 'INTEGER',
          Types::Date => 'TEXT',
-         Types::Decimal => 'NUMERIC',
          Types::Float => 'REAL',
          Types::Integer => 'INTEGER',
          Types::Json => 'TEXT',

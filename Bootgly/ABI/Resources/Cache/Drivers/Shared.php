@@ -41,6 +41,7 @@ use function shm_has_var;
 use function shm_put_var;
 use function shm_remove;
 use function shm_remove_var;
+use function str_repeat;
 use function trim;
 use RuntimeException;
 use SysvSemaphore;
@@ -110,6 +111,12 @@ class Shared extends Driver implements Atomic
     * planted destructor.
     */
    private const int FORMAT = 2;
+   /**
+    * Dedicated variable id for `probe()`'s non-destructive write+remove check.
+    * Sits above `FORMAT_BAND` and every hash/index/tag band so it can never
+    * collide with live entries, tags, index buckets or the format marker.
+    */
+   private const int PROBE_BAND = 17179869184;
 
    // * Metadata
    /** @var array<int,int> Last automatic reclaim tick per segment in this worker. */
@@ -593,16 +600,60 @@ class Shared extends Driver implements Atomic
    }
 
    /**
-    * Eagerly attach and verify the shared-memory segment and semaphore.
+    * Eagerly attach and verify the shared-memory segment, semaphore and capacity.
     *
-    * Lets startup preflights surface missing extensions, SysV permission or
-    * ownership mismatches, and attach failures before serving live traffic.
+    * Performs a non-destructive write+remove of a small probe payload in
+    * `PROBE_BAND` under the semaphore so startup preflights surface missing
+    * extensions, SysV permission or ownership mismatches, attach failures and
+    * exhausted segments before serving live traffic. Attempts one `reclaim()`
+    * on capacity failure before throwing with `CAPACITY_ERROR`.
     *
-    * @throws RuntimeException When extensions are missing or SysV attach/guard fails.
+    * @throws RuntimeException When extensions are missing, SysV attach/guard fails, or the segment has no writable capacity.
     */
    public function probe (): void
    {
       $this->attach();
+
+      if (sem_acquire($this->Semaphore) === false) {
+         throw new RuntimeException('Failed to lock the shared-memory semaphore.');
+      }
+
+      $payload = str_repeat('p', 64);
+      try {
+         // @ Remove any stale probe left behind by an abruptly killed process
+         if (shm_has_var($this->Segment, self::PROBE_BAND) === true) {
+            $this->drop(self::PROBE_BAND);
+         }
+
+         if ($this->commit(self::PROBE_BAND, $payload) === false) {
+            // @ Attempt one expired-entry reclaim before reporting exhaustion
+            $now = $this->now;
+            if ((self::$reclaimed[$this->segment] ?? null) === $now) {
+               throw new RuntimeException(
+                  'Shared-memory capacity exhausted during probe.',
+                  self::CAPACITY_ERROR,
+               );
+            }
+            self::$reclaimed[$this->segment] = $now;
+
+            if ($this->reclaim($now) < 1 || $this->commit(self::PROBE_BAND, $payload) === false) {
+               throw new RuntimeException(
+                  'Shared-memory capacity exhausted during probe.',
+                  self::CAPACITY_ERROR,
+               );
+            }
+         }
+      }
+      finally {
+         try {
+            if (shm_has_var($this->Segment, self::PROBE_BAND) === true) {
+               $this->drop(self::PROBE_BAND);
+            }
+         }
+         finally {
+            sem_release($this->Semaphore);
+         }
+      }
    }
 
    /**
@@ -1191,7 +1242,11 @@ class Shared extends Driver implements Atomic
       );
    }
 
-   /** Write one raw SysV value without recording the expected capacity warning. */
+   /**
+    * Write one raw SysV value without recording the expected capacity warning.
+    *
+    * @phpstan-impure
+    */
    private function commit (int $id, mixed $value): bool
    {
       return @shm_put_var($this->Segment, $id, $value);

@@ -22,6 +22,8 @@ use function assert;
 use function chmod;
 use function clearstatcache;
 use function dirname;
+use function escapeshellarg;
+use function exec;
 use function fclose;
 use function feof;
 use function fflush;
@@ -62,6 +64,7 @@ use function stream_select;
 use function stream_set_blocking;
 use function symlink;
 use function trim;
+use function umask;
 use function uniqid;
 use function unlink;
 use function usleep;
@@ -76,6 +79,7 @@ use Bootgly\ACI\Schedule;
 use Bootgly\ACI\Schedule\Events;
 use Bootgly\ACI\Schedule\Lock;
 use Bootgly\ACI\Schedule\State;
+use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
 
@@ -2675,6 +2679,151 @@ PHP;
                      && $inplaceLeftovers === 0
                      && is_file("{$inplaceSched}/state.json") === false,
                   description: "In-place chmod 0600 on a contended 0644 state.json.lock (same inode, no rename) still fails fast with RuntimeException without stalling on blocking flock() (timedOut={$inplaceTimedOutLabel}, exit={$inplaceExit}, elapsed={$inplaceElapsed}, out={$inplaceOut}, err={$inplaceErr}, inoBefore={$inplaceInoBefore}, inoAfter={$inplaceInoAfter}, modeAfter={$inplaceModeAfter})"
+               );
+
+               // # 13. Real setfacl -d on state.json.lock & .seal-<nonce>, backup failure throws RuntimeException, and Context::$reason surfaced
+               $aclSchedBase = "{$hardeningBase}/acl-sched";
+               $aclSchedDir = "{$aclSchedBase}/projects/AclApp/schedule";
+               mkdir($aclSchedDir, 0700, true);
+               $aclReady = false;
+               $aclSkipReason = 'setfacl unavailable';
+               if (trim((string) shell_exec('command -v setfacl 2>/dev/null')) !== '') {
+                  $aclOut = [];
+                  $aclRc = 1;
+                  @exec('setfacl -d -m u::rwX,g::rwX,o::rX ' . escapeshellarg($aclSchedDir) . ' 2>/dev/null', $aclOut, $aclRc);
+                  if ($aclRc === 0) {
+                     $canary = "{$aclSchedDir}/.acl-canary";
+                     $prevMask = umask(0077);
+                     try {
+                        $canaryHandle = @fopen($canary, 'x+b');
+                        if (is_resource($canaryHandle)) {
+                           fclose($canaryHandle);
+                        }
+                     }
+                     finally {
+                        umask($prevMask);
+                     }
+                     clearstatcache(true, $canary);
+                     $canaryStat = @lstat($canary);
+                     @unlink($canary);
+                     if (is_array($canaryStat) && (((int) $canaryStat['mode'] & 0077) !== 0)) {
+                        $aclReady = true;
+                     }
+                     else {
+                        $aclSkipReason = 'filesystem did not honor setfacl -d default ACL over umask(0077)';
+                     }
+                  }
+                  else {
+                     $aclSkipReason = 'setfacl -d failed on temporary filesystem';
+                  }
+               }
+               if ($aclReady === true) {
+                  [$aclExit, $aclOut, $aclErr] = $probe($aclSchedBase, <<<'PHP'
+Bootgly\ABI\Context::bind('AclApp');
+$State = new Bootgly\ACI\Schedule\State();
+$State->update('first', 100);
+$lock = dirname($State->file) . '/state.json.lock';
+clearstatcache(true, $lock);
+$firstStat = @lstat($lock);
+$firstMode = is_array($firstStat) ? ((int) $firstStat['mode'] & 0777) : -1;
+$firstIno = is_array($firstStat) ? (int) $firstStat['ino'] : -1;
+
+// Force exposed 0644 lock so next update() rotates through .seal-<nonce> under default ACL
+chmod($lock, 0644);
+$State->update('second', 200);
+clearstatcache(true, $lock);
+$sealedStat = @lstat($lock);
+$sealedMode = is_array($sealedStat) ? ((int) $sealedStat['mode'] & 0777) : -1;
+$sealedIno = is_array($sealedStat) ? (int) $sealedStat['ino'] : -1;
+
+echo json_encode([
+   'firstMode' => $firstMode,
+   'sealedMode' => $sealedMode,
+   'rotated' => $firstIno > 0 && $sealedIno > 0 && $sealedIno !== $firstIno,
+]);
+PHP);
+                  $aclData = json_decode($aclOut, true);
+                  yield assert(
+                     assertion: $aclExit === 0
+                        && is_array($aclData)
+                        && ($aclData['firstMode'] ?? -1) === 0600
+                        && ($aclData['sealedMode'] ?? -1) === 0600
+                        && ($aclData['rotated'] ?? false) === true,
+                     description: "Schedule\\State seals both initial state.json.lock and rotated .seal-<nonce> to 0600 under real setfacl -d default ACL (out={$aclOut}, err={$aclErr})"
+                  );
+               }
+               else {
+                  yield (new Assertion(description: "Schedule\\State default POSIX ACL sealing skipped ({$aclSkipReason})"))->skip();
+               }
+
+               // Backup write failure throws RuntimeException while keeping $this->runs synced with persisted primary
+               $bakFailBase = "{$hardeningBase}/bak-fail";
+               $bakFailDir = "{$bakFailBase}/projects/BakFail/schedule";
+               mkdir("{$bakFailDir}/state.json.bak", 0700, true);
+               chmod("{$bakFailBase}/projects/BakFail", 0700);
+               [$bakExit, $bakOut, $bakErr] = $probe($bakFailBase, <<<'PHP'
+Bootgly\ABI\Context::bind('BakFail');
+$State = new Bootgly\ACI\Schedule\State();
+$threw = false;
+$message = '';
+try {
+   $State->update('persisted', 555);
+}
+catch (RuntimeException $Exception) {
+   $threw = true;
+   $message = $Exception->getMessage();
+}
+$Reloaded = new Bootgly\ACI\Schedule\State();
+echo json_encode([
+   'threw' => $threw,
+   'message' => $message,
+   'inMemory' => $State->fetch('persisted'),
+   'onDisk' => $Reloaded->fetch('persisted'),
+]);
+PHP);
+               $bakData = json_decode($bakOut, true);
+               yield assert(
+                  assertion: $bakExit === 0
+                     && is_array($bakData)
+                     && ($bakData['threw'] ?? false) === true
+                     && str_contains((string) ($bakData['message'] ?? ''), 'backup')
+                     && ($bakData['inMemory'] ?? 0) === 555
+                     && ($bakData['onDisk'] ?? 0) === 555,
+                  description: "Schedule\\State::update() throws RuntimeException when state.json.bak replacement fails while updating in-memory runs to match persisted primary (out={$bakOut}, err={$bakErr})"
+               );
+
+               // Context::$reason is surfaced by both Schedule\State and Schedule\Lock when Context::prepare() refuses unsafe ancestor
+               $reasonParent = "{$hardeningBase}/reason-gw";
+               mkdir($reasonParent, 0755, true);
+               chmod($reasonParent, 0775);
+               [$reasonExit, $reasonOut, $reasonErr] = $probe("{$reasonParent}/unused", <<<PHP
+Bootgly\\ABI\\Context::bind('ReasonApp', '{$reasonParent}/storage/');
+\$stateMsg = '';
+try {
+   new Bootgly\\ACI\\Schedule\\State();
+}
+catch (RuntimeException \$Exception) {
+   \$stateMsg = \$Exception->getMessage();
+}
+\$lockMsg = '';
+try {
+   new Bootgly\\ACI\\Schedule\\Lock('job');
+}
+catch (RuntimeException \$Exception) {
+   \$lockMsg = \$Exception->getMessage();
+}
+echo json_encode(['stateMsg' => \$stateMsg, 'lockMsg' => \$lockMsg]);
+PHP);
+               chmod($reasonParent, 0755);
+               $reasonData = json_decode($reasonOut, true);
+               yield assert(
+                  assertion: $reasonExit === 0
+                     && is_array($reasonData)
+                     && str_contains((string) ($reasonData['stateMsg'] ?? ''), 'chmod +t')
+                     && str_contains((string) ($reasonData['stateMsg'] ?? ''), '1775')
+                     && str_contains((string) ($reasonData['lockMsg'] ?? ''), 'chmod +t')
+                     && str_contains((string) ($reasonData['lockMsg'] ?? ''), '1775'),
+                  description: "Schedule\\State and Schedule\\Lock surface Context::\$reason (including chmod +t guidance) on Context::prepare() refusal (out={$reasonOut}, err={$reasonErr})"
                );
             }
             finally {

@@ -92,12 +92,19 @@ return new Test(
             description: 'release() rewrites the job into ready/ with private 0600 mode'
          );
 
-         // @ A queue whose root cannot hold directories refuses the write
+         // @ A queue whose root cannot hold directories fails loudly
          file_put_contents("{$directory}/blocked", '');
          $Blocked = new Queues(['path' => "{$directory}/blocked", 'clock' => new Clock(1_000_000_000)])->fetch('default');
+         $blockedMessage = '';
+         try {
+            $Blocked->enqueue(new Job(Recorder::class, ['n' => 3]));
+         }
+         catch (RuntimeException $Exception) {
+            $blockedMessage = $Exception->getMessage();
+         }
          yield assert(
-            assertion: $Blocked->enqueue(new Job(Recorder::class, ['n' => 3])) === false,
-            description: 'enqueue() answers false when ready/ cannot be created'
+            assertion: $blockedMessage === "Failed to create queue directory: {$directory}/blocked/default/ready",
+            description: "enqueue() throws RuntimeException when ready/ cannot be created, got: {$blockedMessage}"
          );
       }
       finally {

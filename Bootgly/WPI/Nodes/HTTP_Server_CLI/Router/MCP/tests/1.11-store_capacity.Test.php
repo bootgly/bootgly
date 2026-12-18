@@ -9,6 +9,7 @@
  */
 
 
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Resources\Cache;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertions;
@@ -56,8 +57,13 @@ $Transport = new MCP(
    TTL: 2
 );
 // ! The store's sweep stamp (the transport's own segment, derived from the store)
-$scope = defined('BOOTGLY_WORKING_DIR') ? (string) constant('BOOTGLY_WORKING_DIR') : '';
-$Stamps = new Cache(['driver' => 'shared', 'segment' => crc32("bootgly.mcp.sweeps\0{$scope}\0shared\0{$segment}\0mcp-spec-1.11:") & 0x7fffffff, 'size' => 65_536, 'prefix' => 'mcp:']);
+$scope = Context::identify();
+if ($scope === '') {
+   $scope = defined('BOOTGLY_WORKING_DIR') ? (string) constant('BOOTGLY_WORKING_DIR') : '';
+}
+$EUID = function_exists('posix_geteuid') === true ? (string) posix_geteuid() : '';
+$stampSegment = crc32("bootgly.mcp.sweeps\0{$scope}\0{$EUID}\0shared\0{$segment}\0mcp-spec-1.11:") & 0x7fffffff;
+$Stamps = new Cache(['driver' => 'shared', 'segment' => $stampSegment > 0 ? $stampSegment : 1, 'size' => 65_536, 'prefix' => Context::qualify('mcp:')]);
 $Probe = new class {
    /** @var array<string,mixed> */
    public array $answers = [];

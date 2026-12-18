@@ -19,6 +19,7 @@ use function array_key_exists;
 use function array_keys;
 use function array_unique;
 use function array_values;
+use function basename;
 use function chdir;
 use function chmod;
 use function clearstatcache;
@@ -37,6 +38,7 @@ use function is_bool;
 use function is_finite;
 use function is_int;
 use function is_numeric;
+use function is_resource;
 use function is_scalar;
 use function is_string;
 use function lstat;
@@ -339,10 +341,11 @@ class Config
    public static function locate (null|string $storage = null): string
    {
       $project = Context::$project;
+      $contextRoot = $project !== '' ? rtrim(Context::$root, '/') : '';
 
       // ! No identity to tell apart (no posix, e.g. Windows): today's paths
       if (function_exists('posix_geteuid') === false) {
-         if ($storage === null && defined('BOOTGLY_STORAGE_DIR') === false) {
+         if ($storage === null && $contextRoot === '' && defined('BOOTGLY_STORAGE_DIR') === false) {
             $temporaryBase = sys_get_temp_dir();
 
             return $project !== ''
@@ -358,14 +361,18 @@ class Config
       }
       $EUID = posix_geteuid();
 
-      // ? The booted storage root: located once per identity (and active project).
+      // ? The booted storage root: located once per identity (and active project/root).
       //   A location in the storage tree under directories only root or this user
       //   can change is handed out as is (a consumer that finds it gone calls
       //   forget()); under a sticky shared one (`/tmp/app/storage`) the entry just
       //   below it is watched by inode — removed, anyone could recreate the name;
       //   a private temporary one is proven again on every use, for the same reason
       $booted = $storage === null;
-      $memo = $project === '' ? $EUID : "{$EUID}\0{$project}";
+      $memo = match (true) {
+         $project === '' => $EUID,
+         $contextRoot !== '' => "{$EUID}\0{$project}\0{$contextRoot}",
+         default => "{$EUID}\0{$project}",
+      };
       if ($booted && isSet(self::$directories[$memo])) {
          [$located, $temporary, $guard] = self::$directories[$memo];
          $state = $guard === null ? null : @lstat($guard[0]);
@@ -389,7 +396,19 @@ class Config
       $candidates = [];
       $root = '';
       $reason = null;
-      if ($booted === false || defined('BOOTGLY_STORAGE_DIR')) {
+      if ($booted && $project !== '' && $contextRoot !== '') {
+         $root = $contextRoot;
+         $parent = dirname($root);
+         $parentSteady = self::steady($parent, $EUID, reason: $reason, links: false);
+         if ($parentSteady) {
+            $root = rtrim($parent, '/') . '/' . basename($root);
+            if (self::provision($root, $EUID, $reason)) {
+               $candidates[] = "{$root}/cache";
+               $candidates[] = "{$root}/cache-{$EUID}";
+            }
+         }
+      }
+      else if ($booted === false || defined('BOOTGLY_STORAGE_DIR')) {
          $root = rtrim($storage ?? BOOTGLY_STORAGE_DIR, '/');
          // ! The filesystem root itself, and relative to the working directory
          //   as realpath() would resolve it
@@ -427,9 +446,12 @@ class Config
       //   each other's. Resolved, since the system temporary directory is a link
       //   on some hosts (macOS); and `/tmp` itself after it (a root process that
       //   inherited a user's private TMPDIR through `sudo -E` cannot trust that one)
-      $hashInput = $root !== ''
-         ? $root
-         : ($project !== '' ? "unbooted\0{$project}" : 'unbooted');
+      $hashInput = match (true) {
+         $root !== '' && $booted && $project !== '' && $contextRoot !== '' => "{$root}\0{$project}",
+         $root !== '' => $root,
+         $project !== '' => "unbooted\0{$project}",
+         default => 'unbooted',
+      };
       $application = substr(hash('sha256', $hashInput), 0, 16);
       $temporaries = [];
       foreach ([sys_get_temp_dir(), '/tmp'] as $system) {
@@ -488,9 +510,92 @@ class Config
       if (function_exists('posix_geteuid')) {
          $EUID = posix_geteuid();
          $project = Context::$project;
-         $memo = $project === '' ? $EUID : "{$EUID}\0{$project}";
+         $contextRoot = $project !== '' ? rtrim(Context::$root, '/') : '';
+         $memo = match (true) {
+            $project === '' => $EUID,
+            $contextRoot !== '' => "{$EUID}\0{$project}\0{$contextRoot}",
+            default => "{$EUID}\0{$project}",
+         };
          unset(self::$directories[$memo]);
       }
+   }
+
+   /**
+    * Safely create or validate a project-local storage root (`0755` for root,
+    * `0700` for non-root, never a symlink or group/world-writable).
+    */
+   private static function provision (string $directory, int $EUID, null|string &$reason = null): bool
+   {
+      $rootState = @lstat('/');
+      $rootUID = is_array($rootState) ? (int) $rootState['uid'] : 0;
+      $state = @lstat($directory);
+      if ($state === false) {
+         $parent = dirname($directory);
+         $parentState = @lstat($parent);
+         $parentMode = is_array($parentState) ? (int) $parentState['mode'] : 0;
+         $parentOwner = is_array($parentState) ? (int) $parentState['uid'] : -1;
+         $parentTrustedOwner = in_array($parentOwner, [0, $rootUID, $EUID], true);
+         $ownParent = $parentOwner === $EUID && ($parentMode & 0022) === 0;
+         $stickyGroupParent = $parentTrustedOwner
+            && ($parentMode & 0020) !== 0
+            && ($parentMode & 01000) !== 0
+            && ($parentMode & 0002) === 0;
+         if (
+            is_array($parentState) === false
+            || ($parentMode & 0170000) !== 0040000
+            || ($ownParent === false && $stickyGroupParent === false)
+         ) {
+            $reason = "directory {$directory} does not exist and parent {$parent} is not writable exclusively by uid {$EUID}";
+
+            return false;
+         }
+
+         $dirMode = $EUID === 0 ? 0755 : 0700;
+         $dirMask = $EUID === 0 ? 0022 : 0077;
+         $mask = umask($dirMask);
+         try {
+            @mkdir($directory, $dirMode);
+         }
+         finally {
+            umask($mask);
+         }
+
+         clearstatcache(true, $directory);
+         $state = @lstat($directory);
+      }
+
+      if (is_array($state) === false) {
+         $reason = "directory {$directory} could not be created or inspected";
+
+         return false;
+      }
+      $type = (int) $state['mode'] & 0170000;
+      if ($type !== 0040000) {
+         $kind = $type === 0120000 ? 'symbolic link' : 'non-directory';
+         $reason = "directory {$directory} is a {$kind}";
+
+         return false;
+      }
+      if (in_array((int) $state['uid'], [0, $rootUID, $EUID], true) === false) {
+         $reason = "directory {$directory} is owned by uid {$state['uid']} (expected root or uid {$EUID})";
+
+         return false;
+      }
+      if (((int) $state['mode'] & 0022) !== 0) {
+         $mode = (int) $state['mode'];
+         $octal = decoct($mode & 07777);
+         $remedy = match (true) {
+            ($mode & 0020) !== 0 && ($mode & 0002) !== 0 => "chmod go-w {$directory}",
+            ($mode & 0002) !== 0 => "chmod o-w {$directory}",
+            default => "chmod g-w {$directory}",
+         };
+         $reason = "directory {$directory} is group/world-writable (0{$octal}); run `{$remedy}`";
+
+         return false;
+      }
+
+      // :
+      return true;
    }
 
    /**
@@ -607,8 +712,7 @@ class Config
             return false;
          }
          if (((int) $state['mode'] & 0022) !== 0 && ((int) $state['mode'] & 01000) === 0) {
-            $mode = decoct((int) $state['mode'] & 07777);
-            $reason = "ancestor {$directory} is group/world-writable without the sticky bit (0{$mode})";
+            $reason = self::describe($directory, (int) $state['mode']);
 
             return false;
          }
@@ -616,6 +720,24 @@ class Config
 
       // :
       return true;
+   }
+
+   /**
+    * Format an actionable ancestor permission refusal reason, recommending
+    * `chmod +t <dir>` (`1775`) alongside `chmod g-w <dir>` for non-sticky
+    * group-writable directories and `chmod o-w <dir>` for world-writable ones.
+    */
+   private static function describe (string $path, int $mode): string
+   {
+      $octal = decoct($mode & 07777);
+      $group = ($mode & 0020) !== 0;
+      $world = ($mode & 0002) !== 0;
+
+      return match (true) {
+         $group && $world => "ancestor {$path} is group/world-writable without the sticky bit (0{$octal}); run `chmod +t {$path}` (1775) or `chmod g-w {$path}` and `chmod o-w {$path}`",
+         $world => "ancestor {$path} is world-writable without the sticky bit (0{$octal}); run `chmod o-w {$path}`",
+         default => "ancestor {$path} is group/world-writable without the sticky bit (0{$octal}); run `chmod +t {$path}` (1775) or `chmod g-w {$path}`",
+      };
    }
 
    /**
@@ -633,7 +755,7 @@ class Config
       $message = "Bootgly: Cache\\Config::locate() fell back to temporary directory `{$located}` "
          . "because storage root `{$root}` cannot be trusted ({$reason}).";
 
-      if (defined('STDERR') === true) {
+      if (defined('STDERR') === true && is_resource(STDERR) === true) {
          @fwrite(STDERR, $message . PHP_EOL);
       }
       else {
@@ -685,8 +807,10 @@ class Config
     * @param string $path
     * @param int $EUID
     * @param int $hops How deep in link targets this walk is (refused past 40 nested links).
+    * @param null|string $reason Optional refusal diagnostic populated on failure.
+    * @param bool $links Whether symbolic links are followed and validated instead of refused.
     */
-   private static function steady (string $path, int $EUID, int $hops = 0, null|string &$reason = null): bool
+   private static function steady (string $path, int $EUID, int $hops = 0, null|string &$reason = null, bool $links = true): bool
    {
       // ?
       if ($hops > 40) {
@@ -717,13 +841,17 @@ class Config
             return false;
          }
          if ($type === 0040000 && ((int) $state['mode'] & 0022) !== 0 && ((int) $state['mode'] & 01000) === 0) {
-            $mode = decoct((int) $state['mode'] & 07777);
-            $reason = "ancestor {$component} is group/world-writable without the sticky bit (0{$mode})";
+            $reason = self::describe($component, (int) $state['mode']);
 
             return false;
          }
-         // ? A link: where it leads is held to the same rule
+         // ? A link: where it leads is held to the same rule (unless refused by caller)
          if ($type === 0120000) {
+            if ($links === false) {
+               $reason = "ancestor {$component} is a symbolic link";
+
+               return false;
+            }
             $target = readlink($component);
             if ($target === false) {
                $reason = "symbolic link {$component} cannot be read";

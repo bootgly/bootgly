@@ -12,6 +12,7 @@
 use Bootgly\ABI\Context;
 use Bootgly\ACI\Logs\Handlers\File as FileHandler;
 use Bootgly\ACI\Logs\Logger;
+use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\API\Endpoints\Server\Modes;
@@ -1518,6 +1519,8 @@ return new Test(
          $otherAcmePID = 0;
          $zombiePID = 0;
          $BetaState = null;
+         $GlobalBetaState = null;
+         $GlobalAlphaState = null;
 
          try {
             [$plainPID, $plainSock] = $spawnHelper('unrelated-worker-process');
@@ -1583,20 +1586,27 @@ return new Test(
             mkdir($betaPids, 0755, true);
             chmod("{$storage}/projects/Beta", 0700);
             $forgedJson = "{$betaPids}/Beta.8443.json";
-            $leasePayload = static fn (int $helper, string $spool, null|int $owner = null): string => (string) json_encode([
-               'master' => $owner ?? $master,
-               'workers' => [],
-               'started' => time(),
-               'type' => 'WPI',
-               'host' => '127.0.0.1',
-               'port' => 8443,
-               'AutoTLS' => [
-                  'validation' => 5002,
-                  'challenges' => $spool,
-                  'ready' => true,
-                  'helper' => $helper,
-               ],
-            ]);
+            $leasePayload = static function (int $helper, string $spool, null|int $owner = null, null|string $project = null) use ($master): string {
+               $payload = [
+                  'master' => $owner ?? $master,
+                  'workers' => [],
+                  'started' => time(),
+                  'type' => 'WPI',
+                  'host' => '127.0.0.1',
+                  'port' => 8443,
+                  'AutoTLS' => [
+                     'validation' => 5002,
+                     'challenges' => $spool,
+                     'ready' => true,
+                     'helper' => $helper,
+                  ],
+               ];
+               if ($project !== null) {
+                  $payload['project'] = $project;
+               }
+
+               return (string) json_encode($payload);
+            };
             file_put_contents($forgedJson, $leasePayload($acmePID, $sharedSpool));
             $noLockAccepted = (bool) $delegateMethod->invoke($Server, $AutoTLSShared);
 
@@ -1641,6 +1651,33 @@ return new Test(
             $validator = (int) $validatorProp->getValue($Server);
             $helperReady = (bool) $helperReadyProp->getValue($Server);
 
+            // Global storage/pids/ delegate() isolation under isolated AutoTLS spool
+            $BetaState->clean();
+            $BetaState = null;
+            if (is_dir("{$storage}/pids") === false) {
+               mkdir("{$storage}/pids", 0700, true);
+            }
+            $GlobalBetaState = new State('Beta', '8443', project: '');
+            $globalBetaLocked = $GlobalBetaState->lock(LOCK_EX | LOCK_NB);
+            $GlobalBetaState->save(json_decode($leasePayload($acmePID, $AutoTLSIsolated->challenges, project: 'Beta'), true));
+            $globalBetaAccepted = (bool) $delegateMethod->invoke($Server, $AutoTLSIsolated);
+            $GlobalBetaState->clean();
+            $GlobalBetaState = null;
+
+            $GlobalAlphaState = new State('Alpha', '8443', project: '');
+            $globalAlphaLocked = $GlobalAlphaState->lock(LOCK_EX | LOCK_NB);
+            // Forged/prefix-colliding Alpha.8443 whose decoded 'project' is 'Beta' -> rejected
+            $GlobalAlphaState->save(json_decode($leasePayload($acmePID, $AutoTLSIsolated->challenges, project: 'Beta'), true));
+            $globalWrongProjectAccepted = (bool) $delegateMethod->invoke($Server, $AutoTLSIsolated);
+            // Missing 'project' -> rejected
+            $GlobalAlphaState->save(json_decode($leasePayload($acmePID, $AutoTLSIsolated->challenges), true));
+            $globalMissingProjectAccepted = (bool) $delegateMethod->invoke($Server, $AutoTLSIsolated);
+            // Matching 'project' => 'Alpha' -> accepted
+            $GlobalAlphaState->save(json_decode($leasePayload($acmePID, $AutoTLSIsolated->challenges, project: 'Alpha'), true));
+            $globalMatchAccepted = (bool) $delegateMethod->invoke($Server, $AutoTLSIsolated);
+            $globalValidatorMatches = (int) $validatorProp->getValue($Server) === $master;
+            $globalHelperReady = (bool) $helperReadyProp->getValue($Server);
+
             echo json_encode([
                'projectsMode' => is_array($projectsStat) ? ((int) $projectsStat['mode'] & 07777) : -1,
                'obsExists' => is_array($obsStat) && (((int) $obsStat['mode'] & 0777) === 0700),
@@ -1657,10 +1694,20 @@ return new Test(
                'validSharedAccepted' => $validSharedAccepted,
                'validatorMatches' => $validator === $master,
                'helperReady' => $helperReady,
+               'globalBetaLocked' => $globalBetaLocked,
+               'globalBetaAccepted' => $globalBetaAccepted,
+               'globalAlphaLocked' => $globalAlphaLocked,
+               'globalWrongProjectAccepted' => $globalWrongProjectAccepted,
+               'globalMissingProjectAccepted' => $globalMissingProjectAccepted,
+               'globalMatchAccepted' => $globalMatchAccepted,
+               'globalValidatorMatches' => $globalValidatorMatches,
+               'globalHelperReady' => $globalHelperReady,
             ]);
          }
          finally {
             $BetaState?->clean();
+            $GlobalBetaState?->clean();
+            $GlobalAlphaState?->clean();
             $stopHelper($plainPID, $plainSock);
             $stopHelper($acmePID, $acmeSock);
             $stopHelper($otherMasterPID, $otherMasterSock);
@@ -1689,8 +1736,16 @@ return new Test(
                && ($srvData['isolatedCrossAccepted'] ?? true) === false
                && ($srvData['validSharedAccepted'] ?? false) === true
                && ($srvData['validatorMatches'] ?? false) === true
-               && ($srvData['helperReady'] ?? false) === true,
-            description: "census() isolates mounted observability dirs (0700) and delegate() rejects forged/unheld/wrong-cmdline/non-holder-master/non-child-helper/zombie-helper/cross-project-isolated leases while accepting authentic shared-spool leases ({$srvRaw})"
+               && ($srvData['helperReady'] ?? false) === true
+               && ($srvData['globalBetaLocked'] ?? false) === true
+               && ($srvData['globalBetaAccepted'] ?? true) === false
+               && ($srvData['globalAlphaLocked'] ?? false) === true
+               && ($srvData['globalWrongProjectAccepted'] ?? true) === false
+               && ($srvData['globalMissingProjectAccepted'] ?? true) === false
+               && ($srvData['globalMatchAccepted'] ?? false) === true
+               && ($srvData['globalValidatorMatches'] ?? false) === true
+               && ($srvData['globalHelperReady'] ?? false) === true,
+            description: "census() isolates mounted observability dirs (0700) and delegate() rejects forged/unheld/wrong-cmdline/non-holder-master/non-child-helper/zombie-helper/cross-project-isolated and global storage/pids/ cross-project or missing-project leases while accepting authentic shared-spool and matching global-project leases ({$srvRaw})"
          );
 
          // @ 4c. Negative case: HTTP_Server_CLI::census() fails closed on symlinked
@@ -6689,6 +6744,1036 @@ return new Test(
                assertion: $driftAllOk,
                description: 'HTTP_Server_CLI::own() shares Context::anchor() across chdir() drift (primed by Context::prepare() or HTTP_Server_CLI::__construct()), enforces anchored storage/project caps, and does not rewrite post-drift relative paths inside $outside onto kit storage (' . json_encode($driftRaws) . ')'
             );
+         }
+
+         // # 5. Demotable with Context::$root, chmod +t guidance, and real setfacl -d check for Downloads::open()
+         $localProj = "{$base}/local-proj";
+         $localStorage = "{$localProj}/storage";
+         mkdir($localStorage, 0755, true);
+         $localCode = <<<PHP
+         use Bootgly\ABI\Context;
+         use Bootgly\ACI\Logs\Data\Display;
+         use Bootgly\ACI\Logs\Data\Record;
+         use Bootgly\ACI\Logs\Handler;
+         use Bootgly\ACI\Logs\Logger;
+         use Bootgly\API\Endpoints\Server\Modes;
+         use Bootgly\WPI\Interfaces\TCP_Server_CLI;
+         use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+         use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs;
+
+         Display::show(Display::NONE);
+         \$messages = [];
+         Logger::\$Tap = new class (\$messages) extends Handler {
+            /** @var array<int,string> */
+            public array \$messages;
+            /** @param array<int,string> \$messages */
+            public function __construct (array &\$messages)
+            {
+               parent::__construct();
+               \$this->messages = &\$messages;
+            }
+            protected function write (string \$formatted, Record \$Record): bool
+            {
+               \$this->messages[] = \$Record->message;
+
+               return true;
+            }
+         };
+
+         Context::bind('LocalApp', '{$localStorage}/');
+         \$Server = new HTTP_Server_CLI(Modes::Daemon);
+         (function (): void {
+            \$this->store();
+         })->call(\$Server);
+         \$fallback = Logger::\$Sinks?->Handlers[0] ?? null;
+         \$qualify = (fn (string \$name): string => \$this->qualify(\$name))->bindTo(\$Server, TCP_Server_CLI::class);
+         \$decide = (fn (string \$name, int \$mode, int \$uid, int \$gid): null|string => \$this->decide(\$name, \$mode, \$uid, \$gid))
+            ->bindTo(\$Server, TCP_Server_CLI::class);
+         \$inspect = (fn (string \$path, int \$uid, bool \$links = false): null|array => \$this->inspect(\$path, \$uid, \$links))
+            ->bindTo(\$Server, TCP_Server_CLI::class);
+
+         // Group-writable non-sticky ancestor guidance (0775) vs world-writable (0757)
+         \$gwDir = '{$base}/demo-gw';
+         \$wwDir = '{$base}/demo-ww';
+         @mkdir(\$gwDir . '/leaf', 0755, true);
+         @mkdir(\$wwDir . '/leaf', 0755, true);
+         chmod(\$gwDir, 0775);
+         chmod(\$wwDir, 0757);
+         \$gwInspect = \$inspect(\$gwDir . '/leaf', posix_geteuid());
+         \$wwInspect = \$inspect(\$wwDir . '/leaf', posix_geteuid());
+         \$decideMissing = \$decide('missing/sub', 0700, 99999, 99999);
+         chmod(\$gwDir, 0755);
+         chmod(\$wwDir, 0755);
+
+         echo json_encode([
+            'fallbackPath' => \$fallback?->path ?? null,
+            'qualified' => \$qualify('sessions'),
+            'gwInspect' => \$gwInspect,
+            'wwInspect' => \$wwInspect,
+            'decideMissing' => \$decideMissing,
+         ]);
+         PHP;
+         [$localData, $localRaw] = $spawn("{$base}/unused-kit-storage", $localCode);
+
+         // Real provision() warning text check for chmod +t on non-sticky 0775 ancestor
+         // and fresh mounted project Demotable::provision() creating missing storage/
+         $gwProvWarning = '';
+         $gwProvRefusal = null;
+         $gwProvChecked = false;
+         $freshProvData = null;
+         $freshProvRaw = '';
+         $kitGwWarn = '';
+         $kitGwRefusal = null;
+         if (trim((string) shell_exec('unshare --user --map-root-user true >/dev/null 2>&1 && echo yes')) === 'yes') {
+            $gwProvChecked = true;
+            $gwProj = "{$base}/gw-prov-proj";
+            $gwStorage = "{$gwProj}/storage";
+            mkdir("{$gwStorage}/sessions", 0700, true);
+            chmod($gwProj, 0775);
+            $freshProj = "{$base}/fresh-local-proj";
+            $freshStorage = "{$freshProj}/storage";
+            mkdir($freshProj, 0755, true);
+            $gwFreshProj = "{$base}/gw-fresh-local-proj";
+            $gwFreshStorage = "{$gwFreshProj}/storage";
+            mkdir($gwFreshProj, 0755, true);
+            chmod($gwFreshProj, 0775);
+            $symFreshParent = "{$base}/sym-fresh-local";
+            $symFreshStorage = "{$symFreshParent}/storage";
+            mkdir($symFreshParent, 0755, true);
+            symlink("{$base}/dangling-nonexistent-target", $symFreshStorage);
+            $symLiveParent = "{$base}/sym-live-local";
+            $symLiveTarget = "{$base}/sym-live-target";
+            $symLiveStorage = "{$symLiveParent}/storage";
+            mkdir($symLiveParent, 0755, true);
+            mkdir($symLiveTarget, 0755, true);
+            chmod($symLiveTarget, 0755);
+            symlink($symLiveTarget, $symLiveStorage);
+            $openLocalProj = "{$base}/open-local-proj";
+            $openLocalStorage = "{$openLocalProj}/storage";
+            mkdir($openLocalStorage, 0755, true);
+            chmod($openLocalProj, 0755);
+            chmod($openLocalStorage, 0775);
+
+            $kitGwParent = "{$base}/kit-gw-parent";
+            $kitGwStorage = "{$kitGwParent}/storage";
+            mkdir("{$kitGwStorage}/sessions", 0700, true);
+            chmod($kitGwParent, 0775);
+
+            $gwProvCode = <<<PHP
+            use Bootgly\ABI\Context;
+            use Bootgly\ACI\Logs\Data\Display;
+            use Bootgly\ACI\Logs\Data\Record;
+            use Bootgly\ACI\Logs\Handler;
+            use Bootgly\ACI\Logs\Logger;
+            use Bootgly\API\Endpoints\Server\Modes;
+            use Bootgly\WPI\Interfaces\TCP_Server_CLI;
+            use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+            use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs;
+
+            Display::show(Display::NONE);
+            \$messages = [];
+            Logger::\$Tap = new class (\$messages) extends Handler {
+               /** @var array<int,string> */
+               public array \$messages;
+               /** @param array<int,string> \$messages */
+               public function __construct (array &\$messages)
+               {
+                  parent::__construct();
+                  \$this->messages = &\$messages;
+               }
+               protected function write (string \$formatted, Record \$Record): bool
+               {
+                  \$this->messages[] = \$Record->message;
+
+                  return true;
+               }
+            };
+
+            // Existing local storage/ under 0775 parent refused with chmod +t / 1775 / chmod g-w
+            Context::bind('LocalGw', '{$gwStorage}/');
+            \$Server = new HTTP_Server_CLI(Modes::Test);
+            \$Server->configure(new Configs(host: '127.0.0.1', port: 65109, workers: 1, user: 'root'));
+            \$provision = (fn (array \$dirs, bool \$strict = true): null|string => \$this->provision(\$dirs, \$strict))
+               ->bindTo(\$Server, TCP_Server_CLI::class);
+            \$refusal = \$provision(['sessions' => 0o700], true);
+
+            // Fresh missing local storage/ created safely (0755 root) with sessions (0700)
+            Context::bind('FreshLocal', '{$freshStorage}/');
+            \$freshRefusal = \$provision(['sessions' => 0o700], true);
+            \$freshStat = @lstat('{$freshStorage}');
+            \$freshSessionsStat = @lstat('{$freshStorage}/sessions');
+
+            // Fresh missing local storage/ under 0775 parent refused with Context::\$reason
+            Context::bind('GwFreshLocal', '{$gwFreshStorage}/');
+            \$gwFreshRefusal = \$provision(['sessions' => 0o700], true);
+
+            // Dangling symlink local storage/ refused with Context::\$reason
+            Context::bind('SymFreshLocal', '{$symFreshStorage}/');
+            \$symFreshRefusal = \$provision(['sessions' => 0o700], true);
+
+            echo json_encode([
+               'refusal' => \$refusal,
+               'messages' => \$messages,
+               'freshRefusal' => \$freshRefusal,
+               'freshMode' => is_array(\$freshStat) ? ((int) \$freshStat['mode'] & 0o7777) : -1,
+               'freshSessionsMode' => is_array(\$freshSessionsStat) ? ((int) \$freshSessionsStat['mode'] & 0o7777) : -1,
+               'gwFreshRefusal' => \$gwFreshRefusal,
+               'gwFreshExists' => is_dir('{$gwFreshStorage}'),
+               'symFreshRefusal' => \$symFreshRefusal,
+            ]);
+            PHP;
+            [$gwProvData, $freshProvRaw] = $spawn("{$base}/unused-kit-storage", $gwProvCode, asRoot: true);
+
+            // Kit-level ($local === false) non-sticky 0775 ancestor still emits chmod +t warning without refusal
+            $kitGwCode = <<<'PHP'
+            use Bootgly\ABI\Context;
+            use Bootgly\ACI\Logs\Data\Display;
+            use Bootgly\ACI\Logs\Data\Record;
+            use Bootgly\ACI\Logs\Handler;
+            use Bootgly\ACI\Logs\Logger;
+            use Bootgly\API\Endpoints\Server\Modes;
+            use Bootgly\WPI\Interfaces\TCP_Server_CLI;
+            use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+            use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs;
+
+            Display::show(Display::NONE);
+            $messages = [];
+            Logger::$Tap = new class ($messages) extends Handler {
+               /** @var array<int,string> */
+               public array $messages;
+               /** @param array<int,string> $messages */
+               public function __construct (array &$messages)
+               {
+                  parent::__construct();
+                  $this->messages = &$messages;
+               }
+               protected function write (string $formatted, Record $Record): bool
+               {
+                  $this->messages[] = $Record->message;
+
+                  return true;
+               }
+            };
+
+            Context::reset();
+            $Server = new HTTP_Server_CLI(Modes::Test);
+            $Server->configure(new Configs(host: '127.0.0.1', port: 65110, workers: 1, user: 'root'));
+            $provision = (fn (array $dirs, bool $strict = true): null|string => $this->provision($dirs, $strict))
+               ->bindTo($Server, TCP_Server_CLI::class);
+            $refusal = $provision(['sessions' => 0o700], true);
+
+            echo json_encode([
+               'refusal' => $refusal,
+               'messages' => $messages,
+            ]);
+            PHP;
+            [$kitGwData] = $spawn($kitGwStorage, $kitGwCode, asRoot: true);
+            $kitGwRefusal = is_array($kitGwData) && array_key_exists('refusal', $kitGwData) ? $kitGwData['refusal'] : 'missing';
+            $kitGwWarn = is_array($kitGwData) && is_array($kitGwData['messages'] ?? null)
+               ? implode("\n", $kitGwData['messages'])
+               : '';
+
+            chmod($gwProj, 0755);
+            chmod($gwFreshProj, 0755);
+            chmod($openLocalStorage, 0755);
+            chmod($kitGwParent, 0755);
+            $freshProvData = $gwProvData;
+            $gwProvRefusal = is_array($gwProvData) ? ($gwProvData['refusal'] ?? null) : null;
+            $gwProvWarning = is_array($gwProvData) && is_array($gwProvData['messages'] ?? null)
+               ? implode("\n", $gwProvData['messages'])
+               : '';
+         }
+
+         yield assert(
+            assertion: is_array($localData)
+               && ($localData['fallbackPath'] ?? null) === "{$localStorage}/logs/{channel}.log"
+               && ($localData['qualified'] ?? null) === 'sessions'
+               && ($localData['gwInspect'] ?? null) === ["{$base}/demo-gw", 'group']
+               && ($localData['wwInspect'] ?? null) === ["{$base}/demo-ww", 'world']
+               && is_string($localData['decideMissing'] ?? null)
+               && (
+                  (
+                     posix_geteuid() !== 0
+                     && str_starts_with($localData['decideMissing'], "{$localStorage}/missing/sub could not be created safely (")
+                     && str_contains($localData['decideMissing'], 'is owned by uid ')
+                  )
+                  || (
+                     posix_geteuid() === 0
+                     && str_starts_with($localData['decideMissing'], "{$localStorage}/missing/sub was not handed to ")
+                     && str_ends_with($localData['decideMissing'], 'could not be entered as decided.')
+                  )
+               ),
+            description: "Demotable resolves Context::\$root without projects/<slug>/ prefix, reports decideMissing refusal, and distinguishes group-writable (chmod +t / 1775 / g-w) vs world-writable ancestors ({$localRaw})"
+         );
+
+         if ($gwProvChecked === true) {
+            yield assert(
+               assertion: is_array($freshProvData)
+                  && is_string($gwProvRefusal)
+                  && str_contains($gwProvRefusal, "{$gwStorage}/sessions")
+                  && str_contains($gwProvRefusal, 'chmod +t')
+                  && str_contains($gwProvRefusal, '1775')
+                  && str_contains($gwProvRefusal, 'chmod g-w')
+                  && $kitGwRefusal === null
+                  && str_contains($kitGwWarn, 'storage/sessions')
+                  && str_contains($kitGwWarn, 'chmod +t')
+                  && str_contains($kitGwWarn, '1775')
+                  && str_contains($kitGwWarn, 'chmod g-w')
+                  && array_key_exists('freshRefusal', $freshProvData)
+                  && $freshProvData['freshRefusal'] === null
+                  && ($freshProvData['freshMode'] ?? -1) === 0o755
+                  && ($freshProvData['freshSessionsMode'] ?? -1) === 0o700
+                  && is_string($freshProvData['gwFreshRefusal'] ?? null)
+                  && str_contains($freshProvData['gwFreshRefusal'], "{$gwFreshStorage}/sessions")
+                  && str_contains($freshProvData['gwFreshRefusal'], 'group-writable')
+                  && str_contains($freshProvData['gwFreshRefusal'], 'chmod +t')
+                  && ($freshProvData['gwFreshExists'] ?? true) === false
+                  && is_string($freshProvData['symFreshRefusal'] ?? null)
+                  && str_contains($freshProvData['symFreshRefusal'], 'symbolic link'),
+               description: "Demotable::provision() refuses non-sticky 0775 ancestor under Context::\$root, keeps chmod +t warning on kit-level 0775 ancestor, creates missing fresh local storage/ (0755) + sessions (0700), and refuses unsafe/symlinked missing local storage/ ({$freshProvRaw}; warn={$gwProvWarning}; kitWarn={$kitGwWarn})"
+            );
+         }
+         else {
+            yield (new Assertion(
+               description: 'Demotable::provision() Context::$root root leg: unshare --user --map-root-user unavailable'
+            ))->skip();
+         }
+
+         if ($ownRootFlags !== null) {
+            $localOwnAsRoot = $ownRootFlags !== '';
+            $symLiveParent = "{$base}/sym-live-local";
+            $symLiveTarget = "{$base}/sym-live-target";
+            $symLiveStorage = "{$symLiveParent}/storage";
+            if (is_dir($symLiveParent) === false) {
+               mkdir($symLiveParent, 0755, true);
+               mkdir($symLiveTarget, 0755, true);
+               chmod($symLiveTarget, 0755);
+               symlink($symLiveTarget, $symLiveStorage);
+            }
+            $openLocalProj = "{$base}/open-local-proj";
+            $openLocalStorage = "{$openLocalProj}/storage";
+            if (is_dir($openLocalStorage) === false) {
+               mkdir($openLocalStorage, 0755, true);
+               chmod($openLocalProj, 0755);
+            }
+            chmod($openLocalStorage, 0775);
+
+            $rtParent = "{$base}/rt-local-proj";
+            $rtRoot = "{$rtParent}/storage";
+            $rtOutside = "{$base}/rt-local-outside";
+            $pinParent = "{$base}/pin-local-proj";
+            $pinRoot = "{$pinParent}/storage";
+            $otherOwnerParent = "{$base}/other-owner-proj";
+            $otherOwnerRoot = "{$otherOwnerParent}/storage";
+            mkdir("{$rtRoot}/sessions", 0700, true);
+            mkdir("{$rtRoot}/foreign-leaf", 0755, true);
+            mkdir("{$rtRoot}/nested-ok/leaf", 0700, true);
+            mkdir("{$rtRoot}/nested-foreign/leaf", 0700, true);
+            file_put_contents("{$rtRoot}/file-leaf", 'x');
+            file_put_contents("{$rtRoot}/file-owned", 'x');
+            mkdir($rtOutside, 0700, true);
+            symlink($rtOutside, "{$rtRoot}/sym-leaf");
+            symlink($rtOutside, "{$rtRoot}/sym-owned");
+            symlink($rtOutside, "{$rtRoot}/sym-root");
+            mkdir($pinRoot, 0755, true);
+            mkdir($otherOwnerRoot, 0755, true);
+            chmod($rtParent, 0755);
+            chmod($pinParent, 0755);
+            chmod($otherOwnerParent, 0755);
+
+            $localOwnerCode = <<<PHP
+            use Bootgly\ABI\Context;
+            use Bootgly\ACI\Logs\Data\Display;
+            use Bootgly\API\Endpoints\Server\Modes;
+            use Bootgly\WPI\Interfaces\TCP_Server_CLI;
+            use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+            use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs;
+
+            Display::show(Display::NONE);
+            \$runtimeInfo = posix_getpwnam('daemon') ?: posix_getpwnam('bin');
+            \$runtimeUser = is_array(\$runtimeInfo) ? (string) \$runtimeInfo['name'] : 'daemon';
+            \$runtimeUID = is_array(\$runtimeInfo) ? (int) \$runtimeInfo['uid'] : 2;
+            \$runtimeGID = is_array(\$runtimeInfo) ? (int) \$runtimeInfo['gid'] : 2;
+            \$otherUID = \$runtimeUID === 1 ? 2 : 1;
+
+            \$restore = static function (string \$path) use (&\$restore): void {
+               if (is_link(\$path)) {
+                  @lchown(\$path, 0);
+                  @lchgrp(\$path, 0);
+                  return;
+               }
+               if (is_dir(\$path)) {
+                  @lchown(\$path, 0);
+                  @lchgrp(\$path, 0);
+                  @chmod(\$path, 0755);
+                  foreach (array_diff((array) @scandir(\$path), ['.', '..']) as \$entry) {
+                     \$restore("{\$path}/{\$entry}");
+                  }
+                  return;
+               }
+               if (file_exists(\$path)) {
+                  @lchown(\$path, 0);
+                  @lchgrp(\$path, 0);
+               }
+            };
+
+            \$prevCwd = getcwd();
+            try {
+               \$NonRootServer = new HTTP_Server_CLI(Modes::Test);
+               \$NonRootServer->configure(new Configs(host: '127.0.0.1', port: 65111, workers: 1, user: \$runtimeUser));
+               \$nonRootProvision = (fn (array \$dirs, bool \$strict = true): null|string => \$this->provision(\$dirs, \$strict))
+                  ->bindTo(\$NonRootServer, TCP_Server_CLI::class);
+               \$decide = (fn (string \$name, int \$mode, int \$uid, int \$gid, null|array \$pinned = null): null|string => \$this->decide(\$name, \$mode, \$uid, \$gid, \$pinned))
+                  ->bindTo(\$NonRootServer, TCP_Server_CLI::class);
+               \$reach = (fn (array \$parents, string \$leaf, int \$uid, int \$gid, null|array \$pinned = null): true|null|string => \$this->reach(\$parents, \$leaf, \$uid, \$gid, \$pinned))
+                  ->bindTo(\$NonRootServer, TCP_Server_CLI::class);
+               \$confirm = (fn (string \$base, int \$uid): array => \$this->confirm(\$base, \$uid))
+                  ->bindTo(\$NonRootServer, TCP_Server_CLI::class);
+
+               // Existing symlink local storage/ pointing to a real dir refused without creating subdirs or chowning target
+               Context::bind('SymLiveLocal', '{$symLiveStorage}/');
+               \$symLiveRefusal = \$nonRootProvision(['sessions' => 0o700], true);
+               clearstatcache(true);
+               \$symLiveTargetStat = @lstat('{$symLiveTarget}');
+               \$symLiveEntries = @scandir('{$symLiveTarget}');
+
+               // Existing 0775 local storage/ refused without creating subdirs or chowning target
+               Context::bind('OpenLocal', '{$openLocalStorage}/');
+               \$openLocalRefusal = \$nonRootProvision(['sessions' => 0o700], true);
+               clearstatcache(true);
+               \$openLocalStat = @lstat('{$openLocalStorage}');
+               \$openLocalEntries = @scandir('{$openLocalStorage}');
+
+               // Runtime-owned local storage root in decide() and reach()
+               chown('{$rtRoot}', \$runtimeUID);
+               chgrp('{$rtRoot}', \$runtimeGID);
+               chmod('{$rtRoot}', 0755);
+               chown('{$rtRoot}/sessions', \$runtimeUID);
+               chgrp('{$rtRoot}/sessions', \$runtimeGID);
+               chown('{$rtRoot}/nested-ok', \$runtimeUID);
+               chgrp('{$rtRoot}/nested-ok', \$runtimeGID);
+               chown('{$rtRoot}/nested-ok/leaf', \$runtimeUID);
+               chgrp('{$rtRoot}/nested-ok/leaf', \$runtimeGID);
+               lchown('{$rtRoot}/sym-owned', \$runtimeUID);
+               lchgrp('{$rtRoot}/sym-owned', \$runtimeGID);
+               chown('{$rtRoot}/file-owned', \$runtimeUID);
+               chgrp('{$rtRoot}/file-owned', \$runtimeGID);
+
+               clearstatcache(true);
+               \$rtStat = @lstat('{$rtRoot}');
+               \$rtPinned = is_array(\$rtStat)
+                  ? ['dev' => (int) \$rtStat['dev'], 'ino' => (int) \$rtStat['ino'], 'uid' => (int) \$rtStat['uid']]
+                  : null;
+               Context::bind('RtLocal', '{$rtRoot}/');
+               \$rtSessions = \$decide('sessions', 0o700, \$runtimeUID, \$runtimeGID, \$rtPinned);
+               \$rtMissing = \$decide('missing-leaf', 0o700, \$runtimeUID, \$runtimeGID, \$rtPinned);
+               \$rtMissingUnpinned = \$decide('missing-leaf', 0o700, \$runtimeUID, \$runtimeGID);
+               clearstatcache(true, '{$rtRoot}/missing-leaf');
+               \$rtMissingUnpinnedExists = @lstat('{$rtRoot}/missing-leaf') !== false;
+               \$rtNestedMissUnpinned = \$decide('nested-miss/leaf', 0o700, \$runtimeUID, \$runtimeGID);
+               clearstatcache(true, '{$rtRoot}/nested-miss');
+               \$rtNestedMissUnpinnedExists = @lstat('{$rtRoot}/nested-miss') !== false;
+               \$rtSymlink = \$decide('sym-leaf', 0o700, \$runtimeUID, \$runtimeGID, \$rtPinned);
+               \$rtOutsideEntries = array_values(array_diff((array) @scandir('{$rtOutside}'), ['.', '..']));
+               \$rtFile = \$decide('file-leaf', 0o700, \$runtimeUID, \$runtimeGID, \$rtPinned);
+               \$rtForeign = \$decide('foreign-leaf', 0o700, \$runtimeUID, \$runtimeGID, \$rtPinned);
+               clearstatcache(true, '{$rtRoot}/foreign-leaf');
+               \$rtForeignStat = @lstat('{$rtRoot}/foreign-leaf');
+               \$rtNestedOk = \$reach(['nested-ok'], 'leaf', \$runtimeUID, \$runtimeGID, \$rtPinned);
+               \$rtNestedMiss = \$reach(['nested-miss'], 'leaf', \$runtimeUID, \$runtimeGID, \$rtPinned);
+               \$rtNestedForeign = \$reach(['nested-foreign'], 'leaf', \$runtimeUID, \$runtimeGID, \$rtPinned);
+               \$rtReachSymOwned = \$reach(['sym-owned'], 'leaf', \$runtimeUID, \$runtimeGID, \$rtPinned);
+               \$rtReachFileOwned = \$reach(['file-owned'], 'leaf', \$runtimeUID, \$runtimeGID, \$rtPinned);
+               \$rtReachSymRoot = \$reach(['sym-root'], 'leaf', \$runtimeUID, \$runtimeGID, \$rtPinned);
+               \$provMissingLeaf = \$nonRootProvision(['missing-leaf' => 0o700], true);
+               \$provMissingLeafExists = @lstat('{$rtRoot}/missing-leaf') !== false;
+               \$provNestedMiss = \$nonRootProvision(['nested-miss/leaf' => 0o700], true);
+               \$provNestedMissExists = @lstat('{$rtRoot}/nested-miss') !== false;
+
+               // Direct decide() with unpinned root against symlinked Context::\$root refuses without touching target
+               Context::bind('SymLiveLocal', '{$symLiveStorage}/');
+               \$symLiveDecideUnpinned = \$decide('missing-leaf', 0o700, \$runtimeUID, \$runtimeGID);
+               clearstatcache(true);
+               \$symLiveDecideTargetStat = @lstat('{$symLiveTarget}');
+               \$symLiveDecideEntries = @scandir('{$symLiveTarget}');
+               \$symLiveDecideNestedUnpinned = \$decide('nested-miss/leaf', 0o700, \$runtimeUID, \$runtimeGID);
+               clearstatcache(true);
+               \$symLiveDecideNestedTargetStat = @lstat('{$symLiveTarget}');
+               \$symLiveDecideNestedEntries = @scandir('{$symLiveTarget}');
+
+               // Pinned owner and mode (0022) drift detection in decide() and reach()
+               clearstatcache(true);
+               \$pinStat = @lstat('{$pinRoot}');
+               \$pinValid = is_array(\$pinStat)
+                  ? ['dev' => (int) \$pinStat['dev'], 'ino' => (int) \$pinStat['ino'], 'uid' => (int) \$pinStat['uid']]
+                  : null;
+               \$pinWrongUID = \$pinValid !== null
+                  ? ['dev' => \$pinValid['dev'], 'ino' => \$pinValid['ino'], 'uid' => \$pinValid['uid'] + 1]
+                  : null;
+               Context::bind('PinLocal', '{$pinRoot}/');
+               \$pinDecideUID = \$decide('sessions', 0o700, \$runtimeUID, \$runtimeGID, \$pinWrongUID);
+               \$pinReachUID = \$reach(['nested'], 'leaf', \$runtimeUID, \$runtimeGID, \$pinWrongUID);
+               chmod('{$pinRoot}', 0775);
+               \$pinDecideMode = \$decide('sessions', 0o700, \$runtimeUID, \$runtimeGID, \$pinValid);
+               \$pinReachMode = \$reach(['nested'], 'leaf', \$runtimeUID, \$runtimeGID, \$pinValid);
+               chmod('{$pinRoot}', 0755);
+
+               // Non-root foreign owner refusal in confirm()
+               \$otherChowned = @chown('{$otherOwnerRoot}', \$otherUID);
+               [\$otherOwnerRefusal] = \$confirm('{$otherOwnerRoot}/', \$runtimeUID);
+
+               echo json_encode([
+                  'runtimeUID' => \$runtimeUID,
+                  'runtimeUser' => \$runtimeUser,
+                  'otherUID' => \$otherUID,
+                  'otherChowned' => \$otherChowned,
+                  'symLiveRefusal' => \$symLiveRefusal,
+                  'symLiveEntries' => is_array(\$symLiveEntries) ? array_values(array_diff(\$symLiveEntries, ['.', '..'])) : null,
+                  'symLiveTargetMode' => is_array(\$symLiveTargetStat) ? ((int) \$symLiveTargetStat['mode'] & 0o7777) : -1,
+                  'symLiveTargetUID' => is_array(\$symLiveTargetStat) ? (int) \$symLiveTargetStat['uid'] : -1,
+                  'openLocalRefusal' => \$openLocalRefusal,
+                  'openLocalEntries' => is_array(\$openLocalEntries) ? array_values(array_diff(\$openLocalEntries, ['.', '..'])) : null,
+                  'openLocalMode' => is_array(\$openLocalStat) ? ((int) \$openLocalStat['mode'] & 0o7777) : -1,
+                  'openLocalUID' => is_array(\$openLocalStat) ? (int) \$openLocalStat['uid'] : -1,
+                  'rtSessions' => \$rtSessions,
+                  'rtMissing' => \$rtMissing,
+                  'rtMissingUnpinned' => \$rtMissingUnpinned,
+                  'rtMissingUnpinnedExists' => \$rtMissingUnpinnedExists,
+                  'rtNestedMissUnpinned' => \$rtNestedMissUnpinned,
+                  'rtNestedMissUnpinnedExists' => \$rtNestedMissUnpinnedExists,
+                  'symLiveDecideUnpinned' => \$symLiveDecideUnpinned,
+                  'symLiveDecideEntries' => is_array(\$symLiveDecideEntries) ? array_values(array_diff(\$symLiveDecideEntries, ['.', '..'])) : null,
+                  'symLiveDecideTargetMode' => is_array(\$symLiveDecideTargetStat) ? ((int) \$symLiveDecideTargetStat['mode'] & 0o7777) : -1,
+                  'symLiveDecideTargetUID' => is_array(\$symLiveDecideTargetStat) ? (int) \$symLiveDecideTargetStat['uid'] : -1,
+                  'symLiveDecideNestedUnpinned' => \$symLiveDecideNestedUnpinned,
+                  'symLiveDecideNestedEntries' => is_array(\$symLiveDecideNestedEntries) ? array_values(array_diff(\$symLiveDecideNestedEntries, ['.', '..'])) : null,
+                  'symLiveDecideNestedTargetMode' => is_array(\$symLiveDecideNestedTargetStat) ? ((int) \$symLiveDecideNestedTargetStat['mode'] & 0o7777) : -1,
+                  'symLiveDecideNestedTargetUID' => is_array(\$symLiveDecideNestedTargetStat) ? (int) \$symLiveDecideNestedTargetStat['uid'] : -1,
+                  'rtSymlink' => \$rtSymlink,
+                  'rtOutsideEntries' => \$rtOutsideEntries,
+                  'rtFile' => \$rtFile,
+                  'rtForeign' => \$rtForeign,
+                  'rtForeignUID' => is_array(\$rtForeignStat) ? (int) \$rtForeignStat['uid'] : -1,
+                  'rtNestedOk' => \$rtNestedOk,
+                  'rtNestedMiss' => \$rtNestedMiss,
+                  'rtNestedForeign' => \$rtNestedForeign,
+                  'rtReachSymOwned' => \$rtReachSymOwned,
+                  'rtReachFileOwned' => \$rtReachFileOwned,
+                  'rtReachSymRoot' => \$rtReachSymRoot,
+                  'provMissingLeaf' => \$provMissingLeaf,
+                  'provMissingLeafExists' => \$provMissingLeafExists,
+                  'provNestedMiss' => \$provNestedMiss,
+                  'provNestedMissExists' => \$provNestedMissExists,
+                  'pinDecideUID' => \$pinDecideUID,
+                  'pinReachUID' => \$pinReachUID,
+                  'pinDecideMode' => \$pinDecideMode,
+                  'pinReachMode' => \$pinReachMode,
+                  'otherOwnerRefusal' => \$otherOwnerRefusal,
+               ]);
+            }
+            finally {
+               if (is_string(\$prevCwd)) {
+                  @chdir(\$prevCwd);
+               }
+               \$restore('{$rtParent}');
+               \$restore('{$pinParent}');
+               \$restore('{$otherOwnerParent}');
+            }
+            PHP;
+            [$localOwnerData, $localOwnerRaw] = $spawn(
+               "{$base}/unused-kit-storage",
+               $localOwnerCode,
+               asRoot: $localOwnAsRoot,
+               unshareFlags: $ownRootFlags
+            );
+            $rtUser = is_array($localOwnerData) ? (string) ($localOwnerData['runtimeUser'] ?? 'daemon') : 'daemon';
+            $otherUID = is_array($localOwnerData) ? (int) ($localOwnerData['otherUID'] ?? -1) : -1;
+
+            yield assert(
+               assertion: is_array($localOwnerData)
+                  && ($localOwnerData['runtimeUID'] ?? 0) > 0
+                  && is_string($localOwnerData['symLiveRefusal'] ?? null)
+                  && str_contains($localOwnerData['symLiveRefusal'], 'symbolic link')
+                  && ($localOwnerData['symLiveEntries'] ?? null) === []
+                  && ($localOwnerData['symLiveTargetMode'] ?? -1) === 0o755
+                  && ($localOwnerData['symLiveTargetUID'] ?? -1) === 0
+                  && ($localOwnerData['symLiveTargetUID'] ?? -1) !== ($localOwnerData['runtimeUID'] ?? 0)
+                  && is_string($localOwnerData['openLocalRefusal'] ?? null)
+                  && str_contains($localOwnerData['openLocalRefusal'], 'group/world-writable')
+                  && str_contains($localOwnerData['openLocalRefusal'], '0775')
+                  && str_contains($localOwnerData['openLocalRefusal'], 'chmod g-w')
+                  && ($localOwnerData['openLocalEntries'] ?? null) === []
+                  && ($localOwnerData['openLocalMode'] ?? -1) === 0o775
+                  && ($localOwnerData['openLocalUID'] ?? -1) === 0
+                  && ($localOwnerData['openLocalUID'] ?? -1) !== ($localOwnerData['runtimeUID'] ?? 0)
+                  && array_key_exists('rtSessions', $localOwnerData) && $localOwnerData['rtSessions'] === null
+                  && str_contains((string) ($localOwnerData['rtMissing'] ?? ''), 'could not be created safely')
+                  && str_contains((string) ($localOwnerData['rtMissingUnpinned'] ?? ''), 'could not be created safely')
+                  && ($localOwnerData['rtMissingUnpinnedExists'] ?? true) === false
+                  && str_contains((string) ($localOwnerData['rtNestedMissUnpinned'] ?? ''), 'could not be created safely')
+                  && ($localOwnerData['rtNestedMissUnpinnedExists'] ?? true) === false
+                  && str_contains((string) ($localOwnerData['symLiveDecideUnpinned'] ?? ''), 'could not be created safely')
+                  && str_contains((string) ($localOwnerData['symLiveDecideUnpinned'] ?? ''), 'symbolic link')
+                  && ($localOwnerData['symLiveDecideEntries'] ?? null) === []
+                  && ($localOwnerData['symLiveDecideTargetMode'] ?? -1) === 0o755
+                  && ($localOwnerData['symLiveDecideTargetUID'] ?? -1) === 0
+                  && ($localOwnerData['symLiveDecideTargetUID'] ?? -1) !== ($localOwnerData['runtimeUID'] ?? 0)
+                  && str_contains((string) ($localOwnerData['symLiveDecideNestedUnpinned'] ?? ''), 'could not be created safely')
+                  && str_contains((string) ($localOwnerData['symLiveDecideNestedUnpinned'] ?? ''), 'symbolic link')
+                  && ($localOwnerData['symLiveDecideNestedEntries'] ?? null) === []
+                  && ($localOwnerData['symLiveDecideNestedTargetMode'] ?? -1) === 0o755
+                  && ($localOwnerData['symLiveDecideNestedTargetUID'] ?? -1) === 0
+                  && ($localOwnerData['symLiveDecideNestedTargetUID'] ?? -1) !== ($localOwnerData['runtimeUID'] ?? 0)
+                  && str_contains((string) ($localOwnerData['rtSymlink'] ?? ''), "is a link and was left as found: its target must be writable by {$rtUser}.")
+                  && ($localOwnerData['rtOutsideEntries'] ?? null) === []
+                  && str_contains((string) ($localOwnerData['rtFile'] ?? ''), "was not handed to {$rtUser}: not a plain directory.")
+                  && str_contains((string) ($localOwnerData['rtForeign'] ?? ''), "is not {$rtUser}'s and was left as found: make it {$rtUser}'s yourself.")
+                  && ($localOwnerData['rtForeignUID'] ?? -1) === 0
+                  && array_key_exists('rtNestedOk', $localOwnerData) && $localOwnerData['rtNestedOk'] === null
+                  && str_contains((string) ($localOwnerData['rtNestedMiss'] ?? ''), 'could not be created safely')
+                  && str_contains((string) ($localOwnerData['rtNestedForeign'] ?? ''), "is not {$rtUser}'s and was left as found: make it {$rtUser}'s yourself.")
+                  && str_contains((string) ($localOwnerData['rtReachSymOwned'] ?? ''), "is a link and was left as found: its target must be writable by {$rtUser}.")
+                  && str_contains((string) ($localOwnerData['rtReachFileOwned'] ?? ''), "was not handed to {$rtUser}: not a plain directory.")
+                  && str_contains((string) ($localOwnerData['rtReachSymRoot'] ?? ''), "is a link and was left as found: its target must be writable by {$rtUser}.")
+                  && str_contains((string) ($localOwnerData['rtReachSymRoot'] ?? ''), "is not {$rtUser}'s") === false
+                  && str_contains((string) ($localOwnerData['provMissingLeaf'] ?? ''), 'could not be created safely')
+                  && ($localOwnerData['provMissingLeafExists'] ?? true) === false
+                  && str_contains((string) ($localOwnerData['provNestedMiss'] ?? ''), 'could not be created safely')
+                  && ($localOwnerData['provNestedMissExists'] ?? true) === false
+                  && str_contains((string) ($localOwnerData['pinDecideUID'] ?? ''), 'changed during provisioning.')
+                  && str_contains((string) ($localOwnerData['pinReachUID'] ?? ''), 'changed during provisioning.')
+                  && str_contains((string) ($localOwnerData['pinDecideMode'] ?? ''), 'changed during provisioning.')
+                  && str_contains((string) ($localOwnerData['pinReachMode'] ?? ''), 'changed during provisioning.')
+                  && ($localOwnerData['otherChowned'] ?? false) === true
+                  && str_contains((string) ($localOwnerData['otherOwnerRefusal'] ?? ''), "is owned by uid {$otherUID}"),
+               description: "Demotable::provision()/confirm()/decide()/reach() reject symlinked/open/foreign-owned Context::\$root, refuse missing/symlink/non-dir/foreign leaves directly under runtime-owned roots, and catch pinned owner/mode drift ({$localOwnerRaw})"
+            );
+
+            // Demotable::store() on (a) fresh absent mounted Context::$root and (b) symlinked Context::$root
+            $storeFreshProj = "{$base}/store-fresh-proj";
+            $storeFreshStorage = "{$storeFreshProj}/storage";
+            $storeSymProj = "{$base}/store-sym-proj";
+            $storeSymOutside = "{$base}/store-sym-outside";
+            $storeSymStorage = "{$storeSymProj}/storage";
+            mkdir($storeFreshProj, 0755, true);
+            mkdir($storeSymProj, 0755, true);
+            mkdir($storeSymOutside, 0755, true);
+            chmod($storeFreshProj, 0755);
+            chmod($storeSymProj, 0755);
+            chmod($storeSymOutside, 0755);
+            symlink($storeSymOutside, $storeSymStorage);
+
+            $storeFreshCode = <<<PHP
+            use Bootgly\ABI\Context;
+            use Bootgly\ACI\Logs\Data\Display;
+            use Bootgly\API\Endpoints\Server\Modes;
+            use Bootgly\WPI\Interfaces\TCP_Server_CLI;
+            use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+            use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs;
+
+            Display::show(Display::NONE);
+            \$runtimeInfo = posix_getpwnam('daemon') ?: posix_getpwnam('bin');
+            \$runtimeUser = is_array(\$runtimeInfo) ? (string) \$runtimeInfo['name'] : 'daemon';
+            \$runtimeUID = is_array(\$runtimeInfo) ? (int) \$runtimeInfo['uid'] : 2;
+            \$runtimeGID = is_array(\$runtimeInfo) ? (int) \$runtimeInfo['gid'] : 2;
+            Context::bind('StoreFresh', '{$storeFreshStorage}/');
+            \$Server = new HTTP_Server_CLI(Modes::Daemon);
+            \$Server->configure(new Configs(host: '127.0.0.1', port: 65112, workers: 1, user: \$runtimeUser));
+            \$issue = (function (): null|string {
+               \$this->store();
+
+               return \$this->issue;
+            })->bindTo(\$Server, TCP_Server_CLI::class)();
+            clearstatcache(true);
+            \$rootStat = @lstat('{$storeFreshStorage}');
+            \$logsStat = @lstat('{$storeFreshStorage}/logs');
+            echo json_encode([
+               'issue' => \$issue,
+               'runtimeUID' => \$runtimeUID,
+               'runtimeGID' => \$runtimeGID,
+               'rootUID' => is_array(\$rootStat) ? (int) \$rootStat['uid'] : -1,
+               'rootMode' => is_array(\$rootStat) ? ((int) \$rootStat['mode'] & 0o7777) : -1,
+               'logsUID' => is_array(\$logsStat) ? (int) \$logsStat['uid'] : -1,
+               'logsGID' => is_array(\$logsStat) ? (int) \$logsStat['gid'] : -1,
+               'logsIsDir' => is_array(\$logsStat) && ((int) \$logsStat['mode'] & 0170000) === 0040000,
+            ]);
+            PHP;
+            [$storeFreshData, $storeFreshRaw] = $spawn(
+               "{$base}/unused-kit-storage",
+               $storeFreshCode,
+               asRoot: $localOwnAsRoot,
+               unshareFlags: $ownRootFlags
+            );
+
+            $storeSymCode = <<<PHP
+            use Bootgly\ABI\Context;
+            use Bootgly\ACI\Logs\Data\Display;
+            use Bootgly\API\Endpoints\Server\Modes;
+            use Bootgly\WPI\Interfaces\TCP_Server_CLI;
+            use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+            use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs;
+
+            Display::show(Display::NONE);
+            \$runtimeInfo = posix_getpwnam('daemon') ?: posix_getpwnam('bin');
+            \$runtimeUser = is_array(\$runtimeInfo) ? (string) \$runtimeInfo['name'] : 'daemon';
+            Context::bind('StoreSym', '{$storeSymStorage}/');
+            \$Server = new HTTP_Server_CLI(Modes::Daemon);
+            \$Server->configure(new Configs(host: '127.0.0.1', port: 65113, workers: 1, user: \$runtimeUser));
+            \$issue = (function (): null|string {
+               \$this->store();
+
+               return \$this->issue;
+            })->bindTo(\$Server, TCP_Server_CLI::class)();
+            clearstatcache(true);
+            \$outsideStat = @lstat('{$storeSymOutside}');
+            \$outsideLogsExists = @lstat('{$storeSymOutside}/logs') !== false;
+            echo json_encode([
+               'issue' => \$issue,
+               'outsideUID' => is_array(\$outsideStat) ? (int) \$outsideStat['uid'] : -1,
+               'outsideLogsExists' => \$outsideLogsExists,
+            ]);
+            PHP;
+            [$storeSymData, $storeSymRaw] = $spawn(
+               "{$base}/unused-kit-storage",
+               $storeSymCode,
+               asRoot: $localOwnAsRoot,
+               unshareFlags: $ownRootFlags
+            );
+
+            yield assert(
+               assertion: is_array($storeFreshData)
+                  && array_key_exists('issue', $storeFreshData) && $storeFreshData['issue'] === null
+                  && ($storeFreshData['rootUID'] ?? -1) === 0
+                  && ($storeFreshData['rootMode'] ?? -1) === 0o755
+                  && ($storeFreshData['logsIsDir'] ?? false) === true
+                  && ($storeFreshData['logsUID'] ?? -1) === ($storeFreshData['runtimeUID'] ?? -2)
+                  && ($storeFreshData['logsGID'] ?? -1) === ($storeFreshData['runtimeGID'] ?? -2)
+                  && is_array($storeSymData)
+                  && str_contains((string) ($storeSymData['issue'] ?? ''), 'could not be created safely')
+                  && str_contains((string) ($storeSymData['issue'] ?? ''), 'symbolic link')
+                  && ($storeSymData['outsideUID'] ?? -1) === 0
+                  && ($storeSymData['outsideLogsExists'] ?? true) === false,
+               description: "Demotable::store() creates and hands over logs/ on a fresh mounted Context::\$root and refuses a symlinked Context::\$root without touching the target ({$storeFreshRaw}; sym={$storeSymRaw})"
+            );
+
+            // Demotable::confirm()/trust() refuses mapped UID 65534 ancestor under --map-auto
+            // for both $sawRuntimeOwner === false (via Context::prepare) and === true (via trust())
+            $canMapAutoTrust = trim((string) shell_exec('unshare --user --map-root-user --map-auto true >/dev/null 2>&1 && echo yes')) === 'yes';
+            if ($canMapAutoTrust === true) {
+               $usedMapAuto = true;
+               $nobodyParent = "{$base}/nobody-trust-parent";
+               $nobodyStorage = "{$nobodyParent}/storage";
+               mkdir($nobodyStorage, 0755, true);
+               chmod($nobodyParent, 0755);
+               chmod($nobodyStorage, 0755);
+               $trustCode = <<<PHP
+               use Bootgly\ABI\Context;
+               use Bootgly\ACI\Logs\Data\Display;
+               use Bootgly\API\Endpoints\Server\Modes;
+               use Bootgly\WPI\Interfaces\TCP_Server_CLI;
+               use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+               use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs;
+
+               Display::show(Display::NONE);
+               \$runtimeInfo = posix_getpwnam('daemon') ?: posix_getpwnam('bin');
+               \$runtimeUser = is_array(\$runtimeInfo) ? (string) \$runtimeInfo['name'] : 'daemon';
+               \$runtimeUID = is_array(\$runtimeInfo) ? (int) \$runtimeInfo['uid'] : 2;
+               \$runtimeGID = is_array(\$runtimeInfo) ? (int) \$runtimeInfo['gid'] : 2;
+               \$Server = new HTTP_Server_CLI(Modes::Test);
+               \$Server->configure(new Configs(host: '127.0.0.1', port: 65114, workers: 1, user: \$runtimeUser));
+               \$confirm = (fn (string \$base, int \$uid): array => \$this->confirm(\$base, \$uid))
+                  ->bindTo(\$Server, TCP_Server_CLI::class);
+               \$rootState = @lstat('/');
+               \$rootUID = is_array(\$rootState) ? (int) \$rootState['uid'] : 0;
+               try {
+                  \$chownedParent = @chown('{$nobodyParent}', 65534);
+                  Context::bind('NobodyTrust', '{$nobodyStorage}/');
+                  [\$falseCause, \$falsePinned] = \$confirm('{$nobodyStorage}/', \$runtimeUID);
+
+                  \$chownedStorage = @chown('{$nobodyStorage}', \$runtimeUID) && @chgrp('{$nobodyStorage}', \$runtimeGID);
+                  [\$trueCause, \$truePinned] = \$confirm('{$nobodyStorage}/', \$runtimeUID);
+
+                  echo json_encode([
+                     'rootUID' => \$rootUID,
+                     'runtimeUser' => \$runtimeUser,
+                     'chownedParent' => \$chownedParent,
+                     'falseCause' => \$falseCause,
+                     'falsePinned' => \$falsePinned,
+                     'chownedStorage' => \$chownedStorage,
+                     'trueCause' => \$trueCause,
+                     'truePinned' => \$truePinned,
+                  ]);
+               }
+               finally {
+                  @chown('{$nobodyStorage}', 0);
+                  @chgrp('{$nobodyStorage}', 0);
+                  @chown('{$nobodyParent}', 0);
+               }
+               PHP;
+               [$trustData, $trustRaw] = $spawn(
+                  "{$base}/unused-kit-storage",
+                  $trustCode,
+                  asRoot: true,
+                  unshareFlags: '--user --map-root-user --map-auto'
+               );
+               $trustUser = is_array($trustData) ? (string) ($trustData['runtimeUser'] ?? 'daemon') : 'daemon';
+               yield assert(
+                  assertion: is_array($trustData)
+                     && ($trustData['rootUID'] ?? 0) === 65534
+                     && ($trustData['chownedParent'] ?? false) === true
+                     && str_contains((string) ($trustData['falseCause'] ?? ''), "ancestor {$nobodyParent} is owned by uid 65534")
+                     && array_key_exists('falsePinned', $trustData) && $trustData['falsePinned'] === null
+                     && ($trustData['chownedStorage'] ?? false) === true
+                     && str_contains((string) ($trustData['trueCause'] ?? ''), "ancestor {$nobodyParent} is owned by uid 65534 (expected root or {$trustUser})")
+                     && array_key_exists('truePinned', $trustData) && $trustData['truePinned'] === null,
+                  description: "Demotable::confirm()/trust() rejects a mapped 0755 UID 65534 ancestor under --map-auto when \$sawRuntimeOwner is false and true ({$trustRaw})"
+               );
+            }
+            else {
+               yield (new Assertion(
+                  description: 'Demotable::trust() mapped UID 65534 leg: unshare --user --map-root-user --map-auto unavailable'
+               ))->skip();
+            }
+         }
+         else {
+            yield (new Assertion(
+               description: 'Demotable Context::$root non-root ownership, runtime-owned root, and pinned drift legs: root chown capability unavailable'
+            ))->skip();
+         }
+
+         // census() under Context::$root (healthy creation + symlink refusal with Context::$reason and local prefix)
+         $localCensusCode = <<<PHP
+         use Bootgly\ABI\Context;
+         use Bootgly\ACI\Logs\Data\Display;
+         use Bootgly\API\Endpoints\Server\Modes;
+         use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+         use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs;
+
+         Display::show(Display::NONE);
+         Context::bind('LocalCensus', '{$localStorage}/');
+         \$Server = new HTTP_Server_CLI(Modes::Test);
+         \$Server->configure(new Configs(host: '127.0.0.1', port: 65115, workers: 1));
+         HTTP_Server_CLI::\$metrics = '/metrics';
+         \$censusMethod = new ReflectionMethod(HTTP_Server_CLI::class, 'census');
+         \$censusMethod->invoke(\$Server);
+         \$obsDir = '{$localStorage}/observability/' . basename(\$Server->Process->State->pidFile, '.json');
+         \$obsStat = @lstat(\$obsDir);
+         echo json_encode([
+            'obsDir' => \$obsDir,
+            'obsMode' => is_array(\$obsStat) ? ((int) \$obsStat['mode'] & 0o777) : -1,
+         ]);
+         PHP;
+         [$localCensusData, $localCensusRaw, $localCensusExit] = $spawn("{$base}/unused-kit-storage", $localCensusCode);
+
+         $symLocalParent = "{$base}/sym-local-parent";
+         $symLocalOutside = "{$base}/sym-local-outside";
+         $symLocalStorage = "{$symLocalParent}/storage";
+         mkdir($symLocalParent, 0755, true);
+         mkdir($symLocalOutside, 0700, true);
+         symlink($symLocalOutside, $symLocalStorage);
+         $symLocalCensusCode = <<<PHP
+         use Bootgly\ABI\Context;
+         use Bootgly\ACI\Logs\Data\Display;
+         use Bootgly\API\Endpoints\Server\Modes;
+         use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+         use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs;
+
+         Display::show(Display::NONE);
+         Context::bind('LocalSymCensus', '{$symLocalStorage}/');
+         \$Server = new HTTP_Server_CLI(Modes::Test);
+         \$Server->configure(new Configs(host: '127.0.0.1', port: 65116, workers: 1));
+         HTTP_Server_CLI::\$metrics = '/metrics';
+         \$censusMethod = new ReflectionMethod(HTTP_Server_CLI::class, 'census');
+         \$censusMethod->invoke(\$Server);
+         PHP;
+         [, $symLocalCensusRaw, $symLocalCensusExit] = $spawn("{$base}/unused-kit-storage", $symLocalCensusCode);
+         $symLocalOutsideEntries = array_values(array_diff((array) @scandir($symLocalOutside), ['.', '..']));
+
+         yield assert(
+            assertion: $localCensusExit === 0
+               && is_array($localCensusData)
+               && ($localCensusData['obsMode'] ?? -1) === 0o700
+               && $symLocalCensusExit === 1
+               && str_contains($symLocalCensusRaw, 'Server not started:')
+               && str_contains($symLocalCensusRaw, "{$symLocalStorage}/observability")
+               && str_contains($symLocalCensusRaw, 'could not be prepared safely')
+               && str_contains($symLocalCensusRaw, 'symbolic link')
+               && $symLocalOutsideEntries === [],
+            description: "census() under Context::\$root creates local observability/<instance> (0700) and refuses symlinked local storage with Context::\$reason and local prefix ({$localCensusRaw}; sym={$symLocalCensusRaw})"
+         );
+
+         // own() under Context::$root (refuses $localRoot, ancestors, and 01775 $localRoot; allows safe targets inside)
+         if ($ownRootFlags !== null) {
+            $ownLocalParent = "{$base}/own-local-proj";
+            $ownLocalStorage = "{$ownLocalParent}/storage";
+            $ownLocalTarget = "{$ownLocalStorage}/security/tls";
+            mkdir($ownLocalTarget, 0700, true);
+            $ownLocalStickyParent = "{$base}/own-local-sticky";
+            $ownLocalStickyStorage = "{$ownLocalStickyParent}/storage";
+            $ownLocalStickyTarget = "{$ownLocalStickyStorage}/security/tls";
+            mkdir($ownLocalStickyTarget, 0700, true);
+
+            $ownLocalCode = <<<PHP
+            use Bootgly\ABI\Context;
+            use Bootgly\ACI\Logs\Data\Display;
+            use Bootgly\API\Endpoints\Server\Modes;
+            use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+            use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs;
+
+            Display::show(Display::NONE);
+            \$userInfo = posix_getpwnam('daemon') ?: posix_getpwnam('bin');
+            \$runtimeUser = is_array(\$userInfo) ? (string) \$userInfo['name'] : 'daemon';
+            \$runtimeUID = is_array(\$userInfo) ? (int) \$userInfo['uid'] : 2;
+            \$uidOf = static function (string \$path): int {
+               clearstatcache(true, \$path);
+               \$stat = @lstat(\$path);
+
+               return is_array(\$stat) ? (int) \$stat['uid'] : -1;
+            };
+            \$restore = static function (string \$path) use (&\$restore): void {
+               if (is_link(\$path)) {
+                  @lchown(\$path, 0);
+                  @lchgrp(\$path, 0);
+                  return;
+               }
+               if (is_dir(\$path)) {
+                  @lchown(\$path, 0);
+                  @lchgrp(\$path, 0);
+                  @chmod(\$path, 0755);
+                  foreach (array_diff((array) @scandir(\$path), ['.', '..']) as \$entry) {
+                     \$restore("{\$path}/{\$entry}");
+                  }
+                  return;
+               }
+               if (file_exists(\$path)) {
+                  @lchown(\$path, 0);
+                  @lchgrp(\$path, 0);
+               }
+            };
+
+            try {
+               chmod('{$ownLocalParent}', 0755);
+               chmod('{$ownLocalStorage}', 0755);
+               chmod('{$ownLocalStorage}/security', 0755);
+               chmod('{$ownLocalTarget}', 0700);
+               chmod('{$ownLocalStickyParent}', 0755);
+               chmod('{$ownLocalStickyStorage}', 01775);
+               chmod('{$ownLocalStickyStorage}/security', 0755);
+               chmod('{$ownLocalStickyTarget}', 0700);
+
+               Context::bind('OwnLocal', '{$ownLocalStorage}/');
+               \$Server = new HTTP_Server_CLI(Modes::Test);
+               \$Server->configure(new Configs(host: '127.0.0.1', port: 65117, workers: 1, user: \$runtimeUser));
+               \$own = new ReflectionMethod(HTTP_Server_CLI::class, 'own');
+
+               \$refusedRoot = \$own->invoke(\$Server, '{$ownLocalStorage}') === false;
+               \$refusedParent = \$own->invoke(\$Server, '{$ownLocalParent}') === false;
+               \$refusedBase = \$own->invoke(\$Server, '{$base}') === false;
+               \$handedTarget = \$own->invoke(\$Server, '{$ownLocalTarget}') === true;
+               \$parentUID = \$uidOf('{$ownLocalParent}');
+               \$storageUID = \$uidOf('{$ownLocalStorage}');
+               \$securityUID = \$uidOf('{$ownLocalStorage}/security');
+               \$targetUID = \$uidOf('{$ownLocalTarget}');
+
+               Context::bind('OwnLocalSticky', '{$ownLocalStickyStorage}/');
+               \$refusedStickyRoot = \$own->invoke(\$Server, '{$ownLocalStickyTarget}') === false;
+
+               echo json_encode([
+                  'runtimeUID' => \$runtimeUID,
+                  'refusedRoot' => \$refusedRoot,
+                  'refusedParent' => \$refusedParent,
+                  'refusedBase' => \$refusedBase,
+                  'handedTarget' => \$handedTarget,
+                  'parentUID' => \$parentUID,
+                  'storageUID' => \$storageUID,
+                  'securityUID' => \$securityUID,
+                  'targetUID' => \$targetUID,
+                  'refusedStickyRoot' => \$refusedStickyRoot,
+               ]);
+            }
+            finally {
+               \$restore('{$ownLocalParent}');
+               \$restore('{$ownLocalStickyParent}');
+            }
+            PHP;
+            [$ownLocalData, $ownLocalRaw] = $spawn(
+               "{$base}/unused-kit-storage",
+               $ownLocalCode,
+               asRoot: $ownAsRoot,
+               unshareFlags: $ownRootFlags
+            );
+
+            yield assert(
+               assertion: is_array($ownLocalData)
+                  && ($ownLocalData['refusedRoot'] ?? false) === true
+                  && ($ownLocalData['refusedParent'] ?? false) === true
+                  && ($ownLocalData['refusedBase'] ?? false) === true
+                  && ($ownLocalData['handedTarget'] ?? false) === true
+                  && ($ownLocalData['parentUID'] ?? -1) === 0
+                  && ($ownLocalData['storageUID'] ?? -1) === 0
+                  && ($ownLocalData['securityUID'] ?? -1) === ($ownLocalData['runtimeUID'] ?? -2)
+                  && ($ownLocalData['targetUID'] ?? -1) === ($ownLocalData['runtimeUID'] ?? -2)
+                  && ($ownLocalData['refusedStickyRoot'] ?? false) === true,
+               description: "HTTP_Server_CLI::own() under Context::\$root refuses localRoot, ancestors, and 01775 localRoot while handing safe targets inside ({$ownLocalRaw})"
+            );
+         }
+         else {
+            yield (new Assertion(
+               description: 'HTTP_Server_CLI::own() Context::$root leg: root chown capability unavailable'
+            ))->skip();
+         }
+
+         // Real setfacl -d check for Downloads::open() (with canary proving FS honors default ACL)
+         $aclDownloadsDir = "{$base}/acl-downloads";
+         mkdir($aclDownloadsDir, 0700, true);
+         $aclReady = false;
+         if (trim((string) shell_exec('command -v setfacl 2>/dev/null')) !== '') {
+            $aclOut = [];
+            $aclRc = 1;
+            @exec('setfacl -d -m u::rwX,g::rwX,o::rX ' . escapeshellarg($aclDownloadsDir) . ' 2>/dev/null', $aclOut, $aclRc);
+            if ($aclRc === 0) {
+               $canaryFile = "{$aclDownloadsDir}/.acl-canary";
+               $previousMask = umask(0077);
+               try {
+                  $canary = @fopen($canaryFile, 'x+b');
+                  if (is_resource($canary)) {
+                     fclose($canary);
+                  }
+               }
+               finally {
+                  umask($previousMask);
+               }
+               clearstatcache(true, $canaryFile);
+               $canaryStat = @lstat($canaryFile);
+               $canaryMode = is_array($canaryStat) ? ((int) $canaryStat['mode'] & 0777) : 0;
+               @unlink($canaryFile);
+               $aclReady = ($canaryMode & 0077) !== 0;
+            }
+         }
+         if ($aclReady === true) {
+            $aclCounterCode = <<<PHP
+            use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Downloading\Downloads;
+
+            \$counter = '{$aclDownloadsDir}/srv.lock.downloads';
+            \$ok = Downloads::init(path: \$counter);
+            clearstatcache(true, \$counter);
+            \$stat = @lstat(\$counter);
+            \$mode = is_array(\$stat) ? ((int) \$stat['mode'] & 0777) : -1;
+            Downloads::destroy();
+            echo json_encode(['ok' => \$ok, 'mode' => \$mode]);
+            PHP;
+            [$aclCounterData, $aclCounterRaw] = $spawn("{$base}/unused-kit-storage", $aclCounterCode);
+            yield assert(
+               assertion: is_array($aclCounterData)
+                  && ($aclCounterData['ok'] ?? false) === true
+                  && ($aclCounterData['mode'] ?? -1) === 0600,
+               description: "Downloads::open() clamps exclusive counter inode to 0600 under real setfacl -d default ACL ({$aclCounterRaw})"
+            );
+         }
+         else {
+            yield (new Assertion(
+               description: 'Downloads::open() default ACL leg: setfacl unavailable or filesystem refused/ignored default ACLs'
+            ))->skip();
          }
       }
       finally {

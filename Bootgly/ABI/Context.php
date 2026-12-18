@@ -22,6 +22,7 @@ use function chdir;
 use function chmod;
 use function clearstatcache;
 use function count;
+use function decoct;
 use function defined;
 use function dirname;
 use function explode;
@@ -68,6 +69,16 @@ class Context
     */
    public private(set) static string $project = '';
    /**
+    * Normalized absolute project-local storage root (with trailing `/`), or `''`
+    * when unmounted or using kit-level storage fallback.
+    */
+   public private(set) static string $root = '';
+   /**
+    * Human-readable reason explaining the most recent `prepare()` refusal, or
+    * `''` when `prepare()` succeeded or returned `null`.
+    */
+   public private(set) static string $reason = '';
+   /**
     * Initial working directory captured on first relative `BOOTGLY_STORAGE_DIR`
     * resolution so subsequent `chdir()` calls cannot drift the kit storage anchor.
     */
@@ -75,23 +86,31 @@ class Context
 
 
    /**
-    * Bind the active project slug for this process (`''` clears it).
+    * Bind the active project slug (and optional project-local storage root)
+    * for this process (`''` clears both).
     *
     * Accepts the injective slug alphabet emitted by `Projects::encode()`
     * (ASCII unreserved characters `[A-Za-z0-9._~-]` plus valid `%XX` escapes)
     * and rejects dot-only names, path separators, colons, globs, whitespace
-    * and control bytes.
+    * and control bytes. When `$root` is supplied it must be a non-empty
+    * absolute POSIX path without NUL/control bytes, not `/`, and without `..`
+    * traversal segments; it is stored normalized with a trailing `/`.
     *
-    * @throws InvalidArgumentException When `$project` is not a valid project slug.
+    * @throws InvalidArgumentException When `$project` or `$root` is invalid.
     */
-   public static function bind (string $project): void
+   public static function bind (string $project, string $root = ''): void
    {
       // ! Anchor relative storage on first Context entry
       self::anchor();
 
       // ?: Empty string resets the context
       if ($project === '') {
+         if ($root !== '') {
+            $escaped = addcslashes($root, "\0..\37\177");
+            throw new InvalidArgumentException("Project storage root requires a non-empty project slug: `{$escaped}`.");
+         }
          self::$project = '';
+         self::$root = '';
 
          return;
       }
@@ -107,8 +126,28 @@ class Context
          throw new InvalidArgumentException("Invalid project context slug: `{$escaped}`.");
       }
 
+      // ? Validate optional project-local storage root before mutating static state
+      $normalizedRoot = '';
+      if ($root !== '') {
+         if (
+            str_starts_with($root, '/') === false
+            || preg_match('/[\x00-\x1f\x7f]/', $root) === 1
+            || in_array('..', explode('/', $root), true) === true
+         ) {
+            $escaped = addcslashes($root, "\0..\37\177");
+            throw new InvalidArgumentException("Invalid project storage root: `{$escaped}`.");
+         }
+         [$normalized] = self::normalize($root);
+         if ($normalized === '' || $normalized === '/') {
+            $escaped = addcslashes($root, "\0..\37\177");
+            throw new InvalidArgumentException("Invalid project storage root: `{$escaped}`.");
+         }
+         $normalizedRoot = "{$normalized}/";
+      }
+
       // @
       self::$project = $project;
+      self::$root = $normalizedRoot;
    }
 
    /**
@@ -117,6 +156,8 @@ class Context
    public static function reset (): void
    {
       self::$project = '';
+      self::$root = '';
+      self::$reason = '';
    }
 
    /**
@@ -161,6 +202,13 @@ class Context
     */
    public static function locate (string $subpath = ''): string
    {
+      $subpath = ltrim($subpath, '/');
+
+      // ?: Mounted project with an explicit project-local storage root always wins
+      if (self::$project !== '' && self::$root !== '') {
+         return $subpath === '' ? self::$root : self::$root . $subpath;
+      }
+
       // ?
       if (defined('BOOTGLY_STORAGE_DIR') === false) {
          return '';
@@ -175,7 +223,6 @@ class Context
       $root = $project !== ''
          ? "{$storage}projects/{$project}/"
          : $storage;
-      $subpath = ltrim($subpath, '/');
 
       // :
       return $subpath === '' ? $root : "{$root}{$subpath}";
@@ -258,6 +305,37 @@ class Context
     */
    public static function prepare (string $path = '', bool $create = true): null|bool
    {
+      // ! Reset diagnostic reason on every entry
+      self::$reason = '';
+
+      // ?: Mounted project-local storage root (independent of BOOTGLY_STORAGE_DIR)
+      if (self::$root !== '') {
+         $localRoot = rtrim(self::$root, '/');
+         $targetsLocal = $path === '';
+         if ($targetsLocal === false) {
+            $candidate = $path;
+            if (str_starts_with($candidate, '/') === false) {
+               $currentCwd = getcwd();
+               if (is_string($currentCwd) === false) {
+                  self::$reason = 'could not determine current working directory';
+
+                  return false;
+               }
+               $candidate = rtrim($currentCwd, '/') . "/{$candidate}";
+            }
+            [$target, $traversed, $touchedLocal] = self::normalize($candidate, $localRoot, "{$localRoot}/");
+            if ($traversed === true && $touchedLocal === true) {
+               self::$reason = "path traversal touches project storage {$localRoot}";
+
+               return false;
+            }
+            $targetsLocal = $target === $localRoot || str_starts_with("{$target}/", "{$localRoot}/") === true;
+         }
+         if ($targetsLocal === true) {
+            return self::ensure($localRoot, $create);
+         }
+      }
+
       // ?
       if (defined('BOOTGLY_STORAGE_DIR') === false) {
          return null;
@@ -281,6 +359,8 @@ class Context
          }
          if ($segment === '..') {
             if ($absoluteStorage === true || $seenNonDot === true) {
+               self::$reason = "BOOTGLY_STORAGE_DIR contains unsafe parent traversal: {$rawStorage}";
+
                return false;
             }
 
@@ -293,6 +373,8 @@ class Context
       $relativePrefixes = [];
       if ($absoluteStorage === false) {
          if ($anchor === null) {
+            self::$reason = 'could not determine working directory anchor for relative BOOTGLY_STORAGE_DIR';
+
             return false;
          }
          $relativePrefixes[] = $rawPrefix;
@@ -326,6 +408,8 @@ class Context
          if (str_starts_with($path, '/') === false) {
             $currentCwd = getcwd();
             if (is_string($currentCwd) === false) {
+               self::$reason = 'could not determine current working directory';
+
                return false;
             }
             $rewritten = false;
@@ -361,6 +445,8 @@ class Context
 
          // ? Reject any lexical `..` traversal touching kit storage at any step
          if ($traversed === true && $touchedStorage === true) {
+            self::$reason = "path traversal touches storage root {$storage}";
+
             return false;
          }
 
@@ -375,6 +461,8 @@ class Context
                || preg_match('/^(?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2})+$/D', $scope) !== 1
                || preg_match('/^\.+$/D', $scope) === 1
             ) {
+               self::$reason = "invalid project storage scope: {$scope}";
+
                return false;
             }
          }
@@ -393,6 +481,8 @@ class Context
 
       // @ Ensure kit storage root exists on fresh kits without following symlinks
       if (is_link($storage) === true) {
+         self::$reason = "directory {$storage} is a symbolic link";
+
          return false;
       }
       $storageState = self::inspect($storage);
@@ -402,6 +492,8 @@ class Context
          $cursorState = null;
          while ($cursor !== '/') {
             if (is_link($cursor) === true) {
+               self::$reason = "ancestor {$cursor} is a symbolic link";
+
                return false;
             }
             $cursorState = self::inspect($cursor);
@@ -424,6 +516,10 @@ class Context
             || is_link($cursor) === true
             || ((int) $cursorState['mode'] & 0170000) !== 0040000
          ) {
+            self::$reason = is_link($cursor) === true
+               ? "ancestor {$cursor} is a symbolic link"
+               : "ancestor {$cursor} is not an accessible directory";
+
             return false;
          }
          $cursorMode = (int) $cursorState['mode'];
@@ -437,6 +533,8 @@ class Context
                || self::trust($cursor, $cursorMode, $rootUID, $EUID) === false
             )
          ) {
+            self::$reason = "ancestor {$cursor} is owned by uid {$cursorUID} (expected root or uid {$EUID})";
+
             return false;
          }
          if ($EUID === 0) {
@@ -444,10 +542,14 @@ class Context
                ($cursorMode & 0002) !== 0
                || (($cursorMode & 0020) !== 0 && ($cursorMode & 01000) === 0)
             ) {
+               self::$reason = self::describe('ancestor', $cursor, $cursorMode);
+
                return false;
             }
          }
          elseif (($cursorMode & 0002) !== 0 && ($cursorMode & 01000) === 0) {
+            self::$reason = self::describe('ancestor', $cursor, $cursorMode);
+
             return false;
          }
 
@@ -459,11 +561,15 @@ class Context
          try {
             foreach (array_reverse($missing) as $directory) {
                if (is_link($directory) === true) {
+                  self::$reason = "ancestor {$directory} is a symbolic link";
+
                   return false;
                }
                @mkdir($directory, 0755);
                clearstatcache(true, $directory);
                if (is_link($directory) === true) {
+                  self::$reason = "ancestor {$directory} is a symbolic link";
+
                   return false;
                }
                $createdState = self::inspect($directory);
@@ -471,14 +577,22 @@ class Context
                   $createdState === null
                   || ((int) $createdState['mode'] & 0170000) !== 0040000
                ) {
+                  self::$reason = "directory {$directory} could not be created or is not a directory";
+
                   return false;
                }
                $createdMode = (int) $createdState['mode'];
+               if ($EUID >= 0 && in_array((int) $createdState['uid'], $storageOwners, true) === false) {
+                  self::$reason = "directory {$directory} is owned by uid {$createdState['uid']} (expected root or uid {$EUID})";
+
+                  return false;
+               }
                if (
-                  ($EUID >= 0 && in_array((int) $createdState['uid'], $storageOwners, true) === false)
-                  || ($createdMode & 0002) !== 0
+                  ($createdMode & 0002) !== 0
                   || (($createdMode & 0020) !== 0 && ($createdMode & 01000) === 0)
                ) {
+                  self::$reason = self::describe('directory', $directory, $createdMode);
+
                   return false;
                }
             }
@@ -489,6 +603,8 @@ class Context
 
          clearstatcache(true, $storage);
          if (is_link($storage) === true) {
+            self::$reason = "directory {$storage} is a symbolic link";
+
             return false;
          }
          $storageState = self::inspect($storage);
@@ -499,14 +615,22 @@ class Context
          $storageState === null
          || ((int) $storageState['mode'] & 0170000) !== 0040000
       ) {
+         self::$reason = "directory {$storage} could not be created or is not a directory";
+
          return false;
       }
       $storageMode = (int) $storageState['mode'];
+      if ($EUID >= 0 && in_array((int) $storageState['uid'], $storageOwners, true) === false) {
+         self::$reason = "directory {$storage} is owned by uid {$storageState['uid']} (expected root or uid {$EUID})";
+
+         return false;
+      }
       if (
-         ($EUID >= 0 && in_array((int) $storageState['uid'], $storageOwners, true) === false)
-         || ($storageMode & 0002) !== 0
+         ($storageMode & 0002) !== 0
          || (($storageMode & 0020) !== 0 && ($storageMode & 01000) === 0)
       ) {
+         self::$reason = self::describe('ancestor', $storage, $storageMode);
+
          return false;
       }
 
@@ -514,6 +638,8 @@ class Context
 
       // @ Ensure shared `storage/projects` exists with traversable permissions
       if (is_link($projects) === true) {
+         self::$reason = "directory {$projects} is a symbolic link";
+
          return false;
       }
       if (self::inspect($projects) === null) {
@@ -569,6 +695,8 @@ class Context
       // ? Always validate `storage/projects` (whether created or pre-existing)
       clearstatcache(true, $projects);
       if (is_link($projects) === true) {
+         self::$reason = "directory {$projects} is a symbolic link";
+
          return false;
       }
       $projectsState = self::inspect($projects);
@@ -576,14 +704,22 @@ class Context
          $projectsState === null
          || ((int) $projectsState['mode'] & 0170000) !== 0040000
       ) {
+         self::$reason = "directory {$projects} could not be created or is not a directory";
+
          return false;
       }
       $projectsMode = (int) $projectsState['mode'];
+      if ($EUID >= 0 && in_array((int) $projectsState['uid'], $storageOwners, true) === false) {
+         self::$reason = "directory {$projects} is owned by uid {$projectsState['uid']} (expected root or uid {$EUID})";
+
+         return false;
+      }
       if (
-         ($EUID >= 0 && in_array((int) $projectsState['uid'], $storageOwners, true) === false)
-         || ($projectsMode & 0002) !== 0
+         ($projectsMode & 0002) !== 0
          || (($projectsMode & 0020) !== 0 && ($projectsMode & 01000) === 0)
       ) {
+         self::$reason = self::describe('ancestor', $projects, $projectsMode);
+
          return false;
       }
 
@@ -595,6 +731,8 @@ class Context
       // @ Ensure `storage/projects/<scope>` exists without group/world write bits
       $projectDir = "{$projects}/{$scope}";
       if (is_link($projectDir) === true) {
+         self::$reason = "directory {$projectDir} is a symbolic link";
+
          return false;
       }
       if (self::inspect($projectDir) === null) {
@@ -616,6 +754,8 @@ class Context
       // ? Always validate `storage/projects/<scope>` (whether created or pre-existing)
       clearstatcache(true, $projectDir);
       if (is_link($projectDir) === true) {
+         self::$reason = "directory {$projectDir} is a symbolic link";
+
          return false;
       }
       $projectState = self::inspect($projectDir);
@@ -623,18 +763,229 @@ class Context
          $projectState === null
          || ((int) $projectState['mode'] & 0170000) !== 0040000
       ) {
+         self::$reason = "directory {$projectDir} could not be created or is not a directory";
+
          return false;
       }
       $projectMode = (int) $projectState['mode'];
-      if (
-         ($EUID >= 0 && in_array((int) $projectState['uid'], $storageOwners, true) === false)
-         || ($projectMode & 0022) !== 0
-      ) {
+      if ($EUID >= 0 && in_array((int) $projectState['uid'], $storageOwners, true) === false) {
+         self::$reason = "directory {$projectDir} is owned by uid {$projectState['uid']} (expected root or uid {$EUID})";
+
+         return false;
+      }
+      if (($projectMode & 0022) !== 0) {
+         self::$reason = self::describe('directory', $projectDir, $projectMode, stickyGroup: false);
+
          return false;
       }
 
       // :
-      return is_dir($projectDir) === true;
+      if (is_dir($projectDir) === false) {
+         self::$reason = "directory {$projectDir} is not accessible";
+
+         return false;
+      }
+
+      return true;
+   }
+
+   /**
+    * Validate all existing ancestors up to `/` and create/validate a
+    * project-local storage root (`0755` root / `0700` non-root, never
+    * group/world-writable, never a symlink).
+    */
+   private static function ensure (string $localRoot, bool $create): bool
+   {
+      $EUID = function_exists('posix_geteuid') === true ? posix_geteuid() : -1;
+      $rootState = self::inspect('/');
+      $rootUID = $rootState !== null ? (int) $rootState['uid'] : 0;
+      $storageOwners = $EUID === 0
+         ? [0]
+         : ($EUID > 0 ? [0, $EUID] : []);
+
+      // @ Walk from `$localRoot` upward to find missing tail and verify every existing ancestor up to `/`
+      $missing = [];
+      $cursor = $localRoot;
+      while (true) {
+         if (is_link($cursor) === true) {
+            $label = $cursor === $localRoot ? 'directory' : 'ancestor';
+            self::$reason = "{$label} {$cursor} is a symbolic link";
+
+            return false;
+         }
+         $state = self::inspect($cursor);
+         if ($state === null) {
+            if ($cursor === '/') {
+               self::$reason = 'ancestor / could not be inspected';
+
+               return false;
+            }
+            if ($missing === [] || dirname($missing[count($missing) - 1]) === $cursor) {
+               $missing[] = $cursor;
+               $parent = dirname($cursor);
+               if ($parent === $cursor) {
+                  break;
+               }
+               $cursor = $parent;
+
+               continue;
+            }
+            self::$reason = "ancestor {$cursor} could not be inspected";
+
+            return false;
+         }
+
+         $mode = (int) $state['mode'];
+         $uid = (int) $state['uid'];
+         $isLocal = $cursor === $localRoot;
+         $label = $isLocal ? 'directory' : 'ancestor';
+         if (($mode & 0170000) !== 0040000) {
+            self::$reason = "{$label} {$cursor} is not a directory";
+
+            return false;
+         }
+
+         $isStickyTemp = $isLocal === false
+            && ($mode & 01000) !== 0
+            && in_array($cursor, ['/tmp', '/var/tmp', '/dev/shm'], true) === true;
+
+         if (
+            $EUID >= 0
+            && in_array($uid, $storageOwners, true) === false
+            && (
+               $rootUID === 0
+               || $uid !== $rootUID
+               || ($isStickyTemp === false && self::trust($cursor, $mode, $rootUID, $EUID) === false)
+            )
+         ) {
+            self::$reason = "{$label} {$cursor} is owned by uid {$uid} (expected root or uid {$EUID})";
+
+            return false;
+         }
+
+         if ($isLocal === true) {
+            if (($mode & 0022) !== 0) {
+               self::$reason = self::describe('directory', $cursor, $mode, stickyGroup: false);
+
+               return false;
+            }
+         }
+         elseif (
+            (($mode & 0002) !== 0 && $isStickyTemp === false)
+            || (($mode & 0020) !== 0 && ($mode & 01000) === 0)
+         ) {
+            self::$reason = self::describe('ancestor', $cursor, $mode);
+
+            return false;
+         }
+
+         if ($cursor === '/') {
+            break;
+         }
+         $parent = dirname($cursor);
+         if ($parent === $cursor) {
+            break;
+         }
+         $cursor = $parent;
+      }
+
+      if ($missing === []) {
+         return true;
+      }
+      if ($create === false) {
+         return true;
+      }
+
+      // @ Create missing directories (intermediate `0755`, local root `0755` root / `0700` non-root)
+      foreach (array_reverse($missing) as $directory) {
+         $isLocal = $directory === $localRoot;
+         $targetMode = $isLocal ? ($EUID === 0 ? 0755 : 0700) : 0755;
+         $targetMask = $isLocal ? ($EUID === 0 ? 0022 : 0077) : 0022;
+         $label = $isLocal ? 'directory' : 'ancestor';
+
+         if (is_link($directory) === true) {
+            self::$reason = "{$label} {$directory} is a symbolic link";
+
+            return false;
+         }
+         $previousMask = umask($targetMask);
+         try {
+            @mkdir($directory, $targetMode);
+         }
+         finally {
+            umask($previousMask);
+         }
+         clearstatcache(true, $directory);
+         if (is_link($directory) === true) {
+            self::$reason = "{$label} {$directory} is a symbolic link";
+
+            return false;
+         }
+         $createdState = self::inspect($directory);
+         if (
+            $createdState === null
+            || ((int) $createdState['mode'] & 0170000) !== 0040000
+         ) {
+            self::$reason = "{$label} {$directory} could not be created or is not a directory";
+
+            return false;
+         }
+         $createdMode = (int) $createdState['mode'];
+         if ($EUID >= 0 && in_array((int) $createdState['uid'], $storageOwners, true) === false) {
+            self::$reason = "{$label} {$directory} is owned by uid {$createdState['uid']} (expected root or uid {$EUID})";
+
+            return false;
+         }
+         if ($isLocal === true) {
+            if (($createdMode & 0022) !== 0) {
+               self::$reason = self::describe('directory', $directory, $createdMode, stickyGroup: false);
+
+               return false;
+            }
+         }
+         elseif (
+            ($createdMode & 0002) !== 0
+            || (($createdMode & 0020) !== 0 && ($createdMode & 01000) === 0)
+         ) {
+            self::$reason = self::describe('ancestor', $directory, $createdMode);
+
+            return false;
+         }
+      }
+
+      // :
+      if (is_dir($localRoot) === false) {
+         self::$reason = "directory {$localRoot} is not accessible";
+
+         return false;
+      }
+
+      return true;
+   }
+
+   /**
+    * Format an actionable permission refusal reason distinguishing
+    * non-sticky group-writable ancestors from world-writable ones.
+    */
+   private static function describe (string $label, string $dir, int $mode, bool $stickyGroup = true): string
+   {
+      $octal = decoct($mode & 07777);
+      $world = ($mode & 0002) !== 0;
+      $group = ($mode & 0020) !== 0;
+      $sticky = ($mode & 01000) !== 0;
+
+      return match (true) {
+         $world && $group && $sticky === false && $stickyGroup =>
+            "{$label} {$dir} is group-writable without the sticky bit and world-writable (0{$octal}); run `chmod +t {$dir}` (1775) or `chmod g-w {$dir}` and `chmod o-w {$dir}`",
+         $world && $group && $stickyGroup === false =>
+            "{$label} {$dir} is group/world-writable (0{$octal}); run `chmod go-w {$dir}`",
+         $world =>
+            "{$label} {$dir} is world-writable (0{$octal}); run `chmod o-w {$dir}`",
+         $group && $sticky === false && $stickyGroup =>
+            "{$label} {$dir} is group-writable without the sticky bit (0{$octal}); run `chmod +t {$dir}` (1775) or `chmod g-w {$dir}`",
+         default =>
+            "{$label} {$dir} is group-writable (0{$octal}); run `chmod g-w {$dir}`",
+      };
    }
 
    /**
@@ -844,6 +1195,7 @@ class Context
    {
       // !
       $base = match (true) {
+         self::$root !== '' => rtrim(self::$root, '/'),
          defined('BOOTGLY_STORAGE_DIR') => BOOTGLY_STORAGE_DIR === '/' ? '/' : rtrim(BOOTGLY_STORAGE_DIR, '/'),
          defined('BOOTGLY_WORKING_DIR') => BOOTGLY_WORKING_DIR === '/' ? '/' : rtrim(BOOTGLY_WORKING_DIR, '/'),
          default => '',

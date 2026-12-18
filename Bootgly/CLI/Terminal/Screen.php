@@ -116,7 +116,7 @@ class Screen
    /** Query one capability through a trusted absolute binary without a shell. */
    private static function probe (string $capability): false|int
    {
-      if (function_exists('proc_open') === false) {
+      if (function_exists('proc_open') === false || function_exists('proc_close') === false) {
          return false;
       }
 
@@ -188,7 +188,7 @@ class Screen
                fclose($pipe);
             }
          }
-         if (is_resource($process)) {
+         if (is_resource($process) && function_exists('proc_close')) { // @phpstan-ignore booleanAnd.rightAlwaysTrue (defensive guard matching entry check)
             proc_close($process);
          }
       }

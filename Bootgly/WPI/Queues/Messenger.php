@@ -11,6 +11,7 @@
 namespace Bootgly\WPI\Queues;
 
 
+use RuntimeException;
 use SensitiveParameter;
 
 use Bootgly\ACI\Queues;
@@ -53,12 +54,17 @@ class Messenger
     * @param class-string<Handler> $Handler Handler that will process the job.
     * @param array<string,mixed> $payload Serializable payload for the handler.
     * @param string $queue Target queue name.
+    *
+    * @throws RuntimeException When the backing queue driver fails to enqueue the job.
     */
    public function dispatch (string $Handler, array $payload = [], string $queue = 'default'): Job
    {
       $Job = new Job($Handler, $payload);
 
-      $this->Queues->fetch($queue)->enqueue($Job);
+      // ?
+      if ($this->Queues->fetch($queue)->enqueue($Job) === false) {
+         throw new RuntimeException("Failed to enqueue job {$Job->id} onto queue '{$queue}'.");
+      }
 
       // :
       return $Job;

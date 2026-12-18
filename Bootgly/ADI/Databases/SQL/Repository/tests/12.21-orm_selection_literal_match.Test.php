@@ -63,7 +63,7 @@ return new Test(
          'mysql' => [
             new MySQL,
             '`title` LIKE ? ESCAPE \'!\'',
-            'LOWER(`title`) LIKE LOWER(?) ESCAPE \'!\'',
+            '`title` LIKE ? ESCAPE \'!\'',
          ],
          'sqlite' => [
             new SQLite,

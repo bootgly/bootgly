@@ -31,6 +31,7 @@ use function is_resource;
 use function max;
 use function mb_scrub;
 use function opcache_invalidate;
+use function pcntl_async_signals;
 use function time;
 use Closure;
 use RuntimeException;
@@ -99,7 +100,9 @@ class ScheduleCommand extends Command
 
          foreach ($Schedule->Jobs as $Job) {
             $expression = isSet($Job->Cron) ? $Job->Cron->expression : '(no cadence)';
-            $next = isSet($Job->Cron) ? date('Y-m-d H:i', $Job->Cron->advance(time())) : '-';
+            $next = isSet($Job->Cron)
+               ? date($Job->Cron->subminute === true ? 'Y-m-d H:i:s' : 'Y-m-d H:i', $Job->Cron->advance(time()))
+               : '-';
 
             $Output->render("@#cyan:{$Job->id}@;\t{$expression}\t@#Black:next: {$next}@;" . PHP_EOL);
          }
@@ -186,8 +189,10 @@ class ScheduleCommand extends Command
    }
 
    /**
-    * Run the minute-aligned worker loop on `ACI\Events\Watcher` until
-    * SIGTERM/SIGINT/SIGQUIT, reloading `schedule.php` live on SIGHUP/SIGUSR2.
+    * Run the schedule worker loop on `ACI\Events\Watcher` until
+    * SIGTERM/SIGINT/SIGQUIT, waking at minute boundaries for 5-field schedules
+    * or the earliest matching second for 6-field sub-minute schedules, and
+    * reloading `schedule.php` live on SIGHUP/SIGUSR2.
     */
    private function work (Schedule $Schedule, string $file, null|Watcher $Loop = null): bool
    {
@@ -195,6 +200,98 @@ class ScheduleCommand extends Command
       $Loop ??= new Watcher();
       $Active = $Schedule;
       $failed = false;
+      $expected = 0;
+      $timerId = null;
+      $generation = 0;
+      /** @var array<int,int> $nextDue Cached next-due unix timestamp per job index. */
+      $nextDue = [];
+
+      /** @var Closure(Schedule,int,null|int,int):array{0:int,1:array<int,int>} $nextTick */
+      $nextTick = static function (Schedule $Target, int $fiveFrom, null|int $sixFrom, int $gen) use (&$nextDue, &$generation): array {
+         if ($Target->subminute === false) {
+            return [$fiveFrom - ($fiveFrom % 60) + 60, []];
+         }
+
+         $earliest = null;
+         $fallback = $sixFrom ?? $fiveFrom;
+         /** @var array<int,int> $pending */
+         $pending = [];
+         foreach ($Target->Jobs as $index => $Job) {
+            if ($gen !== $generation) {
+               return [$fallback + 1, []];
+            }
+            if (isSet($Job->Cron) === false) {
+               continue;
+            }
+
+            // ? Advance 5-field jobs from the expected boundary so slow sub-minute jobs
+            //   crossing a minute boundary never skip a 5-field minute tick
+            $from = $Job->Cron->subminute === true ? $fallback : $fiveFrom;
+            $candidate = $nextDue[$index] ?? null;
+            if ($candidate === null || $candidate <= $from) {
+               $candidate = $Job->Cron->advance($from);
+               if ($gen !== $generation) { // @phpstan-ignore notIdentical.alwaysFalse (an async reload signal during advance() increments $generation)
+                  return [$fallback + 1, []];
+               }
+               $pending[$index] = $candidate;
+            }
+
+            if ($candidate > $from && ($earliest === null || $candidate < $earliest)) {
+               $earliest = $candidate;
+            }
+         }
+
+         return [$earliest ?? ($fallback + 1), $pending];
+      };
+
+      $step = static function (int $scheduledGen) use (&$Active, $Loop, &$step, &$expected, &$timerId, &$generation, &$nextDue, $nextTick): void {
+         $async = function_exists('pcntl_async_signals') ? pcntl_async_signals(false) : null;
+         try {
+            if ($Loop->loop === false || $scheduledGen !== $generation) {
+               return;
+            }
+            $timerId = null;
+            $Target = $Active;
+            $stepExpected = $expected;
+         }
+         finally {
+            if ($async !== null) {
+               pcntl_async_signals($async);
+            }
+         }
+         $now = max($stepExpected, (int) $Loop->Clock->now);
+
+         $Target->tick($now);
+         if ($Loop->loop === false || $scheduledGen !== $generation) { // @phpstan-ignore booleanOr.alwaysFalse, identical.alwaysFalse, notIdentical.alwaysFalse (a re-entrant signal during tick() can stop the loop or increment $generation)
+            return;
+         }
+
+         $sixFrom = $Target->subminute === true
+            ? max($now, (int) $Loop->Clock->now)
+            : null;
+         [$nextExpected, $pending] = $nextTick($Target, $now, $sixFrom, $scheduledGen);
+
+         $async = function_exists('pcntl_async_signals') ? pcntl_async_signals(false) : null;
+         try {
+            if ($Loop->loop === false || $scheduledGen !== $generation) { // @phpstan-ignore booleanOr.alwaysFalse, identical.alwaysFalse, notIdentical.alwaysFalse (an async signal during nextTick() can stop the loop or increment $generation)
+               return;
+            }
+
+            foreach ($pending as $index => $candidate) {
+               $nextDue[$index] = $candidate;
+            }
+            $expected = $nextExpected;
+            if ($timerId !== null) { // @phpstan-ignore notIdentical.alwaysFalse (a re-entrant signal handler can arm $timerId)
+               $Loop->cancel($timerId);
+            }
+            $timerId = $Loop->defer((float) $expected, static fn () => $step($scheduledGen));
+         }
+         finally {
+            if ($async !== null) {
+               pcntl_async_signals($async);
+            }
+         }
+      };
 
       try {
          // ! Graceful shutdown (SIGTERM/SIGINT/SIGQUIT) and live reload (SIGHUP/SIGUSR2)
@@ -202,10 +299,59 @@ class ScheduleCommand extends Command
             $stop = static function () use ($Loop): void {
                $Loop->destroy();
             };
-            $reload = function () use (&$Active, $file, $Output): void {
+            $reload = function () use (&$Active, $Loop, &$step, &$expected, &$timerId, &$generation, &$nextDue, $nextTick, $file, $Output): void {
                try {
-                  $Active = $this->load($file);
-                  $count = count($Active->Jobs);
+                  $loadGen = $generation;
+                  $Loaded = $this->load($file);
+
+                  $async = function_exists('pcntl_async_signals') ? pcntl_async_signals(false) : null;
+                  try {
+                     if ($Loop->loop === false || $loadGen !== $generation) { // @phpstan-ignore notIdentical.alwaysFalse (an async reload signal during load() increments $generation)
+                        return;
+                     }
+
+                     $Active = $Loaded;
+                     $gen = ++$generation;
+                     $nextDue = [];
+
+                     // ! Re-arm immediately so 5-field <-> 6-field transitions take effect without waiting
+                     if ($timerId !== null) {
+                        $Loop->cancel($timerId);
+                        $timerId = null;
+                     }
+                  }
+                  finally {
+                     if ($async !== null) {
+                        pcntl_async_signals($async);
+                     }
+                  }
+                  if ($Loop->loop === true) { // @phpstan-ignore identical.alwaysTrue (an async signal after restoring async signals can stop the loop)
+                     $now = (int) $Loop->Clock->now;
+                     [$nextExpected, $pending] = $nextTick($Loaded, $now, $now, $gen);
+
+                     $async = function_exists('pcntl_async_signals') ? pcntl_async_signals(false) : null;
+                     try {
+                        if ($Loop->loop === false || $gen !== $generation) { // @phpstan-ignore booleanOr.alwaysFalse, identical.alwaysFalse, notIdentical.alwaysFalse (an async signal during nextTick() can stop the loop or increment $generation)
+                           return;
+                        }
+
+                        foreach ($pending as $index => $candidate) {
+                           $nextDue[$index] = $candidate;
+                        }
+                        $expected = $nextExpected;
+                        if ($timerId !== null) { // @phpstan-ignore notIdentical.alwaysFalse (a re-entrant signal handler can arm $timerId)
+                           $Loop->cancel($timerId);
+                        }
+                        $timerId = $Loop->defer((float) $expected, static fn () => $step($gen));
+                     }
+                     finally {
+                        if ($async !== null) {
+                           pcntl_async_signals($async);
+                        }
+                     }
+                  }
+
+                  $count = count($Loaded->Jobs);
                   $Output->render("@#green:Schedule reloaded@; @#Black:({$count} job(s))@;" . PHP_EOL);
                }
                catch (Throwable $Throwable) {
@@ -229,21 +375,19 @@ class ScheduleCommand extends Command
          // ! Catch-up missed runs once on boot
          $Active->recover((int) $Loop->Clock->now);
 
-         // @ One tick per wall-clock minute boundary (zero sleep() polling)
-         $expected = 0;
-         $step = static function () use (&$Active, $Loop, &$step, &$expected): void {
-            $now = max($expected, (int) $Loop->Clock->now);
-
-            $Active->tick($now);
-            if ($Loop->loop === false) {
-               return;
+         // @ Dynamic tick scheduling (minute boundary for 5-field; earliest second for 6-field)
+         $async = function_exists('pcntl_async_signals') ? pcntl_async_signals(false) : null;
+         try {
+            if ($Loop->loop === true && $timerId === null) {
+               $gen = $generation;
+               $timerId = $Loop->defer($Loop->Clock->tick, static fn () => $step($gen));
             }
-
-            $expected = $now - ($now % 60) + 60;
-            $Loop->defer((float) $expected, $step);
-         };
-
-         $Loop->defer($Loop->Clock->tick, $step);
+         }
+         finally {
+            if ($async !== null) {
+               pcntl_async_signals($async);
+            }
+         }
          $Loop->loop();
       }
       catch (Throwable $Throwable) {

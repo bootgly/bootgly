@@ -20,9 +20,11 @@ use function array_map;
 use function array_values;
 use function assert;
 use function chmod;
+use function clearstatcache;
 use function count;
 use function decoct;
 use function escapeshellarg;
+use function exec;
 use function explode;
 use function extension_loaded;
 use function fclose;
@@ -61,17 +63,22 @@ use function str_starts_with;
 use function stream_get_contents;
 use function stream_set_blocking;
 use function trim;
+use function umask;
 use function unlink;
 use function usleep;
 use Closure;
 use InvalidArgumentException;
 
 use Bootgly\ACI\Process\Service;
+use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\ADI\Databases\SQL;
 use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Matches;
+use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Orders;
+use Bootgly\ADI\Databases\SQL\Builder\Expression;
 use Bootgly\ADI\Databases\SQL\Builder\Identifier;
+use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\Keys;
 use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\Types;
 use Bootgly\ADI\Databases\SQL\Schema\Blueprint;
 
@@ -83,7 +90,10 @@ return new Test(
       $base = (string) realpath(Temporaries::reserve('multi-project-e2e'));
       $kit = "{$base}/kit";
       $storage = "{$kit}/storage";
-      $aclStorage = "{$base}/acl-kit/storage";
+      $alphaStorage = "{$kit}/projects/Alpha/storage";
+      $betaStorage = "{$kit}/projects/Beta/storage";
+      $aclKit = "{$base}/acl-kit";
+      $aclStorage = "{$aclKit}/storage";
       $outDir = "{$kit}/out";
       $EUID = function_exists('posix_geteuid') ? posix_geteuid() : -1;
       $fallbackDirs = [];
@@ -176,7 +186,7 @@ return static function (Schedule \$Schedule): void {
 PHP);
 
       // ! Both projects define queues.php with NO explicit path (proving default per-project
-      //   storage/projects/<scope>/queues isolation) and distinct handlers on queue `default`
+      //   projects/<Name>/storage/queues isolation) and distinct handlers on queue `default`
       file_put_contents("{$kit}/projects/Alpha/queues.php", <<<PHP
 <?php
 use Bootgly\\ABI\\Context;
@@ -241,13 +251,14 @@ PHP;
        * @param list<string> $extraArgs
        * @return array{0:int,1:string,2:string}
        */
-      $runChild = static function (string $storageDir, string $code, array $extraArgs = []) use ($kit, $bootstrap): array {
+      $runChild = static function (string $storageDir, string $code, array $extraArgs = [], null|string $kitDir = null) use ($kit, $bootstrap): array {
+         $activeKit = $kitDir ?? $kit;
          $pipes = [];
          $Process = proc_open(
-            array_values([PHP_BINARY, '-d', 'opcache.jit=0', '-r', "{$bootstrap}\n{$code}", $kit, $storageDir, BOOTGLY_ROOT_BASE, ...$extraArgs]),
+            array_values([PHP_BINARY, '-d', 'opcache.jit=0', '-r', "{$bootstrap}\n{$code}", $activeKit, $storageDir, BOOTGLY_ROOT_BASE, ...$extraArgs]),
             [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $pipes,
-            $kit
+            $activeKit
          );
          if (is_resource($Process) === false) {
             return [-1, '', 'proc_open failed'];
@@ -303,25 +314,26 @@ PHP;
             $schedExitA = proc_close($ProcessA);
          }
 
-         $alphaStatePath = "{$storage}/projects/Alpha/schedule/state.json";
-         $betaStatePath = "{$storage}/projects/Beta/schedule/state.json";
+         $alphaStatePath = "{$alphaStorage}/schedule/state.json";
+         $betaStatePath = "{$betaStorage}/schedule/state.json";
          $alphaState = json_decode((string) @file_get_contents($alphaStatePath), true);
          $betaState = json_decode((string) @file_get_contents($betaStatePath), true);
 
          yield assert(
             assertion: $schedExitA === 0
                && $schedExitB === 0
-               && is_file("{$storage}/projects/Alpha/schedule/cleanup.lock") === true
-               && is_file("{$storage}/projects/Beta/schedule/cleanup.lock") === true
+               && is_file("{$alphaStorage}/schedule/cleanup.lock") === true
+               && is_file("{$betaStorage}/schedule/cleanup.lock") === true
                && is_file("{$storage}/schedule/state.json") === false
+               && is_dir("{$storage}/projects") === false
                && is_array($alphaState) && ($alphaState['cleanup'] ?? null) === $tsAlpha
                && is_array($betaState) && ($betaState['cleanup'] ?? null) === $tsBeta
                && @file_get_contents("{$outDir}/schedule-alpha.log") === 'Alpha|Alpha|concurrent'
                && @file_get_contents("{$outDir}/schedule-beta.log") === 'Beta|Beta',
-            description: "Criterion 1a: Alpha and Beta run locked `cleanup` schedules concurrently in isolated storage/projects/<Name>/schedule/ (errA={$schedErrA}, errB={$schedErrB})"
+            description: "Criterion 1a: Alpha and Beta run locked `cleanup` schedules concurrently in isolated projects/<Name>/storage/schedule/ ignoring BOOTGLY_STORAGE_DIR (errA={$schedErrA}, errB={$schedErrB})"
          );
 
-         // @ Seed one job on queue `default` in Alpha and one in Beta (default Config -> storage/projects/<Name>/queues)
+         // @ Seed one job on queue `default` in Alpha and one in Beta (default Config -> projects/<Name>/storage/queues)
          $seedQueue = <<<'PHP'
 $name = $argv[4];
 $handler = $argv[5];
@@ -336,8 +348,8 @@ PHP;
          [$seedExitA, $queuePathA] = $runChild($storage, $seedQueue, ['Alpha', 'E2EAlphaDefaultHandler', 'from-alpha']);
          [$seedExitB, $queuePathB] = $runChild($storage, $seedQueue, ['Beta', 'E2EBetaDefaultHandler', 'from-beta']);
 
-         $alphaReadyBefore = glob("{$storage}/projects/Alpha/queues/default/ready/*.job") ?: [];
-         $betaReadyBefore = glob("{$storage}/projects/Beta/queues/default/ready/*.job") ?: [];
+         $alphaReadyBefore = glob("{$alphaStorage}/queues/default/ready/*.job") ?: [];
+         $betaReadyBefore = glob("{$betaStorage}/queues/default/ready/*.job") ?: [];
 
          // @ Drain Alpha and Beta `default` queues concurrently via ProjectCommand
          $drainCode = "exit(\$Project->run([\$argv[4], 'queue', 'run', 'default'], ['workers' => '1', 'stop-when-empty' => true, 'sleep' => '0.02']) ? 0 : 1);";
@@ -376,33 +388,41 @@ PHP;
 
          yield assert(
             assertion: $seedExitA === 0 && $seedExitB === 0
-               && $queuePathA === "{$storage}/projects/Alpha/queues"
-               && $queuePathB === "{$storage}/projects/Beta/queues"
+               && $queuePathA === "{$alphaStorage}/queues"
+               && $queuePathB === "{$betaStorage}/queues"
                && count($alphaReadyBefore) === 1
                && count($betaReadyBefore) === 1
                && is_dir("{$storage}/queues") === false
+               && is_dir("{$storage}/projects") === false
                && $qExitA === 0 && $qExitB === 0
                && str_contains($qOutA . $qOutB, 'BOOT_ENTRY_RAN') === false
                && trim((string) @file_get_contents("{$outDir}/queue-alpha.log")) === 'Alpha|Alpha|from-alpha'
                && trim((string) @file_get_contents("{$outDir}/queue-beta.log")) === 'Beta|Beta|from-beta',
-            description: 'Criterion 1b: Alpha and Beta drain same-named queue `default` concurrently with distinct handlers under isolated storage/projects/<Name>/queues/'
+            description: 'Criterion 1b: Alpha and Beta drain same-named queue `default` concurrently with distinct handlers under isolated projects/<Name>/storage/queues/'
          );
 
-         // # Criterion 2 — Session (File & Cache) and JWT\Vault isolation between Alpha and Beta
+         // # Criterion 2 — Session (File, Cache, PHPSID_<hash8> cookie), Router\MCP, and JWT\Vault isolation between Alpha and Beta
          $c2AlphaCode = <<<'PHP'
 use Bootgly\ABI\Context;
+use Bootgly\ABI\Resources\Cache;
+use Bootgly\ABI\Resources\Cache\Drivers\Shared;
+use Bootgly\API\RPC;
 use Bootgly\API\Security\JWT;
 use Bootgly\API\Security\JWT\Failures;
 use Bootgly\API\Security\JWT\Tokens;
 use Bootgly\API\Security\JWT\Usage;
 use Bootgly\API\Security\JWT\Vault;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handlers\Cache as CacheSession;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handlers\File as FileSession;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\MCP;
 
 $Proj = require BOOTGLY_WORKING_DIR . 'projects/Alpha/Alpha.Project.php';
 $Proj->mount();
 
 $sessionsDir = Context::locate('sessions');
+$cookieName = Session::resolve();
+$expectedCookie = 'PHPSID_' . substr(hash('sha256', Context::identify()), 0, 8);
 $FileA = new FileSession();
 $fileSid = bin2hex(random_bytes(16));
 $filePayload = serialize(['project' => 'Alpha', 'user' => 1]);
@@ -421,6 +441,39 @@ if ($hasOpenssl) {
    $cacheKeyHash = hash('sha256', (string) @file_get_contents("{$sessionsDir}/.cache.key"));
 }
 
+$hasSysv = extension_loaded('sysvshm') === true && extension_loaded('sysvsem') === true;
+$mcpPrefix = '';
+$mcpSegment = 0;
+$mcpStampsSegment = 0;
+if ($hasSysv) {
+   $MCPCore = new RPC\MCP(
+      name: 'AlphaMCP',
+      version: '1.0.0',
+      Lister: static fn (mixed $context): array => [],
+      Caller: static fn (string $name, array $arguments, mixed $context): array => ['content' => [], 'isError' => false]
+   );
+   $MCP = new MCP($MCPCore);
+   $MCPCache = (new ReflectionProperty(MCP::class, 'Cache'))->getValue($MCP);
+   $MCPStamps = (new ReflectionProperty(MCP::class, 'Stamps'))->getValue($MCP);
+   try {
+      if ($MCPCache instanceof Cache) {
+         $mcpPrefix = $MCPCache->Driver->Config->prefix;
+         $mcpSegment = $MCPCache->Driver->Config->segment;
+      }
+      if ($MCPStamps instanceof Cache) {
+         $mcpStampsSegment = $MCPStamps->Driver->Config->segment;
+      }
+   }
+   finally {
+      if ($MCPCache instanceof Cache && $MCPCache->Driver instanceof Shared) {
+         $MCPCache->Driver->destroy();
+      }
+      if ($MCPStamps instanceof Cache && $MCPStamps->Driver instanceof Shared) {
+         $MCPStamps->Driver->destroy();
+      }
+   }
+}
+
 $VaultA = new Vault();
 $VaultA->write('revoked:1', 'alpha-record', 120);
 $TokensA = new Tokens($VaultA);
@@ -437,6 +490,8 @@ $vaultSecretHash = hash('sha256', (string) @file_get_contents("{$VaultA->path}{$
 
 echo json_encode([
    'sessionsDir' => $sessionsDir,
+   'cookieName' => $cookieName,
+   'expectedCookie' => $expectedCookie,
    'fileSid' => $fileSid,
    'fileOk' => $fileOk,
    'fileSecretHash' => $fileSecretHash,
@@ -444,6 +499,10 @@ echo json_encode([
    'cacheSid' => $cacheSid,
    'cacheOk' => $cacheOk,
    'cacheKeyHash' => $cacheKeyHash,
+   'hasSysv' => $hasSysv,
+   'mcpPrefix' => $mcpPrefix,
+   'mcpSegment' => $mcpSegment,
+   'mcpStampsSegment' => $mcpStampsSegment,
    'refresh' => $IssuedA->refresh,
    'replayToken' => $replayToken,
    'firstValid' => $firstA->valid,
@@ -459,26 +518,49 @@ PHP;
 
          $c2BetaCode = <<<'PHP'
 use Bootgly\ABI\Context;
+use Bootgly\ABI\Resources\Cache;
+use Bootgly\ABI\Resources\Cache\Drivers\Shared;
+use Bootgly\API\RPC;
 use Bootgly\API\Security\JWT;
 use Bootgly\API\Security\JWT\Tokens;
 use Bootgly\API\Security\JWT\Usage;
 use Bootgly\API\Security\JWT\Vault;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handler;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handlers\Cache as CacheSession;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handlers\File as FileSession;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\MCP;
 
 $alpha = json_decode($argv[4], true);
 $Proj = require BOOTGLY_WORKING_DIR . 'projects/Beta/Beta.Project.php';
 $Proj->mount();
 
 $sessionsDir = Context::locate('sessions');
+$cookieName = Session::resolve();
+$expectedCookie = 'PHPSID_' . substr(hash('sha256', Context::identify()), 0, 8);
 $FileB = new FileSession();
 $fileSid = (string) $alpha['fileSid'];
 $crossFileRead = $FileB->read($fileSid);
 Handler::$instance = $FileB;
 $SessionB = new Session($fileSid);
 $sessionLoaded = $SessionB->loaded;
+
+// @ Per-project PHPSID_<hash8> cookie isolation on Request->Session lookup
+$betaSid = bin2hex(random_bytes(16));
+$FileB->write($betaSid, serialize(['project' => 'Beta', 'user' => 2]));
+$buildRequest = static function (string $cookieHeader): Request {
+   $Request = new Request();
+   $Request->Header->append('Cookie', $cookieHeader);
+
+   return $Request;
+};
+$betaCookieSession = $buildRequest("{$cookieName}={$betaSid}")->Session;
+$betaCookieLoaded = $betaCookieSession instanceof Session && $betaCookieSession->loaded === true && $betaCookieSession->id === $betaSid;
+$crossCookieSession = $buildRequest(((string) $alpha['cookieName']) . "={$betaSid}")->Session;
+$crossCookieRejected = $crossCookieSession instanceof Session && $crossCookieSession->loaded === false;
+$bareCookieSession = $buildRequest("PHPSID={$betaSid}")->Session;
+$bareCookieRejected = $bareCookieSession instanceof Session && $bareCookieSession->loaded === false;
 
 // @ Copy Alpha's raw encrypted/MACed session file into Beta's dir — distinct HMAC secret must reject it
 @copy($alpha['sessionsDir'] . "/session_{$fileSid}", "{$sessionsDir}/session_{$fileSid}");
@@ -492,6 +574,38 @@ if (($alpha['hasOpenssl'] ?? false) === true) {
    $CacheB = new CacheSession();
    $crossCacheRead = $CacheB->read((string) $alpha['cacheSid']);
    $cacheKeyHash = hash('sha256', (string) @file_get_contents("{$sessionsDir}/.cache.key"));
+}
+
+$mcpPrefix = '';
+$mcpSegment = 0;
+$mcpStampsSegment = 0;
+if (($alpha['hasSysv'] ?? false) === true) {
+   $MCPCore = new RPC\MCP(
+      name: 'BetaMCP',
+      version: '1.0.0',
+      Lister: static fn (mixed $context): array => [],
+      Caller: static fn (string $name, array $arguments, mixed $context): array => ['content' => [], 'isError' => false]
+   );
+   $MCP = new MCP($MCPCore);
+   $MCPCache = (new ReflectionProperty(MCP::class, 'Cache'))->getValue($MCP);
+   $MCPStamps = (new ReflectionProperty(MCP::class, 'Stamps'))->getValue($MCP);
+   try {
+      if ($MCPCache instanceof Cache) {
+         $mcpPrefix = $MCPCache->Driver->Config->prefix;
+         $mcpSegment = $MCPCache->Driver->Config->segment;
+      }
+      if ($MCPStamps instanceof Cache) {
+         $mcpStampsSegment = $MCPStamps->Driver->Config->segment;
+      }
+   }
+   finally {
+      if ($MCPCache instanceof Cache && $MCPCache->Driver instanceof Shared) {
+         $MCPCache->Driver->destroy();
+      }
+      if ($MCPStamps instanceof Cache && $MCPStamps->Driver instanceof Shared) {
+         $MCPStamps->Driver->destroy();
+      }
+   }
 }
 
 $VaultB = new Vault();
@@ -509,12 +623,20 @@ $vaultSecretHash = hash('sha256', (string) @file_get_contents("{$VaultB->path}{$
 
 echo json_encode([
    'sessionsDir' => $sessionsDir,
+   'cookieName' => $cookieName,
+   'expectedCookie' => $expectedCookie,
+   'betaCookieLoaded' => $betaCookieLoaded,
+   'crossCookieRejected' => $crossCookieRejected,
+   'bareCookieRejected' => $bareCookieRejected,
    'crossFileRead' => $crossFileRead,
    'sessionLoaded' => $sessionLoaded,
    'forgedFileRead' => $forgedFileRead,
    'fileSecretHash' => $fileSecretHash,
    'crossCacheRead' => $crossCacheRead,
    'cacheKeyHash' => $cacheKeyHash,
+   'mcpPrefix' => $mcpPrefix,
+   'mcpSegment' => $mcpSegment,
+   'mcpStampsSegment' => $mcpStampsSegment,
    'crossVaultRead' => $crossVaultRead,
    'crossRefresh' => $crossRefresh,
    'replayValidInB' => $replayInB->valid,
@@ -530,6 +652,14 @@ PHP;
          yield assert(
             assertion: $c2AlphaValid === true
                && $c2ExitB === 0 && is_array($c2Beta)
+               && ($c2Alpha['sessionsDir'] ?? '') === "{$alphaStorage}/sessions"
+               && ($c2Beta['sessionsDir'] ?? '') === "{$betaStorage}/sessions"
+               && ($c2Alpha['cookieName'] ?? '') === ($c2Alpha['expectedCookie'] ?? '')
+               && ($c2Beta['cookieName'] ?? '') === ($c2Beta['expectedCookie'] ?? '')
+               && ($c2Alpha['cookieName'] ?? '') !== ($c2Beta['cookieName'] ?? '')
+               && ($c2Beta['betaCookieLoaded'] ?? false) === true
+               && ($c2Beta['crossCookieRejected'] ?? false) === true
+               && ($c2Beta['bareCookieRejected'] ?? false) === true
                && ($c2Alpha['fileOk'] ?? false) === true
                && ($c2Alpha['cacheOk'] ?? false) === true
                && ($c2Alpha['firstValid'] ?? false) === true
@@ -541,25 +671,52 @@ PHP;
                && ($c2Alpha['sessionsDir'] ?? '') !== ($c2Beta['sessionsDir'] ?? '')
                && ($c2Alpha['fileSecretHash'] ?? '') !== ($c2Beta['fileSecretHash'] ?? '')
                && (($c2Alpha['hasOpenssl'] ?? false) === false || ($c2Alpha['cacheKeyHash'] ?? '') !== ($c2Beta['cacheKeyHash'] ?? ''))
+               && (($c2Alpha['hasSysv'] ?? false) === false || (
+                  ($c2Alpha['mcpPrefix'] ?? '') === 'Alpha:mcp:'
+                  && ($c2Beta['mcpPrefix'] ?? '') === 'Beta:mcp:'
+                  && ($c2Alpha['mcpSegment'] ?? 0) > 0
+                  && ($c2Beta['mcpSegment'] ?? 0) > 0
+                  && $c2Alpha['mcpSegment'] !== $c2Beta['mcpSegment']
+                  && ($c2Alpha['mcpStampsSegment'] ?? 0) > 0
+                  && ($c2Beta['mcpStampsSegment'] ?? 0) > 0
+                  && $c2Alpha['mcpStampsSegment'] !== $c2Beta['mcpStampsSegment']
+               ))
                && array_key_exists('crossVaultRead', $c2Beta) && $c2Beta['crossVaultRead'] === null
                && ($c2Beta['crossRefresh'] ?? true) === false
                && ($c2Beta['replayValidInB'] ?? false) === true
                && ($c2Beta['blockedValidInB'] ?? false) === true
+               && str_starts_with((string) ($c2Alpha['vaultPath'] ?? ''), "{$alphaStorage}/")
+               && str_starts_with((string) ($c2Beta['vaultPath'] ?? ''), "{$betaStorage}/")
                && ($c2Alpha['vaultPath'] ?? '') !== ($c2Beta['vaultPath'] ?? '')
                && ($c2Alpha['vaultPrefix'] ?? '') === 'Alpha:jwt_'
                && ($c2Beta['vaultPrefix'] ?? '') === 'Beta:jwt_'
                && ($c2Alpha['vaultSecretHash'] ?? '') !== ($c2Beta['vaultSecretHash'] ?? ''),
-            description: "Criterion 2: Session (File & Cache) and JWT\\Vault isolate directories, HMAC keys, records and revocations across Alpha and Beta (exitA={$c2ExitA}, exitB={$c2ExitB}, outA={$c2OutA}, outB={$c2OutB}, errA={$c2ErrA}, errB={$c2ErrB})"
+            description: "Criterion 2: Session (File, Cache, PHPSID_<hash8> cookie), Router\\MCP and JWT\\Vault isolate directories, prefixes, SysV segments, HMAC keys, records and revocations across Alpha and Beta (exitA={$c2ExitA}, exitB={$c2ExitB}, outA={$c2OutA}, outB={$c2OutB}, errA={$c2ErrA}, errB={$c2ErrB})"
          );
 
-         // # Criterion 3 — Shared storage/projects (0755 fresh, 1775 sticky ACL),
-         //   sticky 1775 working across Process\State + Session\Handlers\{File,Cache},
-         //   non-sticky 0775 refused by State::protect() + Cache fallback STDERR warning, & Downloads::sweep isolation
-         $freshProjectsStat = @lstat("{$storage}/projects");
-         $freshProjectsMode = is_array($freshProjectsStat) ? ((int) $freshProjectsStat['mode'] & 07777) : -1;
+         // # Criterion 3 — Project-local storage (0700 non-root / 0755 root fresh, sticky 1775 ancestor),
+         //   global storage/pids/ across Process\State + States, real Linux setfacl -d default ACL (0600 files),
+         //   non-sticky 0775 ancestor refusal with chmod +t (1775) guidance, & Downloads::sweep isolation
+         $freshAlphaStorageStat = @lstat($alphaStorage);
+         $freshAlphaStorageMode = is_array($freshAlphaStorageStat) ? ((int) $freshAlphaStorageStat['mode'] & 07777) : -1;
+         $expectedFreshStorageMode = $EUID === 0 ? 0755 : 0700;
 
          mkdir($aclStorage, 0755, true);
          chmod($aclStorage, 01775);
+         foreach (['Alpha', 'Beta'] as $projectName) {
+            mkdir("{$aclKit}/projects/{$projectName}", 0755, true);
+            file_put_contents("{$aclKit}/projects/{$projectName}/{$projectName}.Project.php", <<<PHP
+<?php
+use Bootgly\\API\\Projects\\Project;
+
+return new Project(
+   boot: static function (): void {},
+   exportable: false,
+   name: '{$projectName}'
+);
+PHP);
+         }
+         chmod("{$aclKit}/projects/Alpha", 01775);
 
          $holderCode = <<<'PHP'
 $name = $argv[4];
@@ -585,16 +742,16 @@ PHP;
          $hPipesA = [];
          $hPipesB = [];
          $HolderA = proc_open(
-            [PHP_BINARY, '-d', 'opcache.jit=0', '-r', "{$bootstrap}\n{$holderCode}", $kit, $aclStorage, BOOTGLY_ROOT_BASE, 'Alpha', '8801'],
+            [PHP_BINARY, '-d', 'opcache.jit=0', '-r', "{$bootstrap}\n{$holderCode}", $aclKit, $aclStorage, BOOTGLY_ROOT_BASE, 'Alpha', '8801'],
             [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $hPipesA,
-            $kit
+            $aclKit
          );
          $HolderB = proc_open(
-            [PHP_BINARY, '-d', 'opcache.jit=0', '-r', "{$bootstrap}\n{$holderCode}", $kit, $aclStorage, BOOTGLY_ROOT_BASE, 'Beta', '8802'],
+            [PHP_BINARY, '-d', 'opcache.jit=0', '-r', "{$bootstrap}\n{$holderCode}", $aclKit, $aclStorage, BOOTGLY_ROOT_BASE, 'Beta', '8802'],
             [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $hPipesB,
-            $kit
+            $aclKit
          );
 
          $readLine = static function (mixed $stream): string {
@@ -633,7 +790,7 @@ echo json_encode([
    'list' => States::list(),
 ]);
 PHP;
-            [$scanExit, $scanOut, $scanErr] = $runChild($aclStorage, $scanCode);
+            [$scanExit, $scanOut, $scanErr] = $runChild($aclStorage, $scanCode, [], $aclKit);
             $scanned = json_decode($scanOut, true);
          }
          finally {
@@ -660,10 +817,12 @@ PHP;
             }
          }
 
-         $aclProjectsStat = @lstat("{$aclStorage}/projects");
-         $aclProjectsMode = is_array($aclProjectsStat) ? ((int) $aclProjectsStat['mode'] & 07777) : -1;
+         clearstatcache(true, "{$aclKit}/projects/Alpha");
+         $aclAlphaParentStat = @lstat("{$aclKit}/projects/Alpha");
+         $aclAlphaParentMode = is_array($aclAlphaParentStat) ? ((int) $aclAlphaParentStat['mode'] & 07777) : -1;
 
          $stickySessionCode = <<<'PHP'
+use Bootgly\ABI\Context;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handlers\Cache as CacheSession;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handlers\File as FileSession;
 
@@ -678,9 +837,9 @@ if (function_exists('openssl_encrypt')) {
    $cSid = bin2hex(random_bytes(16));
    $cacheOk = $Cache->write($cSid, 'sticky-cache') && $Cache->read($cSid) === 'sticky-cache';
 }
-echo json_encode(['fileOk' => $fileOk, 'cacheOk' => $cacheOk]);
+echo json_encode(['sessionsDir' => Context::locate('sessions'), 'fileOk' => $fileOk, 'cacheOk' => $cacheOk]);
 PHP;
-         [$stickySessExit, $stickySessOut, $stickySessErr] = $runChild($aclStorage, $stickySessionCode);
+         [$stickySessExit, $stickySessOut, $stickySessErr] = $runChild($aclStorage, $stickySessionCode, [], $aclKit);
          $stickySess = json_decode($stickySessOut, true);
 
          $pidA = (int) (explode(':', $readyA)[1] ?? 0);
@@ -696,10 +855,14 @@ PHP;
          $listedStates = is_array($scanned) && is_array($scanned['list'] ?? null) ? $scanned['list'] : [];
 
          yield assert(
-            assertion: $freshProjectsMode === 0755
-               && $aclProjectsMode === 01775
+            assertion: $freshAlphaStorageMode === $expectedFreshStorageMode
+               && is_dir("{$storage}/projects") === false
+               && is_dir("{$aclStorage}/projects") === false
+               && $aclAlphaParentMode === 01775
                && str_starts_with($readyA, 'READY:')
                && str_starts_with($readyB, 'READY:')
+               && str_starts_with($pidFileA, "{$aclStorage}/pids/")
+               && str_starts_with($pidFileB, "{$aclStorage}/pids/")
                && $scanExit === 0 && is_array($scanned)
                && ($entryA['master'] ?? null) === $pidA
                && ($entryB['master'] ?? null) === $pidB
@@ -708,17 +871,151 @@ PHP;
                && in_array($pidFileA, $listedStates, true)
                && in_array($pidFileB, $listedStates, true)
                && $stickySessExit === 0 && is_array($stickySess)
+               && ($stickySess['sessionsDir'] ?? '') === "{$aclKit}/projects/Alpha/storage/sessions"
                && ($stickySess['fileOk'] ?? false) === true
                && ($stickySess['cacheOk'] ?? false) === true,
-            description: 'Criterion 3a: fresh kit creates storage/projects as 0755, sticky 1775 creates storage/projects as 1775 and passes Process\\State, States::scan() and Session\\Handlers\\{File,Cache} (fresh='
-               . decoct($freshProjectsMode) . ', acl=' . decoct($aclProjectsMode) . ", readyA={$readyA}, readyB={$readyB}, scanErr={$scanErr}, sessErr={$stickySessErr})"
+            description: 'Criterion 3a: fresh kit creates projects/Alpha/storage as ' . decoct($expectedFreshStorageMode)
+               . ' (no storage/projects/), global storage/pids/ works under sticky 1775 across Process\\State and States::scan(), and sticky 1775 project ancestor passes Session\\Handlers\\{File,Cache} (fresh='
+               . decoct($freshAlphaStorageMode) . ', aclParent=' . decoct($aclAlphaParentMode) . ", readyA={$readyA}, readyB={$readyB}, scanErr={$scanErr}, sessOut={$stickySessOut}, sessErr={$stickySessErr})"
          );
 
-         // @ 3b. Non-sticky 0775 storage is refused by State::protect() AND causes Cache\Config::locate()
-         //   to fall back to /tmp with an explicit STDERR warning
-         $nonStickyStorage = "{$base}/nonsticky-kit/storage";
+         // @ 3a-ACL. Real Linux setfacl -d default-ACL check (cleanly gated when setfacl or FS ACLs are unavailable)
+         $defaultAclKit = "{$base}/default-acl-kit";
+         $defaultAclAlpha = "{$defaultAclKit}/projects/Alpha";
+         $defaultAclStorage = "{$defaultAclAlpha}/storage";
+         mkdir($defaultAclStorage, 0700, true);
+         mkdir("{$defaultAclKit}/storage", 0700, true);
+         file_put_contents("{$defaultAclAlpha}/Alpha.Project.php", <<<'PHP'
+<?php
+use Bootgly\API\Projects\Project;
+
+return new Project(
+   boot: static function (): void {},
+   exportable: false,
+   name: 'Alpha'
+);
+PHP);
+         $aclReady = false;
+         $aclSkipReason = 'setfacl command is unavailable';
+         $aclCanaryMode = -1;
+         if (trim((string) shell_exec('command -v setfacl 2>/dev/null')) !== '') {
+            $aclOut = [];
+            $aclRc = 1;
+            @exec('setfacl -d -m u::rwX,g::rwX,o::rX ' . escapeshellarg($defaultAclStorage) . ' 2>/dev/null', $aclOut, $aclRc);
+            if ($aclRc !== 0) {
+               $aclSkipReason = "setfacl -d failed with exit code {$aclRc}";
+            }
+            else {
+               // @ Canary proves the filesystem actually honors the default ACL by overriding umask(0077)
+               $canaryPath = "{$defaultAclStorage}/.acl-canary";
+               $previousMask = umask(0077);
+               try {
+                  $canaryWritten = @file_put_contents($canaryPath, 'canary') !== false;
+                  clearstatcache(true, $canaryPath);
+                  $canaryStat = @lstat($canaryPath);
+                  $aclCanaryMode = $canaryWritten && is_array($canaryStat)
+                     ? ((int) $canaryStat['mode'] & 0777)
+                     : -1;
+               }
+               finally {
+                  umask($previousMask);
+                  @unlink($canaryPath);
+               }
+
+               if ($aclCanaryMode >= 0 && ($aclCanaryMode & 0077) !== 0) {
+                  $aclReady = true;
+               }
+               else {
+                  $aclSkipReason = 'filesystem did not override umask(0077) under setfacl -d (canary=' . ($aclCanaryMode >= 0 ? decoct($aclCanaryMode) : 'missing') . ')';
+               }
+            }
+         }
+         if ($aclReady === true) {
+            $defaultAclCode = <<<'PHP'
+use Bootgly\ABI\Context;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Downloading\Downloads;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handlers\Cache as CacheSession;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handlers\File as FileSession;
+
+$Proj = require BOOTGLY_WORKING_DIR . 'projects/Alpha/Alpha.Project.php';
+$Proj->mount();
+$sessionsDir = Context::locate('sessions');
+$modeOf = static function (string $path): int {
+   clearstatcache(true, $path);
+   $stat = @lstat($path);
+
+   return is_array($stat) ? ((int) $stat['mode'] & 0777) : -1;
+};
+
+$File = new FileSession();
+$fSid = bin2hex(random_bytes(16));
+$fileOk = $File->write($fSid, 'acl-file') && $File->read($fSid) === 'acl-file';
+$fileSecretMode = $modeOf("{$sessionsDir}/.secret");
+$fileMode = $modeOf("{$sessionsDir}/session_{$fSid}");
+
+$hasOpenssl = function_exists('openssl_encrypt');
+$cacheOk = true;
+$cacheKeyMode = 0600;
+if ($hasOpenssl) {
+   $Cache = new CacheSession();
+   $cSid = bin2hex(random_bytes(16));
+   $cacheOk = $Cache->write($cSid, 'acl-cache') && $Cache->read($cSid) === 'acl-cache';
+   $cacheKeyMode = $modeOf("{$sessionsDir}/.cache.key");
+}
+
+$counter = Context::locate('srv.lock.downloads');
+$counterOk = Downloads::init(path: $counter);
+$counterMode = $modeOf($counter);
+Downloads::destroy();
+
+echo json_encode([
+   'fileOk' => $fileOk,
+   'fileSecretMode' => $fileSecretMode,
+   'fileMode' => $fileMode,
+   'cacheOk' => $cacheOk,
+   'cacheKeyMode' => $cacheKeyMode,
+   'counterOk' => $counterOk,
+   'counterMode' => $counterMode,
+]);
+PHP;
+            [$defAclExit, $defAclOut, $defAclErr] = $runChild("{$defaultAclKit}/storage", $defaultAclCode, [], $defaultAclKit);
+            $defAcl = json_decode($defAclOut, true);
+            yield assert(
+               assertion: $defAclExit === 0 && is_array($defAcl)
+                  && ($defAcl['fileOk'] ?? false) === true
+                  && ($defAcl['fileSecretMode'] ?? -1) === 0600
+                  && ($defAcl['fileMode'] ?? -1) === 0600
+                  && ($defAcl['cacheOk'] ?? false) === true
+                  && ($defAcl['cacheKeyMode'] ?? -1) === 0600
+                  && ($defAcl['counterOk'] ?? false) === true
+                  && ($defAcl['counterMode'] ?? -1) === 0600,
+               description: 'Criterion 3a (ACL): real setfacl -d default ACL (canary=' . decoct($aclCanaryMode) . ") overrides umask(0077) yet File/Cache sessions and Downloads counter clamp files to 0600 (out={$defAclOut}, err={$defAclErr})"
+            );
+         }
+         else {
+            yield (new Assertion(
+               description: "Criterion 3a (ACL): skipped — {$aclSkipReason}"
+            ))->skip();
+         }
+
+         // @ 3b. Non-sticky 0775 storage is refused by State::protect(), and non-sticky 0775 project ancestor
+         //   is refused by Context::prepare() and causes Cache\Config::locate() to fall back with chmod +t (1775) guidance
+         $nsKit = "{$base}/nonsticky-kit";
+         $nonStickyStorage = "{$nsKit}/storage";
          mkdir($nonStickyStorage, 0755, true);
          chmod($nonStickyStorage, 0775);
+         mkdir("{$nsKit}/projects/Alpha", 0755, true);
+         file_put_contents("{$nsKit}/projects/Alpha/Alpha.Project.php", <<<'PHP'
+<?php
+use Bootgly\API\Projects\Project;
+
+return new Project(
+   boot: static function (): void {},
+   exportable: false,
+   name: 'Alpha'
+);
+PHP);
+         chmod("{$nsKit}/projects/Alpha", 0775);
 
          $nonStickyStateCode = <<<'PHP'
 $Proj = require BOOTGLY_WORKING_DIR . 'projects/Alpha/Alpha.Project.php';
@@ -731,14 +1028,25 @@ catch (RuntimeException $Exception) {
    echo $Exception->getMessage();
 }
 PHP;
-         [$nsExit, $nsOut] = $runChild($nonStickyStorage, $nonStickyStateCode);
+         [$nsExit, $nsOut] = $runChild($nonStickyStorage, $nonStickyStateCode, [], $nsKit);
+
+         $nonStickyPrepareCode = <<<'PHP'
+use Bootgly\ABI\Context;
+
+$Proj = require BOOTGLY_WORKING_DIR . 'projects/Alpha/Alpha.Project.php';
+$Proj->mount();
+$ok = Context::prepare();
+echo json_encode(['ok' => $ok, 'reason' => Context::$reason]);
+PHP;
+         [$nsPrepExit, $nsPrepOut] = $runChild($nonStickyStorage, $nonStickyPrepareCode, [], $nsKit);
+         $nsPrep = json_decode($nsPrepOut, true);
 
          $cacheFallbackCode = <<<'PHP'
 $Proj = require BOOTGLY_WORKING_DIR . 'projects/Alpha/Alpha.Project.php';
 $Proj->mount();
 echo Bootgly\ABI\Resources\Cache\Config::locate();
 PHP;
-         [$cacheExit, $cacheLocated, $cacheStderr] = $runChild($nonStickyStorage, $cacheFallbackCode);
+         [$cacheExit, $cacheLocated, $cacheStderr] = $runChild($nonStickyStorage, $cacheFallbackCode, [], $nsKit);
          $cacheLocated = trim($cacheLocated);
          if ($cacheLocated !== '' && str_starts_with($cacheLocated, "{$base}/") === false) {
             $fallbackDirs[] = $cacheLocated;
@@ -746,13 +1054,19 @@ PHP;
 
          yield assert(
             assertion: $nsExit === 0
-               && str_contains($nsOut, 'group/world-writable without sticky bit (0775)')
+               && str_contains($nsOut, 'group-writable without sticky bit (0775')
+               && str_contains($nsOut, 'chmod +t')
+               && $nsPrepExit === 0 && is_array($nsPrep)
+               && ($nsPrep['ok'] ?? true) === false
+               && str_contains((string) ($nsPrep['reason'] ?? ''), 'chmod +t')
+               && str_contains((string) ($nsPrep['reason'] ?? ''), '1775')
                && $cacheExit === 0
                && ($EUID < 0 || str_contains($cacheLocated, "/bootgly-{$EUID}/"))
-               && str_starts_with($cacheLocated, $nonStickyStorage) === false
+               && str_starts_with($cacheLocated, $nsKit) === false
                && str_contains($cacheStderr, 'Cache\\Config::locate() fell back to temporary directory')
-               && str_contains($cacheStderr, 'group/world-writable'),
-            description: "Criterion 3b: non-sticky 0775 storage is refused by State::protect() and Cache\\Config::locate() warns on STDERR when falling back to /tmp (state={$nsOut}, located={$cacheLocated}, stderr={$cacheStderr})"
+               && str_contains($cacheStderr, 'chmod +t')
+               && str_contains($cacheStderr, '1775'),
+            description: "Criterion 3b: non-sticky 0775 storage is refused by State::protect() and non-sticky 0775 project ancestor fails Context::prepare() and Cache\\Config::locate() with chmod +t (1775) guidance (state={$nsOut}, prep={$nsPrepOut}, located={$cacheLocated}, stderr={$cacheStderr})"
          );
 
          // @ 3c. Downloads::sweep(0) in Beta preserves live upload files in Alpha
@@ -783,8 +1097,8 @@ PHP;
 
          yield assert(
             assertion: $upExitA === 0 && $upExitB === 0
-               && str_ends_with($uploadsA, 'projects/Alpha/temp/files/downloaded/')
-               && str_ends_with($uploadsB, 'projects/Beta/temp/files/downloaded/')
+               && str_ends_with($uploadsA, 'projects/Alpha/storage/temp/files/downloaded/')
+               && str_ends_with($uploadsB, 'projects/Beta/storage/temp/files/downloaded/')
                && is_file("{$uploadsB}beta-orphan.upload") === false
                && is_file("{$uploadsA}alpha-live.upload") === true
                && file_get_contents("{$uploadsA}alpha-live.upload") === str_repeat('A', 1024),
@@ -964,7 +1278,7 @@ PHP;
 
          yield assert(
             assertion: $c5Exit === 0 && is_array($c5)
-               && ($c5['path'] ?? '') === "{$storage}/projects/Alpha/queues"
+               && ($c5['path'] ?? '') === "{$alphaStorage}/queues"
                && ($c5['count'] ?? 0) === 1000
                && ($c5['fifo'] ?? false) === true
                && ($c5['remaining'] ?? -1) === 0,
@@ -1128,7 +1442,7 @@ PHP;
             if (
                str_contains($rendered, "StartLimitIntervalSec=0\n") === false
                || str_contains($rendered, 'StartLimitBurst=') === true
-               || str_contains($rendered, "Restart=on-failure\n") === false
+               || str_contains($rendered, "Restart=always\n") === false
                || str_contains($rendered, "RestartSec=5\n") === false
             ) {
                $allAlphaResilient = false;
@@ -1139,18 +1453,46 @@ PHP;
          $alphaSchedule = is_array($alphaUnits[1] ?? null) ? $alphaUnits[1] : [];
          $alphaQueue = is_array($alphaUnits[2] ?? null) ? $alphaUnits[2] : [];
          $betaQueue = is_array($betaUnits[2] ?? null) ? $betaUnits[2] : [];
+         $alphaServerRendered = is_string($alphaServer['rendered'] ?? null) ? $alphaServer['rendered'] : '';
          $alphaScheduleRendered = is_string($alphaSchedule['rendered'] ?? null) ? $alphaSchedule['rendered'] : '';
          $alphaQueueRendered = is_string($alphaQueue['rendered'] ?? null) ? $alphaQueue['rendered'] : '';
+         $betaQueueRendered = is_string($betaQueue['rendered'] ?? null) ? $betaQueue['rendered'] : '';
+
+         // @ Non-root systemd staging lands under projects/<Name>/storage/systemd/ (not kit storage/systemd/)
+         $stagingChecked = true;
+         $stagingOk = true;
+         $stagingDebug = '';
+         if ($EUID !== 0 && trim((string) shell_exec('command -v systemctl 2>/dev/null')) !== '') {
+            $stageCode = <<<'PHP'
+ob_start();
+$ok = $Project->run(['Alpha', 'startup'], []);
+$out = (string) ob_get_clean();
+echo json_encode(['ok' => $ok, 'out' => $out]);
+PHP;
+            [$stageExit, $stageOut, $stageErr] = $runChild($storage, $stageCode);
+            $stagedUnitPath = "{$alphaStorage}/systemd/bootgly-Alpha.service";
+            $stagedUnit = is_file($stagedUnitPath) ? (string) file_get_contents($stagedUnitPath) : '';
+            $stagingOk = $stageExit === 0
+               && is_file($stagedUnitPath) === true
+               && is_dir("{$storage}/systemd") === false
+               && str_contains($stagedUnit, "Restart=always\n")
+               && str_contains($stagedUnit, "project Alpha start -f --wait=auto\n");
+            $stagingDebug = "stageExit={$stageExit}, stageOut={$stageOut}, stageErr={$stageErr}, staged={$stagedUnitPath}";
+         }
+         else {
+            $stagingChecked = false;
+         }
 
          yield assert(
             assertion: $c7Exit === 0
                && $allAlphaResilient === true
                && ($alphaServer['unit'] ?? '') === 'bootgly-Alpha.service'
+               && str_contains($alphaServerRendered, "project Alpha start -f --wait=auto\n")
                && ($alphaSchedule['unit'] ?? '') === 'bootgly-Alpha.schedule.service'
                && str_contains($alphaScheduleRendered, "ExecReload=/bin/kill -USR2 \$MAINPID\n")
-               && str_contains($alphaScheduleRendered, "project Alpha schedule run\n")
+               && str_contains($alphaScheduleRendered, "project Alpha schedule run --wait=auto\n")
                && ($alphaQueue['unit'] ?? '') === 'bootgly-Alpha.queue.service'
-               && str_contains($alphaQueueRendered, "project Alpha queue run\n")
+               && str_contains($alphaQueueRendered, "project Alpha queue run --wait=auto\n")
                && str_contains($alphaQueueRendered, 'ExecReload=') === false
                && ($alphaServer['after'] ?? []) === [
                   'postgresql.service', 'mysql.service', 'mysqld.service', 'mariadb.service',
@@ -1158,15 +1500,19 @@ PHP;
                ]
                && count($betaUnits) === 3
                && ($betaQueue['unit'] ?? '') === 'bootgly-Beta.queue.service'
+               && str_contains($betaQueueRendered, "Restart=always\n")
+               && str_contains($betaQueueRendered, "project Beta queue run --wait=auto\n")
                && ($betaQueue['after'] ?? []) === ['redis.service', 'redis-server.service', 'valkey.service']
                && str_contains($backoffRendered, "RestartSteps=5\n")
-               && str_contains($backoffRendered, "RestartMaxDelaySec=60\n"),
-            description: "Criterion 7: ProjectCommand renders StartLimitIntervalSec=0, Restart=on-failure, RestartSec=5, backoff, schedule ExecReload, Redis/Valkey After=, and queue service units (err={$c7Err})"
+               && str_contains($backoffRendered, "RestartMaxDelaySec=60\n")
+               && ($stagingChecked === false || $stagingOk === true),
+            description: "Criterion 7: ProjectCommand renders StartLimitIntervalSec=0, Restart=always, RestartSec=5, --wait=auto, backoff, schedule ExecReload, Redis/Valkey After=, queue service units, and stages under projects/<Name>/storage/systemd/ (err={$c7Err}, {$stagingDebug})"
          );
 
-         // # Criterion 8 — Types::Decimal requires ->size() on MySQL/PostgreSQL; literal match() on live SQLite
+         // # Criterion 8 — Types::Decimal requires ->size() on MySQL/PostgreSQL/SQLite; live SQLite exact-decimal TEXT round-trip & literal match()
          $MySQL = (new SQL(['driver' => 'mysql']))->structure();
          $PostgreSQL = (new SQL(['driver' => 'pgsql']))->structure();
+         $SQLiteSchema = (new SQL(['driver' => 'sqlite']))->structure();
 
          $captureInvalid = static function (callable $call): null|string {
             try {
@@ -1199,6 +1545,16 @@ PHP;
                $Table->change('total', Types::Decimal);
             });
          });
+         $sqliteCreateErr = $captureInvalid(static function () use ($SQLiteSchema): void {
+            $SQLiteSchema->create('invoices', static function (Blueprint $Table): void {
+               $Table->add('total', Types::Decimal);
+            });
+         });
+         $sqliteAlterErr = $captureInvalid(static function () use ($SQLiteSchema): void {
+            $SQLiteSchema->alter('invoices', static function (Blueprint $Table): void {
+               $Table->add('tax', Types::Decimal);
+            });
+         });
 
          $mysqlSized = $MySQL->create('invoices', static function (Blueprint $Table): void {
             $Table->add('total', Types::Decimal)->size(15, 2);
@@ -1206,8 +1562,12 @@ PHP;
          $pgSized = $PostgreSQL->create('invoices', static function (Blueprint $Table): void {
             $Table->add('total', Types::Decimal)->size(15, 2);
          });
+         $sqliteSized = $SQLiteSchema->create('invoices', static function (Blueprint $Table): void {
+            $Table->add('total', Types::Decimal)->size(15, 2);
+         });
 
          $sqliteLiteralOk = true;
+         $sqliteDecimalOk = true;
          $sqliteDebug = '';
          if (extension_loaded('sqlite3') === true) {
             $Database = new SQL(['driver' => 'sqlite', 'database' => ':memory:', 'pool' => ['min' => 0, 'max' => 1]]);
@@ -1261,6 +1621,28 @@ PHP;
                && $ci === ['HELLO%World_1!']
                && str_contains($ciSQL, 'LOWER(')
                && str_contains($ciSQL, "ESCAPE '!'");
+
+            // @ Exact-decimal TEXT round-trip on live SQLite
+            $Schema = $Database->structure();
+            $CreateInvoices = $Schema->create('invoices', static function (Blueprint $Table): void {
+               $Table->add('id', Types::Integer)->constrain(Keys::Primary)->generate();
+               $Table->add('total', Types::Decimal)->size(19, 2);
+            });
+            $Database->await($Database->query($CreateInvoices));
+            $expectedDecimals = ['19.90', '0.10', '12345678901234567.89'];
+            $InsertInvoices = $Database->table(new Identifier('invoices'))
+               ->insert()
+               ->set(new Identifier('total'), ...$expectedDecimals);
+            $Database->await($Database->query($InsertInvoices));
+            $SelectInvoices = $Database->table(new Identifier('invoices'))
+               ->select(new Identifier('total'), new Expression('typeof("total") AS "storage"'))
+               ->order(Orders::Asc, new Identifier('id'));
+            $InvoicesOp = $Database->query($SelectInvoices);
+            $Database->await($InvoicesOp);
+            $totals = array_map(static fn (array $row): mixed => $row['total'], $InvoicesOp->rows);
+            $storages = array_map(static fn (array $row): mixed => $row['storage'], $InvoicesOp->rows);
+            $sqliteDecimalOk = $totals === $expectedDecimals && $storages === ['text', 'text', 'text'];
+
             $sqliteDebug = (string) json_encode([
                'pct' => $pct,
                'pctSQL' => $pctSQL,
@@ -1269,18 +1651,24 @@ PHP;
                'bang' => $bang,
                'ci' => $ci,
                'ciSQL' => $ciSQL,
+               'totals' => $totals,
+               'storages' => $storages,
             ]);
          }
 
          yield assert(
-            assertion: $mysqlCreateErr === 'Types::Decimal requires ->size(precision, scale).'
-               && $mysqlAlterErr === 'Types::Decimal requires ->size(precision, scale).'
-               && $pgCreateErr === 'Types::Decimal requires ->size(precision, scale).'
-               && $pgAlterErr === 'Types::Decimal requires ->size(precision, scale).'
+            assertion: $mysqlCreateErr === 'Types::Decimal column "total" requires ->size(precision, scale).'
+               && $mysqlAlterErr === 'Types::Decimal column "tax" requires ->size(precision, scale).'
+               && $pgCreateErr === 'Types::Decimal column "total" requires ->size(precision, scale).'
+               && $pgAlterErr === 'Types::Decimal column "total" requires ->size(precision, scale).'
+               && $sqliteCreateErr === 'Types::Decimal column "total" requires ->size(precision, scale).'
+               && $sqliteAlterErr === 'Types::Decimal column "tax" requires ->size(precision, scale).'
                && str_contains($mysqlSized->SQL, 'DECIMAL(15, 2)')
                && str_contains($pgSized->SQL, 'NUMERIC(15, 2)')
-               && $sqliteLiteralOk === true,
-            description: "Criterion 8: bare Types::Decimal throws on MySQL and PostgreSQL; literal Matches::Contains and ContainsInsensitive use ESCAPE '!' and stay accurate on live SQLite under PRAGMA case_sensitive_like = ON ({$sqliteDebug})"
+               && str_contains($sqliteSized->SQL, '"total" TEXT')
+               && $sqliteLiteralOk === true
+               && $sqliteDecimalOk === true,
+            description: "Criterion 8: bare Types::Decimal names the column and throws on MySQL, PostgreSQL and SQLite; live SQLite round-trips exact decimal TEXT values and literal Matches::Contains/ContainsInsensitive use ESCAPE '!' under PRAGMA case_sensitive_like = ON ({$sqliteDebug})"
          );
 
          // # Criterion 9 — RateLimit default `shared` store isolates Alpha & Beta with identical scope,

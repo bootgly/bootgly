@@ -142,7 +142,8 @@ final class State
 
       $dirPath = rtrim($this->dir, '/');
       if (Context::prepare($this->dir) === false) {
-         throw new RuntimeException("Failed to create schedule directory (unsafe project storage): {$this->dir}");
+         $reason = Context::$reason !== '' ? ': ' . Context::$reason : '';
+         throw new RuntimeException("Failed to create schedule directory (unsafe project storage): {$this->dir}{$reason}");
       }
       if (is_dir($this->dir) === false) {
          $previousMask = umask(0077);
@@ -197,14 +198,30 @@ final class State
             continue;
          }
 
+         $created = $before === false;
          $previousMask = umask(0077);
          try {
-            $candidate = @fopen($this->lock, 'c+');
+            $candidate = $created
+               ? @fopen($this->lock, 'x+b')
+               : @fopen($this->lock, 'r+b');
+            if ($candidate === false && $created === true) {
+               clearstatcache(true, $this->lock);
+               if (is_link($this->lock) === false && @lstat($this->lock) !== false) {
+                  $created = false;
+                  $candidate = @fopen($this->lock, 'r+b');
+               }
+            }
          }
          finally {
             umask($previousMask);
          }
          if ($candidate === false) {
+            if ($created === false) {
+               clearstatcache(true, $this->lock);
+               if (is_link($this->lock) === false && @lstat($this->lock) === false) {
+                  continue;
+               }
+            }
             throw new RuntimeException("Failed to open schedule state lock file: {$this->lock}");
          }
 
@@ -228,6 +245,19 @@ final class State
          ) {
             fclose($candidate);
             continue;
+         }
+
+         // ! Clamp a newly created lock inode to 0600 (default POSIX ACLs can override umask(0077))
+         if ($created === true) {
+            $rotated = false;
+            $opened = $this->seal($candidate, $this->lock, $EUID, $rotated);
+            if ($opened === null) {
+               fclose($candidate);
+               if ($rotated === true) {
+                  continue;
+               }
+               throw new RuntimeException("Failed to seal schedule state lock file permissions: {$this->lock}");
+            }
          }
 
          $candidateLocked = false;
@@ -324,13 +354,9 @@ final class State
                   throw new RuntimeException("Failed to seal schedule state lock file permissions: {$this->lock}");
                }
 
-               $fresh = @fstat($newHandle);
+               $fresh = $this->seal($newHandle, $tmp, $EUID);
                if (
-                  is_array($fresh) === false
-                  || ((int) $fresh['mode'] & 0170000) !== 0100000
-                  || ((int) $fresh['mode'] & 0777) !== 0600
-                  || (int) $fresh['nlink'] !== 1
-                  || ($EUID >= 0 && (int) $fresh['uid'] !== $EUID)
+                  $fresh === null
                   || @flock($newHandle, LOCK_EX | LOCK_NB) === false
                ) {
                   fclose($newHandle);
@@ -427,11 +453,14 @@ final class State
             throw new RuntimeException("Failed to persist schedule state file: {$this->file}");
          }
 
+         // ! Primary state is durable now; keep in-memory runs in sync before backup
+         $this->runs = $runs;
+
          // ! Keep an atomic backup copy so external corruption of state.json never wipes catch-up history
          $Backup = new File($this->backup);
-         $Backup->replace($encoded, durable: false);
-
-         $this->runs = $runs;
+         if ($Backup->replace($encoded, durable: false) === false) {
+            throw new RuntimeException("Failed to persist schedule state backup file: {$this->backup}");
+         }
       }
       finally {
          @flock($handle, LOCK_UN);
@@ -595,7 +624,8 @@ final class State
 
       // ? Validate project-scoped storage ancestors read-only (no mkdir)
       if (Context::prepare($dirPath, create: false) === false) {
-         throw new RuntimeException("Refusing unsafe schedule storage ancestors: {$this->dir}");
+         $reason = Context::$reason !== '' ? ': ' . Context::$reason : '';
+         throw new RuntimeException("Refusing unsafe schedule storage ancestors: {$this->dir}{$reason}");
       }
 
       // ? Reject symlinked schedule leaf directory
@@ -755,6 +785,101 @@ final class State
 
       // :
       return $runs;
+   }
+
+   /**
+    * Verify a freshly created exclusive lock inode matches `lstat()`, clamp it
+    * to `0600` (countering default POSIX ACLs), and re-verify both descriptor
+    * and pathname. Sets `$rotated = true` when a concurrent writer unlinked or
+    * replaced the pathname instead of failing permissions.
+    *
+    * @param resource $Handle
+    *
+    * @return null|array<int|string,int>
+    */
+   private function seal (mixed $Handle, string $path, int $EUID, bool &$rotated = false): null|array
+   {
+      $rotated = false;
+      $opened = @fstat($Handle);
+      clearstatcache(true, $path);
+      $named = @lstat($path);
+      if (
+         is_array($opened) === true
+         && ((int) $opened['mode'] & 0170000) === 0100000
+         && (
+            is_array($named) === false
+            || (int) $opened['nlink'] === 0
+            || (
+               ((int) $named['mode'] & 0170000) === 0100000
+               && ($opened['dev'] !== $named['dev'] || $opened['ino'] !== $named['ino'])
+            )
+         )
+      ) {
+         $rotated = true;
+
+         return null;
+      }
+      if (
+         is_array($opened) === false
+         || is_array($named) === false
+         || ((int) $opened['mode'] & 0170000) !== 0100000
+         || ((int) $named['mode'] & 0170000) !== 0100000
+         || (int) $opened['nlink'] !== 1
+         || ($EUID >= 0 && (int) $opened['uid'] !== $EUID)
+         || $opened['dev'] !== $named['dev']
+         || $opened['ino'] !== $named['ino']
+      ) {
+         return null;
+      }
+
+      if (((int) $opened['mode'] & 0777) !== 0600) {
+         if (is_link($path) === true) {
+            return null;
+         }
+         $chmodded = @chmod($path, 0600);
+         clearstatcache(true, $path);
+         $opened = @fstat($Handle);
+         $named = @lstat($path);
+         if (
+            is_array($opened) === true
+            && ((int) $opened['mode'] & 0170000) === 0100000
+            && (
+               is_array($named) === false
+               || (int) $opened['nlink'] === 0
+               || (
+                  ((int) $named['mode'] & 0170000) === 0100000
+                  && ($opened['dev'] !== $named['dev'] || $opened['ino'] !== $named['ino'])
+               )
+            )
+         ) {
+            $rotated = true;
+
+            return null;
+         }
+         if (
+            $chmodded === false
+            || is_array($opened) === false
+            || is_array($named) === false
+            || ((int) $opened['mode'] & 0170000) !== 0100000
+            || ((int) $named['mode'] & 0170000) !== 0100000
+            || (int) $opened['nlink'] !== 1
+            || ($EUID >= 0 && (int) $opened['uid'] !== $EUID)
+            || $opened['dev'] !== $named['dev']
+            || $opened['ino'] !== $named['ino']
+         ) {
+            return null;
+         }
+      }
+
+      if (
+         ((int) $opened['mode'] & 0777) !== 0600
+         || ((int) $named['mode'] & 0777) !== 0600
+      ) {
+         return null;
+      }
+
+      // :
+      return $opened;
    }
 
    /**

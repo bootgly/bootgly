@@ -50,5 +50,7 @@ return new Suite(
       '1.28-state-save-resilience',
       // # 1.5.0: per-project pids/ isolation, global States discovery, and POSIX group ACL storage policy
       '1.29-state-project-isolation',
+      // # 1.5.0: reusable TCP/Unix/Closure readiness waiter
+      '1.30-waiter',
    ]
 );

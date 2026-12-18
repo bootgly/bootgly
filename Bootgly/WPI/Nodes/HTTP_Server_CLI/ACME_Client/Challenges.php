@@ -17,6 +17,7 @@ use function array_unique;
 use function array_values;
 use function bin2hex;
 use function chmod;
+use function clearstatcache;
 use function count;
 use function explode;
 use function fclose;
@@ -36,6 +37,7 @@ use function is_link;
 use function is_resource;
 use function lstat;
 use function mkdir;
+use function posix_geteuid;
 use function preg_match;
 use function random_bytes;
 use function rename;
@@ -132,7 +134,28 @@ class Challenges
          return false;
       }
       if (is_dir($path) === false) {
-         if (mkdir($path, 0700, true) === false && is_dir($path) === false) {
+         $previousMask = umask(0077);
+         try {
+            $created = mkdir($path, 0700, true);
+         }
+         finally {
+            umask($previousMask);
+         }
+         if ($created === false && is_dir($path) === false) {
+            return false;
+         }
+      }
+      $EUID = function_exists('posix_geteuid') === true ? posix_geteuid() : -1;
+      if ($EUID >= 0) {
+         $leaf = rtrim($path, '/');
+         clearstatcache(true, $leaf);
+         $parentState = @lstat($leaf);
+         if (
+            is_link($leaf) === true
+            || is_array($parentState) === false
+            || ((int) $parentState['mode'] & 0170000) !== 0040000
+            || (int) $parentState['uid'] !== $EUID
+         ) {
             return false;
          }
       }
@@ -154,9 +177,54 @@ class Challenges
          return false;
       }
 
+      // ! Seal the freshly created inode to 0600 before writing any challenge token
+      //   (default POSIX ACLs can override umask(0077) on exclusive creation).
+      $opened = @fstat($Handle);
+      clearstatcache(true, $temporary);
+      $named = @lstat($temporary);
+      $sealed = is_array($opened)
+         && is_array($named)
+         && ((int) $opened['mode'] & 0170000) === 0100000
+         && ((int) $named['mode'] & 0170000) === 0100000
+         && (int) $opened['nlink'] === 1
+         && ($EUID < 0 || (int) $opened['uid'] === $EUID)
+         && $opened['dev'] === $named['dev']
+         && $opened['ino'] === $named['ino']
+         && is_link($temporary) === false;
+      if ($sealed === true && ((int) $opened['mode'] & 0777) !== 0600) {
+         $sealed = @chmod($temporary, 0600) === true;
+         if ($sealed === true) {
+            clearstatcache(true, $temporary);
+            $opened = @fstat($Handle);
+            $named = @lstat($temporary);
+            $sealed = is_array($opened)
+               && is_array($named)
+               && ((int) $opened['mode'] & 0170000) === 0100000
+               && ((int) $named['mode'] & 0170000) === 0100000
+               && (int) $opened['nlink'] === 1
+               && ($EUID < 0 || (int) $opened['uid'] === $EUID)
+               && $opened['dev'] === $named['dev']
+               && $opened['ino'] === $named['ino'];
+         }
+      }
+      if (
+         $sealed === true
+         && (
+            ((int) $opened['mode'] & 0777) !== 0600
+            || ((int) $named['mode'] & 0777) !== 0600
+         )
+      ) {
+         $sealed = false;
+      }
+      if ($sealed === false) {
+         fclose($Handle);
+         @unlink($temporary);
+         return false;
+      }
+
       $written = false;
       try {
-         // The controlled creation mask set 0600 before the first byte.
+         // The inode is verified at 0600 before the first byte is written.
          $offset = 0;
          while ($offset < $length) {
             $bytes = fwrite($Handle, substr($authorization, $offset));
@@ -324,6 +392,7 @@ class Challenges
             continue;
          }
          $walk .= "/{$segment}";
+         clearstatcache(true, $walk);
          if (is_link($walk)) {
             return false;
          }

@@ -73,16 +73,16 @@ return new Test(
          );
       }
 
-      // # MySQL — all 6 literal modes (ESCAPE '!' + LOWER() for insensitive) + unchanged raw modes
+      // # MySQL — all 6 literal modes (ESCAPE '!' without LOWER() for _ci index use) + unchanged raw modes
       $mysqlCases = [
          [Matches::Contains, '`name` LIKE ? ESCAPE \'!\'', "%{$escaped}%"],
-         [Matches::ContainsInsensitive, 'LOWER(`name`) LIKE LOWER(?) ESCAPE \'!\'', "%{$escaped}%"],
+         [Matches::ContainsInsensitive, '`name` LIKE ? ESCAPE \'!\'', "%{$escaped}%"],
          [Matches::StartsWith, '`name` LIKE ? ESCAPE \'!\'', "{$escaped}%"],
-         [Matches::StartsWithInsensitive, 'LOWER(`name`) LIKE LOWER(?) ESCAPE \'!\'', "{$escaped}%"],
+         [Matches::StartsWithInsensitive, '`name` LIKE ? ESCAPE \'!\'', "{$escaped}%"],
          [Matches::EndsWith, '`name` LIKE ? ESCAPE \'!\'', "%{$escaped}"],
-         [Matches::EndsWithInsensitive, 'LOWER(`name`) LIKE LOWER(?) ESCAPE \'!\'', "%{$escaped}"],
+         [Matches::EndsWithInsensitive, '`name` LIKE ? ESCAPE \'!\'', "%{$escaped}"],
          [Matches::Like, '`name` LIKE ?', $value],
-         [Matches::Insensitive, 'LOWER(`name`) LIKE LOWER(?)', $value],
+         [Matches::Insensitive, '`name` LIKE ?', $value],
          [Matches::Text, 'MATCH (`name`) AGAINST (? IN NATURAL LANGUAGE MODE)', $value],
       ];
 
@@ -147,7 +147,7 @@ return new Test(
       yield assert(
          assertion: $PG->SQL === 'SELECT "name" FROM "items" WHERE "name" LIKE $1 ESCAPE \'!\' OR ("name" ILIKE $2 ESCAPE \'!\' AND "name" LIKE $3 ESCAPE \'!\')'
             && $PG->parameters === ['%50!%!!%', 'a\\b%', '%x!_y!!']
-            && $MY->SQL === 'SELECT `name` FROM `items` WHERE `name` LIKE ? ESCAPE \'!\' OR (LOWER(`name`) LIKE LOWER(?) ESCAPE \'!\' AND `name` LIKE ? ESCAPE \'!\')'
+            && $MY->SQL === 'SELECT `name` FROM `items` WHERE `name` LIKE ? ESCAPE \'!\' OR (`name` LIKE ? ESCAPE \'!\' AND `name` LIKE ? ESCAPE \'!\')'
             && $MY->parameters === ['%50!%!!%', 'a\\b%', '%x!_y!!']
             && $SL->SQL === 'SELECT "name" FROM "items" WHERE "name" LIKE ?1 ESCAPE \'!\' OR (LOWER("name") LIKE LOWER(?2) ESCAPE \'!\' AND "name" LIKE ?3 ESCAPE \'!\')'
             && $SL->parameters === ['%50!%!!%', 'a\\b%', '%x!_y!!'],

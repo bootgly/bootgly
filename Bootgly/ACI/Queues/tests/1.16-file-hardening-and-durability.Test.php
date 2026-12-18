@@ -2459,6 +2459,99 @@ PHP;
                ])
                ->assert();
          }
+
+         // # 10. File::prepare() throws RuntimeException when directory creation fails (file obstacle or unwritable parent) and verify() appends Context::$reason
+         $blockerPath = "{$directory}/prepare-file-obstacle";
+         file_put_contents($blockerPath, 'not-a-dir');
+         $BlockerQueue = (new Queues(['path' => $blockerPath, 'clock' => $Clock]))->fetch('default');
+         $blockerMessage = '';
+         try {
+            $BlockerQueue->enqueue(new Job(Recorder::class, ['obstacle' => true]));
+         }
+         catch (RuntimeException $Exception) {
+            $blockerMessage = $Exception->getMessage();
+         }
+
+         $parentThrewExpected = true;
+         $parentMessage = '';
+         if (DIRECTORY_SEPARATOR !== '\\' && $nonRoot === true) {
+            $unwritableParent = "{$directory}/unwritable-parent";
+            mkdir($unwritableParent, 0700, true);
+            chmod($unwritableParent, 0500);
+            try {
+               $UnwritableQueue = (new Queues(['path' => $unwritableParent, 'clock' => $Clock]))->fetch('default');
+               $UnwritableQueue->enqueue(new Job(Recorder::class, ['unwritable' => true]));
+            }
+            catch (RuntimeException $Exception) {
+               $parentMessage = $Exception->getMessage();
+            }
+            finally {
+               chmod($unwritableParent, 0700);
+            }
+            $parentThrewExpected = $parentMessage === "Failed to create queue directory: {$unwritableParent}/default/ready";
+         }
+
+         $reasonIncluded = true;
+         if (DIRECTORY_SEPARATOR !== '\\' && function_exists('proc_open') === true) {
+            $root = dirname(__DIR__, 4);
+            $reasonKit = "{$directory}/reason-kit";
+            $reasonStorage = "{$reasonKit}/storage";
+            $reasonTarget = "{$directory}/reason-target";
+            mkdir($reasonStorage, 0755, true);
+            chmod($reasonStorage, 0755);
+            mkdir($reasonTarget, 0755, true);
+            chmod($reasonTarget, 0755);
+            symlink($reasonTarget, "{$reasonStorage}/projects");
+
+            try {
+               $reasonCode = <<<'PHP'
+define('BOOTGLY_STORAGE_BASE', $argv[2]);
+define('BOOTGLY_STORAGE_DIR', $argv[2] . '/');
+require $argv[1] . '/autoboot.php';
+require $argv[1] . '/Bootgly/ACI/Queues/tests/Recorder.php';
+Bootgly\ABI\Context::bind('ReasonApp');
+$Queue = (new Bootgly\ACI\Queues(['clock' => new Bootgly\ACI\Tests\Doubles\Fake\Clock(1_700_000_000)]))->fetch('default');
+try {
+   $Queue->enqueue(new Bootgly\ACI\Queues\Job(Bootgly\ACI\Queues\tests\Recorder::class));
+   echo '';
+}
+catch (RuntimeException $Exception) {
+   echo $Exception->getMessage();
+}
+PHP;
+               $descriptors = [
+                  0 => ['pipe', 'r'],
+                  1 => ['pipe', 'w'],
+                  2 => ['pipe', 'w'],
+               ];
+               $ReasonProc = proc_open([PHP_BINARY, '-r', $reasonCode, $root, $reasonStorage], $descriptors, $reasonPipes);
+               $reasonMessage = '';
+               if ($ReasonProc !== false) {
+                  fclose($reasonPipes[0]);
+                  $reasonMessage = trim((string) stream_get_contents($reasonPipes[1]));
+                  fclose($reasonPipes[1]);
+                  fclose($reasonPipes[2]);
+                  proc_close($ReasonProc);
+               }
+               $reasonIncluded = str_contains($reasonMessage, 'Queue directory could not be prepared safely:')
+                  && str_contains($reasonMessage, 'is a symbolic link');
+            }
+            finally {
+               @unlink("{$reasonStorage}/projects");
+            }
+         }
+
+         yield new Assertion(description: 'File::prepare() throws RuntimeException on file obstacle or unwritable parent, and verify() appends Context::$reason')
+            ->expect([
+               'blockerMessage' => $blockerMessage,
+               'parentThrewExpected' => $parentThrewExpected,
+               'reasonIncluded' => $reasonIncluded,
+            ], Op::Identical, [
+               'blockerMessage' => "Failed to create queue directory: {$blockerPath}/default/ready",
+               'parentThrewExpected' => true,
+               'reasonIncluded' => true,
+            ])
+            ->assert();
       }
       finally {
          umask($previousUmask);

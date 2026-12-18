@@ -300,7 +300,24 @@ class States
          return $files;
       }
 
-      // @ Kit-wide scan: all per-project `storage/projects/*/pids/*.json` first
+      // @ Kit-wide scan: global `storage/pids/*.json` first
+      $global = "{$storage}/pids";
+      if (is_link($global) === false && is_dir($global)) {
+         $stateFiles = @scandir($global);
+         if ($stateFiles !== false) {
+            foreach ($stateFiles as $name) {
+               if (str_ends_with($name, '.json') === false) {
+                  continue;
+               }
+               $file = "{$global}/{$name}";
+               if (is_link($file) === false && is_file($file)) {
+                  $files[] = $file;
+               }
+            }
+         }
+      }
+
+      // @ Plus legacy per-project `storage/projects/*/pids/*.json`
       $projects = "{$storage}/projects";
       if (is_link($projects) === false && is_dir($projects)) {
          $projectDirs = @scandir($projects);
@@ -329,23 +346,6 @@ class States
                   if (is_link($file) === false && is_file($file)) {
                      $files[] = $file;
                   }
-               }
-            }
-         }
-      }
-
-      // @ Plus legacy `storage/pids/*.json`
-      $legacy = "{$storage}/pids";
-      if (is_link($legacy) === false && is_dir($legacy)) {
-         $stateFiles = @scandir($legacy);
-         if ($stateFiles !== false) {
-            foreach ($stateFiles as $name) {
-               if (str_ends_with($name, '.json') === false) {
-                  continue;
-               }
-               $file = "{$legacy}/{$name}";
-               if (is_link($file) === false && is_file($file)) {
-                  $files[] = $file;
                }
             }
          }
@@ -459,7 +459,9 @@ class States
    private static function collect (string $id): array
    {
       $storage = rtrim(BOOTGLY_STORAGE_DIR, '/') . '/';
-      $candidates = [];
+      $candidates = [
+         ['', "{$storage}pids/"],
+      ];
       $seen = [];
 
       $active = Context::$project;
@@ -472,8 +474,6 @@ class States
          $candidates[] = [$id, "{$storage}projects/{$id}/pids/"];
          $seen[$id] = true;
       }
-
-      $candidates[] = ['', "{$storage}pids/"];
 
       return $candidates;
    }

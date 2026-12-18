@@ -11,12 +11,17 @@
 use Bootgly\ABI\Context;
 use Bootgly\ABI\Resources\Cache as CacheResource;
 use Bootgly\ABI\Resources\Cache\Drivers\Shared;
+use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handler;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handlers\Cache;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handlers\File;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authentication\Session as AuthSession;
 
 
 /**
@@ -442,6 +447,188 @@ return new Test(
             finally {
                $Cleanup($freshBase);
             }
+         }
+         // # 6. Cookie name isolation via Session::resolve(), Context::$root, Request, emit(), regenerate() and Authentication\Session
+         $previousName = Session::$name;
+         $previousSecure = Session::$secure;
+         $tempRoot = (string) Temporaries::reserve('session-root-resolve');
+         try {
+            Session::$name = 'PHPSID';
+            Context::reset();
+            $unmountedName = Session::resolve();
+
+            Context::bind($projectA);
+            $expectedNameA = 'PHPSID_' . substr(hash('sha256', Context::identify()), 0, 8);
+            $resolvedNameA = Session::resolve();
+
+            Context::bind($projectB);
+            $expectedNameB = 'PHPSID_' . substr(hash('sha256', Context::identify()), 0, 8);
+            $resolvedNameB = Session::resolve();
+
+            Context::bind($projectA, $tempRoot);
+            $rootedIdentify = Context::identify();
+            $expectedRooted = 'PHPSID_' . substr(hash('sha256', $rootedIdentify), 0, 8);
+            $resolvedRooted = Session::resolve();
+
+            Session::$name = 'CUSTOM_SID';
+            $customNameB = Session::resolve();
+            Session::$name = 'PHPSID';
+
+            // @ Run emit()/regenerate()/detect() cookie assertions in an isolated child process
+            //   when shell_exec is available so typed non-nullable HTTP_Server_CLI::$Response
+            //   (which PHP cannot unset) never leaks into this runner process.
+            $cookieData = null;
+            $cookieRaw = '';
+            $cookieChecked = false;
+            if (function_exists('shell_exec')) {
+               $cookieChecked = true;
+               $cookieStorage = "{$tempRoot}/storage";
+               mkdir($cookieStorage, 0700, true);
+               $cookieScript = <<<'PHP'
+$root = rtrim($argv[1], '/');
+$storageDir = rtrim($argv[2], '/') . '/';
+$projectA = $argv[3];
+$projectB = $argv[4];
+define('BOOTGLY_STORAGE_DIR', $storageDir);
+require "{$root}/autoboot.php";
+
+use Bootgly\ABI\Context;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handler;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handlers\File;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authentication\Session as AuthSession;
+
+$ResponseProp = new ReflectionProperty(HTTP_Server_CLI::class, 'Response');
+
+Context::bind($projectB);
+$resolvedNameB = Session::resolve();
+
+Context::bind($projectA);
+$resolvedNameA = Session::resolve();
+$CookieHandler = new File();
+Handler::$instance = $CookieHandler;
+$cookieSessionID = bin2hex(random_bytes(16));
+$CookieHandler->write($cookieSessionID, serialize(['identity' => 'alice']));
+
+$buildRequest = static function (string $cookieHeader): Request {
+   $Request = new Request();
+   $Request->Header->append('Cookie', $cookieHeader);
+
+   return $Request;
+};
+$ResponseA = new Response();
+$ResponseProp->setValue(null, $ResponseA);
+
+$MatchedRequest = $buildRequest("{$resolvedNameA}={$cookieSessionID}");
+$MatchedSession = $MatchedRequest->Session;
+$matchedLoaded = $MatchedSession instanceof Session
+   && $MatchedSession->loaded === true
+   && $MatchedSession->id === $cookieSessionID
+   && $MatchedSession->get('identity') === 'alice';
+
+$MatchedSession?->set('touch', 1);
+$emittedCookies = $ResponseA->Header->Cookies->cookies;
+
+$MatchedSession?->regenerate();
+$regeneratedCookies = $ResponseA->Header->Cookies->cookies;
+
+$BareRequest = $buildRequest("PHPSID={$cookieSessionID}");
+$BareSession = $BareRequest->Session;
+$bareRejected = $BareSession instanceof Session && $BareSession->loaded === false;
+
+$SiblingRequest = $buildRequest("{$resolvedNameB}={$cookieSessionID}");
+$SiblingSession = $SiblingRequest->Session;
+$siblingRejected = $SiblingSession instanceof Session && $SiblingSession->loaded === false;
+
+$AuthGuard = new AuthSession();
+$detectMatched = $AuthGuard->detect($buildRequest("{$resolvedNameA}={$cookieSessionID}"));
+$detectBare = $AuthGuard->detect($buildRequest("PHPSID={$cookieSessionID}"));
+$detectSibling = $AuthGuard->detect($buildRequest("{$resolvedNameB}={$cookieSessionID}"));
+
+// @ Custom name override flows consistently through emit(), regenerate() and detect()
+Session::$name = 'CUSTOM_SID';
+$ResponseCustom = new Response();
+$ResponseProp->setValue(null, $ResponseCustom);
+$CustomSession = new Session(bin2hex(random_bytes(16)));
+$CustomSession->set('k', 'v');
+$CustomSession->regenerate();
+$customCookies = $ResponseCustom->Header->Cookies->cookies;
+$detectCustom = $AuthGuard->detect($buildRequest("CUSTOM_SID={$cookieSessionID}"));
+$detectResolvedUnderCustom = $AuthGuard->detect($buildRequest("{$resolvedNameA}={$cookieSessionID}"));
+
+echo json_encode([
+   'distinctNames' => $resolvedNameA !== $resolvedNameB,
+   'matchedLoaded' => $matchedLoaded,
+   'bareRejected' => $bareRejected,
+   'siblingRejected' => $siblingRejected,
+   'emitOk' => isset($emittedCookies[0]) && str_starts_with($emittedCookies[0], "{$resolvedNameA}="),
+   'regenOk' => isset($regeneratedCookies[1]) && str_starts_with($regeneratedCookies[1], "{$resolvedNameA}="),
+   'detectMatched' => $detectMatched,
+   'detectBare' => $detectBare,
+   'detectSibling' => $detectSibling,
+   'customOk' => isset($customCookies[0], $customCookies[1])
+      && str_starts_with($customCookies[0], 'CUSTOM_SID=')
+      && str_starts_with($customCookies[1], 'CUSTOM_SID='),
+   'detectCustom' => $detectCustom,
+   'detectResolvedUnderCustom' => $detectResolvedUnderCustom,
+]);
+PHP;
+               $cookieRaw = trim((string) shell_exec(
+                  escapeshellarg(PHP_BINARY) . ' -d opcache.jit=0 -r ' . escapeshellarg($cookieScript)
+                  . ' ' . escapeshellarg(BOOTGLY_ROOT_BASE)
+                  . ' ' . escapeshellarg($cookieStorage)
+                  . ' ' . escapeshellarg($projectA)
+                  . ' ' . escapeshellarg($projectB)
+                  . ' 2>&1'
+               ));
+               $decoded = json_decode($cookieRaw, true);
+               $cookieData = is_array($decoded) ? $decoded : null;
+            }
+
+            yield assert(
+               assertion: $unmountedName === 'PHPSID'
+                  && $resolvedNameA === $expectedNameA
+                  && $resolvedNameB === $expectedNameB
+                  && $resolvedNameA !== $resolvedNameB
+                  && $rootedIdentify === rtrim($tempRoot, '/') . "\0{$projectA}"
+                  && $resolvedRooted === $expectedRooted
+                  && $resolvedRooted !== $resolvedNameA
+                  && $customNameB === 'CUSTOM_SID',
+               description: 'Session::resolve() isolates cookie names per project and per Context::$root via Context::identify() while preserving explicit overrides'
+            );
+
+            if ($cookieChecked === false) {
+               yield (new Assertion(
+                  description: 'Request, emit(), regenerate() and Authentication\\Session cookie isolation (skipped — shell_exec unavailable)'
+               ))->skip();
+            }
+            else {
+               yield assert(
+                  assertion: is_array($cookieData)
+                     && ($cookieData['distinctNames'] ?? false) === true
+                     && ($cookieData['matchedLoaded'] ?? false) === true
+                     && ($cookieData['bareRejected'] ?? false) === true
+                     && ($cookieData['siblingRejected'] ?? false) === true
+                     && ($cookieData['emitOk'] ?? false) === true
+                     && ($cookieData['regenOk'] ?? false) === true
+                     && ($cookieData['detectMatched'] ?? false) === true
+                     && ($cookieData['detectBare'] ?? true) === false
+                     && ($cookieData['detectSibling'] ?? true) === false
+                     && ($cookieData['customOk'] ?? false) === true
+                     && ($cookieData['detectCustom'] ?? false) === true
+                     && ($cookieData['detectResolvedUnderCustom'] ?? true) === false,
+                  description: "Session::resolve() flows consistently through Request, emit(), regenerate() and Authentication\\Session ({$cookieRaw})"
+               );
+            }
+         }
+         finally {
+            Session::$name = $previousName;
+            Session::$secure = $previousSecure;
+            Handler::$instance = $PreviousHandler;
+            $Cleanup($tempRoot);
          }
       }
       finally {

@@ -85,7 +85,7 @@ return new Test(
             && str_contains($unit, "WorkingDirectory=/srv/my kit\n")
             && str_contains($unit, "ExecStart=/usr/bin/php \"/srv/my kit/bootgly\" project App start -f\n")
             && str_contains($unit, "ExecReload=/bin/kill -USR2 \$MAINPID\n")
-            && str_contains($unit, "Restart=on-failure\nRestartSec=5\n{$expectedBackoff}KillMode=mixed\nTimeoutStopSec=30\n")
+            && str_contains($unit, "Restart=always\nRestartSec=5\n{$expectedBackoff}KillMode=mixed\nTimeoutStopSec=30\n")
             && str_contains($unit, "[Install]\nWantedBy=multi-user.target\n"),
          description: 'render() writes the unit with StartLimitIntervalSec=0, auto-detected backoff, quoting only the ExecStart words that need it and never a path setting'
       );
@@ -99,9 +99,9 @@ return new Test(
       yield assert(
          assertion: Service::detect() >= 0
             && str_contains($withBackoff, "StartLimitIntervalSec=0\n")
-            && str_contains($withBackoff, "Restart=on-failure\nRestartSec=5\nRestartSteps=5\nRestartMaxDelaySec=60\nKillMode=mixed\n")
+            && str_contains($withBackoff, "Restart=always\nRestartSec=5\nRestartSteps=5\nRestartMaxDelaySec=60\nKillMode=mixed\n")
             && str_contains($withoutBackoff, "StartLimitIntervalSec=0\n")
-            && str_contains($withoutBackoff, "Restart=on-failure\nRestartSec=5\nKillMode=mixed\n")
+            && str_contains($withoutBackoff, "Restart=always\nRestartSec=5\nKillMode=mixed\n")
             && str_contains($withoutBackoff, 'RestartSteps=') === false
             && str_contains($withoutBackoff, 'RestartMaxDelaySec=') === false,
          description: 'backoff: true emits RestartSteps/RestartMaxDelaySec; backoff: false omits them for older systemd'

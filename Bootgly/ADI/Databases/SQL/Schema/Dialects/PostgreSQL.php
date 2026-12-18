@@ -387,12 +387,14 @@ class PostgreSQL extends Dialect
          // ? Require explicit precision and scale uniformly across dialects so a
          //   portable decimal column never compiles to bare DECIMAL(10, 0) on MySQL.
          if ($Column->precision <= 0) {
-            throw new InvalidArgumentException('Types::Decimal requires ->size(precision, scale).');
+            throw new InvalidArgumentException(
+               "Types::Decimal column \"{$Column->name}\" requires ->size(precision, scale)."
+            );
          }
 
          if ($Column->scale < 0 || $Column->scale > $Column->precision) {
             throw new InvalidArgumentException(
-               "Types::Decimal scale ({$Column->scale}) must be between 0 and precision ({$Column->precision})."
+               "Types::Decimal column \"{$Column->name}\" scale ({$Column->scale}) must be between 0 and precision ({$Column->precision})."
             );
          }
 

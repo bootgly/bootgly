@@ -58,6 +58,14 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Sealing;
  * so the limit is enforced across every worker process — fixing the historical
  * per-worker static-array behavior that multiplied the limit by worker count.
  *
+ * Register and construct `RateLimit` at server boot (never lazily inside
+ * per-request worker route closures) so missing extensions, SysV owner or
+ * permission mismatches, and exhausted shared-memory segments fail fast before
+ * serving live traffic. When injecting a custom `shared` `Cache`, call
+ * `probe()` during startup. The default `shared` driver is per-host
+ * (cross-worker on one machine); multi-host deployments must pass a
+ * Redis-backed `Cache`.
+ *
  * Hardening (audit F-4):
  *  - IPv6 keys are aggregated to a configurable prefix (default `/64`) so an
  *    attacker with a routed `/64` cannot mint 2⁶⁴ distinct keys.
@@ -309,10 +317,11 @@ class RateLimit implements Middleware, Sealing
     * Eagerly attach and verify the counter store before serving live requests.
     *
     * When backed by the `shared` SysV driver, calls `Shared::probe()` so
-    * missing extensions and SysV owner/permission/attach errors surface at
-    * startup rather than on the first request. No-op for other drivers.
+    * missing extensions, SysV owner/permission/attach errors and exhausted
+    * segment capacity surface at startup rather than on the first request.
+    * No-op for other drivers.
     *
-    * @throws RuntimeException When the `shared` driver cannot attach or fails its SysV guard.
+    * @throws RuntimeException When the `shared` driver cannot attach, fails its SysV guard, or has no writable capacity.
     */
    public function probe (): void
    {
