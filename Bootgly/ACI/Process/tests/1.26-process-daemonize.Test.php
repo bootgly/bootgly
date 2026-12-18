@@ -232,9 +232,11 @@ return new Test(
       $timeoutPidFile = "{$dir}/timeout.pid";
       $TimeoutProcess = new Process('DaemonTimeoutTest', (string) getmypid());
       try {
-         $timeoutPID = $TimeoutProcess->daemonize(detach: true, timeout: 0.15);
+         $timeoutPID = $TimeoutProcess->daemonize(detach: true, timeout: 0.6);
          if ($timeoutPID === 0) {
-            file_put_contents($timeoutPidFile, (string) posix_getpid());
+            $tmpPidFile = "{$timeoutPidFile}.tmp";
+            file_put_contents($tmpPidFile, (string) posix_getpid());
+            rename($tmpPidFile, $timeoutPidFile);
             usleep(5_000_000);
             exit(0);
          }
