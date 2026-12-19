@@ -126,5 +126,7 @@ return new Suite(
       '1.69-pause-resume-state-refusal',
       // # 1.5.1 (OL-POLL-7): O(due + active + expiring) bucket-wheel sweep, 1x idle expiry, idleTimeout=0 decoders & re-entrant safety
       '1.70-sweep-bucket-wheel',
+      // # 1.5.2 (Phase 2A): Connection zero-cycle refcount destruction, lazy $callbacks/$Buffers, direct flags bit ops, 1536 B bin & PATCH BC
+      '1.71-connection-zero-cycle-and-lazy-storage',
    ]
 );

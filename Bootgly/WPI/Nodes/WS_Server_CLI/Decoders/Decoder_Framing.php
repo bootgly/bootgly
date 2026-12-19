@@ -71,6 +71,10 @@ class Decoder_Framing extends Decoders
    //   Reference alias to `TCP_Packages::$pipelineOffset`, bound once per worker
    //   so pipelined frames decode in O(n) without `substr($input, $offset)`.
    private static int $pipelineOffset = 0;
+   //   Reference alias to `Session::$anyBuffered`, bound once per worker so
+   //   single-frame unfragmented WS traffic pays one bool check with zero
+   //   `Session::$Buffers` allocation while still honoring manual reservations.
+   private static bool $anyBuffered = false;
    private static bool $bound = false;
    //   Wall second captured once on the opening frame of each transport read so
    //   non-blocking pipelined frames 1..N reuse it without calling `time()` per
@@ -78,6 +82,8 @@ class Decoder_Framing extends Decoders
    private static int $readNow = 0;
    /** @var null|Closure(TCP_Packages, Decoder): void */
    private static null|Closure $MarkOffset = null;
+   /** @var null|Closure(Session): bool */
+   private static null|Closure $Retained = null;
    /**
     * Fixed-window client PING counts per Session. Allocated lazily on the
     * first PING so data-only sessions pay one null check, and released
@@ -172,7 +178,11 @@ class Decoder_Framing extends Decoders
          }
          $Session->lastActivity = $now;
          $Session->Message = new Message($Frame->opcode, $payload);
-         if ($Session->Buffers->retained !== 0 || $Session->deadline !== 0) {
+         if (
+            $Session->deadline !== 0
+            || $carryBefore !== 0
+            || (self::$anyBuffered && (self::$Retained)($Session)) // @phpstan-ignore callable.nonCallable (self::bind() initializes $Retained alongside $anyBuffered)
+         ) {
             $Session->hold(0, 0);
          }
 
@@ -553,8 +563,12 @@ class Decoder_Framing extends Decoders
          $Session->reassemblyOpcode = 0;
          $Session->reassemblyCompressed = false;
          // @ Nothing stays held: return the reservation, end the deadline
-         //   (a whole single-frame message holds nothing — no call).
-         if ($Session->Buffers->retained !== 0 || $Session->deadline !== 0) {
+         //   (a whole single-frame message holds nothing — no call, no lazy Buffers alloc).
+         if (
+            $Session->deadline !== 0
+            || $carryBefore !== 0
+            || (self::$anyBuffered && (self::$Retained)($Session)) // @phpstan-ignore callable.nonCallable (self::bind() initializes $Retained alongside $anyBuffered)
+         ) {
             $Session->hold(0, 0);
          }
 
@@ -582,7 +596,7 @@ class Decoder_Framing extends Decoders
       return $processed ? States::Complete : States::Incomplete;
    }
 
-   /** Alias `TCP_Packages::$pipelineOffset` by reference once per worker process. */
+   /** Alias `TCP_Packages::$pipelineOffset` and `Session::$anyBuffered` once per worker process. */
    private static function bind (): void
    {
       self::$bound = true;
@@ -594,6 +608,19 @@ class Decoder_Framing extends Decoders
          TCP_Packages::class
       );
       self::$pipelineOffset = &$Ref();
+      $BufferedRef = Closure::bind(
+         static function & (): bool {
+            return Session::$anyBuffered;
+         },
+         null,
+         Session::class
+      );
+      self::$anyBuffered = &$BufferedRef();
+      self::$Retained = Closure::bind(
+         static fn (Session $Session): bool => $Session->buffered && $Session->Buffers->retained !== 0,
+         null,
+         Session::class
+      );
    }
 
    /** Opt this Package into zero-copy offset re-entry for the current read. */

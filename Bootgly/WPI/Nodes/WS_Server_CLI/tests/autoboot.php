@@ -70,6 +70,8 @@ return new Suite(
       // # 1.5.0: H-WS-6 — Allowed origins on the dedicated WebSocket server (canonical Origin, Configs::$origins, ordering, startup warning, live E2E)
       '8.22-allowed_origins',
       '8.23-allowed_origins_live',
+      // # 1.5.2 (Phase 2A): lazy Session::$Buffers (0 allocations on idle/unfragmented traffic, 640 B bin & PATCH BC)
+      '5.7-session_lazy_buffers',
       // # Keep last: the suite leaves no upgrade registry, relay or drain state behind
       '8.17-upgrade_state_clean'
    ]

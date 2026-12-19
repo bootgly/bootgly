@@ -87,6 +87,7 @@ use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages;
 use Bootgly\WPI\Modules\HTTP;
 use Bootgly\WPI\Modules\HTTP\Server;
@@ -391,6 +392,16 @@ class Response extends Server\Response
     */
    private static bool $pressured = false;
    private static bool $pressureBound = false;
+   //   Reference alias to `Packages::$rebound`, bound once per worker so
+   //   deferred/streaming/hint/transfer paths skip the virtual `$Connection`
+   //   getter unless peer-rebound.
+   private static bool $rebound = false;
+   private static bool $reboundBound = false;
+   //   Monotonic counter incremented before starting/resuming every deferred
+   //   Fiber; aliased by reference into `Encoder_`/`Encoder_Testing` so an
+   //   exchange that ever started a `defer()` Fiber never parks `$Request`
+   //   into `Decoder_::$Pool` (R2-SEC-1 / R2-SEC-2).
+   private static int $deferrals = 0;
    /**
     * Whether kernel `SO_MEMINFO` + `SO_LINGER` inspection is available on this
     * host; when absent, deferred adaptive `Connection: close` retains the
@@ -770,10 +781,15 @@ class Response extends Server\Response
    private function retain (Cancellation $Cancellation, null|Scope $ConnectionScope = null): void
    {
       $Package = $this->Package;
-      $Connection = $Package?->Connection;
-      if ($Package === null || $Connection === null) {
+      if ($Package === null) {
          return;
       }
+      if (self::$reboundBound === false) {
+         self::alias();
+      }
+      $Connection = (self::$rebound === false && $Package instanceof Connection)
+         ? $Package
+         : $Package->Connection;
 
       if ($Cancellation->retain($Connection, $ConnectionScope) === false) {
          return;
@@ -1052,7 +1068,13 @@ class Response extends Server\Response
             . Encoder_HTTP2::pack($Request->stream, $block, $H2->Remote->frame);
          $H2->outbox = '';
 
-         $Package->writing($Package->Connection->Socket, strlen($buffer), $buffer);
+         if (self::$reboundBound === false) {
+            self::alias();
+         }
+         $Socket = ((self::$rebound === false && $Package instanceof Connection)
+            ? $Package
+            : $Package->Connection)->Socket;
+         $Package->writing($Socket, strlen($buffer), $buffer);
 
          return $this;
       }
@@ -1060,7 +1082,13 @@ class Response extends Server\Response
       // # HTTP/1.1 — literal interim head, written before the final response
       //   bytes (never routed through code()/the wire cache)
       $head = "HTTP/1.1 103 Early Hints\r\n{$lines}\r\n";
-      $Package->writing($Package->Connection->Socket, strlen($head), $head);
+      if (self::$reboundBound === false) {
+         self::alias();
+      }
+      $Socket = ((self::$rebound === false && $Package instanceof Connection)
+         ? $Package
+         : $Package->Connection)->Socket;
+      $Package->writing($Socket, strlen($head), $head);
 
       // ! Remember the interim bytes — stash() prepends them to the route
       //   cache entry, so warm hits replay the exact cold-request wire
@@ -1931,7 +1959,12 @@ class Response extends Server\Response
       $this->handshake = [];
 
       $Request = $this->Request;
-      $Connection = $Packages->Connection;
+      if (self::$reboundBound === false) {
+         self::alias();
+      }
+      $Connection = (self::$rebound === false && $Packages instanceof Connection)
+         ? $Packages
+         : $Packages->Connection;
 
       // ? The switch no longer holds: never a 101 without one behind it
       if (
@@ -2191,6 +2224,20 @@ class Response extends Server\Response
       }
    }
 
+   /** Alias `Packages::$rebound` by reference once per worker process. */
+   private static function alias (): void
+   {
+      self::$reboundBound = true;
+      $Ref = Closure::bind(
+         static function & (): bool {
+            return Packages::$rebound;
+         },
+         null,
+         Packages::class
+      );
+      self::$rebound = &$Ref();
+   }
+
    /** Report whether the worker is under connection-table pressure. */
    private static function throttle (): bool
    {
@@ -2422,6 +2469,7 @@ class Response extends Server\Response
 
          // ! Drop the job container — only the locals hold the request now
          $job = null;
+         $Connection = null;
          $length = null;
          $buffer = '';
          $selected = false;
@@ -2466,6 +2514,13 @@ class Response extends Server\Response
                   self::persist($Response);
                }
 
+               if (self::$reboundBound === false) {
+                  self::alias();
+               }
+               $Connection = (self::$rebound === false && $Package instanceof Connection)
+                  ? $Package
+                  : $Package->Connection;
+
                // ?: A protocol switch (`upgrade()`): the protocol takes the
                //   connection and writes its own head. `transfer()` ends this
                //   generation, hands the connection over, then ends the
@@ -2475,7 +2530,7 @@ class Response extends Server\Response
                   $selected = true;
                }
                // ? Guard: socket may have closed while the Fiber was suspended.
-               else if (is_resource($Package->Connection->Socket)) {
+               else if (is_resource($Connection->Socket)) {
                   // @ Connection management (RFC 9112 §9.6, adaptive close under
                   //   worker pressure H-HSC-16): the encoder's own block never
                   //   runs for a deferred response — close after this answer,
@@ -2514,10 +2569,10 @@ class Response extends Server\Response
                   $selected = true;
 
                   if (
-                     is_resource($Package->Connection->Socket)
+                     is_resource($Connection->Socket)
                      && $Package->rejected === false
                      && $Package->lingering === 0
-                     && $Package->Connection->status <= Connections::STATUS_ESTABLISHED
+                     && $Connection->status <= Connections::STATUS_ESTABLISHED
                   ) {
                      // ! Armed only now: a throw before this point may still
                      //   be answered by a boundary that hands the connection
@@ -2531,7 +2586,7 @@ class Response extends Server\Response
                      }
 
                      $Package->writing(
-                        $Package->Connection->Socket,
+                        $Connection->Socket,
                         $length,
                         $buffer,
                      );
@@ -2653,7 +2708,14 @@ class Response extends Server\Response
                      $Errored->code(500);
                   }
 
-                  $encoded = is_resource($Package->Connection->Socket) === false;
+                  if (self::$reboundBound === false) {
+                     self::alias();
+                  }
+                  $Connection = (self::$rebound === false && $Package instanceof Connection)
+                     ? $Package
+                     : $Package->Connection;
+
+                  $encoded = is_resource($Connection->Socket) === false;
                   if ($encoded === false) {
                      // @ Connection management, as the success path above
                      $Snapshot = $Response->Request;
@@ -2687,10 +2749,10 @@ class Response extends Server\Response
                      $Exchange?->finish($Cancellation->cancelled ? null : $Errored->code);
 
                      if (
-                        is_resource($Package->Connection->Socket)
+                        is_resource($Connection->Socket)
                         && $Package->rejected === false
                         && $Package->lingering === 0
-                        && $Package->Connection->status <= Connections::STATUS_ESTABLISHED
+                        && $Connection->status <= Connections::STATUS_ESTABLISHED
                      ) {
                         // ! As the success path: the encode may have asked
                         //   to close too (a closing `upload()`)
@@ -2701,7 +2763,7 @@ class Response extends Server\Response
 
                         try {
                            $Package->writing(
-                              $Package->Connection->Socket,
+                              $Connection->Socket,
                               $length,
                               $buffer,
                            );
@@ -2812,9 +2874,9 @@ class Response extends Server\Response
          }
 
          // ! Clear request references before parking — a parked Fiber must
-         //   not keep the previous Response/Package/buffer alive, nor the
-         //   request snapshot its ledger reservation was just returned for
-         $work = $Response = $Package = $buffer = $length = null;
+         //   not keep the previous Response/Package/Connection/buffer alive, nor
+         //   the request snapshot its ledger reservation was just returned for
+         $work = $Response = $Package = $Connection = $buffer = $length = null;
          $Cancellation = $Exchange = $Deadline = $Walk = null;
          $Errored = $Throwable = null;
          $Request = $Snapshot = null;
@@ -3139,9 +3201,15 @@ class Response extends Server\Response
       // ? Backstop — an HTTP/1.1 connection that already parks a deferral
       //   never parks another (its hold keeps the pipelined requests
       //   undecoded): answer nothing and close after the write
+      if (self::$reboundBound === false) {
+         self::alias();
+      }
+      $Connection = (self::$rebound === false && $Package instanceof Connection)
+         ? $Package
+         : $Package->Connection;
       $ConnectionScope = null;
       if ($Lease === null && ($Request === null || $Request->stream === 0)) {
-         $ConnectionScope = Ownership::fetch($Package->Connection);
+         $ConnectionScope = Ownership::fetch($Connection);
          if (
             $ConnectionScope !== null
             && $ConnectionScope->closed === false
@@ -3363,7 +3431,7 @@ class Response extends Server\Response
             && $Request->stream !== 0
             && $Parent->settled === false
          ) {
-            Ownership::detach($Package->Connection, $Parent);
+            Ownership::detach($Connection, $Parent);
             $H2 = $Package->decoded;
             if ($H2 instanceof Decoder_HTTP2 && isSet($H2->Streams[$Request->stream])) {
                $DetachedStream = $H2->Streams[$Request->stream];
@@ -3371,6 +3439,7 @@ class Response extends Server\Response
             }
             $detachedParent = true;
          }
+         self::$deferrals++;
          if ($Current === null) {
             $Response->bind();
             try {
@@ -3558,7 +3627,7 @@ class Response extends Server\Response
             && $Parent !== null
             && $Parent->settled === false
          ) {
-            Ownership::attach($Package->Connection, $Parent);
+            Ownership::attach($Connection, $Parent);
             if ($DetachedStream !== null && $Parent->settled === false) {
                Ownership::attach($DetachedStream, $Parent);
             }

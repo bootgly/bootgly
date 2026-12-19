@@ -30,12 +30,15 @@ use function strtolower;
 use function substr;
 use function substr_count;
 use function trim;
+use Closure;
+use Error;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\API\Environments;
 use Bootgly\API\Workables\Server;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages;
 use Bootgly\WPI\Modules\HTTP;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_;
@@ -137,6 +140,10 @@ final class Frame
    public int $length = 0;
 
    // * Metadata
+   //   Reference alias to `Packages::$rebound`, bound once per worker so
+   //   `resolve()` skips the virtual `$Connection` getter unless rebound.
+   private static bool $rebound = false;
+   private static bool $reboundBound = false;
    // # Header-block memo
    /**
     * Per-worker memo of the header-block field scan, keyed on the raw block
@@ -377,7 +384,28 @@ final class Frame
 
       // ? Transport scheme parity (RFC 9110 §7.4): `https://` only over TLS,
       //   `http://` only over cleartext.
-      $encrypted = isSet($Package->Connection) && $Package->Connection->encrypted;
+      if (self::$reboundBound === false) {
+         self::$reboundBound = true;
+         $Ref = Closure::bind(
+            static function & (): bool {
+               return Packages::$rebound;
+            },
+            null,
+            Packages::class
+         );
+         self::$rebound = &$Ref();
+      }
+      if (self::$rebound === false && $Package instanceof Connection) {
+         $encrypted = $Package->encrypted;
+      }
+      else {
+         try {
+            $encrypted = $Package->Connection->encrypted;
+         }
+         catch (Error) {
+            $encrypted = false;
+         }
+      }
       if ($isHttps !== $encrypted) {
          return false;
       }

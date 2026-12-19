@@ -35,7 +35,7 @@ class Decoder_ extends Decoders
    private const int HEADER_READ_TIMEOUT = 5;
 
    // * Metadata
-   /** @var null|Closure(TCP_Packages, int): void */
+   /** @var null|Closure(TCP_Packages, int): (null|Connection) */
    private static null|Closure $ArmDeadline = null;
    /** @var null|Closure(Connection): void */
    private static null|Closure $EnrollCarry = null;
@@ -157,19 +157,21 @@ class Decoder_ extends Decoders
    private static function arm (TCP_Packages $Package): void
    {
       self::$ArmDeadline ??= Closure::bind(
-         static function (TCP_Packages $Package, int $timeout): void {
+         static function (TCP_Packages $Package, int $timeout): null|Connection {
             if ($Package->carryStarted === 0) {
                $now = time();
                $Package->carryStarted = $now;
                $Package->carryDeadline = $now + $timeout;
             }
+
+            return $Package->Peer ?? ($Package instanceof Connection ? $Package : null);
          },
          null,
          TCP_Packages::class
       );
-      (self::$ArmDeadline)($Package, self::HEADER_READ_TIMEOUT);
+      $Connection = (self::$ArmDeadline)($Package, self::HEADER_READ_TIMEOUT);
 
-      if (isSet($Package->Connection)) {
+      if ($Connection !== null) {
          self::$EnrollCarry ??= Closure::bind(
             static function (Connection $Connection): void {
                Connections::enroll($Connection, false);
@@ -177,7 +179,7 @@ class Decoder_ extends Decoders
             null,
             Connections::class
          );
-         (self::$EnrollCarry)($Package->Connection);
+         (self::$EnrollCarry)($Connection);
       }
    }
 }

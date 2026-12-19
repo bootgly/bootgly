@@ -131,13 +131,34 @@ class Decoder_ extends Decoders
     * @var null|WeakMap<TCP_Packages, array{start: int, lines: int}>
     */
    private null|WeakMap $Padding = null;
+   //   1-slot worker-wide pool for idle HTTP/1.1 `Request` instances: an
+   //   answered connection returns its `Request` here in `Encoder_::encode()`,
+   //   leaving `$Package->decoded = null` while idle (0 B per idle conn) and
+   //   keeping the active `Request` L1-hot across requests. Typed `mixed` so
+   //   the by-reference alias in `Encoder_` avoids per-request typed-ref
+   //   property verification (`zend_verify_property_type`) on the hot path.
+   /** @var null|Request */
+   private static mixed $Pool = null;
+   //   Requests that ever started a deferred Fiber or took a deferred/finished
+   //   early exit: permanently ineligible for `self::$Pool` for their lifetime
+   //   so pipelined reuse (`E2E_Deferred/1.7`) or later `States::Rejected`/`h2c`
+   //   returns can never launder an escaped `Request` into the worker pool
+   //   while a live or buried Fiber still holds it (R3-SEC-1).
+   /**
+    * @var null|WeakMap<Request, true>
+    * @phpstan-ignore property.unusedType (populated by reference from Encoder_ and Encoder_Testing)
+    */
+   private static mixed $Tainted = null;
    //   Reference alias to `TCP_Packages::$pipelineDepth`, bound once per worker
    //   so the per-request hot path reads an inline static int with zero calls.
    private static int $pipelineDepth = 0;
+   //   Reference alias to `TCP_Packages::$rebound`, bound once per worker so
+   //   `$Package instanceof Connection` short-circuits unless peer-rebound.
+   private static bool $rebound = false;
    private static bool $bound = false;
    /** @var null|Closure(TCP_Packages): int */
    private static null|Closure $Owed = null;
-   /** @var null|Closure(TCP_Packages, int): void */
+   /** @var null|Closure(TCP_Packages, int): (null|Connection) */
    private static null|Closure $ArmDeadline = null;
    /** @var null|Closure(Connection): void */
    private static null|Closure $EnrollCarry = null;
@@ -152,6 +173,7 @@ class Decoder_ extends Decoders
       if (self::$bound === false) {
          self::bind();
       }
+      $Connection = (self::$rebound === false && $Package instanceof Connection) ? $Package : null;
 
       // ? Backpressured pipeline cap (H-HSC-15): reject BEFORE decoding when
       //   earlier responses remain undrained and owed responses hit `MAX_PIPELINE`,
@@ -160,7 +182,7 @@ class Decoder_ extends Decoders
          ($Package->pendingBuffer !== '' || $Package->pendingResponses !== [])
          && self::tally($Package) >= self::MAX_PIPELINE
       ) {
-         $Package->Connection->close();
+         ($Connection ?? $Package->Connection)->close();
          $Package->consumed = 0;
 
          return States::Rejected;
@@ -293,7 +315,7 @@ class Decoder_ extends Decoders
             }
             if ($heads >= self::MAX_PIPELINE) {
                if ($Package->pendingBuffer !== '' || $Package->pendingResponses !== []) {
-                  $Package->Connection->close();
+                  ($Connection ?? $Package->Connection)->close();
                }
                else {
                   // @ Flush Request #1's gathered response cleanly before closing
@@ -335,9 +357,19 @@ class Decoder_ extends Decoders
       if ($Package->Template !== null && $buffer === $Package->known) {
          /** @var Request $Template */
          $Template = $Package->Template;
-         /** @var Request $Request */
-         $Request = $Package->decoded ??= new Request;
-         $Request->assume($Template, $Package->Connection);
+         /** @var null|Request $Request */
+         $Request = $Package->decoded;
+         if ($Request === null) {
+            $Request = self::$Pool;
+            if ($Request !== null) {
+               self::$Pool = null;
+            }
+            else {
+               $Request = new Request;
+            }
+            $Package->decoded = $Request;
+         }
+         $Request->assume($Template, $Connection ?? $Package->Connection);
          Server::$Request = $Request;
 
          $Package->consumed = $size + $skipped;
@@ -352,9 +384,9 @@ class Decoder_ extends Decoders
       if (
          $buffer[0] === 'P'
          && Server::$enableHTTP2
-         && $Package->Connection->encrypted === false
-         && $Package->Connection->writes === 0
-         && (Server::$modes[$Package->Connection->listener] ?? Server::$protocols) !== Protocols::HTTP1
+         && ($Connection ??= $Package->Connection)->encrypted === false
+         && $Connection->writes === 0
+         && (Server::$modes[$Connection->listener] ?? Server::$protocols) !== Protocols::HTTP1
       ) {
          if ($size < 24 && strncmp($buffer, HTTP2::PREFACE, $size) === 0) {
             self::arm($Package);
@@ -450,7 +482,8 @@ class Decoder_ extends Decoders
       //   `$encrypted` TLS) without static-variable references (which trip
       //   PHP 8.5 tracing JIT) so plain and TLS listeners in the same worker
       //   never share absolute-form targets across schemes.
-      $isEncrypted = $Package->Connection->encrypted;
+      $Connection ??= $Package->Connection;
+      $isEncrypted = $Connection->encrypted;
       $cacheable = (
          $sensitive === false
          && $Template === null
@@ -516,37 +549,52 @@ class Decoder_ extends Decoders
          //   would persist on it and leak to every future connection that
          //   sends byte-identical headers.
          //   Instead of `clone $Template` (allocates Request + Header + Body
-         //   per hit), each connection owns one Request reused across
-         //   keep-alive requests: `assume()` overwrites every decode-derived
-         //   member from the template and scrubs all per-request state
-         //   unconditionally — no state survives between requests on the
-         //   same connection.
+         //   per hit), each connection borrows the worker-pooled Request for
+         //   the active turn (`$Package->decoded`, returned on encode exit):
+         //   `assume()` overwrites every decode-derived member from the
+         //   template and scrubs all per-request state unconditionally — no
+         //   state survives between requests on the same or different
+         //   connections.
          //   See tests/Security/03.01-decoder_cache_shared_request_across_connections.Test.php
-         /** @var Request $Request */
-         $Request = $Package->decoded ??= new Request;
-         $Request->assume($Template, $Package->Connection);
+         /** @var null|Request $Request */
+         $Request = $Package->decoded;
+         if ($Request === null) {
+            $Request = self::$Pool;
+            if ($Request !== null) {
+               self::$Pool = null;
+            }
+            else {
+               $Request = new Request;
+            }
+            $Package->decoded = $Request;
+         }
+         $Request->assume($Template, $Connection);
          Server::$Request = $Request;
 
          $Package->consumed = $size + $skipped;
          return States::Complete;
       }
 
-      // ! Decode the miss into the connection-owned Request — no per-request
-      //   allocation. Ownership by connection retires the old claimed-cell
-      //   guard structurally: while THIS connection's body decode is paused,
-      //   its installed body decoder owns the dispatch and this decoder
-      //   never runs; other connections decode into their own instances.
-      //   `decoded` is polymorphic (Request | Decoder_HTTP2 | SSE | WS
-      //   Session), but every non-Request occupant also installs
-      //   `$Package->Decoder`, so this path only ever meets its own Request
-      //   — except the h2c preface below, where `decode()` overwrites the
-      //   slot with the HTTP/2 decoder deliberately (one spare Request per
-      //   h2c connection).
-      /** @var Request $Request */
-      $Request = $Package->decoded ??= new Request;
-      // ?! Unconditional straight-line scrub: `decode()` rewrites every
-      //    decode-derived member itself, but not the per-request
-      //    accumulators nor a body-less request's Body.
+      // ! Decode the miss into the checked-out Request — no per-request
+      //   allocation. While THIS connection's body decode is paused or its
+      //   head is Incomplete, `$Package->decoded` keeps exclusive ownership
+      //   (self::$Pool stays null, so other connections allocate their own
+      //   instances without aliasing).
+      /** @var null|Request $Request */
+      $Request = $Package->decoded;
+      if ($Request === null) {
+         $Request = self::$Pool;
+         if ($Request !== null) {
+            self::$Pool = null;
+         }
+         else {
+            $Request = new Request;
+         }
+         $Package->decoded = $Request;
+      }
+      // ?! Unconditional straight-line scrub: clears every per-request
+      //    accumulator and Body on the hot path; cold Incomplete/Rejected/h2c
+      //    exits in `Request::decode()` call `clear()` for head/peer metadata.
       $Request->reset();
 
       // @
@@ -567,12 +615,34 @@ class Decoder_ extends Decoders
       //   protocols: the h2c preface delegates into `Decoder_HTTP2`, which
       //   publishes its own per-stream Request; overwriting it with the
       //   preface-detector instance (stream 0) would make the encoder
-      //   serialize HTTP/1 bytes onto an HTTP/2 connection. The identity
-      //   check holds on the body-decoder installs (the slot still holds
-      //   this Request) and fails exactly on the switch (the slot holds the
-      //   HTTP/2 decoder).
+      //   serialize HTTP/1 bytes onto an HTTP/2 connection. Recycle rejected
+      //   and unused preface-detector Requests immediately back into `self::$Pool`.
       if ($state === States::Complete && $Package->decoded === $Request) {
          Server::$Request = $Request;
+      }
+      else if (
+         $state === States::Rejected
+         && $Package->decoded === $Request
+         && $Package->Decoder === null
+         && $Request->Body->waiting === false
+         && ($Package->lingering > 0 || $Package->closeAfterDrain)
+      ) {
+         $Package->decoded = null;
+         if (
+            self::$Pool === null
+            && (self::$Tainted === null || isSet(self::$Tainted[$Request]) === false)
+         ) {
+            self::$Pool = $Request;
+         }
+      }
+      else if (
+         $Package->decoded !== $Request
+         && self::$Pool === null
+         && (self::$Tainted === null || isSet(self::$Tainted[$Request]) === false)
+      ) {
+         $Request->scrub();
+         $Request->shed();
+         self::$Pool = $Request;
       }
 
       // @ Write to local cache
@@ -643,7 +713,7 @@ class Decoder_ extends Decoders
       return $state;
    }
 
-   /** Alias `TCP_Packages::$pipelineDepth` by reference once per worker process. */
+   /** Alias `TCP_Packages::$pipelineDepth` and `TCP_Packages::$rebound` once per worker process. */
    private static function bind (): void
    {
       self::$bound = true;
@@ -655,6 +725,14 @@ class Decoder_ extends Decoders
          TCP_Packages::class
       );
       self::$pipelineDepth = &$Ref();
+      $ReboundRef = Closure::bind(
+         static function & (): bool {
+            return TCP_Packages::$rebound;
+         },
+         null,
+         TCP_Packages::class
+      );
+      self::$rebound = &$ReboundRef();
    }
    /** Read owed responses still buffered in `$pendingBuffer`/`$pendingResponses`. */
    private static function tally (TCP_Packages $Package): int
@@ -671,19 +749,21 @@ class Decoder_ extends Decoders
    private static function arm (TCP_Packages $Package): void
    {
       self::$ArmDeadline ??= Closure::bind(
-         static function (TCP_Packages $Package, int $timeout): void {
+         static function (TCP_Packages $Package, int $timeout): null|Connection {
             if ($Package->carryStarted === 0) {
                $now = time();
                $Package->carryStarted = $now;
                $Package->carryDeadline = $now + $timeout;
             }
+
+            return $Package->Peer ?? ($Package instanceof Connection ? $Package : null);
          },
          null,
          TCP_Packages::class
       );
-      (self::$ArmDeadline)($Package, self::HEADER_READ_TIMEOUT);
+      $Connection = (self::$ArmDeadline)($Package, self::HEADER_READ_TIMEOUT);
 
-      if (isSet($Package->Connection)) {
+      if ($Connection !== null) {
          self::$EnrollCarry ??= Closure::bind(
             static function (Connection $Connection): void {
                Connections::enroll($Connection, false);
@@ -691,7 +771,7 @@ class Decoder_ extends Decoders
             null,
             Connections::class
          );
-         (self::$EnrollCarry)($Package->Connection);
+         (self::$EnrollCarry)($Connection);
       }
    }
 }

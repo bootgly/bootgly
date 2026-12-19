@@ -28,6 +28,7 @@ use function substr;
 use Closure;
 use Generator;
 use Throwable;
+use WeakMap;
 
 use Bootgly\ABI\Data\Language;
 use Bootgly\ABI\Debugging\Data\Throwables;
@@ -41,6 +42,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI as Server;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\Challenges;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Cache;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies\Refusal;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Catcher;
@@ -107,6 +109,29 @@ class Encoder_ extends Encoders
    // # Reference alias to `Connections::$pressured`, bound once per worker so
    //   the per-request hot path reads an inline static bool with zero calls.
    private static bool $pressured = false;
+   // # Reference alias to `Decoder_::$Pool`, bound once per worker so answered
+   //   HTTP/1.1 connections return their `Request` to the 1-slot pool inline.
+   //   Typed `mixed` to avoid typed `IS_REFERENCE` property-type verification
+   //   on every miss-path checkout/return under JIT.
+   /** @var null|Request */
+   private static mixed $Pool = null;
+   // # Reference alias to `Decoder_::$Tainted`, bound once per worker so any
+   //   HTTP/1.1 `Request` that took a deferred exit or started a `defer()`
+   //   Fiber is permanently non-poolable (R3-SEC-1).
+   /** @var null|WeakMap<Request, true> */
+   private static mixed $Tainted = null;
+   // # Straight-line Request scrubbers bound once to `Request::class`: clear
+   //   session, attributes, base, and peer/head state before parking into `$Pool`
+   //   (`$Scrub` pairs with the adjacent `$Request->shed()` when `Template === null`;
+   //   `$ScrubAll` includes `$Request->shed()` when `Template !== null`).
+   /** @var null|Closure(Request): void */
+   private static null|Closure $Scrub = null;
+   /** @var null|Closure(Request): void */
+   private static null|Closure $ScrubAll = null;
+   // # Reference alias to `Response::$deferrals`, bound once per worker so any
+   //   exchange that ever started a `defer()` Fiber never parks `$Request` into
+   //   `Decoder_::$Pool` (R2-SEC-1 / R2-SEC-2).
+   private static int $deferrals = 0;
    private static bool $bound = false;
    // # Whether kernel `SO_MEMINFO` + `SO_LINGER` inspection is available on this
    //   host (Linux + `ext-sockets`). When absent, adaptive `Connection: close`
@@ -310,6 +335,73 @@ class Encoder_ extends Encoders
          Connections::class
       );
       self::$pressured = &$Ref();
+      $PoolRef = Closure::bind(
+         static function & (): mixed {
+            return Decoder_::$Pool;
+         },
+         null,
+         Decoder_::class
+      );
+      self::$Pool = &$PoolRef();
+      $TaintedRef = Closure::bind(
+         static function & (): mixed {
+            return Decoder_::$Tainted;
+         },
+         null,
+         Decoder_::class
+      );
+      self::$Tainted = &$TaintedRef();
+      $DeferralsRef = Closure::bind(
+         static function & (): int {
+            return Response::$deferrals;
+         },
+         null,
+         Response::class
+      );
+      self::$deferrals = &$DeferralsRef();
+      self::$Scrub = Closure::bind(
+         static function (Request $Request): void {
+            $Request->Session = null;
+            $Request->sessioned = false;
+            $Request->_files = [];
+            $Request->hasFiles = false;
+            $Request->Bodies = null;
+            $Request->Cancellation = null;
+            $Request->attributes = [];
+            $Request->base = '';
+            $Request->address = '';
+            $Request->peer = '';
+            $Request->port = 0;
+            $Request->scheme = '';
+            $Request->method = '';
+            $Request->protocol = '';
+            $Request->closeConnection = false;
+         },
+         null,
+         Request::class
+      );
+      self::$ScrubAll = Closure::bind(
+         static function (Request $Request): void {
+            $Request->shed();
+            $Request->Session = null;
+            $Request->sessioned = false;
+            $Request->_files = [];
+            $Request->hasFiles = false;
+            $Request->Bodies = null;
+            $Request->Cancellation = null;
+            $Request->attributes = [];
+            $Request->base = '';
+            $Request->address = '';
+            $Request->peer = '';
+            $Request->port = 0;
+            $Request->scheme = '';
+            $Request->method = '';
+            $Request->protocol = '';
+            $Request->closeConnection = false;
+         },
+         null,
+         Request::class
+      );
    }
 
    /**
@@ -366,6 +458,7 @@ class Encoder_ extends Encoders
       if (self::$bound === false) {
          self::bind();
       }
+      $deferrals = self::$deferrals;
       // @ Get callbacks
       $Request  = Server::$Request;
       $Response = &Server::$Response;
@@ -485,6 +578,7 @@ class Encoder_ extends Encoders
             self::$guarded = true;
          }
 
+         $wasDeferred = $Response->deferred;
          try {
             $Emitter->emit(RequestEvents::Received, $Request);
          }
@@ -494,6 +588,9 @@ class Encoder_ extends Encoders
             //   die with every connection it serves. A budget refusal is
             //   answered unavailable and reported nowhere.
             $refused = $Throwable instanceof Refusal;
+            $escaped = ($wasDeferred === false && $Response->deferred) // @phpstan-ignore booleanAnd.rightAlwaysFalse (Received listener may defer or set $Response->deferred)
+               || $Exchange->finished
+               || $Exchange->Lease !== null;
             // ! Received runs before Response::reset() and before the main
             //   routing catcher. A listener failure must still close the
             //   admitted observational token exactly once — with the status
@@ -536,6 +633,27 @@ class Encoder_ extends Encoders
 
                return $raw;
             }
+            if ($Packages->decoded === $Request && $Request->stream === 0) {
+               if ($escaped || self::$deferrals !== $deferrals) {
+                  self::$Tainted ??= new WeakMap;
+                  self::$Tainted[$Request] = true;
+                  if ($Request->pinned === false) {
+                     $Packages->decoded = null;
+                  }
+               }
+               else if ($Request->pinned === false) {
+                  $Packages->decoded = null;
+                  if (
+                     self::$Pool === null
+                     && (self::$Tainted === null || isSet(self::$Tainted[$Request]) === false)
+                  ) {
+                     /** @var Closure(Request): void $Scrub */
+                     $Scrub = self::$Scrub;
+                     $Scrub($Request);
+                     self::$Pool = $Request;
+                  }
+               }
+            }
             $Packages->reject($refused
                ? "HTTP/1.1 503 Service Unavailable\r\n\r\n"
                : "HTTP/1.1 500 Internal Server Error\r\n\r\n");
@@ -549,6 +667,10 @@ class Encoder_ extends Encoders
          $Response->reset($Packages, $Request);
       }
       catch (Throwable $Throwable) {
+         if (self::$deferrals !== $deferrals && $Request->stream === 0) {
+            self::$Tainted ??= new WeakMap;
+            self::$Tainted[$Request] = true;
+         }
          $Exchange?->finish(null);
          throw $Throwable;
       }
@@ -897,6 +1019,10 @@ class Encoder_ extends Encoders
                   $Request->clean();
                }
                $Request->scrub();
+               if ($Request->stream === 0) {
+                  self::$Tainted ??= new WeakMap;
+                  self::$Tainted[$Request] = true;
+               }
                // @ The deferred work reads its own snapshot (`capture()`): the live
                //   head is no longer needed on this connection.
                if ($Request->pinned === false) {
@@ -964,6 +1090,10 @@ class Encoder_ extends Encoders
             $Request->clean();
          }
          $Request->scrub();
+         if ($Request->stream === 0) {
+            self::$Tainted ??= new WeakMap;
+            self::$Tainted[$Request] = true;
+         }
          // @ The deferred work reads its own snapshot (`capture()`): the live
          //   head is no longer needed on this connection.
          if ($Request->pinned === false) {
@@ -999,6 +1129,10 @@ class Encoder_ extends Encoders
          //   connection until the next request, unreserved. Same rationale
          //   as the post-`Handled` scrub below.
          $Request->scrub();
+         if ($Request->stream === 0) {
+            self::$Tainted ??= new WeakMap;
+            self::$Tainted[$Request] = true;
+         }
          // @ The deferred work reads its own snapshot (`capture()`): the live
          //   head is no longer needed on this connection.
          if ($Request->pinned === false) {
@@ -1168,6 +1302,10 @@ class Encoder_ extends Encoders
             $Request->clean();
          }
          $Request->scrub();
+         if ($Request->stream === 0) {
+            self::$Tainted ??= new WeakMap;
+            self::$Tainted[$Request] = true;
+         }
          // @ The deferred work reads its own snapshot (`capture()`): the live
          //   head is no longer needed on this connection.
          if ($Request->pinned === false) {
@@ -1256,12 +1394,40 @@ class Encoder_ extends Encoders
          ) {
             $length = strlen(self::$wire);
             $Exchange?->finish($Response->code);
+            if ($Packages->decoded === $Request && $Request->stream === 0) {
+               if (self::$deferrals !== $deferrals) {
+                  self::$Tainted ??= new WeakMap;
+                  self::$Tainted[$Request] = true;
+                  if ($Request->pinned === false) {
+                     $Packages->decoded = null;
+                  }
+               }
+               else if ($Request->pinned === false) {
+                  $Packages->decoded = null;
+                  if (
+                     self::$Pool === null
+                     && (self::$Tainted === null || isSet(self::$Tainted[$Request]) === false)
+                  ) {
+                     if ($Packages->Template === null) {
+                        /** @var Closure(Request): void $Scrub */
+                        $Scrub = self::$Scrub;
+                        $Scrub($Request);
+                     }
+                     else {
+                        /** @var Closure(Request): void $ScrubAll */
+                        $ScrubAll = self::$ScrubAll;
+                        $ScrubAll($Request);
+                     }
+                     self::$Pool = $Request;
+                  }
+               }
+            }
             // @ The response no longer reads the head; drop it unless a decode
             //   template shares it (releasing a shared head frees nothing).
             if ($Packages->Template === null) {
                $Request->shed();
             }
-            return self::$wire;
+            return self::$wire; // @phpstan-ignore return.type ($Scrub only mutates $Request, never self::$wire)
          }
 
          // @ Mutated after $Next. The middleware wants ITS version on the wire —
@@ -1275,6 +1441,10 @@ class Encoder_ extends Encoders
             }
          }
          catch (Throwable $Throwable) {
+            if (self::$deferrals !== $deferrals && $Request->stream === 0) {
+               self::$Tainted ??= new WeakMap;
+               self::$Tainted[$Request] = true;
+            }
             $Exchange?->finish(null);
             throw $Throwable;
          }
@@ -1306,12 +1476,45 @@ class Encoder_ extends Encoders
          // ! No final wire exists if adoption, serialization or cache
          //   preparation fails. Close accounting without inventing a status
          //   and preserve the caller-visible Throwable contract.
+         if (self::$deferrals !== $deferrals && $Request->stream === 0) {
+            self::$Tainted ??= new WeakMap;
+            self::$Tainted[$Request] = true;
+         }
          $Exchange?->finish(null);
          throw $Throwable;
       }
 
       // @ Commit only after the final representation is serializable.
       $Exchange?->finish($Response->code);
+
+      if ($Packages->decoded === $Request && $Request->stream === 0) {
+         if (self::$deferrals !== $deferrals) {
+            self::$Tainted ??= new WeakMap;
+            self::$Tainted[$Request] = true;
+            if ($Request->pinned === false) {
+               $Packages->decoded = null;
+            }
+         }
+         else if ($Request->pinned === false) {
+            $Packages->decoded = null;
+            if (
+               self::$Pool === null
+               && (self::$Tainted === null || isSet(self::$Tainted[$Request]) === false)
+            ) {
+               if ($Packages->Template === null) {
+                  /** @var Closure(Request): void $Scrub */
+                  $Scrub = self::$Scrub;
+                  $Scrub($Request);
+               }
+               else {
+                  /** @var Closure(Request): void $ScrubAll */
+                  $ScrubAll = self::$ScrubAll;
+                  $ScrubAll($Request);
+               }
+               self::$Pool = $Request;
+            }
+         }
+      }
 
       // @ The route cache stored or skipped the wire (it reads Cookie,
       //   Authorization, host and URI), so the head is no longer needed:

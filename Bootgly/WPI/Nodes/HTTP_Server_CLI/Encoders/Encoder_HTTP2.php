@@ -38,6 +38,7 @@ use Bootgly\WPI\Endpoints\Servers\Packages;
 use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCP_Packages;
 use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Modules\HTTP2\Errors;
@@ -76,10 +77,28 @@ final class Encoder_HTTP2
    private static array $cachedBlocks = [];
    /** @var null|Closure(Decoder_HTTP2, bool, int, bool): void */
    private static null|Closure $Park = null;
-   /** @var null|Closure(Decoder_HTTP2, Packages, int, string, string): bool */
+   /** @var null|Closure(Decoder_HTTP2, Packages, null|Connection, int, string, string): bool */
    private static null|Closure $Finish = null;
    /** @var null|Closure(Decoder_HTTP2): bool */
    private static null|Closure $Curb = null;
+   // # Reference alias to `TCP_Packages::$rebound`, bound once per worker so
+   //   HTTP/2 response framing skips the virtual `$Connection` getter unless rebound.
+   private static bool $rebound = false;
+   private static bool $reboundBound = false;
+
+   /** Alias `TCP_Packages::$rebound` by reference once per worker process. */
+   private static function bind (): void
+   {
+      self::$reboundBound = true;
+      $Ref = Closure::bind(
+         static function & (): bool {
+            return TCP_Packages::$rebound;
+         },
+         null,
+         TCP_Packages::class
+      );
+      self::$rebound = &$Ref();
+   }
 
 
    /**
@@ -127,6 +146,13 @@ final class Encoder_HTTP2
          $length = strlen($outbox);
          return $outbox;
       }
+
+      if (self::$reboundBound === false) {
+         self::bind();
+      }
+      $Connection = $Package instanceof TCP_Packages
+         ? ((self::$rebound === false && $Package instanceof Connection) ? $Package : $Package->Connection)
+         : null;
 
       // ! Body: buffered raw + queued upload segments. HTTP/2 must frame file
       //   responses itself; the HTTP/1.1 `uploading[]` writer bypasses h2 DATA.
@@ -226,11 +252,11 @@ final class Encoder_HTTP2
             $Stream->close();
             self::park($H2, false, 0, true);
             if (
-               $Package instanceof TCP_Packages
+               $Connection !== null
                && (
                   $Package->rejected
-                  || $Package->Connection->status > Connections::STATUS_ESTABLISHED
-                  || $Package->lingering > 0
+                  || $Connection->status > Connections::STATUS_ESTABLISHED
+                  || $Package->lingering > 0 // @phpstan-ignore property.notFound ($Connection !== null implies $Package instanceof TCP_Packages)
                )
             ) {
                $H2->outbox = '';
@@ -331,13 +357,13 @@ final class Encoder_HTTP2
                // @ Release Connection ownership before park() so this already-
                //   finished deferred Fiber cannot disarm `guard()`'s idle timeout
                //   while leaving Stream teardown ownership intact until finish().
-               if ($Cancellation !== null) {
-                  Ownership::detach($Package->Connection, $Cancellation);
+               if ($Cancellation !== null && $Connection !== null) {
+                  Ownership::detach($Connection, $Cancellation);
                }
                self::park($H2, false, 0, false);
                if (
                   $Package->rejected
-                  || $Package->Connection->status > Connections::STATUS_ESTABLISHED
+                  || ($Connection !== null && $Connection->status > Connections::STATUS_ESTABLISHED)
                   || $Package->lingering > 0
                ) {
                   $H2->outbox = '';
@@ -358,16 +384,16 @@ final class Encoder_HTTP2
                // @ Release Connection ownership before park() so a zero-window
                //   deferred route cannot bypass `guard()`'s idle deadline; keep
                //   Stream ownership so `fail() -> Stream::close()` still cancels.
-               if ($Cancellation !== null && $Package instanceof TCP_Packages) {
-                  Ownership::detach($Package->Connection, $Cancellation);
+               if ($Cancellation !== null && $Connection !== null) {
+                  Ownership::detach($Connection, $Cancellation);
                }
                self::park($H2, false, 0, false);
                if (
-                  $Package instanceof TCP_Packages
+                  $Connection !== null
                   && (
                      $Package->rejected
-                     || $Package->Connection->status > Connections::STATUS_ESTABLISHED
-                     || $Package->lingering > 0
+                     || $Connection->status > Connections::STATUS_ESTABLISHED
+                     || $Package->lingering > 0 // @phpstan-ignore property.notFound ($Connection !== null implies $Package instanceof TCP_Packages)
                   )
                ) {
                   $H2->outbox = '';
@@ -400,8 +426,8 @@ final class Encoder_HTTP2
       //   deferred Fiber as an active owner while sibling Fibers stay protected.
       if ($Cancellation !== null) {
          Ownership::detach($Stream, $Cancellation);
-         if ($Package instanceof TCP_Packages) {
-            Ownership::detach($Package->Connection, $Cancellation);
+         if ($Connection !== null) {
+            Ownership::detach($Connection, $Cancellation);
          }
       }
 
@@ -414,7 +440,14 @@ final class Encoder_HTTP2
       }
       $Stream->close();
       self::$Finish ??= Closure::bind(
-         static function (Decoder_HTTP2 $H2, Packages $Package, int $bytes, string $outbox, string $frames): bool {
+         static function (
+            Decoder_HTTP2 $H2,
+            Packages $Package,
+            null|Connection $Connection,
+            int $bytes,
+            string $outbox,
+            string $frames
+         ): bool {
             $pipelining = $H2->pipelining;
             $H2->pipelining = false;
             if (
@@ -435,7 +468,8 @@ final class Encoder_HTTP2
                && $Package instanceof TCP_Packages
                && $H2->Package === $Package
                && $Package->rejected === false
-               && $Package->Connection->status <= Connections::STATUS_ESTABLISHED
+               && $Connection !== null
+               && $Connection->status <= Connections::STATUS_ESTABLISHED
                && $Package->lingering === 0
             ) {
                if ($bytes > 0) {
@@ -466,14 +500,14 @@ final class Encoder_HTTP2
             return ($Package instanceof TCP_Packages) === false
                || (
                   $Package->rejected === false
-                  && $Package->Connection->status <= Connections::STATUS_ESTABLISHED
+                  && ($Connection === null || $Connection->status <= Connections::STATUS_ESTABLISHED)
                   && $Package->lingering === 0
                );
          },
          null,
          Decoder_HTTP2::class
       );
-      if ((self::$Finish)($H2, $Package, $sentBytes, $outbox, $frames) === false) {
+      if ((self::$Finish)($H2, $Package, $Connection, $sentBytes, $outbox, $frames) === false) {
          $H2->outbox = '';
          $length = 0;
          return '';

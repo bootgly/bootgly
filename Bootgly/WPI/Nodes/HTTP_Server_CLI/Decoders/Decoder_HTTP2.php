@@ -315,10 +315,11 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    private int $emptyWindow;
    private int $emptyCount;
    private int $continuations;
-   // # Zero-copy pipeline cursor aliases (`TCP_Packages::$pipelineOffset` / `$pipelineDepth`, H-HSC-27)
+   // # Zero-copy pipeline cursor & peer-rebind aliases (`TCP_Packages`, H-HSC-27)
    private static bool $bound = false;
    private static int $pipelineOffset = 0;
    private static int $pipelineDepth = 0;
+   private static bool $rebound = false;
    /** @var null|Closure(TCP_Packages, self): void */
    private static null|Closure $UseOffset = null;
    /** @var null|Closure(TCP_Packages, self, int, bool, int): void */
@@ -425,6 +426,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       }
 
       /** @var TCP_Packages $Package */
+      $Connection = (self::$rebound === false && $Package instanceof Connection)
+         ? $Package
+         : $Package->Connection;
       if ($this->Package === null) {
          $this->Package = $Package;
          if ($this->connectedAt === 0) {
@@ -457,7 +461,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          if ($this->expire()) {
             if (
                $Package->rejected
-               || $Package->Connection->status > Connections::STATUS_ESTABLISHED
+               || $Connection->status > Connections::STATUS_ESTABLISHED
                || $Package->lingering > 0
             ) {
                return States::Rejected;
@@ -672,7 +676,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                      ) {
                         $dataQuantumHit = true;
                         $this->incompleteSince = $now;
-                        $Package->Connection->used = $now;
+                        $Connection->used = $now;
                         if ($this->stalledSince === 0) {
                            $this->idleDeadline = 0;
                            $this->guardDeferred = false;
@@ -735,7 +739,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                            $this->pump($Package);
                            if (
                               $Package->rejected
-                              || $Package->Connection->status > Connections::STATUS_ESTABLISHED
+                              || $Connection->status > Connections::STATUS_ESTABLISHED // @phpstan-ignore greater.alwaysFalse (pump() may close the connection)
                               || $Package->lingering > 0
                            ) {
                               return States::Rejected;
@@ -833,7 +837,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                                  $this->pump($Package);
                                  if (
                                     $Package->rejected
-                                    || $Package->Connection->status > Connections::STATUS_ESTABLISHED
+                                    || $Connection->status > Connections::STATUS_ESTABLISHED // @phpstan-ignore greater.alwaysFalse (pump() may close the connection)
                                     || $Package->lingering > 0
                                  ) {
                                     return States::Rejected;
@@ -932,7 +936,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                                  $this->pump($Package);
                                  if (
                                     $Package->rejected
-                                    || $Package->Connection->status > Connections::STATUS_ESTABLISHED
+                                    || $Connection->status > Connections::STATUS_ESTABLISHED // @phpstan-ignore greater.alwaysFalse (pump() may close the connection)
                                     || $Package->lingering > 0
                                  ) {
                                     return States::Rejected;
@@ -1115,7 +1119,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
 
                   if (
                      $Package->rejected
-                     || $Package->Connection->status > Connections::STATUS_ESTABLISHED
+                     || $Connection->status > Connections::STATUS_ESTABLISHED
                      || $Package->lingering > 0
                   ) {
                      return States::Rejected;
@@ -1203,7 +1207,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
 
          if (
             $Package->rejected
-            || $Package->Connection->status > Connections::STATUS_ESTABLISHED
+            || $Connection->status > Connections::STATUS_ESTABLISHED
             || $Package->lingering > 0
          ) {
             return States::Rejected;
@@ -1507,7 +1511,12 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          && $this->Package !== null
          && $this->Package->truncated === false
       ) {
-         $Socket = $this->Package->Connection->Socket;
+         if (self::$bound === false) {
+            self::bind();
+         }
+         $Socket = ((self::$rebound === false && $this->Package instanceof Connection)
+            ? $this->Package
+            : $this->Package->Connection)->Socket;
 
          if (is_resource($Socket)) {
             $goaway = Frame::pack(
@@ -1735,7 +1744,13 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          return $this->reset($stream, Errors::Protocol);
       }
       // ? Transport scheme parity: h2c serves `http`, TLS-ALPN serves `https`.
-      if ($scheme !== ($Package->Connection->encrypted ? 'https' : 'http')) {
+      if (self::$bound === false) {
+         self::bind();
+      }
+      $Connection = (self::$rebound === false && $Package instanceof Connection)
+         ? $Package
+         : $Package->Connection;
+      if ($scheme !== ($Connection->encrypted ? 'https' : 'http')) {
          return $this->reset($stream, Errors::Protocol);
       }
       // ? Match HTTP/1.1 request-target cap before routing.
@@ -2103,6 +2118,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
     */
    public function deny (int $stream, int $code, array $fields = []): null|States
    {
+      if (self::$bound === false) {
+         self::bind();
+      }
+
       // @ Charge the rapid-reset churn cap on ALL `deny()` paths (including
       //   direct calls from `Encoder_` / `Encoder_Testing` on throwing
       //   `RequestEvents::Received` listeners, H-HSC-23) before emitting HEADERS.
@@ -2139,7 +2158,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          if (
             $this->Package === null
             || $this->Package->rejected
-            || $this->Package->Connection->status > Connections::STATUS_ESTABLISHED
+            || ((self::$rebound === false && $this->Package instanceof Connection)
+               ? $this->Package
+               : $this->Package->Connection)->status > Connections::STATUS_ESTABLISHED
             || $this->Package->lingering > 0
          ) {
             return null;
@@ -2815,6 +2836,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
     */
    protected function schedule (): void
    {
+      if (self::$bound === false) {
+         self::bind();
+      }
       if (
          $this->scheduled
          || $this->Package === null
@@ -2830,12 +2854,18 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
             $this->scheduled = false;
             $Package = $this->Package;
 
+            if ($Package === null || $Package->rejected || $Package->lingering > 0) {
+               return;
+            }
+            if (self::$bound === false) {
+               self::bind();
+            }
+            $Connection = (self::$rebound === false && $Package instanceof Connection)
+               ? $Package
+               : $Package->Connection;
             if (
-               $Package === null
-               || $Package->rejected
-               || $Package->Connection->status > Connections::STATUS_ESTABLISHED
-               || $Package->lingering > 0
-               || is_resource($Package->Connection->Socket) === false
+               $Connection->status > Connections::STATUS_ESTABLISHED
+               || is_resource($Connection->Socket) === false
             ) {
                return;
             }
@@ -2860,6 +2890,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
     */
    protected function expire (): bool
    {
+      if (self::$bound === false) {
+         self::bind();
+      }
       $nowNS = (int) hrtime(true);
 
       // ! Unsettled HTTP/2 connection (missing preface or initial client
@@ -2892,7 +2925,11 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          && $this->lapse()
       ) {
          if (
-            Ownership::check($this->Package->Connection) === false
+            Ownership::check(
+               (self::$rebound === false && $this->Package instanceof Connection)
+                  ? $this->Package
+                  : $this->Package->Connection
+            ) === false
             && self::wait($this->Package) === false
          ) {
             $this->idleDeadline = 0;
@@ -3031,10 +3068,15 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
     */
    protected function watch (): void
    {
+      if (self::$bound === false) {
+         self::bind();
+      }
       if (
          $this->Package === null
          || $this->Package->rejected
-         || $this->Package->Connection->status > Connections::STATUS_ESTABLISHED
+         || ((self::$rebound === false && $this->Package instanceof Connection)
+            ? $this->Package
+            : $this->Package->Connection)->status > Connections::STATUS_ESTABLISHED
          || $this->Package->lingering > 0
          || isset(TCP_Server_CLI::$Event) === false
       ) {
@@ -3094,12 +3136,18 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
             $this->timer = 0;
             $this->timerDeadline = 0;
             $Package = $this->Package;
+            if ($Package === null || $Package->rejected || $Package->lingering > 0) {
+               return;
+            }
+            if (self::$bound === false) {
+               self::bind();
+            }
+            $Connection = (self::$rebound === false && $Package instanceof Connection)
+               ? $Package
+               : $Package->Connection;
             if (
-               $Package === null
-               || $Package->rejected
-               || $Package->Connection->status > Connections::STATUS_ESTABLISHED
-               || $Package->lingering > 0
-               || is_resource($Package->Connection->Socket) === false
+               $Connection->status > Connections::STATUS_ESTABLISHED
+               || is_resource($Connection->Socket) === false
             ) {
                return;
             }
@@ -3109,7 +3157,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
             if (
                $Package === null // @phpstan-ignore identical.alwaysFalse (expire() → Stream::close() → disconnect() may null $this->Package)
                || $Package->rejected
-               || $Package->Connection->status > Connections::STATUS_ESTABLISHED
+               || ((self::$rebound === false && $Package instanceof Connection)
+                  ? $Package
+                  : $Package->Connection)->status > Connections::STATUS_ESTABLISHED
                || $Package->lingering > 0
             ) {
                return;
@@ -3293,8 +3343,14 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    protected function fail (Packages $Package, Errors $error, string $debug = ''): States
    {
       /** @var TCP_Packages $Package */
+      if (self::$bound === false) {
+         self::bind();
+      }
+      $Connection = (self::$rebound === false && $Package instanceof Connection)
+         ? $Package
+         : $Package->Connection;
       $alreadyRejected = $Package->rejected
-         || $Package->Connection->status > Connections::STATUS_ESTABLISHED
+         || $Connection->status > Connections::STATUS_ESTABLISHED
          || $Package->lingering > 0;
       if ($this->timer > 0 && isset(TCP_Server_CLI::$Event)) {
          TCP_Server_CLI::$Event->cancel($this->timer);
@@ -3398,7 +3454,13 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       if ($this->pumping === false && $this->hold() === false) {
          $this->controlWrote = true;
       }
-      return $Package->writing($Package->Connection->Socket, null, $raw);
+      if (self::$bound === false) {
+         self::bind();
+      }
+      $Connection = (self::$rebound === false && $Package instanceof Connection)
+         ? $Package
+         : $Package->Connection;
+      return $Package->writing($Connection->Socket, null, $raw);
    }
 
    /**
@@ -3408,6 +3470,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
     */
    private function attach (TCP_Packages $Package): void // @phpstan-ignore method.unused (invoked via Closure::bind from HTTP_Server_CLI)
    {
+      if (self::$bound === false) {
+         self::bind();
+      }
       $this->Package = $Package;
       if ($this->connectedAt === 0) {
          $this->connectedAt = time();
@@ -3456,6 +3521,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       if (TCP_Server_CLI::$connectionIdleTimeout <= 0) {
          return null;
       }
+      if (self::$bound === false) {
+         self::bind();
+      }
 
       $waiting = self::wait($Package);
       $wasExpired = $this->guardExpired;
@@ -3474,7 +3542,13 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
 
                return null;
             }
-            if (Ownership::check($Package->Connection) === false) {
+            if (
+               Ownership::check(
+                  (self::$rebound === false && $Package instanceof Connection)
+                     ? $Package
+                     : $Package->Connection
+               ) === false
+            ) {
                return $this->fail($Package, Errors::None, 'idle timeout');
             }
             $this->idleDeadline = 0;
@@ -3537,7 +3611,13 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          return null;
       }
       if ($remaining <= 0) {
-         if (Ownership::check($Package->Connection) === false) {
+         if (
+            Ownership::check(
+               (self::$rebound === false && $Package instanceof Connection)
+                  ? $Package
+                  : $Package->Connection
+            ) === false
+         ) {
             return $this->fail($Package, Errors::None, 'idle timeout');
          }
 
@@ -3553,6 +3633,12 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    /** Resolve the wall-second of the last real stream / write activity. */
    private function anchor (TCP_Packages $Package): int
    {
+      if (self::$bound === false) {
+         self::bind();
+      }
+      $Connection = (self::$rebound === false && $Package instanceof Connection)
+         ? $Package
+         : $Package->Connection;
       self::$ReadActivity ??= Closure::bind(
          static function (Connection $Connection): int {
             if (isSet($Connection->expiredWrites) && $Connection->expiredWrites !== $Connection->writes) {
@@ -3564,7 +3650,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          null,
          Connection::class
       );
-      $used = (self::$ReadActivity)($Package->Connection);
+      $used = (self::$ReadActivity)($Connection);
 
       return max($this->streamAtSec, $used);
    }
@@ -4174,8 +4260,15 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    /** Whether the transport Package is still open, unrejected, and not lingering. */
    private static function check (TCP_Packages $Package): bool
    {
+      if (self::$bound === false) {
+         self::bind();
+      }
+      $Connection = (self::$rebound === false && $Package instanceof Connection)
+         ? $Package
+         : $Package->Connection;
+
       return $Package->rejected === false
-         && $Package->Connection->status <= Connections::STATUS_ESTABLISHED
+         && $Connection->status <= Connections::STATUS_ESTABLISHED
          && $Package->lingering === 0;
    }
 
@@ -4222,6 +4315,14 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          TCP_Packages::class
       );
       self::$pipelineDepth = &$DepthRef();
+      $ReboundRef = Closure::bind(
+         static function & (): bool {
+            return TCP_Packages::$rebound;
+         },
+         null,
+         TCP_Packages::class
+      );
+      self::$rebound = &$ReboundRef();
       self::$UseOffset = Closure::bind(
          static function (TCP_Packages $Package, Decoder_HTTP2 $Decoder): void {
             $Package->OffsetDecoder = $Decoder;

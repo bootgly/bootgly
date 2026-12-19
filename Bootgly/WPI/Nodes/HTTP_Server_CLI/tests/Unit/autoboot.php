@@ -307,5 +307,7 @@ return new Suite(
       '1.150-upload_idle_and_body_deadlines',
       // # 1.5.0: per-project upload sweep/measure isolation and Demotable scoping
       '1.151-multi_project_uploads_and_demotable',
+      // # 1.5.2 (Phase 2A): 1-slot worker-pooled HTTP/1.1 Request isolation, exclusions, h2c recycle & PATCH BC
+      '1.152-pooled_http1_request',
    ]
 );

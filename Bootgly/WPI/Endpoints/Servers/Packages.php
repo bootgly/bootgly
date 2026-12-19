@@ -53,7 +53,21 @@ abstract class Packages
     * @var array<string>
     */
    #[Secret]
-   public array $callbacks;
+   public array $callbacks {
+      &get {
+         if (isSet($this->callbacks) === false) {
+            if (isSet($this->input) === false) { // @phpstan-ignore isset.initializedProperty (constructor-bypassed doubles may leave $input uninitialized)
+               $empty = [];
+
+               return $empty;
+            }
+
+            $this->callbacks = [&$this->input];
+         }
+
+         return $this->callbacks;
+      }
+   }
    // # Expiration
    public bool $expired;
    // # Decoder outcome
@@ -115,8 +129,6 @@ abstract class Packages
       $this->output = '';
 
       // * Metadata
-      // # Handler
-      $this->callbacks = [&$this->input];
       // # Expiration
       $this->expired = false;
    }

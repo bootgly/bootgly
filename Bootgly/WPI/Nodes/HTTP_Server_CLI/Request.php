@@ -877,6 +877,11 @@ class Request
    private static null|WeakMap $ValidatedJson = null;
    /** @var null|Closure(Packages, Decoder, int): void */
    private static null|Closure $MarkBody = null;
+   //   Reference alias to `Packages::$rebound`, bound once per worker so
+   //   `adopt()`/`decode()` short-circuit `$Package instanceof Connection`
+   //   without invoking the virtual `$Connection` getter unless rebound.
+   private static bool $rebound = false;
+   private static bool $reboundBound = false;
    /**
     * Whether the immediately following `clone $this` originated in `capture()`.
     */
@@ -1195,7 +1200,7 @@ class Request
          }
       }
 
-      // @ Decode state `decode()` does not rewrite.
+      // @ Decode state `decode()` does not rewrite on its own.
       $this->base = '';
       $this->_URL = null;
       $this->_URN = null;
@@ -1208,6 +1213,47 @@ class Request
       $this->_at = null;
 
       $this->Body->reset();
+   }
+
+   /**
+    * Clear decode-derived head, credentials, session, attributes, body, and
+    * connection metadata on cold Incomplete, Rejected, or h2c-switch exits so
+    * a pooled Request reused across connections never exposes a previous
+    * connection's state.
+    */
+   private function clear (): void
+   {
+      if ($this->hasFiles) {
+         $this->clean();
+      }
+      $this->scrub();
+      $this->Body->reset();
+      $this->shed();
+      $this->Session = null;
+      $this->sessioned = false;
+      $this->attributes = [];
+      $this->base = '';
+      $this->address = '';
+      $this->peer = '';
+      $this->port = 0;
+      $this->scheme = '';
+      $this->method = '';
+      $this->protocol = '';
+      $this->closeConnection = false;
+   }
+
+   /** Alias `Packages::$rebound` by reference once per worker process. */
+   private static function bind (): void
+   {
+      self::$reboundBound = true;
+      $Ref = Closure::bind(
+         static function & (): bool {
+            return Packages::$rebound;
+         },
+         null,
+         Packages::class
+      );
+      self::$rebound = &$Ref();
    }
 
    /**
@@ -1693,15 +1739,21 @@ class Request
       int $stream
    ): void
    {
+      if (self::$reboundBound === false) {
+         self::bind();
+      }
+      $Connection = (self::$rebound === false && $Package instanceof Connection)
+         ? $Package
+         : $Package->Connection;
       // # Request
       // address (application-facing; TrustedProxy may overwrite it)
-      $this->address = $Package->Connection->ip;
+      $this->address = $Connection->ip;
       // peer (immutable TCP transport IP; never proxy-mutated)
-      $this->peer = $Package->Connection->ip;
+      $this->peer = $Connection->ip;
       // port
-      $this->port = $Package->Connection->port;
+      $this->port = $Connection->port;
       // scheme (transport truth, like HTTP/1.1)
-      $this->scheme = $Package->Connection->encrypted ? 'https' : 'http';
+      $this->scheme = $Connection->encrypted ? 'https' : 'http';
       // @@
       $this->method = $method;
       $this->URI = $URI;
@@ -1761,25 +1813,31 @@ class Request
     */
    public function decode (Packages $Package, string &$buffer, int $size): States
    {
+      if (self::$reboundBound === false) {
+         self::bind();
+      }
+
       // ? HTTP/2 cleartext prior knowledge (RFC 9113 §3.3): Decoder_ carries
       //   short ambiguous first-read prefixes under the HTTP/1.1 head-read
       //   deadline until all 24 preface octets arrive. Once 24 bytes are
       //   present and start with `PRI * HTTP/2.0`, this commits the connection
       //   to HTTP/2 so Decoder_HTTP2 validates the full 24-byte preface. Over
       //   TLS, HTTP/2 is chosen by ALPN alone (RFC 9113 §3.2).
-      if (
-         $buffer[0] === 'P'
-         && $Package->Connection->writes === 0
-         && $Package->Connection->encrypted === false
-         && Server::$enableHTTP2
-         && (Server::$modes[$Package->Connection->listener] ?? Server::$protocols) !== Protocols::HTTP1
-         && $size >= 24
-         && strncmp($buffer, HTTP2::PREFACE, 14) === 0
-      ) {
-         $Decoder = new Decoder_HTTP2;
-         $Package->Decoder = $Decoder;
-         $Package->decoded = $Decoder;
-         return $Decoder->decode($Package, $buffer, $size);
+      if ($buffer[0] === 'P' && $size >= 24 && Server::$enableHTTP2 && strncmp($buffer, HTTP2::PREFACE, 14) === 0) {
+         $Connection = (self::$rebound === false && $Package instanceof Connection)
+            ? $Package
+            : $Package->Connection;
+         if (
+            $Connection->writes === 0
+            && $Connection->encrypted === false
+            && (Server::$modes[$Connection->listener] ?? Server::$protocols) !== Protocols::HTTP1
+         ) {
+            $this->clear();
+            $Decoder = new Decoder_HTTP2;
+            $Package->Decoder = $Decoder;
+            $Package->decoded = $Decoder;
+            return $Decoder->decode($Package, $buffer, $size);
+         }
       }
 
       // @ Centralized HTTP/1.1 framing parse (Recommendation #1).
@@ -1793,6 +1851,7 @@ class Request
       //   `$Package->rejected` (Recommendation #2).
       $Frame = Frame::parse($Package, $buffer, $size);
       if ($Frame === null) {
+         $this->clear();
          $Package->consumed = 0;
          return $Package->rejected ? States::Rejected : States::Incomplete;
       }
@@ -1864,9 +1923,13 @@ class Request
       //   draining on this connection instead of landing inside it. A
       //   connection that closes once drained skips it (RFC 9110 §10.1.1
       //   lets a server omit it): its body is never read.
+      $Connection = (self::$rebound === false && $Package instanceof Connection)
+         ? $Package
+         : $Package->Connection;
       if ($Frame->expectContinue && $protocol !== 'HTTP/1.0' && $Package->closeAfterDrain === false) {
          // ? `false`: abort() already closed the connection.
-         if ($Package->writing($Package->Connection->Socket, null, "HTTP/1.1 100 Continue\r\n\r\n") === false) {
+         if ($Package->writing($Connection->Socket, null, "HTTP/1.1 100 Continue\r\n\r\n") === false) {
+            $this->clear();
             $Package->consumed = 0;
             return States::Rejected;
          }
@@ -1911,6 +1974,7 @@ class Request
                   // (its uploads live on THIS Request and are cleaned by
                   // `clean()` in the Encoder's finally).
                   if ($Decoder->decode($Package, $initialBody, $initialLength) !== States::Complete) {
+                     $this->clear();
                      $Package->consumed = 0;
                      return States::Rejected;
                   }
@@ -1930,6 +1994,7 @@ class Request
                   if ($Decoder->Bodies->hold(Frame::weigh($Frame->headerRaw, $Frame->fields)) === false) {
                      $Decoder->Bodies->release();
                      $this->Body->waiting = false;
+                     $this->clear();
                      $Package->consumed = 0;
                      $Package->reject("HTTP/1.1 503 Service Unavailable\r\n\r\n");
                      return States::Rejected;
@@ -1944,6 +2009,7 @@ class Request
                      //   runs. Charge it here or it never draws on the budget.
                      if ($Decoder->charge() === false) {
                         $this->Body->waiting = false;
+                        $this->clear();
                         $Package->consumed = 0;
                         $Package->reject("HTTP/1.1 503 Service Unavailable\r\n\r\n");
                         return States::Rejected;
@@ -1975,6 +2041,7 @@ class Request
                      $Waiting->Bodies->release();
                      $this->Body->raw = '';
                      $this->Body->waiting = false;
+                     $this->clear();
                      $Package->consumed = 0;
                      $Package->reject("HTTP/1.1 503 Service Unavailable\r\n\r\n");
                      return States::Rejected;
@@ -1991,13 +2058,13 @@ class Request
       // @ Set Request
       // # Request
       // address (application-facing; TrustedProxy may overwrite it)
-      $this->address = $Package->Connection->ip;
+      $this->address = $Connection->ip;
       // peer (immutable TCP transport IP; never proxy-mutated)
-      $this->peer = $Package->Connection->ip;
+      $this->peer = $Connection->ip;
       // port
-      $this->port = $Package->Connection->port;
+      $this->port = $Connection->port;
       // scheme
-      $this->scheme = $Package->Connection->encrypted ? 'https' : 'http';
+      $this->scheme = $Connection->encrypted ? 'https' : 'http';
       // @@
       // method
       $this->method = $Frame->method;
@@ -2021,6 +2088,7 @@ class Request
       //   Hot-path guard: `static::$allowedHosts === []` short-circuits.
       if (static::$allowedHosts !== [] && $Frame->hostValue !== '') {
          if (static::allow($Frame->hostValue) === false) {
+            $this->clear();
             $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
             $Package->consumed = 0;
             return States::Rejected;
@@ -2056,6 +2124,7 @@ class Request
                return States::Complete;
             }
             if ($State === States::Rejected) {
+               $this->clear();
                return States::Rejected;
             }
 
@@ -2067,6 +2136,7 @@ class Request
          //   parsed head, until it completes, so both draw on the budget.
          if ($Chunked->charge(Frame::weigh($Frame->headerRaw, $Frame->fields)) === false) {
             $Chunked->disconnect();
+            $this->clear();
             $Package->consumed = 0;
             $Package->reject("HTTP/1.1 503 Service Unavailable\r\n\r\n");
             return States::Rejected;
@@ -2856,14 +2926,15 @@ class Request
             $Package->readAtNS = (int) hrtime(true);
             $Package->expiredReadBytes = $Package->readBytes;
             $Package->expiredReads = $Package->readCount;
+            $Connection = $Package->Peer ?? ($Package instanceof Connection ? $Package : null);
             if (
                $bodyBytes >= Packages::READ_PROGRESS_QUANTUM
                && $Package->lingering === 0
                && $Package->closeAfterDrain === false
                && $Package->rejected === false
-               && isSet($Package->Connection)
+               && $Connection !== null
             ) {
-               $Package->Connection->used = $now;
+               $Connection->used = $now;
             }
          },
          null,
