@@ -83,7 +83,25 @@ class Connection extends Packages
     * Wall second of this connection's next periodic check on the worker's
     * supervision sweep (see `watch()`); 0 while it has none there.
     */
-   public private(set) int $due = 0;
+   public private(set) int $due = 0 {
+      set (int $due) {
+         $previous = $this->due;
+         $this->due = $due;
+         // ? Lazy-forward timer wheel: forward `$due` slides stay in their
+         //   current earlier bucket (re-placed when that bucket pops) instead
+         //   of moving buckets on every active sweep tick; zeroing `$due`
+         //   after `Connections::release()` skips `place()` when `$bucket === 0`.
+         if (
+            $due !== $previous
+            && ($due <= 0 || $previous <= 0 || $due < $previous)
+            && ($due !== 0 || $this->bucket !== 0)
+         ) {
+            self::place($this, $due);
+         }
+      }
+   }
+   // Current bucket wall second in `Connections::$Buckets` (0 when unbucketed)
+   private int $bucket = 0;
    // Seconds between two periodic checks on the sweep
    private int $cadence = 0;
    // The check a protocol installed in place of the idle expiration
@@ -92,13 +110,28 @@ class Connection extends Packages
    // closing socket aborts with `SO_LINGER {1, 0}` (`RST`) instead of leaving a
    // `FIN_WAIT_1`/`LAST_ACK`/`CLOSING` cgroup socket-buffer orphan (H-HSC-32).
    private const int ORPHAN_THRESHOLD = 4_096;
-   // Whether the terminal close should force `SO_LINGER {1, 0}` (`RST`) or allow
-   // a graceful `FIN` even when unacked bytes remain (isolated unpressured slow
-   // WAN linger timeout or non-loop fallback; H-HSC-32).
-   private bool $resetOnClose = false;
-   private bool $gracefulOnClose = false;
-   // Whether TLS crypto has already been detached on `$Socket` (`close_notify`).
-   private bool $detached = false;
+   // Packed cold close/TLS teardown flags (bit 1: resetOnClose, bit 2:
+   // gracefulOnClose, bit 4: detached) — keeps `Connection` in the 1,536 B Zend
+   // MM bin while preserving the private property surface for tests (H-HSC-32).
+   private int $closeFlags = 0;
+   private bool $resetOnClose {
+      get => ($this->closeFlags & 1) !== 0;
+      set (bool $value) {
+         $this->closeFlags = $value ? ($this->closeFlags | 1) : ($this->closeFlags & ~1);
+      }
+   }
+   private bool $gracefulOnClose {
+      get => ($this->closeFlags & 2) !== 0;
+      set (bool $value) {
+         $this->closeFlags = $value ? ($this->closeFlags | 2) : ($this->closeFlags & ~2);
+      }
+   }
+   private bool $detached {
+      get => ($this->closeFlags & 4) !== 0;
+      set (bool $value) {
+         $this->closeFlags = $value ? ($this->closeFlags | 4) : ($this->closeFlags & ~4);
+      }
+   }
    /**
     * Pre-TLS borrowed `Socket` handles imported before `stream_socket_enable_crypto()`
     * so `gauge()` / `examine()` can inspect `SO_MEMINFO['wmem_queued']` on active
@@ -116,6 +149,8 @@ class Connection extends Packages
    // Cached private bridges (no public or protected API/property widening).
    /** @var null|Closure(): void */
    private static null|Closure $Evaluate = null;
+   /** @var null|Closure(self, int): void */
+   private static null|Closure $Place = null;
    /** @var null|Closure(self): void */
    private static null|Closure $StampStart = null;
    /** @var null|Closure(self, int, bool): int */
@@ -132,6 +167,8 @@ class Connection extends Packages
    private static null|Closure $Abortable = null;
    /** @var null|Closure(): void */
    private static null|Closure $Wipe = null;
+   /** @var null|Closure(): array<int,int> */
+   private static null|Closure $Harvest = null;
    /** @var null|Closure(self): void */
    private static null|Closure $Truncate = null;
 
@@ -375,9 +412,9 @@ class Connection extends Packages
    {
       // ? Stopped — also what a closed connection gets
       if ($interval <= 0 || $this->status > Connections::STATUS_ESTABLISHED) {
+         Connections::release($this);
          $this->due = 0;
          $this->Watcher = null;
-         Connections::release($this);
 
          return true;
       }
@@ -389,9 +426,9 @@ class Connection extends Packages
 
       // ? An interval beyond what a loop can schedule never comes due
       if ($interval > Select::HORIZON) {
+         Connections::release($this);
          $this->due = 0;
          $this->Watcher = null;
-         Connections::release($this);
 
          return true;
       }
@@ -402,6 +439,21 @@ class Connection extends Packages
 
       // :
       return true;
+   }
+   /**
+    * Update this connection's slot in `Connections::$Buckets` via private scope.
+    */
+   private static function place (self $Connection, int $due): void
+   {
+      self::$Place ??= Closure::bind(
+         static function (Connection $Connection, int $due): void {
+            Connections::place($Connection, $due);
+         },
+         null,
+         Connections::class
+      );
+
+      (self::$Place)($Connection, $due);
    }
    /**
     * Sync inbound read progress (`READ_PROGRESS_QUANTUM`) and check any
@@ -581,7 +633,7 @@ class Connection extends Packages
          //   A check that stopped itself (closed, `watch(0)`) stays stopped.
          //   For default idle supervision, honor `$used + $cadence` when ahead
          //   of `$clock` so a spared socket never drifts to 2× `cadence`.
-         if ($this->due !== 0) {
+         if ($this->due !== 0) { // @phpstan-ignore notIdentical.alwaysTrue ($Watcher() or expire() may stop/close and zero $this->due)
             $clock = time();
             if ($this->Watcher === null) {
                $next = $this->used + $this->cadence;
@@ -813,7 +865,9 @@ class Connection extends Packages
       //   Re-entrant close cannot rediscover either teardown target, while the
       //   local references guarantee both original targets are still notified.
       $Decoder = $this->Decoder;
-      $this->Decoder = null;
+      if ($Decoder !== null) {
+         $this->Decoder = null;
+      }
       $Decoded = $this->decoded;
       $this->decoded = null;
 
@@ -849,10 +903,11 @@ class Connection extends Packages
       }
       // ! The worker's sweep holds this connection — and its check may hold
       //   the protocol unit — until it is released: same retention, same
-      //   remedy
+      //   remedy. Release clears `$this->bucket` first so `$this->due = 0`
+      //   skips a redundant `place()` call.
+      Connections::release($this);
       $this->due = 0;
       $this->Watcher = null;
-      Connections::release($this);
 
       // @ Protocol-independent pending work (for example, an HTTP deferred
       //   exchange waiting on a database socket) must terminate even though it
@@ -1422,8 +1477,34 @@ class Connection extends Packages
       );
    }
    /**
-    * Reset worker-wide lingering timeout counters on `Packages` when a fresh
-    * `Connections` container boots (H-HSC-32).
+    * Build the once-per-second `Packages::$active` swap closure so
+    * `Connections::sweep()` harvests active connection ids without importing
+    * `Packages` or aliasing `$active` as an `IS_REFERENCE`.
+    *
+    * @return Closure(): array<int,int>
+    */
+   /** @phpstan-ignore method.unused (fetched once via Closure::bind from Connections) */
+   private static function harvest (): Closure
+   {
+      return self::$Harvest ??= Closure::bind(
+         /** @return array<int,int> */
+         static function (): array {
+            Packages::$epoch++;
+            if (Packages::$active === []) {
+               return [];
+            }
+            $active = Packages::$active;
+            Packages::$active = [];
+
+            return $active;
+         },
+         null,
+         Packages::class
+      );
+   }
+   /**
+    * Reset worker-wide lingering timeout and active-sweep state on `Packages`
+    * when a fresh `Connections` container boots (H-HSC-32 / OL-POLL-7).
     */
    /** @phpstan-ignore method.unused (invoked via Closure::bind from Connections) */
    private static function wipe (): void
@@ -1433,6 +1514,8 @@ class Connection extends Packages
          static function (): void {
             Packages::$lingerTimeouts = 0;
             Packages::$lingerTimeoutsWindow = 0;
+            Packages::$active = [];
+            Packages::$epoch++;
          },
          null,
          Packages::class

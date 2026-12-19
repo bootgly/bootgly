@@ -124,5 +124,7 @@ return new Suite(
       // # 1.5.0: a master outlives a process-state save it cannot make — reported, then saved by a later turn
       '1.68-revive-state-refusal',
       '1.69-pause-resume-state-refusal',
+      // # 1.5.1 (OL-POLL-7): O(due + active + expiring) bucket-wheel sweep, 1x idle expiry, idleTimeout=0 decoders & re-entrant safety
+      '1.70-sweep-bucket-wheel',
    ]
 );
