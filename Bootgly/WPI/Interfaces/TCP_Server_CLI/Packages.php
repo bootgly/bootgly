@@ -33,6 +33,7 @@ use function hrtime;
 use function implode;
 use function intdiv;
 use function is_array;
+use function is_callable;
 use function is_int;
 use function is_resource;
 use function is_string;
@@ -137,6 +138,35 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    private const int READ_PROGRESS_QUANTUM = 4_096;
 
    // * Data
+   // @ Per-connection decoder instance (stateful): enroll connections whose
+   //   decoder exposes a public `expire()` method into `Connections::$Expiring`
+   //   so `Connections::sweep()` polls body deadlines in O(expiring) without
+   //   scanning idle connections.
+   public null|Decoder $Decoder = null {
+      set (null|Decoder $Decoder) {
+         $previous = $this->Decoder;
+         $this->Decoder = $Decoder;
+         if ($Decoder === $previous || $this instanceof Connection === false) {
+            return;
+         }
+         if (
+            $Decoder !== null
+            && isSet($this->status)
+            && $this->status <= Connections::STATUS_ESTABLISHED
+            && (self::$expiringClasses[$Decoder::class] ??= is_callable([$Decoder, 'expire']))
+         ) {
+            self::enlist($this);
+         }
+         else if (
+            self::$bound
+            && self::$Expiring !== []
+            && $previous !== null
+            && (self::$expiringClasses[$previous::class] ?? true)
+         ) {
+            unset(self::$Expiring[spl_object_id($this)]);
+         }
+      }
+   }
    // ? Lazy: constructed on first read only. The transport hot path logs
    //   nothing, so an eager per-connection Logger graph (Logger + Handlers +
    //   Processors + Stream) is pure allocation churn under connection churn.
@@ -241,11 +271,19 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    //   replacement decoders (`Decoder_Holding`, SSE, WS) never inherit it.
    /** @phpstan-ignore property.unusedType (assigned Decoder via Closure::bind from Request/Decoder_HTTP2) */
    private null|Decoder $ReclaimableDecoder = null;
+   //   Packed cold boolean flags (bit 1: `$reclaimIdle`, bit 2: `$peerClosed`)
+   //   so `Connection` stays in the 1,536 B Zend MM bin while preserving the
+   //   private property surface for `Closure::bind` and unit specs.
+   private int $flags = 0;
    //   When true alongside `$ReclaimableDecoder`, classifies the connection as
    //   Tier 3 idle keep-alive (answered HTTP/2 with `opened === 0`) rather than
    //   Tier 2(d) stalled, preserving Tier 2 > Tier 3 eviction priority.
-   /** @phpstan-ignore property.onlyWritten (read via Closure::bind from Connection::probe()) */
-   private bool $reclaimIdle = false;
+   private bool $reclaimIdle {
+      get => ($this->flags & 1) !== 0;
+      set (bool $value) {
+         $this->flags = $value ? ($this->flags | 1) : ($this->flags & ~1);
+      }
+   }
    //   Always-on read activity tracking (private to avoid colliding with
    //   subclasses that define their own `$reads`): distinguishes active
    //   streaming uploads from silent or 1 B/s trickle stalled peers.
@@ -270,7 +308,12 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    public private(set) int $lingering = 0;
    //   The peer's FIN was read while owed output drains: it sends nothing
    //   more, so the close after the drain needs no lingering.
-   private bool $peerClosed = false;
+   private bool $peerClosed {
+      get => ($this->flags & 2) !== 0;
+      set (bool $value) {
+         $this->flags = $value ? ($this->flags | 2) : ($this->flags & ~2);
+      }
+   }
    //   One-shot timer that ends the lingering at `LINGER_DEADLINE`, and its
    //   owning Scheduler: cancelled by `release()` on every close path, so an
    //   early close (peer EOF, spent budget) leaves no timer behind.
@@ -400,10 +443,30 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    //   cleared on completion, rejection or teardown.
    private int $carryStarted = 0;
    private int $carryDeadline = 0;
+   //   Monotonic sweep epoch in which this connection was last enrolled into
+   //   `self::$active` (`0` when unenrolled): skips duplicate `spl_object_id()`
+   //   + hash writes across synchronous/repeated I/O within one sweep second.
+   private int $activeEpoch = 0;
+   //   Non-reference active-connection id set (`oid => fd`, zero object refs and
+   //   zero `IS_REFERENCE` derefs on the hot path; harvested once per second by
+   //   `Connections::sweep()` via `Connection::harvest()`). `$epoch` is strictly
+   //   monotonic so surviving connections never collide after a wipe/harvest.
+   /** @var array<int,int> */
+   private static array $active = [];
+   private static int $epoch = 1;
+   /** @var array<class-string<Decoder>,bool> */
+   private static array $expiringClasses = [];
+   //   Lazy reference alias to `Connections::$Expiring`, bound only when a
+   //   stateful expiring decoder is installed.
+   private static bool $bound = false;
+   /** @var array<int,Connection> */
+   private static array $Expiring = [];
    //   Cached private-scope bridges into `Connections` so the transport avoids
    //   widening `Connections`'s public API surface.
    /** @var null|Closure(): bool */
    private static null|Closure $Ceiling = null;
+   /** @var null|Closure(Connection): void */
+   private static null|Closure $Enlist = null;
    /** @var null|Closure(Connection, bool, bool): void */
    private static null|Closure $Enroll = null;
    /** @var null|Closure(Connection, bool): void */
@@ -719,6 +782,10 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       if ($received > 0) {
          $this->readCount++;
          $this->readBytes += $received;
+         if ($this->activeEpoch !== self::$epoch && isSet($this->Connection)) { // @phpstan-ignore isset.initializedProperty
+            $this->activeEpoch = self::$epoch;
+            self::$active[spl_object_id($this->Connection)] = $this->Connection->id ?? 0; // @phpstan-ignore nullCoalesce.initializedProperty (test doubles may bypass constructor)
+         }
       }
 
       // @ Set Stats (disable to max performance in benchmarks)
@@ -932,6 +999,10 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
       $this->readCount++;
       $this->readBytes += $extraLength;
+      if ($this->activeEpoch !== self::$epoch && isSet($this->Connection)) { // @phpstan-ignore isset.initializedProperty
+         $this->activeEpoch = self::$epoch;
+         self::$active[spl_object_id($this->Connection)] = $this->Connection->id ?? 0; // @phpstan-ignore nullCoalesce.initializedProperty (test doubles may bypass constructor)
+      }
 
       if (Connections::$stats) {
          Connections::$reads++;
@@ -1468,6 +1539,10 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                //   and the mark of an answered connection (`writes === 0` is
                //   the HTTP/2 prior-knowledge sniff and the shed filter).
                $this->Connection->writes++;
+               if ($this->activeEpoch !== self::$epoch && isSet($this->Connection)) { // @phpstan-ignore isset.initializedProperty
+                  $this->activeEpoch = self::$epoch;
+                  self::$active[spl_object_id($this->Connection)] = $this->Connection->id ?? 0; // @phpstan-ignore nullCoalesce.initializedProperty (test doubles may bypass constructor)
+               }
 
                // :
                return true;
@@ -1669,6 +1744,10 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          if ($sent === $available) {
             // ! Always-on: `expire()` activity signal (idle reaping).
             $this->Connection->writes++;
+            if ($this->activeEpoch !== self::$epoch && isSet($this->Connection)) { // @phpstan-ignore isset.initializedProperty
+               $this->activeEpoch = self::$epoch;
+               self::$active[spl_object_id($this->Connection)] = $this->Connection->id ?? 0; // @phpstan-ignore nullCoalesce.initializedProperty (test doubles may bypass constructor)
+            }
             $written = ($this->writtenTotal += $sent);
             if ($this->largeWrite === false && $written >= self::LARGE_WRITE_THRESHOLD) {
                $this->largeWrite = true;
@@ -1780,6 +1859,10 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
          if ($sent === $available) {
             $this->Connection->writes++;
+            if ($this->activeEpoch !== self::$epoch && isSet($this->Connection)) { // @phpstan-ignore isset.initializedProperty
+               $this->activeEpoch = self::$epoch;
+               self::$active[spl_object_id($this->Connection)] = $this->Connection->id ?? 0; // @phpstan-ignore nullCoalesce.initializedProperty (test doubles may bypass constructor)
+            }
             $written = ($this->writtenTotal += $sent);
             if ($this->largeWrite === false && $written >= self::LARGE_WRITE_THRESHOLD) {
                $this->largeWrite = true;
@@ -2668,6 +2751,15 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
       // ! Always-on: this is the expire() activity signal.
       $this->Connection->writes++;
+      if (
+         $this->activeEpoch !== self::$epoch
+         && isSet($this->Connection) // @phpstan-ignore isset.initializedProperty
+         && isSet($this->Connection->status) // @phpstan-ignore isset.initializedProperty (test doubles may bypass constructor)
+         && $this->Connection->status <= Connections::STATUS_ESTABLISHED
+      ) {
+         $this->activeEpoch = self::$epoch;
+         self::$active[spl_object_id($this->Connection)] = $this->Connection->id ?? 0; // @phpstan-ignore nullCoalesce.initializedProperty (test doubles may bypass constructor)
+      }
       if (Connections::$stats) {
          Connections::$writes++;
          Connections::$written += $written;
@@ -2722,6 +2814,11 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          }
       }
 
+      if ($this->activeEpoch === self::$epoch && isSet($this->Connection)) { // @phpstan-ignore isset.initializedProperty
+         unset(self::$active[spl_object_id($this->Connection)]);
+      }
+      $this->activeEpoch = 0;
+
       $this->disarm();
 
       // ! End the lingering: its deadline timer has no connection left to close.
@@ -2765,7 +2862,14 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             }
          }
 
-         $this->account($sent);
+         if ($sent > 0) {
+            $this->Connection->writes++;
+            if (Connections::$stats) {
+               Connections::$writes++;
+               Connections::$written += $sent;
+               Connections::$sent += $sent;
+            }
+         }
          if ($sent < strlen($gather)) {
             $this->truncated = true;
          }
@@ -2842,6 +2946,16 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          if (isSet(self::$relieving[$oid])) {
             self::$relieving[$oid] = true;
          }
+      }
+
+      if (
+         $this->activeEpoch === self::$epoch
+         && isSet($this->Connection) // @phpstan-ignore isset.initializedProperty
+         && isSet($this->Connection->status) // @phpstan-ignore isset.initializedProperty
+         && $this->Connection->status > Connections::STATUS_ESTABLISHED
+      ) {
+         unset(self::$active[spl_object_id($this->Connection)]);
+         $this->activeEpoch = 0;
       }
 
       $this->disarm();
@@ -4191,5 +4305,35 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       );
 
       return (self::$Relieve)($Connection);
+   }
+   /** Alias `Connections::$Expiring` lazily once per worker. */
+   private static function bind (): void
+   {
+      self::$bound = true;
+      $ExpiringRef = Closure::bind(
+         /** @return array<int,Connection> */
+         static function & (): array {
+            return Connections::$Expiring;
+         },
+         null,
+         Connections::class
+      );
+      self::$Expiring = &$ExpiringRef();
+   }
+   /** Enroll a connection with an expiring stateful decoder into `Connections::$Expiring`. */
+   private static function enlist (Connection $Connection): void
+   {
+      if (self::$bound === false) {
+         self::bind();
+      }
+      self::$Enlist ??= Closure::bind(
+         static function (Connection $Connection): void {
+            Connections::enlist($Connection);
+         },
+         null,
+         Connections::class
+      );
+
+      (self::$Enlist)($Connection);
    }
 }
