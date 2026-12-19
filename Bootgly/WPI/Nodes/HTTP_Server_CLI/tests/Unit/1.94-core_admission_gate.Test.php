@@ -158,11 +158,37 @@ return new Test(
       $oldBytes = Cache::$bytes;
       $oldURIs = Cache::$URIs;
       $oldGeneration = Cache::$generation;
+      // ! Snapshot only per-request replay/admission roots — never touch
+      //   worker-bound IS_REFERENCE aliases (Pool, Tainted, deferrals,
+      //   pressured, bound, Scrub, ScrubAll, meminfo).
       $EncoderReflection = new ReflectionClass(Encoder_::class);
+      $encoderProperties = [
+         'wire',
+         'Admitted',
+         'admittedBody',
+         'admittedFields',
+         'admittedPrepared',
+         'admittedQueued',
+         'admittedMasked',
+         'admittedType',
+         'admittedPreset',
+         'admittedCode',
+         'admittedHints',
+         'admittedStream',
+         'admittedChunked',
+         'admittedEncoded',
+         'adopted',
+         'handled',
+         'mutated',
+         'observed',
+         'mediated',
+         'guarded',
+      ];
       $EncoderState = [];
-      foreach ($EncoderReflection->getProperties(ReflectionProperty::IS_STATIC) as $Property) {
+      foreach ($encoderProperties as $name) {
+         $Property = $EncoderReflection->getProperty($name);
          if ($Property->isInitialized()) {
-            $EncoderState[$Property->getName()] = $Property->getValue();
+            $EncoderState[$name] = $Property->getValue();
          }
       }
 

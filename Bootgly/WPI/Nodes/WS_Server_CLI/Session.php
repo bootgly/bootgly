@@ -124,12 +124,28 @@ class Session implements Disconnecting, Resident
    public string $utf8Pending = '';                 // trailing incomplete UTF-8 bytes carried between text fragments
    public null|Message $Message = null;             // completed message surfaced to the encoder
    public string $outbox = '';                      // server-queued control frames (pong / close)
+   private bool $buffered = false;
+   private static bool $internal = false;
+   /** @phpstan-ignore property.onlyWritten (read via Closure::bind by-ref alias from Decoder_Framing) */
+   private static bool $anyBuffered = false;
    /**
     * Worker-ledger reservation for the inbound bytes held between reads
     * (`carry` + `reassembly`), at their allocator footprint, in the Inbound
     * share — see `hold()`.
     */
-   public private(set) Buffers $Buffers;
+   public private(set) Buffers $Buffers {
+      get {
+         if ($this->buffered === false) {
+            $this->Buffers = new Buffers(Shares::Inbound);
+            $this->buffered = true;
+         }
+         if (self::$internal === false) {
+            self::$anyBuffered = true;
+         }
+
+         return $this->Buffers;
+      }
+   }
    /** Monotonic `hrtime()` nanosecond past which the unfinished inbound message is reaped (0 = nothing unfinished). */
    public private(set) int $deadline = 0;
    /** @var array<int,DeflateContext> Worker-shared compressors, by window bits. */
@@ -196,7 +212,6 @@ class Session implements Disconnecting, Resident
       // * Metadata
       $this->id = $Connection->id;
       $this->lastActivity = time();
-      $this->Buffers = new Buffers(Shares::Inbound);
    }
 
    public function __destruct ()
@@ -427,7 +442,15 @@ class Session implements Disconnecting, Resident
             $this->release();
          }
          else {
-            $this->Buffers->release();
+            if ($this->buffered) {
+               self::$internal = true;
+               try {
+                  $this->Buffers->release();
+               }
+               finally {
+                  self::$internal = false;
+               }
+            }
             $this->arm();
          }
 
@@ -436,9 +459,16 @@ class Session implements Disconnecting, Resident
 
       // !
       $wanted = Buffers::weigh($carry) + Buffers::weigh($reassembly);
+      self::$internal = true;
+      try {
+         $Buffers = $this->Buffers;
+      }
+      finally {
+         self::$internal = false;
+      }
 
       // @@ Fit the hold, evicting larger inbound holders
-      while ($this->Buffers->reserve($wanted) === false) {
+      while ($Buffers->reserve($wanted) === false) {
          if ($this->evict($wanted) === false) {
             return false;
          }
@@ -463,19 +493,30 @@ class Session implements Disconnecting, Resident
       $largest = $wanted;
 
       // @@
-      foreach (Connections::$Connections as $Connection) {
-         $Session = $Connection->decoded;
-         if (
-            $Session instanceof self === false
-            || $Session === $this
-            || $Session->disconnected
-            || $Session->Buffers->retained <= $largest
-         ) {
-            continue;
-         }
+      self::$internal = true;
+      try {
+         foreach (Connections::$Connections as $Connection) {
+            $Session = $Connection->decoded;
+            if (
+               $Session instanceof self === false
+               || $Session === $this
+               || $Session->disconnected
+               || $Session->buffered === false
+            ) {
+               continue;
+            }
 
-         $Largest = $Session;
-         $largest = $Session->Buffers->retained;
+            $retained = $Session->Buffers->retained;
+            if ($retained <= $largest) {
+               continue;
+            }
+
+            $Largest = $Session;
+            $largest = $retained;
+         }
+      }
+      finally {
+         self::$internal = false;
       }
 
       // ?
@@ -493,7 +534,15 @@ class Session implements Disconnecting, Resident
    /** Return this session's inbound hold to the worker ledger and end its deadline. */
    private function release (): void
    {
-      $this->Buffers->release();
+      if ($this->buffered) {
+         self::$internal = true;
+         try {
+            $this->Buffers->release();
+         }
+         finally {
+            self::$internal = false;
+         }
+      }
       $this->deadline = 0;
    }
 
