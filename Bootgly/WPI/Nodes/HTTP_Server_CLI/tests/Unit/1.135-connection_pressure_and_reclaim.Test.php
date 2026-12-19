@@ -171,12 +171,12 @@ return new Test(
 
          // @ A) TCP-92: Connections::sweep() drives 1× idle timeout (rollover-safe)
          TCP_Server_CLI::$connectionIdleTimeout = 2;
-         [$ConnA] = $accept();
+         [$ConnA, $SockA] = $accept();
          $now = time();
          $ConnA->started = $now - 3;
          $ConnA->used = $now - 3;
          $Due->setValue($ConnA, $now + 5); // not yet due -> sweep syncs writes
-         $ConnA->writes = 1;
+         $ConnA->writing($SockA, null, 'ok');
          $beforeSweep = time();
          Connections::sweep();
          $afterSweep = time();
@@ -944,7 +944,9 @@ return new Test(
          $e5ZeroIdleArmed = $admitZeroIdle === null
             && Closure::bind(static fn (): bool => Connections::$Sweeper === TCP_Server_CLI::$Event && Connections::$sweep > 0, null, Connections::class)();
          $ZeroIdleConn = reset(Connections::$Connections);
-         $ZeroIdleConn->writes = 2;
+         $ZeroSock = $ZeroIdleConn->Socket;
+         $ZeroIdleConn->writing($ZeroSock, null, 'ok');
+         $ZeroIdleConn->writing($ZeroSock, null, 'ok');
          Connections::sweep();
          $ZeroIdleConn->used = time() - 5;
          $e5ZeroIdleTier3 = $ZeroIdleConn->due === 0

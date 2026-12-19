@@ -34,6 +34,7 @@ use function stream_socket_get_name;
 use function substr;
 use function time;
 use Closure;
+use SplMinHeap;
 use Throwable;
 
 use const Bootgly\CLI;
@@ -130,6 +131,16 @@ class Connections implements WPI\Connections, Acceptor
    //   wakeup for the whole worker, whatever the number of connections.
    /** @var array<int,Connection> Connections with a periodic check, by object id. */
    private static array $Supervised = [];
+   /** @var array<int,array<int,Connection>> Supervised connections grouped by due wall second. */
+   private static array $Buckets = [];
+   /** @var null|SplMinHeap<int> Min-heap of distinct due wall seconds queued in `$Buckets`. */
+   private static null|SplMinHeap $Heap = null;
+   /** @var array<int,true> Distinct due wall seconds currently present in `$Heap`. */
+   private static array $queued = [];
+   /** Lower bound on the earliest due wall second in `$Buckets` (`PHP_INT_MAX` when empty). */
+   private static int $minDue = PHP_INT_MAX;
+   /** @var array<int,Connection> Connections holding a stateful decoder with a public `expire()` method, by object id. */
+   private static array $Expiring = [];
    /** The loop the sweep runs on; null while none runs in this process. */
    private static null|Repeating $Sweeper = null;
    // The sweep's own timer on that loop; 0 while the worker's ticker runs it
@@ -241,6 +252,10 @@ class Connections implements WPI\Connections, Acceptor
    private static null|Closure $Gauge = null;
    /** @var null|Closure(): void */
    private static null|Closure $Wipe = null;
+   /** @var null|Closure(): array<int,int> */
+   private static null|Closure $TakeActive = null;
+   /** @var null|Closure(Connection, null|int): int */
+   private static null|Closure $Bucket = null;
    // @ Status
    public const int STATUS_INITIAL = 0;
    public const int STATUS_CONNECTING = 1;
@@ -310,6 +325,11 @@ class Connections implements WPI\Connections, Acceptor
       self::$Connections = []; // Connections peers
       // @ Supervision
       self::$Supervised = [];
+      self::$Buckets = [];
+      self::$Heap = null;
+      self::$queued = [];
+      self::$minDue = PHP_INT_MAX;
+      self::$Expiring = [];
       self::$Sweeper = null;
       self::$sweep = 0;
       // @ Pressure & reclamation
@@ -522,6 +542,17 @@ class Connections implements WPI\Connections, Acceptor
          }
 
          self::$Supervised = [];
+         self::$Buckets = [];
+         self::$Heap = null;
+         self::$queued = [];
+         self::$minDue = PHP_INT_MAX;
+         self::$Expiring = [];
+         self::$TakeActive ??= (Closure::bind(
+            static fn (): Closure => Connection::harvest(),
+            null,
+            Connection::class
+         ))();
+         (self::$TakeActive)();
          self::$Carrying = [];
          self::$Writing = [];
          self::$Draining = [];
@@ -1397,10 +1428,111 @@ class Connections implements WPI\Connections, Acceptor
       //   gets a timer of its own, armed once
       self::arm();
 
-      self::$Supervised[spl_object_id($Connection)] = $Connection;
+      // ? Self-heal bucket wheel if tests cleared `$Supervised` directly before
+      //   enrolling a new connection (`CORR-L2`).
+      if (self::$Supervised === [] && self::$Buckets !== []) {
+         self::$Buckets = [];
+         self::$Heap = null;
+         self::$queued = [];
+         self::$minDue = PHP_INT_MAX;
+      }
+
+      $id = spl_object_id($Connection);
+      self::$Supervised[$id] = $Connection;
+      if ($Connection->due !== 0) {
+         self::place($Connection, $Connection->due);
+      }
 
       // :
       return true;
+   }
+   /**
+    * Build the private `Connection::$bucket` read/write closure once.
+    *
+    * @return Closure(Connection, null|int): int
+    */
+   private static function locate (): Closure
+   {
+      return self::$Bucket ??= Closure::bind(
+         static function (Connection $Target, null|int $set): int {
+            $old = $Target->bucket;
+            if ($set !== null) {
+               $Target->bucket = $set;
+            }
+
+            return $old;
+         },
+         null,
+         Connection::class
+      );
+   }
+   /**
+    * Record a distinct due wall second in the min-heap and tighten `$minDue`.
+    */
+   private static function enqueue (int $due): void
+   {
+      if (isSet(self::$queued[$due]) === false) {
+         self::$Heap ??= new SplMinHeap;
+         self::$Heap->insert($due);
+         self::$queued[$due] = true;
+      }
+      if ($due < self::$minDue) {
+         self::$minDue = $due;
+      }
+   }
+   /**
+    * Place or remove a supervised connection in the due-second bucket wheel.
+    */
+   private static function place (Connection $Connection, int $due): void // @phpstan-ignore method.unused (invoked via Closure::bind from Connection)
+   {
+      $id = spl_object_id($Connection);
+      $Locate = self::locate();
+      $old = ($Locate)($Connection, null);
+      if ($old !== 0) {
+         // ? Lazy-forward timer wheel: keep `$Connection` in its earlier bucket
+         //   until that bucket pops instead of churning `$Buckets` on forward slides.
+         //   Checking `self::$Buckets[$old][$id]` guards against a stale `$bucket`
+         //   left behind after a direct test `$Supervised = []` self-heal.
+         if ($due > 0 && $due >= $old && isSet(self::$Supervised[$id], self::$Buckets[$old][$id])) {
+            return;
+         }
+         if (isSet(self::$Buckets[$old][$id])) {
+            unset(self::$Buckets[$old][$id]);
+            if (self::$Buckets[$old] === []) {
+               unset(self::$Buckets[$old]);
+            }
+            if (self::$Buckets === []) {
+               self::$Heap = null;
+               self::$queued = [];
+               self::$minDue = PHP_INT_MAX;
+            }
+         }
+         if ($due === 0 || isSet(self::$Supervised[$id]) === false) {
+            ($Locate)($Connection, 0);
+
+            return;
+         }
+      }
+
+      if ($due !== 0 && isSet(self::$Supervised[$id])) {
+         self::$Buckets[$due][$id] = $Connection;
+         ($Locate)($Connection, $due);
+         self::enqueue($due);
+      }
+   }
+   /**
+    * Enroll a connection holding a stateful decoder with a public `expire()`
+    * method into `$Expiring`, arming the 1 s sweep even when
+    * `connectionIdleTimeout === 0`.
+    */
+   private static function enlist (Connection $Connection): void // @phpstan-ignore method.unused (invoked via Closure::bind from Packages)
+   {
+      if ($Connection->status > self::STATUS_ESTABLISHED) {
+         return;
+      }
+
+      self::arm();
+      self::$Expiring[spl_object_id($Connection)] = $Connection;
    }
    /**
     * Take a connection off the worker's supervision sweep (and lingering/carry
@@ -1410,8 +1542,21 @@ class Connections implements WPI\Connections, Acceptor
    {
       $id = spl_object_id($Connection);
       unset(self::$Supervised[$id]);
+      $old = (self::locate())($Connection, 0);
+      if ($old !== 0 && isSet(self::$Buckets[$old][$id])) {
+         unset(self::$Buckets[$old][$id]);
+         if (self::$Buckets[$old] === []) {
+            unset(self::$Buckets[$old]);
+         }
+         if (self::$Buckets === []) {
+            self::$Heap = null;
+            self::$queued = [];
+            self::$minDue = PHP_INT_MAX;
+         }
+      }
       if ($Connection->status > self::STATUS_ESTABLISHED) {
          unset(
+            self::$Expiring[$id],
             self::$Lingering[$id],
             self::$SlowLingering[$id],
             self::$Carrying[$id],
@@ -1443,8 +1588,19 @@ class Connections implements WPI\Connections, Acceptor
       // ? Whoever runs the sweep on a loop owns it there: a connection
       //   supervised from now on joins it instead of arming a timer
       $Loop = Server::$Event ?? null;
+      $TakeActive = self::$TakeActive ??= (Closure::bind(
+         static fn (): Closure => Connection::harvest(),
+         null,
+         Connection::class
+      ))();
       if ($Loop instanceof Repeating && self::$Sweeper !== $Loop) {
          self::$Supervised = [];
+         self::$Buckets = [];
+         self::$Heap = null;
+         self::$queued = [];
+         self::$minDue = PHP_INT_MAX;
+         self::$Expiring = [];
+         ($TakeActive)();
          self::$Carrying = [];
          self::$Writing = [];
          self::$Draining = [];
@@ -1614,61 +1770,193 @@ class Connections implements WPI\Connections, Acceptor
          self::evaluate();
       }
 
-      // @@ Carrying connections with an armed header-read deadline are checked
-      //    even when `connectionIdleTimeout === 0` (not in `$Supervised`).
-      foreach (self::$Carrying as $id => $Connection) {
-         if ($Connection->status > self::STATUS_ESTABLISHED) {
-            unset(self::$Carrying[$id]);
-            continue;
-         }
-         if (isSet(self::$Supervised[$id]) && $Connection->due !== 0) {
-            continue;
-         }
+      // ? Self-heal bucket wheel if tests cleared `$Supervised` directly.
+      if (self::$Supervised === [] && self::$Buckets !== []) {
+         self::$Buckets = [];
+         self::$Heap = null;
+         self::$queued = [];
+         self::$minDue = PHP_INT_MAX;
+      }
 
-         try {
-            $Connection->inspect($now);
-         }
-         catch (Throwable $Throwable) {
-            Throwables::notify($Throwable, ['origin' => 'loop.repeat', 'id' => self::$sweep]);
+      // ! Harvest `Packages::$active` and advance `Packages::$epoch` BEFORE
+      //   Phase 1/2 callbacks run (`SEC-M2`) so any cross-connection write
+      //   triggered during Phase 1/2 enrolls cleanly in the NEXT tick's set.
+      $packageActive = ($TakeActive)();
+
+      /** @var array<int,true> Connections already inspected during this sweep tick. */
+      $inspected = [];
+
+      // @@ 1. Carrying connections with an armed header-read deadline (checked
+      //       even when `connectionIdleTimeout === 0`).
+      if (self::$Carrying !== []) {
+         foreach (self::$Carrying as $id => $Connection) {
+            if ($Connection->status > self::STATUS_ESTABLISHED) {
+               unset(self::$Carrying[$id]);
+               continue;
+            }
+
+            $inspected[$id] = true;
+            try {
+               $Connection->inspect($now);
+            }
+            catch (Throwable $Throwable) {
+               Throwables::notify($Throwable, ['origin' => 'loop.repeat', 'id' => self::$sweep]);
+            }
          }
       }
 
-      // @@ A check may close its connection, or another one: the walk is over
-      //    the set as it stood, and a released connection reads `due` 0.
-      //    `inspect()` handles header-read deadlines, body-decoder expiration,
-      //    read/write activity sync between ticks, and the periodic check.
-      foreach (self::$Supervised as $Connection) {
-         // ?
-         if ($Connection->due === 0) {
-            continue;
-         }
+      // @@ 2. Connections holding a stateful decoder with a public `expire()`
+      //       method (body/trailer deadlines enforced even when
+      //       `connectionIdleTimeout === 0`).
+      if (self::$Expiring !== []) {
+         foreach (self::$Expiring as $id => $Connection) {
+            // ? A prior sibling's `expire()` may have replaced this peer's
+            //   decoder with a non-expiring one (`CORR-L1`).
+            if (isSet(self::$Expiring[$id]) === false) { // @phpstan-ignore isset.offset (re-entrant sibling may remove entry)
+               continue;
+            }
+            if ($Connection->status > self::STATUS_ESTABLISHED || $Connection->Decoder === null) {
+               unset(self::$Expiring[$id]);
+               continue;
+            }
+            if (isSet($inspected[$id])) {
+               continue;
+            }
 
-         try {
-            $Connection->inspect($now);
-         }
-         catch (Throwable $Throwable) {
-            // @ Reported; one failing check must not starve the others
-            Throwables::notify($Throwable, ['origin' => 'loop.repeat', 'id' => self::$sweep]);
+            $inspected[$id] = true;
+            try {
+               $Connection->inspect($now);
+            }
+            catch (Throwable $Throwable) {
+               Throwables::notify($Throwable, ['origin' => 'loop.repeat', 'id' => self::$sweep]);
+            }
          }
       }
 
-      // @@ Unsupervised admitted connections (e.g. `connectionIdleTimeout === 0`
-      //    or `> Select::HORIZON`) still run `inspect()` once a second so body
-      //    decoder deadlines (`Decoder_Chunked::expire()`) and read/write
-      //    activity sync stay active.
-      foreach (self::$Connections as $Connection) {
-         if ($Connection->due !== 0 || $Connection->status > self::STATUS_ESTABLISHED) {
-            continue;
+      // @@ 3. Active connections with recent read/write activity since the last
+      //       sweep: sync read/write watermarks and slide `$due` forward lazily
+      //       so 1× idle expiration and Tier 3 reclaim stay exact while untouched
+      //       idle connections pay O(0) and `$packageActive` holds only ints.
+      if ($packageActive !== []) {
+         $checkInspected = $inspected !== [];
+         $trackInspected = self::$Buckets !== [] && self::$minDue <= $now;
+         foreach ($packageActive as $id => $fd) {
+            if ($checkInspected && isSet($inspected[$id])) {
+               continue;
+            }
+            $Connection = self::$Supervised[$id] ?? null;
+            if ($Connection === null) {
+               $Candidate = self::$Connections[$fd] ?? null;
+               // ? Match parent contract (`CORR-M2`): unsupervised fallback only
+               //   covers `$due === 0`, never a connection released while `$due > 0`.
+               if (
+                  $Candidate !== null
+                  && spl_object_id($Candidate) === $id
+                  && $Candidate->due === 0
+               ) {
+                  $Connection = $Candidate;
+               }
+            }
+            if ($Connection === null || $Connection->status > self::STATUS_ESTABLISHED) {
+               continue;
+            }
+
+            if ($trackInspected) {
+               $inspected[$id] = true;
+            }
+            try {
+               $Connection->inspect($now);
+            }
+            catch (Throwable $Throwable) {
+               Throwables::notify($Throwable, ['origin' => 'loop.repeat', 'id' => self::$sweep]);
+            }
          }
-         if (isSet(self::$Carrying[spl_object_id($Connection)])) {
-            continue;
+      }
+
+      // @@ 4. Due-second lazy-forward bucket wheel backed by `SplMinHeap`:
+      //       extract ONLY due bucket keys (`$sec <= $now`) in O(due_buckets log B).
+      //       Connections whose `$due` was lazily slid forward past `$now`
+      //       re-bucket directly without calling `inspect($now)`.
+      if (self::$Buckets !== [] && self::$minDue <= $now) {
+         $dueKeys = [];
+         $Heap = self::$Heap;
+         while ($Heap !== null && $Heap->isEmpty() === false && $Heap->top() <= $now) {
+            $sec = $Heap->extract();
+            unset(self::$queued[$sec]);
+            if (isSet(self::$Buckets[$sec])) {
+               $dueKeys[] = $sec;
+            }
+         }
+         while ($Heap !== null && $Heap->isEmpty() === false && isSet(self::$Buckets[$Heap->top()]) === false) {
+            unset(self::$queued[$Heap->extract()]);
+         }
+         self::$minDue = ($Heap === null || $Heap->isEmpty()) ? PHP_INT_MAX : $Heap->top();
+
+         $Locate = self::locate();
+         foreach ($dueKeys as $sec) {
+            if (isSet(self::$Buckets[$sec]) === false) {
+               continue;
+            }
+            $Bucket = self::$Buckets[$sec];
+            unset(self::$Buckets[$sec]);
+            foreach ($Bucket as $id => $Connection) {
+               if (($Locate)($Connection, null) !== $sec) {
+                  continue;
+               }
+               ($Locate)($Connection, 0);
+               if (isSet(self::$Buckets[$sec][$id])) {
+                  unset(self::$Buckets[$sec][$id]);
+                  if (self::$Buckets[$sec] === []) {
+                     unset(self::$Buckets[$sec]);
+                  }
+               }
+               if (
+                  isSet(self::$Supervised[$id]) === false
+                  || $Connection->status > self::STATUS_ESTABLISHED
+                  || $Connection->due === 0
+               ) {
+                  continue;
+               }
+               $due = $Connection->due;
+               if ($due > $now || isSet($inspected[$id])) {
+                  self::$Buckets[$due][$id] = $Connection;
+                  ($Locate)($Connection, $due);
+                  self::enqueue($due);
+                  continue;
+               }
+
+               $inspected[$id] = true;
+               try {
+                  $Connection->inspect($now);
+               }
+               catch (Throwable $Throwable) {
+                  // @ Reported; one failing check must not starve the others
+                  Throwables::notify($Throwable, ['origin' => 'loop.repeat', 'id' => self::$sweep]);
+               }
+               if (
+                  ($Locate)($Connection, null) === 0
+                  && isSet(self::$Supervised[$id]) // @phpstan-ignore isset.offset (re-entrant inspect() may release $Connection)
+                  && $Connection->status <= self::STATUS_ESTABLISHED
+                  && $Connection->due !== 0
+               ) {
+                  $due = $Connection->due;
+                  self::$Buckets[$due][$id] = $Connection;
+                  ($Locate)($Connection, $due);
+                  self::enqueue($due);
+               }
+            }
          }
 
-         try {
-            $Connection->inspect($now);
+         if (self::$Buckets === []) {
+            self::$Heap = null;
+            self::$queued = [];
+            self::$minDue = PHP_INT_MAX;
          }
-         catch (Throwable $Throwable) {
-            Throwables::notify($Throwable, ['origin' => 'loop.repeat', 'id' => self::$sweep]);
+         else if (self::$Heap !== null) {
+            while (self::$Heap->isEmpty() === false && isSet(self::$Buckets[self::$Heap->top()]) === false) {
+               unset(self::$queued[self::$Heap->extract()]);
+            }
+            self::$minDue = self::$Heap->isEmpty() ? PHP_INT_MAX : self::$Heap->top();
          }
       }
    }
