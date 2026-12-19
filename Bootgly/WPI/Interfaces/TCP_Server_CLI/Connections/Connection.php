@@ -114,18 +114,21 @@ class Connection extends Packages
    // gracefulOnClose, bit 4: detached) — keeps `Connection` in the 1,536 B Zend
    // MM bin while preserving the private property surface for tests (H-HSC-32).
    private int $closeFlags = 0;
+   /** @phpstan-ignore property.unused (read/written via Reflection and Closure::bind in tests) */
    private bool $resetOnClose {
       get => ($this->closeFlags & 1) !== 0;
       set (bool $value) {
          $this->closeFlags = $value ? ($this->closeFlags | 1) : ($this->closeFlags & ~1);
       }
    }
+   /** @phpstan-ignore property.unused (read/written via Reflection and Closure::bind in tests) */
    private bool $gracefulOnClose {
       get => ($this->closeFlags & 2) !== 0;
       set (bool $value) {
          $this->closeFlags = $value ? ($this->closeFlags | 2) : ($this->closeFlags & ~2);
       }
    }
+   /** @phpstan-ignore property.unused (read/written via Reflection and Closure::bind in tests) */
    private bool $detached {
       get => ($this->closeFlags & 4) !== 0;
       set (bool $value) {
@@ -707,8 +710,7 @@ class Connection extends Packages
    private function sever (): true
    {
       if ($this->status <= Connections::STATUS_ESTABLISHED) {
-         $this->resetOnClose = true;
-         $this->gracefulOnClose = false;
+         $this->closeFlags = ($this->closeFlags | 1) & ~2;
       }
 
       return $this->close();
@@ -722,8 +724,7 @@ class Connection extends Packages
    private function spare (): true
    {
       if ($this->status <= Connections::STATUS_ESTABLISHED) {
-         $this->gracefulOnClose = true;
-         $this->resetOnClose = false;
+         $this->closeFlags = ($this->closeFlags | 2) & ~1;
       }
 
       return $this->close();
@@ -737,8 +738,8 @@ class Connection extends Packages
    private function detach (mixed $Socket = null): void
    {
       $Stream = $Socket ?? $this->Socket;
-      if ($this->encrypted && $this->detached === false && is_resource($Stream)) {
-         $this->detached = true;
+      if ($this->encrypted && ($this->closeFlags & 4) === 0 && is_resource($Stream)) {
+         $this->closeFlags |= 4;
          try {
             @stream_socket_enable_crypto($Stream, false);
          }
@@ -832,8 +833,7 @@ class Connection extends Packages
       //   `$pendingBuffer`, and `$gathered` so `close()` can enforce the kernel
       //   `SO_SNDBUF` orphan guard uniformly across every close caller (H-HSC-32).
       $maybeQueued = $this->status <= Connections::STATUS_ESTABLISHED
-         && $this->resetOnClose === false
-         && $this->gracefulOnClose === false
+         && ($this->closeFlags & 3) === 0
          && (self::assess())($this);
       $hadPending = $this->pendingBuffer !== '';
 
@@ -923,7 +923,7 @@ class Connection extends Packages
       // ? Never let a Disconnecting protocol (e.g. `Decoder_HTTP2::disconnect()`)
       //   emit unencrypted frames onto a TLS stream whose crypto layer was
       //   already detached (`linger()` / `reading()` EOF probe; H-HSC-32).
-      if ($this->detached) {
+      if (($this->closeFlags & 4) !== 0) {
          self::$Truncate ??= Closure::bind(
             static function (Packages $Package): void {
                $Package->truncated = true;
@@ -962,14 +962,13 @@ class Connection extends Packages
       $this->carry = '';
       $this->carried = false;
 
-      // @ Request-data hygiene: the Connection is a self-cycle (Packages
-      //   stores back the very object that inherits it), so refcounting alone
-      //   never frees this graph — the cycle collector does, later. What must
-      //   not wait for it is request data: the decoded Request (its body), the
-      //   L0 template and its key are released here, on every close path, so
-      //   the cycle retains only an empty shell until collection.
+      // @ Request-data hygiene: drop the decoded template, its key, and any
+      //   lazily materialized raw-handler callback alias (`[&$this->input]`)
+      //   immediately on close so refcounting reclaims all of them at once.
       $this->Template = null;
       $this->known = '';
+      $this->callbacks = [];
+      $this->input = '';
 
       /*
       if ( isSet(Server::$context['ssl'] ) {
@@ -997,10 +996,9 @@ class Connection extends Packages
          // Descriptor closure remains the authoritative teardown boundary.
       }
 
-      $reset = $this->resetOnClose;
-      $graceful = $this->gracefulOnClose;
-      $this->resetOnClose = false;
-      $this->gracefulOnClose = false;
+      $reset = ($this->closeFlags & 1) !== 0;
+      $graceful = ($this->closeFlags & 2) !== 0;
+      $this->closeFlags &= ~3;
       $clearedRaw = false;
       if (is_resource($Socket)) {
          // ? Centralized orphan guard (H-HSC-32): any unspared close of a socket

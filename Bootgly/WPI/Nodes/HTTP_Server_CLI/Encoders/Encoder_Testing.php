@@ -18,8 +18,10 @@ use function spl_object_id;
 use function stripos;
 use function strlen;
 use function strncmp;
+use Closure;
 use Generator;
 use Throwable;
+use WeakMap;
 
 use Bootgly\ABI\Data\Language;
 use Bootgly\ABI\Debugging\Data\Throwables;
@@ -33,6 +35,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI as Server;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\Challenges;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Cache;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies\Refusal;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Catcher;
@@ -49,6 +52,94 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Telemetry\Admissions;
 
 class Encoder_Testing extends Encoders
 {
+   // * Metadata
+   // # Reference alias to `Decoder_::$Pool`, bound once per worker (mirrors Encoder_).
+   /** @var null|Request */
+   private static mixed $Pool = null;
+   // # Reference alias to `Decoder_::$Tainted`, bound once per worker (mirrors Encoder_).
+   /** @var null|WeakMap<Request, true> */
+   private static mixed $Tainted = null;
+   /** @var null|Closure(Request): void */
+   private static null|Closure $Scrub = null;
+   /** @var null|Closure(Request): void */
+   private static null|Closure $ScrubAll = null;
+   // # Reference alias to `Response::$deferrals`, bound once per worker (mirrors Encoder_).
+   private static int $deferrals = 0;
+   private static bool $bound = false;
+
+   /** Alias `Decoder_::$Pool` and bind Request scrubbers once per worker process (mirrors Encoder_). */
+   private static function bind (): void
+   {
+      self::$bound = true;
+      $PoolRef = Closure::bind(
+         static function & (): mixed {
+            return Decoder_::$Pool;
+         },
+         null,
+         Decoder_::class
+      );
+      self::$Pool = &$PoolRef();
+      $TaintedRef = Closure::bind(
+         static function & (): mixed {
+            return Decoder_::$Tainted;
+         },
+         null,
+         Decoder_::class
+      );
+      self::$Tainted = &$TaintedRef();
+      $DeferralsRef = Closure::bind(
+         static function & (): int {
+            return Response::$deferrals;
+         },
+         null,
+         Response::class
+      );
+      self::$deferrals = &$DeferralsRef();
+      self::$Scrub = Closure::bind(
+         static function (Request $Request): void {
+            $Request->Session = null;
+            $Request->sessioned = false;
+            $Request->_files = [];
+            $Request->hasFiles = false;
+            $Request->Bodies = null;
+            $Request->Cancellation = null;
+            $Request->attributes = [];
+            $Request->base = '';
+            $Request->address = '';
+            $Request->peer = '';
+            $Request->port = 0;
+            $Request->scheme = '';
+            $Request->method = '';
+            $Request->protocol = '';
+            $Request->closeConnection = false;
+         },
+         null,
+         Request::class
+      );
+      self::$ScrubAll = Closure::bind(
+         static function (Request $Request): void {
+            $Request->shed();
+            $Request->Session = null;
+            $Request->sessioned = false;
+            $Request->_files = [];
+            $Request->hasFiles = false;
+            $Request->Bodies = null;
+            $Request->Cancellation = null;
+            $Request->attributes = [];
+            $Request->base = '';
+            $Request->address = '';
+            $Request->peer = '';
+            $Request->port = 0;
+            $Request->scheme = '';
+            $Request->method = '';
+            $Request->protocol = '';
+            $Request->closeConnection = false;
+         },
+         null,
+         Request::class
+      );
+   }
+
    /**
     * Fetch cacheable HTTP/1.1 wire after admission middleware has run.
     */
@@ -95,6 +186,10 @@ class Encoder_Testing extends Encoders
    public static function encode (Packages $Packages, null|int &$length): string
    {
       /** @var TCPPackages $Packages */
+      if (self::$bound === false) {
+         self::bind();
+      }
+      $deferrals = self::$deferrals;
       $Request = Server::$Request;
       $Response = &Server::$Response;
       // ! Mirror production: hold the injected response by value, since the
@@ -167,6 +262,7 @@ class Encoder_Testing extends Encoders
             $guarded = true;
          }
 
+         $wasDeferred = $Response->deferred;
          try {
             $Emitter->emit(RequestEvents::Received, $Request);
          }
@@ -176,6 +272,9 @@ class Encoder_Testing extends Encoders
             //   die with every connection it serves. A budget refusal is
             //   answered unavailable and reported nowhere.
             $refused = $Throwable instanceof Refusal;
+            $escaped = ($wasDeferred === false && $Response->deferred) // @phpstan-ignore booleanAnd.rightAlwaysFalse (Received listener may defer or set $Response->deferred)
+               || $Exchange->finished
+               || $Exchange->Lease !== null;
             // ! Mirror production: close the admitted token with the status
             //   the wire gets, which a later observer still reads.
             $Exchange->finish($refused ? 503 : 500);
@@ -216,6 +315,27 @@ class Encoder_Testing extends Encoders
 
                return $raw;
             }
+            if ($Packages->decoded === $Request && $Request->stream === 0) {
+               if ($escaped || self::$deferrals !== $deferrals) {
+                  self::$Tainted ??= new WeakMap;
+                  self::$Tainted[$Request] = true;
+                  if ($Request->pinned === false) {
+                     $Packages->decoded = null;
+                  }
+               }
+               else if ($Request->pinned === false) {
+                  $Packages->decoded = null;
+                  if (
+                     self::$Pool === null
+                     && (self::$Tainted === null || isSet(self::$Tainted[$Request]) === false)
+                  ) {
+                     /** @var Closure(Request): void $Scrub */
+                     $Scrub = self::$Scrub;
+                     $Scrub($Request);
+                     self::$Pool = $Request;
+                  }
+               }
+            }
             $Packages->reject($refused
                ? "HTTP/1.1 503 Service Unavailable\r\n\r\n"
                : "HTTP/1.1 500 Internal Server Error\r\n\r\n");
@@ -238,6 +358,10 @@ class Encoder_Testing extends Encoders
          SAPI::boot(reset: true, base: Server::class, key: 'response', testIndex: $testIndex);
       }
       catch (Throwable $Throwable) {
+         if (self::$deferrals !== $deferrals && $Request->stream === 0) {
+            self::$Tainted ??= new WeakMap;
+            self::$Tainted[$Request] = true;
+         }
          $Exchange?->finish(null);
          throw $Throwable;
       }
@@ -250,6 +374,10 @@ class Encoder_Testing extends Encoders
          $Response->reset($Packages, $Request);
       }
       catch (Throwable $Throwable) {
+         if (self::$deferrals !== $deferrals && $Request->stream === 0) {
+            self::$Tainted ??= new WeakMap;
+            self::$Tainted[$Request] = true;
+         }
          $Exchange?->finish(null);
          throw $Throwable;
       }
@@ -456,6 +584,10 @@ class Encoder_Testing extends Encoders
                   $Request->clean();
                }
                $Request->scrub();
+               if ($Request->stream === 0) {
+                  self::$Tainted ??= new WeakMap;
+                  self::$Tainted[$Request] = true;
+               }
                if ($Request->pinned === false) {
                   $Request->shed();
                }
@@ -500,6 +632,10 @@ class Encoder_Testing extends Encoders
             $Request->clean();
          }
          $Request->scrub();
+         if ($Request->stream === 0) {
+            self::$Tainted ??= new WeakMap;
+            self::$Tainted[$Request] = true;
+         }
          if ($Request->pinned === false) {
             $Request->shed();
          }
@@ -525,6 +661,10 @@ class Encoder_Testing extends Encoders
             $Request->clean();
          }
          $Request->scrub();
+         if ($Request->stream === 0) {
+            self::$Tainted ??= new WeakMap;
+            self::$Tainted[$Request] = true;
+         }
          if ($Request->pinned === false) {
             $Request->shed();
          }
@@ -671,6 +811,10 @@ class Encoder_Testing extends Encoders
             $Request->clean();
          }
          $Request->scrub();
+         if ($Request->stream === 0) {
+            self::$Tainted ??= new WeakMap;
+            self::$Tainted[$Request] = true;
+         }
          if ($Request->pinned === false) {
             $Request->shed();
          }
@@ -699,6 +843,34 @@ class Encoder_Testing extends Encoders
          if ($admitted === Encoder_::capture($Response)) {
             $length = strlen($cacheWire);
             $Exchange?->finish($Response->code);
+            if ($Packages->decoded === $Request && $Request->stream === 0) {
+               if (self::$deferrals !== $deferrals) {
+                  self::$Tainted ??= new WeakMap;
+                  self::$Tainted[$Request] = true;
+                  if ($Request->pinned === false) {
+                     $Packages->decoded = null;
+                  }
+               }
+               else if ($Request->pinned === false) {
+                  $Packages->decoded = null;
+                  if (
+                     self::$Pool === null
+                     && (self::$Tainted === null || isSet(self::$Tainted[$Request]) === false)
+                  ) {
+                     if ($Packages->Template === null) {
+                        /** @var Closure(Request): void $Scrub */
+                        $Scrub = self::$Scrub;
+                        $Scrub($Request);
+                     }
+                     else {
+                        /** @var Closure(Request): void $ScrubAll */
+                        $ScrubAll = self::$ScrubAll;
+                        $ScrubAll($Request);
+                     }
+                     self::$Pool = $Request;
+                  }
+               }
+            }
             if ($Packages->Template === null) {
                $Request->shed();
             }
@@ -713,6 +885,10 @@ class Encoder_Testing extends Encoders
             }
          }
          catch (Throwable $Throwable) {
+            if (self::$deferrals !== $deferrals && $Request->stream === 0) {
+               self::$Tainted ??= new WeakMap;
+               self::$Tainted[$Request] = true;
+            }
             $Exchange?->finish(null);
             throw $Throwable;
          }
@@ -733,11 +909,44 @@ class Encoder_Testing extends Encoders
          }
       }
       catch (Throwable $Throwable) {
+         if (self::$deferrals !== $deferrals && $Request->stream === 0) {
+            self::$Tainted ??= new WeakMap;
+            self::$Tainted[$Request] = true;
+         }
          $Exchange?->finish(null);
          throw $Throwable;
       }
 
       $Exchange?->finish($Response->code);
+
+      if ($Packages->decoded === $Request && $Request->stream === 0) {
+         if (self::$deferrals !== $deferrals) {
+            self::$Tainted ??= new WeakMap;
+            self::$Tainted[$Request] = true;
+            if ($Request->pinned === false) {
+               $Packages->decoded = null;
+            }
+         }
+         else if ($Request->pinned === false) {
+            $Packages->decoded = null;
+            if (
+               self::$Pool === null
+               && (self::$Tainted === null || isSet(self::$Tainted[$Request]) === false)
+            ) {
+               if ($Packages->Template === null) {
+                  /** @var Closure(Request): void $Scrub */
+                  $Scrub = self::$Scrub;
+                  $Scrub($Request);
+               }
+               else {
+                  /** @var Closure(Request): void $ScrubAll */
+                  $ScrubAll = self::$ScrubAll;
+                  $ScrubAll($Request);
+               }
+               self::$Pool = $Request;
+            }
+         }
+      }
 
       // @ The head is no longer needed (mirror of `Encoder_`).
       if ($Packages->Template === null) {

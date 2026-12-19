@@ -221,7 +221,7 @@ class Header
       $this->fields = [];
       $this->raw = '';
       $this->length = 0;
-      // ! `built` stays: an empty block builds to the same empty map
+      $this->built = false;
       unset($this->Cookies);
       $this->Bodies = null;
    }

@@ -27,6 +27,7 @@ use Bootgly\WPI\Events\Cancellation\Lease;
 use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Holding;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
@@ -72,6 +73,10 @@ final class Exchange implements Disconnecting, Lease
    private static null|Packages $Package = null;
    private static null|Request $Request = null;
    private static null|self $Exchange = null;
+   //   Reference alias to `Packages::$rebound`, bound once per worker so
+   //   deferred hold release skips the virtual `$Connection` getter unless rebound.
+   private static bool $rebound = false;
+   private static bool $reboundBound = false;
 
    /** @var null|WeakReference<Request> */
    private null|WeakReference $FirstAlias = null;
@@ -208,6 +213,17 @@ final class Exchange implements Disconnecting, Lease
       self::$BindRequest = $Bind;
       self::$ClearRequest = $Clear;
       self::$UnbindRequest = $Unbind;
+      if (self::$reboundBound === false) {
+         self::$reboundBound = true;
+         $ReboundRef = Closure::bind(
+            static function & (): bool {
+               return Packages::$rebound;
+            },
+            null,
+            Packages::class
+         );
+         self::$rebound = &$ReboundRef();
+      }
    }
 
    /**
@@ -687,7 +703,12 @@ final class Exchange implements Disconnecting, Lease
             $code,
             $close,
          ): void {
-            $Connection = $Package->Connection;
+            if (self::$reboundBound === false) {
+               self::initialize();
+            }
+            $Connection = (self::$rebound === false && $Package instanceof Connection)
+               ? $Package
+               : $Package->Connection;
             $Socket = $Connection->Socket;
             // ? Closed, or lingering after a close that shut the
             //   write side: nothing held can be answered
@@ -897,6 +918,12 @@ final class Exchange implements Disconnecting, Lease
          //   control returns to the reactor, so releasing `$HoldDecoder`
          //   immediately avoids arming a per-request zero-delay timer and extra
          //   wakeup while preserving exact RFC 9112 §9.3.2 ordering.
+         if (self::$reboundBound === false) {
+            self::initialize();
+         }
+         $HoldConnection = (self::$rebound === false && $HoldPackage instanceof Connection)
+            ? $HoldPackage
+            : $HoldPackage->Connection;
          if (
             $code !== null
             && $holdClose === false
@@ -906,9 +933,9 @@ final class Exchange implements Disconnecting, Lease
             && $HoldPackage->rejected === false
             && $HoldPackage->closeAfterWrite === false
             && $HoldPackage->closeAfterDrain === false
-            && is_resource($HoldPackage->Connection->Socket)
-            && $HoldPackage->Connection->status <= Connections::STATUS_ESTABLISHED
-            && $HoldPackage->Connection->lingering === 0
+            && is_resource($HoldConnection->Socket)
+            && $HoldConnection->status <= Connections::STATUS_ESTABLISHED
+            && $HoldConnection->lingering === 0
          ) {
             $HoldPackage->Decoder = null;
          }
