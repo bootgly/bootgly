@@ -405,8 +405,27 @@ class Request
             return $this->_queries;
          }
 
+         if (static::class === self::class) {
+            $query = $this->_query;
+            if ($query === null) {
+               $URI = $this->URI;
+               $mark = strpos($URI, '?');
+               $query = $mark === false ? '' : substr($URI, $mark + 1);
+               // ? A deferred snapshot pays for what it parses (`capture()`)
+               if ($this->Bodies !== null) {
+                  $this->charge(Buffers::weigh(strlen($query)));
+               }
+               $this->_query = $query;
+            }
+         }
+         else {
+            $query = $this->query;
+         }
+
          $queries = [];
-         parse_str($this->query, $queries);
+         if ($query !== '') {
+            parse_str($query, $queries);
+         }
          // ? A deferred snapshot pays for what it parses (`capture()`)
          if ($this->Bodies !== null) {
             $this->charge(Buffers::tally($queries, Buffers::NESTED));

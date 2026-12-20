@@ -18,6 +18,7 @@ use function explode;
 use function fclose;
 use function fopen;
 use function fstat;
+use function hrtime;
 use function intdiv;
 use function is_array;
 use function is_int;
@@ -36,8 +37,8 @@ use Closure;
 use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Endpoints\Servers\Packages;
 use Bootgly\WPI\Events\Cancellation;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
-use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCP_Packages;
 use Bootgly\WPI\Modules\HTTP2;
@@ -45,6 +46,7 @@ use Bootgly\WPI\Modules\HTTP2\Errors;
 use Bootgly\WPI\Modules\HTTP2\Frame;
 use Bootgly\WPI\Modules\HTTP2\HPACK;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2\Stream;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 
@@ -67,6 +69,16 @@ final class Encoder_HTTP2
 {
    // * Metadata
    private const int HEADER_CACHE_LIMIT = 128;
+   // @ Same-class mirrors of hot HTTP/2, decoder, and TCP constants.
+   private const int FRAME_DATA          = 0x00;
+   private const int FRAME_HEADERS       = 0x01;
+   private const int FLAG_END_STREAM     = 0x01;
+   private const int FLAG_END_HEADERS    = 0x04;
+   private const int STATUS_ESTABLISHED  = 2;
+   private const int DATA_BATCH          = 1024 * 1024;
+   private const int FLAG_EXACT          = 1 << 48;
+   private const int FLAG_WATCH_DIRTY    = 1 << 49;
+   private const int FLAG_HAS_MORE       = 1 << 50;
    // # Context-free header-block cache (single-slot fast lane + per-second bounded multi-slot map)
    private static int $cachedCode = 0;
    private static string $cachedHeader = '';
@@ -80,27 +92,249 @@ final class Encoder_HTTP2
    private static array $cachedBlocks = [];
    /** @var null|Closure(Decoder_HTTP2, bool, int, bool): void */
    private static null|Closure $Park = null;
-   /** @var null|Closure(Decoder_HTTP2, Packages, null|Connection, int, string, string): bool */
+   /** @var null|Closure(Decoder_HTTP2, Packages, null|Connection, int, string, string, bool): bool */
    private static null|Closure $Finish = null;
    /** @var null|Closure(Decoder_HTTP2): bool */
    private static null|Closure $Curb = null;
-   // # Reference alias to `TCP_Packages::$rebound`, bound once per worker so
-   //   HTTP/2 response framing skips the virtual `$Connection` getter unless rebound.
+   /** @var null|Closure(Decoder_HTTP2, Stream, int): bool */
+   private static null|Closure $Charge = null;
+   /** @var null|Closure(Decoder_HTTP2, int): void */
+   private static null|Closure $Drop = null;
+   // # Reference aliases to `TCP_Packages::$rebound` and `$Relaying`, bound
+   //   once per worker so HTTP/2 framing skips the virtual `$Connection` getter
+   //   and detects Stream-0 pipelining on this exact Package with zero per-call overhead.
    private static bool $rebound = false;
+   /** @var null|Packages */
+   private static mixed $Relaying = null;
    private static bool $reboundBound = false;
 
-   /** Alias `TCP_Packages::$rebound` by reference once per worker process. */
+   /** Bind transport aliases and hot HTTP/2 decoder closures once per worker process. */
    private static function bind (): void
    {
       self::$reboundBound = true;
-      $Ref = Closure::bind(
+      $ReboundRef = Closure::bind(
          static function & (): bool {
             return TCP_Packages::$rebound;
          },
          null,
          TCP_Packages::class
       );
-      self::$rebound = &$Ref();
+      self::$rebound = &$ReboundRef();
+      $RelayingRef = Closure::bind(
+         static function & (): mixed {
+            return TCP_Packages::$Relaying;
+         },
+         null,
+         TCP_Packages::class
+      );
+      self::$Relaying = &$RelayingRef();
+      Closure::bind(
+         static function (): void {
+            if (Decoder_HTTP2::$bound === false) {
+               Decoder_HTTP2::bind();
+            }
+         },
+         null,
+         Decoder_HTTP2::class
+      )();
+      self::$Charge = Closure::bind(
+         static function (Decoder_HTTP2 $H2, Stream $Stream, int $bytes): bool {
+            if (($H2->counters & Encoder_HTTP2::FLAG_EXACT) === 0) {
+               $ok = $H2->permit($Stream->Buffers, $bytes);
+               $H2->weighCache = -1;
+
+               return $ok;
+            }
+            if (Decoder_HTTP2::$bound === false) {
+               Decoder_HTTP2::bind();
+            }
+            $wanted = $bytes > 0 ? $bytes : 0;
+            $before = $Stream->Buffers->retained;
+            $growth = $wanted - $before;
+            if ($growth > 0) {
+               $retained = $H2->weigh();
+               $limit = TCP_Server_CLI::$maxPendingBytes;
+               $limit = $limit > 0 ? $limit : 0;
+               if ($retained > $limit || $growth > $limit - $retained) {
+                  return false;
+               }
+            }
+
+            $ok = $Stream->Buffers->reserve($wanted);
+            $delta = $Stream->Buffers->retained - $before;
+            if ($delta !== 0 && ($H2->Streams[$Stream->id] ?? null) === $Stream) {
+               $cache = $H2->weighCache;
+               if (
+                  $cache >= 0
+                  && ($cache >> 48) === Decoder_HTTP2::$buffersEpoch
+                  && (($cache >> 32) & 0xFFFF) === count($H2->Streams)
+               ) {
+                  $sum = $cache & 0xFFFF_FFFF;
+                  if ($delta >= -$sum && $delta <= 0xFFFF_FFFF - $sum) {
+                     $H2->weighCache = ($cache & ~0xFFFF_FFFF) | ($sum + $delta);
+                  }
+                  else {
+                     $H2->weighCache = -1;
+                  }
+               }
+               else {
+                  $H2->weighCache = -1;
+               }
+            }
+
+            return $ok;
+         },
+         null,
+         Decoder_HTTP2::class
+      );
+      self::$Drop = Closure::bind(
+         static function (Decoder_HTTP2 $H2, int $released): void {
+            $cache = $H2->weighCache;
+            $prevCount = count($H2->Streams) + 1;
+            if (
+               $cache >= 0
+               && ($cache >> 48) === Decoder_HTTP2::$buffersEpoch
+               && (($cache >> 32) & 0xFFFF) === $prevCount
+            ) {
+               $sum = $cache & 0xFFFF_FFFF;
+               if ($released >= 0 && $released <= $sum) {
+                  $H2->weighCache = (($cache & ~0xFFFF_FFFF) - (1 << 32)) | ($sum - $released);
+
+                  return;
+               }
+            }
+
+            $H2->weighCache = -1;
+         },
+         null,
+         Decoder_HTTP2::class
+      );
+      self::$Finish = Closure::bind(
+         static function (
+            Decoder_HTTP2 $H2,
+            Packages $Package,
+            null|Connection $Connection,
+            int $bytes,
+            string $outbox,
+            string $frames,
+            bool $relaying
+         ): bool {
+            $counters = $H2->counters;
+            $hasMore = ($counters & Encoder_HTTP2::FLAG_HAS_MORE) !== 0;
+            if ($hasMore) {
+               $H2->counters = $counters & ~Encoder_HTTP2::FLAG_HAS_MORE;
+            }
+            $pipelining = $H2->pipelining;
+            $H2->pipelining = false;
+            if (
+               $H2->opened === 0
+               && $H2->outbox === ''
+               && $H2->drainFailed === false
+               && ($H2->expected | $H2->stalledSince | $H2->incompleteSince | $H2->incompleteAborts | $H2->abortedAt | $H2->uncompletedAborts | $H2->idleDeadline) === 0
+               && ($counters & Encoder_HTTP2::FLAG_WATCH_DIRTY) === 0
+               && $H2->stalledAborted === false
+               && $H2->stalledProgressed === false
+               && $H2->guardExpired === false
+               && $H2->guardDeferred === false
+               && $H2->outputDeadlines === []
+               && $H2->backlogOffsets === []
+               && $H2->streamDrainProgress === []
+               && $H2->streamSent === []
+               && $H2->window >= 16_384
+               && $H2->Remote->window >= 16_384
+               && $Package instanceof TCP_Packages
+               && $H2->Package === $Package
+               && $Package->rejected === false
+               && $Package->closeAfterWrite === false
+               && $Connection !== null
+               && $Connection->status <= Encoder_HTTP2::STATUS_ESTABLISHED
+               && $Package->lingering === 0
+            ) {
+               if ($bytes > 0) {
+                  $H2->drainProgress += $bytes;
+                  if ($H2->drainProgress >= 16_384) {
+                     $H2->drainProgress = 0;
+                  }
+               }
+               $H2->dispatched = true;
+               $H2->uploadProgressed = false;
+               $H2->controlWrote = false;
+               $H2->parkedResponse = true;
+               $H2->windowProgressed = false;
+               $now = time();
+               $H2->streamAtSec = $now;
+               if ($pipelining === false) {
+                  $H2->mark($Package, $now, idle: true, now: $now);
+               }
+
+               return true;
+            }
+            else if (
+               ($pipelining || ($hasMore && $relaying))
+               && $H2->opened > 0
+               && $H2->incompleteCount === $H2->opened
+               && $H2->outbox === ''
+               && $H2->drainFailed === false
+               && ($H2->expected | $H2->stalledSince | $H2->incompleteAborts | $H2->abortedAt | $H2->uncompletedAborts) === 0
+               && $H2->stalledAborted === false
+               && $H2->stalledProgressed === false
+               && $H2->guardExpired === false
+               && $H2->guardDeferred === false
+               && $H2->outputDeadlines === []
+               && $H2->backlogOffsets === []
+               && $H2->streamDrainProgress === []
+               && $H2->streamSent === []
+               && $H2->window >= 16_384
+               && $H2->Remote->window >= 16_384
+               && $H2->reclaimIdle === false
+               && $Package instanceof TCP_Packages
+               && $H2->Package === $Package
+               && $Package->rejected === false
+               && $Package->closeAfterWrite === false
+               && $Connection !== null
+               && $Connection->status <= Encoder_HTTP2::STATUS_ESTABLISHED
+               && $Package->lingering === 0
+            ) {
+               $now = time();
+               $idleTimeout = TCP_Server_CLI::$connectionIdleTimeout;
+               if (
+                  $idleTimeout <= 0
+                  || (
+                     $H2->incompleteSince > 0
+                     && ($now - $H2->incompleteSince) < $idleTimeout
+                     && ($H2->idleDeadline === 0 || (int) hrtime(true) < $H2->idleDeadline)
+                  )
+               ) {
+                  if ($bytes > 0) {
+                     $H2->drainProgress += $bytes;
+                     if ($H2->drainProgress >= 16_384) {
+                        $H2->drainProgress = 0;
+                     }
+                  }
+                  $H2->dispatched = true;
+                  $H2->uploadProgressed = false;
+                  $H2->windowProgressed = false;
+                  $H2->streamAtSec = $now;
+
+                  return true;
+               }
+            }
+            $H2->outbox = ($outbox === '' && $H2->outbox === '')
+               ? $frames
+               : "{$outbox}{$frames}{$H2->outbox}";
+            $H2->pipelining = $pipelining && ($Package instanceof TCP_Packages === false || $Package->closeAfterWrite === false);
+            $H2->park(true, $bytes, false);
+
+            return ($Package instanceof TCP_Packages) === false
+               || (
+                  $Package->rejected === false
+                  && ($Connection === null || $Connection->status <= Encoder_HTTP2::STATUS_ESTABLISHED)
+                  && $Package->lingering === 0
+               );
+         },
+         null,
+         Decoder_HTTP2::class
+      );
    }
 
 
@@ -255,16 +489,25 @@ final class Encoder_HTTP2
          $retained = $retained > PHP_INT_MAX - $Stream->head
             ? PHP_INT_MAX
             : $Stream->head + $retained;
-         if ($H2->permit($Stream->Buffers, $retained) === false) {
-            unset($H2->Streams[$stream]);
-            $H2->opened--;
+         /** @var Closure(Decoder_HTTP2, Stream, int): bool $Charge */
+         $Charge = self::$Charge;
+         $admitted = $Charge($H2, $Stream, $retained);
+         if ($admitted === false) {
+            if (($H2->Streams[$stream] ?? null) === $Stream) {
+               $released = $Stream->Buffers->retained;
+               unset($H2->Streams[$stream]);
+               $H2->opened--;
+               /** @var Closure(Decoder_HTTP2, int): void $Drop */
+               $Drop = self::$Drop;
+               $Drop($H2, $released);
+            }
             $Stream->close();
             self::park($H2, false, 0, true);
             if (
                $Connection !== null
                && (
                   $Package->rejected
-                  || $Connection->status > Connections::STATUS_ESTABLISHED
+                  || $Connection->status > self::STATUS_ESTABLISHED
                   || $Package->lingering > 0 // @phpstan-ignore property.notFound ($Connection !== null implies $Package instanceof TCP_Packages)
                )
             ) {
@@ -311,7 +554,7 @@ final class Encoder_HTTP2
             && $Stream->sustained === false
             && $bytes <= $H2->window
             && $bytes <= $Stream->window
-            && $bytes + ((intdiv($bytes - 1, $limit) + 1) * 9) <= Decoder_HTTP2::DATA_BATCH
+            && $bytes + ((intdiv($bytes - 1, $limit) + 1) * 9) <= self::DATA_BATCH
          ) {
             $H2->window -= $bytes;
             $Stream->window -= $bytes;
@@ -320,9 +563,9 @@ final class Encoder_HTTP2
                if ($blockCached && $bytes === $size) {
                   $headersPrefix = self::$cachedHeaders;
                   if ($headersPrefix === '') {
-                     $headersPrefix = pack('NC', ($blockLen << 8) | HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS);
+                     $headersPrefix = pack('NC', ($blockLen << 8) | self::FRAME_HEADERS, self::FLAG_END_HEADERS);
                      self::$cachedHeaders = $headersPrefix;
-                     self::$cachedData = pack('NC', ($bytes << 8) | HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM);
+                     self::$cachedData = pack('NC', ($bytes << 8) | self::FRAME_DATA, self::FLAG_END_STREAM);
                   }
                   $dataPrefix = self::$cachedData;
                   $id = pack('N', $streamId);
@@ -331,8 +574,8 @@ final class Encoder_HTTP2
                      : "{$outbox}{$headersPrefix}{$id}{$block}{$dataPrefix}{$id}{$body}";
                }
                else {
-                  $headersHeader = pack('NCN', ($blockLen << 8) | HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $streamId);
-                  $dataHeader = pack('NCN', ($bytes << 8) | HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $streamId);
+                  $headersHeader = pack('NCN', ($blockLen << 8) | self::FRAME_HEADERS, self::FLAG_END_HEADERS, $streamId);
+                  $dataHeader = pack('NCN', ($bytes << 8) | self::FRAME_DATA, self::FLAG_END_STREAM, $streamId);
                   $frames = $outbox === ''
                      ? "{$headersHeader}{$block}{$dataHeader}{$body}"
                      : "{$outbox}{$headersHeader}{$block}{$dataHeader}{$body}";
@@ -341,7 +584,7 @@ final class Encoder_HTTP2
             }
             else {
                if ($singleHeader) {
-                  $headersHeader = pack('NCN', ($blockLen << 8) | HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $streamId);
+                  $headersHeader = pack('NCN', ($blockLen << 8) | self::FRAME_HEADERS, self::FLAG_END_HEADERS, $streamId);
                   $frames = "{$headersHeader}{$block}";
                }
                else {
@@ -349,7 +592,7 @@ final class Encoder_HTTP2
                }
 
                if ($bytes <= $limit) {
-                  $dataHeader = pack('NCN', ($bytes << 8) | HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $streamId);
+                  $dataHeader = pack('NCN', ($bytes << 8) | self::FRAME_DATA, self::FLAG_END_STREAM, $streamId);
                   $frames = "{$frames}{$dataHeader}{$body}";
                }
                else {
@@ -360,9 +603,9 @@ final class Encoder_HTTP2
                         $chunkLen = $limit;
                      }
                      else {
-                        $flags = HTTP2::FLAG_END_STREAM;
+                        $flags = self::FLAG_END_STREAM;
                      }
-                     $dataHeader = pack('NCN', ($chunkLen << 8) | HTTP2::FRAME_DATA, $flags, $streamId);
+                     $dataHeader = pack('NCN', ($chunkLen << 8) | self::FRAME_DATA, $flags, $streamId);
                      $chunk = substr($body, $offset, $chunkLen);
                      $frames = "{$frames}{$dataHeader}{$chunk}";
                   }
@@ -371,7 +614,7 @@ final class Encoder_HTTP2
          }
          else {
             if ($singleHeader) {
-               $headersHeader = pack('NCN', ($blockLen << 8) | HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $streamId);
+               $headersHeader = pack('NCN', ($blockLen << 8) | self::FRAME_HEADERS, self::FLAG_END_HEADERS, $streamId);
                $frames = "{$headersHeader}{$block}";
             }
             else {
@@ -397,7 +640,7 @@ final class Encoder_HTTP2
                self::park($H2, false, 0, false);
                if (
                   $Package->rejected
-                  || ($Connection !== null && $Connection->status > Connections::STATUS_ESTABLISHED)
+                  || ($Connection !== null && $Connection->status > self::STATUS_ESTABLISHED)
                   || $Package->lingering > 0
                ) {
                   $H2->outbox = '';
@@ -426,7 +669,7 @@ final class Encoder_HTTP2
                   $Connection !== null
                   && (
                      $Package->rejected
-                     || $Connection->status > Connections::STATUS_ESTABLISHED
+                     || $Connection->status > self::STATUS_ESTABLISHED
                      || $Package->lingering > 0 // @phpstan-ignore property.notFound ($Connection !== null implies $Package instanceof TCP_Packages)
                   )
                ) {
@@ -447,8 +690,8 @@ final class Encoder_HTTP2
             if ($headersPrefix === '') {
                $headersPrefix = pack(
                   'NC',
-                  ($blockLen << 8) | HTTP2::FRAME_HEADERS,
-                  HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM
+                  ($blockLen << 8) | self::FRAME_HEADERS,
+                  self::FLAG_END_HEADERS | self::FLAG_END_STREAM
                );
                self::$cachedEndHeaders = $headersPrefix;
             }
@@ -461,8 +704,8 @@ final class Encoder_HTTP2
          else {
             $headersHeader = pack(
                'NCN',
-               ($blockLen << 8) | HTTP2::FRAME_HEADERS,
-               HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM,
+               ($blockLen << 8) | self::FRAME_HEADERS,
+               self::FLAG_END_HEADERS | self::FLAG_END_STREAM,
                $streamId
             );
             $frames = $outbox === ''
@@ -472,7 +715,7 @@ final class Encoder_HTTP2
          }
       }
       else {
-         $frames = self::pack($stream, $block, $limit, HTTP2::FLAG_END_STREAM);
+         $frames = self::pack($stream, $block, $limit, self::FLAG_END_STREAM);
       }
 
       // @ Fully responded — normal stream release must not masquerade as
@@ -486,83 +729,23 @@ final class Encoder_HTTP2
          }
       }
 
-      // @ Fully responded — release the stream before close() (re-entrant safety)
-      //   and settle `Decoder_HTTP2` via `$Finish`. On the clean fast path `park()`
-      //   cannot emit `GOAWAY`, so `$H2->outbox` staging is deferred to the slow path.
-      if (isSet($H2->Streams[$stream])) {
+      // @ Fully responded — release the stream and drop its retained bytes from
+      //   `$weighCache` BEFORE `close()` (re-entrant close safety), then settle
+      //   `Decoder_HTTP2` via `$Finish`. On the clean fast path `park()` cannot
+      //   emit `GOAWAY`, so `$H2->outbox` staging is deferred to the slow path.
+      if (($H2->Streams[$stream] ?? null) === $Stream) {
+         $released = $Stream->Buffers->retained;
          unset($H2->Streams[$stream]);
          $H2->opened--;
+         /** @var Closure(Decoder_HTTP2, int): void $Drop */
+         $Drop = self::$Drop;
+         $Drop($H2, $released);
       }
       $Stream->close();
-      self::$Finish ??= Closure::bind(
-         static function (
-            Decoder_HTTP2 $H2,
-            Packages $Package,
-            null|Connection $Connection,
-            int $bytes,
-            string $outbox,
-            string $frames
-         ): bool {
-            $pipelining = $H2->pipelining;
-            $H2->pipelining = false;
-            if (
-               $H2->opened === 0
-               && $H2->outbox === ''
-               && $H2->drainFailed === false
-               && ($H2->expected | $H2->stalledSince | $H2->incompleteSince | $H2->incompleteAborts | $H2->abortedAt | $H2->uncompletedAborts | $H2->idleDeadline) === 0
-               && $H2->stalledAborted === false
-               && $H2->stalledProgressed === false
-               && $H2->guardExpired === false
-               && $H2->guardDeferred === false
-               && $H2->outputDeadlines === []
-               && $H2->backlogOffsets === []
-               && $H2->streamDrainProgress === []
-               && $H2->streamSent === []
-               && $H2->window >= 16_384
-               && $H2->Remote->window >= 16_384
-               && $Package instanceof TCP_Packages
-               && $H2->Package === $Package
-               && $Package->rejected === false
-               && $Connection !== null
-               && $Connection->status <= Connections::STATUS_ESTABLISHED
-               && $Package->lingering === 0
-            ) {
-               if ($bytes > 0) {
-                  $H2->drainProgress += $bytes;
-                  if ($H2->drainProgress >= 16_384) {
-                     $H2->drainProgress = 0;
-                  }
-               }
-               $H2->dispatched = true;
-               $H2->uploadProgressed = false;
-               $H2->controlWrote = false;
-               $H2->parkedResponse = true;
-               $H2->windowProgressed = false;
-               $now = time();
-               $H2->streamAtSec = $now;
-               if ($pipelining === false) {
-                  $H2->mark($Package, $now, idle: true, now: $now);
-               }
-
-               return true;
-            }
-            $H2->outbox = ($outbox === '' && $H2->outbox === '')
-               ? $frames
-               : "{$outbox}{$frames}{$H2->outbox}";
-            $H2->pipelining = $pipelining;
-            $H2->park(true, $bytes, false);
-
-            return ($Package instanceof TCP_Packages) === false
-               || (
-                  $Package->rejected === false
-                  && ($Connection === null || $Connection->status <= Connections::STATUS_ESTABLISHED)
-                  && $Package->lingering === 0
-               );
-         },
-         null,
-         Decoder_HTTP2::class
-      );
-      if ((self::$Finish)($H2, $Package, $Connection, $sentBytes, $outbox, $frames) === false) {
+      $relaying = self::$Relaying === $Package;
+      /** @var Closure(Decoder_HTTP2, Packages, null|Connection, int, string, string, bool): bool $Finish */
+      $Finish = self::$Finish;
+      if ($Finish($H2, $Package, $Connection, $sentBytes, $outbox, $frames, $relaying) === false) {
          $H2->outbox = '';
          $length = 0;
          return '';
@@ -589,6 +772,9 @@ final class Encoder_HTTP2
    {
       self::$Park ??= Closure::bind(
          static function (Decoder_HTTP2 $H2, bool $completed, int $bytes, bool $aborted): void {
+            if ($aborted) {
+               $H2->weighCache = -1;
+            }
             $H2->park($completed, $bytes, $aborted);
          },
          null,
@@ -623,13 +809,13 @@ final class Encoder_HTTP2
       // ?: Single HEADERS frame
       if (strlen($block) <= $limit) {
          return Frame::pack(
-            HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS | $flags, $stream, $block
+            self::FRAME_HEADERS, self::FLAG_END_HEADERS | $flags, $stream, $block
          );
       }
 
       // @ HEADERS + CONTINUATION tail
       $frames = Frame::pack(
-         HTTP2::FRAME_HEADERS, $flags, $stream, substr($block, 0, $limit)
+         self::FRAME_HEADERS, $flags, $stream, substr($block, 0, $limit)
       );
       $offset = $limit;
       $total = strlen($block);
@@ -638,7 +824,7 @@ final class Encoder_HTTP2
          $offset += $limit;
          $frames .= Frame::pack(
             HTTP2::FRAME_CONTINUATION,
-            $offset >= $total ? HTTP2::FLAG_END_HEADERS : 0,
+            $offset >= $total ? self::FLAG_END_HEADERS : 0,
             $stream,
             $chunk
          );

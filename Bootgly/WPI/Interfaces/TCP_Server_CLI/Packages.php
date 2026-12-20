@@ -138,6 +138,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    private const int WRITE_PROGRESS_QUANTUM = 16_384;
    /** @phpstan-ignore classConstant.unused (read via Closure::bind from Connection) */
    private const int READ_PROGRESS_QUANTUM = 4_096;
+   // ! Same-class mirror of `Connections::STATUS_ESTABLISHED` (avoids cross-class
+   //   constant fetches on the transport read/relay/write hot paths).
+   private const int STATUS_ESTABLISHED = 2;
 
    // * Data
    // @ Per-connection decoder instance (stateful): enroll connections whose
@@ -154,7 +157,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          if (
             $Decoder !== null
             && isSet($this->status)
-            && $this->status <= Connections::STATUS_ESTABLISHED
+            && $this->status <= self::STATUS_ESTABLISHED
             && (self::$expiringClasses[$Decoder::class] ??= is_callable([$Decoder, 'expire']))
          ) {
             self::enlist($this);
@@ -256,6 +259,14 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    //   Plain non-reference guard tracking whether an outer `relay()` pipeline
    //   loop is active (avoids `IS_REFERENCE` derefs per non-pipelined read).
    private static bool $pipelining = false;
+   //   Active `Packages` instance inside `relay()`, aliased by reference once
+   //   from `Encoder_HTTP2::bind()` so `FLAG_HAS_MORE` only matches the exact
+   //   connection whose pipeline loop will actually run next (0 instance slots).
+   /**
+    * @var null|Packages
+    * @phpstan-ignore property.onlyWritten (aliased by reference from Encoder_HTTP2::bind())
+    */
+   private static mixed $Relaying = null;
    //   Zero-copy pipeline cursor for offset-aware decoders (`Decoder_Framing`,
    //   H-WS-8): eliminates O(n²) `substr($input, $offset)` tail copies across
    //   pipelined frames while keeping the public `Decoder::decode()` signature
@@ -863,10 +874,12 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       //   cursors (rare — direct test or re-entrant callback): isolate and restore.
       if (self::$pipelining) {
          $savedPipelining = self::$pipelining;
+         $savedRelaying = self::$Relaying;
          $savedDepth = self::$pipelineDepth;
          $savedOffset = self::$pipelineOffset;
          $savedOffsetDecoder = $this->OffsetDecoder;
          self::$pipelining = false;
+         self::$Relaying = null;
          self::$pipelineDepth = 0;
          self::$pipelineOffset = 0;
          $this->OffsetDecoder = null;
@@ -875,6 +888,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          }
          catch (Throwable $Throwable) {
             self::$pipelining = $savedPipelining;
+            self::$Relaying = $savedRelaying;
             self::$pipelineDepth = $savedDepth;
             self::$pipelineOffset = $savedOffset;
             $this->OffsetDecoder = $savedOffsetDecoder;
@@ -882,6 +896,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             throw $Throwable;
          }
          self::$pipelining = $savedPipelining;
+         self::$Relaying = $savedRelaying;
          self::$pipelineDepth = $savedDepth;
          self::$pipelineOffset = $savedOffset;
          $this->OffsetDecoder = $savedOffsetDecoder;
@@ -949,7 +964,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          // ? Single-request read: write at once.
          if (
             $this->write($Socket) === false // @phpstan-ignore deadCode.unreachable
-            || $Connection->status > Connections::STATUS_ESTABLISHED
+            || $Connection->status > self::STATUS_ESTABLISHED
             || $this->lingering > 0 // @phpstan-ignore greater.alwaysFalse (write() → drain() may linger())
             || $this->rejected // @phpstan-ignore booleanOr.rightAlwaysFalse (write() → encode() may reject())
          ) {
@@ -1028,7 +1043,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          if ($extra === '' && $this->largeWrite) {
             return true;
          }
-         if ($Connection->status <= Connections::STATUS_ESTABLISHED) {
+         if ($Connection->status <= self::STATUS_ESTABLISHED) {
             $this->fail($Socket, 'read');
          }
 
@@ -1062,7 +1077,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $Decoder === null // @phpstan-ignore identical.alwaysFalse (re-entrant stream_read() may clear Decoder)
          || $Decoder !== $this->ReclaimableDecoder
          || ($this->flags & 1) !== 0 // @phpstan-ignore notIdentical.alwaysFalse (re-entrant stream_read() may mutate state)
-         || $Connection->status > Connections::STATUS_ESTABLISHED
+         || $Connection->status > self::STATUS_ESTABLISHED
          || $this->lingering > 0
          || $this->closeAfterDrain // @phpstan-ignore booleanOr.rightAlwaysFalse (re-entrant stream_read() may mutate state)
          || $this->carry !== '' // @phpstan-ignore notIdentical.alwaysFalse (re-entrant stream_read() may mutate state)
@@ -1090,7 +1105,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          }
          if (
             $this->write($Socket) === false // @phpstan-ignore deadCode.unreachable
-            || $Connection->status > Connections::STATUS_ESTABLISHED
+            || $Connection->status > self::STATUS_ESTABLISHED
             || $this->lingering > 0 // @phpstan-ignore greater.alwaysFalse
             || $this->rejected // @phpstan-ignore booleanOr.rightAlwaysFalse
          ) {
@@ -1157,7 +1172,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          }
          if (
             $this->write($Socket) === false // @phpstan-ignore deadCode.unreachable
-            || $Connection->status > Connections::STATUS_ESTABLISHED
+            || $Connection->status > self::STATUS_ESTABLISHED
             || $this->lingering > 0 // @phpstan-ignore greater.alwaysFalse
             || $this->rejected // @phpstan-ignore booleanOr.rightAlwaysFalse
          ) {
@@ -1252,6 +1267,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $Connection = $this->Peer ?? ($this instanceof Connection ? $this : $this->Connection);
       $this->gathering = true;
       self::$pipelining = true;
+      self::$Relaying = $this;
 
       try {
          // ? A failed first write already aborted, released and closed this
@@ -1260,11 +1276,12 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          //   reacquire retained-byte ownership on the dead connection.
          if (
             $this->write($Socket) === false // @phpstan-ignore deadCode.unreachable
-            || $Connection->status > Connections::STATUS_ESTABLISHED
+            || $Connection->status > self::STATUS_ESTABLISHED
             || $this->lingering > 0 // @phpstan-ignore greater.alwaysFalse
             || $this->rejected // @phpstan-ignore booleanOr.rightAlwaysFalse
          ) {
             self::$pipelining = false;
+            self::$Relaying = null;
             $this->OffsetDecoder = null;
             return true;
          }
@@ -1273,6 +1290,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          //   write must NOT stop pipelining; only a close intent stops here.
          if ($this->closeAfterWrite) {
             self::$pipelining = false;
+            self::$Relaying = null;
             $this->OffsetDecoder = null;
             $this->closeAfterWrite = false;
             if ($this->pendingBuffer !== '') {
@@ -1322,10 +1340,11 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                      $this->gathered !== ''
                      && (
                         $this->flush($Socket) === false
-                        || $Connection->status > Connections::STATUS_ESTABLISHED // @phpstan-ignore greater.alwaysFalse
+                        || $Connection->status > self::STATUS_ESTABLISHED // @phpstan-ignore greater.alwaysFalse
                      )
                   ) {
                      self::$pipelining = false;
+                     self::$Relaying = null;
                      self::$pipelineDepth = 0;
                      self::$pipelineOffset = 0;
                      $this->OffsetDecoder = null;
@@ -1361,6 +1380,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
                if ($this->consumed <= 0 && $this->closeAfterWrite === false) { // @phpstan-ignore smallerOrEqual.alwaysTrue, booleanAnd.alwaysTrue, identical.alwaysTrue
                   self::$pipelining = false;
+                  self::$Relaying = null;
                   self::$pipelineDepth = 0;
                   self::$pipelineOffset = 0;
                   $this->OffsetDecoder = null;
@@ -1373,11 +1393,12 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
                if ( // @phpstan-ignore deadCode.unreachable
                   $this->write($Socket) === false
-                  || $Connection->status > Connections::STATUS_ESTABLISHED
+                  || $Connection->status > self::STATUS_ESTABLISHED
                   || $this->lingering > 0
                   || $this->rejected
                ) {
                   self::$pipelining = false;
+                  self::$Relaying = null;
                   self::$pipelineDepth = 0;
                   self::$pipelineOffset = 0;
                   $this->OffsetDecoder = null;
@@ -1386,6 +1407,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
                if ($this->closeAfterWrite) {
                   self::$pipelining = false;
+                  self::$Relaying = null;
                   self::$pipelineDepth = 0;
                   self::$pipelineOffset = 0;
                   $this->OffsetDecoder = null;
@@ -1406,6 +1428,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             self::$pipelineOffset = 0;
          }
          self::$pipelining = false;
+         self::$Relaying = null;
          $this->OffsetDecoder = null;
 
          // @ End of the read: what is still held leaves in one write.
@@ -1416,6 +1439,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
       catch (Throwable $Throwable) {
          self::$pipelining = false;
+         self::$Relaying = null;
          self::$pipelineDepth = 0;
          self::$pipelineOffset = 0;
          $this->OffsetDecoder = null;
@@ -1529,7 +1553,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
       // ? Encoder/handler already closed, rejected or entered lingering close:
       //   never invoke writing() onto a STREAM_SHUT_WR or post-GOAWAY socket.
-      if ($Connection->status > Connections::STATUS_ESTABLISHED) {
+      if ($Connection->status > self::STATUS_ESTABLISHED) {
          $this->gathering = false;
 
          return false;
@@ -1551,7 +1575,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             && ($length === null || $length === $available)
             && ! $this->closeAfterWrite
             && ! $this->closeAfterDrain
-            && $Connection->status === Connections::STATUS_ESTABLISHED
+            && $Connection->status === self::STATUS_ESTABLISHED
             && $this->pendingBuffer === ''
             && $this->uploading === []
             && $this->pendingResponses === []
@@ -2261,7 +2285,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             && $this->closeAfterDrain === false // @phpstan-ignore identical.alwaysTrue
             && (
                $Connection === null
-               || $Connection->status <= Connections::STATUS_ESTABLISHED
+               || $Connection->status <= self::STATUS_ESTABLISHED
             )
          ) {
             // @ A protocol-local tail (HTTP/2 DATA) may have intentionally
@@ -2850,7 +2874,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       if (
          $this->activeEpoch !== self::$epoch
          && isSet($Connection->status) // @phpstan-ignore isset.initializedProperty (test doubles may bypass constructor)
-         && $Connection->status <= Connections::STATUS_ESTABLISHED
+         && $Connection->status <= self::STATUS_ESTABLISHED
       ) {
          $this->activeEpoch = self::$epoch;
          self::$active[spl_object_id($Connection)] = $Connection->id ?? 0; // @phpstan-ignore nullCoalesce.initializedProperty (test doubles may bypass constructor)
@@ -3055,7 +3079,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $this->activeEpoch === self::$epoch
          && $Connection !== null
          && isSet($Connection->status) // @phpstan-ignore isset.initializedProperty
-         && $Connection->status > Connections::STATUS_ESTABLISHED
+         && $Connection->status > self::STATUS_ESTABLISHED
       ) {
          unset(self::$active[spl_object_id($Connection)]);
          $this->activeEpoch = 0;
@@ -3769,7 +3793,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
       // ? Already closed or lingering (`STREAM_SHUT_WR`): never write a second
       //   error frame onto a torn-down or half-closed socket.
-      if ($Connection->status > Connections::STATUS_ESTABLISHED || $this->lingering > 0) {
+      if ($Connection->status > self::STATUS_ESTABLISHED || $this->lingering > 0) {
          return;
       }
 
@@ -3791,7 +3815,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       // ? The write completed a deferred `closeAfterDrain` (an earlier
       //   `Connection: close` response, a GOAWAY): the drain already closed
       //   (a drain that lingers instead makes the `linger()` below a no-op).
-      if ($Connection->status > Connections::STATUS_ESTABLISHED) { // @phpstan-ignore greater.alwaysFalse (writing() → drain() may close the connection)
+      if ($Connection->status > self::STATUS_ESTABLISHED) { // @phpstan-ignore greater.alwaysFalse (writing() → drain() may close the connection)
          return;
       }
 
@@ -3831,7 +3855,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $Connection = $this->Peer ?? ($this instanceof Connection ? $this : $this->Connection);
 
       // ? Already closed — an abort, or a write that completed a pending close
-      if ($Connection->status > Connections::STATUS_ESTABLISHED) {
+      if ($Connection->status > self::STATUS_ESTABLISHED) {
          return;
       }
 
@@ -3876,7 +3900,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       //   (a rejection whose write completed a pending close finds the drain
       //   lingering): nothing left to shut down — a second deadline timer
       //   would outlive the connection.
-      if ($Connection->status > Connections::STATUS_ESTABLISHED || $this->lingering > 0) {
+      if ($Connection->status > self::STATUS_ESTABLISHED || $this->lingering > 0) {
          return;
       }
       // ? Responses still gathered: they are owed output — the close waits
@@ -3955,7 +3979,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          catch (Throwable) {}
       }
       // ? A teardown hook above may have closed the connection re-entrantly.
-      if ($Connection->status > Connections::STATUS_ESTABLISHED) {
+      if ($Connection->status > self::STATUS_ESTABLISHED) {
          return;
       }
       try {
@@ -4133,7 +4157,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    /** End a lingering close whose peer did not send EOF within `LINGER_DEADLINE` (H-HSC-32). */
    private static function retire (Connection $Connection): void
    {
-      if ($Connection->status > Connections::STATUS_ESTABLISHED) {
+      if ($Connection->status > self::STATUS_ESTABLISHED) {
          return;
       }
 
@@ -4296,7 +4320,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $Connection = $this->Peer ?? ($this instanceof Connection ? $this : null);
       if (
          $Connection === null
-         || $Connection->status > Connections::STATUS_ESTABLISHED
+         || $Connection->status > self::STATUS_ESTABLISHED
       ) {
          return true;
       }
@@ -4305,7 +4329,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
       self::track($Connection, false, $carry);
 
-      return $Connection->status <= Connections::STATUS_ESTABLISHED; // @phpstan-ignore smallerOrEqual.alwaysTrue
+      return $Connection->status <= self::STATUS_ESTABLISHED; // @phpstan-ignore smallerOrEqual.alwaysTrue
    }
    /**
     * Register `$Connection` in `Connections::$Writing` or `Connections::$Draining`.
@@ -4389,7 +4413,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          return false;
       }
 
-      return $Connection->status <= Connections::STATUS_ESTABLISHED
+      return $Connection->status <= self::STATUS_ESTABLISHED
          && $this->lingering === 0
          && is_resource($Socket)
          && $Connection->writes === $writesBefore

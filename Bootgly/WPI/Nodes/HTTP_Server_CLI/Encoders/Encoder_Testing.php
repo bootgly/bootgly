@@ -63,6 +63,9 @@ class Encoder_Testing extends Encoders
    private static null|Closure $Scrub = null;
    /** @var null|Closure(Request): void */
    private static null|Closure $ScrubAll = null;
+   // # Cached RequestEvents enum object IDs (mirrors Encoder_).
+   private static int $receivedEvent = 0;
+   private static int $handledEvent = 0;
    // # Reference alias to `Response::$deferrals`, bound once per worker (mirrors Encoder_).
    private static int $deferrals = 0;
    private static bool $bound = false;
@@ -138,6 +141,8 @@ class Encoder_Testing extends Encoders
          null,
          Request::class
       );
+      self::$receivedEvent = spl_object_id(RequestEvents::Received);
+      self::$handledEvent = spl_object_id(RequestEvents::Handled);
    }
 
    /**
@@ -228,7 +233,7 @@ class Encoder_Testing extends Encoders
       //   listener never switches the lifecycle on); core admission has its
       //   own gate.
       $Emitter = Emitter::$Instance;
-      $receiving = isSet($Emitter->demands[spl_object_id(RequestEvents::Received)]);
+      $receiving = isSet($Emitter->demands[self::$receivedEvent]);
       if ($Response->deferred || $Response->cacheable === false) {
          Exchange::release($Request);
       }
@@ -390,7 +395,7 @@ class Encoder_Testing extends Encoders
       $adopted = false;
       $handled = [];
       $mutated = false;
-      $observed = isSet($Emitter->demands[spl_object_id(RequestEvents::Handled)]);
+      $observed = isSet($Emitter->demands[self::$handledEvent]);
       $Middlewares = SAPI::$Middlewares;
       // ! Mirror production: a public Received listener mediates, a core
       //   observer alone does not.
@@ -693,7 +698,7 @@ class Encoder_Testing extends Encoders
 
       // @ Events — request handled, response ready (guarded: zero-alloc when no listeners)
       // ! A handler/middleware may have registered Handled after admission.
-      $handling = isSet($Emitter->demands[spl_object_id(RequestEvents::Handled)]);
+      $handling = isSet($Emitter->demands[self::$handledEvent]);
       if ($handling) {
          if (
             $observed === false
@@ -824,6 +829,11 @@ class Encoder_Testing extends Encoders
 
       // ?: A protocol switch (mirror of `Encoder_`)
       if ($Response->code === 101 && $Response->transfer($Packages, $Exchange)) {
+         if (self::$deferrals !== $deferrals && $Request->stream === 0) {
+            self::$Tainted ??= new WeakMap;
+            self::$Tainted[$Request] = true;
+         }
+
          return '';
       }
 

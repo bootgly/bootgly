@@ -128,6 +128,12 @@ class Encoder_ extends Encoders
    private static null|Closure $Scrub = null;
    /** @var null|Closure(Request): void */
    private static null|Closure $ScrubAll = null;
+   // # Cached RequestEvents enum object IDs and worker-lifetime admission-core
+   //   closure — bound once in `bind()` to eliminate per-call `ZEND_BIND_STATIC`.
+   private static int $receivedEvent = 0;
+   private static int $handledEvent = 0;
+   /** @var null|Closure(object, object): mixed */
+   private static null|Closure $Core = null;
    // # Reference alias to `Response::$deferrals`, bound once per worker so any
    //   exchange that ever started a `defer()` Fiber never parks `$Request` into
    //   `Decoder_::$Pool` (R2-SEC-1 / R2-SEC-2).
@@ -402,6 +408,90 @@ class Encoder_ extends Encoders
          null,
          Request::class
       );
+      self::$receivedEvent = spl_object_id(RequestEvents::Received);
+      self::$handledEvent = spl_object_id(RequestEvents::Handled);
+      self::$Core = static function (object $Request, object $Res): mixed {
+         // ?: Cache replay is inside the global admission pipeline.
+         //   Route/group middleware routes never create entries, so
+         //   every security middleware decides before this lookup.
+         /** @var Request $Request */
+         /** @var Response $Res */
+         // ! A middleware may pass a replacement Response into
+         //   $Next. Guard that exact object before the handler can
+         //   clone/defer it, not only the pipeline's original object.
+         if (self::$mediated) {
+            $Res->guard();
+         }
+
+         $wire = self::$mediated || Cache::$entries === []
+            ? null
+            : self::replay($Request);
+         if ($wire !== null) {
+            self::$wire = $wire;
+            self::$Admitted = $Res;
+
+            $Header = $Res->Header;
+            self::$admittedBody = $Res->Body->raw;
+            self::$admittedFields = $Header->fields;
+            self::$admittedPrepared = $Header->prepared;
+            self::$admittedQueued = $Header->queued;
+            self::$admittedMasked = $Header->masked;
+            self::$admittedType = $Header->type;
+            self::$admittedPreset = $Header->preset;
+            self::$admittedCode = $Res->code;
+            self::$admittedHints = $Res->hints;
+            self::$admittedStream = $Res->stream;
+            self::$admittedChunked = $Res->chunked;
+            self::$admittedEncoded = $Res->encoded;
+            return $Res;
+         }
+
+         $Router = Server::$Router;
+
+         // @ Warm-router fast path, still inside global middleware.
+         if ($Router->cached) {
+            $Result = $Router->resolve();
+            if ($Result instanceof Response) {
+               if ($Result->cache !== 0) {
+                  self::$handled = self::capture($Result);
+               }
+
+               return $Result;
+            }
+         }
+         // ! Cold Router: the handler is about to register the routes
+         //   again. A run that answered by itself or threw never
+         //   warmed it — put back what it held before the first one.
+         else {
+            $Router->rewind();
+         }
+
+         $Result = (SAPI::$Handler)($Request, $Res, $Router);
+
+         // ?: Handler returned a Response directly — short-circuit
+         if ($Result instanceof Response) {
+            if ($Result->cache !== 0) {
+               self::$handled = self::capture($Result);
+            }
+
+            return $Result;
+         }
+
+         // @ Resolve through the cache (handler may have yielded a Generator
+         //   of routes, or registered routes via direct $Router->route() calls)
+         $Routes = $Result instanceof Generator ? $Result : null;
+         foreach ($Router->routing($Routes) as $Responses) {
+            if ($Responses instanceof Response) {
+               $Res = $Responses;
+            }
+         }
+
+         if ($Res->cache !== 0) {
+            self::$handled = self::capture($Res);
+         }
+
+         return $Res;
+      };
    }
 
    /**
@@ -519,15 +609,11 @@ class Encoder_ extends Encoders
       // @ Public event — request fully decoded (no Emission when unobserved)
       // ! Direct `demands` read instead of check(): the call frame +
       //   Event&UnitEnum intersection-type check cost ~9% of worker CPU
-      //   at 600k req/s. Enum-case object ids are stable per process.
+      //   at 600k req/s. Enum-case object ids are bound once in bind().
       //   `demands`, not `Listeners`: a passive listener (Telemetry's
       //   compatibility pair) must not switch on the public lifecycle below.
-      static $received = null, $handled = null;
-      $received ??= spl_object_id(RequestEvents::Received);
-      $handled ??= spl_object_id(RequestEvents::Handled);
-
       $Emitter = Emitter::$Instance;
-      $receiving = isSet($Emitter->demands[$received]);
+      $receiving = isSet($Emitter->demands[self::$receivedEvent]);
 
       // ? A deferred capture owns its own Request alias. Detach the reusable
       //   connection Request before deciding whether this new message needs a
@@ -702,7 +788,7 @@ class Encoder_ extends Encoders
          self::$observed = false;
          self::$mediated = false;
       }
-      self::$observed = isSet($Emitter->demands[$handled]);
+      self::$observed = isSet($Emitter->demands[self::$handledEvent]);
 
       // @
       try {
@@ -798,99 +884,14 @@ class Encoder_ extends Encoders
                   self::$guarded = false;
                }
 
-               // ! One admission-core closure per worker, not per request:
-               //   it captures nothing — per-request state flows through the
-               //   `self::$wire` / `self::$Admitted` statics reset above.
-               static $core = null;
-               $core ??= static function (object $Request, object $Res): mixed {
-                  // ?: Cache replay is inside the global admission pipeline.
-                  //   Route/group middleware routes never create entries, so
-                  //   every security middleware decides before this lookup.
-                  /** @var Request $Request */
-                  /** @var Response $Res */
-                  // ! A middleware may pass a replacement Response into
-                  //   $Next. Guard that exact object before the handler can
-                  //   clone/defer it, not only the pipeline's original object.
-                  if (self::$mediated) {
-                     $Res->guard();
-                  }
-
-                  $wire = self::$mediated || Cache::$entries === []
-                     ? null
-                     : self::replay($Request);
-                  if ($wire !== null) {
-                     self::$wire = $wire;
-                     self::$Admitted = $Res;
-
-                     $Header = $Res->Header;
-                     self::$admittedBody = $Res->Body->raw;
-                     self::$admittedFields = $Header->fields;
-                     self::$admittedPrepared = $Header->prepared;
-                     self::$admittedQueued = $Header->queued;
-                     self::$admittedMasked = $Header->masked;
-                     self::$admittedType = $Header->type;
-                     self::$admittedPreset = $Header->preset;
-                     self::$admittedCode = $Res->code;
-                     self::$admittedHints = $Res->hints;
-                     self::$admittedStream = $Res->stream;
-                     self::$admittedChunked = $Res->chunked;
-                     self::$admittedEncoded = $Res->encoded;
-                     return $Res;
-                  }
-
-                  $Router = Server::$Router;
-
-                  // @ Warm-router fast path, still inside global middleware.
-                  if ($Router->cached) {
-                     $Result = $Router->resolve();
-                     if ($Result instanceof Response) {
-                        if ($Result->cache !== 0) {
-                           self::$handled = self::capture($Result);
-                        }
-
-                        return $Result;
-                     }
-                  }
-                  // ! Cold Router: the handler is about to register the routes
-                  //   again. A run that answered by itself or threw never
-                  //   warmed it — put back what it held before the first one.
-                  else {
-                     $Router->rewind();
-                  }
-
-                  $Result = (SAPI::$Handler)($Request, $Res, $Router);
-
-                  // ?: Handler returned a Response directly — short-circuit
-                  if ($Result instanceof Response) {
-                     if ($Result->cache !== 0) {
-                        self::$handled = self::capture($Result);
-                     }
-
-                     return $Result;
-                  }
-
-                  // @ Resolve through the cache (handler may have yielded a Generator
-                  //   of routes, or registered routes via direct $Router->route() calls)
-                  $Routes = $Result instanceof Generator ? $Result : null;
-                  foreach ($Router->routing($Routes) as $Responses) {
-                     if ($Responses instanceof Response) {
-                        $Res = $Responses;
-                     }
-                  }
-
-                  if ($Res->cache !== 0) {
-                     self::$handled = self::capture($Res);
-                  }
-
-                  return $Res;
-               };
-
+               /** @var Closure(object, object): mixed $Core */
+               $Core = self::$Core;
                // ? An exact-class pipeline with an empty stack has exactly one
                //   documented behaviour: call the handler. Skipping the frame
                //   preserves it; every other shape still enters process().
                $Result = $piped
-                  ? $Middlewares->process($Request, $Response, $core)
-                  : $core($Request, $Response);
+                  ? $Middlewares->process($Request, $Response, $Core)
+                  : $Core($Request, $Response);
 
                if ($Result instanceof Response && $Result !== $Response) {
                   // ! A detached deferred Response — the stand-in a resource
@@ -1161,7 +1162,7 @@ class Encoder_ extends Encoders
       // ! Re-read the same Emitter: handlers/middleware may register a
       //   listener after admission. A late listener cannot influence the
       //   earlier replay decision, so materialize a hit before it observes it.
-      $observed = isSet($Emitter->demands[$handled]);
+      $observed = isSet($Emitter->demands[self::$handledEvent]);
       if ($observed) {
          if (
             self::$observed === false // @phpstan-ignore booleanAnd.alwaysFalse, booleanAnd.alwaysFalse, booleanAnd.alwaysFalse
@@ -1321,6 +1322,11 @@ class Encoder_ extends Encoders
       //   the connection, encoded below. Before `scrub()`: the protocol reads
       //   the request during the handoff
       if ($Response->code === 101 && $Response->transfer($Packages, $Exchange)) {
+         if (self::$deferrals !== $deferrals && $Request->stream === 0) {
+            self::$Tainted ??= new WeakMap;
+            self::$Tainted[$Request] = true;
+         }
+
          return '';
       }
 

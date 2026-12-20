@@ -311,5 +311,7 @@ return new Suite(
       '1.152-pooled_http1_request',
       // # 1.5.3 (Phase 4A): HTTP/2 hot-path optimizations (HPACK expand/classify, deadline watch/expire/Timer, Encoder_HTTP2 prefix cache, Ownership fast path, Request/Header adopt, PATCH BC)
       '1.153-http2_hot_path_and_deadlines',
+      // # 1.5.3 (Phase 4B): R4-SEC-1 101 taint, packed Decoder_HTTP2 (75 slots / 1,280 B), O(1) weighCache & counters, FLAG_WATCH_DIRTY coalescing, stage() hold() skip, private const folding, Encoder_ bound statics, inline Request::$queries & PATCH BC
+      '1.154-http2_hot_path_phase4b',
    ]
 );
