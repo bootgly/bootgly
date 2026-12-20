@@ -72,6 +72,9 @@ final class Encoder_HTTP2
    private static string $cachedHeader = '';
    private static null|int $cachedSize = null;
    private static string $cachedBlock = '';
+   private static string $cachedHeaders = '';
+   private static string $cachedData = '';
+   private static string $cachedEndHeaders = '';
    private static int $cachedSecond = 0;
    /** @var array<string,string> */
    private static array $cachedBlocks = [];
@@ -192,6 +195,7 @@ final class Encoder_HTTP2
          && self::$cachedSize === $size
       ) {
          $block = self::$cachedBlock;
+         $blockCached = true;
       }
       else if ($cacheable === true) {
          $now = time();
@@ -215,9 +219,14 @@ final class Encoder_HTTP2
          self::$cachedHeader = $Header->raw;
          self::$cachedSize = $size;
          self::$cachedBlock = $block;
+         self::$cachedHeaders = '';
+         self::$cachedData = '';
+         self::$cachedEndHeaders = '';
+         $blockCached = true;
       }
       else {
          $block = self::compress($code, $Header->raw, $size);
+         $blockCached = false;
       }
 
       // @ HEADERS (+CONTINUATION when the block exceeds the peer frame size)
@@ -277,7 +286,7 @@ final class Encoder_HTTP2
                pack('N', Errors::EnhanceYourCalm->value)
             );
 
-            $raw = "{$outbox}{$frames}";
+            $raw = $outbox === '' ? $frames : "{$outbox}{$frames}";
             $length = strlen($raw);
             return $raw;
          }
@@ -307,31 +316,56 @@ final class Encoder_HTTP2
             $H2->window -= $bytes;
             $Stream->window -= $bytes;
             $sentBytes = $bytes;
-            if ($singleHeader) {
-               $headersHeader = pack('NCN', ($blockLen << 8) | HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $streamId);
-               $frames = "{$headersHeader}{$block}";
+            if ($singleHeader && $bytes <= $limit) {
+               if ($blockCached && $bytes === $size) {
+                  $headersPrefix = self::$cachedHeaders;
+                  if ($headersPrefix === '') {
+                     $headersPrefix = pack('NC', ($blockLen << 8) | HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS);
+                     self::$cachedHeaders = $headersPrefix;
+                     self::$cachedData = pack('NC', ($bytes << 8) | HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM);
+                  }
+                  $dataPrefix = self::$cachedData;
+                  $id = pack('N', $streamId);
+                  $frames = $outbox === ''
+                     ? "{$headersPrefix}{$id}{$block}{$dataPrefix}{$id}{$body}"
+                     : "{$outbox}{$headersPrefix}{$id}{$block}{$dataPrefix}{$id}{$body}";
+               }
+               else {
+                  $headersHeader = pack('NCN', ($blockLen << 8) | HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $streamId);
+                  $dataHeader = pack('NCN', ($bytes << 8) | HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $streamId);
+                  $frames = $outbox === ''
+                     ? "{$headersHeader}{$block}{$dataHeader}{$body}"
+                     : "{$outbox}{$headersHeader}{$block}{$dataHeader}{$body}";
+               }
+               $outbox = '';
             }
             else {
-               $frames = self::pack($stream, $block, $limit, 0);
-            }
+               if ($singleHeader) {
+                  $headersHeader = pack('NCN', ($blockLen << 8) | HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $streamId);
+                  $frames = "{$headersHeader}{$block}";
+               }
+               else {
+                  $frames = self::pack($stream, $block, $limit, 0);
+               }
 
-            if ($bytes <= $limit) {
-               $dataHeader = pack('NCN', ($bytes << 8) | HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $streamId);
-               $frames = "{$frames}{$dataHeader}{$body}";
-            }
-            else {
-               for ($offset = 0; $offset < $bytes; $offset += $limit) {
-                  $chunkLen = $bytes - $offset;
-                  $flags = 0;
-                  if ($chunkLen > $limit) {
-                     $chunkLen = $limit;
+               if ($bytes <= $limit) {
+                  $dataHeader = pack('NCN', ($bytes << 8) | HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $streamId);
+                  $frames = "{$frames}{$dataHeader}{$body}";
+               }
+               else {
+                  for ($offset = 0; $offset < $bytes; $offset += $limit) {
+                     $chunkLen = $bytes - $offset;
+                     $flags = 0;
+                     if ($chunkLen > $limit) {
+                        $chunkLen = $limit;
+                     }
+                     else {
+                        $flags = HTTP2::FLAG_END_STREAM;
+                     }
+                     $dataHeader = pack('NCN', ($chunkLen << 8) | HTTP2::FRAME_DATA, $flags, $streamId);
+                     $chunk = substr($body, $offset, $chunkLen);
+                     $frames = "{$frames}{$dataHeader}{$chunk}";
                   }
-                  else {
-                     $flags = HTTP2::FLAG_END_STREAM;
-                  }
-                  $dataHeader = pack('NCN', ($chunkLen << 8) | HTTP2::FRAME_DATA, $flags, $streamId);
-                  $chunk = substr($body, $offset, $chunkLen);
-                  $frames = "{$frames}{$dataHeader}{$chunk}";
                }
             }
          }
@@ -371,7 +405,7 @@ final class Encoder_HTTP2
                   return '';
                }
 
-               $raw = "{$outbox}{$frames}";
+               $raw = $outbox === '' ? $frames : "{$outbox}{$frames}";
                $length = strlen($raw);
                return $raw;
             }
@@ -401,20 +435,41 @@ final class Encoder_HTTP2
                   return '';
                }
 
-               $raw = "{$outbox}{$frames}";
+               $raw = $outbox === '' ? $frames : "{$outbox}{$frames}";
                $length = strlen($raw);
                return $raw;
             }
          }
       }
       else if ($singleHeader) {
-         $headersHeader = pack(
-            'NCN',
-            ($blockLen << 8) | HTTP2::FRAME_HEADERS,
-            HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM,
-            $streamId
-         );
-         $frames = "{$headersHeader}{$block}";
+         if ($blockCached) {
+            $headersPrefix = self::$cachedEndHeaders;
+            if ($headersPrefix === '') {
+               $headersPrefix = pack(
+                  'NC',
+                  ($blockLen << 8) | HTTP2::FRAME_HEADERS,
+                  HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM
+               );
+               self::$cachedEndHeaders = $headersPrefix;
+            }
+            $id = pack('N', $streamId);
+            $frames = $outbox === ''
+               ? "{$headersPrefix}{$id}{$block}"
+               : "{$outbox}{$headersPrefix}{$id}{$block}";
+            $outbox = '';
+         }
+         else {
+            $headersHeader = pack(
+               'NCN',
+               ($blockLen << 8) | HTTP2::FRAME_HEADERS,
+               HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM,
+               $streamId
+            );
+            $frames = $outbox === ''
+               ? "{$headersHeader}{$block}"
+               : "{$outbox}{$headersHeader}{$block}";
+            $outbox = '';
+         }
       }
       else {
          $frames = self::pack($stream, $block, $limit, HTTP2::FLAG_END_STREAM);

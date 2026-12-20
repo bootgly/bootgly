@@ -1746,10 +1746,11 @@ class Request
          ? $Package
          : $Package->Connection;
       // # Request
+      $IP = $Connection->ip;
       // address (application-facing; TrustedProxy may overwrite it)
-      $this->address = $Connection->ip;
+      $this->address = $IP;
       // peer (immutable TCP transport IP; never proxy-mutated)
-      $this->peer = $Connection->ip;
+      $this->peer = $IP;
       // port
       $this->port = $Connection->port;
       // scheme (transport truth, like HTTP/1.1)
@@ -1757,15 +1758,25 @@ class Request
       // @@
       $this->method = $method;
       $this->URI = $URI;
-      $this->_URL = null;
-      $this->_URN = null;
-      $this->_query = null;
-      $this->_queries = null;
+      if ($this->_URL !== null) {
+         $this->_URL = null;
+      }
+      if ($this->_URN !== null) {
+         $this->_URN = null;
+      }
+      if ($this->_query !== null) {
+         $this->_query = null;
+      }
+      if ($this->_queries !== null) {
+         $this->_queries = null;
+      }
       $this->protocol = 'HTTP/2';
       $this->stream = $stream;
 
       // @ Framing is stream-scoped in HTTP/2 — no connection-close decision here
-      $this->closeConnection = false;
+      if ($this->closeConnection !== false) {
+         $this->closeConnection = false;
+      }
 
       // # Request Header
       // ! No raw block: HPACK carries none, so `Header->raw` keeps its `''`
@@ -1775,11 +1786,31 @@ class Request
       $this->Header->adopt($fields);
 
       // # Request Body
-      $length = strlen($body);
-      $this->Body->raw = $body;
-      $this->Body->length = $length;
-      $this->Body->downloaded = $length;
-      $this->Body->position = 0;
+      $Body = $this->Body;
+      if ($Body->input !== null) {
+         $Body->input = null;
+      }
+      if ($Body->waiting !== false) {
+         $Body->waiting = false;
+      }
+      if ($Body->streaming !== false) {
+         $Body->streaming = false;
+      }
+      if ($body === '') {
+         if ($Body->raw !== '') {
+            $Body->raw = '';
+         }
+         $Body->length = 0;
+         $Body->downloaded = 0;
+         $Body->position = 0;
+      }
+      else {
+         $length = strlen($body);
+         $Body->raw = $body;
+         $Body->length = $length;
+         $Body->downloaded = $length;
+         $Body->position = 0;
+      }
    }
 
    /**

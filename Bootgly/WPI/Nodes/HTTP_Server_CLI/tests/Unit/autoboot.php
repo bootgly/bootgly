@@ -309,5 +309,7 @@ return new Suite(
       '1.151-multi_project_uploads_and_demotable',
       // # 1.5.2 (Phase 2A): 1-slot worker-pooled HTTP/1.1 Request isolation, exclusions, h2c recycle & PATCH BC
       '1.152-pooled_http1_request',
+      // # 1.5.3 (Phase 4A): HTTP/2 hot-path optimizations (HPACK expand/classify, deadline watch/expire/Timer, Encoder_HTTP2 prefix cache, Ownership fast path, Request/Header adopt, PATCH BC)
+      '1.153-http2_hot_path_and_deadlines',
    ]
 );

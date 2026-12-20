@@ -34,7 +34,6 @@ use function ord;
 use function pack;
 use function strlen;
 use function strncmp;
-use function strpbrk;
 use function strspn;
 use function substr;
 use function time;
@@ -268,6 +267,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    //   handshake / idle zero-stream deadline when no shorter Stream exists).
    protected int $timer;
    protected int $timerDeadline;
+   /** @var null|Closure(): void Reused timer callback (cleared on disarm/disconnect/fail to break $this cycle). */
+   private null|Closure $Timer;
    // # Handshake & zero-stream idle hardening (H-HSC-18 / H-HSC-20 / H-HSC-24, private — zero BC surface)
    private int $handshakeDeadline;
    private int $idleDeadline;
@@ -330,6 +331,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    private static null|Closure $SyncRead = null;
    /** @var null|Closure(Connection): int */
    private static null|Closure $ReadActivity = null;
+   /** @var null|Closure(HPACK, string, int): (null|array<int, array{0: string, 1: string, 2: int}>) */
+   private static null|Closure $Expand = null;
+   /** @var null|Closure(string, string): int */
+   private static null|Closure $Classify = null;
 
 
    public function __construct ()
@@ -375,6 +380,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $this->HPACKCapacity = self::estimate($Local->table);
       $this->timer = 0;
       $this->timerDeadline = 0;
+      $this->Timer = null;
       $this->handshakeDeadline = 0;
       $this->idleDeadline = 0;
       $this->streamAtSec = 0;
@@ -452,11 +458,35 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       // @ Activity-driven fallback for both absolute request deadlines and
       //   output stalls. Incomplete requests also own a monotonic reactor
       //   timer, so expiry does not depend on another peer frame arriving.
-      //   Skipped in O(1) when settled with no idle deadline and no open streams.
+      //   Skipped in O(1) when settled with no idle deadline and no open streams,
+      //   and on pipelined re-entry (`$pipelineDepth > 0`) while no deadline can fire.
       if (
-         $this->settled === false
-         || $this->idleDeadline > 0
-         || $this->opened > 0
+         (
+            $this->settled === false
+            || $this->idleDeadline > 0
+            || $this->opened > 0
+         )
+         && (
+            self::$pipelineDepth === 0
+            || $this->settled === false
+            || (
+               $this->idleDeadline > 0
+               && (
+                  $this->timer === 0
+                  || $this->timerDeadline === 0
+                  || (int) hrtime(true) >= $this->idleDeadline
+               )
+            )
+            || $this->outputDeadlines !== []
+            || (
+               $this->incompleteCount > 0
+               && (
+                  $this->timer === 0
+                  || $this->timerDeadline === 0
+                  || (int) hrtime(true) >= $this->timerDeadline
+               )
+            )
+         )
       ) {
          if ($this->expire()) {
             if (
@@ -678,10 +708,14 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                         $this->incompleteSince = $now;
                         $Connection->used = $now;
                         if ($this->stalledSince === 0) {
+                           $wasIdle = $this->idleDeadline;
                            $this->idleDeadline = 0;
                            $this->guardDeferred = false;
                            if ($this->dispatched) {
                               $this->uploadProgressed = true;
+                           }
+                           if ($wasIdle > 0 && $this->timer > 0 && $this->timerDeadline === $wasIdle) {
+                              $this->watch();
                            }
                         }
                         if ($this->reclaimable && $this->reclaimIdle === false) {
@@ -718,10 +752,21 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                }
 
                // @ END_STREAM — the request is complete
+               $endedDeadline = $Stream->deadline;
                $Stream->ended = true;
                $this->incompleteCount--;
                $Stream->deadline = 0;
-               $this->watch();
+               if (
+                  $endedDeadline > 0
+                  && (
+                     $this->timer === 0
+                     || $endedDeadline <= $this->timerDeadline
+                     || $this->idleDeadline > 0
+                     || ($this->incompleteCount === 0 && $this->outputDeadlines === [])
+                  )
+               ) {
+                  $this->watch();
+               }
                if ($this->dispatch($Package, $Stream)) {
                   $hasMore = $offset < $length;
                   $Package->consumed = $offset - $startOffset - $carried;
@@ -1462,6 +1507,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       }
       $this->timer = 0;
       $this->timerDeadline = 0;
+      $this->Timer = null;
       $this->handshakeDeadline = 0;
       $this->idleDeadline = 0;
       $this->connectedAt = 0;
@@ -1569,19 +1615,50 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       // @ HPACK decompression is connection state — reserve its conservative
       //   lifetime capacity before any mutation. Decode still precedes HTTP
       //   semantics, even for a doomed stream, to stay synchronized.
-      if ($this->permit($this->HPACKBuffers, $this->HPACKCapacity) === false) {
+      $HPACKBuffers = $this->HPACKBuffers;
+      $capacity = $this->HPACKCapacity;
+      if (
+         (static::class === self::class && $HPACKBuffers->retained === $capacity
+            ? $HPACKBuffers->reserve($capacity)
+            : $this->permit($HPACKBuffers, $capacity)) === false
+      ) {
          return $this->fail(
             $Package,
             Errors::EnhanceYourCalm,
             'HPACK table budget exceeded'
          );
       }
-      $fields = $this->HPACK->decode($block, static::$list);
+      $HPACK = $this->HPACK;
+      if ($HPACK::class === HPACK::class) {
+         $Expand = self::$Expand ??= Closure::bind(
+            static fn (): Closure => HPACK::expand(...),
+            null,
+            HPACK::class
+         )();
+         $fields = $Expand($HPACK, $block, static::$list);
+      }
+      else {
+         $rawFields = $HPACK->decode($block, static::$list);
+         if ($rawFields === null) {
+            $fields = null;
+         }
+         else {
+            $Classify = self::$Classify ??= Closure::bind(
+               static fn (): Closure => HPACK::classify(...),
+               null,
+               HPACK::class
+            )();
+            $fields = [];
+            foreach ($rawFields as [$name, $value]) {
+               $fields[] = [$name, $value, $Classify($name, $value)];
+            }
+         }
+      }
       if ($fields === null) {
          return $this->fail($Package, Errors::Compression, 'header block decode failed');
       }
       // ! The list's octets, summed by the decode itself (for `price()`)
-      $list = $this->HPACK->total;
+      $list = $HPACK->total;
 
       // ? Self-dependent priority on the HEADERS is a stream error (§5.3.1)
       if ($this->circular) {
@@ -1599,7 +1676,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       // ?: Trailers — validated (no pseudo-headers) and discarded
       if ($this->trailing) {
          $this->trailing = false;
-         foreach ($fields as [$name, $value]) {
+         foreach ($fields as [$name]) {
             if ($name === '' || $name[0] === ':') {
                $this->reset($stream, Errors::Protocol);
                return null;
@@ -1607,10 +1684,21 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          }
 
          $Stream = $this->Streams[$stream];
+         $endedDeadline = $Stream->deadline;
          $Stream->ended = true;
          $this->incompleteCount--;
          $Stream->deadline = 0;
-         $this->watch();
+         if (
+            $endedDeadline > 0
+            && (
+               $this->timer === 0
+               || $endedDeadline <= $this->timerDeadline
+               || $this->idleDeadline > 0
+               || ($this->incompleteCount === 0 && $this->outputDeadlines === [])
+            )
+         ) {
+            $this->watch();
+         }
          if ($this->dispatch($Package, $Stream)) {
             return States::Complete;
          }
@@ -1646,7 +1734,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $this->peak = $stream;
       $this->last = $stream;
 
-      // @ Pseudo-header and field validation (RFC 9113 §8.3 / §8.2)
+      // @ Pseudo-header and field validation (RFC 9113 §8.3 / §8.2) — integer
+      //   dispatch on pre-classified HPACK tuples (0 invalid, 1 regular,
+      //   2 content-length, 3 :method, 4 :scheme, 5 :path, 6 :authority)
       $method = null;
       $scheme = null;
       $target = null;
@@ -1655,88 +1745,64 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $map = [];
       $size = null;
 
-      foreach ($fields as [$name, $value]) {
-         if ($name === '') {
-            return $this->reset($stream, Errors::Protocol);
-         }
-
-         // # Pseudo-headers: known set, no duplicates, none after regular fields
-         if ($name[0] === ':') {
-            if (strpbrk($value, self::PSEUDO_VALUE_CTLS) !== false) {
-               return $this->reset($stream, Errors::Protocol);
+      foreach ($fields as [$name, $value, $class]) {
+         if ($class === 1) {
+            $regular = true;
+            if (isSet($map[$name])) {
+               if (is_array($map[$name]) === false) {
+                  $map[$name] = [$map[$name]];
+               }
+               $map[$name][] = $value;
             }
-            if ($regular) {
-               return $this->reset($stream, Errors::Protocol);
-            }
-            switch ($name) {
-               case ':method':
-                  if ($method !== null) {
-                     return $this->reset($stream, Errors::Protocol);
-                  }
-                  $method = $value;
-                  break;
-               case ':scheme':
-                  if ($scheme !== null) {
-                     return $this->reset($stream, Errors::Protocol);
-                  }
-                  $scheme = $value;
-                  break;
-               case ':path':
-                  if ($target !== null) {
-                     return $this->reset($stream, Errors::Protocol);
-                  }
-                  $target = $value;
-                  break;
-               case ':authority':
-                  if ($authority !== null) {
-                     return $this->reset($stream, Errors::Protocol);
-                  }
-                  $authority = $value;
-                  break;
-               default:
-                  return $this->reset($stream, Errors::Protocol);
+            else {
+               $map[$name] = $value;
             }
             continue;
          }
 
-         $regular = true;
+         if ($class >= 3) {
+            if ($regular) {
+               return $this->reset($stream, Errors::Protocol);
+            }
+            if ($class === 3) {
+               if ($method !== null) {
+                  return $this->reset($stream, Errors::Protocol);
+               }
+               $method = $value;
+            }
+            else if ($class === 4) {
+               if ($scheme !== null) {
+                  return $this->reset($stream, Errors::Protocol);
+               }
+               $scheme = $value;
+            }
+            else if ($class === 5) {
+               if ($target !== null) {
+                  return $this->reset($stream, Errors::Protocol);
+               }
+               $target = $value;
+            }
+            else {
+               if ($authority !== null) {
+                  return $this->reset($stream, Errors::Protocol);
+               }
+               $authority = $value;
+            }
+            continue;
+         }
 
-         // ? Field names must be lowercase HTTP tokens (RFC 9113 §8.2.1)
-         if (strspn($name, self::FIELD_NAME) !== strlen($name)) {
-            return $this->reset($stream, Errors::Protocol);
-         }
-         // ? Decoded values must not carry invalid CTLs into the field map
-         //   (nor into the field lines `$Request->raw` builds from it)
-         if (strpbrk($value, self::FIELD_VALUE_CTLS) !== false) {
-            return $this->reset($stream, Errors::Protocol);
-         }
-         // ? Connection-specific fields are forbidden (RFC 9113 §8.2.2)
-         if (isSet(self::FORBIDDEN[$name])) {
-            return $this->reset($stream, Errors::Protocol);
-         }
-         // ? `te` admits only "trailers" (RFC 9113 §8.2.2)
-         if ($name === 'te' && $value !== 'trailers') {
-            return $this->reset($stream, Errors::Protocol);
-         }
-
-         if ($name === 'content-length') {
+         if ($class === 2) {
+            $regular = true;
             // ? Single, digit-only declaration
             if ($size !== null || ctype_digit($value) === false) {
                return $this->reset($stream, Errors::Protocol);
             }
             $size = (int) $value;
+            $map[$name] = $value;
+            continue;
          }
 
-         // @ Accumulate (duplicates become arrays — Header::get() joins them)
-         if (isSet($map[$name])) {
-            if (is_array($map[$name]) === false) {
-               $map[$name] = [$map[$name]];
-            }
-            $map[$name][] = $value;
-         }
-         else {
-            $map[$name] = $value;
-         }
+         return $this->reset($stream, Errors::Protocol);
       }
 
       // ? Mandatory pseudo-headers (RFC 9113 §8.3.1)
@@ -1765,25 +1831,24 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       //   supported methods reach routing/middleware. Everything else is
       //   answered at the stream boundary so HTTP/2 cannot bypass HTTP/1.1
       //   method gates (TRACE, extension verbs, etc.).
-      switch ($method) {
-         case 'GET':
-         case 'HEAD':
-         case 'POST':
-         case 'PUT':
-         case 'PATCH':
-         case 'DELETE':
-         case 'OPTIONS':
-            break;
-         case 'TRACE':
-         case 'CONNECT':
+      if (
+         $method !== 'GET'
+         && $method !== 'POST'
+         && $method !== 'HEAD'
+         && $method !== 'PUT'
+         && $method !== 'PATCH'
+         && $method !== 'DELETE'
+         && $method !== 'OPTIONS'
+      ) {
+         if ($method === 'TRACE' || $method === 'CONNECT') {
             return $this->refuse($stream, 501);
-         default:
-            // ? RFC 9110 §9.1 / RFC 9113 §8.3.1: malformed method tokens are a
-            //   stream protocol error; unrecognized valid tokens get 501.
-            if (strspn($method, RequestFrame::TCHAR) !== strlen($method)) {
-               return $this->reset($stream, Errors::Protocol);
-            }
-            return $this->refuse($stream, 501);
+         }
+         // ? RFC 9110 §9.1 / RFC 9113 §8.3.1: malformed method tokens are a
+         //   stream protocol error; unrecognized valid tokens get 501.
+         if (strspn($method, RequestFrame::TCHAR) !== strlen($method)) {
+            return $this->reset($stream, Errors::Protocol);
+         }
+         return $this->refuse($stream, 501);
       }
 
       // @ `:authority` is authoritative for the host (RFC 9113 §8.3.1)
@@ -1865,18 +1930,26 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $Stream->scheme = $scheme;
       $Stream->authority = $authority;
       $Stream->fields = $map;
-      $Stream->length = $size;
+      if ($size !== null) {
+         $Stream->length = $size;
+      }
       $this->Streams[$stream] = $Stream;
       $this->opened++;
-      if ($this->ending === false) {
-         $this->incompleteCount++;
-      }
       // @ Incomplete request stream (`ending === false`): stage outside `resolve()`
       //   so the bodyless GET/HEAD hot path keeps a compact bytecode footprint.
       if ($this->ending === false) {
+         $this->incompleteCount++;
          $this->stage($Package, $hadIncomplete);
       }
-      if ($deadline > 0) {
+      if (
+         $deadline > 0
+         && (
+            $hadIncomplete === false
+            || $this->timer === 0
+            || $this->timerDeadline === 0
+            || $deadline < $this->timerDeadline
+         )
+      ) {
          $this->watch();
       }
 
@@ -2011,14 +2084,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
 
       // @ Build the per-stream Request (h2 never pools Requests)
       $Request = new Request;
-      $Request->adopt(
-         Package: $Package,
-         method: $Stream->method,
-         URI: $Stream->target,
-         fields: $fields,
-         body: $Stream->body,
-         stream: $Stream->id
-      );
+      $Request->adopt($Package, $Stream->method, $Stream->target, $fields, $Stream->body, $Stream->id);
       // ? A JSON body that could not be decoded within the bodies share of
       //   the worker budget is refused before any handler decodes it — a
       //   stream without a body has nothing to price (`check()` passes an
@@ -3127,64 +3193,74 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $this->timer = 0;
       $this->timerDeadline = 0;
       if ($deadline === 0) {
+         $this->Timer = null;
          return;
       }
 
-      $this->timer = TCP_Server_CLI::$Event->defer(
-         $deadline,
-         function (): void {
-            $this->timer = 0;
-            $this->timerDeadline = 0;
-            $Package = $this->Package;
-            if ($Package === null || $Package->rejected || $Package->lingering > 0) {
-               return;
-            }
-            if (self::$bound === false) {
-               self::bind();
-            }
-            $Connection = (self::$rebound === false && $Package instanceof Connection)
-               ? $Package
-               : $Package->Connection;
-            if (
-               $Connection->status > Connections::STATUS_ESTABLISHED
-               || is_resource($Connection->Socket) === false
-            ) {
-               return;
-            }
-
-            $this->expire();
-            $Package = $this->Package;
-            if (
-               $Package === null // @phpstan-ignore identical.alwaysFalse (expire() → Stream::close() → disconnect() may null $this->Package)
-               || $Package->rejected
-               || ((self::$rebound === false && $Package instanceof Connection)
-                  ? $Package
-                  : $Package->Connection)->status > Connections::STATUS_ESTABLISHED
-               || $Package->lingering > 0
-            ) {
-               return;
-            }
-            if (
-               $this->settled
-               && $this->lapse()
-               && (
-                  $this->outbox !== ''
-                  || $this->controlWrote
-                  || $this->stalledSince > 0
-                  || $this->incompleteSince > 0
-               )
-            ) {
-               if ($this->guard($Package) !== null) {
-                  return;
-               }
-            }
-            if ($this->flush($Package) === false || self::check($Package) === false) {
-               return;
-            }
-            $this->watch();
-         }
-      );
+      $this->Timer ??= $this->tick(...);
+      $this->timer = TCP_Server_CLI::$Event->defer($deadline, $this->Timer);
       $this->timerDeadline = $deadline;
+   }
+
+   /**
+    * Handle a fired monotonic deadline timer (handshake, idle, request, or output stall).
+    */
+   private function tick (): void
+   {
+      $this->timer = 0;
+      $this->timerDeadline = 0;
+      $Package = $this->Package;
+      if ($Package === null || $Package->rejected || $Package->lingering > 0) {
+         $this->Timer = null;
+         return;
+      }
+      if (self::$bound === false) {
+         self::bind();
+      }
+      $Connection = (self::$rebound === false && $Package instanceof Connection)
+         ? $Package
+         : $Package->Connection;
+      if (
+         $Connection->status > Connections::STATUS_ESTABLISHED
+         || is_resource($Connection->Socket) === false
+      ) {
+         $this->Timer = null;
+         return;
+      }
+
+      $this->expire();
+      $Package = $this->Package;
+      if (
+         $Package === null // @phpstan-ignore identical.alwaysFalse (expire() → Stream::close() → disconnect() may null $this->Package)
+         || $Package->rejected
+         || ((self::$rebound === false && $Package instanceof Connection)
+            ? $Package
+            : $Package->Connection)->status > Connections::STATUS_ESTABLISHED
+         || $Package->lingering > 0
+      ) {
+         $this->Timer = null;
+         return;
+      }
+      if (
+         $this->settled
+         && $this->lapse()
+         && (
+            $this->outbox !== ''
+            || $this->controlWrote
+            || $this->stalledSince > 0
+            || $this->incompleteSince > 0
+         )
+      ) {
+         if ($this->guard($Package) !== null) {
+            $this->Timer = null;
+            return;
+         }
+      }
+      if ($this->flush($Package) === false || self::check($Package) === false) {
+         $this->Timer = null;
+         return;
+      }
+      $this->watch();
    }
 
    /**
@@ -3259,14 +3335,15 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    /** Admit one absolute owner reservation under connection + worker caps. */
    public function permit (Buffers $Buffers, int $bytes): bool
    {
-      $wanted = max(0, $bytes);
+      $wanted = $bytes > 0 ? $bytes : 0;
       $growth = $wanted - $Buffers->retained;
       if ($growth <= 0) {
          return $Buffers->reserve($wanted);
       }
 
       $retained = $this->weigh();
-      $limit = max(0, TCP_Server_CLI::$maxPendingBytes);
+      $limit = TCP_Server_CLI::$maxPendingBytes;
+      $limit = $limit > 0 ? $limit : 0;
       if ($retained > $limit || $growth > $limit - $retained) {
          return false;
       }
@@ -3357,6 +3434,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       }
       $this->timer = 0;
       $this->timerDeadline = 0;
+      $this->Timer = null;
       $this->handshakeDeadline = 0;
       $this->idleDeadline = 0;
       $this->connectedAt = 0;

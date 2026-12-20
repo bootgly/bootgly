@@ -15,6 +15,8 @@ use function chr;
 use function count;
 use function ord;
 use function strlen;
+use function strpbrk;
+use function strspn;
 use function substr;
 use function substr_compare;
 
@@ -188,6 +190,95 @@ class HPACK
       'www-authenticate' => 61
    ];
 
+   // @ Request-head classification codes for `expand()` / `Decoder_HTTP2`
+   private const int CLASS_INVALID = 0;
+   private const int CLASS_REGULAR = 1;
+   private const int CLASS_CONTENT_LENGTH = 2;
+   private const int CLASS_METHOD = 3;
+   private const int CLASS_SCHEME = 4;
+   private const int CLASS_PATH = 5;
+   private const int CLASS_AUTHORITY = 6;
+   // @ Lowercase HTTP token chars allowed in HTTP/2 regular field names (RFC 9113 §8.2.1)
+   private const string FIELD_NAME = "!#$%&'*+-.0123456789^_`abcdefghijklmnopqrstuvwxyz|~";
+   // @ RFC field values allow HTAB; every other C0 control and DEL is invalid
+   private const string FIELD_VALUE_CTLS = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0a\x0b\x0c\x0d\x0e\x0f"
+      . "\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f";
+   // @ Pseudo-header values are typed tokens/URI components; any CTL is invalid
+   private const string PSEUDO_VALUE_CTLS = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f"
+      . "\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f";
+   // @ Connection-specific fields forbidden in HTTP/2 requests (RFC 9113 §8.2.2)
+   private const array FORBIDDEN = [
+      'connection' => true,
+      'keep-alive' => true,
+      'proxy-connection' => true,
+      'transfer-encoding' => true,
+      'upgrade' => true
+   ];
+   // @ Pre-classified static table (RFC 7541 Appendix A), index 1..61 → [name, value, class]
+   private const array STATIC_ENTRIES = [
+      [':authority', '', self::CLASS_AUTHORITY],
+      [':method', 'GET', self::CLASS_METHOD],
+      [':method', 'POST', self::CLASS_METHOD],
+      [':path', '/', self::CLASS_PATH],
+      [':path', '/index.html', self::CLASS_PATH],
+      [':scheme', 'http', self::CLASS_SCHEME],
+      [':scheme', 'https', self::CLASS_SCHEME],
+      [':status', '200', self::CLASS_INVALID],
+      [':status', '204', self::CLASS_INVALID],
+      [':status', '206', self::CLASS_INVALID],
+      [':status', '304', self::CLASS_INVALID],
+      [':status', '400', self::CLASS_INVALID],
+      [':status', '404', self::CLASS_INVALID],
+      [':status', '500', self::CLASS_INVALID],
+      ['accept-charset', '', self::CLASS_REGULAR],
+      ['accept-encoding', 'gzip, deflate', self::CLASS_REGULAR],
+      ['accept-language', '', self::CLASS_REGULAR],
+      ['accept-ranges', '', self::CLASS_REGULAR],
+      ['accept', '', self::CLASS_REGULAR],
+      ['access-control-allow-origin', '', self::CLASS_REGULAR],
+      ['age', '', self::CLASS_REGULAR],
+      ['allow', '', self::CLASS_REGULAR],
+      ['authorization', '', self::CLASS_REGULAR],
+      ['cache-control', '', self::CLASS_REGULAR],
+      ['content-disposition', '', self::CLASS_REGULAR],
+      ['content-encoding', '', self::CLASS_REGULAR],
+      ['content-language', '', self::CLASS_REGULAR],
+      ['content-length', '', self::CLASS_CONTENT_LENGTH],
+      ['content-location', '', self::CLASS_REGULAR],
+      ['content-range', '', self::CLASS_REGULAR],
+      ['content-type', '', self::CLASS_REGULAR],
+      ['cookie', '', self::CLASS_REGULAR],
+      ['date', '', self::CLASS_REGULAR],
+      ['etag', '', self::CLASS_REGULAR],
+      ['expect', '', self::CLASS_REGULAR],
+      ['expires', '', self::CLASS_REGULAR],
+      ['from', '', self::CLASS_REGULAR],
+      ['host', '', self::CLASS_REGULAR],
+      ['if-match', '', self::CLASS_REGULAR],
+      ['if-modified-since', '', self::CLASS_REGULAR],
+      ['if-none-match', '', self::CLASS_REGULAR],
+      ['if-range', '', self::CLASS_REGULAR],
+      ['if-unmodified-since', '', self::CLASS_REGULAR],
+      ['last-modified', '', self::CLASS_REGULAR],
+      ['link', '', self::CLASS_REGULAR],
+      ['location', '', self::CLASS_REGULAR],
+      ['max-forwards', '', self::CLASS_REGULAR],
+      ['proxy-authenticate', '', self::CLASS_REGULAR],
+      ['proxy-authorization', '', self::CLASS_REGULAR],
+      ['range', '', self::CLASS_REGULAR],
+      ['referer', '', self::CLASS_REGULAR],
+      ['refresh', '', self::CLASS_REGULAR],
+      ['retry-after', '', self::CLASS_REGULAR],
+      ['server', '', self::CLASS_REGULAR],
+      ['set-cookie', '', self::CLASS_REGULAR],
+      ['strict-transport-security', '', self::CLASS_REGULAR],
+      ['transfer-encoding', '', self::CLASS_INVALID],
+      ['user-agent', '', self::CLASS_REGULAR],
+      ['vary', '', self::CLASS_REGULAR],
+      ['via', '', self::CLASS_REGULAR],
+      ['www-authenticate', '', self::CLASS_REGULAR]
+   ];
+
    // * Config
    // @ Hard ceiling for the dynamic table (the HEADER_TABLE_SIZE we advertise);
    //   a table-size update above it is a compression error (RFC 7541 §4.2).
@@ -200,6 +291,11 @@ class HPACK
    /** @var array<int, array{0: string, 1: string}> */
    #[Secret]
    protected array $dynamic;
+   // # Pre-classified dynamic table for `expand()` — mutually exclusive with
+   //   `$dynamic` (at most one is non-empty); absolute insertion id → [name, value, class].
+   /** @var array<int, array{0: string, 1: string, 2: int}> */
+   #[Secret]
+   private array $classified;
 
    // * Metadata
    /**
@@ -220,6 +316,10 @@ class HPACK
    protected string $coded;
    #[Secret]
    protected string $plain;
+   // # Pre-classified one-slot `:path` memo entry synchronized with `$coded`/`$plain`
+   /** @var array{0: string, 1: string, 2: int} */
+   #[Secret]
+   private array $pathEntry;
 
 
    public function __construct (int $limit = 4096)
@@ -229,6 +329,7 @@ class HPACK
 
       // * Data
       $this->dynamic = [];
+      $this->classified = [];
 
       // * Metadata
       $this->total = 0;
@@ -237,6 +338,7 @@ class HPACK
       $this->inserted = 0;
       $this->coded = '';
       $this->plain = '';
+      $this->pathEntry = [':path', '', self::CLASS_PATH];
    }
 
    /**
@@ -255,6 +357,14 @@ class HPACK
     */
    public function decode (string $block, int $max): null|array
    {
+      // ! Single-table invariant: migrate classified entries back to `$dynamic`
+      if ($this->classified !== []) {
+         foreach ($this->classified as $id => [$n, $v]) {
+            $this->dynamic[$id] = [$n, $v];
+         }
+         $this->classified = [];
+      }
+
       // !
       $table = self::TABLE;
       $fields = [];
@@ -370,6 +480,17 @@ class HPACK
    {
       $this->maximum = $maximum;
 
+      if ($this->classified !== []) {
+         $oldest = $this->inserted - count($this->classified) + 1;
+         while ($this->size > $maximum) {
+            [$name, $value] = $this->classified[$oldest];
+            $this->size -= strlen($name) + strlen($value) + 32;
+            unset($this->classified[$oldest]);
+            $oldest++;
+         }
+         return;
+      }
+
       // @ Evict oldest entries until the table fits
       $oldest = $this->inserted - count($this->dynamic) + 1;
       while ($this->size > $maximum) {
@@ -427,6 +548,13 @@ class HPACK
     */
    protected function insert (array $entry): void
    {
+      if ($this->classified !== []) {
+         foreach ($this->classified as $id => [$n, $v]) {
+            $this->dynamic[$id] = [$n, $v];
+         }
+         $this->classified = [];
+      }
+
       $size = strlen($entry[0]) + strlen($entry[1]) + 32;
 
       // ? An entry larger than the table maximum empties the table
@@ -452,7 +580,7 @@ class HPACK
    /**
     * Decode a prefixed integer (RFC 7541 §5.1), advancing `$offset`.
     *
-    * @return null|int `null` on truncation or overflow.
+    * @return null|int<0, max> `null` on truncation or overflow.
     */
    protected static function read (string $block, int $length, int &$offset, int $prefix): null|int
    {
@@ -481,6 +609,10 @@ class HPACK
          $shift += 7;
       }
       while (($byte & 0x80) !== 0);
+
+      if ($value < 0) {
+         return null;
+      }
 
       // :
       return $value;
@@ -535,6 +667,13 @@ class HPACK
       $offset = $start + $size;
       $this->coded = $coded;
       $this->plain = $plain;
+      $this->pathEntry = [
+         ':path',
+         $plain,
+         strpbrk($plain, self::PSEUDO_VALUE_CTLS) === false
+            ? self::CLASS_PATH
+            : self::CLASS_INVALID
+      ];
 
       // :
       return $plain;
@@ -607,5 +746,323 @@ class HPACK
 
       // :
       return $output;
+   }
+
+   /**
+    * Classify a decoded request header field into an integer dispatch code
+    * for `Decoder_HTTP2::resolve()` (RFC 9113 §8.2 / §8.3).
+    */
+   private static function classify (string $name, string $value): int
+   {
+      if ($name === '') {
+         return self::CLASS_INVALID;
+      }
+
+      if ($name[0] === ':') {
+         if (strpbrk($value, self::PSEUDO_VALUE_CTLS) !== false) {
+            return self::CLASS_INVALID;
+         }
+
+         return match ($name) {
+            ':method' => self::CLASS_METHOD,
+            ':scheme' => self::CLASS_SCHEME,
+            ':path' => self::CLASS_PATH,
+            ':authority' => self::CLASS_AUTHORITY,
+            default => self::CLASS_INVALID,
+         };
+      }
+
+      if (
+         strspn($name, self::FIELD_NAME) !== strlen($name)
+         || strpbrk($value, self::FIELD_VALUE_CTLS) !== false
+         || isSet(self::FORBIDDEN[$name])
+      ) {
+         return self::CLASS_INVALID;
+      }
+
+      if ($name === 'te') {
+         return $value === 'trailers' ? self::CLASS_REGULAR : self::CLASS_INVALID;
+      }
+
+      if ($name === 'content-length') {
+         return self::CLASS_CONTENT_LENGTH;
+      }
+
+      // :
+      return self::CLASS_REGULAR;
+   }
+
+   /**
+    * Insert a pre-classified `[name, value, class]` entry into the classified
+    * dynamic table (`$classified` only — `$dynamic` stays empty under the
+    * single-table invariant), evicting to fit (RFC 7541 §4.4).
+    *
+    * @param array{0: string, 1: string, 2: int} $entry
+    */
+   private function store (array $entry): void
+   {
+      $size = strlen($entry[0]) + strlen($entry[1]) + 32;
+
+      // ? An entry larger than the table maximum empties the table
+      if ($size > $this->maximum) {
+         $this->classified = [];
+         $this->size = 0;
+         return;
+      }
+
+      // @ Evict oldest entries until the new entry fits
+      $oldest = $this->inserted - count($this->classified) + 1;
+      while ($this->size + $size > $this->maximum) {
+         [$name, $value] = $this->classified[$oldest];
+         $this->size -= strlen($name) + strlen($value) + 32;
+         unset($this->classified[$oldest]);
+         $oldest++;
+      }
+
+      $this->classified[++$this->inserted] = $entry;
+      $this->size += $size;
+   }
+
+   /**
+    * Pre-classified counterpart of `recall()` for `expand()`: returns the
+    * `[name, value, class]` tuple directly from `$pathEntry` on memo hit
+    * with zero allocations and zero `strpbrk()` scans.
+    *
+    * @return null|array{0: string, 1: string, 2: int} `null` on truncation or invalid Huffman coding.
+    */
+   private function remember (string $block, int $length, int &$offset): null|array
+   {
+      // ? Truncated length octet
+      if ($offset >= $length) {
+         return null;
+      }
+
+      // ?: Raw, or a length past the 7-bit prefix: no memo
+      $first = ord($block[$offset]);
+      if ($first < 0x80 || $first === 0xff) {
+         $value = self::extract($block, $length, $offset);
+         if ($value === null) {
+            return null;
+         }
+
+         return [
+            ':path',
+            $value,
+            strpbrk($value, self::PSEUDO_VALUE_CTLS) === false
+               ? self::CLASS_PATH
+               : self::CLASS_INVALID
+         ];
+      }
+
+      // ? Truncated payload
+      $size = $first & 0x7f;
+      $start = $offset + 1;
+      if ($start + $size > $length) {
+         return null;
+      }
+
+      // ?: The memoized octets again
+      if ($size === strlen($this->coded) && substr_compare($block, $this->coded, $start, $size) === 0) {
+         $offset = $start + $size;
+         return $this->pathEntry;
+      }
+
+      // @ Decode, classify, and memoize
+      $coded = substr($block, $start, $size);
+      $plain = Huffman::decode($coded);
+      if ($plain === null) {
+         return null;
+      }
+      $offset = $start + $size;
+      $this->coded = $coded;
+      $this->plain = $plain;
+      $this->pathEntry = [
+         ':path',
+         $plain,
+         strpbrk($plain, self::PSEUDO_VALUE_CTLS) === false
+            ? self::CLASS_PATH
+            : self::CLASS_INVALID
+      ];
+
+      // :
+      return $this->pathEntry;
+   }
+
+   /**
+    * Decode a complete header block into ordered `[name, value, class]`
+    * tuples for `Decoder_HTTP2::resolve()` (exact RFC 7541 parity with
+    * `decode()`, pre-classifying static, dynamic, and `:path`-memoized fields
+    * once at decode/insert time).
+    *
+    * @param string $block Concatenated HEADERS(+CONTINUATION) fragments.
+    * @param int $max Decoded header-list octet cap (name + value + 32 each).
+    *
+    * @return null|array<int, array{0: string, 1: string, 2: int}> `null` on compression error.
+    */
+   private static function expand (self $HPACK, string $block, int $max): null|array // @phpstan-ignore method.unused (invoked via Closure::bind from Decoder_HTTP2)
+   {
+      // ! Single-table invariant: migrate any `$dynamic` entries into `$classified`
+      if ($HPACK->dynamic !== []) {
+         foreach ($HPACK->dynamic as $id => [$n, $v]) {
+            $HPACK->classified[$id] = [$n, $v, self::classify($n, $v)];
+         }
+         $HPACK->dynamic = [];
+      }
+
+      // !
+      $table = self::STATIC_ENTRIES;
+      $fields = [];
+      $offset = 0;
+      $length = strlen($block);
+      $total = 0;
+      $begun = false;
+
+      // @@
+      while ($offset < $length) {
+         $byte = ord($block[$offset]);
+
+         if ($byte >= 0x80) {
+            // # Indexed field (RFC 7541 §6.1)
+            $index = $byte & 0x7f;
+            if ($index === 0x7f) {
+               $index = self::read($block, $length, $offset, 7);
+               if ($index === null) {
+                  return null;
+               }
+            }
+            else if ($index === 0) {
+               return null;
+            }
+            else {
+               $offset++;
+            }
+
+            // @ Static 1..61, or dynamic 62.. (relative 1 = the newest insertion)
+            $entry = $index <= 61
+               ? $table[$index - 1]
+               : ($HPACK->classified[$HPACK->inserted - $index + 62] ?? null);
+            if ($entry === null) {
+               return null;
+            }
+         }
+         else if ($byte >= 0x40 || $byte < 0x20) {
+            // # Literal with incremental indexing (RFC 7541 §6.2.1, 6-bit name
+            //   index), without indexing or never indexed (§6.2.2/§6.2.3, 4-bit)
+            $indexing = $byte >= 0x40;
+            $mask = $indexing ? 0x3f : 0x0f;
+            $index = $indexing ? ($byte & 0x3f) : ($byte & 0x0f);
+            if ($index === $mask) {
+               $index = self::read($block, $length, $offset, $indexing ? 6 : 4);
+               if ($index === null) {
+                  return null;
+               }
+            }
+            else {
+               $offset++;
+            }
+
+            if ($index === 0) {
+               $name = self::extract($block, $length, $offset);
+               if ($name === null) {
+                  return null;
+               }
+               if ($byte < 0x10 && $name === ':path') {
+                  $entry = $HPACK->remember($block, $length, $offset);
+                  if ($entry === null) {
+                     return null;
+                  }
+               }
+               else {
+                  $value = self::extract($block, $length, $offset);
+                  if ($value === null) {
+                     return null;
+                  }
+                  $entry = [$name, $value, self::classify($name, $value)];
+               }
+            }
+            else if ($index <= 61) {
+               $static = $table[$index - 1];
+               $name = $static[0];
+               $nameClass = $static[2];
+               if ($byte < 0x10 && $nameClass === self::CLASS_PATH) {
+                  $entry = $HPACK->remember($block, $length, $offset);
+                  if ($entry === null) {
+                     return null;
+                  }
+               }
+               else {
+                  $value = self::extract($block, $length, $offset);
+                  if ($value === null) {
+                     return null;
+                  }
+                  if ($nameClass === self::CLASS_INVALID) {
+                     $class = self::CLASS_INVALID;
+                  }
+                  else if ($nameClass >= self::CLASS_METHOD) {
+                     $class = strpbrk($value, self::PSEUDO_VALUE_CTLS) === false
+                        ? $nameClass
+                        : self::CLASS_INVALID;
+                  }
+                  else {
+                     $class = strpbrk($value, self::FIELD_VALUE_CTLS) === false
+                        ? $nameClass
+                        : self::CLASS_INVALID;
+                  }
+                  $entry = [$name, $value, $class];
+               }
+            }
+            else {
+               $dyn = $HPACK->classified[$HPACK->inserted - $index + 62] ?? null;
+               if ($dyn === null) {
+                  return null;
+               }
+               $name = $dyn[0];
+               if ($byte < 0x10 && $name === ':path') {
+                  $entry = $HPACK->remember($block, $length, $offset);
+                  if ($entry === null) {
+                     return null;
+                  }
+               }
+               else {
+                  $value = self::extract($block, $length, $offset);
+                  if ($value === null) {
+                     return null;
+                  }
+                  $entry = [$name, $value, self::classify($name, $value)];
+               }
+            }
+
+            if ($indexing) {
+               $HPACK->store($entry);
+            }
+         }
+         else {
+            // # Dynamic table size update (RFC 7541 §6.3)
+            // ? Only allowed before the first field of a block (RFC 7541 §4.2)
+            if ($begun) {
+               return null;
+            }
+            $maximum = self::read($block, $length, $offset, 5);
+            if ($maximum === null || $maximum > $HPACK->limit) {
+               return null;
+            }
+            $HPACK->resize($maximum);
+            continue;
+         }
+
+         // ? Enforce the decoded header-list cap (SETTINGS_MAX_HEADER_LIST_SIZE)
+         $total += strlen($entry[0]) + strlen($entry[1]) + 32;
+         if ($total > $max) {
+            return null;
+         }
+
+         $begun = true;
+         $fields[] = $entry;
+      }
+
+      $HPACK->total = $total;
+
+      // :
+      return $fields;
    }
 }
