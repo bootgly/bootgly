@@ -214,7 +214,7 @@ return new Test(
       $Trait = new ReflectionMethod(Redactable::class, '__debugInfo');
       $expected = [
          'Decoder_HTTP2' => ['buffer', 'fragments'],
-         'HTTP2\HPACK' => ['coded', 'dynamic', 'plain'],
+         'HTTP2\HPACK' => ['classified', 'coded', 'dynamic', 'pathEntry', 'plain'],
       ];
       $deviations = [];
       foreach ($Holders as $holder => [$Holder]) {

@@ -121,7 +121,7 @@ final class Buffers
    {
       // * Config
       // ? Transport is the declared default: only another share is written
-      if ($Share !== Shares::Transport) {
+      if ($Share->value !== 0) {
          $this->Share = $Share;
       }
 
@@ -146,7 +146,7 @@ final class Buffers
       }
 
       // !
-      $wanted = max(0, $bytes);
+      $wanted = $bytes > 0 ? $bytes : 0;
       $growth = $wanted - $this->retained;
       if ($growth === 0) {
          return true;
@@ -156,7 +156,8 @@ final class Buffers
       // ? Growth must fit the budget and this owner's share of it.
       //   Subtraction avoids overflowing while testing the projected totals.
       if ($growth > 0) {
-         $limit = max(0, Server::$maxWorkerPendingBytes);
+         $limit = Server::$maxWorkerPendingBytes;
+         $limit = $limit > 0 ? $limit : 0;
          if ($growth > $limit - self::$total) {
             return false;
          }
@@ -174,8 +175,10 @@ final class Buffers
 
       // @
       $this->retained = $wanted;
-      self::$total = max(0, self::$total + $growth);
-      self::$held[$share] = max(0, self::$held[$share] + $growth);
+      $total = self::$total + $growth;
+      self::$total = $total > 0 ? $total : 0;
+      $held = self::$held[$share] + $growth;
+      self::$held[$share] = $held > 0 ? $held : 0;
       Server::$pendingBytes = self::$total;
 
       // :
@@ -358,7 +361,8 @@ final class Buffers
    /** Return this owner's complete reservation. Idempotent. */
    public function release (): void
    {
-      if ($this->retained === 0) {
+      $retained = $this->retained;
+      if ($retained === 0) {
          return;
       }
       // ? A token reserved before the last reset() holds nothing in this ledger
@@ -371,8 +375,10 @@ final class Buffers
 
       // @
       $share = $this->Share->value;
-      self::$total = max(0, self::$total - $this->retained);
-      self::$held[$share] = max(0, self::$held[$share] - $this->retained);
+      $total = self::$total - $retained;
+      self::$total = $total > 0 ? $total : 0;
+      $held = self::$held[$share] - $retained;
+      self::$held[$share] = $held > 0 ? $held : 0;
       $this->retained = 0;
       Server::$pendingBytes = self::$total;
    }

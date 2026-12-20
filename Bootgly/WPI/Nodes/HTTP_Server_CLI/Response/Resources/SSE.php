@@ -132,6 +132,8 @@ class SSE extends Resource implements Disconnecting
    private static null|Closure $ParkHTTP2 = null;
    /** @var null|Closure(Decoder_HTTP2, int): int */
    private static null|Closure $TakeHTTP2 = null;
+   /** @var null|Closure(Decoder_HTTP2, int): void */
+   private static null|Closure $DropHTTP2 = null;
    /** @var null|Closure(Decoder_HTTP2): bool */
    private static null|Closure $CurbHTTP2 = null;
    /** @var null|Closure(Decoder_HTTP2, string): void */
@@ -416,8 +418,10 @@ class SSE extends Resource implements Disconnecting
             //   so a synchronous `writing() -> drain() -> resume() -> guard()`
             //   never evaluates pre-`park()` state while `park() -> guard() ->
             //   fail()` still emits HEADERS atomically before `GOAWAY`.
+            $released = $Stream->Buffers->retained;
             unset($H2->Streams[$this->stream]);
             $H2->opened--;
+            self::drop($H2, $released);
             $Stream->close();
             if (self::check($Connection)) {
                $H2->outbox = "{$outbox}{$head}{$H2->outbox}";
@@ -819,9 +823,11 @@ class SSE extends Resource implements Disconnecting
             //   `writing() -> drain() -> resume() -> guard()` never evaluates
             //   pre-`park()` state while `park() -> guard() -> fail()` still
             //   emits the final SSE frame atomically before `GOAWAY`.
+            $released = $Stream->Buffers->retained;
             unset($H2->Streams[$this->stream]);
             $H2->opened--;
             $sent = self::take($H2, $this->stream);
+            self::drop($H2, $released);
             $Stream->close();
             if (self::check($Connection)) {
                $H2->outbox = "{$outbox}{$frames}{$H2->outbox}";
@@ -1032,9 +1038,11 @@ class SSE extends Resource implements Disconnecting
       //   can close the connection synchronously (decoder teardown clears the
       //   whole stream map and zeroes `opened`); releasing after would
       //   double-decrement the count. close() notifies this unit (Owner) once.
+      $released = $Stream->Buffers->retained;
       unset($H2->Streams[$this->stream]);
       $H2->opened--;
       self::take($H2, $this->stream);
+      self::drop($H2, $released);
       $Stream->close();
       self::park($H2, false, true);
       if (self::curb($H2) === false) {
@@ -1082,6 +1090,22 @@ class SSE extends Resource implements Disconnecting
       );
 
       return (self::$TakeHTTP2)($H2, $stream);
+   }
+
+   /**
+    * Drop one removed stream's retained bytes from `Decoder_HTTP2::$weighCache`
+    * ahead of `Stream::close()` so re-entrant teardown callbacks read exact totals.
+    */
+   private static function drop (Decoder_HTTP2 $H2, int $released): void
+   {
+      self::$DropHTTP2 ??= Closure::bind(
+         static function (Decoder_HTTP2 $H2, int $released): void {
+            $H2->drop($released);
+         },
+         null,
+         Decoder_HTTP2::class
+      );
+      (self::$DropHTTP2)($H2, $released);
    }
 
    /**

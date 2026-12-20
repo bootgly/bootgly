@@ -123,7 +123,9 @@ final class Stream implements Lifetime
 
       // * Metadata
       $this->id = $id;
-      $this->deadline = $deadline;
+      if ($deadline !== 0) {
+         $this->deadline = $deadline;
+      }
       $this->window = $window;
       $this->supply = $supply;
       // ! The share passed explicitly: the enum default would be evaluated
@@ -148,7 +150,9 @@ final class Stream implements Lifetime
       // ! Capture and clear the primary owner before invoking registry
       //   callbacks. Re-entrant close cannot consume or replace this owner.
       $Owner = $this->Owner;
-      $this->Owner = null;
+      if ($Owner !== null) {
+         $this->Owner = null;
+      }
 
       // @ Additional stream-scoped work observes closure before any primary
       //   owner callback can re-enter and attach more work.
@@ -162,37 +166,50 @@ final class Stream implements Lifetime
       $this->scheme = '';
       $this->authority = '';
       $this->fields = [];
-      $this->deadline = 0;
+      if ($this->deadline !== 0) {
+         $this->deadline = 0;
+      }
 
       // @ Body accounting is stream-owned and idempotent: every normal,
       //   reset, denial, GOAWAY, and transport teardown already converges
       //   here before removing the stream from its decoder.
-      $this->Bodies->release(strlen($this->body));
-      $this->body = '';
-
-      foreach ($this->chunks as $chunk) {
-         $Handler = $chunk['handler'] ?? null;
-         if (is_resource($Handler)) {
-            @fclose($Handler);
-         }
+      if ($this->body !== '') {
+         $this->Bodies->release(strlen($this->body));
+         $this->body = '';
       }
 
-      $this->chunks = [];
-      $this->chunk = 0;
-      $this->backlog = '';
+      if ($this->chunks !== []) {
+         foreach ($this->chunks as $chunk) {
+            $Handler = $chunk['handler'] ?? null;
+            if (is_resource($Handler)) {
+               @fclose($Handler);
+            }
+         }
+         $this->chunks = [];
+      }
+      if ($this->chunk !== 0) {
+         $this->chunk = 0;
+      }
+      if ($this->backlog !== '') {
+         $this->backlog = '';
+      }
       // @ One release returns head and tail together, after every owner of
       //   either is gone. `head` is zeroed first: a resize after close (an
       //   SSE write, a drain reconcile) measures 0 and can never re-charge
       //   the head of a closed stream.
-      $this->head = 0;
+      if ($this->head !== 0) {
+         $this->head = 0;
+      }
       $this->Buffers->release();
 
       // # Notify the owning unit exactly once (disconnect() is idempotent)
-      try {
-         $Owner?->disconnect();
-      }
-      catch (Throwable) {
-         // One owner cannot suppress the remaining stream teardown.
+      if ($Owner !== null) {
+         try {
+            $Owner->disconnect();
+         }
+         catch (Throwable) {
+            // One owner cannot suppress the remaining stream teardown.
+         }
       }
 
    }

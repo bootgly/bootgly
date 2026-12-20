@@ -241,7 +241,9 @@ class Header
       //   so the next access re-binds to the adopted fields — required for
       //   instances reused across requests (per-connection decode) and for
       //   any future adopt() caller (e.g. the HTTP/2 head adoption).
-      unset($this->Cookies);
+      if (isSet($this->Cookies)) {
+         unset($this->Cookies);
+      }
    }
 
       /**
