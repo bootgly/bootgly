@@ -35,6 +35,8 @@ use function gc_status;
 use function getenv;
 use function hrtime;
 use function implode;
+use function ini_restore;
+use function ini_set;
 use function intdiv;
 use function is_array;
 use function is_resource;
@@ -1579,95 +1581,107 @@ return new Test(
 
          // 3e: Worker-crash DoS containment via full Connection::reading()
          //     (2x & 3x pipelined 65-deep nested bracket queries: raw [], <= 256 B %5B%5D mix, and > 256 B %5B%5D)
-         $dosContainedOk = true;
-         $dosTargets = [
-            ['/?a' . str_repeat('[]', 65) . '=1', true],
-            ['/?a' . str_repeat('%5B%5D', 30) . str_repeat('[]', 35) . '=1', true],
-            ['/?a' . str_repeat('%5B%5D', 65) . '=1', false],
-         ];
-         foreach ($dosTargets as $dIdx => [$dosPath, $expectUriCache]) {
-            foreach ([2, 3] as $reps) {
-               [$ConnDos, $SockDos, $PeerDos, $H2Dos] = $newH2("10.44.3." . (30 + ($dIdx * 4) + $reps));
-               $hitsDos = 0;
-               SAPI::$Handler = static function (Request $Req, Response $Res) use (&$hitsDos): Response {
-                  $hitsDos++;
+         //     Force display_errors=0 because PHP suppresses parse_str()'s max_input_nesting_level warning when display_errors is on
+         $prevDisplayErrors = ini_set('display_errors', '0');
+         try {
+            $dosContainedOk = true;
+            $dosTargets = [
+               ['/?a' . str_repeat('[]', 65) . '=1', true],
+               ['/?a' . str_repeat('%5B%5D', 30) . str_repeat('[]', 35) . '=1', true],
+               ['/?a' . str_repeat('%5B%5D', 65) . '=1', false],
+            ];
+            foreach ($dosTargets as $dIdx => [$dosPath, $expectUriCache]) {
+               foreach ([2, 3] as $reps) {
+                  [$ConnDos, $SockDos, $PeerDos, $H2Dos] = $newH2("10.44.3." . (30 + ($dIdx * 4) + $reps));
+                  $hitsDos = 0;
+                  SAPI::$Handler = static function (Request $Req, Response $Res) use (&$hitsDos): Response {
+                     $hitsDos++;
 
-                  return $Res(code: 200, body: 'static-ok');
-               };
-               $pipeWire = '';
-               for ($r = 0; $r < $reps; $r++) {
-                  $pipeWire .= $headersFrame(1 + ($r * 2), 'GET', $dosPath, [], true);
-               }
-               fwrite($PeerDos, $pipeWire);
-               $threwDos = false;
-               try {
-                  $ConnDos->reading($SockDos);
-               }
-               catch (Throwable) {
-                  $threwDos = true;
-               }
-               [$framesDos, $exactDos] = $parseFrames($drain($PeerDos));
-               $status200s = 0;
-               $RespHpack = new HPACK(4096);
-               foreach ($framesDos as $fr) {
-                  if ($fr['type'] === HTTP2::FRAME_HEADERS) {
-                     $decH = $RespHpack->decode($fr['payload'], 16_384) ?? [];
-                     if (($decH[0] ?? null) === [':status', '200']) {
-                        $status200s++;
+                     return $Res(code: 200, body: 'static-ok');
+                  };
+                  $pipeWire = '';
+                  for ($r = 0; $r < $reps; $r++) {
+                     $pipeWire .= $headersFrame(1 + ($r * 2), 'GET', $dosPath, [], true);
+                  }
+                  fwrite($PeerDos, $pipeWire);
+                  $threwDos = false;
+                  try {
+                     $ConnDos->reading($SockDos);
+                  }
+                  catch (Throwable) {
+                     $threwDos = true;
+                  }
+                  [$framesDos, $exactDos] = $parseFrames($drain($PeerDos));
+                  $status200s = 0;
+                  $RespHpack = new HPACK(4096);
+                  foreach ($framesDos as $fr) {
+                     if ($fr['type'] === HTTP2::FRAME_HEADERS) {
+                        $decH = $RespHpack->decode($fr['payload'], 16_384) ?? [];
+                        if (($decH[0] ?? null) === [':status', '200']) {
+                           $status200s++;
+                        }
                      }
                   }
+                  $memoDos = $MemoProp->getValue($H2Dos);
+                  $uriCacheOk = $expectUriCache
+                     ? (is_array($memoDos) && is_array($memoDos[11]) && $memoDos[11][2] === null)
+                     : (is_array($memoDos) && $memoDos[11] === null);
+                  if (
+                     $threwDos
+                     || $ConnDos->rejected
+                     || $exactDos === false
+                     || $hitsDos !== $reps
+                     || $status200s !== $reps
+                     || $uriCacheOk === false
+                     || ((int) $CountersProp->getValue($H2Dos) & $FLAG_READ_MORE) !== 0
+                  ) {
+                     $dosContainedOk = false;
+                  }
+                  $H2Dos->disconnect();
                }
-               $memoDos = $MemoProp->getValue($H2Dos);
-               $uriCacheOk = $expectUriCache
-                  ? (is_array($memoDos) && is_array($memoDos[11]) && $memoDos[11][2] === null)
-                  : (is_array($memoDos) && $memoDos[11] === null);
-               if (
-                  $threwDos
-                  || $ConnDos->rejected
-                  || $exactDos === false
-                  || $hitsDos !== $reps
-                  || $status200s !== $reps
-                  || $uriCacheOk === false
-                  || ((int) $CountersProp->getValue($H2Dos) & $FLAG_READ_MORE) !== 0
-               ) {
-                  $dosContainedOk = false;
-               }
-               $H2Dos->disconnect();
             }
-         }
-         // A route that explicitly reads $Request->queries gets a contained HTTP 500 inside Encoder_
-         [$ConnDos500, $SockDos500, $PeerDos500, $H2Dos500] = $newH2('10.44.3.48');
-         SAPI::$Handler = static function (Request $Req, Response $Res): Response {
-            $q = $Req->queries;
+            // A route that explicitly reads $Request->queries gets a contained HTTP 500 inside Encoder_
+            [$ConnDos500, $SockDos500, $PeerDos500, $H2Dos500] = $newH2('10.44.3.48');
+            SAPI::$Handler = static function (Request $Req, Response $Res): Response {
+               $q = $Req->queries;
 
-            return $Res(code: 200, body: (string) count($q));
-         };
-         $pipe500 = $headersFrame(1, 'GET', $dosTargets[0][0], [], true)
-            . $headersFrame(3, 'GET', $dosTargets[0][0], [], true);
-         fwrite($PeerDos500, $pipe500);
-         $threw500 = false;
-         try {
-            $ConnDos500->reading($SockDos500);
-         }
-         catch (Throwable) {
-            $threw500 = true;
-         }
-         [$frames500, $exact500] = $parseFrames($drain($PeerDos500));
-         $status500s = 0;
-         $RespHpack500 = new HPACK(4096);
-         foreach ($frames500 as $fr) {
-            if ($fr['type'] === HTTP2::FRAME_HEADERS) {
-               $decH = $RespHpack500->decode($fr['payload'], 16_384) ?? [];
-               if (($decH[0] ?? null) === [':status', '500']) {
-                  $status500s++;
+               return $Res(code: 200, body: (string) count($q));
+            };
+            $pipe500 = $headersFrame(1, 'GET', $dosTargets[0][0], [], true)
+               . $headersFrame(3, 'GET', $dosTargets[0][0], [], true);
+            fwrite($PeerDos500, $pipe500);
+            $threw500 = false;
+            try {
+               $ConnDos500->reading($SockDos500);
+            }
+            catch (Throwable) {
+               $threw500 = true;
+            }
+            [$frames500, $exact500] = $parseFrames($drain($PeerDos500));
+            $status500s = 0;
+            $RespHpack500 = new HPACK(4096);
+            foreach ($frames500 as $fr) {
+               if ($fr['type'] === HTTP2::FRAME_HEADERS) {
+                  $decH = $RespHpack500->decode($fr['payload'], 16_384) ?? [];
+                  if (($decH[0] ?? null) === [':status', '500']) {
+                     $status500s++;
+                  }
                }
             }
+            if ($threw500 || $ConnDos500->rejected || $exact500 === false || $status500s !== 2) {
+               $dosContainedOk = false;
+            }
+            $H2Dos500->disconnect();
+            $secResults['dosContainment'] = $dosContainedOk;
          }
-         if ($threw500 || $ConnDos500->rejected || $exact500 === false || $status500s !== 2) {
-            $dosContainedOk = false;
+         finally {
+            if ($prevDisplayErrors !== false) {
+               ini_set('display_errors', $prevDisplayErrors);
+            }
+            else {
+               ini_restore('display_errors');
+            }
          }
-         $H2Dos500->disconnect();
-         $secResults['dosContainment'] = $dosContainedOk;
 
          // 3f: Wire-seeded worst-case idle heap budget (< 58,880 B):
          //     (a) 254 B adversarial 65-key + 36-nested query ($URICache[2] === null);
