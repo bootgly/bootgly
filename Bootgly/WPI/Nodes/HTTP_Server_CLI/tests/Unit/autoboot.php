@@ -313,7 +313,9 @@ return new Suite(
       '1.153-http2_hot_path_and_deadlines',
       // # 1.5.3 (Phase 4B): R4-SEC-1 101 taint, packed Decoder_HTTP2 (75 slots / 1,280 B), O(1) weighCache & counters, FLAG_WATCH_DIRTY coalescing, stage() hold() skip, private const folding, Encoder_ bound statics, inline Request::$queries & PATCH BC
       '1.154-http2_hot_path_phase4b',
-      // # 1.5.4 (Phase 4C): Zero-Stream Sync GET HTTP/2 fast path, transparent lazy materialization, fast-lane fallbacks, fail-closed budgets, sibling coexistence, lifecycle/security/subclass parity & 75-slot PATCH BC
+      // # 1.5.4 (Phase 4C): Zero-Stream Sync GET HTTP/2 fast path, transparent lazy materialization, fast-lane fallbacks, fail-closed budgets, sibling coexistence, lifecycle/security/subclass parity & 76-slot PATCH BC
       '1.155-http2_sync_get_fast_path',
+      // # 1.5.4 (Phase 4D): Per-connection 1-slot HPACK header-block memo, 2nd-sighting URI/query pre-fill, interleaved watch() coalescing, Phase 4C carry-overs & slot/GC bounds
+      '1.156-http2_hpack_memo_and_interleaved_watch',
    ]
 );

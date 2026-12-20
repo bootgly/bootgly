@@ -191,6 +191,7 @@ class HPACK
    ];
 
    // @ Request-head classification codes for `expand()` / `Decoder_HTTP2`
+   private const int CLASS_UNMEMOIZABLE = -1;
    private const int CLASS_INVALID = 0;
    private const int CLASS_REGULAR = 1;
    private const int CLASS_CONTENT_LENGTH = 2;
@@ -214,6 +215,49 @@ class HPACK
       'transfer-encoding' => true,
       'upgrade' => true
    ];
+   // @ Standard non-credential HTTP/2 regular request headers safe to memoize
+   //   (strict allowlist mirroring HTTP/1.1's `Decoder_::MEMOIZABLE` minus
+   //   HTTP/2-forbidden hop-by-hop fields; unknown/custom names, `referer`,
+   //   `authorization`, `cookie`, and `proxy-authorization` are excluded).
+   private const array MEMOIZABLE = [
+      'accept' => true,
+      'accept-charset' => true,
+      'accept-encoding' => true,
+      'accept-language' => true,
+      'cache-control' => true,
+      'content-type' => true,
+      'dnt' => true,
+      'expect' => true,
+      'from' => true,
+      'host' => true,
+      'if-match' => true,
+      'if-modified-since' => true,
+      'if-none-match' => true,
+      'if-range' => true,
+      'if-unmodified-since' => true,
+      'max-forwards' => true,
+      'origin' => true,
+      'pragma' => true,
+      'priority' => true,
+      'purpose' => true,
+      'range' => true,
+      'sec-ch-ua' => true,
+      'sec-ch-ua-mobile' => true,
+      'sec-ch-ua-platform' => true,
+      'sec-fetch-dest' => true,
+      'sec-fetch-mode' => true,
+      'sec-fetch-site' => true,
+      'sec-fetch-user' => true,
+      'sec-purpose' => true,
+      'upgrade-insecure-requests' => true,
+      'user-agent' => true,
+      'via' => true,
+      'x-forwarded-for' => true,
+      'x-forwarded-host' => true,
+      'x-forwarded-proto' => true,
+      'x-real-ip' => true,
+      'x-requested-with' => true
+   ];
    // @ Pre-classified static table (RFC 7541 Appendix A), index 1..61 → [name, value, class]
    private const array STATIC_ENTRIES = [
       [':authority', '', self::CLASS_AUTHORITY],
@@ -233,25 +277,25 @@ class HPACK
       ['accept-charset', '', self::CLASS_REGULAR],
       ['accept-encoding', 'gzip, deflate', self::CLASS_REGULAR],
       ['accept-language', '', self::CLASS_REGULAR],
-      ['accept-ranges', '', self::CLASS_REGULAR],
+      ['accept-ranges', '', self::CLASS_UNMEMOIZABLE],
       ['accept', '', self::CLASS_REGULAR],
-      ['access-control-allow-origin', '', self::CLASS_REGULAR],
-      ['age', '', self::CLASS_REGULAR],
-      ['allow', '', self::CLASS_REGULAR],
-      ['authorization', '', self::CLASS_REGULAR],
+      ['access-control-allow-origin', '', self::CLASS_UNMEMOIZABLE],
+      ['age', '', self::CLASS_UNMEMOIZABLE],
+      ['allow', '', self::CLASS_UNMEMOIZABLE],
+      ['authorization', '', self::CLASS_UNMEMOIZABLE],
       ['cache-control', '', self::CLASS_REGULAR],
-      ['content-disposition', '', self::CLASS_REGULAR],
-      ['content-encoding', '', self::CLASS_REGULAR],
-      ['content-language', '', self::CLASS_REGULAR],
+      ['content-disposition', '', self::CLASS_UNMEMOIZABLE],
+      ['content-encoding', '', self::CLASS_UNMEMOIZABLE],
+      ['content-language', '', self::CLASS_UNMEMOIZABLE],
       ['content-length', '', self::CLASS_CONTENT_LENGTH],
-      ['content-location', '', self::CLASS_REGULAR],
-      ['content-range', '', self::CLASS_REGULAR],
+      ['content-location', '', self::CLASS_UNMEMOIZABLE],
+      ['content-range', '', self::CLASS_UNMEMOIZABLE],
       ['content-type', '', self::CLASS_REGULAR],
-      ['cookie', '', self::CLASS_REGULAR],
-      ['date', '', self::CLASS_REGULAR],
-      ['etag', '', self::CLASS_REGULAR],
+      ['cookie', '', self::CLASS_UNMEMOIZABLE],
+      ['date', '', self::CLASS_UNMEMOIZABLE],
+      ['etag', '', self::CLASS_UNMEMOIZABLE],
       ['expect', '', self::CLASS_REGULAR],
-      ['expires', '', self::CLASS_REGULAR],
+      ['expires', '', self::CLASS_UNMEMOIZABLE],
       ['from', '', self::CLASS_REGULAR],
       ['host', '', self::CLASS_REGULAR],
       ['if-match', '', self::CLASS_REGULAR],
@@ -259,24 +303,24 @@ class HPACK
       ['if-none-match', '', self::CLASS_REGULAR],
       ['if-range', '', self::CLASS_REGULAR],
       ['if-unmodified-since', '', self::CLASS_REGULAR],
-      ['last-modified', '', self::CLASS_REGULAR],
-      ['link', '', self::CLASS_REGULAR],
-      ['location', '', self::CLASS_REGULAR],
+      ['last-modified', '', self::CLASS_UNMEMOIZABLE],
+      ['link', '', self::CLASS_UNMEMOIZABLE],
+      ['location', '', self::CLASS_UNMEMOIZABLE],
       ['max-forwards', '', self::CLASS_REGULAR],
-      ['proxy-authenticate', '', self::CLASS_REGULAR],
-      ['proxy-authorization', '', self::CLASS_REGULAR],
+      ['proxy-authenticate', '', self::CLASS_UNMEMOIZABLE],
+      ['proxy-authorization', '', self::CLASS_UNMEMOIZABLE],
       ['range', '', self::CLASS_REGULAR],
-      ['referer', '', self::CLASS_REGULAR],
-      ['refresh', '', self::CLASS_REGULAR],
-      ['retry-after', '', self::CLASS_REGULAR],
-      ['server', '', self::CLASS_REGULAR],
-      ['set-cookie', '', self::CLASS_REGULAR],
-      ['strict-transport-security', '', self::CLASS_REGULAR],
+      ['referer', '', self::CLASS_UNMEMOIZABLE],
+      ['refresh', '', self::CLASS_UNMEMOIZABLE],
+      ['retry-after', '', self::CLASS_UNMEMOIZABLE],
+      ['server', '', self::CLASS_UNMEMOIZABLE],
+      ['set-cookie', '', self::CLASS_UNMEMOIZABLE],
+      ['strict-transport-security', '', self::CLASS_UNMEMOIZABLE],
       ['transfer-encoding', '', self::CLASS_INVALID],
       ['user-agent', '', self::CLASS_REGULAR],
-      ['vary', '', self::CLASS_REGULAR],
+      ['vary', '', self::CLASS_UNMEMOIZABLE],
       ['via', '', self::CLASS_REGULAR],
-      ['www-authenticate', '', self::CLASS_REGULAR]
+      ['www-authenticate', '', self::CLASS_UNMEMOIZABLE]
    ];
 
    // * Config
@@ -320,6 +364,9 @@ class HPACK
    /** @var array{0: string, 1: string, 2: int} */
    #[Secret]
    private array $pathEntry;
+   // # Monotonic generation bumped on every dynamic-table mutation or resize
+   //   (invalidates per-connection HPACK header-block memos in O(1))
+   private int $generation = 0;
 
 
    public function __construct (int $limit = 4096)
@@ -339,6 +386,7 @@ class HPACK
       $this->coded = '';
       $this->plain = '';
       $this->pathEntry = [':path', '', self::CLASS_PATH];
+      $this->generation = 0;
    }
 
    /**
@@ -479,6 +527,7 @@ class HPACK
    public function resize (int $maximum): void
    {
       $this->maximum = $maximum;
+      $this->generation++;
 
       if ($this->classified !== []) {
          $oldest = $this->inserted - count($this->classified) + 1;
@@ -561,6 +610,7 @@ class HPACK
       if ($size > $this->maximum) {
          $this->dynamic = [];
          $this->size = 0;
+         $this->generation++;
          return;
       }
 
@@ -575,6 +625,7 @@ class HPACK
 
       $this->dynamic[++$this->inserted] = $entry;
       $this->size += $size;
+      $this->generation++;
    }
 
    /**
@@ -789,7 +840,9 @@ class HPACK
       }
 
       // :
-      return self::CLASS_REGULAR;
+      return isSet(self::MEMOIZABLE[$name])
+         ? self::CLASS_REGULAR
+         : self::CLASS_UNMEMOIZABLE;
    }
 
    /**
@@ -807,6 +860,7 @@ class HPACK
       if ($size > $this->maximum) {
          $this->classified = [];
          $this->size = 0;
+         $this->generation++;
          return;
       }
 
@@ -821,6 +875,7 @@ class HPACK
 
       $this->classified[++$this->inserted] = $entry;
       $this->size += $size;
+      $this->generation++;
    }
 
    /**
@@ -894,13 +949,23 @@ class HPACK
     * `decode()`, pre-classifying static, dynamic, and `:path`-memoized fields
     * once at decode/insert time).
     *
+    * Sets `$generation` to the live dynamic-table generation when the block is
+    * safe to memoize — carrying only pseudo-headers and allowlisted regular
+    * headers (`MEMOIZABLE`, plus `content-length` and `te: trailers`) with no
+    * never-indexed literals (`0x10..0x1f`), incremental indexing (`0x40..0x7f`),
+    * or dynamic table-size updates (`0x20..0x3f`) — or `-1` otherwise.
+    *
     * @param string $block Concatenated HEADERS(+CONTINUATION) fragments.
     * @param int $max Decoded header-list octet cap (name + value + 32 each).
+    * @param int &$generation Output cacheability generation (`-1` when uncacheable or on error).
     *
     * @return null|array<int, array{0: string, 1: string, 2: int}> `null` on compression error.
     */
-   private static function expand (self $HPACK, string $block, int $max): null|array // @phpstan-ignore method.unused (invoked via Closure::bind from Decoder_HTTP2)
+   private static function expand (self $HPACK, string $block, int $max, int &$generation = -1): null|array // @phpstan-ignore method.unused (invoked via Closure::bind from Decoder_HTTP2)
    {
+      $generation = -1;
+      $cacheable = true;
+
       // ! Single-table invariant: migrate any `$dynamic` entries into `$classified`
       if ($HPACK->dynamic !== []) {
          foreach ($HPACK->dynamic as $id => [$n, $v]) {
@@ -949,6 +1014,10 @@ class HPACK
             // # Literal with incremental indexing (RFC 7541 §6.2.1, 6-bit name
             //   index), without indexing or never indexed (§6.2.2/§6.2.3, 4-bit)
             $indexing = $byte >= 0x40;
+            // ? Incremental indexing (0x40..0x7f) mutates table; never-indexed (0x10..0x1f) is sensitive
+            if ($byte >= 0x10) {
+               $cacheable = false;
+            }
             $mask = $indexing ? 0x3f : 0x0f;
             $index = $indexing ? ($byte & 0x3f) : ($byte & 0x0f);
             if ($index === $mask) {
@@ -1038,6 +1107,7 @@ class HPACK
          }
          else {
             // # Dynamic table size update (RFC 7541 §6.3)
+            $cacheable = false;
             // ? Only allowed before the first field of a block (RFC 7541 §4.2)
             if ($begun) {
                return null;
@@ -1056,11 +1126,17 @@ class HPACK
             return null;
          }
 
+         // ? Never memoize blocks carrying non-allowlisted or invalid fields
+         if ($entry[2] <= 0) {
+            $cacheable = false;
+         }
+
          $begun = true;
          $fields[] = $entry;
       }
 
       $HPACK->total = $total;
+      $generation = ($cacheable && $HPACK->generation >= 0) ? $HPACK->generation : -1;
 
       // :
       return $fields;

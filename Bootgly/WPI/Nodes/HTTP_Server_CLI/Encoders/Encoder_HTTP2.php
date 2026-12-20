@@ -587,25 +587,38 @@ final class Encoder_HTTP2
       // @ Header block — cache hit when status/header block/length repeat
       $Header->build();
       // ? A Header subclass forced materialization ahead of `build()`, and may
-      //   have denied/reset the stream re-entrantly during `build()`.
-      if ($exactHeader === false && ($H2->Streams[$stream] ?? null) !== $Stream) {
-         if (
-            $Connection !== null
-            && (
-               $Package->rejected
-               || $Connection->status > self::STATUS_ESTABLISHED
-               || $Package->lingering > 0 // @phpstan-ignore property.notFound ($Connection !== null implies $Package instanceof TCP_Packages)
-            )
-         ) {
+      //   have denied/reset the stream, triggered transport backpressure, or
+      //   altered peer frame limits re-entrantly during `build()`.
+      if ($exactHeader === false) {
+         if (($H2->Streams[$stream] ?? null) !== $Stream) {
+            if (
+               $Connection !== null
+               && (
+                  $Package->rejected
+                  || $Connection->status > self::STATUS_ESTABLISHED
+                  || $Package->lingering > 0 // @phpstan-ignore property.notFound ($Connection !== null implies $Package instanceof TCP_Packages)
+               )
+            ) {
+               $H2->outbox = '';
+               $length = 0;
+               return '';
+            }
+            $pending = $H2->outbox;
             $H2->outbox = '';
-            $length = 0;
-            return '';
+            $raw = $outbox === '' ? $pending : "{$outbox}{$pending}";
+            $length = strlen($raw);
+            return $raw;
          }
-         $pending = $H2->outbox;
-         $H2->outbox = '';
-         $raw = $outbox === '' ? $pending : "{$outbox}{$pending}";
-         $length = strlen($raw);
-         return $raw;
+         $limit = max(1, $H2->Remote->frame);
+         $backpressured = $Package instanceof TCP_Packages
+            && (
+               $Package->pendingBuffer !== ''
+               || $Package->pendingResponses !== []
+               || $Package->writeRegistered
+            );
+         if ($bytes > 0 && $chunks === []) {
+            $fitsBatch = ($bytes <= $limit ? $bytes + 9 : $bytes + ((intdiv($bytes - 1, $limit) + 1) * 9)) <= self::DATA_BATCH;
+         }
       }
       $cacheable = $Header->sensitive === false
          && strlen($Header->raw) <= 2048

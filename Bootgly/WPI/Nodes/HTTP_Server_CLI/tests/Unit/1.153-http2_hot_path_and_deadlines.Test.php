@@ -358,7 +358,7 @@ return new Test(
             && $evictCount === 3
             && $evictedIndexLookup === null
             && $newestAfterEvict !== null
-            && $newestAfterEvict[0] === ['x-pad3', str_repeat('c', 30), 1];
+            && $newestAfterEvict[0] === ['x-pad3', str_repeat('c', 30), -1];
 
          // decode() -> expand() and expand() -> decode() / insert() single-table migrations
          $HMig = new HPACK(256);
@@ -366,8 +366,8 @@ return new Test(
          $migAfterDecode = $migDec1 !== null && $ReadClassified($HMig) === [] && count($ReadDynamic($HMig)) === 3;
          $migExp = $Expand($HMig, chr(0x80 | 62) . $writeInt(63, 4, 0x00) . "\x03val" . $writeInt(28, 6, 0x40) . "\x0212", PHP_INT_MAX);
          $migAfterExpand = $migExp !== null
-            && $migExp[0] === ['x-pad3', str_repeat('c', 30), 1]
-            && $migExp[1] === ['x-pad2', 'val', 1]
+            && $migExp[0] === ['x-pad3', str_repeat('c', 30), -1]
+            && $migExp[1] === ['x-pad2', 'val', -1]
             && $migExp[2] === ['content-length', '12', 2]
             && $ReadDynamic($HMig) === []
             && count($ReadClassified($HMig)) === 4;
@@ -375,7 +375,7 @@ return new Test(
          $Insert($HMig, ['transfer-encoding', 'chunked']);
          $Insert($HMig, ['x-direct', 'ok']);
          $migAfterInsert = $ReadClassified($HMig) === [] && count($ReadDynamic($HMig)) === 4;
-         // Migrate back to $classified via expand() verifying exact classes (1, 0, 2), then back to $dynamic via decode()
+         // Migrate back to $classified via expand() verifying exact classes (-1, 0, 2), then back to $dynamic via decode()
          $migExp2 = $Expand($HMig, chr(0x80 | 62) . chr(0x80 | 63) . chr(0x80 | 64), PHP_INT_MAX);
          $migDec2 = $HMig->decode(chr(0x80 | 62) . chr(0x80 | 63) . chr(0x80 | 64), PHP_INT_MAX);
          $migResizeDyn = false;
@@ -390,7 +390,7 @@ return new Test(
             && $migAfterExpand
             && $migAfterInsert
             && $migExp2 === [
-               ['x-direct', 'ok', 1],
+               ['x-direct', 'ok', -1],
                ['transfer-encoding', 'chunked', 0],
                ['content-length', '12', 2],
             ]

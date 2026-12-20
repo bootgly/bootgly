@@ -3204,7 +3204,7 @@ return new Test(
             ->assert();
 
          // ==================================================================
-         // (8) Strict SemVer PATCH BC, 74 Backed Slots (1,280 B Bin), & $counters Bit Layout
+         // (8) Strict SemVer PATCH BC, 76 Backed Slots (1,280 B Bin), & $counters Bit Layout
          // ==================================================================
          $H2Ref = new ReflectionClass(Decoder_HTTP2::class);
          $backedSlots = [];
@@ -3245,6 +3245,7 @@ return new Test(
          $decExact = $decConst('FLAG_EXACT');
          $decWatchDirty = $decConst('FLAG_WATCH_DIRTY');
          $decHasMore = $decConst('FLAG_HAS_MORE');
+         $decReadMore = $decConst('FLAG_READ_MORE');
          $decPumping = $decConst('FLAG_PUMPING');
          $decMoreData = $decConst('FLAG_MORE_DATA');
          $decDrainFailed = $decConst('FLAG_DRAIN_FAILED');
@@ -3254,6 +3255,7 @@ return new Test(
             $decExact,
             $decWatchDirty,
             $decHasMore,
+            $decReadMore,
             $decPumping,
             $decMoreData,
             $decDrainFailed,
@@ -3273,6 +3275,7 @@ return new Test(
             && $decExact === (1 << 48)
             && $decWatchDirty === (1 << 49)
             && $decHasMore === (1 << 50)
+            && $decReadMore === (1 << 51)
             && $decPumping === (1 << 52)
             && $decMoreData === (1 << 53)
             && $decDrainFailed === (1 << 54)
@@ -3307,7 +3310,7 @@ return new Test(
          $noStreamsRef = (new ReflectionClass(Encoder_HTTP2::class))->hasProperty('StreamsRef') === false;
 
          yield new Assertion(
-            description: '8: Decoder_HTTP2 drops to 74 backed instance slots (1,280 B Zend MM bin), $Streams is virtual &get+set, all $counters bits are exact & disjoint with Encoder_HTTP2 parity, StreamsRef is removed, and every new symbol is strictly private'
+            description: '8: Decoder_HTTP2 stays at 76 backed instance slots (1,280 B Zend MM bin), $Streams is virtual &get+set, all $counters bits are exact & disjoint with Encoder_HTTP2 parity, StreamsRef is removed, and every new symbol is strictly private'
          )
             ->expect([
                'slotCount' => $slotCount,
@@ -3318,7 +3321,7 @@ return new Test(
                'bcViolations' => $bcViolations,
             ])
             ->to->be([
-               'slotCount' => 74,
+               'slotCount' => 76,
                'zendBinOk' => true,
                'streamsHookOk' => true,
                'flagParityOk' => true,

@@ -16,6 +16,7 @@ use function array_key_exists;
 use function array_unshift;
 use function count;
 use function ctype_digit;
+use function explode;
 use function fclose;
 use function fopen;
 use function fread;
@@ -23,6 +24,7 @@ use function fseek;
 use function fstat;
 use function fwrite;
 use function hrtime;
+use function ini_get;
 use function intdiv;
 use function is_array;
 use function is_int;
@@ -32,10 +34,14 @@ use function max;
 use function min;
 use function ord;
 use function pack;
+use function rtrim;
 use function strlen;
 use function strncmp;
+use function strpbrk;
+use function strpos;
 use function strspn;
 use function substr;
+use function substr_count;
 use function time;
 use function unpack;
 use Closure;
@@ -179,10 +185,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    private const int FLAG_PADDED         = 0x08;
    private const int FLAG_PRIORITY       = 0x20;
    private const int STATUS_ESTABLISHED  = 2;
-   // @ Packed `$counters` bit layout (64-bit int; keeps `Decoder_HTTP2` at 74 backed slots / 1,280 B bin):
+   // @ Packed `$counters` bit layout (64-bit int; keeps `Decoder_HTTP2` at 76 backed slots / 1,280 B bin):
    //   bits 0..15 = `emptyCount`, bits 16..47 = `retiredFrames`,
    //   bit 48 = `FLAG_EXACT`, bit 49 = `FLAG_WATCH_DIRTY`, bit 50 = `FLAG_HAS_MORE`,
-   //   bit 51 reserved (Phase 4D `FLAG_READ_MORE`), bit 52 = `FLAG_PUMPING`, bit 53 = `FLAG_MORE_DATA`,
+   //   bit 51 = `FLAG_READ_MORE`, bit 52 = `FLAG_PUMPING`, bit 53 = `FLAG_MORE_DATA`,
    //   bit 54 = `FLAG_DRAIN_FAILED`.
    private const int EMPTY_MASK          = 0xFFFF;
    private const int RETIRED_SHIFT       = 16;
@@ -190,6 +196,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    private const int FLAG_EXACT          = 1 << 48;
    private const int FLAG_WATCH_DIRTY    = 1 << 49;
    private const int FLAG_HAS_MORE       = 1 << 50;
+   private const int FLAG_READ_MORE      = 1 << 51;
    private const int FLAG_PUMPING        = 1 << 52;
    private const int FLAG_MORE_DATA      = 1 << 53;
    private const int FLAG_DRAIN_FAILED   = 1 << 54;
@@ -240,14 +247,13 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          return $this->RawStreams;
       }
       set (array $value) {
-         $prevTotal = count($this->RawStreams) + ($this->syncStream !== 0 ? 1 : 0);
          if ($this->syncStream !== 0) {
             $this->syncStream = 0;
             $this->syncMeta = null;
          }
          $this->RawStreams = $value;
          $this->weighCache = -1;
-         $this->opened = max(0, $this->opened - $prevTotal + count($value));
+         $this->opened = count($value);
       }
    }
 
@@ -365,12 +371,12 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    private int $continuations;
    // # Packed counters & flags: bits 0..15 `emptyCount`, bits 16..47 `retiredFrames`,
    //   bit 48 `FLAG_EXACT` (`static::class === self::class`), bit 49 `FLAG_WATCH_DIRTY`,
-   //   bit 50 `FLAG_HAS_MORE`, bit 52 `FLAG_PUMPING`, bit 53 `FLAG_MORE_DATA`,
-   //   bit 54 `FLAG_DRAIN_FAILED`.
+   //   bit 50 `FLAG_HAS_MORE`, bit 51 `FLAG_READ_MORE`, bit 52 `FLAG_PUMPING`,
+   //   bit 53 `FLAG_MORE_DATA`, bit 54 `FLAG_DRAIN_FAILED`.
    private int $counters;
    // # O(1) `weigh()` incremental cache: bits 0..31 sum of `$Stream->Buffers->retained`,
    //   bits 32..47 `count($this->RawStreams)`, bits 48..62 `Buffers::$epoch` (`-1` = dirty).
-   //   Packing `$counters` + `$weighCache` keeps `Decoder_HTTP2` at 74 backed slots (1,280 B bin).
+   //   Packing `$counters` + `$weighCache` keeps `Decoder_HTTP2` at 76 backed slots (1,280 B bin).
    private int $weighCache;
    // # Zero-stream synchronous GET fast path:
    //   `$syncStream` packs `($stream << 32) | $head` (`0` when no unmaterialized sync stream is active);
@@ -379,6 +385,25 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    /** @var null|array{0: string, 1: string, 2: array<string, string|array<int, string>>} */
    #[Secret]
    private null|array $syncMeta = null;
+   // # Per-connection 1-slot HPACK header-block memo (evicted on HPACK table
+   //   mutation/swap, cleared in `disconnect()` and `fail()`):
+   //   `$memoBlock` holds the exact compressed block bytes; `$memo` holds
+   //   `[$generation, $encrypted, $method, $scheme, $target, $authority, $map, $size, $head, $list, $HPACK, $URICache]`.
+   //   Security boundary: regular headers are strictly allowlisted via
+   //   `HPACK::MEMOIZABLE` (no custom headers, `Referer`, `Authorization`,
+   //   `Cookie`, or `Proxy-Authorization`); RFC 7541 §7.1.3 never-indexed
+   //   literals (`0x10..0x1f`) and table-mutating opcodes (`0x20..0x7f`) are
+   //   excluded; `:path` (including query strings) shares the accepted
+   //   per-connection threat model of `HPACK::$pathEntry` (`#[Secret]`-redacted,
+   //   cleared in `disconnect()` and `fail()`, bypassed on never-indexed
+   //   literals, promoted to `$memo` only on a 2nd consecutive identical
+   //   sighting, and query parsing capped to flat ASCII `<= 8` keys without
+   //   invoking PHP's nested query parser).
+   #[Secret]
+   private string $memoBlock = '';
+   /** @var null|array{0: int, 1: bool, 2: string, 3: string, 4: string, 5: string, 6: array<string, string|array<int, string>>, 7: null|int, 8: int, 9: int, 10: HPACK, 11: null|array{0: string, 1: string, 2: null|array<string, string|string[]>}} */
+   #[Secret]
+   private null|array $memo = null;
    // # Zero-copy pipeline cursor, peer-rebind, and Buffers aliases (H-HSC-27)
    private static bool $bound = false;
    private static int $pipelineOffset = 0;
@@ -396,10 +421,16 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    private static null|Closure $SyncRead = null;
    /** @var null|Closure(Connection): int */
    private static null|Closure $ReadActivity = null;
-   /** @var null|Closure(HPACK, string, int): (null|array<int, array{0: string, 1: string, 2: int}>) */
+   /** @var null|Closure(HPACK, string, int, int=): (null|array<int, array{0: string, 1: string, 2: int}>) */
    private static null|Closure $Expand = null;
    /** @var null|Closure(string, string): int */
    private static null|Closure $Classify = null;
+   /** @var null|Closure(object): int */
+   private static null|Closure $HPACKGen = null;
+   /** @var null|Closure(object, int): void */
+   private static null|Closure $HPACKTotal = null;
+   /** @var null|Closure(object, array{0: string, 1: string, 2: null|array<string, string|string[]>}): void */
+   private static null|Closure $Prime = null;
 
 
    public function __construct ()
@@ -486,6 +517,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $this->weighCache = -1;
       $this->syncStream = 0;
       $this->syncMeta = null;
+      $this->memoBlock = '';
+      $this->memo = null;
       $this->RawStreams = [];
    }
 
@@ -850,6 +883,16 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                   )
                ) {
                   if (
+                     ($this->counters & self::FLAG_EXACT) !== 0
+                     && $this->incompleteCount === 0
+                     && $this->timer === 0
+                     && $this->outputDeadlines === []
+                     && $this->idleDeadline === 0
+                     && $this->handshakeDeadline === 0
+                  ) {
+                     $this->counters &= ~self::FLAG_WATCH_DIRTY;
+                  }
+                  else if (
                      $startOffset > 0
                      && $offset < $length
                      && $this->incompleteCount > 0
@@ -896,7 +939,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                   if ($this->outbox !== '' && ($this->flush($Package) === false || self::check($Package) === false)) {
                      return States::Rejected;
                   }
-                  if ($hasMore === false && ($this->counters & self::FLAG_WATCH_DIRTY) !== 0) {
+                  if (
+                     ($this->counters & self::FLAG_WATCH_DIRTY) !== 0
+                     && ($hasMore === false || ($this->timer === 0 && $this->incompleteCount > 0))
+                  ) {
                      $this->watch();
                   }
                   if ($startOffset === 0 && $hasMore && $Package->consumed > 0) {
@@ -969,7 +1015,18 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
 
                // ?: Block complete in one frame?
                if (($flags & self::FLAG_END_HEADERS) !== 0) {
-                  $state = $this->resolve($Package, $stream, $data);
+                  if (
+                     $this->ending === false
+                     && $offset < $length
+                     && ($this->counters & self::FLAG_EXACT) !== 0
+                  ) {
+                     $this->counters |= self::FLAG_READ_MORE;
+                     $state = $this->resolve($Package, $stream, $data);
+                     $this->counters &= ~self::FLAG_READ_MORE;
+                  }
+                  else {
+                     $state = $this->resolve($Package, $stream, $data);
+                  }
                   if ($state !== null) {
                      if ($state === States::Complete) {
                         $hasMore = $offset < $length;
@@ -1008,7 +1065,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                         if ($this->outbox !== '' && ($this->flush($Package) === false || self::check($Package) === false)) {
                            return States::Rejected;
                         }
-                        if ($hasMore === false && ($this->counters & self::FLAG_WATCH_DIRTY) !== 0) {
+                        if (($this->counters & self::FLAG_WATCH_DIRTY) !== 0) {
                            $this->watch();
                         }
                         if ($startOffset === 0 && $hasMore && $Package->consumed > 0) {
@@ -1084,7 +1141,18 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                   $this->fragments = '';
                   // @ Ownership moved to the event-local HPACK decode input.
                   $this->reserve($this->measure());
-                  $state = $this->resolve($Package, $stream, $block);
+                  if (
+                     $this->ending === false
+                     && $offset < $length
+                     && ($this->counters & self::FLAG_EXACT) !== 0
+                  ) {
+                     $this->counters |= self::FLAG_READ_MORE;
+                     $state = $this->resolve($Package, $stream, $block);
+                     $this->counters &= ~self::FLAG_READ_MORE;
+                  }
+                  else {
+                     $state = $this->resolve($Package, $stream, $block);
+                  }
                   if ($state !== null) {
                      if ($state === States::Complete) {
                         $hasMore = $offset < $length;
@@ -1123,7 +1191,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                         if ($this->outbox !== '' && ($this->flush($Package) === false || self::check($Package) === false)) {
                            return States::Rejected;
                         }
-                        if ($hasMore === false && ($this->counters & self::FLAG_WATCH_DIRTY) !== 0) {
+                        if (($this->counters & self::FLAG_WATCH_DIRTY) !== 0) {
                            $this->watch();
                         }
                         if ($startOffset === 0 && $hasMore && $Package->consumed > 0) {
@@ -1719,6 +1787,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $this->counters &= self::FLAG_EXACT;
       $this->syncStream = 0;
       $this->syncMeta = null;
+      $this->memoBlock = '';
+      $this->memo = null;
       $this->continuations = 0;
       if ($this->reclaimable && $this->Package !== null) {
          $this->unmark($this->Package);
@@ -1788,6 +1858,11 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    {
       /** @var TCP_Packages $Package */
       $this->expected = 0;
+      $exact = ($this->counters & self::FLAG_EXACT) !== 0;
+      $readMore = ($this->counters & self::FLAG_READ_MORE) !== 0;
+      if ($readMore) {
+         $this->counters &= ~self::FLAG_READ_MORE;
+      }
       // @ Defensive invariant: two unmaterialized sync streams can never
       //   coexist even if a synthetic caller invokes decode() without frame().
       if ($this->syncStream !== 0 && $this->materialize() === null) {
@@ -1806,7 +1881,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $HPACKBuffers = $this->HPACKBuffers;
       $capacity = $this->HPACKCapacity;
       if (
-         (($this->counters & self::FLAG_EXACT) !== 0 && $HPACKBuffers->retained === $capacity
+         ($exact && $HPACKBuffers->retained === $capacity
             ? $HPACKBuffers->reserve($capacity)
             : $this->permit($HPACKBuffers, $capacity)) === false
       ) {
@@ -1816,289 +1891,450 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
             'HPACK table budget exceeded'
          );
       }
-      $HPACK = $this->HPACK;
-      if ($HPACK::class === HPACK::class) {
-         $Expand = self::$Expand ??= Closure::bind(
-            static fn (): Closure => HPACK::expand(...),
-            null,
-            HPACK::class
-         )();
-         $fields = $Expand($HPACK, $block, static::$list);
-      }
-      else {
-         $rawFields = $HPACK->decode($block, static::$list);
-         if ($rawFields === null) {
-            $fields = null;
-         }
-         else {
-            $Classify = self::$Classify ??= Closure::bind(
-               static fn (): Closure => HPACK::classify(...),
-               null,
-               HPACK::class
-            )();
-            $fields = [];
-            foreach ($rawFields as [$name, $value]) {
-               $fields[] = [$name, $value, $Classify($name, $value)];
-            }
-         }
-      }
-      if ($fields === null) {
-         return $this->fail($Package, Errors::Compression, 'header block decode failed');
-      }
-      // ! The list's octets, summed by the decode itself (for `price()`)
-      $list = $HPACK->total;
-
-      // ? Self-dependent priority on the HEADERS is a stream error (§5.3.1)
-      if ($this->circular) {
-         $this->circular = false;
-         $this->trailing = false;
-         if ($stream > $this->peak) {
-            $this->peak = $stream;
-            if ($this->retired === false) {
-               $this->last = $stream;
-            }
-         }
-         return $this->reset($stream, Errors::Protocol);
-      }
-
-      // ?: Trailers — validated (no pseudo-headers) and discarded
-      if ($this->trailing) {
-         $this->trailing = false;
-         foreach ($fields as [$name]) {
-            if ($name === '' || $name[0] === ':') {
-               $this->reset($stream, Errors::Protocol);
-               return null;
-            }
-         }
-
-         $Stream = $this->RawStreams[$stream];
-         $endedDeadline = $Stream->deadline;
-         $Stream->ended = true;
-         $this->incompleteCount--;
-         $Stream->deadline = 0;
-         if (
-            $endedDeadline > 0
-            && (
-               $this->timer === 0
-               || $this->timerDeadline === 0
-               || $endedDeadline <= $this->timerDeadline
-               || ($this->idleDeadline > 0 && $this->timerDeadline === $this->idleDeadline)
-               || ($this->incompleteCount === 0 && $this->outputDeadlines === [])
-            )
-         ) {
-            $this->watch();
-         }
-         if ($this->dispatch($Package, $Stream)) {
-            return States::Complete;
-         }
-         return null;
-      }
-
-      // ?: Past this connection's announced end (`retire()`): a stream the
-      //    peer opened before it read the GOAWAY — refused, which it retries
-      //    on a new connection. No churn (the peer did nothing wrong), and
-      //    no later GOAWAY may name it.
-      if ($this->retired) {
-         $this->peak = $stream;
-         if (++$this->refusals > max(1, static::$streams)) {
-            return $this->fail($Package, Errors::EnhanceYourCalm, 'post-retire stream flood');
-         }
-         $this->reset($stream, Errors::RefusedStream);
-         return null;
-      }
-      // ? Concurrency cap — refuse the excess stream, keep the connection
-      if ($this->opened >= static::$streams || $this->closing) {
-         $this->peak = $stream;
-         $this->last = $stream;
-         $this->reset($stream, Errors::RefusedStream);
-         if ($this->count($Package) !== null) {
-            return States::Rejected;
-         }
-         if ($this->churn >= 2) {
-            $this->abortedAt = time();
-         }
-         return null;
-      }
-
-      $this->peak = $stream;
-      $this->last = $stream;
-
-      // @ Pseudo-header and field validation (RFC 9113 §8.3 / §8.2) — integer
-      //   dispatch on pre-classified HPACK tuples (0 invalid, 1 regular,
-      //   2 content-length, 3 :method, 4 :scheme, 5 :path, 6 :authority)
-      $method = null;
-      $scheme = null;
-      $target = null;
-      $authority = null;
-      $regular = false;
-      $map = [];
-      $size = null;
-
-      foreach ($fields as [$name, $value, $class]) {
-         if ($class === 1) {
-            $regular = true;
-            if (isSet($map[$name])) {
-               if (is_array($map[$name]) === false) {
-                  $map[$name] = [$map[$name]];
-               }
-               $map[$name][] = $value;
-            }
-            else {
-               $map[$name] = $value;
-            }
-            continue;
-         }
-
-         if ($class >= 3) {
-            if ($regular) {
-               return $this->reset($stream, Errors::Protocol);
-            }
-            if ($class === 3) {
-               if ($method !== null) {
-                  return $this->reset($stream, Errors::Protocol);
-               }
-               $method = $value;
-            }
-            else if ($class === 4) {
-               if ($scheme !== null) {
-                  return $this->reset($stream, Errors::Protocol);
-               }
-               $scheme = $value;
-            }
-            else if ($class === 5) {
-               if ($target !== null) {
-                  return $this->reset($stream, Errors::Protocol);
-               }
-               $target = $value;
-            }
-            else {
-               if ($authority !== null) {
-                  return $this->reset($stream, Errors::Protocol);
-               }
-               $authority = $value;
-            }
-            continue;
-         }
-
-         if ($class === 2) {
-            $regular = true;
-            // ? Single, digit-only declaration
-            if ($size !== null || ctype_digit($value) === false) {
-               return $this->reset($stream, Errors::Protocol);
-            }
-            $size = (int) $value;
-            $map[$name] = $value;
-            continue;
-         }
-
-         return $this->reset($stream, Errors::Protocol);
-      }
-
-      // ? Mandatory pseudo-headers (RFC 9113 §8.3.1)
-      if ($method === null || $method === '' || $scheme === null || $scheme === '' || $target === null || $target === '') {
-         return $this->reset($stream, Errors::Protocol);
-      }
-      // ? Transport scheme parity: h2c serves `http`, TLS-ALPN serves `https`.
       if (self::$bound === false) {
          self::bind();
       }
       $Connection = (self::$rebound === false && $Package instanceof Connection)
          ? $Package
          : $Package->Connection;
-      if ($scheme !== ($Connection->encrypted ? 'https' : 'http')) {
-         return $this->reset($stream, Errors::Protocol);
-      }
-      // ? Match HTTP/1.1 request-target cap before routing.
-      if (strlen($target) > 8192) {
-         return $this->refuse($stream, 414);
-      }
-      // ? RFC 9113 §8.3.1: `:path` must start with `/` or be `*` (OPTIONS only).
-      if ($target[0] !== '/' && ($target !== '*' || $method !== 'OPTIONS')) {
-         return $this->reset($stream, Errors::Protocol);
-      }
-      // ? Method policy mirrors the hardened HTTP/1.1 parser: only framework-
-      //   supported methods reach routing/middleware. Everything else is
-      //   answered at the stream boundary so HTTP/2 cannot bypass HTTP/1.1
-      //   method gates (TRACE, extension verbs, etc.).
-      if (
-         $method !== 'GET'
-         && $method !== 'POST'
-         && $method !== 'HEAD'
-         && $method !== 'PUT'
-         && $method !== 'PATCH'
-         && $method !== 'DELETE'
-         && $method !== 'OPTIONS'
-      ) {
-         if ($method === 'TRACE' || $method === 'CONNECT') {
-            return $this->refuse($stream, 501);
+      $HPACK = $this->HPACK;
+      $hit = false;
+      $URICache = null;
+      $memo = $this->memo;
+
+      // ? Per-connection 1-slot HPACK header-block memo: check exact compressed
+      //   block match first so misses pay one pointer check + one string compare;
+      //   `$memo` is only ever stored under `$exact && HPACK::class`, so
+      //   `$memo[10] === $HPACK` proves exact `HPACK::class` directly.
+      if ($memo !== null && $block === $this->memoBlock) {
+         if ($exact && $memo[10] === $HPACK) {
+            /** @var Closure(object): int $HPACKGen */
+            $HPACKGen = self::$HPACKGen;
+            if ($memo[0] !== $HPACKGen($HPACK)) {
+               // @ Evict stale memo immediately when the HPACK table mutated
+               //   or resized so dead strings are never retained.
+               $this->memoBlock = '';
+               $this->memo = null;
+               $memo = null;
+            }
+            else if (
+               $this->circular === false
+               && $this->trailing === false
+               && $this->retired === false
+               && $this->closing === false
+               && $this->opened < static::$streams
+               && $memo[1] === $Connection->encrypted
+               && ($list = $memo[9]) <= static::$list
+            ) {
+               $hit = true;
+               $method = $memo[2];
+               $target = $memo[4];
+               $map = $memo[6];
+               $size = $memo[7];
+               $head = $memo[8];
+               $URICache = $memo[11];
+               if ($HPACK->total !== $list) {
+                  /** @var Closure(object, int): void $HPACKTotal */
+                  $HPACKTotal = self::$HPACKTotal;
+                  $HPACKTotal($HPACK, $list);
+               }
+               $this->peak = $stream;
+               $this->last = $stream;
+
+               // ? Dynamic runtime policy re-checks (may tighten between identical requests)
+               if (Request::$allowedHosts !== [] && Request::allow($memo[5]) === false) {
+                  return $this->refuse($stream, 400);
+               }
+               if ($size !== null && $size > Request::$maxBodySize) {
+                  return $this->refuse($stream, 413);
+               }
+            }
          }
-         // ? RFC 9110 §9.1 / RFC 9113 §8.3.1: malformed method tokens are a
-         //   stream protocol error; unrecognized valid tokens get 501.
-         if (strspn($method, RequestFrame::TCHAR) !== strlen($method)) {
+         else {
+            $this->memoBlock = '';
+            $this->memo = null;
+            $memo = null;
+         }
+      }
+
+      if ($hit === false) {
+         $memoGen = -1;
+         if ($HPACK::class === HPACK::class) {
+            if ($exact === false && ($memo !== null || $this->memoBlock !== '')) {
+               $this->memoBlock = '';
+               $this->memo = null;
+               $memo = null;
+            }
+            $Expand = self::$Expand ??= Closure::bind(
+               static fn (): Closure => HPACK::expand(...),
+               null,
+               HPACK::class
+            )();
+            $fields = $Expand($HPACK, $block, static::$list, $memoGen);
+            if ($memo !== null) {
+               /** @var Closure(object): int $HPACKGen */
+               $HPACKGen = self::$HPACKGen;
+               $liveGen = $memoGen >= 0 // @phpstan-ignore greaterOrEqual.alwaysFalse ($Expand writes $memoGen by reference)
+                  ? $memoGen
+                  : $HPACKGen($HPACK);
+               if ($memo[10] !== $HPACK || $memo[0] !== $liveGen) {
+                  $this->memoBlock = '';
+                  $this->memo = null;
+                  $memo = null;
+               }
+            }
+         }
+         else {
+            if ($memo !== null || $this->memoBlock !== '') {
+               $this->memoBlock = '';
+               $this->memo = null;
+               $memo = null;
+            }
+            $rawFields = $HPACK->decode($block, static::$list);
+            if ($rawFields === null) {
+               $fields = null;
+            }
+            else {
+               $Classify = self::$Classify ??= Closure::bind(
+                  static fn (): Closure => HPACK::classify(...),
+                  null,
+                  HPACK::class
+               )();
+               $fields = [];
+               foreach ($rawFields as [$name, $value]) {
+                  $fields[] = [$name, $value, $Classify($name, $value)];
+               }
+            }
+         }
+         if ($fields === null) {
+            return $this->fail($Package, Errors::Compression, 'header block decode failed');
+         }
+         // ! The list's octets, summed by the decode itself (for `price()`)
+         $list = $HPACK->total;
+
+         // ? Self-dependent priority on the HEADERS is a stream error (§5.3.1)
+         if ($this->circular) {
+            $this->circular = false;
+            $this->trailing = false;
+            if ($stream > $this->peak) {
+               $this->peak = $stream;
+               if ($this->retired === false) {
+                  $this->last = $stream;
+               }
+            }
             return $this->reset($stream, Errors::Protocol);
          }
-         return $this->refuse($stream, 501);
-      }
 
-      // @ `:authority` is authoritative for the host (RFC 9113 §8.3.1)
-      if ($authority !== null && $authority !== '') {
-         $map['host'] = $authority;
-      }
-      else if (isSet($map['host']) && is_array($map['host']) === false) {
-         $authority = $map['host'];
-      }
-      else {
-         return $this->reset($stream, Errors::Protocol);
-      }
+         // ?: Trailers — validated (no pseudo-headers) and discarded
+         if ($this->trailing) {
+            $this->trailing = false;
+            foreach ($fields as [$name]) {
+               if ($name === '' || $name[0] === ':') {
+                  $this->reset($stream, Errors::Protocol);
+                  return null;
+               }
+            }
 
-      // ? Authority grammar, before the allowlist reads it. `:authority` is the
-      //   HTTP/2 spelling of Host and carries the same RFC 9110 §7.2 shape, so
-      //   userinfo must be refused here too — `allow()` strips a port by the
-      //   LAST colon, which reduces `allowed:@evil` to the allowed name while
-      //   `Request::$host` keeps the hostile value for the application.
-      if ($authority !== $this->checkedAuthority) {
-         if (RequestFrame::check($authority) === false) {
+            $Stream = $this->RawStreams[$stream];
+            $endedDeadline = $Stream->deadline;
+            $Stream->ended = true;
+            $this->incompleteCount--;
+            $Stream->deadline = 0;
+            if (
+               $endedDeadline > 0
+               && (
+                  $this->timer === 0
+                  || $this->timerDeadline === 0
+                  || $endedDeadline <= $this->timerDeadline
+                  || ($this->idleDeadline > 0 && $this->timerDeadline === $this->idleDeadline)
+                  || ($this->incompleteCount === 0 && $this->outputDeadlines === [])
+               )
+            ) {
+               if (
+                  $exact
+                  && $this->incompleteCount === 0
+                  && $this->timer === 0
+                  && $this->outputDeadlines === []
+                  && $this->idleDeadline === 0
+                  && $this->handshakeDeadline === 0
+               ) {
+                  $this->counters &= ~self::FLAG_WATCH_DIRTY;
+               }
+               else {
+                  $this->watch();
+               }
+            }
+            if ($this->dispatch($Package, $Stream)) {
+               return States::Complete;
+            }
+            return null;
+         }
+
+         // ?: Past this connection's announced end (`retire()`): a stream the
+         //    peer opened before it read the GOAWAY — refused, which it retries
+         //    on a new connection. No churn (the peer did nothing wrong), and
+         //    no later GOAWAY may name it.
+         if ($this->retired) {
+            $this->peak = $stream;
+            if (++$this->refusals > max(1, static::$streams)) {
+               return $this->fail($Package, Errors::EnhanceYourCalm, 'post-retire stream flood');
+            }
+            $this->reset($stream, Errors::RefusedStream);
+            return null;
+         }
+         // ? Concurrency cap — refuse the excess stream, keep the connection
+         if ($this->opened >= static::$streams || $this->closing) {
+            $this->peak = $stream;
+            $this->last = $stream;
+            $this->reset($stream, Errors::RefusedStream);
+            if ($this->count($Package) !== null) {
+               return States::Rejected;
+            }
+            if ($this->churn >= 2) {
+               $this->abortedAt = time();
+            }
+            return null;
+         }
+
+         $this->peak = $stream;
+         $this->last = $stream;
+
+         // @ Pseudo-header and field validation (RFC 9113 §8.3 / §8.2) — integer
+         //   dispatch on pre-classified HPACK tuples (-1 unmemoizable regular,
+         //   0 invalid, 1 memoizable regular, 2 content-length, 3 :method,
+         //   4 :scheme, 5 :path, 6 :authority)
+         $method = null;
+         $scheme = null;
+         $target = null;
+         $authority = null;
+         $regular = false;
+         $map = [];
+         $size = null;
+
+         foreach ($fields as [$name, $value, $class]) {
+            if ($class === 1 || $class === -1) {
+               $regular = true;
+               if (isSet($map[$name])) {
+                  if (is_array($map[$name]) === false) {
+                     $map[$name] = [$map[$name]];
+                  }
+                  $map[$name][] = $value;
+               }
+               else {
+                  $map[$name] = $value;
+               }
+               continue;
+            }
+
+            if ($class >= 3) {
+               if ($regular) {
+                  return $this->reset($stream, Errors::Protocol);
+               }
+               if ($class === 3) {
+                  if ($method !== null) {
+                     return $this->reset($stream, Errors::Protocol);
+                  }
+                  $method = $value;
+               }
+               else if ($class === 4) {
+                  if ($scheme !== null) {
+                     return $this->reset($stream, Errors::Protocol);
+                  }
+                  $scheme = $value;
+               }
+               else if ($class === 5) {
+                  if ($target !== null) {
+                     return $this->reset($stream, Errors::Protocol);
+                  }
+                  $target = $value;
+               }
+               else {
+                  if ($authority !== null) {
+                     return $this->reset($stream, Errors::Protocol);
+                  }
+                  $authority = $value;
+               }
+               continue;
+            }
+
+            if ($class === 2) {
+               $regular = true;
+               // ? Single, digit-only declaration
+               if ($size !== null || ctype_digit($value) === false) {
+                  return $this->reset($stream, Errors::Protocol);
+               }
+               $size = (int) $value;
+               $map[$name] = $value;
+               continue;
+            }
+
+            return $this->reset($stream, Errors::Protocol);
+         }
+
+         // ? Mandatory pseudo-headers (RFC 9113 §8.3.1)
+         if ($method === null || $method === '' || $scheme === null || $scheme === '' || $target === null || $target === '') {
+            return $this->reset($stream, Errors::Protocol);
+         }
+         // ? Transport scheme parity: h2c serves `http`, TLS-ALPN serves `https`.
+         if ($scheme !== ($Connection->encrypted ? 'https' : 'http')) {
+            return $this->reset($stream, Errors::Protocol);
+         }
+         // ? Match HTTP/1.1 request-target cap before routing.
+         if (strlen($target) > 8192) {
+            return $this->refuse($stream, 414);
+         }
+         // ? RFC 9113 §8.3.1: `:path` must start with `/` or be `*` (OPTIONS only).
+         if ($target[0] !== '/' && ($target !== '*' || $method !== 'OPTIONS')) {
+            return $this->reset($stream, Errors::Protocol);
+         }
+         // ? Method policy mirrors the hardened HTTP/1.1 parser: only framework-
+         //   supported methods reach routing/middleware. Everything else is
+         //   answered at the stream boundary so HTTP/2 cannot bypass HTTP/1.1
+         //   method gates (TRACE, extension verbs, etc.).
+         if (
+            $method !== 'GET'
+            && $method !== 'POST'
+            && $method !== 'HEAD'
+            && $method !== 'PUT'
+            && $method !== 'PATCH'
+            && $method !== 'DELETE'
+            && $method !== 'OPTIONS'
+         ) {
+            if ($method === 'TRACE' || $method === 'CONNECT') {
+               return $this->refuse($stream, 501);
+            }
+            // ? RFC 9110 §9.1 / RFC 9113 §8.3.1: malformed method tokens are a
+            //   stream protocol error; unrecognized valid tokens get 501.
+            if (strspn($method, RequestFrame::TCHAR) !== strlen($method)) {
+               return $this->reset($stream, Errors::Protocol);
+            }
+            return $this->refuse($stream, 501);
+         }
+
+         // @ `:authority` is authoritative for the host (RFC 9113 §8.3.1)
+         if ($authority !== null && $authority !== '') {
+            $map['host'] = $authority;
+         }
+         else if (isSet($map['host']) && is_array($map['host']) === false) {
+            $authority = $map['host'];
+         }
+         else {
+            return $this->reset($stream, Errors::Protocol);
+         }
+
+         // ? Authority grammar, before the allowlist reads it. `:authority` is the
+         //   HTTP/2 spelling of Host and carries the same RFC 9110 §7.2 shape, so
+         //   userinfo must be refused here too — `allow()` strips a port by the
+         //   LAST colon, which reduces `allowed:@evil` to the allowed name while
+         //   `Request::$host` keeps the hostile value for the application.
+         if ($authority !== $this->checkedAuthority) {
+            if (RequestFrame::check($authority) === false) {
+               return $this->refuse($stream, 400);
+            }
+            if (strlen($authority) <= 255) {
+               $this->checkedAuthority = $authority;
+            }
+         }
+
+         // ? Host allowlist (same policy as HTTP/1.1 decode)
+         if (Request::$allowedHosts !== [] && Request::allow($authority) === false) {
             return $this->refuse($stream, 400);
          }
-         if (strlen($authority) <= 255) {
-            $this->checkedAuthority = $authority;
+
+         // ? Request body caps apply from the declared length on
+         if ($size !== null && $size > Request::$maxBodySize) {
+            return $this->refuse($stream, 413);
          }
-      }
 
-      // ? Host allowlist (same policy as HTTP/1.1 decode)
-      if (Request::$allowedHosts !== [] && Request::allow($authority) === false) {
-         return $this->refuse($stream, 400);
-      }
+         // ! Persistent decoded heads share both the per-connection transport
+         //   ceiling and the worker-wide Buffers authority. Charge BEFORE the
+         //   Stream adopts the map so pressure cannot create untracked owners.
+         $head = $this->price($list, count($fields));
+         if ($head === null) {
+            return $this->fail(
+               $Package,
+               Errors::EnhanceYourCalm,
+               'request head accounting overflow'
+            );
+         }
 
-      // ? Request body caps apply from the declared length on
-      if ($size !== null && $size > Request::$maxBodySize) {
-         return $this->refuse($stream, 413);
-      }
-
-      // ! Persistent decoded heads share both the per-connection transport
-      //   ceiling and the worker-wide Buffers authority. Charge BEFORE the
-      //   Stream adopts the map so pressure cannot create untracked owners.
-      $head = $this->price($list, count($fields));
-      if ($head === null) {
-         return $this->fail(
-            $Package,
-            Errors::EnhanceYourCalm,
-            'request head accounting overflow'
-         );
+         if (
+            $exact
+            && $memoGen >= 0 // @phpstan-ignore greaterOrEqual.alwaysFalse ($Expand writes $memoGen by reference)
+            && ($this->ending === false || $size === null || $size === 0)
+            && strlen($block) <= 512
+            && count($fields) <= 24
+         ) {
+            if ($block === $this->memoBlock) {
+               // @ 2nd consecutive identical sighting: allocate `$memo` and
+               //   promote URI/query pre-fill for bodyless `<= 256 B` targets
+               //   (flat ASCII `<= 8` keys only; avoids nested query parsing).
+               if ($this->ending && strlen($target) <= 256) {
+                  $mark = strpos($target, '?');
+                  $locator = $mark === false ? $target : substr($target, 0, $mark);
+                  $URL = rtrim($locator, '/');
+                  $query = $mark === false ? '' : substr($target, $mark + 1);
+                  $queries = null;
+                  if ($query === '') {
+                     $queries = [];
+                  }
+                  else if (
+                     strpbrk($query, "%+[] \t.") === false
+                     && substr_count($query, '&') <= 7
+                     && ini_get('arg_separator.input') === '&'
+                     && (int) ini_get('max_input_vars') >= 8
+                  ) {
+                     $queries = [];
+                     foreach (explode('&', $query) as $pair) {
+                        if ($pair === '') {
+                           continue;
+                        }
+                        $eq = strpos($pair, '=');
+                        if ($eq === false) {
+                           $queries[$pair] = '';
+                        }
+                        else if ($eq > 0) {
+                           $queries[substr($pair, 0, $eq)] = substr($pair, $eq + 1);
+                        }
+                     }
+                  }
+                  $URICache = [$URL, $query, $queries];
+               }
+               $this->memo = [
+                  $memoGen,
+                  $Connection->encrypted,
+                  $method,
+                  $scheme,
+                  $target,
+                  $authority,
+                  $map,
+                  $size,
+                  $head,
+                  $list,
+                  $HPACK,
+                  $URICache,
+               ];
+            }
+            else {
+               // @ 1st sighting of a new cacheable block: record raw bytes only
+               //   so rotating URIs allocate zero 12-slot memo arrays.
+               $this->memoBlock = $block;
+               $this->memo = null;
+            }
+         }
       }
 
       // ? Zero-stream synchronous GET fast path: bodyless END_STREAM request
       //   on exact Decoder_HTTP2 skips Stream/Buffers allocation and ledger
       //   reserve/release while keeping fail-closed pure-int admission and
       //   transparent lazy materialization via `$this->Streams` `&get` hook.
-      $backpressured = $Package->pendingBuffer !== ''
-         || $Package->pendingResponses !== []
-         || $Package->writeRegistered;
       if (
          $this->ending
-         && ($this->counters & self::FLAG_EXACT) !== 0
+         && $exact
          && $this->outbox === ''
-         && $backpressured === false
+         && $Package->pendingBuffer === ''
+         && $Package->pendingResponses === []
+         && $Package->writeRegistered === false
          && ($size === null || $size === 0)
          && $head > 0
          && $head <= 0xFFFF_FFFF
@@ -2146,6 +2382,11 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
 
          $Request = new Request;
          $Request->adopt($Package, $method, $target, $fields, '', $stream);
+         if ($URICache !== null) {
+            /** @var Closure(object, array{0: string, 1: string, 2: null|array<string, string|string[]>}): void $Prime */
+            $Prime = self::$Prime;
+            $Prime($Request, $URICache);
+         }
          Server::$Request = $Request;
 
          $this->syncStream = ($stream << 32) | $head;
@@ -2204,8 +2445,15 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $hadIncomplete = $this->ending === false && $this->incompleteCount > 0;
       $Stream->method = $method;
       $Stream->target = $target;
-      $Stream->scheme = $scheme;
-      $Stream->authority = $authority;
+      if ($hit) {
+         /** @var array{0: int, 1: bool, 2: string, 3: string, 4: string, 5: string, 6: array<string, string|array<int, string>>, 7: null|int, 8: int, 9: int, 10: HPACK, 11: null|array{0: string, 1: string, 2: null|array<string, string|string[]>}} $memo */
+         $Stream->scheme = $memo[3];
+         $Stream->authority = $memo[5];
+      }
+      else {
+         $Stream->scheme = $scheme;
+         $Stream->authority = $authority;
+      }
       $Stream->fields = $map;
       if ($size !== null) {
          $Stream->length = $size;
@@ -2244,7 +2492,12 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
             || $deadline < $this->timerDeadline
          )
       ) {
-         $this->watch();
+         if ($exact && $readMore && $this->timer === 0) {
+            $this->counters |= self::FLAG_WATCH_DIRTY;
+         }
+         else {
+            $this->watch();
+         }
       }
 
       // ?: END_STREAM on HEADERS — bodyless request, dispatch now
@@ -4093,6 +4346,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $this->counters &= self::FLAG_EXACT;
       $this->syncStream = 0;
       $this->syncMeta = null;
+      $this->memoBlock = '';
+      $this->memo = null;
       $this->continuations = 0;
       if ($this->reclaimable && $this->Package !== null) {
          $this->unmark($this->Package);
@@ -5058,6 +5313,33 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          },
          null,
          TCP_Packages::class
+      );
+      self::$HPACKGen = Closure::bind(
+         static function (object $HPACK): int {
+            /** @var HPACK $HPACK */
+            return $HPACK->generation;
+         },
+         null,
+         HPACK::class
+      );
+      self::$HPACKTotal = Closure::bind(
+         static function (object $HPACK, int $total): void {
+            /** @var HPACK $HPACK */
+            $HPACK->total = $total;
+         },
+         null,
+         HPACK::class
+      );
+      self::$Prime = Closure::bind(
+         /** @param array{0: string, 1: string, 2: null|array<string, string|string[]>} $URICache */
+         static function (object $Request, array $URICache): void {
+            /** @var Request $Request */
+            $Request->_URL = $URICache[0];
+            $Request->_query = $URICache[1];
+            $Request->_queries = $URICache[2];
+         },
+         null,
+         Request::class
       );
    }
 
