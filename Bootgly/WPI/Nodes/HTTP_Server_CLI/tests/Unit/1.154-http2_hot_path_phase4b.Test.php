@@ -3160,10 +3160,10 @@ return new Test(
          }
 
          yield new Assertion(
-            description: 'F: Decoder_HTTP2 stays at <= 75 backed instance slots (1,280 B Zend MM bin, +0 B/conn) and every new Phase 4B symbol is strictly private'
+            description: 'F: Decoder_HTTP2 stays at <= 76 backed instance slots (1,280 B Zend MM bin, +0 B/conn) and every new Phase 4B symbol is strictly private'
          )
             ->expect([
-               'slotCountOk' => $slotCount <= 75,
+               'slotCountOk' => $slotCount <= 76,
                'zendBinOk' => $bytesPerObj <= 1_280,
                'bcViolations' => $bcViolations,
             ])

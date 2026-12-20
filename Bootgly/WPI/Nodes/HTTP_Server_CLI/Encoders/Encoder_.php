@@ -757,6 +757,9 @@ class Encoder_ extends Encoders
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
          }
+         else if ($Request->stream !== 0 && $Packages->decoded instanceof Decoder_HTTP2) {
+            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
+         }
          $Exchange?->finish(null);
          throw $Throwable;
       }
@@ -1024,6 +1027,9 @@ class Encoder_ extends Encoders
                   self::$Tainted ??= new WeakMap;
                   self::$Tainted[$Request] = true;
                }
+               else if ($Packages->decoded instanceof Decoder_HTTP2) {
+                  $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
+               }
                // @ The deferred work reads its own snapshot (`capture()`): the live
                //   head is no longer needed on this connection.
                if ($Request->pinned === false) {
@@ -1095,6 +1101,9 @@ class Encoder_ extends Encoders
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
          }
+         else if ($Packages->decoded instanceof Decoder_HTTP2) {
+            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
+         }
          // @ The deferred work reads its own snapshot (`capture()`): the live
          //   head is no longer needed on this connection.
          if ($Request->pinned === false) {
@@ -1133,6 +1142,9 @@ class Encoder_ extends Encoders
          if ($Request->stream === 0) {
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
+         }
+         else if ($Packages->decoded instanceof Decoder_HTTP2) {
+            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
          }
          // @ The deferred work reads its own snapshot (`capture()`): the live
          //   head is no longer needed on this connection.
@@ -1307,6 +1319,9 @@ class Encoder_ extends Encoders
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
          }
+         else if ($Packages->decoded instanceof Decoder_HTTP2) {
+            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
+         }
          // @ The deferred work reads its own snapshot (`capture()`): the live
          //   head is no longer needed on this connection.
          if ($Request->pinned === false) {
@@ -1325,6 +1340,9 @@ class Encoder_ extends Encoders
          if (self::$deferrals !== $deferrals && $Request->stream === 0) {
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
+         }
+         else if ($Request->stream !== 0 && $Packages->decoded instanceof Decoder_HTTP2) {
+            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
          }
 
          return '';
@@ -1485,6 +1503,9 @@ class Encoder_ extends Encoders
          if (self::$deferrals !== $deferrals && $Request->stream === 0) {
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
+         }
+         else if ($Request->stream !== 0 && $Packages->decoded instanceof Decoder_HTTP2) {
+            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
          }
          $Exchange?->finish(null);
          throw $Throwable;

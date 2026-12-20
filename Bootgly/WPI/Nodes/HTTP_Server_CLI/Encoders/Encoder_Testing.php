@@ -367,6 +367,9 @@ class Encoder_Testing extends Encoders
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
          }
+         else if ($Request->stream !== 0 && $Packages->decoded instanceof Decoder_HTTP2) {
+            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
+         }
          $Exchange?->finish(null);
          throw $Throwable;
       }
@@ -382,6 +385,9 @@ class Encoder_Testing extends Encoders
          if (self::$deferrals !== $deferrals && $Request->stream === 0) {
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
+         }
+         else if ($Request->stream !== 0 && $Packages->decoded instanceof Decoder_HTTP2) {
+            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
          }
          $Exchange?->finish(null);
          throw $Throwable;
@@ -593,6 +599,9 @@ class Encoder_Testing extends Encoders
                   self::$Tainted ??= new WeakMap;
                   self::$Tainted[$Request] = true;
                }
+               else if ($Packages->decoded instanceof Decoder_HTTP2) {
+                  $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
+               }
                if ($Request->pinned === false) {
                   $Request->shed();
                }
@@ -641,6 +650,9 @@ class Encoder_Testing extends Encoders
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
          }
+         else if ($Packages->decoded instanceof Decoder_HTTP2) {
+            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
+         }
          if ($Request->pinned === false) {
             $Request->shed();
          }
@@ -669,6 +681,9 @@ class Encoder_Testing extends Encoders
          if ($Request->stream === 0) {
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
+         }
+         else if ($Packages->decoded instanceof Decoder_HTTP2) {
+            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
          }
          if ($Request->pinned === false) {
             $Request->shed();
@@ -820,6 +835,9 @@ class Encoder_Testing extends Encoders
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
          }
+         else if ($Packages->decoded instanceof Decoder_HTTP2) {
+            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
+         }
          if ($Request->pinned === false) {
             $Request->shed();
          }
@@ -832,6 +850,9 @@ class Encoder_Testing extends Encoders
          if (self::$deferrals !== $deferrals && $Request->stream === 0) {
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
+         }
+         else if ($Request->stream !== 0 && $Packages->decoded instanceof Decoder_HTTP2) {
+            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
          }
 
          return '';
@@ -922,6 +943,9 @@ class Encoder_Testing extends Encoders
          if (self::$deferrals !== $deferrals && $Request->stream === 0) {
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
+         }
+         else if ($Request->stream !== 0 && $Packages->decoded instanceof Decoder_HTTP2) {
+            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
          }
          $Exchange?->finish(null);
          throw $Throwable;
