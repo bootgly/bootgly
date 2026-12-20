@@ -172,10 +172,15 @@ return new Test(
          $DynamicProperty = $Reflection->getProperty('dynamic');
          $SizeProperty = $Reflection->getProperty('size');
          $Dynamic = $DynamicProperty->getValue($Decoder->HPACK);
+         $Classified = $Reflection->hasProperty('classified')
+            ? $Reflection->getProperty('classified')->getValue($Decoder->HPACK)
+            : [];
          $size = $SizeProperty->getValue($Decoder->HPACK);
 
          return [
-            'entries' => is_array($Dynamic) ? count($Dynamic) : -1,
+            'entries' => is_array($Dynamic) && is_array($Classified)
+               ? count($Dynamic) + count($Classified)
+               : -1,
             'bytes' => is_int($size) ? $size : -1,
          ];
       };

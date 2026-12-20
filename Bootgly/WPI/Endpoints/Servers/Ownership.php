@@ -45,6 +45,12 @@ final class Ownership
     * @var null|WeakMap<object,Scope>
     */
    private static null|WeakMap $Scopes = null;
+   /**
+    * Count of open (non-closed) `Lifetime` scopes currently registered in
+    * `$Scopes`. While zero, `close()` on an already-closed `Lifetime` scope
+    * returns in O(1) without probing or allocating `$Scopes`.
+    */
+   private static int $liveLifetimes = 0;
 
 
    /**
@@ -95,6 +101,9 @@ final class Ownership
             $State = new Scope;
             $State->Owners[spl_object_id($Owner)] = $Owner;
             $Scopes[$Scope] = $State;
+            if ($Scope instanceof Lifetime) {
+               self::$liveLifetimes++;
+            }
 
             return $State;
          }
@@ -186,7 +195,20 @@ final class Ownership
     */
    public static function close (object $Scope): void
    {
-      $Scopes = self::$Scopes ??= new WeakMap;
+      if ($Scope instanceof Lifetime && $Scope->closed && self::$liveLifetimes === 0) {
+         return;
+      }
+
+      $Scopes = self::$Scopes;
+      if ($Scopes === null) {
+         if ($Scope instanceof Lifetime && $Scope->closed) {
+            return;
+         }
+         $Scopes = self::$Scopes = new WeakMap;
+      }
+      else if ($Scopes->count() === 0) {
+         self::$liveLifetimes = 0;
+      }
       $State = $Scopes[$Scope] ?? null;
 
       // ? A Lifetime scope with no entry — the common HTTP/2 stream, nothing
@@ -215,6 +237,9 @@ final class Ownership
 
       if ($State->Owners === []) {
          $State->closed = true;
+         if ($Scope instanceof Lifetime && self::$liveLifetimes > 0) {
+            self::$liveLifetimes--;
+         }
 
          return;
       }
@@ -234,6 +259,9 @@ final class Ownership
       //   never attaches again.
       $State->closed = true;
       $State->Owners = [];
+      if ($Scope instanceof Lifetime && self::$liveLifetimes > 0) {
+         self::$liveLifetimes--;
+      }
 
       foreach ($Pending as $Owner) {
          try {
