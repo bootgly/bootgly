@@ -261,22 +261,21 @@ class Request
    private null|string $_URL = null;
    public string $URL {
       get {
-         if ($this->_URL !== null) {
-            return $this->_URL;
+         $locator = $this->_URL;
+         if ($locator === null) {
+            $query = strpos($this->URI, '?');
+            $locator = $query === false ? $this->URI : substr($this->URI, 0, $query);
+            $locator = rtrim($locator, '/');
+            $this->_URL = $locator;
          }
-
-         $query = strpos($this->URI, '?');
-         $locator = $query === false ? $this->URI : substr($this->URI, 0, $query);
-
-         $locator = rtrim($locator, '/');
 
          $base = $this->base;
          if ($base && substr($locator, 0, strlen($base)) === $base) {
             // @ Return relative location
-            $locator = substr($locator, strlen($base));
+            return substr($locator, strlen($base));
          }
 
-         return $this->_URL = $locator;
+         return $locator;
       }
    }
    /**

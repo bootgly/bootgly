@@ -807,6 +807,8 @@ class Response extends Server\Response
 
       $Stream = $H2->Streams[$Request->stream] ?? null;
       if ($Stream === null) {
+         $Cancellation->cancel();
+
          return;
       }
 
@@ -3222,6 +3224,19 @@ class Response extends Server\Response
          }
       }
 
+      if (
+         $Request !== null
+         && $Request->stream !== 0
+         && $Package->decoded instanceof Decoder_HTTP2
+         && isSet($Package->decoded->Streams[$Request->stream]) === false
+      ) {
+         $this->deferred = true;
+         $Exchange?->finish(null);
+         $Parent?->cancel();
+
+         return $this;
+      }
+
       $this->deferred = true;
       $Response = null;
       $DeferredRequest = null;
@@ -3354,6 +3369,7 @@ class Response extends Server\Response
          $Response->retain($Cancellation, $ConnectionScope);
          if ($Cancellation->settled) {
             $Exchange?->finish(null);
+            $Parent?->cancel();
 
             return $this;
          }

@@ -213,7 +213,7 @@ return new Test(
       // @ The one way: the trait's __debugInfo, #[Secret] on the stored properties only
       $Trait = new ReflectionMethod(Redactable::class, '__debugInfo');
       $expected = [
-         'Decoder_HTTP2' => ['buffer', 'fragments'],
+         'Decoder_HTTP2' => ['buffer', 'fragments', 'memo', 'memoBlock', 'syncMeta'],
          'HTTP2\HPACK' => ['classified', 'coded', 'dynamic', 'pathEntry', 'plain'],
       ];
       $deviations = [];

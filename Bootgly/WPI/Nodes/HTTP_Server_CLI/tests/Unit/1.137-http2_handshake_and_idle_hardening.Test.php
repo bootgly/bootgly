@@ -35,6 +35,7 @@ use Closure;
 use Fiber;
 use Generator;
 use LogicException;
+use ReflectionClassConstant;
 use ReflectionMethod;
 use ReflectionProperty;
 use RuntimeException;
@@ -2894,8 +2895,9 @@ return new Test(
          //   R12-PL1-TCP (inline defer cancelled Exchange records null),
          //   R12-PL1-Sec (circular-priority trailer keeps peak/last),
          //   R12-PL2-Sec (expire() charges count() churn cap)
-         $PumpingProp = new ReflectionProperty(Decoder_HTTP2::class, 'pumping');
-         $MoreDataProp = new ReflectionProperty(Decoder_HTTP2::class, 'moreData');
+         $CountersProp = new ReflectionProperty(Decoder_HTTP2::class, 'counters');
+         $FLAG_PUMPING = (int) (new ReflectionClassConstant(Decoder_HTTP2::class, 'FLAG_PUMPING'))->getValue();
+         $FLAG_MORE_DATA = (int) (new ReflectionClassConstant(Decoder_HTTP2::class, 'FLAG_MORE_DATA'))->getValue();
 
          // T1a (R12-H1): incomplete POST + PING + stream rotation (POST 3 + RST 1) arms idleDeadline
          // while opened===1 and fails GOAWAY(NO_ERROR) when expire() fires
@@ -3201,12 +3203,11 @@ return new Test(
          $t8ResumePumpingSetsMoreData = false;
          if ($DecT8 instanceof Decoder_HTTP2 && isSet($DecT8->Streams[1])) {
             $DecT8->window = 65_535;
-            $PumpingProp->setValue($DecT8, true);
-            $MoreDataProp->setValue($DecT8, false);
+            $baseCounters = (int) $CountersProp->getValue($DecT8);
+            $CountersProp->setValue($DecT8, ($baseCounters | $FLAG_PUMPING) & ~$FLAG_MORE_DATA);
             $DecT8->resume();
-            $t8ResumePumpingSetsMoreData = $MoreDataProp->getValue($DecT8) === true;
-            $PumpingProp->setValue($DecT8, false);
-            $MoreDataProp->setValue($DecT8, false);
+            $t8ResumePumpingSetsMoreData = ((int) $CountersProp->getValue($DecT8) & $FLAG_MORE_DATA) !== 0;
+            $CountersProp->setValue($DecT8, $baseCounters & ~($FLAG_PUMPING | $FLAG_MORE_DATA));
          }
          TCP_Server_CLI::$connectionIdleTimeout = 15;
          SAPI::$Handler = static fn (Request $R, Response $Res): Response => $Res(body: 'ok');
