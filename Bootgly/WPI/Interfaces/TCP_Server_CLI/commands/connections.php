@@ -25,6 +25,7 @@ use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\CLI\Command;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI as Server;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages;
 
 
 return new class extends Command
@@ -55,6 +56,20 @@ return new class extends Command
 
             $Server->Logger->log(debug: PHP_EOL . "Worker #{$worker}:" . PHP_EOL);
 
+            /** @var Closure(Packages): array{0: int, 1: int} $Counts */
+            $Counts = Closure::bind(
+               static function (Packages $Package): array {
+                  return $Package->Transfer === null
+                     ? [0, 0]
+                     : [
+                        count($Package->Transfer->downloading),
+                        count($Package->Transfer->uploading),
+                     ];
+               },
+               null,
+               Packages::class
+            );
+
             foreach (Connections::$Connections as $Connection) {
                $Server->Logger->log(info: 'Connection ID #' . $Connection->id . ':' . PHP_EOL);
 
@@ -67,6 +82,7 @@ return new class extends Command
                   default                         => 'UNKNOWN'
                };
                $IP = filter_var($Connection->ip, FILTER_VALIDATE_IP);
+               [$downloads, $uploads] = ($Counts)($Connection);
 
                // ! Security boundary: diagnostic output is an explicit scalar
                //   allowlist. Remote buffers are represented only by lengths;
@@ -92,8 +108,8 @@ return new class extends Command
                   'decoder' => $Connection->Decoder === null ? 'DEFAULT' : 'CUSTOM',
                   'encoder' => $Connection->Encoder === null ? 'DEFAULT' : 'CUSTOM',
                   'decoded' => $Connection->decoded === null ? 'NONE' : 'PRESENT',
-                  'downloads' => (string) count($Connection->downloading),
-                  'uploads' => (string) count($Connection->uploading),
+                  'downloads' => (string) $downloads,
+                  'uploads' => (string) $uploads,
                ];
 
                foreach ($metadata as $key => $value) {

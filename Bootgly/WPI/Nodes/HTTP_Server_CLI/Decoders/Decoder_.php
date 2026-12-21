@@ -31,6 +31,7 @@ use Bootgly\WPI\Endpoints\Servers\Packages;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCP_Packages;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages\Transfer;
 use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI as Server;
@@ -155,7 +156,13 @@ class Decoder_ extends Decoders
    //   Reference alias to `TCP_Packages::$rebound`, bound once per worker so
    //   `$Package instanceof Connection` short-circuits unless peer-rebound.
    private static bool $rebound = false;
+   //   Reference alias to `TCP_Packages::$hasPendingResponses`, bound once per
+   //   worker so pipelined HTTP/1.1 skips the `$Package->pendingResponses`
+   //   virtual hook unless at least one response is queued.
+   private static bool $hasPendingResponses = false;
    private static bool $bound = false;
+   /** @var null|Closure(object): bool */
+   private static null|Closure $HasPending = null;
    /** @var null|Closure(TCP_Packages): int */
    private static null|Closure $Owed = null;
    /** @var null|Closure(TCP_Packages, int): (null|Connection) */
@@ -179,7 +186,7 @@ class Decoder_ extends Decoders
       //   earlier responses remain undrained and owed responses hit `MAX_PIPELINE`,
       //   so multipart uploads or handlers never leak temp files/quota.
       if (
-         ($Package->pendingBuffer !== '' || $Package->pendingResponses !== [])
+         ($Package->pendingBuffer !== '' || (self::$hasPendingResponses && self::$HasPending !== null && (self::$HasPending)($Package)))
          && self::tally($Package) >= self::MAX_PIPELINE
       ) {
          ($Connection ?? $Package->Connection)->close();
@@ -314,7 +321,7 @@ class Decoder_ extends Decoders
                $scan = $end + 4;
             }
             if ($heads >= self::MAX_PIPELINE) {
-               if ($Package->pendingBuffer !== '' || $Package->pendingResponses !== []) {
+               if ($Package->pendingBuffer !== '' || (self::$hasPendingResponses && self::$HasPending !== null && (self::$HasPending)($Package))) {
                   ($Connection ?? $Package->Connection)->close();
                }
                else {
@@ -369,7 +376,8 @@ class Decoder_ extends Decoders
             }
             $Package->decoded = $Request;
          }
-         $Request->assume($Template, $Connection ?? $Package->Connection);
+         $Peer = $Connection ?? $Package->Connection;
+         $Request->assume($Template, $Peer);
          Server::$Request = $Request;
 
          $Package->consumed = $size + $skipped;
@@ -733,12 +741,34 @@ class Decoder_ extends Decoders
          TCP_Packages::class
       );
       self::$rebound = &$ReboundRef();
+      $PendingResponsesRef = Closure::bind(
+         static function & (): bool {
+            return TCP_Packages::$hasPendingResponses;
+         },
+         null,
+         TCP_Packages::class
+      );
+      self::$hasPendingResponses = &$PendingResponsesRef();
+      self::$HasPending = Closure::bind(
+         static function (object $Package): bool {
+            if (TCP_Packages::$PendingWatch === null || count(TCP_Packages::$PendingWatch) === 0) {
+               TCP_Packages::$PendingWatch = null;
+               TCP_Packages::$hasPendingResponses = false;
+
+               return false;
+            }
+            /** @var TCP_Packages $Package */
+            return $Package->Transfer !== null && $Package->Transfer->pendingResponses !== [];
+         },
+         null,
+         TCP_Packages::class
+      );
    }
    /** Read owed responses still buffered in `$pendingBuffer`/`$pendingResponses`. */
    private static function tally (TCP_Packages $Package): int
    {
       self::$Owed ??= Closure::bind(
-         static fn (TCP_Packages $Package): int => $Package->owedResponses,
+         static fn (TCP_Packages $Package): int => $Package->Transfer !== null ? $Package->Transfer->owedResponses : 0,
          null,
          TCP_Packages::class
       );
@@ -750,13 +780,17 @@ class Decoder_ extends Decoders
    {
       self::$ArmDeadline ??= Closure::bind(
          static function (TCP_Packages $Package, int $timeout): null|Connection {
-            if ($Package->carryStarted === 0) {
+            $Transfer = $Package->Transfer ??= new Transfer;
+            if ($Transfer->carryStarted === 0) {
                $now = time();
-               $Package->carryStarted = $now;
-               $Package->carryDeadline = $now + $timeout;
+               $Transfer->carryStarted = $now;
+               $Transfer->carryDeadline = $now + $timeout;
             }
 
-            return $Package->Peer ?? ($Package instanceof Connection ? $Package : null);
+            return (TCP_Packages::$rebound === false && $Package instanceof Connection)
+               ? $Package
+               : ((TCP_Packages::$Peers !== null ? (TCP_Packages::$Peers[$Package] ?? null) : null)
+                  ?? ($Package instanceof Connection ? $Package : null));
          },
          null,
          TCP_Packages::class

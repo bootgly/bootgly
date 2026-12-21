@@ -14,6 +14,7 @@ namespace Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use const SO_LINGER;
 use const SO_MEMINFO;
 use const SOL_SOCKET;
+use function count;
 use function defined;
 use function fclose;
 use function function_exists;
@@ -32,6 +33,7 @@ use function strlen;
 use function time;
 use Closure;
 use Socket;
+use stdClass;
 use Throwable;
 use WeakMap;
 
@@ -55,8 +57,65 @@ class Connection extends Packages
     *
     * @var array<int>
     */
-   public array $timers;
-   public int $expiration;
+   public array $timers {
+      &get {
+         self::$Timers ??= new WeakMap;
+         $Box = self::$Timers[$this] ??= new stdClass;
+         if (isSet($Box->timers) === false) {
+            $Box->timers = [];
+         }
+         /** @var array<int> $timers */
+         $timers = &$Box->timers;
+
+         return $timers;
+      }
+      set (array $value) {
+         if ($value === []) {
+            if (self::$Timers !== null) {
+               unset(self::$Timers[$this]);
+            }
+
+            return;
+         }
+         self::$Timers ??= new WeakMap;
+         $Box = self::$Timers[$this] ??= new stdClass;
+         $Box->timers = $value;
+      }
+   }
+   public int $expiration {
+      get {
+         if (self::$ActivityOverflow !== null && isSet(self::$ActivityOverflow[$this][0])) {
+            return self::$ActivityOverflow[$this][0];
+         }
+
+         return $this->activity & 0x7FFFFFFF;
+      }
+      set (int $value) {
+         if ($value >= 0 && $value <= 0x7FFFFFFF) {
+            if (self::$ActivityOverflow !== null && isSet(self::$ActivityOverflow[$this])) {
+               $entry = self::$ActivityOverflow[$this];
+               unset($entry[0]);
+               if ($entry === []) {
+                  unset(self::$ActivityOverflow[$this]);
+                  if (count(self::$ActivityOverflow) === 0) {
+                     self::$ActivityOverflow = null;
+                  }
+               }
+               else {
+                  self::$ActivityOverflow[$this] = $entry;
+               }
+            }
+            $this->activity = ($this->activity & ~0x7FFFFFFF) | $value;
+
+            return;
+         }
+         self::$ActivityOverflow ??= new WeakMap;
+         $entry = self::$ActivityOverflow[$this] ?? [];
+         $entry[0] = $value;
+         self::$ActivityOverflow[$this] = $entry;
+         $this->activity &= ~0x7FFFFFFF;
+      }
+   }
 
    // * Data
    // @ Remote
@@ -68,11 +127,126 @@ class Connection extends Packages
    public private(set) int $listener = 0;
    public bool $encrypted = false;
    public bool $handshaking = false;
-   public int $handshakeTimer = 0;
+   public int $handshakeTimer {
+      get => self::$HandshakeTimers !== null ? (self::$HandshakeTimers[$this] ?? 0) : 0;
+      set (int $value) {
+         if ($value === 0) {
+            if (self::$HandshakeTimers !== null) {
+               unset(self::$HandshakeTimers[$this]);
+            }
+
+            return;
+         }
+         self::$HandshakeTimers ??= new WeakMap;
+         self::$HandshakeTimers[$this] = $value;
+      }
+   }
    public int $status;
    // @ State
-   public int $started;
-   public int $used;
+   // Packed lifecycle ints (bits 0..62, non-negative):
+   //   bits 0..29:  $cadence (30-bit unsigned, 0..1_073_741_823 > Select::HORIZON)
+   //   bits 30..62: $started (33-bit unsigned UNIX wall second, year 2242;
+   //                out-of-range values spill losslessly to `$ActivityOverflow` key 2)
+   private int $life = 0;
+   public int $started {
+      get {
+         if (self::$ActivityOverflow !== null && isSet(self::$ActivityOverflow[$this][2])) {
+            return self::$ActivityOverflow[$this][2];
+         }
+
+         return ($this->life >> 30) & 0x1FFFFFFFF;
+      }
+      set (int $value) {
+         $hadDue = ($this->closeFlags & (1 << 36)) !== 0
+            || (self::$DueOverflow !== null && isSet(self::$DueOverflow[$this]));
+         $prevDue = $hadDue ? $this->due : 0;
+
+         if ($value >= 0 && $value <= 0x1FFFFFFFF) {
+            if (self::$ActivityOverflow !== null && isSet(self::$ActivityOverflow[$this])) {
+               $entry = self::$ActivityOverflow[$this];
+               unset($entry[2]);
+               if ($entry === []) {
+                  unset(self::$ActivityOverflow[$this]);
+                  if (count(self::$ActivityOverflow) === 0) {
+                     self::$ActivityOverflow = null;
+                  }
+               }
+               else {
+                  self::$ActivityOverflow[$this] = $entry;
+               }
+            }
+            $this->life = ($this->life & 0x3FFFFFFF) | ($value << 30);
+         }
+         else {
+            self::$ActivityOverflow ??= new WeakMap;
+            $entry = self::$ActivityOverflow[$this] ?? [];
+            $entry[2] = $value;
+            self::$ActivityOverflow[$this] = $entry;
+            $this->life &= 0x3FFFFFFF;
+         }
+
+         if ($hadDue && $prevDue !== 0) {
+            if ($value >= 0 && $value <= 0x1FFFFFFFF) {
+               $delta = $prevDue - $value;
+               if ($delta >= -33_554_432 && $delta <= 33_554_431) {
+                  if (self::$DueOverflow !== null && isSet(self::$DueOverflow[$this])) {
+                     unset(self::$DueOverflow[$this]);
+                     if (count(self::$DueOverflow) === 0) {
+                        self::$DueOverflow = null;
+                     }
+                  }
+                  $this->closeFlags = ($this->closeFlags & 0x0FFFFFFFFF)
+                     | (1 << 36)
+                     | (($delta & 0x3FFFFFF) << 37);
+
+                  return;
+               }
+            }
+            $this->closeFlags &= 0x0FFFFFFFFF;
+            self::$DueOverflow ??= new WeakMap;
+            self::$DueOverflow[$this] = $prevDue;
+         }
+      }
+   }
+   // Packed expiration & last-activity ints (bits 0..62, non-negative):
+   //   bits 0..30:  $expiration (31-bit unsigned, 0..2_147_483_647 > Select::HORIZON * 2)
+   //   bits 31..62: $used       (32-bit unsigned UNIX wall second, year 2106)
+   // Out-of-range values spill losslessly to `$ActivityOverflow` WeakMap.
+   private int $activity = 0;
+   public int $used {
+      get {
+         if (self::$ActivityOverflow !== null && isSet(self::$ActivityOverflow[$this][1])) {
+            return self::$ActivityOverflow[$this][1];
+         }
+
+         return ($this->activity >> 31) & 0xFFFFFFFF;
+      }
+      set (int $value) {
+         if ($value >= 0 && $value <= 0xFFFFFFFF) {
+            if (self::$ActivityOverflow !== null && isSet(self::$ActivityOverflow[$this])) {
+               $entry = self::$ActivityOverflow[$this];
+               unset($entry[1]);
+               if ($entry === []) {
+                  unset(self::$ActivityOverflow[$this]);
+                  if (count(self::$ActivityOverflow) === 0) {
+                     self::$ActivityOverflow = null;
+                  }
+               }
+               else {
+                  self::$ActivityOverflow[$this] = $entry;
+               }
+            }
+            $this->activity = ($this->activity & 0x7FFFFFFF) | ($value << 31);
+
+            return;
+         }
+         self::$ActivityOverflow ??= new WeakMap;
+         $entry = self::$ActivityOverflow[$this] ?? [];
+         $entry[1] = $value;
+         self::$ActivityOverflow[$this] = $entry;
+         $this->activity &= 0x7FFFFFFF;
+      }
+   }
    // @ Stats
    #public int $reads;
    public int $writes;
@@ -83,36 +257,127 @@ class Connection extends Packages
     * Wall second of this connection's next periodic check on the worker's
     * supervision sweep (see `watch()`); 0 while it has none there.
     */
-   public private(set) int $due = 0 {
+   public private(set) int $due {
+      get {
+         if (self::$DueOverflow !== null && isSet(self::$DueOverflow[$this])) {
+            return self::$DueOverflow[$this];
+         }
+         if (($this->closeFlags & (1 << 36)) === 0) {
+            return 0;
+         }
+         $anchor = ($this->life >> 30) & 0x1FFFFFFFF;
+         $raw = ($this->closeFlags >> 37) & 0x3FFFFFF;
+         $delta = ($raw & 0x2000000) !== 0 ? ($raw | ~0x3FFFFFF) : $raw;
+
+         return $anchor + $delta;
+      }
       set (int $due) {
-         $previous = $this->due;
-         $this->due = $due;
+         if (self::$DueOverflow !== null && isSet(self::$DueOverflow[$this])) {
+            $previous = self::$DueOverflow[$this];
+         }
+         else if (($this->closeFlags & (1 << 36)) === 0) {
+            $previous = 0;
+         }
+         else {
+            $anchor = ($this->life >> 30) & 0x1FFFFFFFF;
+            $raw = ($this->closeFlags >> 37) & 0x3FFFFFF;
+            $previous = $anchor + (($raw & 0x2000000) !== 0 ? ($raw | ~0x3FFFFFF) : $raw);
+         }
          // ? Lazy-forward timer wheel: forward `$due` slides stay in their
          //   current earlier bucket (re-placed when that bucket pops) instead
          //   of moving buckets on every active sweep tick; zeroing `$due`
          //   after `Connections::release()` skips `place()` when `$bucket === 0`.
+         if ($due === 0) {
+            $bucket = ($this->closeFlags >> 3) & 0x1FFFFFFFF;
+            $this->closeFlags &= 0x0FFFFFFFFF;
+            if (self::$DueOverflow !== null && isSet(self::$DueOverflow[$this])) {
+               unset(self::$DueOverflow[$this]);
+               if (count(self::$DueOverflow) === 0) {
+                  self::$DueOverflow = null;
+               }
+            }
+            if ($previous !== 0 && $bucket !== 0) {
+               self::place($this, 0);
+            }
+
+            return;
+         }
          if (
             $due !== $previous
             && ($due <= 0 || $previous <= 0 || $due < $previous)
-            && ($due !== 0 || $this->bucket !== 0)
          ) {
             self::place($this, $due);
+         }
+         $startedInline = self::$ActivityOverflow === null
+            || isSet(self::$ActivityOverflow[$this][2]) === false;
+         $anchor = ($this->life >> 30) & 0x1FFFFFFFF;
+         $delta = $due - $anchor;
+         if (
+            $startedInline
+            && $delta >= -33_554_432
+            && $delta <= 33_554_431
+         ) {
+            if (self::$DueOverflow !== null && isSet(self::$DueOverflow[$this])) {
+               unset(self::$DueOverflow[$this]);
+               if (count(self::$DueOverflow) === 0) {
+                  self::$DueOverflow = null;
+               }
+            }
+            $this->closeFlags = ($this->closeFlags & 0x0FFFFFFFFF)
+               | (1 << 36)
+               | (($delta & 0x3FFFFFF) << 37);
+         }
+         else {
+            $this->closeFlags &= 0x0FFFFFFFFF;
+            self::$DueOverflow ??= new WeakMap;
+            self::$DueOverflow[$this] = $due;
          }
       }
    }
    // Current bucket wall second in `Connections::$Buckets` (0 when unbucketed)
-   private int $bucket = 0;
+   /** @phpstan-ignore property.unused (read/written via Closure::bind from Connections::bucket() and tests) */
+   private int $bucket {
+      get => ($this->closeFlags >> 3) & 0x1FFFFFFFF;
+      set (int $value) {
+         $this->closeFlags = ($this->closeFlags & ~(0x1FFFFFFFF << 3)) | (($value & 0x1FFFFFFFF) << 3);
+      }
+   }
    // Seconds between two periodic checks on the sweep
-   private int $cadence = 0;
+   /** @phpstan-ignore property.unused (read/written via Reflection in tests; hot paths use $this->life bits 0..29) */
+   private int $cadence {
+      get => $this->life & 0x3FFFFFFF;
+      set (int $value) {
+         $this->life = ($this->life & ~0x3FFFFFFF) | ($value & 0x3FFFFFFF);
+      }
+   }
    // The check a protocol installed in place of the idle expiration
-   private null|Closure $Watcher = null;
+   /** @phpstan-ignore property.unused (read/written via Reflection in tests; hot paths use self::$Watchers) */
+   private null|Closure $Watcher {
+      get => self::$Watchers !== null ? (self::$Watchers[$this] ?? null) : null;
+      set (null|Closure $Watcher) {
+         if ($Watcher === null) {
+            if (self::$Watchers !== null) {
+               unset(self::$Watchers[$this]);
+            }
+
+            return;
+         }
+         self::$Watchers ??= new WeakMap;
+         self::$Watchers[$this] = $Watcher;
+      }
+   }
    // Unacknowledged kernel `SO_SNDBUF` byte threshold (4 KiB) above which a
    // closing socket aborts with `SO_LINGER {1, 0}` (`RST`) instead of leaving a
    // `FIN_WAIT_1`/`LAST_ACK`/`CLOSING` cgroup socket-buffer orphan (H-HSC-32).
    private const int ORPHAN_THRESHOLD = 4_096;
-   // Packed cold close/TLS teardown flags (bit 1: resetOnClose, bit 2:
-   // gracefulOnClose, bit 4: detached) — keeps `Connection` in the 1,536 B Zend
-   // MM bin while preserving the private property surface for tests (H-HSC-32).
+   // Packed close/TLS teardown flags, supervision bucket, and due delta
+   // (bits 0..62, non-negative):
+   //   bit 0 (1):    $resetOnClose
+   //   bit 1 (2):    $gracefulOnClose
+   //   bit 2 (4):    $detached
+   //   bits 3..35:   $bucket (33-bit unsigned wall second, year 2242)
+   //   bit 36:       dueNonZero flag
+   //   bits 37..62:  $due - $started (26-bit signed delta, ±1.06 years)
    private int $closeFlags = 0;
    /** @phpstan-ignore property.unused (read/written via Reflection and Closure::bind in tests) */
    private bool $resetOnClose {
@@ -135,6 +400,47 @@ class Connection extends Packages
          $this->closeFlags = $value ? ($this->closeFlags | 4) : ($this->closeFlags & ~4);
       }
    }
+   /**
+    * Lossless overflow storage for out-of-range `$expiration` (key `0`, `< 0`
+    * or `> 0x7FFFFFFF`), `$used` (key `1`, `< 0` or `> 0xFFFFFFFF`), and
+    * `$started` (key `2`, `< 0` or `> 0x1FFFFFFFF`) values. Stays `null` on
+    * 100% of production connections and returns to `null` when emptied.
+    *
+    * @var null|WeakMap<self, array{0?: int, 1?: int, 2?: int}>
+    */
+   private static null|WeakMap $ActivityOverflow = null;
+   /**
+    * Lossless overflow storage for `$due` values that cannot be encoded as a
+    * 26-bit signed delta from inline `$started` (`$started` overflowed in
+    * `$ActivityOverflow[2]`, or `abs($due - $started) > 33_554_431`). Stays
+    * `null` on 100% of normal supervision lifecycles — including bucket pops —
+    * and returns to `null` when emptied.
+    *
+    * @var null|WeakMap<self, int>
+    */
+   private static null|WeakMap $DueOverflow = null;
+   /**
+    * Lazily allocated legacy `Timer` id boxes for connections that use the
+    * non-sweep `Timer::add` path or explicit `$Connection->timers` mutation
+    * (0 backed slots on `Connection`, 0 allocations on `Poll`/`Select` workers).
+    *
+    * @var null|WeakMap<self, stdClass>
+    */
+   private static null|WeakMap $Timers = null;
+   /**
+    * Lazily allocated TLS handshake deadline timer ids (0 backed slots on
+    * `Connection`, 0 allocations on plaintext connections).
+    *
+    * @var null|WeakMap<self, int>
+    */
+   private static null|WeakMap $HandshakeTimers = null;
+   /**
+    * Lazily allocated custom supervision closures (e.g. WebSocket ping/pong;
+    * 0 backed slots on `Connection`, 0 allocations on default idle supervision).
+    *
+    * @var null|WeakMap<self, Closure>
+    */
+   private static null|WeakMap $Watchers = null;
    /**
     * Pre-TLS borrowed `Socket` handles imported before `stream_socket_enable_crypto()`
     * so `gauge()` / `examine()` can inspect `SO_MEMINFO['wmem_queued']` on active
@@ -174,6 +480,8 @@ class Connection extends Packages
    private static null|Closure $Harvest = null;
    /** @var null|Closure(self): void */
    private static null|Closure $Truncate = null;
+   /** @var null|Closure(self): void */
+   private static null|Closure $MarkUnbuffered = null;
 
 
    /**
@@ -193,24 +501,34 @@ class Connection extends Packages
       $this->ip = $IP;
       $this->port = $port;
 
-      // * Config
-      $this->timers = [];
+      // * Config / State
       // ! Seeded from the server knob; a subclass may still overwrite it
       //   before guard() arms the timer on the TLS path
-      $this->expiration = Server::$connectionIdleTimeout;
+      $expiration = Server::$connectionIdleTimeout;
+      $now = time();
+      if ($expiration >= 0 && $expiration <= 0x7FFFFFFF && $now <= 0xFFFFFFFF) {
+         $this->activity = $expiration | ($now << 31);
+      }
+      else {
+         $this->expiration = $expiration;
+         $this->used = $now;
+      }
 
       // * Metadata
       $this->id = (int) $Socket;
       $this->listener = $listener;
       $this->encrypted = false;
       $this->handshaking = $secure ?? isSet(Server::$context['ssl']);
-      $this->handshakeTimer = 0;
       $this->status = $this->handshaking
          ? Connections::STATUS_CONNECTING
          : Connections::STATUS_ESTABLISHED;
       // @ State
-      $this->started = time();
-      $this->used = time();
+      if ($now <= 0x1FFFFFFFF) {
+         $this->life = $now << 30;
+      }
+      else {
+         $this->started = $now;
+      }
       // @ Stats
       #$this->reads = 0;
       $this->writes = 0;
@@ -272,18 +590,21 @@ class Connection extends Packages
       // ! Idle expiration is gated by its own config, NOT by the stats
       //   flag: reaping idle connections is a resource-protection concern
       //   and must work with stats collection disabled (the default).
-      if ($this->expiration > 0) {
+      $expiration = self::$ActivityOverflow === null
+         ? ($this->activity & 0x7FFFFFFF)
+         : $this->expiration;
+      if ($expiration > 0) {
          // ? One timer owner per worker: on a loop with recurring timers
          //   the expiration rides the worker's supervision sweep, and the
          //   static Timer holds no task for this connection
-         if ($this->watch($this->expiration)) {
+         if ($this->watch($expiration)) {
             return;
          }
 
          $timer = Timer::add(
-            interval: $this->expiration,
+            interval: $expiration,
             handler: [$this, 'expire'],
-            args: [$this->expiration]
+            args: [$expiration]
          );
 
          // @ Set Connection timeout expiration
@@ -342,8 +663,24 @@ class Connection extends Packages
          //   handshake cannot be evicted immediately by Tier 2(c) before the
          //   peer's first application request arrives (H-HSC-16).
          $now = time();
-         $this->started = $now;
-         $this->used = $now;
+         if (
+            self::$ActivityOverflow === null
+            && self::$DueOverflow === null
+            && ($this->closeFlags & (1 << 36)) === 0
+            && $now <= 0x1FFFFFFFF
+         ) {
+            $this->life = ($this->life & 0x3FFFFFFF) | ($now << 30);
+            if ($now <= 0xFFFFFFFF) {
+               $this->activity = ($this->activity & 0x7FFFFFFF) | ($now << 31);
+            }
+            else {
+               $this->used = $now;
+            }
+         }
+         else {
+            $this->started = $now;
+            $this->used = $now;
+         }
          self::$StampStart ??= Closure::bind(
             static function (Packages $Connection): void {
                $Connection->startedNS = (int) hrtime(true);
@@ -353,9 +690,12 @@ class Connection extends Packages
          );
          (self::$StampStart)($this);
 
-         if ($this->handshakeTimer > 0) {
-            Server::$Event->cancel($this->handshakeTimer);
-            $this->handshakeTimer = 0;
+         if (self::$HandshakeTimers !== null && isSet(self::$HandshakeTimers[$this])) {
+            $timer = self::$HandshakeTimers[$this];
+            unset(self::$HandshakeTimers[$this]);
+            if ($timer > 0) {
+               Server::$Event->cancel($timer);
+            }
          }
 
          // @ ALPN: hand the connection to the negotiated application
@@ -415,9 +755,17 @@ class Connection extends Packages
    {
       // ? Stopped — also what a closed connection gets
       if ($interval <= 0 || $this->status > Connections::STATUS_ESTABLISHED) {
+         $this->closeFlags &= 0x0FFFFFFFFF;
+         if (self::$DueOverflow !== null && isSet(self::$DueOverflow[$this])) {
+            unset(self::$DueOverflow[$this]);
+            if (count(self::$DueOverflow) === 0) {
+               self::$DueOverflow = null;
+            }
+         }
          Connections::release($this);
-         $this->due = 0;
-         $this->Watcher = null;
+         if (self::$Watchers !== null) {
+            unset(self::$Watchers[$this]);
+         }
 
          return true;
       }
@@ -429,15 +777,31 @@ class Connection extends Packages
 
       // ? An interval beyond what a loop can schedule never comes due
       if ($interval > Select::HORIZON) {
+         $this->closeFlags &= 0x0FFFFFFFFF;
+         if (self::$DueOverflow !== null && isSet(self::$DueOverflow[$this])) {
+            unset(self::$DueOverflow[$this]);
+            if (count(self::$DueOverflow) === 0) {
+               self::$DueOverflow = null;
+            }
+         }
          Connections::release($this);
-         $this->due = 0;
-         $this->Watcher = null;
+         if (self::$Watchers !== null) {
+            unset(self::$Watchers[$this]);
+         }
 
          return true;
       }
 
-      $this->cadence = $interval;
-      $this->Watcher = $Check;
+      $this->life = ($this->life & ~0x3FFFFFFF) | ($interval & 0x3FFFFFFF);
+      if ($Check === null) {
+         if (self::$Watchers !== null) {
+            unset(self::$Watchers[$this]);
+         }
+      }
+      else {
+         self::$Watchers ??= new WeakMap;
+         self::$Watchers[$this] = $Check;
+      }
       $this->due = time() + $interval;
 
       // :
@@ -475,38 +839,42 @@ class Connection extends Packages
       return self::$InspectPackage ??= Closure::bind(
          static function (Connection $Connection, int $now, bool $defaultIdle): int {
             $renewed = 0;
+            $readCount = $Connection->readCounts & 0xFFFFFFFF;
+            $expiredReads = ($Connection->readCounts >> 32) & 0xFFFFFFFF;
+            $carryDeadline = $Connection->Transfer !== null ? $Connection->Transfer->carryDeadline : 0;
+
             if ($Connection->readBytes - $Connection->expiredReadBytes >= Packages::READ_PROGRESS_QUANTUM) {
                $Connection->expiredReadBytes = $Connection->readBytes;
-               $Connection->expiredReads = $Connection->readCount;
+               $Connection->readCounts = $readCount | ($readCount << 32);
                $Connection->readAt = $now;
                $Connection->readAtNS = (int) hrtime(true);
 
                if (
                   $defaultIdle
-                  && $Connection->carryDeadline === 0
+                  && $carryDeadline === 0
                   && $Connection->lingering === 0
-                  && $Connection->closeAfterDrain === false
+                  && ($Connection->flags & 512) === 0
                   && $Connection->rejected === false
                   && (
                      $Connection->Decoder === null
-                     || ($Connection->Decoder === $Connection->ReclaimableDecoder && $Connection->reclaimIdle === false)
+                     || ($Connection->Decoder === $Connection->ReclaimableDecoder && ($Connection->flags & 1) === 0)
                   )
                ) {
                   $renewed = 1;
                }
             }
-            else if ($Connection->Decoder === null && $Connection->expiredReads !== $Connection->readCount) {
-               $Connection->expiredReads = $Connection->readCount;
+            else if ($Connection->Decoder === null && $expiredReads !== $readCount) {
+               $Connection->readCounts = $readCount | ($readCount << 32);
                $Connection->readAt = $now;
                $Connection->readAtNS = (int) hrtime(true);
             }
 
             if (
-               $Connection->carryDeadline !== 0
+               $carryDeadline !== 0
                && $Connection->Decoder === null
                && $Connection->lingering === 0
-               && $Connection->closeAfterDrain === false
-               && $now >= $Connection->carryDeadline
+               && ($Connection->flags & 512) === 0
+               && $now >= $carryDeadline
             ) {
                return 2;
             }
@@ -533,9 +901,12 @@ class Connection extends Packages
          return;
       }
 
+      $Watcher = self::$Watchers !== null ? (self::$Watchers[$this] ?? null) : null;
+      $cadence = $this->life & 0x3FFFFFFF;
+
       // @ Sync read activity (`>= READ_PROGRESS_QUANTUM`) and check any
       //   protocol-armed HTTP/1.1 header-read deadline.
-      $signal = (self::scan())($this, $now, $this->Watcher === null);
+      $signal = (self::scan())($this, $now, $Watcher === null);
 
       // ? Poll stateful body-decoder expiration on silent peers (chunked
       //   body/trailer and Content-Length/multipart body deadlines when the
@@ -571,19 +942,31 @@ class Connection extends Packages
       //   progress for raw TCP and active HTTP/1.1 body uploads, never on
       //   incomplete HTTP/1.1 headers (`carryDeadline !== 0`), discard decoders,
       //   or idle HTTP/2 connections.
+      $due = $this->due;
       if ($signal === 1) {
-         $this->used = $now;
-         if ($this->due !== 0 && $this->cadence > 0) {
-            $this->due = $now + $this->cadence;
+         if (self::$ActivityOverflow === null && $now >= 0 && $now <= 0xFFFFFFFF) {
+            $this->activity = ($this->activity & 0x7FFFFFFF) | ($now << 31);
+         }
+         else {
+            $this->used = $now;
+         }
+         if ($due !== 0 && $cadence > 0) {
+            $due = $now + $cadence;
+            $this->due = $due;
          }
       }
 
       // ? Unsupervised connection (`connectionIdleTimeout === 0`): still sync
       //   write activity so Tier 3 reclaim and diagnostics observe fresh writes.
-      if ($this->due === 0) {
-         if ($this->Watcher === null && $this->expiredWrites !== $this->writes) {
+      if ($due === 0) {
+         if ($Watcher === null && $this->expiredWrites !== $this->writes) {
             $this->expiredWrites = $this->writes;
-            $this->used = $now;
+            if (self::$ActivityOverflow === null && $now >= 0 && $now <= 0xFFFFFFFF) {
+               $this->activity = ($this->activity & 0x7FFFFFFF) | ($now << 31);
+            }
+            else {
+               $this->used = $now;
+            }
          }
 
          return;
@@ -593,23 +976,33 @@ class Connection extends Packages
       //   quantum) refreshed `$this->used` between sweeps so idle expiry stays
       //   exact 1× (`TCP-92`) without premature reaping.
       if (
-         $this->Watcher === null
-         && $this->cadence > 0
+         $Watcher === null
+         && $cadence > 0
          && $this->expiredWrites === $this->writes
-         && $this->used + $this->cadence > $this->due
       ) {
-         $this->due = $this->used + $this->cadence;
+         $used = self::$ActivityOverflow === null
+            ? (($this->activity >> 31) & 0xFFFFFFFF)
+            : $this->used;
+         if ($used + $cadence > $due) {
+            $due = $used + $cadence;
+            $this->due = $due;
+         }
       }
 
-      if ($now < $this->due) {
+      if ($now < $due) {
          // @ TCP-92: keep `$used` and `$due` in step with write activity
          //   between periodic checks so an idle keep-alive connection expires
          //   after 1× `connectionIdleTimeout` instead of 2×. Only runs for
          //   default idle supervision (`$Watcher === null`).
-         if ($this->Watcher === null && $this->expiredWrites !== $this->writes) {
+         if ($Watcher === null && $this->expiredWrites !== $this->writes) {
             $this->expiredWrites = $this->writes;
-            $this->used = $now;
-            $this->due = $now + $this->cadence;
+            if (self::$ActivityOverflow === null && $now >= 0 && $now <= 0xFFFFFFFF) {
+               $this->activity = ($this->activity & 0x7FFFFFFF) | ($now << 31);
+            }
+            else {
+               $this->used = $now;
+            }
+            $this->due = $now + $cadence;
          }
 
          return;
@@ -617,16 +1010,15 @@ class Connection extends Packages
 
       // ! Moved on before the check runs: a sweep entered again from inside
       //   the check does not run it twice
-      $this->due = $now + $this->cadence;
+      $this->due = $now + $cadence;
 
       // @
       try {
-         $Watcher = $this->Watcher;
          if ($Watcher !== null) {
             $Watcher();
          }
          else {
-            $this->expire($this->cadence);
+            $this->expire($cadence);
          }
       }
       finally {
@@ -636,14 +1028,22 @@ class Connection extends Packages
          //   A check that stopped itself (closed, `watch(0)`) stays stopped.
          //   For default idle supervision, honor `$used + $cadence` when ahead
          //   of `$clock` so a spared socket never drifts to 2× `cadence`.
-         if ($this->due !== 0) { // @phpstan-ignore notIdentical.alwaysTrue ($Watcher() or expire() may stop/close and zero $this->due)
+         if (
+            ($this->closeFlags & (1 << 36)) !== 0
+            || (self::$DueOverflow !== null && isSet(self::$DueOverflow[$this]))
+         ) {
             $clock = time();
-            if ($this->Watcher === null) {
-               $next = $this->used + $this->cadence;
-               $this->due = $next > $clock ? $next : $clock + $this->cadence;
+            $currentCadence = $this->life & 0x3FFFFFFF;
+            $hasWatcher = self::$Watchers !== null && isSet(self::$Watchers[$this]);
+            if ($hasWatcher === false) {
+               $used = self::$ActivityOverflow === null
+                  ? (($this->activity >> 31) & 0xFFFFFFFF)
+                  : $this->used;
+               $next = $used + $currentCadence;
+               $this->due = $next > $clock ? $next : $clock + $currentCadence;
             }
             else {
-               $this->due = $clock + $this->cadence;
+               $this->due = $clock + $currentCadence;
             }
          }
       }
@@ -671,7 +1071,8 @@ class Connection extends Packages
       //   lease; none is permanent: once the owner detaches or progress stops,
       //   the following silent ticks reap it like any idle peer.
       $now = time();
-      $progressed = (self::scan())($this, $now, $this->Watcher === null) === 1;
+      $defaultIdle = self::$Watchers === null || isSet(self::$Watchers[$this]) === false;
+      $progressed = (self::scan())($this, $now, $defaultIdle) === 1;
       if ($this->expiredWrites !== $this->writes || $progressed || Ownership::check($this)) {
          $this->expiredWrites = $this->writes;
          $this->used = $now;
@@ -871,15 +1272,16 @@ class Connection extends Packages
       $Decoded = $this->decoded;
       $this->decoded = null;
 
-      if ($this->handshakeTimer > 0) {
-         $timer = $this->handshakeTimer;
-         $this->handshakeTimer = 0;
-
-         try {
-            Server::$Event->cancel($timer);
-         }
-         catch (Throwable) {
-            // A scheduler failure cannot suppress transport teardown.
+      if (self::$HandshakeTimers !== null && isSet(self::$HandshakeTimers[$this])) {
+         $timer = self::$HandshakeTimers[$this];
+         unset(self::$HandshakeTimers[$this]);
+         if ($timer > 0) {
+            try {
+               Server::$Event->cancel($timer);
+            }
+            catch (Throwable) {
+               // A scheduler failure cannot suppress transport teardown.
+            }
          }
       }
 
@@ -891,23 +1293,34 @@ class Connection extends Packages
       //   firing. Safe re-entrancy: tick() checks the task status only after
       //   the callback returns, so a del from inside expire()->close() still
       //   suppresses the requeue.
-      $timers = $this->timers;
-      $this->timers = [];
-      foreach ($timers as $id) {
-         try {
-            Timer::del($id);
-         }
-         catch (Throwable) {
-            // Continue closing even if a timer backend rejects cancellation.
+      if (self::$Timers !== null && isSet(self::$Timers[$this])) {
+         /** @var array<int> $timers */
+         $timers = self::$Timers[$this]->timers ?? [];
+         unset(self::$Timers[$this]);
+         foreach ($timers as $id) {
+            try {
+               Timer::del($id);
+            }
+            catch (Throwable) {
+               // Continue closing even if a timer backend rejects cancellation.
+            }
          }
       }
       // ! The worker's sweep holds this connection — and its check may hold
       //   the protocol unit — until it is released: same retention, same
-      //   remedy. Release clears `$this->bucket` first so `$this->due = 0`
-      //   skips a redundant `place()` call.
+      //   remedy. Clearing `$due` before `Connections::release()` prevents
+      //   zeroing `$bucket` from transiently spilling `$due` to `$DueOverflow`.
+      $this->closeFlags &= 0x0FFFFFFFFF;
+      if (self::$DueOverflow !== null && isSet(self::$DueOverflow[$this])) {
+         unset(self::$DueOverflow[$this]);
+         if (count(self::$DueOverflow) === 0) {
+            self::$DueOverflow = null;
+         }
+      }
       Connections::release($this);
-      $this->due = 0;
-      $this->Watcher = null;
+      if (self::$Watchers !== null) {
+         unset(self::$Watchers[$this]);
+      }
 
       // @ Protocol-independent pending work (for example, an HTTP deferred
       //   exchange waiting on a database socket) must terminate even though it
@@ -926,7 +1339,7 @@ class Connection extends Packages
       if (($this->closeFlags & 4) !== 0) {
          self::$Truncate ??= Closure::bind(
             static function (Packages $Package): void {
-               $Package->truncated = true;
+               $Package->flags |= 128;
             },
             null,
             Packages::class
@@ -1107,32 +1520,44 @@ class Connection extends Packages
    {
       return self::$ReclaimProbe ??= Closure::bind(
          static function (Connection $Candidate, int $now, int $nowNS, int $minAge): int {
+            $Transfer = $Candidate->Transfer;
+            $noOutboundTransfer = $Transfer === null
+               || (
+                  $Transfer->uploading === []
+                  && $Transfer->pendingResponses === []
+                  && $Transfer->stagedUploading === []
+                  && $Transfer->directUploadRemaining === 0
+               );
+            $noTransfer = $noOutboundTransfer
+               && ($Transfer === null || $Transfer->downloading === []);
+
             // ? Tier 2(a): stateless incomplete HTTP head (slow-headers / CRLF drip)
             if (
                $Candidate->Decoder === null
-               && $Candidate->carryStarted > 0
-               && ($now - $Candidate->carryStarted) >= $minAge
+               && $Transfer !== null
+               && $Transfer->carryStarted > 0
+               && ($now - $Transfer->carryStarted) >= $minAge
             ) {
-               return -1 - $Candidate->carryStarted;
+               return -1 - $Transfer->carryStarted;
             }
             // ? Tier 2(b): persistently stalled outbound write (slow-read),
             //   anchored on `$pendingSince` (refreshed only per WRITE_PROGRESS_QUANTUM
             //   so active multi-second downloads are spared while 1 B/s trickles evict).
             //   Monotonic `$pendingSinceNS` prevents wall-second quantization from
             //   cutting the grace window short at ~1.01 s.
-            if ($Candidate->pendingBuffer !== '' && $Candidate->pendingSince > 0) {
-               $age = $now - $Candidate->pendingSince;
+            if ($Candidate->pendingBuffer !== '' && $Transfer !== null && $Transfer->pendingSince > 0) {
+               $age = $now - $Transfer->pendingSince;
                if (
                   $age > $minAge
                   || (
                      $age === $minAge
                      && (
-                        $Candidate->pendingSinceNS === 0
-                        || ($nowNS - $Candidate->pendingSinceNS) >= $minAge * 1_000_000_000
+                        $Transfer->pendingSinceNS === 0
+                        || ($nowNS - $Transfer->pendingSinceNS) >= $minAge * 1_000_000_000
                      )
                   )
                ) {
-                  return -1 - $Candidate->pendingSince;
+                  return -1 - $Transfer->pendingSince;
                }
             }
             // ? Tier 2(c): stateless silent socket that never received an answer
@@ -1143,15 +1568,12 @@ class Connection extends Packages
                $Candidate->Decoder === null
                && $Candidate->writes === 0
                && $Candidate->pendingBuffer === ''
-               && $Candidate->uploading === []
-               && $Candidate->stagedUploading === []
-               && $Candidate->pendingResponses === []
-               && $Candidate->directUploadRemaining === 0
-               && $Candidate->downloading === []
+               && $noTransfer
                && $Candidate->writeRegistered === false
-               && $Candidate->expiredReads === $Candidate->readCount
+               && (($Candidate->readCounts >> 32) & 0xFFFFFFFF) === ($Candidate->readCounts & 0xFFFFFFFF)
             ) {
-               $anchor = max(0, $Candidate->started, $Candidate->readAt);
+               $started = $Candidate->started;
+               $anchor = max(0, $started, $Candidate->readAt);
                $age = $now - $anchor;
                if (
                   $age > $minAge
@@ -1159,7 +1581,7 @@ class Connection extends Packages
                      $age === $minAge
                      && (
                         $Candidate->startedNS === 0
-                        || $anchor !== $Candidate->started
+                        || $anchor !== $started
                         || ($nowNS - $Candidate->startedNS) >= $minAge * 1_000_000_000
                      )
                   )
@@ -1179,10 +1601,7 @@ class Connection extends Packages
                $Candidate->Decoder !== null
                && $Candidate->Decoder === $Candidate->ReclaimableDecoder
                && $Candidate->pendingBuffer === ''
-               && $Candidate->uploading === []
-               && $Candidate->stagedUploading === []
-               && $Candidate->pendingResponses === []
-               && $Candidate->directUploadRemaining === 0
+               && $noOutboundTransfer
                && $Candidate->writeRegistered === false
             ) {
                $readAt = $Candidate->readAt > 0 ? $Candidate->readAt : max(0, $Candidate->started);
@@ -1197,7 +1616,7 @@ class Connection extends Packages
                      )
                   );
                if ($aged) {
-                  if ($Candidate->reclaimIdle) {
+                  if (($Candidate->flags & 1) !== 0) {
                      return $readAt + 1;
                   }
                   if (($Candidate->readBytes - $Candidate->expiredReadBytes) < Packages::READ_PROGRESS_QUANTUM) {
@@ -1214,15 +1633,13 @@ class Connection extends Packages
                && $Candidate->expiredWrites === $Candidate->writes
                && $Candidate->carry === ''
                && $Candidate->pendingBuffer === ''
-               && $Candidate->uploading === []
-               && $Candidate->stagedUploading === []
-               && $Candidate->pendingResponses === []
-               && $Candidate->directUploadRemaining === 0
-               && $Candidate->downloading === []
+               && $noTransfer
                && $Candidate->writeRegistered === false
-               && ($now - $Candidate->used) >= $minAge
             ) {
-               return $Candidate->used + 1;
+               $used = $Candidate->used;
+               if (($now - $used) >= $minAge) {
+                  return $used + 1;
+               }
             }
 
             // :
@@ -1246,12 +1663,13 @@ class Connection extends Packages
    {
       return self::$LingerProbe ??= Closure::bind(
          static function (Packages $Candidate, int $nowNS, int $graceNS): int {
-            if ($Candidate->largeWrite === false) {
+            if (($Candidate->flags & 4) === 0) {
                return 1;
             }
+            $sinceNS = $Candidate->Transfer !== null ? $Candidate->Transfer->lingeringSinceNS : 0;
             if (
-               $Candidate->lingeringSinceNS === 0
-               || ($nowNS - $Candidate->lingeringSinceNS) >= $graceNS
+               $sinceNS === 0
+               || ($nowNS - $sinceNS) >= $graceNS
             ) {
                return 2;
             }
@@ -1429,25 +1847,28 @@ class Connection extends Packages
    {
       return self::$StallProbe ??= Closure::bind(
          static function (Connection $Candidate, int $now, int $nowNS, int $minAge): int {
+            $Transfer = $Candidate->Transfer;
+            $pendingSince = $Transfer !== null ? $Transfer->pendingSince : 0;
             if (
                $Candidate->status > Connections::STATUS_ESTABLISHED
-               || ($Candidate->pendingBuffer === '' && $Candidate->pendingSince === 0)
+               || ($Candidate->pendingBuffer === '' && $pendingSince === 0)
             ) {
                return -1;
             }
-            if ($Candidate->pendingBuffer === '' || $Candidate->pendingSince <= 0) {
+            if ($Candidate->pendingBuffer === '' || $pendingSince <= 0) {
                return 0;
             }
 
-            $age = $now - $Candidate->pendingSince;
+            $pendingSinceNS = $Transfer !== null ? $Transfer->pendingSinceNS : 0;
+            $age = $now - $pendingSince;
 
             return (
                $age > $minAge
                || (
                   $age === $minAge
                   && (
-                     $Candidate->pendingSinceNS === 0
-                     || ($nowNS - $Candidate->pendingSinceNS) >= $minAge * 1_000_000_000
+                     $pendingSinceNS === 0
+                     || ($nowNS - $pendingSinceNS) >= $minAge * 1_000_000_000
                   )
                )
             ) ? 1 : 0;
@@ -1467,7 +1888,7 @@ class Connection extends Packages
    private static function assess (): Closure
    {
       return self::$Abortable ??= Closure::bind(
-         static fn (Packages $Connection): bool => $Connection->largeWrite
+         static fn (Packages $Connection): bool => ($Connection->flags & 4) !== 0
             || $Connection->pendingBuffer !== ''
             || ($Connection->writtenTotal + strlen($Connection->gathered)) >= Packages::LARGE_WRITE_THRESHOLD,
          null,
@@ -1487,7 +1908,9 @@ class Connection extends Packages
       return self::$Harvest ??= Closure::bind(
          /** @return array<int,int> */
          static function (): array {
-            Packages::$epoch++;
+            Packages::$epoch = (Packages::$epoch & 0x7FFFFFFFF) === 0x7FFFFFFFF
+               ? 1
+               : (Packages::$epoch + 1);
             if (Packages::$active === []) {
                return [];
             }
@@ -1501,8 +1924,31 @@ class Connection extends Packages
       );
    }
    /**
+    * Build the private `Packages`-scoped closure that marks a freshly accepted
+    * connection unbuffered via direct `$flags` bit-op (`Connections::admit()`).
+    *
+    * @return Closure(self): void
+    */
+   /** @phpstan-ignore method.unused (fetched once via Closure::bind from Connections) */
+   private static function mark (): Closure
+   {
+      return self::$MarkUnbuffered ??= Closure::bind(
+         static function (Packages $Connection): void {
+            $Connection->flags |= 256;
+         },
+         null,
+         Packages::class
+      );
+   }
+   /**
     * Reset worker-wide lingering timeout and active-sweep state on `Packages`
     * when a fresh `Connections` container boots (H-HSC-32 / OL-POLL-7).
+    *
+    * WeakMaps holding per-instance state (`$Timers`, `$HandshakeTimers`,
+    * `$Watchers`, `$ActivityOverflow`, `$DueOverflow`, `Packages::$Peers`,
+    * `Packages::$OffsetDecoders`, `Packages::$PendingWatch`) auto-collect with
+    * their keys and are NOT cleared here so live objects created before a
+    * server reset keep their bindings intact.
     */
    /** @phpstan-ignore method.unused (invoked via Closure::bind from Connections) */
    private static function wipe (): void
@@ -1513,7 +1959,20 @@ class Connection extends Packages
             Packages::$lingerTimeouts = 0;
             Packages::$lingerTimeoutsWindow = 0;
             Packages::$active = [];
-            Packages::$epoch++;
+            Packages::$epoch = (Packages::$epoch & 0x7FFFFFFFF) === 0x7FFFFFFFF
+               ? 1
+               : (Packages::$epoch + 1);
+            Packages::$gatheredNS = 0;
+            if (Packages::$readingDepth === 0) {
+               Packages::$OffsetOwner = null;
+               Packages::$OffsetTarget = null;
+            }
+            if (Packages::$PendingWatch !== null && count(Packages::$PendingWatch) === 0) {
+               Packages::$PendingWatch = null;
+            }
+            if (Packages::$PendingWatch === null) {
+               Packages::$hasPendingResponses = false;
+            }
          },
          null,
          Packages::class
@@ -1527,21 +1986,28 @@ class Connection extends Packages
       if (self::$RawSockets !== null) {
          unset(self::$RawSockets[$this]);
       }
+      if (self::$Watchers !== null) {
+         unset(self::$Watchers[$this]);
+      }
       // @ Fallback for construction/test paths that let the object die
       //   without an explicit close transition.
       $this->release();
 
-      // ? Half-constructed instances (constructor threw) have no timers yet
-      if (isSet($this->timers) === false) { // @phpstan-ignore isset.initializedProperty
-         return;
+      if (self::$HandshakeTimers !== null && isSet(self::$HandshakeTimers[$this])) {
+         $timer = self::$HandshakeTimers[$this];
+         unset(self::$HandshakeTimers[$this]);
+         if ($timer > 0) {
+            Server::$Event->cancel($timer);
+         }
       }
 
-      if ($this->handshakeTimer > 0) {
-         Server::$Event->cancel($this->handshakeTimer);
-      }
-
-      foreach ($this->timers as $id) {
-         Timer::del($id);
+      if (self::$Timers !== null && isSet(self::$Timers[$this])) {
+         /** @var array<int> $timers */
+         $timers = self::$Timers[$this]->timers ?? [];
+         unset(self::$Timers[$this]);
+         foreach ($timers as $id) {
+            Timer::del($id);
+         }
       }
    }
 }

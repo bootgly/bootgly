@@ -404,11 +404,14 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    /** @var null|array{0: int, 1: bool, 2: string, 3: string, 4: string, 5: string, 6: array<string, string|array<int, string>>, 7: null|int, 8: int, 9: int, 10: HPACK, 11: null|array{0: string, 1: string, 2: null|array<string, string|string[]>}} */
    #[Secret]
    private null|array $memo = null;
-   // # Zero-copy pipeline cursor, peer-rebind, and Buffers aliases (H-HSC-27)
+   // # Zero-copy pipeline cursor, peer-rebind, pending-responses, and Buffers aliases (H-HSC-27)
    private static bool $bound = false;
    private static int $pipelineOffset = 0;
    private static int $pipelineDepth = 0;
    private static bool $rebound = false;
+   private static bool $hasPendingResponses = false;
+   /** @var null|Closure(object): bool */
+   private static null|Closure $HasPending = null;
    private static int $buffersEpoch = 0;
    private static int $buffersTotal = 0;
    /** @var null|Closure(TCP_Packages, self): void */
@@ -559,7 +562,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          $this->parkedResponse
          && self::$pipelineDepth === 0
          && $Package->pendingBuffer === ''
-         && $Package->pendingResponses === []
+         && (self::$hasPendingResponses === false || (self::$HasPending !== null && (self::$HasPending)($Package) === false))
          && $Package->writeRegistered === false
       ) {
          $this->parkedResponse = false;
@@ -2333,7 +2336,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          && $exact
          && $this->outbox === ''
          && $Package->pendingBuffer === ''
-         && $Package->pendingResponses === []
+         && (self::$hasPendingResponses === false || (self::$HasPending !== null && (self::$HasPending)($Package) === false))
          && $Package->writeRegistered === false
          && ($size === null || $size === 0)
          && $head > 0
@@ -2700,6 +2703,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
     */
    protected function dispatch (Packages $Package, Stream $Stream): bool
    {
+      if (self::$bound === false) {
+         self::bind();
+      }
+
       /** @var TCP_Packages $Package */
       // ? Declared content-length must match the received body (RFC 9113 §8.1.1)
       if ($Stream->length !== null && $Stream->length !== strlen($Stream->body)) {
@@ -2716,7 +2723,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       //   before allocating a Request or decoding JSON bodies. Using a decoder-
       //   owned counter excludes non-request HTTP/2 writes (SSE / WINDOW_UPDATE).
       $backpressured = $Package->pendingBuffer !== ''
-         || $Package->pendingResponses !== []
+         || (self::$hasPendingResponses && self::$HasPending !== null && (self::$HasPending)($Package))
          || $Package->writeRegistered;
       $depth = self::$pipelineDepth;
       if ($backpressured === false && $depth === 0) {
@@ -5240,8 +5247,12 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    /** Whether the transport writer is currently backpressured on queued output. */
    private static function wait (TCP_Packages $Package): bool
    {
+      if (self::$bound === false) {
+         self::bind();
+      }
+
       return $Package->pendingBuffer !== ''
-         || $Package->pendingResponses !== []
+         || (self::$hasPendingResponses && self::$HasPending !== null && (self::$HasPending)($Package))
          || $Package->writeRegistered;
    }
 
@@ -5291,6 +5302,29 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          TCP_Packages::class
       );
       self::$rebound = &$ReboundRef();
+      $PendingResponsesRef = Closure::bind(
+         static function & (): bool {
+            return TCP_Packages::$hasPendingResponses;
+         },
+         null,
+         TCP_Packages::class
+      );
+      self::$hasPendingResponses = &$PendingResponsesRef();
+      self::$HasPending = Closure::bind(
+         static function (object $Package): bool {
+            /** @var TCP_Packages $Package */
+            if (TCP_Packages::$PendingWatch === null || count(TCP_Packages::$PendingWatch) === 0) {
+               TCP_Packages::$PendingWatch = null;
+               TCP_Packages::$hasPendingResponses = false;
+
+               return false;
+            }
+
+            return $Package->Transfer !== null && $Package->Transfer->pendingResponses !== [];
+         },
+         null,
+         TCP_Packages::class
+      );
       $EpochRef = Closure::bind(
          static function & (): int {
             return Buffers::$epoch;
@@ -5309,7 +5343,22 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       self::$buffersTotal = &$TotalRef();
       self::$UseOffset = Closure::bind(
          static function (TCP_Packages $Package, Decoder_HTTP2 $Decoder): void {
-            $Package->OffsetDecoder = $Decoder;
+            if (
+               TCP_Packages::$readingDepth > 0
+               && (TCP_Packages::$OffsetOwner === null || TCP_Packages::$OffsetOwner === $Package)
+            ) {
+               TCP_Packages::$OffsetOwner = $Package;
+               TCP_Packages::$OffsetTarget = $Decoder;
+               if (TCP_Packages::$OffsetDecoders !== null && isSet(TCP_Packages::$OffsetDecoders[$Package])) {
+                  unset(TCP_Packages::$OffsetDecoders[$Package]);
+                  if (count(TCP_Packages::$OffsetDecoders) === 0) {
+                     TCP_Packages::$OffsetDecoders = null;
+                  }
+               }
+            }
+            else {
+               $Package->OffsetDecoder = $Decoder;
+            }
          },
          null,
          TCP_Packages::class
@@ -5359,11 +5408,12 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       self::$MarkReclaim ??= Closure::bind(
          static function (TCP_Packages $Package, Decoder_HTTP2 $Decoder, int $readAt, bool $idle, int $now): void {
             $Package->ReclaimableDecoder = $Decoder;
-            $Package->reclaimIdle = $idle;
+            $Package->flags = $idle ? ($Package->flags | 1) : ($Package->flags & ~1);
             $Package->readAt = $readAt;
             $Package->readAtNS = $readAt < $now ? 0 : (int) hrtime(true);
             $Package->expiredReadBytes = $Package->readBytes;
-            $Package->expiredReads = $Package->readCount;
+            $rc = $Package->readCounts & 0xFFFFFFFF;
+            $Package->readCounts = $rc | ($rc << 32);
          },
          null,
          TCP_Packages::class
@@ -5380,7 +5430,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          static function (TCP_Packages $Package, Decoder_HTTP2 $Decoder): void {
             if ($Package->ReclaimableDecoder === $Decoder) {
                $Package->ReclaimableDecoder = null;
-               $Package->reclaimIdle = false;
+               $Package->flags &= ~1;
             }
          },
          null,
@@ -5395,7 +5445,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       self::$SyncRead ??= Closure::bind(
          static function (TCP_Packages $Package): void {
             $Package->expiredReadBytes = $Package->readBytes;
-            $Package->expiredReads = $Package->readCount;
+            $rc = $Package->readCounts & 0xFFFFFFFF;
+            $Package->readCounts = $rc | ($rc << 32);
          },
          null,
          TCP_Packages::class

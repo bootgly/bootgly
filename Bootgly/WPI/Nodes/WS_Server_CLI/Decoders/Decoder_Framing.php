@@ -628,7 +628,22 @@ class Decoder_Framing extends Decoders
    {
       self::$MarkOffset ??= Closure::bind(
          static function (TCP_Packages $Package, Decoder $Decoder): void {
-            $Package->OffsetDecoder = $Decoder;
+            if (
+               TCP_Packages::$readingDepth > 0
+               && (TCP_Packages::$OffsetOwner === null || TCP_Packages::$OffsetOwner === $Package)
+            ) {
+               TCP_Packages::$OffsetOwner = $Package;
+               TCP_Packages::$OffsetTarget = $Decoder;
+               if (TCP_Packages::$OffsetDecoders !== null && isSet(TCP_Packages::$OffsetDecoders[$Package])) {
+                  unset(TCP_Packages::$OffsetDecoders[$Package]);
+                  if (count(TCP_Packages::$OffsetDecoders) === 0) {
+                     TCP_Packages::$OffsetDecoders = null;
+                  }
+               }
+            }
+            else {
+               $Package->OffsetDecoder = $Decoder;
+            }
          },
          null,
          TCP_Packages::class

@@ -128,5 +128,7 @@ return new Suite(
       '1.70-sweep-bucket-wheel',
       // # 1.5.2 (Phase 2A): Connection zero-cycle refcount destruction, lazy $callbacks/$Buffers, direct flags bit ops, 1536 B bin & PATCH BC
       '1.71-connection-zero-cycle-and-lazy-storage',
+      // # 1.5.5 (Phase 2B): Connection 768 B Zend MM bin (<= 43 backed slots), lazy cold Transfer split (25 properties), bitfields, WeakMap storage & PATCH BC
+      '1.72-connection-cold-state-transfer-split',
    ]
 );
