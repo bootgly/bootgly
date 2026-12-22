@@ -6,7 +6,8 @@
   database?), present them instead of picking one; say when a simpler approach exists; stop and ask when
   something is unclear.
 - **SHOULD** — Ask every question (decision, clarification, confirmation, next step) through your
-  harness's question tool (when available), never as prose ending a reply.
+  harness's question tool (when available), never as prose ending a reply. **MUST** — ask it before
+  applying a rule nobody wrote.
 - **MUST** — Inherit exact model and effort on every new session or subsession (subagent, workflow,
   worker) unless the user asks otherwise or a tool defines a specialized default: pass `inherit`
   when supported; otherwise pass the current session's exact model+effort ID (and verify), or ask
