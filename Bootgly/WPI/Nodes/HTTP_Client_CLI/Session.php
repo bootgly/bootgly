@@ -909,22 +909,28 @@ final class Session
    {
       // !
       $limit = $this->Remote->frame;
+      $backlog = $Stream->backlog;
+      $length = strlen($backlog);
+      $offset = 0;
 
-      // @@
-      while ($Stream->backlog !== '' && $this->window > 0 && $Stream->window > 0) {
-         $send = min($this->window, $Stream->window, $limit, strlen($Stream->backlog));
-         $payload = substr($Stream->backlog, 0, $send);
-         $Stream->backlog = substr($Stream->backlog, $send);
+      // @@ By offset: cut for every frame, the rest of a large body would be copied once per 16 KiB of it
+      while ($offset < $length && $this->window > 0 && $Stream->window > 0) {
+         $send = min($this->window, $Stream->window, $limit, $length - $offset);
+         $payload = substr($backlog, $offset, $send);
+         $offset += $send;
          $this->window -= $send;
          $Stream->window -= $send;
 
          $this->outbox .= Frame::pack(
             HTTP2::FRAME_DATA,
-            $Stream->backlog === '' ? HTTP2::FLAG_END_STREAM : 0,
+            $offset === $length ? HTTP2::FLAG_END_STREAM : 0,
             $id,
             $payload
          );
       }
+
+      // @ The rest waits for credit
+      $Stream->backlog = substr($backlog, $offset);
    }
 
    /**
