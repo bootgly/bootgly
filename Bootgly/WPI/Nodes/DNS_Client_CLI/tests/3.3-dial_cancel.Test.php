@@ -16,7 +16,6 @@ use function class_exists;
 use function count;
 use function getenv;
 use function json_encode;
-use function microtime;
 use Fiber;
 use Throwable;
 
@@ -58,15 +57,14 @@ return new Test(
 
             $Upstream = null;
             $Caught = null;
-            $took = 0.0;
             $Parked = null;
             $resumed = false;
+            $unwound = false;
             Harness::run([
-               static function () use (&$Upstream, &$Caught, &$took, &$Parked, &$resumed): void {
+               static function () use (&$Upstream, &$Caught, &$Parked, &$resumed): void {
                   $Parked = Fiber::getCurrent();
                   // ! A live deferred context, as defer() opens one
                   $Token = Cancellation::open($Parked);
-                  $start = microtime(true);
                   try {
                      $Upstream->request('GET', '/');
                      $resumed = true;
@@ -74,28 +72,38 @@ return new Test(
                   catch (Throwable $Throwable) {
                      $Caught = $Throwable;
                   }
-                  $took = microtime(true) - $start;
                   $Token->finish();
                },
-            ], 4.0, static function (Select|Poll $Event) use (&$Upstream, $DNS, &$Parked): void {
+            ], 4.0, static function (Select|Poll $Event) use (&$Upstream, $DNS, $NS, &$Parked, &$Caught, &$unwound): void {
                // ! The resource on this loop, resolving through the node, parking on the loop
                $Upstream = new HTTP(host: 'held.test', port: 9, connectTimeout: 3, timeout: 3);
                $Upstream->Client->Resolution = $DNS->resolve(...);
                $Upstream->schedule(static fn (mixed $value = null): mixed => Fiber::suspend($value));
 
-               // ! The deferral's budget ends while the lookup is parked
-               $Event->defer(microtime(true) + 0.3, static function () use (&$Parked): void {
-                  if ($Parked instanceof Fiber && $Parked->isSuspended()) {
-                     $Parked->throw(new Timeout(0.3));
+               // ! The deferral's budget ends while the lookup is parked: once the nameserver holds both of its
+               //   questions, not at a time the machine may miss
+               $thrown = false;
+               $Event->repeat(0.01, static function () use ($NS, &$Parked, &$Caught, &$unwound, &$thrown): void {
+                  if (
+                     $thrown
+                     || $Parked instanceof Fiber === false
+                     || $Parked->isSuspended() === false
+                     || count($NS->log()) < 2
+                  ) {
+                     return;
                   }
+                  $thrown = true;
+                  $Parked->throw(new Timeout(0.3));
+                  // ! `throw()` is back when the Fiber ends or parks again: a dial that unwinds at once is done
+                  $unwound = $Caught instanceof Timeout;
                });
             }, $Loop);
 
             $asked = count($NS->log());
             yield assert(
-               assertion: $Caught instanceof Timeout && $resumed === false && $took >= 0.25 && $took < 1.0 && $asked === 2,
+               assertion: $unwound && $resumed === false && $asked === 2,
                description: "[{$name}] the Timeout reaches the deferral from inside the lookup: "
-                  . json_encode([$Caught === null ? null : [$Caught::class, $Caught->getMessage()], $resumed, $took, $asked])
+                  . json_encode([$Caught === null ? null : [$Caught::class, $Caught->getMessage()], $resumed, $unwound, $asked])
             );
          }
          finally {

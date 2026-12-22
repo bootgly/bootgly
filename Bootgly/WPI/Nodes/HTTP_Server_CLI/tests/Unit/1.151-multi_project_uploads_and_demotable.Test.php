@@ -802,6 +802,11 @@ return new Test(
                   description: "concurrent cold-boot Demotable::reach() under umask(0077) succeeds for both forked root processes and preserves S_ISGID (0755, 03775, 02755) on storage/projects ({$concRaw})"
                );
             }
+            else {
+               yield (new Assertion(
+                  description: 'Demotable::reach() concurrent cold-boot leg: unshare --user --map-root-user --map-auto or pcntl_fork() unavailable'
+               ))->skip();
+            }
 
             // @ 2d. Non-strict provision() failure for files/queues does NOT log "private temporary directory"
             $nonStrictStorage = "{$base}/nonstrict-storage";
@@ -1399,6 +1404,16 @@ return new Test(
                   description: "Demotable::reach() on foreign-owned storage/projects/<scope> recommends root-owned 0755 and never chown -R <user> ({$frRaw})"
                );
             }
+            else {
+               yield (new Assertion(
+                  description: 'HTTP_Server_CLI::booting()/purge() demotion legs: unshare --user --map-root-user --map-auto --ipc or System V IPC unavailable'
+               ))->skip();
+            }
+         }
+         else {
+            yield (new Assertion(
+               description: 'Demotable::provision()/reach() and HTTP_Server_CLI::booting()/purge() root legs: unshare --user --map-root-user unavailable'
+            ))->skip();
          }
 
          // # 3. Demotable::store() Daemon fallback and Demotable::qualify() idempotency
@@ -5722,6 +5737,12 @@ return new Test(
                mkdir("{$real}/app/storage/projects/AppB/security/tls", 0700, true);
                mkdir("{$real}/app/outside", 0700, true);
 
+               // ! Built while the storage root is still root's: a root launch
+               //   refuses one that another user already owns
+               $Server = new HTTP_Server_CLI(Modes::Test);
+               $Server->configure(new Configs(host: '127.0.0.1', port: 65134, workers: 1, user: $runtimeUser));
+               $own = new ReflectionMethod(HTTP_Server_CLI::class, 'own');
+
                foreach ([
                   "{$real}/app",
                   "{$real}/app/storage",
@@ -5751,10 +5772,6 @@ return new Test(
                   && realpath("{$real}/app/storage/projects/AppA/../../../outside") === "{$real}/app/outside";
                $aliasUID = $uidOf($alias);
                $appUID = $uidOf("{$real}/app");
-
-               $Server = new HTTP_Server_CLI(Modes::Test);
-               $Server->configure(new Configs(host: '127.0.0.1', port: 65134, workers: 1, user: $runtimeUser));
-               $own = new ReflectionMethod(HTTP_Server_CLI::class, 'own');
 
                $refusedAppA = $own->invoke($Server, "{$real}/app/storage/projects/AppA") === false;
                $appAUID = $uidOf("{$real}/app/storage/projects/AppA");
@@ -6744,6 +6761,11 @@ return new Test(
                assertion: $driftAllOk,
                description: 'HTTP_Server_CLI::own() shares Context::anchor() across chdir() drift (primed by Context::prepare() or HTTP_Server_CLI::__construct()), enforces anchored storage/project caps, and does not rewrite post-drift relative paths inside $outside onto kit storage (' . json_encode($driftRaws) . ')'
             );
+         }
+         else {
+            yield (new Assertion(
+               description: 'HTTP_Server_CLI::own() unmounted root launch legs: root chown capability unavailable'
+            ))->skip();
          }
 
          // # 5. Demotable with Context::$root, chmod +t guidance, and real setfacl -d check for Downloads::open()

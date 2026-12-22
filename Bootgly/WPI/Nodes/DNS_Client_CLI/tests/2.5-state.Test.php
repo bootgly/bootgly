@@ -11,7 +11,6 @@
 namespace Bootgly\WPI\Nodes\DNS_Client_CLI\Tests\State;
 
 
-use function abs;
 use function array_column;
 use function array_find;
 use function array_map;
@@ -20,7 +19,6 @@ use function count;
 use function hrtime;
 use function is_array;
 use function json_encode;
-use function usleep;
 use Fiber;
 use ReflectionProperty;
 
@@ -84,9 +82,13 @@ return new Test(
             description: 'serve-stale outlives the cached failure (resolve): ' . json_encode([$Results, count($NS->log())])
          );
 
+         // ! From here on the fake answers: the lookups wait for it, however long it takes
+         $DNS = new DNS_Client_CLI()->configure($Harness->configure(['timeout' => 5]));
+         $State = Harness::state($DNS);
+
          // @ One cache per process; each configuration keeps its own answers in it
          $NS->reset();
-         $Other = new DNS_Client_CLI()->configure($Harness->configure(['timeout' => 0.3, 'hostname' => 'other.example']));
+         $Other = new DNS_Client_CLI()->configure($Harness->configure(['timeout' => 5, 'hostname' => 'other.example']));
          $Elsewhere = Harness::state($Other);
          $NS->script('iso.test', DNS::TYPE_A, ['answers' => [['iso.test', DNS::TYPE_A, 60, '192.0.2.42']]]);
          $Mine = $DNS->query('iso.test', DNS::TYPE_A);
@@ -150,10 +152,10 @@ return new Test(
          $Stale = is_array($Flights)
             ? array_find($Flights, static fn (mixed $Query): bool => $Query instanceof Query && $Query->name === 'orphan.test')
             : null;
-         // @@ Wait — on the resolver's own clock — until its deadline passes
-         $waited = Query::clock() + 5.0;
-         while ($Stale instanceof Query && $Stale->expired === false && Query::clock() < $waited) {
-            usleep(10_000);
+         // @ Its deadline passes — moved, not waited for: the lookup after it has the same timeout,
+         //   and needs all of it on a slow machine
+         if ($Stale instanceof Query) {
+            new ReflectionProperty(Query::class, 'deadline')->setValue($Stale, Query::clock());
          }
          $stale = $Stale instanceof Query && $Stale->settled === false && $Stale->expired;
          $NS->reset();
@@ -164,19 +166,20 @@ return new Test(
             static function () use ($DNS, $Bridge, &$Fresh): void {
                $Fresh = $DNS->resolve('orphan.test', $Bridge);
             },
-         ]);
+         ], 6.0);
          yield assert(
             assertion: $stale && $Fresh === ['192.0.2.43'] && $Orphan->isSuspended(),
             description: 'an expired query in flight is replaced by a fresh one: '
                . json_encode([$stale, $Fresh, $Orphan->isSuspended(), array_column($NS->log(), 'name')])
          );
 
-         // @ Deadlines run on the monotonic clock
+         // @ Deadlines run on the monotonic clock: two timeouts (the try, the TCP leg) from the build
+         $before = hrtime(true) / 1_000_000_000;
          $Query = $State->build('clock.test', [DNS::TYPE_A]);
-         $expected = hrtime(true) / 1_000_000_000 + 0.3 * 2;
+         $after = hrtime(true) / 1_000_000_000;
          yield assert(
-            assertion: abs($Query->deadline - $expected) < 0.2 && $Query->expired === false,
-            description: 'a query\'s deadline is monotonic: ' . json_encode([$Query->deadline, $expected])
+            assertion: $Query->deadline >= $before + 5 * 2 && $Query->deadline <= $after + 5 * 2 && $Query->expired === false,
+            description: 'a query\'s deadline is monotonic: ' . json_encode([$before, $Query->deadline, $after])
          );
       }
       finally {

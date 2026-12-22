@@ -98,6 +98,16 @@ return new Test(
             return $calls;
          };
          $self = posix_getpid();
+         // ! For a child: returns once this process sleeps in its wait, up to ~30 s
+         $settle = static function () use ($self): void {
+            $turns = 0;
+            while (
+               preg_match('/^\d+ \(.*\) [^S]/s', (string) @file_get_contents("/proc/{$self}/stat")) === 1
+               && ++$turns < 30_000
+            ) {
+               usleep(1_000);
+            }
+         };
          $Sockets = [];
          $Reactors = [];
          $Reporters = Throwables::$reporters;
@@ -206,23 +216,40 @@ return new Test(
                   . json_encode([$Seen, $Run])
             );
 
-            // @@ E) A signal raised during the wait wakes the selector
+            // @@ E) A signal raised during the wait wakes the selector. Its sender times the wake: a loop
+            //    still asleep 1.35 s after the signal overslept. The bound counts from the signal, so a
+            //    child that starts late does not use it up, nor does a woken loop that has no CPU yet
             $Seen = [];
+            $Report = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            if ($Report === false) {
+               throw new RuntimeException('Could not create the socket pair.');
+            }
+            $Sockets[] = $Report;
             $PID = pcntl_fork();
             if ($PID === 0) {
+               $settle();
                usleep(150_000);
                posix_kill($self, SIGUSR1);
+               usleep(1_350_000);
+               $settle();
+               fwrite($Report[1], 'overslept');
                // ! Hard exit — no shutdown handlers, no inherited output flush
                posix_kill(posix_getpid(), SIGKILL);
             }
-            $Run = $run($Select);
-            pcntl_waitpid((int) $PID, $status);
+            // ! 30 s: only the end of a wait for a signal that never comes
+            $Run = $run($Select, 30.0);
+            if ($PID > 0) {
+               posix_kill($PID, SIGKILL);
+               pcntl_waitpid($PID, $status);
+            }
+            stream_set_blocking($Report[0], false);
+            $overslept = fread($Report[0], 16) === 'overslept';
 
             yield assert(
                assertion: $Seen === [SIGUSR1] && $Run['expired'] === false
-                  && $Run['elapsed'] >= 100.0 && $Run['elapsed'] < 1500.0,
+                  && $Run['elapsed'] >= 100.0 && $overslept === false,
                description: "[{$name}] a signal sent 150 ms into a blocked wait interrupts it and runs the handler then — observed: "
-                  . json_encode([$Seen, $Run])
+                  . json_encode([$Seen, $Run, ['overslept' => $overslept]])
             );
 
             // @@ F) Out-of-band handlers keep running on the loop — beside a

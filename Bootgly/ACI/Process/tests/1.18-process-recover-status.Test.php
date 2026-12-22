@@ -141,6 +141,11 @@ return new Test(
          if ($Replacement === 0) {
             pcntl_exec('/bin/sh', ['-c', 'exec sleep 30']);
          }
+         // ? A refused fork is no child: terminate() would signal its -1,
+         //   which is every process of this user
+         if ($Replacement === -1) {
+            throw new RuntimeException('Could not fork the replacement.');
+         }
          $Process->Children->push($Replacement, 0);
       }
       finally {

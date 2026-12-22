@@ -11,33 +11,30 @@
 namespace Bootgly\WPI\Nodes\DNS_Client_CLI\tests\fixtures;
 
 
-use const FILE_APPEND;
-use const LOCK_EX;
-use const LOCK_UN;
+use const AF_INET;
+use const JSON_THROW_ON_ERROR;
 use const SIG_DFL;
 use const SIG_IGN;
 use const SIGINT;
 use const SIGKILL;
 use const SIGPIPE;
 use const SIGTERM;
+use const SOCK_DGRAM;
+use const SOL_UDP;
 use const STREAM_SERVER_BIND;
 use const STREAM_SERVER_LISTEN;
 use const WNOHANG;
 use function array_shift;
+use function array_slice;
 use function ceil;
 use function count;
-use function explode;
 use function fclose;
-use function file_get_contents;
-use function file_put_contents;
-use function flock;
-use function fopen;
 use function fread;
-use function ftruncate;
 use function fwrite;
 use function getmypid;
 use function is_array;
 use function is_resource;
+use function is_string;
 use function json_decode;
 use function json_encode;
 use function max;
@@ -49,14 +46,21 @@ use function pcntl_signal;
 use function pcntl_waitpid;
 use function posix_getppid;
 use function posix_kill;
-use function rewind;
 use function rtrim;
+use function socket_bind;
+use function socket_create;
+use function socket_export_stream;
+use function socket_last_error;
+use function socket_strerror;
 use function str_repeat;
 use function str_split;
-use function stream_get_contents;
+use function str_starts_with;
 use function stream_select;
 use function stream_set_blocking;
+use function stream_set_chunk_size;
+use function stream_set_timeout;
 use function stream_socket_accept;
+use function stream_socket_client;
 use function stream_socket_get_name;
 use function stream_socket_recvfrom;
 use function stream_socket_sendto;
@@ -65,12 +69,9 @@ use function strlen;
 use function strrpos;
 use function strtolower;
 use function substr;
-use function touch;
 use function unpack;
 use function usleep;
-use Closure;
 use RuntimeException;
-use stdClass;
 use Throwable;
 
 use Bootgly\ABI\Data\DNS;
@@ -83,8 +84,10 @@ use Bootgly\ABI\Data\DNS\Message\Record;
  * An in-test fake recursive nameserver on 127.0.0.1: UDP and TCP on one ephemeral port.
  *
  * The sockets are bound here, then a forked child serves them until `stop()` — or until the
- * process that started it is gone. The script and the query log live in a directory both
- * processes share, so a case can re-script the fake while it runs.
+ * process that started it is gone. The script and the query log live in the child's memory: an
+ * answer never waits for a disk. `script()`, `reset()` and `log()` are datagrams on the socket
+ * the queries arrive on, so a case can re-script the fake while it runs, from any process, and
+ * the log holds every UDP query sent before it is read.
  *
  * A question (`name` + `type`, the name compared lowercase, without its trailing dot) is
  * answered by the first rule scripted for it, else by the rules scripted for `*` (any
@@ -108,34 +111,59 @@ final class Nameserver
    public private(set) int $port;
 
    // * Metadata
-   /** State directory, shared with the forked server. */
-   private string $directory;
    private int $PID = 0;
    /** The process that started the server — the only one that stops it. */
    private int $owner;
+   // # Server (the forked child's copy: the starting process never fills them)
+   /** @var array<string,list<array<string,mixed>>> The rules of each question, by `key()`. */
+   private array $rules = [];
+   /** @var list<array{transport:string,id:int,name:string,type:int,port:int,size:null|int,at:float}> */
+   private array $queries = [];
+
+   /** What a command starts with: as a DNS header, an opcode no query here carries. */
+   private const string COMMAND = 'command ';
+   /** The queries one answer of the log carries: a datagram holds that many, however long their names. */
+   private const int PAGE = 32;
 
 
-   private function __construct (string $directory, string $host)
+   private function __construct (string $host)
    {
       // * Config
       $this->host = $host;
       $this->port = 0;
       // * Metadata
-      $this->directory = rtrim($directory, '/') . '/';
       $this->owner = (int) getmypid();
    }
 
    /**
-    * Bind UDP + TCP on one ephemeral port of `$host`, fork the server and return once it listens.
+    * Bind a UDP socket on a free port of `$host` that nothing else can share.
     *
-    * @param string $directory An existing, empty directory for the fake's state (the caller removes it).
+    * PHP's stream layer sets SO_REUSEADDR on a UDP server, and Linux then lets two of them hold
+    * one port — port 0 included, which may hand out a port already held. The last one bound takes
+    * every datagram and the other hears nothing. ext-sockets leaves the option off.
+    *
+    * @return resource
     */
-   public static function start (string $directory, string $host = '127.0.0.1'): self
+   public static function bind (string $host = '127.0.0.1')
    {
-      $Nameserver = new self($directory, $host);
+      $Socket = @socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+      $UDP = $Socket !== false && @socket_bind($Socket, $host) ? socket_export_stream($Socket) : false;
+      if ($UDP === false) {
+         $error = socket_strerror(socket_last_error());
 
-      file_put_contents("{$Nameserver->directory}rules.json", '{}');
-      touch("{$Nameserver->directory}queries.log");
+         throw new RuntimeException("Nameserver fixture: cannot bind UDP on {$host} ({$error})");
+      }
+
+      // :
+      return $UDP;
+   }
+
+   /**
+    * Bind UDP + TCP on one ephemeral port of `$host`, fork the server and return once it listens.
+    */
+   public static function start (string $host = '127.0.0.1'): self
+   {
+      $Nameserver = new self($host);
 
       // ! UDP first (port 0), then TCP on the same port — a few tries if that port is taken
       $UDP = false;
@@ -145,10 +173,7 @@ final class Nameserver
          if (is_resource($UDP)) {
             fclose($UDP);
          }
-         $UDP = @stream_socket_server("udp://{$host}:0", $errno, $error, STREAM_SERVER_BIND);
-         if ($UDP === false) {
-            throw new RuntimeException("Nameserver fixture: cannot bind UDP on {$host} ({$error})");
-         }
+         $UDP = self::bind($host);
          $name = (string) stream_socket_get_name($UDP, false);
          $port = (int) substr($name, (int) strrpos($name, ':') + 1);
          $TCP = @stream_socket_server(
@@ -159,12 +184,15 @@ final class Nameserver
       if ($UDP === false || $TCP === false) {
          throw new RuntimeException("Nameserver fixture: cannot bind TCP beside UDP on {$host}");
       }
+      // ! The port a `source` decoy leaves from
+      $Other = self::bind($host);
 
       $PID = pcntl_fork();
       // ? A failed fork must never hand back -1: stop() would signal every process we own
       if ($PID < 0) {
          fclose($UDP);
          fclose($TCP);
+         fclose($Other);
 
          throw new RuntimeException('Nameserver fixture: fork failed');
       }
@@ -175,10 +203,10 @@ final class Nameserver
          pcntl_signal(SIGINT, SIG_DFL);
          pcntl_signal(SIGPIPE, SIG_IGN);
          try {
-            $Nameserver->serving($UDP, $TCP);
+            $Nameserver->serving($UDP, $TCP, $Other);
          }
          catch (Throwable) {
-            // ! A crashed server just goes away: the case sees timeouts
+            // ! A crashed server just goes away: the case sees timeouts, and its next command throws
          }
          posix_kill((int) getmypid(), SIGKILL);
          exit(0);
@@ -186,6 +214,7 @@ final class Nameserver
 
       fclose($UDP);
       fclose($TCP);
+      fclose($Other);
       $Nameserver->PID = $PID;
 
       // :
@@ -229,11 +258,7 @@ final class Nameserver
     */
    public function script (string $name, int $type, array $rule): void
    {
-      $this->update(static function (array $rules) use ($name, $type, $rule): array {
-         $rules[self::key($name, $type)][] = $rule;
-
-         return $rules;
-      });
+      $this->command('script', self::key($name, $type), $rule);
    }
 
    /**
@@ -241,32 +266,26 @@ final class Nameserver
     */
    public function reset (): void
    {
-      $this->update(static fn (array $rules): array => []);
-      file_put_contents("{$this->directory}queries.log", '', LOCK_EX);
+      $this->command('reset');
    }
 
    /**
-    * Every query received so far, in arrival order.
+    * Every query received so far, in arrival order — the UDP ones sent before this call included,
+    * however late the server gets to them.
     *
     * @return list<array{transport:string,id:int,name:string,type:int,port:int,size:null|int,at:float}>
     */
    public function log (): array
    {
-      $Queries = [];
-      $lines = (string) @file_get_contents("{$this->directory}queries.log");
-      // @@
-      foreach (explode("\n", $lines) as $line) {
-         if ($line === '') {
-            continue;
-         }
-         $Query = json_decode($line, associative: true);
-         if (is_array($Query)) {
-            $Queries[] = $Query;
-         }
-      }
+      $queries = [];
+      // @@ Page by page: a short one is the last
+      do {
+         $page = $this->command('log', count($queries));
+         $queries = [...$queries, ...$page];
+      } while (count($page) === self::PAGE);
 
       // :
-      return $Queries;
+      return $queries;
    }
 
    private static function key (string $name, int $type): string
@@ -277,23 +296,28 @@ final class Nameserver
    }
 
    /**
-    * @param Closure(array<string,list<array<string,mixed>>>): array<string,list<array<string,mixed>>> $Change
+    * Have the server run an action, and return its answer. The command queues behind the queries
+    * already sent; a server that is gone, or hears nothing, fails here instead of as timeouts.
     */
-   private function update (Closure $Change): void
+   private function command (string $action, mixed ...$arguments): mixed
    {
-      $Handle = fopen("{$this->directory}rules.json", 'c+');
-      if ($Handle === false) {
-         throw new RuntimeException('Nameserver fixture: cannot open the rules file');
+      $Socket = @stream_socket_client("udp://{$this->host}:{$this->port}", $errno, $error, 10.0);
+      if ($Socket === false) {
+         throw new RuntimeException("Nameserver fixture: cannot send {$action}() ({$error})");
       }
-      flock($Handle, LOCK_EX);
-      $rules = json_decode((string) stream_get_contents($Handle), associative: true);
-      $rules = is_array($rules) ? $rules : [];
-      $rules = $Change($rules);
-      ftruncate($Handle, 0);
-      rewind($Handle);
-      fwrite($Handle, (string) json_encode($rules === [] ? new stdClass : $rules));
-      flock($Handle, LOCK_UN);
-      fclose($Handle);
+
+      $command = json_encode([$action, $arguments], JSON_THROW_ON_ERROR);
+      // ! One read takes one datagram: room for the largest
+      stream_set_chunk_size($Socket, 65535);
+      stream_set_timeout($Socket, 10);
+      $answer = @fwrite($Socket, self::COMMAND . $command) === false ? false : @fread($Socket, 65535);
+      fclose($Socket);
+      if (is_string($answer) === false || $answer === '') {
+         throw new RuntimeException("Nameserver fixture: the server on port {$this->port} did not answer {$action}()");
+      }
+
+      // :
+      return json_decode($answer, associative: true, flags: JSON_THROW_ON_ERROR);
    }
 
    /**
@@ -304,25 +328,21 @@ final class Nameserver
    private function take (string $name, int $type, bool $TCP): null|array
    {
       $Taken = null;
-      $this->update(static function (array $rules) use ($name, $type, &$Taken): array {
-         // @@ The question's own rules, then the catch-all
-         foreach ([self::key($name, $type), self::key('*', 0)] as $key) {
-            if (isset($rules[$key]) === false || $rules[$key] === []) {
-               continue;
+      // @@ The question's own rules, then the catch-all
+      foreach ([self::key($name, $type), self::key('*', 0)] as $key) {
+         if (isset($this->rules[$key]) === false || $this->rules[$key] === []) {
+            continue;
+         }
+         $Taken = $this->rules[$key][0];
+         if (isset($Taken['times'])) {
+            $this->rules[$key][0]['times'] = (int) $Taken['times'] - 1;
+            if ($this->rules[$key][0]['times'] <= 0) {
+               array_shift($this->rules[$key]);
             }
-            $Taken = $rules[$key][0];
-            if (isset($Taken['times'])) {
-               $rules[$key][0]['times'] = (int) $Taken['times'] - 1;
-               if ($rules[$key][0]['times'] <= 0) {
-                  array_shift($rules[$key]);
-               }
-            }
-
-            break;
          }
 
-         return $rules;
-      });
+         break;
+      }
 
       if ($TCP && is_array($Taken) && isset($Taken['tcp']) && is_array($Taken['tcp'])) {
          return $Taken['tcp'];
@@ -436,7 +456,7 @@ final class Nameserver
    private function record (string $transport, Message $Query, int $port): void
    {
       $Question = $Query->Questions[0] ?? null;
-      $line = json_encode([
+      $this->queries[] = [
          'transport' => $transport,
          'id' => $Query->id,
          'name' => $Question?->name ?? '',
@@ -444,19 +464,42 @@ final class Nameserver
          'port' => $port,
          'size' => $Query->size,
          'at' => microtime(true),
-      ]);
-      file_put_contents("{$this->directory}queries.log", "{$line}\n", FILE_APPEND | LOCK_EX);
+      ];
+   }
+
+   /**
+    * Run a command (`command()`) and return its answer.
+    */
+   private function execute (string $command): string
+   {
+      [$action, $arguments] = json_decode($command, associative: true, flags: JSON_THROW_ON_ERROR);
+      $answer = null;
+      switch ($action) {
+         case 'script':
+            [$key, $rule] = $arguments;
+            $this->rules[$key][] = $rule;
+            break;
+         case 'reset':
+            $this->rules = [];
+            $this->queries = [];
+            break;
+         case 'log':
+            $answer = array_slice($this->queries, $arguments[0], self::PAGE);
+      }
+
+      // :
+      return json_encode($answer, JSON_THROW_ON_ERROR);
    }
 
    // # Server (the forked child)
    /**
     * @param resource $UDP
     * @param resource $TCP
+    * @param resource $Other The UDP socket `source` decoys leave from.
     */
-   private function serving ($UDP, $TCP): void
+   private function serving ($UDP, $TCP, $Other): void
    {
       $parent = posix_getppid();
-      $Other = @stream_socket_server("udp://{$this->host}:0", $errno, $error, STREAM_SERVER_BIND);
       stream_set_blocking($TCP, false);
       /** @var array<int,resource> $Peers TCP peers */
       $Peers = [];
@@ -483,7 +526,7 @@ final class Nameserver
                }
                continue;
             }
-            @stream_socket_sendto($other && is_resource($Other) ? $Other : $UDP, $bytes, 0, $address);
+            @stream_socket_sendto($other ? $Other : $UDP, $bytes, 0, $address);
          }
          $Held = $Pending;
 
@@ -504,6 +547,13 @@ final class Nameserver
          foreach ($read as $Socket) {
             if ($Socket === $UDP) {
                $bytes = stream_socket_recvfrom($UDP, 65535, 0, $address);
+               // ? A command, in its turn among the queries
+               if (is_string($bytes) && str_starts_with($bytes, self::COMMAND)) {
+                  $answer = $this->execute(substr($bytes, strlen(self::COMMAND)));
+                  @stream_socket_sendto($UDP, $answer, 0, $address);
+
+                  continue;
+               }
                $Query = is_string($bytes) ? DNS::decode($bytes) : null;
                if ($Query instanceof Message === false || $Query->Questions === []) {
                   continue;

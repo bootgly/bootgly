@@ -26,7 +26,7 @@ return new Test(
 
          $PID = pcntl_fork();
          if ($PID === 0) {
-            $Peer = @stream_socket_accept($Listener, 2.0);
+            $Peer = @stream_socket_accept($Listener, 30.0);
             if ($Peer !== false) {
                if (in_array($phase, ['headers', 'body', 'oversize'], true)) {
                   @fread($Peer, 8192);
@@ -51,8 +51,10 @@ return new Test(
                }
                // TLS: withhold ServerHello. Write: never read the request.
                // Headers: read the request but never answer. Body: advertise
-               // more bytes than supplied. Every phase remains stalled.
-               usleep(2000000);
+               // more bytes than supplied. Oversize: answer whole, then hold.
+               // Every phase remains stalled until the client side kills this
+               // peer, so nothing here ends a request.
+               sleep(60);
                fclose($Peer);
             }
             fclose($Listener);
@@ -73,10 +75,10 @@ return new Test(
             : null;
          $Client->configure(new HTTP_Client_CLI\Configs(host: '127.0.0.1', port: $port, secure: $secure));
          $Client->connectTimeout = $connectTimeout;
-         $Client->timeout = 5.0;
          // ! Keep the compatibility wall clock deliberately loose: these
          //   probes pass only if the hrtime deadline reaches every phase.
-         $Client->deadline = microtime(true) + 5.0;
+         $Client->timeout = $monotonicTimeout + 5.0;
+         $Client->deadline = microtime(true) + $monotonicTimeout + 5.0;
          $Client->monotonicDeadline = (int) hrtime(true)
             + (int) ($monotonicTimeout * 1_000_000_000);
          $Client->maxResponseBytes = $phase === 'oversize' ? 65536 : 0;
@@ -95,18 +97,29 @@ return new Test(
          return [$Response, $elapsed];
       };
 
-      foreach (['tls', 'write', 'headers', 'body', 'oversize'] as $phase) {
+      foreach (['tls', 'write', 'headers', 'body'] as $phase) {
          [$Response, $elapsed] = $Run($phase);
 
          yield assert(
             assertion: $Response !== null
                && $Response->code === 0
-               && ($phase !== 'oversize' || $Response->status === 'Response Too Large')
                && ($phase !== 'body' || $Response->status === 'Timeout')
                && $elapsed < 0.8,
             description: "the absolute deadline interrupts a stalled {$phase} phase"
          );
       }
+
+      // @ The response cap ends a stalled request by itself. It acts on what the
+      //   peer sends, so the deadlines stay out of its way (30 s): a short one
+      //   times how soon the scheduler starts the peer, not the cap.
+      [$Response, $elapsed] = $Run('oversize', 30.0, 30.0);
+      yield assert(
+         assertion: $Response !== null
+            && $Response->code === 0
+            && $Response->status === 'Response Too Large'
+            && $elapsed < 30.0,
+         description: "maxResponseBytes ends an oversize response whose peer never closes — observed: {$Response?->code} {$Response?->status} after {$elapsed}s"
+      );
 
       // @ The per-connect cap composes with (and is shorter than) an absolute
       //   request deadline instead of being ignored whenever one is present.

@@ -33,6 +33,11 @@ use Bootgly\WPI\Nodes\HTTP_Client_CLI\Configs;
  * Each leg forks its own mock peer on a free port. A flooding mock never
  * reads (SO_RCVBUF 2048), floods at most 8 MiB and holds at most 2.5 s, so a
  * client without the budget fails here on an assertion, never by OOM or hang.
+ *
+ * The legs with a time bound keep the kernel out of it: it would take 2.5 MiB
+ * of answers before the client had to hold one, so the bound timed 300,000
+ * frames of a machine's speed instead of the budget's own 30,000. A leg that
+ * is answered makes no claim on time: it waits for the answer.
  */
 return new Test(
    description: 'It should close an HTTP/2 connection whose peer forces control answers it never reads',
@@ -54,6 +59,8 @@ return new Test(
       $PIDs = [];
       $budget = 262_144;
       $flood = 8_388_608;
+      // ! Seconds an answered leg waits at most: only a client that hangs spends them
+      $patience = 20;
 
       /** One HTTP/2 frame (RFC 9113 §4.1). */
       $Frame = static fn (int $type, int $flags, int $stream, string $payload = ''): string
@@ -63,15 +70,17 @@ return new Test(
        * Fork one mock peer on a free loopback port; returns [PID, port, report file].
        *
        * Modes: `ping` / `settings` flood `$flood` bytes of that frame and never
-       * read; `drain` floods 4 MiB of PINGs reading after every chunk, then
-       * answers 200; `upload` grants a 2^31-1 window, pings 100 times before it
-       * reads, hashes the request body and answers 200. Every mode counts the
-       * connections it accepts until it is told to stop (SIGUSR1).
+       * read; `absorb` floods the same PINGs unread, then answers 200; `drain`
+       * floods 4 MiB of PINGs reading after every chunk, then answers 200;
+       * `upload` grants a 2^31-1 window, pings 100 times before it reads, hashes
+       * the request body and answers 200. Every mode counts the connections it
+       * accepts until it is told to stop (SIGUSR1).
        */
       $Serve = static function (string $mode, null|string $certificate = null) use (
-         $directory, $Frame, $flood, &$files, &$PIDs
+         $directory, $Frame, $flood, $patience, &$files, &$PIDs
       ): array {
-         $starve = $mode === 'ping' || $mode === 'settings';
+         $trip = $mode === 'ping' || $mode === 'settings';
+         $starve = $trip || $mode === 'absorb';
          $Context = stream_context_create($certificate === null ? [] : [
             'ssl' => ['local_cert' => $certificate, 'verify_peer' => false, 'alpn_protocols' => 'h2'],
          ]);
@@ -86,6 +95,11 @@ return new Test(
             $Socket = socket_import_stream($Listener);
             if ($Socket === false || socket_set_option($Socket, SOL_SOCKET, SO_RCVBUF, 2048) === false) {
                throw new RuntimeException("The {$mode} mock could not shrink SO_RCVBUF");
+            }
+            // ! … and its segments small: Linux sizes the client's send buffer by them, 46 KiB
+            //   here instead of 2.5 MiB (option 2 is TCP_MAXSEG, which ext-sockets does not name)
+            if ($trip) {
+               @socket_set_option($Socket, SOL_TCP, 2, 536);
             }
          }
          $name = (string) stream_socket_get_name($Listener, false);
@@ -134,7 +148,7 @@ return new Test(
             'responded' => false,
             'error' => null,
          ];
-         $deadline = microtime(true) + ($starve ? 2.5 : 8.0);
+         $deadline = microtime(true) + ($trip ? 2.5 : $patience + 5.0);
          $Alive = static function () use (&$stop, $deadline, $parent): bool {
             return $stop === false && microtime(true) < $deadline && posix_getppid() === $parent;
          };
@@ -257,6 +271,7 @@ return new Test(
             switch ($mode) {
                case 'ping':
                case 'settings':
+               case 'absorb':
                case 'drain':
                   $unit = $mode === 'settings' ? $Frame(4, 0, 0) : $Frame(6, 0, 0, '12345678');
                   $chunk = str_repeat($unit, intdiv(65_536, strlen($unit)));
@@ -279,6 +294,10 @@ return new Test(
                         $Await();
                      }
                      $Answer('drained');
+                  }
+                  // @ Behind the whole flood: the client reads this once it absorbed it all
+                  else if ($mode === 'absorb') {
+                     $Answer('absorbed');
                   }
                   break;
 
@@ -449,7 +468,8 @@ return new Test(
             ? (new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST))->maxControlBytes
             : 'missing';
          // # (d) Control: a peer that reads its acknowledgements is never charged
-         $Evidence['draining'] = $Run('drain', static function (HTTP_Client_CLI $Client): void {
+         $Evidence['draining'] = $Run('drain', static function (HTTP_Client_CLI $Client) use ($patience): void {
+            $Client->timeout = $patience;
          });
          // # (e) Control: an 8 MiB upload backed up behind a late reader is never charged
          $upload = random_bytes(8_388_608);
@@ -477,11 +497,10 @@ return new Test(
          $Evidence['small'] = $Run('drain', $Budget(4_096));
          // # (h) The user's large budget absorbs a flood the 1 MiB default refuses
          $Large = $Budget(67_108_864);
-         $Evidence['large'] = $Run('ping', static function (HTTP_Client_CLI $Client) use ($Large): void {
+         $Evidence['large'] = $Run('absorb', static function (HTTP_Client_CLI $Client) use ($Large, $patience): void {
             $Large($Client);
             $Client->maxRetries = 0;
-            // ! The whole 8 MiB flood lands in well under 0.5 s
-            $Client->timeout = 1.0;
+            $Client->timeout = $patience;
          });
       }
       catch (Throwable $Throwable) {
@@ -565,12 +584,13 @@ return new Test(
       );
 
       yield assert(
-         assertion: $Evidence['large']['code'] === 0
-            && $Evidence['large']['status'] === 'Timeout'
-            && ($Evidence['large']['mock']['flooded'] ?? 0) >= 4_194_304
-            && ($Evidence['large']['mock']['connections'] ?? 0) === 1,
-         description: 'A large maxControlBytes (64 MiB) is honoured: a flood past 4 MiB, four times the default, '
-            . 'never trips and the request times out instead: ' . json_encode($Evidence['large'])
+         assertion: $Evidence['large']['code'] === 200
+            && $Evidence['large']['body'] === 'absorbed'
+            && ($Evidence['large']['mock']['flooded'] ?? 0) >= $flood - 65_536
+            && ($Evidence['large']['mock']['connections'] ?? 0) === 1
+            && ($Evidence['large']['warnings'] ?? -1) === 0,
+         description: 'A large maxControlBytes (64 MiB) is honoured: an unread flood of 8 MiB, eight times the default, '
+            . 'never trips and the answer behind it completes the request: ' . json_encode($Evidence['large'])
       );
    }
 );

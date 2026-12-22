@@ -69,6 +69,37 @@ return new Test(
       };
       stream_wrapper_register($scheme, $WrapClass::class);
 
+      // ! A child that signals this process until it is killed
+      $besiege = static function (int $pause): int {
+         $parentPid = (int) getmypid();
+         $childPid = pcntl_fork();
+         if ($childPid === 0) {
+            // ? Not by what `posix_kill()` answers: a parent that died takes signals until it is reaped
+            while (posix_getppid() === $parentPid) {
+               posix_kill($parentPid, SIGUSR1);
+               usleep($pause);
+            }
+            posix_kill(posix_getpid(), SIGKILL);
+         }
+
+         return $childPid;
+      };
+      // ! Whether that child still signals, asked before every round of a leg: each 64th round waits for
+      //   its next signal, up to 30 s. The scheduler starts and stops the child at any time, and a round
+      //   that no signal could reach must not use up the leg's rounds
+      $attend = static function (int $round): bool {
+         // ? Darwin has no such wait: a leg only counts its rounds there
+         if ($round % 64 !== 0 || function_exists('pcntl_sigtimedwait') === false) {
+            return true;
+         }
+
+         pcntl_sigprocmask(SIG_BLOCK, [SIGUSR1]);
+         $signal = pcntl_sigtimedwait([SIGUSR1], $info, 30);
+         pcntl_sigprocmask(SIG_UNBLOCK, [SIGUSR1]);
+
+         return $signal === SIGUSR1;
+      };
+
       $prevAsync = pcntl_async_signals(false);
       $prevHandler = pcntl_signal_get_handler(SIGUSR1);
       $prevUsr2 = pcntl_signal_get_handler(SIGUSR2);
@@ -165,14 +196,25 @@ return new Test(
          });
          // ! Set $Loop->loop = true BEFORE pcntl_fork() so early SIGUSR1 delivery cannot be overwritten
          $Loop->loop = true;
+         $loopPid = (int) getmypid();
          $pid = pcntl_fork();
          if ($pid === 0) {
-            usleep(25_000);
-            posix_kill(posix_getppid(), SIGUSR1);
-            usleep(1_000_000);
-            posix_kill(posix_getppid(), SIGUSR2);
+            // ! Each signal goes to a loop asleep in its wait (or that did not sleep for 30 s). SIGUSR2 is
+            //   the watchdog: still asleep 400 ms after SIGUSR1 is a wait that signal did not end. The
+            //   bound counts from the signal, so a child that starts late does not use it up, nor does a
+            //   woken loop that has no CPU yet
+            foreach ([SIGUSR1 => 25_000, SIGUSR2 => 400_000] as $signal => $pause) {
+               usleep($pause);
+               $turns = 0;
+               while (
+                  preg_match('/^\d+ \(.*\) [^S]/s', (string) @file_get_contents("/proc/{$loopPid}/stat")) === 1
+                  && ++$turns < 30_000
+               ) {
+                  usleep(1_000);
+               }
+               posix_kill($loopPid, $signal);
+            }
             posix_kill(posix_getpid(), SIGKILL);
-            exit(0);
          }
          $elapsedMs = 0.0;
          try {
@@ -190,7 +232,7 @@ return new Test(
          $asyncAfterSignal = pcntl_async_signals();
 
          yield assert(
-            assertion: $sigFired === 1 && $watchdogFired === false && $elapsedMs < 400 && $asyncAfterSignal === true,
+            assertion: $sigFired === 1 && $watchdogFired === false && $asyncAfterSignal === true,
             description: "Signal under pcntl_async_signals(true) wakes untimed await(null) promptly and keeps async mode intact — observed: sig={$sigFired}, watchdog="
                . var_export($watchdogFired, true) . ", elapsed={$elapsedMs}ms, async=" . var_export($asyncAfterSignal, true)
          );
@@ -322,17 +364,9 @@ return new Test(
                $LoopH2->loop = false;
             }, false);
             pcntl_async_signals(true);
-            $childH2 = pcntl_fork();
-            if ($childH2 === 0) {
-               for ($k = 0; $k < 3000; $k++) {
-                  usleep(100);
-                  if (@posix_kill($parentPidH2, SIGUSR1) === false) {
-                     break;
-                  }
-               }
-               exit(0);
-            }
-            $LoopH2->defer(microtime(true) + 1.0, static function () use ($LoopH2): void {
+            $childH2 = $besiege(100);
+            // ! The handler above ends the loop at its first hit; this ends a loop never hit
+            $LoopH2->defer(microtime(true) + 30.0, static function () use ($LoopH2): void {
                $LoopH2->loop = false;
             });
             $LoopH2->loop();
@@ -390,21 +424,12 @@ return new Test(
                }
             }, false);
             pcntl_async_signals(true);
-            $childH1 = pcntl_fork();
-            if ($childH1 === 0) {
-               for ($k = 0; $k < 150000; $k++) {
-                  usleep(20);
-                  if (@posix_kill($parentPidH1, SIGUSR1) === false) {
-                     break;
-                  }
-               }
-               exit(0);
-            }
+            $childH1 = $besiege(20);
             $FibersH1 = (fn () => $this->Fibers)->call($LoopH1);
             $KernelH1 = (fn () => $this->Kernel)->call($LoopH1);
             $TimersH1 = (fn () => $this->Timers)->call($LoopH1);
             // (a) Narrow Guard::mask() inside Fibers::queue()/retract()/evict()/withdraw() (bound & unbound) and Poll::del() prevents throws while gc_enabled() === false (R32-M5)
-            for ($iter = 0; $iter < 200; $iter++) {
+            for ($iter = 0; $iter < 200 && $attend($iter); $iter++) {
                $P = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
                if ($P === false) {
                   throw new RuntimeException('Could not create socket pair.');
@@ -466,7 +491,7 @@ return new Test(
                }
             }
             // (b) Direct unmasked Fibers::schedule()/queue() + retract() under single unconditional throwing SIGUSR1 (bounded to 4 open FDs)
-            for ($iter = 0; $iter < 1500 && $throwsCaughtH1 < 20; $iter++) {
+            for ($iter = 0; $iter < 1500 && $throwsCaughtH1 < 20 && $attend($iter); $iter++) {
                $P = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
                if ($P === false) {
                   throw new RuntimeException('Could not create socket pair.');
@@ -537,7 +562,7 @@ return new Test(
             // defer asynchronous signals across every heap change, so a handler never runs while the collector is off
             // (counted: signals dispatched inside the armed calls prove the window was hit)
             $armedRunsH1 = 0;
-            for ($iter = 0; $iter < 60000 && $cancelThrowsH1 < 80 && $armedRunsH1 < 400; $iter++) {
+            for ($iter = 0; $iter < 60000 && $cancelThrowsH1 < 80 && $armedRunsH1 < 400 && $attend($iter); $iter++) {
                $modeC = $iter & 3;
                $tid = 0;
                $extraTids = [];
@@ -710,17 +735,10 @@ return new Test(
                $LoopM1->loop = false;
             }, false);
             pcntl_async_signals(true);
-            $childM1 = pcntl_fork();
-            if ($childM1 === 0) {
-               for ($k = 0; $k < 40000; $k++) {
-                  usleep(15);
-                  if (@posix_kill($parentPidM1, SIGUSR1) === false) {
-                     break;
-                  }
-               }
-               exit(0);
-            }
-            $LoopM1->defer(microtime(true) + 0.5, static function () use ($LoopM1): void {
+            $childM1 = $besiege(15);
+            // ! The handler above ends the loop at its first hit; this ends a loop never hit, and the
+            //   forked child's when it stalls
+            $LoopM1->defer(microtime(true) + 30.0, static function () use ($LoopM1): void {
                $LoopM1->loop = false;
             });
             $LoopM1->loop();
@@ -1003,20 +1021,11 @@ return new Test(
                throw new RuntimeException('R31_SIG');
             }, false);
             pcntl_async_signals(true);
-            $child10 = pcntl_fork();
-            if ($child10 === 0) {
-               for ($k = 0; $k < 300000; $k++) {
-                  usleep(15);
-                  if (@posix_kill($parentPid10, SIGUSR1) === false) {
-                     break;
-                  }
-               }
-               exit(0);
-            }
+            $child10 = $besiege(15);
 
             // (a) R31-H2 & R32-H5: Fibers::park() masks async signals (filtered to park frames) and never triggers masked GC
             $filter10 = 'park';
-            for ($iter = 0; $iter < 6000 && $throwsPark10 < 15; $iter++) {
+            for ($iter = 0; $iter < 6000 && $throwsPark10 < 15 && $attend($iter); $iter++) {
                $F = new Fiber(static function (): void { Fiber::suspend(); });
                $F->start();
                try {
@@ -1105,7 +1114,7 @@ return new Test(
             // and runs EINTR-safe PHP-1 guarded $Enter/$Leave teardown even when Guard::sync() throws
             $Wrap10::$Inner = $Inner10[0];
             $filter10 = 'evict';
-            for ($iter = 0; $iter < 6000 && $throwsEvict10 < 15; $iter++) {
+            for ($iter = 0; $iter < 6000 && $throwsEvict10 < 15 && $attend($iter); $iter++) {
                $W = fopen("{$scheme10}://ev{$iter}", 'r+');
                if ($W === false) {
                   throw new RuntimeException('Could not open wrapper stream.');
@@ -1211,7 +1220,7 @@ return new Test(
             }
             // Complementary R32-H2 pre-drain getmypid() probe inside Fibers::evict() (R33-M5)
             $filter10 = 'getmypid_evict';
-            for ($iter = 0; $iter < 400; $iter++) {
+            for ($iter = 0; $iter < 400 && $attend($iter); $iter++) {
                $W = fopen("{$scheme10}://evg{$iter}", 'r+');
                if ($W === false) {
                   throw new RuntimeException('Could not open wrapper stream.');
@@ -1255,7 +1264,7 @@ return new Test(
             // (c) R31-H3, R32-M3 & R33-L3: Fibers::queue() binds $Token, cancels in stream_cast(), and drops $needCleanup
             // BEFORE Guard::sync($asyncPost) unmasks signals on fail-closed $reject
             $filter10 = 'queue';
-            for ($iter = 0; $iter < 10000 && $throwsQueue10 < 40; $iter++) {
+            for ($iter = 0; $iter < 10000 && $throwsQueue10 < 40 && $attend($iter); $iter++) {
                $W = fopen("{$scheme10}://q{$iter}", 'r+');
                if ($W === false) {
                   throw new RuntimeException('Could not open wrapper stream.');
@@ -1311,7 +1320,7 @@ return new Test(
                $filter10 = $addMode10 === 'sync_slow' ? 'slow_check' : '';
                pcntl_async_signals($asyncMode10);
                $hitsMode10 = 0;
-               for ($iter = 0; $iter < 4000 && $hitsMode10 < $targetHits10; $iter++) {
+               for ($iter = 0; $iter < 4000 && $hitsMode10 < $targetHits10 && $attend($iter); $iter++) {
                   $W = fopen("{$scheme10}://a{$iter}", 'r+');
                   if ($W === false) {
                      throw new RuntimeException('Could not open wrapper stream.');
@@ -1410,7 +1419,7 @@ return new Test(
             $filter10 = 'check_gc';
             foreach ([false, true] as $slowGcMode) {
                pcntl_async_signals(false);
-               for ($iter = 0; $iter < 1500; $iter++) {
+               for ($iter = 0; $iter < 1500 && $attend($iter); $iter++) {
                   $W = fopen("{$scheme10}://gc{$iter}", 'r+');
                   if ($W === false) {
                      throw new RuntimeException('Could not open wrapper stream.');
@@ -1453,7 +1462,7 @@ return new Test(
             // Targeted Poll::add-frame sub-pass on sync_fast (kills omitting admit() re-mask deterministically, R33-M4)
             $filter10 = 'add_frame';
             pcntl_async_signals(false);
-            for ($iter = 0; $iter < 1500; $iter++) {
+            for ($iter = 0; $iter < 1500 && $attend($iter); $iter++) {
                $W = fopen("{$scheme10}://af{$iter}", 'r+');
                if ($W === false) {
                   throw new RuntimeException('Could not open wrapper stream.');
@@ -1492,7 +1501,7 @@ return new Test(
             // (e) R31-M2 & R32-M6: Timers::cancel() triggering compact() masks signals (gc_enabled() === true in handler),
             // never truncates $Schedule, and discards secondary $Entry destructor throws when Guard::sync() throws
             $filter10 = 'compact';
-            for ($round = 0; $round < 400 && $throwsCompact10 < 10; $round++) {
+            for ($round = 0; $round < 400 && $throwsCompact10 < 10 && $attend($round); $round++) {
                $ids = [];
                $sigFired10 = false;
                for ($i = 0; $i < 120; $i++) {
@@ -1549,7 +1558,7 @@ return new Test(
 
             // (f) R31-M1 & R32-H2: Fibers::withdraw() drains $Drops in outer finally so stream_close() runs even when Guard::sync() throws
             $filter10 = 'sync';
-            for ($iter = 0; $iter < 3000 && $throwsWithdraw10 < 15; $iter++) {
+            for ($iter = 0; $iter < 3000 && $throwsWithdraw10 < 15 && $attend($iter); $iter++) {
                $W = fopen("{$scheme10}://w{$iter}", 'r+');
                if ($W === false) {
                   throw new RuntimeException('Could not open wrapper stream.');
@@ -1593,7 +1602,7 @@ return new Test(
             }
             // Complementary R32-H2 pre-drain getmypid() probe inside standalone Fibers::withdraw() (R33-M5)
             $filter10 = 'getmypid_withdraw';
-            for ($iter = 0; $iter < 400; $iter++) {
+            for ($iter = 0; $iter < 400 && $attend($iter); $iter++) {
                $W = fopen("{$scheme10}://wg{$iter}", 'r+');
                if ($W === false) {
                   throw new RuntimeException('Could not open wrapper stream.');
@@ -1639,7 +1648,7 @@ return new Test(
             foreach (['sync', 'getmypid_del'] as $delFilter10) {
                $filter10 = $delFilter10;
                $delHits10 = 0;
-               for ($iter = 0; $iter < 3000 && $delHits10 < 10; $iter++) {
+               for ($iter = 0; $iter < 3000 && $delHits10 < 10 && $attend($iter); $iter++) {
                   $P = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
                   if ($P === false) {
                      throw new RuntimeException('Could not create socket pair.');

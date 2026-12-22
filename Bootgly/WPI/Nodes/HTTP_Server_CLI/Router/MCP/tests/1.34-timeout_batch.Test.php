@@ -73,7 +73,9 @@ return new Test(
             $batch[] = ['jsonrpc' => '2.0', 'id' => $id, 'method' => 'tools/call', 'params' => ['name' => 'park', 'arguments' => new stdClass]];
          }
          $start = hrtime(true);
-         $Answer = Client::exchange($hostPort, $testIndex, 'POST', $headers, (string) json_encode($batch));
+         // ! The client's own limit stays past every answer the assertions tell apart, parks run to their
+         //   end included (~6 s): its default is the 3 s this batch is designed to take
+         $Answer = Client::exchange($hostPort, $testIndex, 'POST', $headers, (string) json_encode($batch), timeout: 10.0);
          $Probe->elapsed = round((hrtime(true) - $start) / 1e9, 2);
          $Probe->code = $Answer['code'];
          $Probe->body = json_decode($Answer['body'], associative: true);
