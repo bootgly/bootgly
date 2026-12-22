@@ -17,6 +17,7 @@ use function usleep;
 use FilesystemIterator;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
+use ReflectionProperty;
 
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Tests\Suite;
@@ -52,6 +53,8 @@ return new Suite(
       // @ Boot a TLS server on the typed AutoTLS config: first boot forges
       //   the self-signed bootstrap and binds immediately; the HTTP-01 gate
       //   (port 8078, unprivileged) forks the persistent helper.
+      // ! The specs need that helper: how soon the scheduler starts it must not decide them
+      new ReflectionProperty(HTTP_Server_CLI::class, 'helperAckTimeout')->setValue(null, 30.0);
       $HTTP_Server_CLI = new HTTP_Server_CLI(Mode: Modes::Test);
       try {
          // ! Start with a clean challenge charter table so any stale charter

@@ -164,10 +164,13 @@ use const Bootgly\ABI\BOOTSTRAP_FILENAME;
 use const Bootgly\WPI;
 use Bootgly\ABI\Configs as Configuring;
 use Bootgly\ABI\Context;
+use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ABI\Debugging\Data\Throwables\Exceptions;
 use Bootgly\ABI\Events\Selector;
 use Bootgly\ABI\IO\FS\File;
 use Bootgly\ACI\Logs\Data\Display;
+use Bootgly\ACI\Logs\Handlers\Memory;
+use Bootgly\ACI\Logs\Handlers\Syslog;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Observability;
 use Bootgly\ACI\Process\State;
@@ -365,6 +368,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    private bool $helperInherited = false;
    /** Authenticated /proc start time of the helper carried through re-exec. */
    private string $helperStarted = '';
+   /** Seconds a forked helper has to acknowledge readiness before it is stopped (`guard()`). */
+   private static float $helperAckTimeout = 2.0;
    /** Remote master whose helper serves this instance's exact spool. */
    protected int $validator = 0;
    /** Certifier (issuance) child PID (0 = none). */
@@ -1377,90 +1382,17 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       if ($PID === 0) {
-         if (is_array($Pair)) {
-            fclose($Pair[0]);
-         }
-         // Auxiliary children must not retain descriptors that represent the
-         // serving process or share the upload controller's flock identity.
-         // ! An auxiliary child's exit is a handoff — the project keeps serving
-         if (defined('BOOTGLY_PROJECT')) {
-            $Project = BOOTGLY_PROJECT;
-            $Project->detached = true;
-         }
-         $this->Process->State->detach();
-         Downloads::destroy();
-         $AutoTLS = $this->AutoTLS;
-         if ($AutoTLS !== null) {
-            $AutoTLS->Swaps->release();
-         }
-
-         if (is_resource($this->daemonReady)) {
-            fclose($this->daemonReady);
-            $this->daemonReady = null;
-         }
-         $this->forget();
-
-         foreach ($this->Listeners as $Listener) {
-            fclose($Listener);
-         }
-         $this->Listeners = [];
-
-         // The master's handlers can stop or reload the server and must never
-         // execute inside this filesystem-only auxiliary child.
-         foreach ([
-            SIGALRM, SIGUSR1, SIGURG, SIGHUP, SIGINT, SIGQUIT, SIGTERM,
-            SIGTSTP, SIGCONT, SIGUSR2, SIGCHLD, SIGIOT, SIGIO
-         ] as $signal) {
-            pcntl_signal($signal, SIG_DFL);
-         }
-         pcntl_sigprocmask(SIG_SETMASK, []);
-
-         $this->demote();
-         if (posix_geteuid() === 0) {
-            if (is_array($Pair)) {
-               @fclose($Pair[1]);
-            }
-            exit(1);
-         }
-
-         // @ Verify deferred RateLimit SysV shared-memory stores under the
-         //   real runtime UID before workers serve live traffic.
+         // # Sweep child
+         // ! As in `guard()`: what it throws ends here. The master reads the
+         //   signal as a sweep that was not completed, and goes on: `exit(1)`
+         //   would refuse the start
          try {
-            RateLimit::verify();
+            $this->reclaim($Pair);
          }
-         catch (Throwable $Error) {
-            $message = trim(Reporter::defuse($Error->getMessage()));
-            if ($message === '') {
-               $message = 'Deferred RateLimit verification failed.';
-            }
-            $message = substr($message, 0, 4092);
-            if (is_array($Pair)) {
-               @fwrite($Pair[1], "ERR:{$message}");
-               @fclose($Pair[1]);
-            }
-            elseif (defined('STDERR') && is_resource(STDERR)) {
-               @fwrite(STDERR, "Server not started: {$message}\n");
-            }
-            exit(1);
+         catch (Throwable $Throwable) {
+            Throwables::notify($Throwable, ['origin' => 'uploads.purge']);
+            $this->perish();
          }
-         if (is_array($Pair)) {
-            @fwrite($Pair[1], "OK\n");
-            @fclose($Pair[1]);
-         }
-
-         // @ The metrics endpoint's instance directory first — the sweep may
-         //   outlast this child's budget: made by the runtime identity inside
-         //   the `observability/` it was handed (the master checks it before
-         //   forking the workers), then emptied
-         $Census = self::$Census;
-         if ($Census !== null) {
-            if (@lstat($Census->directory) === false) {
-               @mkdir($Census->directory, 0o700);
-            }
-            $Census->clear();
-         }
-         Downloads::sweep();
-         exit(0);
       }
 
       if (is_array($Pair)) {
@@ -1533,6 +1465,100 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             exit(1);
          }
       }
+   }
+
+   /**
+    * Startup sweep child body: drop root for good, verify the deferred
+    * RateLimit stores, then remove what a previous run left behind.
+    *
+    * @param array<int,resource>|false $Pair The channel to the master: this child answers on its second end.
+    */
+   private function reclaim (false|array $Pair): never
+   {
+      if (is_array($Pair)) {
+         fclose($Pair[0]);
+      }
+      // Auxiliary children must not retain descriptors that represent the
+      // serving process or share the upload controller's flock identity.
+      // ! An auxiliary child's exit is a handoff — the project keeps serving
+      if (defined('BOOTGLY_PROJECT')) {
+         $Project = BOOTGLY_PROJECT;
+         $Project->detached = true;
+      }
+      $this->Process->State->detach();
+      Downloads::destroy();
+      $AutoTLS = $this->AutoTLS;
+      if ($AutoTLS !== null) {
+         $AutoTLS->Swaps->release();
+      }
+
+      if (is_resource($this->daemonReady)) {
+         fclose($this->daemonReady);
+         $this->daemonReady = null;
+      }
+      $this->forget();
+
+      foreach ($this->Listeners as $Listener) {
+         fclose($Listener);
+      }
+      $this->Listeners = [];
+
+      // The master's handlers can stop or reload the server and must never
+      // execute inside this filesystem-only auxiliary child.
+      foreach ([
+         SIGALRM, SIGUSR1, SIGURG, SIGHUP, SIGINT, SIGQUIT, SIGTERM,
+         SIGTSTP, SIGCONT, SIGUSR2, SIGCHLD, SIGIOT, SIGIO
+      ] as $signal) {
+         pcntl_signal($signal, SIG_DFL);
+      }
+      pcntl_sigprocmask(SIG_SETMASK, []);
+
+      $this->demote();
+      if (posix_geteuid() === 0) {
+         if (is_array($Pair)) {
+            @fclose($Pair[1]);
+         }
+         exit(1);
+      }
+
+      // @ Verify deferred RateLimit SysV shared-memory stores under the
+      //   real runtime UID before workers serve live traffic.
+      try {
+         RateLimit::verify();
+      }
+      catch (Throwable $Error) {
+         $message = trim(Reporter::defuse($Error->getMessage()));
+         if ($message === '') {
+            $message = 'Deferred RateLimit verification failed.';
+         }
+         $message = substr($message, 0, 4092);
+         if (is_array($Pair)) {
+            @fwrite($Pair[1], "ERR:{$message}");
+            @fclose($Pair[1]);
+         }
+         elseif (defined('STDERR') && is_resource(STDERR)) {
+            @fwrite(STDERR, "Server not started: {$message}\n");
+         }
+         exit(1);
+      }
+      if (is_array($Pair)) {
+         @fwrite($Pair[1], "OK\n");
+         @fclose($Pair[1]);
+      }
+
+      // @ The metrics endpoint's instance directory first — the sweep may
+      //   outlast this child's budget: made by the runtime identity inside
+      //   the `observability/` it was handed (the master checks it before
+      //   forking the workers), then emptied
+      $Census = self::$Census;
+      if ($Census !== null) {
+         if (@lstat($Census->directory) === false) {
+            @mkdir($Census->directory, 0o700);
+         }
+         $Census->clear();
+      }
+      Downloads::sweep();
+      exit(0);
    }
 
    /**
@@ -2789,7 +2815,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
          stream_set_blocking($Pair[0], false);
          $ready = '';
-         $deadline = microtime(true) + 2.0;
+         $deadline = microtime(true) + self::$helperAckTimeout;
          while (strlen($ready) < 5 && microtime(true) < $deadline) {
             $remaining = max(0.0, $deadline - microtime(true));
             $seconds = (int) $remaining;
@@ -2896,14 +2922,22 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       // # Helper child
-      // ! An auxiliary child's exit is a handoff — the project keeps serving
-      if (defined('BOOTGLY_PROJECT')) {
-         $Project = BOOTGLY_PROJECT;
-         $Project->detached = true;
+      // ! It stands on the application's frames: what it throws must end here,
+      //   not in the `catch`, the `finally` or the code around `start()`
+      try {
+         // ! An auxiliary child's exit is a handoff — the project keeps serving
+         if (defined('BOOTGLY_PROJECT')) {
+            $Project = BOOTGLY_PROJECT;
+            $Project->detached = true;
+         }
+         $this->forget();
+         fclose($Pair[0]);
+         $this->attend($Pair[1], $master);
       }
-      $this->forget();
-      fclose($Pair[0]);
-      $this->attend($Pair[1], $master);
+      catch (Throwable $Throwable) {
+         Throwables::notify($Throwable, ['origin' => 'autotls.helper']);
+         $this->perish();
+      }
    }
 
    /**
@@ -2961,10 +2995,11 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       stream_set_blocking($Gate, false);
       $offset = 0;
       while ($offset < 5) {
-         $written = fwrite($Ready, substr('ready', $offset));
+         $written = @fwrite($Ready, substr('ready', $offset));
+         // ? A master that stopped waiting closed the pair, and reports this
+         //   helper itself
          if ($written === false || $written === 0) {
-            fclose($Ready);
-            exit(1);
+            $this->perish();
          }
          $offset += $written;
       }
@@ -3403,6 +3438,29 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    }
 
    /**
+    * End this auxiliary child on a failure, its caller having reported it.
+    *
+    * The child is a copy of the whole process: `exit()` would run the shutdown
+    * functions and the destructors of the application in it, beside a server
+    * that goes on. PHP has no exit that skips them, so the child kills itself.
+    */
+   private function perish (): never
+   {
+      try {
+         // ? Until a root launch demotes, what it logs is only held in memory:
+         //   the system logger gets it, as when such a process exits
+         if (Display::$segments === Display::NONE) {
+            Memory::hold()?->replay(new Syslog);
+         }
+      }
+      finally {
+         posix_kill(posix_getpid(), SIGKILL);
+      }
+
+      exit(1);
+   }
+
+   /**
     * Fork the certifier child: obtain/renew the certificate in background
     * (lock-, threshold- and backoff-guarded by `AutoTLS::renew()`), then
     * signal the master to hot-swap. Never joins `Process->Children`.
@@ -3428,6 +3486,22 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       // # Certifier child
+      // ! As in `guard()`: what it throws ends here
+      try {
+         $this->issue($AutoTLS);
+      }
+      catch (Throwable $Throwable) {
+         Throwables::notify($Throwable, ['origin' => 'autotls.certifier']);
+         $this->perish();
+      }
+   }
+
+   /**
+    * Certifier child body: renew the certificate, publish its generation and
+    * wake the master.
+    */
+   private function issue (AutoTLS $AutoTLS): never
+   {
       cli_set_process_title("{$this->process}: ACME certifier");
       // ! An auxiliary child's exit is a handoff — the project keeps serving
       if (defined('BOOTGLY_PROJECT')) {
@@ -3485,7 +3559,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $this->Logger->log(
             error: "@\\;Auto-TLS: issuance failed — {$message}@\\;"
          );
-         exit(1);
+         $this->perish();
       }
 
       // @ Publish the exact desired generation, then wake the master. The

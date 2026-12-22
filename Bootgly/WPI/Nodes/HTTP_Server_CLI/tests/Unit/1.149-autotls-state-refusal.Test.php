@@ -251,6 +251,11 @@ return new Test(
          $readyCleared = false;
          $readyHelper = 0;
          $savedHelper = 0;
+         // ! This leg is about the save. A helper that acknowledges late is stopped, by design, and leaves
+         //   nothing to persist: how soon the scheduler starts it must not decide the leg
+         $AckTimeout = $HttpRef->getProperty('helperAckTimeout');
+         $ackTimeout = $AckTimeout->getValue();
+         $AckTimeout->setValue(null, 30.0);
          try {
             $HttpRef->getProperty('Gate')->setValue($ServerB, $GateB);
             $HttpRef->getProperty('helperInherited')->setValue($ServerB, true);
@@ -278,6 +283,7 @@ return new Test(
             $savedHelper = (int) ($AutoTLSData['helper'] ?? 0);
          }
          finally {
+            $AckTimeout->setValue(null, $ackTimeout);
             @chmod($pids, 0755);
             @chmod($ServerB->Process->State->pidFile, 0644);
             $KillChild($readyHelper);
