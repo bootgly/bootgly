@@ -17,20 +17,28 @@ use const SIGSTOP;
 use function assert;
 use function defined;
 use function dirname;
+use function file_exists;
 use function function_exists;
 use function hrtime;
+use function in_array;
 use function intdiv;
 use function is_string;
+use function json_decode;
 use function json_encode;
 use function posix_kill;
+use function rmdir;
 use function str_contains;
 use function str_repeat;
+use function unlink;
+use function usleep;
 use Throwable;
 
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\API\RPC\JSON;
 use Bootgly\API\RPC\MCP_Client;
+use Bootgly\API\RPC\MCP_Client\Exchange;
 use Bootgly\API\RPC\MCP_Client\Failure;
 use Bootgly\API\RPC\MCP_Client\Failure\Kinds;
 use Bootgly\API\RPC\MCP_Client\Rejection;
@@ -45,7 +53,9 @@ use Bootgly\CLI\MCP\Client;
  * request is answered. A late one — the refusal of a request given up on
  * while the server was stopped — is dropped: the next request gets its own
  * answer (without `posix_kill` and the `SIGSTOP`/`SIGCONT` signals to stop
- * the server, that leg is skipped, loudly). A stray error with another code
+ * the server, that leg is skipped, loudly). One already written when a request
+ * is sent refuses something before it: that request is sent all the same and
+ * gets its own answer. A stray error with another code
  * (a server answering each notification, naming no id) is never taken for
  * the awaited answer.
  */
@@ -122,6 +132,50 @@ return new Test(
       else {
          yield (new Assertion(description: 'CLI\MCP\Client refusals: posix_kill or the SIGSTOP/SIGCONT signals (ext-pcntl) are missing here — a late refusal is NOT checked'))->skip();
       }
+
+      // @@ Already in the pipe when the request is sent (a notification was refused): not the refusal of a
+      //    request the server was given nothing of — a short one, or a long one written in two parts
+      $directory = Temporaries::reserve('mcp-client-refusal');
+      $strict = <<<'PHP'
+         $calls = [];
+         while (($line = fgets(STDIN)) !== false) {
+            $message = json_decode($line, true);
+            $id = $message['id'] ?? null;
+            $calls[] = $message['method'];
+            fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $id] + ($id === null
+               ? ['error' => ['code' => -32600, 'message' => 'Invalid Request']]
+               : ['result' => ['calls' => $calls]])) . "\n");
+            if ($id === null) {
+               touch("{$argv[1]}/{$message['method']}");
+            }
+         }
+         PHP;
+      $Transport = new Client([PHP_BINARY, '-r', $strict, '--', $directory], timeout: 5);
+      foreach (['short' => 0, 'long' => 5_000] as $size => $bytes) {
+         $Transport->send(new Exchange(message: json_encode(['jsonrpc' => '2.0', 'method' => "before-{$size}"]), id: null, revision: '2025-11-25'));
+         for ($waits = 0; file_exists("{$directory}/before-{$size}") === false && $waits < 10_000; $waits++) {
+            usleep(1_000);
+         }
+         unlink("{$directory}/before-{$size}");
+         $answer = null;
+         try {
+            $answer = $Transport->send(new Exchange(
+               message: json_encode(['jsonrpc' => '2.0', 'id' => $bytes + 1, 'method' => $size, 'params' => ['pad' => str_repeat('p', $bytes)]]),
+               id: $bytes + 1,
+               revision: '2025-11-25'
+            ))->message;
+         }
+         catch (Throwable $Throwable) {
+            $answer = $name($Throwable);
+         }
+         $decoded = json_decode((string) $answer, associative: true);
+         yield assert(
+            assertion: ($decoded['id'] ?? null) === $bytes + 1 && in_array($size, $decoded['result']['calls'] ?? [], true),
+            description: "a refusal already written when a {$size} request is sent is not its own: it gets its answer (got {$answer})"
+         );
+      }
+      $Transport->close();
+      rmdir($directory);
 
       // @ A server answering each notification Method not found, naming no
       //   id: never taken for the awaited answer; its Invalid Request is

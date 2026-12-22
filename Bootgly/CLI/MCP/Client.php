@@ -137,7 +137,8 @@ use Bootgly\API\RPC\MCP_Client\Transport;
  *   are dropped.
  * - A refusal that names no request (`id: null` with Parse error or Invalid
  *   Request: a line the server could not read, one past its bound) is the
- *   awaited request's — unless a request given up on (past its deadline) may
+ *   awaited request's, once any of it was written (what stdout held before
+ *   that is read first) — unless a request given up on (past its deadline) may
  *   still be refused: until it is answered, or a later request is, such a
  *   refusal is dropped (the awaited request waits for its own answer).
  * - The child is started on the first message. An unexpected exit fails the
@@ -161,6 +162,8 @@ final class Client extends Transport
    public const array ENVIRONMENT = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'LANG', 'TMPDIR'];
    /** Seconds the child gets to exit after its stdin closes, then again after `SIGTERM`. */
    public const int GRACE = 1;
+   /** The most bytes every POSIX pipe takes in one write whole or not at all (`_POSIX_PIPE_BUF`). */
+   private const int ATOMIC = 512;
    /**
     * The longest single wait handed to the system, in seconds (about three
     * years): the largest timeout every supported kernel accepts.
@@ -385,9 +388,16 @@ final class Client extends Transport
       }
       $Process = $this->process;
       $stateless = in_array($Exchange->revision, MCP::STATELESS, true);
+      $length = strlen($Exchange->message) + 1;
       $this->queue .= "{$Exchange->message}\n";
-      // ! How many queued bytes end the message: the notification is sent once they are written
+      // ! How many queued bytes end the message: none of it is written while they are `$length` or more,
+      //   and the notification is sent once they are written
       $end = strlen($this->queue);
+      // ! The bytes that make it whole, kept for one write the pipe takes at once or not at all: cut
+      //   before them it never runs (cut at its line break it would: a server reads to the end of stdin)
+      $tail = min($end, self::ATOMIC);
+      // ! What stdout gave during this call
+      $seen = 0;
 
       // @@
       while (true) {
@@ -395,7 +405,7 @@ final class Client extends Transport
          if ($this->process === $Process) {
             try {
                while (($line = $this->next()) !== null) {
-                  $Reply = $this->handle($line, $Exchange, $stateless);
+                  $Reply = $this->handle($line, $Exchange, $stateless, $end < $length);
                   if ($Reply !== null) {
                      return $Reply;
                   }
@@ -407,7 +417,6 @@ final class Client extends Transport
             catch (Failure $Failure) {
                if ($this->process === $Process) {
                   // ? A line refused before this message was written: the server never gets it
-                  $length = strlen($Exchange->message) + 1;
                   if ($end >= $length) {
                      $this->queue = substr($this->queue, 0, $end - $length) . substr($this->queue, $end);
                   }
@@ -491,15 +500,30 @@ final class Client extends Transport
             throw new Failure(Kinds::Transport, "MCP stdio client: could not wait on the server process{$reason}");
          }
 
+         // ? What stdout holds already is read first, before the message begins and before its last bytes:
+         //   a refusal there is not its own, and a line past the bound fails it before the server can run
+         //   it. As far as one line may go: a server that never stops writing does not hold it back
+         if (
+            ($end >= $length || $end === $tail)
+            && $seen <= $this->line
+            && in_array($this->output, $Readable, true)
+         ) {
+            $Writable = [];
+         }
+
          // @ Write what stdin takes now
          if ($Writable !== [] && $this->input !== null && $Writable[0] === $this->input) {
-            $written = @fwrite($this->input, $this->queue);
+            $written = @fwrite($this->input, $this->queue, match (true) {
+               $end - $tail > 0 => $end - $tail,
+               $end > 0 => $end,
+               default => strlen($this->queue)
+            });
             if ($written === false) {
                $exited = $this->confirm($deadline, $Exchange->id !== null);
                if ($Exchange->id !== null && $this->buffer !== '') {
                   try {
                      while (($line = $this->next()) !== null) {
-                        $Reply = $this->handle($line, $Exchange, $stateless);
+                        $Reply = $this->handle($line, $Exchange, $stateless, $end < $length);
                         if ($Reply !== null) {
                            if ($this->process === $Process) {
                               $this->discard();
@@ -565,6 +589,7 @@ final class Client extends Transport
                throw new Failure(Kinds::Transport, 'MCP stdio client: the server process exited.');
             }
             $this->buffer .= $chunk;
+            $seen += strlen($chunk);
          }
       }
    }
@@ -1140,8 +1165,10 @@ final class Client extends Transport
     * Read one line: the awaited answer — or a refusal naming no id that can
     * only be its own — (returned), or something answered, skipped or
     * dropped (null).
+    *
+    * @param bool $begun Whether any of the awaited request was written.
     */
-   private function handle (string $line, Exchange $Exchange, bool $stateless): null|Reply
+   private function handle (string $line, Exchange $Exchange, bool $stateless, bool $begun): null|Reply
    {
       // ?
       if ($line === '') {
@@ -1205,10 +1232,12 @@ final class Client extends Transport
       }
       // ?: A refusal that names no request (JSON-RPC's Parse error or Invalid
       //    Request: a line the server could not read) is the awaited request's
-      //    — while no request given up on may still be refused
+      //    — once the server was given some of it, and while no request given
+      //    up on may still be refused
       $error = $message['error'] ?? null;
       if (
          $Exchange->id !== null
+         && $begun
          && $this->stragglers === []
          && array_key_exists('id', $message)
          && $id === null

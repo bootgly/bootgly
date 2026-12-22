@@ -13,13 +13,22 @@
  * Child-process fixture of the MCP stdio client specs: a scripted MCP server
  * on stdin/stdout, written by hand so it can misbehave on purpose.
  *
- * `php child.php <modes>` — a comma-separated list:
+ * `php child.php <modes> [directory]` — a comma-separated list, then where the files named below are
+ * left:
  * - `stateless`: answers `server/discover` (else: `-32601`, the legacy era);
  * - `silent-probe`: never answers `server/discover`;
  * - `exit-probe`: exits when `server/discover` arrives;
  * - `flood`: writes 1 MiB to stderr before reading stdin;
  * - `stubborn`: ignores the end of stdin and `SIGTERM`;
- * - `farewell`: writes `farewell` to stderr past the end of stdin, then dies at once (`SIGKILL`).
+ * - `farewell`: writes `farewell` to stderr past the end of stdin, then dies at once (`SIGKILL`);
+ * - `ledger`: past the end of stdin, leaves the tool names called in the file `<pid>.calls`.
+ *
+ * Notifications with a side effect: `notifications/stall` writes to stderr and creates the file
+ * `stalled`; once the next message begins to arrive, writes `bytes` bytes of a line that never ends
+ * and creates the file `written`; only then reads that message. `notifications/blurt` writes a whole
+ * line of `bytes` bytes at once and creates the file `written`. `notifications/chatter` writes lines
+ * of `bytes` bytes that are not JSON, without a pause, until the next message arrives (20 seconds at
+ * most).
  *
  * Tools (`tools/call`): `ping-first` (asks the client `ping` and
  * `sampling/createMessage`, then returns both answers), `slow` (`ms`
@@ -29,14 +38,14 @@
  * that never ends, then 30 seconds of silence), `exact` (an answer line of exactly
  * `bytes` bytes, ended by `\r\n` when `crlf`, its `\n` 100 ms late when `split`), `twice` (two lines of `bytes` bytes, then
  * the answer, in one write; a server `ping` first when `ping`), `calls` (the tool names called
- * so far), `answered` (the ids of the client's answers read so far), `stall` (answers, then
- * reads nothing for `ms` milliseconds and writes `bytes` bytes of a line that never ends);
+ * so far), `answered` (the ids of the client's answers read so far);
  * any other name returns its
  * arguments. Every answer is preceded by a progress notification.
  */
 
 // !
 $modes = explode(',', $argv[1] ?? '');
+$directory = $argv[2] ?? '';
 $has = static fn (string $mode): bool => in_array($mode, $modes, true);
 $out = static function (array $message): void {
    fwrite(STDOUT, json_encode($message, JSON_UNESCAPED_SLASHES) . "\n");
@@ -72,6 +81,39 @@ while (($line = fgets(STDIN)) !== false) {
 
    if ($method === 'notifications/cancelled') {
       $cancels[] = $params['requestId'] ?? null;
+
+      continue;
+   }
+   if ($method === 'notifications/stall') {
+      fwrite(STDERR, "stalled\n");
+      touch("{$directory}/stalled");
+      // ! Not one byte of the next message is read before the line is out
+      $Read = [STDIN];
+      $Write = null;
+      $Except = null;
+      stream_select($Read, $Write, $Except, 10);
+      fwrite(STDOUT, str_repeat('s', (int) ($params['bytes'] ?? 0)));
+      fflush(STDOUT);
+      touch("{$directory}/written");
+
+      continue;
+   }
+   if ($method === 'notifications/blurt') {
+      fwrite(STDOUT, str_repeat('b', (int) ($params['bytes'] ?? 0)) . "\n");
+      fflush(STDOUT);
+      touch("{$directory}/written");
+
+      continue;
+   }
+   if ($method === 'notifications/chatter') {
+      $deadline = hrtime(true) + 20_000_000_000;
+      // @@ The pipe stays full: what the client reads is replaced at once
+      do {
+         fwrite(STDOUT, str_repeat('c', (int) ($params['bytes'] ?? 0)) . "\n");
+         $Read = [STDIN];
+         $Write = null;
+         $Except = null;
+      } while (stream_select($Read, $Write, $Except, 0) === 0 && hrtime(true) < $deadline);
 
       continue;
    }
@@ -196,12 +238,6 @@ while (($line = fgets(STDIN)) !== false) {
             case 'answered':
                $text = json_encode($answered);
                break;
-            case 'stall':
-               $out(['jsonrpc' => '2.0', 'id' => $id, 'result' => ['content' => [['type' => 'text', 'text' => 'stall']]]]);
-               usleep((int) ($arguments['ms'] ?? 0) * 1000);
-               fwrite(STDOUT, str_repeat('s', (int) ($arguments['bytes'] ?? 0)));
-               fflush(STDOUT);
-               continue 3;
             case 'endless':
                fwrite(STDOUT, str_repeat('x', 204_800));
                fflush(STDOUT);
@@ -222,6 +258,12 @@ while (($line = fgets(STDIN)) !== false) {
    }
 }
 
+// ? Past the end of stdin: the tools called, for whoever waits for the file (whole once it has its name)
+if ($has('ledger')) {
+   $pid = getmypid();
+   file_put_contents("{$directory}/{$pid}.new", json_encode($calls));
+   rename("{$directory}/{$pid}.new", "{$directory}/{$pid}.calls");
+}
 // ? Past the end of stdin: last words on stderr, then the exit
 if ($has('farewell')) {
    fwrite(STDERR, "farewell\n");

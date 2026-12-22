@@ -11,6 +11,7 @@
 namespace Bootgly\CLI\MCP\Client;
 
 
+use const INF;
 use const PHP_BINARY;
 use const POSIX_RLIMIT_INFINITY;
 use const POSIX_RLIMIT_NOFILE;
@@ -19,9 +20,11 @@ use function assert;
 use function count;
 use function ctype_digit;
 use function fclose;
+use function file_exists;
 use function fopen;
 use function fstat;
 use function function_exists;
+use function glob;
 use function hrtime;
 use function intdiv;
 use function is_array;
@@ -31,24 +34,33 @@ use function is_string;
 use function json_decode;
 use function json_encode;
 use function max;
+use function min;
 use function ob_get_clean;
 use function ob_start;
 use function posix_getrlimit;
 use function posix_kill;
 use function posix_setrlimit;
 use function print_r;
+use function proc_get_status;
 use function putenv;
 use function realpath;
+use function rmdir;
 use function scandir;
 use function str_contains;
+use function str_repeat;
 use function stream_socket_server;
 use function sys_get_temp_dir;
+use function touch;
+use function unlink;
 use function usleep;
 use function var_dump;
+use Closure;
 use InvalidArgumentException;
+use ReflectionProperty;
 use Throwable;
 
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\API\RPC\MCP_Client;
 use Bootgly\API\RPC\MCP_Client\Exchange;
 use Bootgly\API\RPC\MCP_Client\Failure;
@@ -73,6 +85,12 @@ return new Test(
       $child = __DIR__ . '/child.php';
       $alive = static fn (int $pid): bool => $pid > 0 && (function_exists('posix_kill') ? posix_kill($pid, 0) : is_dir("/proc/{$pid}"));
       $text = static fn (array $result): null|string => $result['content'][0]['text'] ?? null;
+      // ! A file a server leaves, waited for (10 seconds at most)
+      $await = static function (string $file): void {
+         for ($waits = 0; file_exists($file) === false && $waits < 10_000; $waits++) {
+            usleep(1_000);
+         }
+      };
 
       // @ Killed mid-call
       $Transport = new Client([PHP_BINARY, $child, 'legacy'], timeout: 10);
@@ -94,7 +112,11 @@ return new Test(
 
       // @ Exited while idle: the next message starts a new child, after a new `initialize`
       $Client->call('bye');
-      usleep(200_000);
+      // ! It answers before it exits: idle and gone only once it can be reaped
+      $process = (new ReflectionProperty(Client::class, 'process'))->getValue($Transport);
+      for ($waits = 0; proc_get_status($process)['running'] && $waits < 10_000; $waits++) {
+         usleep(1_000);
+      }
       $Failure = null;
       $third = 0;
       $opened = '';
@@ -133,10 +155,12 @@ return new Test(
 
       // @ Stdin EPIPE vs process exit (pipe-buffer-size independent):
       //   (1) Immediate exit before write completes;
-      //   (2) Handshake confirms PHP booted & closed STDIN, then 2nd send hits
-      //       EPIPE deterministically on every POSIX kernel regardless of pipe size
-      //       (dying child, dying child emitting stdout noise before exit, and
-      //       still-alive child closing only stdin with tight Exchange deadline).
+      //   (2) Dying child: stdin closed, then stdout, not reapable yet — on a request half
+      //       read, so the next write hits EPIPE with the end of stdout (and noise before
+      //       it) still unread;
+      //   (3) Handshake confirms PHP booted & closed STDIN, then 2nd send hits EPIPE
+      //       deterministically on every POSIX kernel regardless of pipe size: still-alive
+      //       child closing only stdin, also with tight Exchange deadline.
       $Probe = new Client(['/bin/sh', '-c', 'exit 127'], timeout: 5);
       $Error = null;
       try {
@@ -156,70 +180,110 @@ return new Test(
       );
 
       $handshake = 'fgets(STDIN); fclose(STDIN); fwrite(STDOUT, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n"); fflush(STDOUT); ';
-      // ! Exact 65_536-byte reply fills Client::send()'s single fread(65_536) so
-      //   trailing stdout bytes stay unread in the kernel pipe until the 2nd send()
-      $fullHandshake = 'fgets(STDIN); fclose(STDIN); $p = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"p\":\""; $s = "\"}}\n"; fwrite(STDOUT, $p . str_repeat("a", 65536 - strlen($p) - strlen($s)) . $s); ';
+      // ! A server that reads the beginning of a second request, writes `$output`, closes its input — and its
+      //   output, when `$dying` — and stays. The Sink holds the client meanwhile, so the client's next write
+      //   meets the closed pipe with all of that unread (before a request begins, stdout is read first)
+      $server = <<<'PHP'
+         [, $directory, $output, $dying] = $argv;
+         fgets(STDIN);
+         fwrite(STDOUT, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
+         fread(STDIN, 1);
+         fwrite(STDERR, "held\n");
+         for ($waits = 0; file_exists("{$directory}/held") === false && $waits < 10_000; $waits++) {
+            usleep(1_000);
+         }
+         fwrite(STDOUT, $output);
+         fclose(STDIN);
+         if ($dying === '1') {
+            fclose(STDOUT);
+         }
+         touch("{$directory}/closed");
+         sleep(10);
+         PHP;
+      $halve = static function (string $output, bool $dying = false, null|Closure $Reporter = null) use ($server, $await): Client {
+         $directory = Temporaries::reserve('mcp-client-half');
+
+         return new Client(
+            [PHP_BINARY, '-r', $server, '--', $directory, $output, $dying ? '1' : '0'],
+            timeout: 5,
+            Sink: static function () use ($directory, $await): void {
+               touch("{$directory}/held");
+               $await("{$directory}/closed");
+               foreach (glob("{$directory}/*") ?: [] as $file) {
+                  unlink($file);
+               }
+               rmdir($directory);
+            },
+            Reporter: $Reporter
+         );
+      };
+      $short = '{"jsonrpc":"2.0","id":2,"method":"ping"}';
+      // ! More than the pipe and the server's one read take
+      $long = '{"jsonrpc":"2.0","id":2,"method":"ping","params":{"pad":"' . str_repeat('p', 2_097_152) . '"}}';
       foreach ([
-         'closed stdin right before exiting' => [
-            [PHP_BINARY, '-r', $handshake . 'usleep(5000); exit(127);'],
-            'the server process exited',
-            null,
-         ],
-         'closed stdin, wrote stdout noise, then exited' => [
-            [PHP_BINARY, '-r', $fullHandshake . 'fwrite(STDOUT, "noise\n"); fflush(STDOUT); usleep(5000); exit(127);'],
-            'the server process exited',
-            null,
-         ],
+         'is dying' => [$halve('', dying: true), $long, 'the server process exited'],
+         'is dying, noise left on its stdout,' => [$halve("noise\n", dying: true), $long, 'the server process exited'],
          'closed only stdin while staying alive' => [
-            [PHP_BINARY, '-r', $handshake . 'sleep(10);'],
+            new Client([PHP_BINARY, '-r', $handshake . 'sleep(10);'], timeout: 5),
+            $short,
             'closed its input',
-            null,
          ],
-         'closed only stdin with a tight 15 ms deadline' => [
-            [PHP_BINARY, '-r', $handshake . 'sleep(10);'],
-            'closed its input',
-            15_000_000,
-         ],
-      ] as $label => [$command, $expected, $budgetNs]) {
-         $Probe = new Client($command, timeout: 5);
+      ] as $label => [$Probe, $message, $expected]) {
          $Error = null;
-         $elapsedMs = 0;
          try {
             $Probe->send(new Exchange(message: '{"jsonrpc":"2.0","id":1,"method":"ping"}', id: 1, revision: '2025-11-25'));
-            $started = (int) hrtime(true);
-            $deadline = $budgetNs !== null ? $started + $budgetNs : null;
-            $Probe->send(new Exchange(message: '{"jsonrpc":"2.0","id":2,"method":"ping"}', id: 2, revision: '2025-11-25', deadline: $deadline));
+            $Probe->send(new Exchange(message: $message, id: 2, revision: '2025-11-25'));
          }
          catch (Throwable $Throwable) {
             $Error = $Throwable;
-            $elapsedMs = isset($started) ? intdiv((int) hrtime(true) - $started, 1_000_000) : 0;
          }
          finally {
             $Probe->close();
          }
-         $bounded = $budgetNs === null || $elapsedMs < 45;
          yield assert(
             assertion: $Error instanceof Failure
                && $Error->kind === Kinds::Transport
-               && str_contains($Error->getMessage(), $expected)
-               && $bounded,
-            description: "a child that {$label} fails with '{$expected}' (got " . json_encode([$Error?->getMessage(), $elapsedMs]) . ')'
+               && str_contains($Error->getMessage(), $expected),
+            description: "a child that {$label} fails with '{$expected}' (got " . json_encode($Error?->getMessage()) . ')'
          );
       }
 
+      // @ The watch over a child that closed only stdin ends at the call's deadline (15 ms), not at its own
+      //   50 ms: the fastest of five, since a late scheduler can only lengthen a wait
+      $Probe = new Client([PHP_BINARY, '-r', $handshake . 'sleep(10);'], timeout: 5);
+      $fastest = INF;
+      $Errors = [];
+      for ($round = 0; $round < 5; $round++) {
+         $started = 0;
+         try {
+            $Probe->send(new Exchange(message: '{"jsonrpc":"2.0","id":1,"method":"ping"}', id: 1, revision: '2025-11-25'));
+            $started = (int) hrtime(true);
+            $Probe->send(new Exchange(message: $short, id: 2, revision: '2025-11-25', deadline: $started + 15_000_000));
+         }
+         catch (Throwable $Throwable) {
+            $Errors[] = $Throwable->getMessage();
+            if (str_contains($Throwable->getMessage(), 'closed its input')) {
+               $fastest = min($fastest, (hrtime(true) - $started) / 1e6);
+            }
+         }
+      }
+      $Probe->close();
+      yield assert(
+         assertion: $fastest < 45,
+         description: "a child that closed only stdin fails a call within its tight 15 ms deadline (fastest {$fastest} ms, got " . json_encode($Errors) . ')'
+      );
+
       // @ Reply / id:null refusal left unread in stdout before stdin EPIPE is preserved
-      //   (65_536-byte id:1 reply keeps the refusal in the kernel pipe; child stays alive
-      //   so send(id:2) always hits EPIPE -> confirm(collect: true) -> returns $Refusal)
-      $Probe = new Client([
-         PHP_BINARY,
-         '-r',
-         $fullHandshake . 'fwrite(STDOUT, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Too big\"}}\n"); fflush(STDOUT); sleep(10);',
-      ], timeout: 5);
+      //   (written on a request half read; child stays alive so the rest of send(id:2) always
+      //   hits EPIPE -> confirm(collect: true) -> returns $Refusal and lets the child go)
+      $Probe = $halve('{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Too big"}}' . "\n");
       $Refusal = null;
       $Error = null;
+      $pid = null;
       try {
          $Probe->send(new Exchange(message: '{"jsonrpc":"2.0","id":1,"method":"ping"}', id: 1, revision: '2025-11-25'));
-         $Refusal = $Probe->send(new Exchange(message: '{"jsonrpc":"2.0","id":2,"method":"ping"}', id: 2, revision: '2025-11-25'));
+         $Refusal = $Probe->send(new Exchange(message: $long, id: 2, revision: '2025-11-25'));
+         $pid = $Probe->pid;
       }
       catch (Throwable $Throwable) {
          $Error = $Throwable;
@@ -228,8 +292,8 @@ return new Test(
          $Probe->close();
       }
       yield assert(
-         assertion: $Error === null && $Refusal !== null && str_contains((string) $Refusal->message, '-32600'),
-         description: 'an id:null refusal written before stdin EPIPE/exit is returned instead of discarded (' . json_encode([$Refusal?->message, $Error?->getMessage()]) . ')'
+         assertion: $Error === null && $Refusal !== null && str_contains((string) $Refusal->message, '-32600') && $pid === 0,
+         description: 'an id:null refusal written before stdin EPIPE/exit is returned instead of discarded, the child let go (' . json_encode([$Refusal?->message, $Error?->getMessage(), $pid]) . ')'
       );
 
       // @ Re-entrant Sink / Reporter closing (or restarting) the transport during send():
@@ -261,17 +325,13 @@ return new Test(
       );
 
       $ClosingRep = null;
-      $ClosingRep = new Client(
-         [PHP_BINARY, '-r', $fullHandshake . 'fwrite(STDOUT, "not-json\n"); fflush(STDOUT); sleep(10);'],
-         timeout: 5,
-         Reporter: static function () use (&$ClosingRep): void {
-            $ClosingRep?->close();
-         }
-      );
+      $ClosingRep = $halve("not-json\n", Reporter: static function () use (&$ClosingRep): void {
+         $ClosingRep?->close();
+      });
       $RepError = null;
       try {
          $ClosingRep->send(new Exchange(message: '{"jsonrpc":"2.0","id":1,"method":"ping"}', id: 1, revision: '2025-11-25'));
-         $ClosingRep->send(new Exchange(message: '{"jsonrpc":"2.0","id":2,"method":"ping"}', id: 2, revision: '2025-11-25'));
+         $ClosingRep->send(new Exchange(message: $long, id: 2, revision: '2025-11-25'));
       }
       catch (Throwable $Throwable) {
          $RepError = $Throwable;
@@ -326,8 +386,18 @@ return new Test(
       $ClosingNotif = null;
       $armNotifClose = false;
       $sinkClosed = false;
+      // ! Its stderr is written once the reply was read, and is in the pipe before the notification is sent
+      $directory = Temporaries::reserve('mcp-client-notified');
       $ClosingNotif = new Client(
-         [PHP_BINARY, '-r', 'fgets(STDIN); fwrite(STDOUT, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n"); fflush(STDOUT); usleep(10_000); fwrite(STDERR, "boot\n"); fflush(STDERR); while (fgets(STDIN) !== false) {}'],
+         [
+            PHP_BINARY,
+            '-r',
+            'fgets(STDIN); fwrite(STDOUT, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n"); '
+               . 'for ($waits = 0; file_exists("{$argv[1]}/armed") === false && $waits < 10_000; $waits++) { usleep(1_000); } '
+               . 'fwrite(STDERR, "boot\n"); touch("{$argv[1]}/booted"); while (fgets(STDIN) !== false) {}',
+            '--',
+            $directory
+         ],
          timeout: 5,
          Sink: static function () use (&$ClosingNotif, &$armNotifClose, &$sinkClosed): void {
             if ($armNotifClose) {
@@ -340,7 +410,8 @@ return new Test(
       try {
          $ClosingNotif->send(new Exchange(message: '{"jsonrpc":"2.0","id":1,"method":"ping"}', id: 1, revision: '2025-11-25'));
          $armNotifClose = true;
-         usleep(120_000);
+         touch("{$directory}/armed");
+         $await("{$directory}/booted");
          $ClosingNotif->send(new Exchange(message: '{"jsonrpc":"2.0","method":"notifications/initialized"}', id: null, revision: '2025-11-25'));
       }
       catch (Throwable $Throwable) {
@@ -348,6 +419,10 @@ return new Test(
       }
       finally {
          $ClosingNotif->close();
+         foreach (glob("{$directory}/*") ?: [] as $file) {
+            unlink($file);
+         }
+         rmdir($directory);
       }
       yield assert(
          assertion: $NotifError === null && $sinkClosed === true && $ClosingNotif->pid === 0,

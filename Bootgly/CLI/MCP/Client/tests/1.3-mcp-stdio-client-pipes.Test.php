@@ -13,16 +13,23 @@ namespace Bootgly\CLI\MCP\Client;
 
 use const PHP_BINARY;
 use function assert;
+use function count;
+use function file_get_contents;
+use function glob;
 use function hrtime;
 use function json_decode;
 use function json_encode;
+use function rmdir;
+use function sort;
 use function str_contains;
 use function str_repeat;
 use function strlen;
+use function unlink;
 use function usleep;
 use Throwable;
 
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\API\RPC\MCP_Client;
 use Bootgly\API\RPC\MCP_Client\Exchange;
 use Bootgly\API\RPC\MCP_Client\Failure;
@@ -36,7 +43,10 @@ use Bootgly\CLI\MCP\Client;
  * blocking, stderr drained apart, to the `Sink`). Lines that are not the
  * answer are handled: a progress notification skipped, a server `ping`
  * answered `{}`, any other server request Method not found. A line past the
- * bound fails its request; the next one is read cleanly.
+ * bound fails its request; the next one is read cleanly. A request failed that
+ * way before all of it was written never runs — the line read already, still
+ * in the pipe, or come while the request was being written —, yet a server that
+ * never stops writing does not hold one back.
  */
 return new Test(
    description: 'CLI\MCP\Client: stderr drained apart, stdin unblocked, server requests answered, line bound',
@@ -109,8 +119,11 @@ return new Test(
             id: null,
             revision: '2025-11-25'
          ));
-         usleep(300_000);
-         $Closing->prepare();
+         // @@ The release comes with the exit: `prepare()` leaves a child that still runs alone
+         for ($waits = 0; $Closing->pid !== 0 && $waits < 10_000; $waits++) {
+            $Closing->prepare();
+            usleep(1_000);
+         }
       }
       catch (Throwable $Throwable) {
          $Thrown = $Throwable;
@@ -262,26 +275,132 @@ return new Test(
       );
       $Client->close();
 
-      // @ A request partly written when a line past the bound arrives: the process is replaced, so it never runs
-      $Transport = new Client([PHP_BINARY, $child, 'legacy'], timeout: 10, line: 1024);
+      // ! The files a server leaves in its directory, waited for until there are `$count`; then removed with it
+      $wait = static function (string $pattern, int $count = 1): array {
+         $deadline = hrtime(true) + 10_000_000_000;
+         // @@
+         while (count($files = glob($pattern) ?: []) < $count && hrtime(true) < $deadline) {
+            usleep(1_000);
+         }
+
+         return $files;
+      };
+      $clear = static function (string $directory): void {
+         foreach (glob("{$directory}/*") ?: [] as $file) {
+            unlink($file);
+         }
+         rmdir($directory);
+      };
+
+      // @ The same with the refused line still in the pipe, not read yet: a short request behind it is one
+      //   write away from the server, and is withheld all the same
+      $directory = Temporaries::reserve('mcp-client-waiting');
+      $Transport = new Client([PHP_BINARY, $child, 'legacy', $directory], timeout: 10, line: 1024);
       $Client = new MCP_Client($Transport, 'App', '1');
-      $Client->call('stall', ['ms' => 300, 'bytes' => 5_000]);
+      $Client->call('echo');
       $pid = $Transport->pid;
+      $Transport->send(new Exchange(
+         message: json_encode(['jsonrpc' => '2.0', 'method' => 'notifications/blurt', 'params' => ['bytes' => 5_000]]),
+         id: null,
+         revision: '2025-11-25'
+      ));
+      $written = count($wait("{$directory}/written"));
       $Failure = null;
       try {
-         // (300 KB: more than the pipe takes while the child reads nothing)
-         $Client->call('size', ['data' => str_repeat('d', 300_000)]);
+         $Client->call('size', ['data' => 'short']);
       }
       catch (Throwable $Throwable) {
          $Failure = $Throwable;
       }
-      $calls = $Client->call('calls');
+      $calls = $Client->call('calls')['content'][0]['text'] ?? null;
       yield assert(
-         assertion: $Failure instanceof Failure && $Failure->kind === Kinds::Protocol
-            && $Transport->pid !== $pid && ($calls['content'][0]['text'] ?? null) === '["calls"]',
-         description: 'a partly written request is never run: a new process answers next (calls ' . ($calls['content'][0]['text'] ?? '?') . ')'
+         assertion: $written === 1 && $Failure instanceof Failure && $Failure->kind === Kinds::Protocol
+            && $calls === '["echo","calls"]' && $Transport->pid === $pid,
+         description: 'a short request behind a refused line that waits in the pipe never reaches the server ('
+            . json_encode(['written' => $written, 'calls' => $calls, 'failure' => $Failure?->getMessage()]) . ')'
       );
       $Client->close();
+      $clear($directory);
+
+      // @ That wait is bounded: a server that never stops writing does not hold a request back (the Reporter
+      //   takes its time on every line, so the server has filled the pipe again whenever the client looks)
+      $Transport = new Client(
+         [PHP_BINARY, $child, 'legacy'],
+         timeout: 10,
+         line: 1024,
+         Reporter: static function (): void {
+            usleep(1_000);
+         }
+      );
+      $Client = new MCP_Client($Transport, 'App', '1');
+      $Client->call('echo');
+      $Transport->send(new Exchange(
+         message: json_encode(['jsonrpc' => '2.0', 'method' => 'notifications/chatter', 'params' => ['bytes' => 1_000]]),
+         id: null,
+         revision: '2025-11-25'
+      ));
+      $Failure = null;
+      $result = null;
+      try {
+         $result = $Client->call('echo', ['heard' => true]);
+      }
+      catch (Throwable $Throwable) {
+         $Failure = $Throwable;
+      }
+      yield assert(
+         assertion: ($result['content'][0]['text'] ?? null) === '{"heard":true}',
+         description: 'a request reaches a server that writes without a pause ('
+            . ($Failure === null ? 'answered' : $Failure->getMessage()) . ')'
+      );
+      $Client->close();
+
+      // @@ A request partly written when a line past the bound arrives: the process is replaced, so it never
+      //    runs — nor in a server that outlives that process (a wrapper's child, as `npx` starts one) and reads
+      //    what it got up to the end of its stdin. The Sink holds the client between two writes until the line
+      //    is out: with 300 KB the pipe is full by then, with 10 KB only the end of the message is left to write
+      foreach ([300_000, 10_000] as $bytes) {
+         $directory = Temporaries::reserve('mcp-client-cut');
+         $Transport = new Client(
+            ['/bin/sh', '-c', '"$@"; :', 'sh', PHP_BINARY, $child, 'legacy,ledger', $directory],
+            timeout: 10,
+            line: 1024,
+            Sink: static function () use ($wait, $directory): void {
+               $wait("{$directory}/written");
+            }
+         );
+         $Client = new MCP_Client($Transport, 'App', '1');
+         $Client->call('echo');
+         $pid = $Transport->pid;
+         $Transport->send(new Exchange(
+            message: json_encode(['jsonrpc' => '2.0', 'method' => 'notifications/stall', 'params' => ['bytes' => 5_000]]),
+            id: null,
+            revision: '2025-11-25'
+         ));
+         $wait("{$directory}/stalled");
+         $Failure = null;
+         try {
+            $Client->call('size', ['data' => str_repeat('d', $bytes)]);
+         }
+         catch (Throwable $Throwable) {
+            $Failure = $Throwable;
+         }
+         $calls = $Client->call('calls')['content'][0]['text'] ?? null;
+         $replaced = $Transport->pid !== $pid;
+         $Client->close();
+         // ! What each server ran, told as it ends: as many as were started
+         $ran = [];
+         foreach ($wait("{$directory}/*.calls", $Transport->generation) as $file) {
+            $ran[] = file_get_contents($file);
+         }
+         sort($ran);
+         yield assert(
+            assertion: $Failure instanceof Failure && $Failure->kind === Kinds::Protocol
+               && $replaced && $calls === '["calls"]' && $ran === ['["calls"]', '["echo"]'],
+            description: "a request of {$bytes} bytes partly written is never run: a new process answers next ("
+               . json_encode(['replaced' => $replaced, 'calls' => $calls, 'ran' => $ran, 'failure' => $Failure?->getMessage()]) . ')'
+         );
+         $clear($directory);
+      }
 
       // @ A last `\r` waits for its `\n`: a line of the bound split there is read whole
       $Transport = new Client([PHP_BINARY, $child, 'legacy'], timeout: 10, line: 1024);
