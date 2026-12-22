@@ -94,10 +94,13 @@ jobs:
     if: github.event_name != 'release'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
-    # ! The Ubuntu runner cells, Debian, Fedora and the published image block
-    #   (each green in three runs in a row). The others are experimental: they
-    #   report but never block. Promote a cell (`experimental: false`) once the
-    #   known failures noted on its row are fixed and it has a green streak.
+    # ! On PHP 8.5, the Ubuntu runner cells, Debian, Fedora and the published
+    #   image block; on PHP 8.6, ubuntu-24.04, Debian and Fedora. The other
+    #   cells are experimental: they report but never block, and a red one
+    #   leaves the run green — read its own job. Promote a cell
+    #   (`experimental: false`) once the failures noted on its row are fixed
+    #   and it is green in three runs in a row; its job name then loses
+    #   `, experimental`.
     #   Every blocking cell (and `lint`, `coverage`, both `phpstan` legs) is a
     #   required check of `main` by its job name: a change to `main`'s own
     #   blocking matrix updates branch protection in the same work, whereas a
@@ -109,9 +112,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # ! The experimental cells (alpine-3.24, almalinux-9, macos-15) are
-        #   paused while another session fixes them: uncomment each one here
-        #   and its `include` entry below to bring it back.
+        # ! alpine-3.24, almalinux-9 and macos-15 are paused: each needs the
+        #   failures noted on its row fixed. Uncomment a cell here and its
+        #   `include` entry below to bring it back.
         os:
           - ubuntu-24.04
           - ubuntu-24.04-arm
@@ -133,21 +136,19 @@ jobs:
           #   php: '8.6'
         include:
           # # Runner cells (coverage: the Xdebug state; preflight asserts it)
-          # ! 1200s on every cell since 2026-11-30: full runs reached 850-921s
-          #   (the metrics and MCP-bounds suites of v1.4.0), so 900s no longer
-          #   told a stall from a slow run.
+          # ! 1200s on every cell. Four suites at a time, a full run takes
+          #   240-330s: one that reaches the budget has stalled. The suites add
+          #   up to 1000-1200s, so a cell that runs them one after another
+          #   (no `BOOTGLY_CI_PARALLEL`) needs a larger budget.
           - os: ubuntu-24.04
             kind: runner
             runner: ubuntu-24.04
             coverage: none
             budget: 1200
             experimental: false
-          # ! The required lane: the original job, Xdebug in coverage mode
-          #   included (what setup-php leaves on there by default), so the
-          #   XDebug branch of 7.1.2-Coverage-detect_xdebug_mode_guard keeps
-          #   running. 900s: its first matrix run took 582s of the original
-          #   600s (504s green, 506s at 9b2b958f) — too close to tell a stall
-          #   (1200s since 2026-11-30, above).
+          # ! The original job, Xdebug in coverage mode included (what setup-php
+          #   leaves on there by default), so the XDebug branch of
+          #   7.1.2-Coverage-detect_xdebug_mode_guard keeps running.
           - os: ubuntu-24.04
             php: '8.5'
             coverage: xdebug
@@ -241,22 +242,13 @@ jobs:
             budget: 1200
             jit: '1'
             experimental: true
-          # # PHP 8.6 cells: experimental until the three open PHP 8.6 test
-          #   failures (EV-7 35/24, TEST-84 81/6, TEST-92 54/13) are fixed and
-          #   each cell achieves the 3-run green streak required above.
-          - os: ubuntu-24.04
-            php: '8.6'
-            experimental: true
+          # # PHP 8.6 cells: each stays experimental until it is green in three
+          #   runs in a row (the rule above). To promote one, delete its entry
+          #   here: the row of its OS, which blocks, then applies.
           - os: ubuntu-24.04-arm
             php: '8.6'
             experimental: true
           - os: ubuntu-26.04
-            php: '8.6'
-            experimental: true
-          - os: debian-13
-            php: '8.6'
-            experimental: true
-          - os: fedora-44
             php: '8.6'
             experimental: true
 
@@ -654,7 +646,8 @@ jobs:
         name: Run Bootgly Test command under coverage
         env:
           BOOTGLY_TEST_TRACE: 1
-          # ! The Xdebug lane takes ~10 minutes; collection adds to it.
+          # ! A full run under PCOV takes 250-300s: one that reaches the budget
+          #   has stalled.
           BOOTGLY_CI_BUDGET: 1500
           BOOTGLY_CI_PHP: '8.5'
           BOOTGLY_CI_XDEBUG: 0
