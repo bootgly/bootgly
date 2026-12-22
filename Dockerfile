@@ -21,7 +21,7 @@
 # ============================================================================
 
 ARG PHP_IMAGE=php:8.5-cli-bookworm
-ARG BOOTGLY_VERSION=1.5.4
+ARG BOOTGLY_VERSION=1.5.5
 ARG BOOTGLY_FRAMEWORK_SHA=unknown
 ARG BOOTGLY_FRAMEWORK_DIRTY=unknown
 ARG BOOTGLY_FRAMEWORK_TRACKED_DIFF_SHA256=unknown

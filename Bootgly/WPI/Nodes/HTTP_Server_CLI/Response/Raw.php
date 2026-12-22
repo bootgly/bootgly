@@ -15,6 +15,7 @@ use function is_array;
 use function is_int;
 use function is_string;
 use function strlen;
+use Closure;
 
 use Bootgly\ABI\Data\Language;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
@@ -56,6 +57,8 @@ trait Raw
    private static string $sharedWireStatus = '';
    private static string $sharedWireHeader = '';
    private static string $sharedWireBody = '';
+   /** @var null|Closure(Packages): bool */
+   private static null|Closure $QueueVacant = null;
 
    /**
     * Measure the exact HTTP/1 representation bytes queued by a streamed file
@@ -312,12 +315,24 @@ trait Raw
             //   deferred stages its descriptors; writing() queues that head +
             //   files as one ordered job instead of overwriting the active
             //   disk cursor.
+            $QueueVacant = self::$QueueVacant ??= Closure::bind(
+               static function (Packages $Package): bool {
+                  return ($Package->flags & 8) === 0
+                     && (
+                        $Package->Transfer === null
+                        || (
+                           $Package->Transfer->uploading === []
+                           && $Package->Transfer->pendingResponses === []
+                           && $Package->Transfer->stagedUploading === []
+                        )
+                     );
+               },
+               null,
+               Packages::class
+            );
             if (
                $Package->pendingBuffer === ''
-               && $Package->uploading === []
-               && $Package->pendingResponses === []
-               && $Package->stagedUploading === []
-               && $Package->uploadAwaiting === false
+               && ($QueueVacant)($Package)
             ) {
                $Package->uploading = $this->files;
                $Package->uploadAwaiting = true;

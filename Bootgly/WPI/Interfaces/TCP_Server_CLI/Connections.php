@@ -254,7 +254,7 @@ class Connections implements WPI\Connections, Acceptor
    private static null|Closure $Wipe = null;
    /** @var null|Closure(): array<int,int> */
    private static null|Closure $TakeActive = null;
-   /** @var null|Closure(Connection, null|int): int */
+   /** @var null|Closure(object, null|int): int */
    private static null|Closure $Bucket = null;
    // @ Status
    public const int STATUS_INITIAL = 0;
@@ -1447,17 +1447,18 @@ class Connections implements WPI\Connections, Acceptor
       return true;
    }
    /**
-    * Build the private `Connection::$bucket` read/write closure once.
+    * Build the private `Connection::$closeFlags` bucket read/write closure once.
     *
-    * @return Closure(Connection, null|int): int
+    * @return Closure(object, null|int): int
     */
    private static function locate (): Closure
    {
       return self::$Bucket ??= Closure::bind(
-         static function (Connection $Target, null|int $set): int {
-            $old = $Target->bucket;
+         static function (object $Target, null|int $set): int {
+            /** @var Connection $Target */
+            $old = ($Target->closeFlags >> 3) & 0x1FFFFFFFF;
             if ($set !== null) {
-               $Target->bucket = $set;
+               $Target->closeFlags = ($Target->closeFlags & ~(0x1FFFFFFFF << 3)) | (($set & 0x1FFFFFFFF) << 3);
             }
 
             return $old;
@@ -1903,21 +1904,21 @@ class Connections implements WPI\Connections, Acceptor
                if (($Locate)($Connection, null) !== $sec) {
                   continue;
                }
-               ($Locate)($Connection, 0);
                if (isSet(self::$Buckets[$sec][$id])) {
                   unset(self::$Buckets[$sec][$id]);
                   if (self::$Buckets[$sec] === []) {
                      unset(self::$Buckets[$sec]);
                   }
                }
+               $due = $Connection->due;
                if (
                   isSet(self::$Supervised[$id]) === false
                   || $Connection->status > self::STATUS_ESTABLISHED
-                  || $Connection->due === 0
+                  || $due === 0
                ) {
+                  ($Locate)($Connection, 0);
                   continue;
                }
-               $due = $Connection->due;
                if ($due > $now || isSet($inspected[$id])) {
                   self::$Buckets[$due][$id] = $Connection;
                   ($Locate)($Connection, $due);
@@ -1925,6 +1926,7 @@ class Connections implements WPI\Connections, Acceptor
                   continue;
                }
 
+               ($Locate)($Connection, 0);
                $inspected[$id] = true;
                try {
                   $Connection->inspect($now);
@@ -1937,9 +1939,8 @@ class Connections implements WPI\Connections, Acceptor
                   ($Locate)($Connection, null) === 0
                   && isSet(self::$Supervised[$id]) // @phpstan-ignore isset.offset (re-entrant inspect() may release $Connection)
                   && $Connection->status <= self::STATUS_ESTABLISHED
-                  && $Connection->due !== 0
+                  && ($due = $Connection->due) !== 0
                ) {
-                  $due = $Connection->due;
                   self::$Buckets[$due][$id] = $Connection;
                   ($Locate)($Connection, $due);
                   self::enqueue($due);
@@ -2351,13 +2352,11 @@ class Connections implements WPI\Connections, Acceptor
          return 'accept';
       }
       if ($unbuffered) {
-         self::$StampUnbuffered ??= Closure::bind(
-            static function (Connection $Connection): void {
-               $Connection->unbuffered = true;
-            },
+         self::$StampUnbuffered ??= (Closure::bind(
+            static fn (): Closure => Connection::mark(),
             null,
             Connection::class
-         );
+         ))();
          (self::$StampUnbuffered)($Connection);
       }
 

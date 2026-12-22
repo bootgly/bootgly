@@ -66,6 +66,7 @@ use Throwable;
 use WeakMap;
 
 use const Bootgly\WPI;
+use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\Resources\Storage\Driver;
@@ -895,11 +896,25 @@ class Request
    private static null|WeakMap $ValidatedJson = null;
    /** @var null|Closure(Packages, Decoder, int): void */
    private static null|Closure $MarkBody = null;
+   /** @var null|Closure(object, array<string, string|array<int, string>>, string): void */
+   private static null|Closure $LoadHeader = null;
+   /** @var null|Closure(object): void */
+   private static null|Closure $PurgeHeader = null;
+   /** @var null|Closure(object): bool */
+   private static null|Closure $HeaderDirty = null;
+   /** @var null|Closure(object): void */
+   private static null|Closure $QuarantineHeader = null;
    //   Reference alias to `Packages::$rebound`, bound once per worker so
    //   `adopt()`/`decode()` short-circuit `$Package instanceof Connection`
    //   without invoking the virtual `$Connection` getter unless rebound.
    private static bool $rebound = false;
    private static bool $reboundBound = false;
+   //   Reference aliases to `Exchange::$tracked`, `Cancellation::$tracked`,
+   //   and `Header::$objects`, bound once per worker so `reset()` and
+   //   `assume()` skip cross-class WeakMap / Header clears while unused.
+   private static bool $exchangeSnapshots = false;
+   private static bool $cancellationOwners = false;
+   private static bool $headerObjects = false;
    /**
     * Whether the immediately following `clone $this` originated in `capture()`.
     */
@@ -1150,8 +1165,8 @@ class Request
       $this->pinned = false;
       $this->stream = 0;
 
-      $this->Session = null;
       $this->sessioned = false;
+      $this->Session = null;
 
       // ! Deep-clone mutable sub-objects so handler/middleware mutations on
       //   this Request (e.g. `$Request->Body->raw = ...`) do NOT contaminate
@@ -1186,31 +1201,75 @@ class Request
     */
    public function reset (): void
    {
-      // @ Per-request data (mirror of the __clone / assume lists).
-      $this->Bodies = null;
-      $this->Cancellation = null;
+      if (self::$reboundBound === false) {
+         self::bind();
+      }
+
+      // ! Release active Exchange and clear object-holding slots in a single
+      //   conditional pass so clean slots pay zero typed-property stores and
+      //   any displaced destructor triggers cold `drain()`.
+      $hadObjects = false;
       if ($this->Exchange !== null) {
+         $hadObjects = true;
          Exchange::release($this);
       }
-      $this->_fields = [];
-      $this->_files = [];
+
+      // @ Per-request data (mirror of the __clone / assume lists).
+      if ($this->Bodies !== null) {
+         $hadObjects = true;
+         $this->Bodies = null;
+      }
+      if ($this->Cancellation !== null) {
+         $hadObjects = true;
+         $this->Cancellation = null;
+      }
+      if ($this->_fields !== []) {
+         $hadObjects = true;
+         $this->_fields = [];
+      }
+      if ($this->_files !== []) {
+         $hadObjects = true;
+         $this->_files = [];
+      }
       $this->hasFiles = false;
       $this->authUsername = '';
       $this->authPassword = '';
       $this->authParsed = false;
-      $this->AuthCredentials = null;
+      if ($this->AuthCredentials !== null) {
+         $hadObjects = true;
+         $this->AuthCredentials = null;
+      }
       $this->authToken = '';
       $this->authTokenParsed = false;
-      $this->identity = null;
-      $this->claims = [];
-      $this->tokenHeaders = [];
+      if ($this->identity !== null) {
+         $hadObjects = true;
+         $this->identity = null;
+      }
+      if ($this->claims !== []) {
+         $hadObjects = true;
+         $this->claims = [];
+      }
+      if ($this->tokenHeaders !== []) {
+         $hadObjects = true;
+         $this->tokenHeaders = [];
+      }
       $this->exclusions = [];
-      $this->attributes = [];
+      if ($this->attributes !== []) {
+         $hadObjects = true;
+         $this->attributes = [];
+      }
       $this->pinned = false;
       $this->stream = 0;
 
-      $this->Session = null;
-      $this->sessioned = false;
+      if ($this->sessioned) {
+         $hadObjects = true;
+         $this->sessioned = false;
+         $this->Session = null;
+      }
+      if ($this->Header->Bodies !== null) {
+         $hadObjects = true;
+         $this->Header->Bodies = null;
+      }
       if (self::$ValidatedJson !== null) {
          unset(self::$ValidatedJson[$this]);
          if (count(self::$ValidatedJson) === 0) {
@@ -1231,6 +1290,229 @@ class Request
       $this->_at = null;
 
       $this->Body->reset();
+
+      $customHeader = $this->Header::class !== Header::class;
+      if (self::$headerObjects || $customHeader) {
+         $this->Header->clear();
+      }
+      if (
+         $hadObjects
+         || self::$headerObjects
+         || $customHeader
+         || $this->Exchange !== null // @phpstan-ignore notIdentical.alwaysFalse (destructors during scrub may re-admit Exchange)
+         || self::$exchangeSnapshots
+         || self::$cancellationOwners
+      ) {
+         $this->drain();
+      }
+   }
+
+   /**
+    * Cold convergent drain for displaced/re-admitted Exchange, WeakMap
+    * registries, and mid-scrub destructor re-arming during `reset()`,
+    * `assume()`, `decode()`, and `adopt()`, quarantining >8-round loops so
+    * nothing leaks into Tenant B.
+    */
+   private function drain (bool $assuming = false): void
+   {
+      /** @var Closure(object): bool $HeaderDirty */
+      $HeaderDirty = self::$HeaderDirty;
+      $customHeader = $this->Header::class !== Header::class;
+      $rounds = 0;
+      do {
+         $changed = false;
+         if ($this->Exchange !== null) {
+            Exchange::release($this);
+            $changed = true;
+         }
+         if (self::$exchangeSnapshots && Exchange::untrack($this, $this->Header, $this->Body)) {
+            $changed = true;
+         }
+         if (self::$cancellationOwners && Cancellation::unlink($this, $this->Header, $this->Body)) {
+            $changed = true;
+         }
+
+         $slotsDirty = $this->Bodies !== null
+            || $this->Cancellation !== null
+            || $this->_fields !== []
+            || $this->_files !== []
+            || $this->hasFiles
+            || $this->authUsername !== ''
+            || $this->authPassword !== ''
+            || $this->authParsed
+            || $this->AuthCredentials !== null
+            || $this->authToken !== ''
+            || $this->authTokenParsed
+            || $this->identity !== null
+            || $this->claims !== []
+            || $this->tokenHeaders !== []
+            || $this->exclusions !== []
+            || $this->attributes !== []
+            || $this->pinned
+            || $this->sessioned
+            || $this->Body->raw !== ''
+            || $this->Body->input !== null
+            || $this->Header->Bodies !== null
+            || ((self::$headerObjects || $customHeader) && $HeaderDirty($this->Header))
+            || (
+               $assuming === false
+               && (
+                  $this->base !== ''
+                  || $this->stream !== 0
+                  || $this->_URL !== null
+                  || $this->_URN !== null
+                  || $this->_query !== null
+                  || $this->_queries !== null
+                  || $this->_on !== null
+                  || $this->_at !== null
+                  || $this->Body->length !== null
+                  || $this->Body->downloaded !== null
+                  || $this->Body->position !== null
+                  || $this->Body->waiting
+                  || $this->Body->streaming
+               )
+            );
+
+         if ($slotsDirty) {
+            $changed = true;
+            $this->Bodies = null;
+            $this->Cancellation = null;
+            $this->_fields = [];
+            $this->_files = [];
+            $this->hasFiles = false;
+            $this->AuthCredentials = null;
+            $this->identity = null;
+            $this->claims = [];
+            $this->tokenHeaders = [];
+            $this->attributes = [];
+            $this->sessioned = false;
+            $this->Session = null;
+            if (self::$ValidatedJson !== null) {
+               unset(self::$ValidatedJson[$this]);
+               if (count(self::$ValidatedJson) === 0) {
+                  self::$ValidatedJson = null;
+               }
+            }
+            if (self::$headerObjects || $customHeader || $this->Header->Bodies !== null) {
+               $this->Header->clear();
+            }
+            $this->authUsername = '';
+            $this->authPassword = '';
+            $this->authParsed = false;
+            $this->authToken = '';
+            $this->authTokenParsed = false;
+            $this->exclusions = [];
+            $this->pinned = false;
+            $this->base = '';
+            $this->stream = 0;
+            $this->_URL = null;
+            $this->_URN = null;
+            $this->_query = null;
+            $this->_queries = null;
+            $this->_on = null;
+            $this->_at = null;
+            if ($assuming) {
+               $this->Body->raw = '';
+               $this->Body->input = null;
+            }
+            else {
+               $this->Body->reset();
+            }
+         }
+      }
+      while ($changed && ++$rounds < 8);
+
+      if ($changed) {
+         $this->quarantine();
+      }
+   }
+
+   /**
+    * Quarantine every surviving object-holding slot after 8 convergence passes
+    * BEFORE clearing them so refcount stays >= 1 and no further destructor can
+    * execute or re-arm state into the next request.
+    */
+   private function quarantine (): void
+   {
+      if ($this->Exchange !== null) {
+         Throwables::quarantine($this->Exchange);
+         $this->Exchange = null;
+      }
+      if (self::$exchangeSnapshots) {
+         Exchange::untrack($this, $this->Header, $this->Body, true);
+      }
+      if (self::$cancellationOwners) {
+         Cancellation::unlink($this, $this->Header, $this->Body, true);
+      }
+      if ($this->Bodies !== null) {
+         Throwables::quarantine($this->Bodies);
+         $this->Bodies = null;
+      }
+      if ($this->Cancellation !== null) {
+         Throwables::quarantine($this->Cancellation);
+         $this->Cancellation = null;
+      }
+      if (count($this->_fields) !== 0) {
+         Throwables::quarantine($this->_fields);
+         $this->_fields = [];
+      }
+      if (count($this->_files) !== 0) {
+         Throwables::quarantine($this->_files);
+         $this->_files = [];
+      }
+      if ($this->AuthCredentials !== null) {
+         Throwables::quarantine($this->AuthCredentials);
+         $this->AuthCredentials = null;
+      }
+      if ($this->identity !== null) {
+         Throwables::quarantine($this->identity);
+         $this->identity = null;
+      }
+      if (count($this->claims) !== 0) {
+         Throwables::quarantine($this->claims);
+         $this->claims = [];
+      }
+      if (count($this->tokenHeaders) !== 0) {
+         Throwables::quarantine($this->tokenHeaders);
+         $this->tokenHeaders = [];
+      }
+      if (count($this->attributes) !== 0) {
+         Throwables::quarantine($this->attributes);
+         $this->attributes = [];
+      }
+      if ($this->sessioned) {
+         Throwables::quarantine($this->Session);
+         $this->sessioned = false;
+         $this->Session = null;
+      }
+      if (self::$headerObjects || $this->Header->Bodies !== null || $this->Header::class !== Header::class) {
+         /** @var Closure(object): void $QuarantineHeader */
+         $QuarantineHeader = self::$QuarantineHeader;
+         $QuarantineHeader($this->Header);
+      }
+      if (self::$ValidatedJson !== null) {
+         unset(self::$ValidatedJson[$this]);
+         if (count(self::$ValidatedJson) === 0) {
+            self::$ValidatedJson = null;
+         }
+      }
+      $this->hasFiles = false;
+      $this->authUsername = '';
+      $this->authPassword = '';
+      $this->authParsed = false;
+      $this->authToken = '';
+      $this->authTokenParsed = false;
+      $this->exclusions = [];
+      $this->pinned = false;
+      $this->base = '';
+      $this->stream = 0;
+      $this->_URL = null;
+      $this->_URN = null;
+      $this->_query = null;
+      $this->_queries = null;
+      $this->_on = null;
+      $this->_at = null;
+      $this->Body->reset();
    }
 
    /**
@@ -1241,15 +1523,73 @@ class Request
     */
    private function clear (): void
    {
+      if (self::$reboundBound === false) {
+         self::bind();
+      }
       if ($this->hasFiles) {
          $this->clean();
       }
+
+      // ! SEC-R5-2: release Exchange and clear object-holding slots strictly
+      //   before `scrub()`/`shed()`/`Body->reset()`, then purge Header and
+      //   converge via `drain()` whenever any object, WeakMap, or custom
+      //   Header was present so Incomplete/Rejected/h2c exits leave zero
+      //   Tenant A state behind for a later `decode()`.
+      $hadObjects = false;
+      if ($this->Exchange !== null) {
+         $hadObjects = true;
+         Exchange::release($this);
+      }
+      if ($this->Bodies !== null) {
+         $hadObjects = true;
+         $this->Bodies = null;
+      }
+      if ($this->Cancellation !== null) {
+         $hadObjects = true;
+         $this->Cancellation = null;
+      }
+      if ($this->_fields !== []) {
+         $hadObjects = true;
+         $this->_fields = [];
+      }
+      if ($this->_files !== []) {
+         $hadObjects = true;
+         $this->_files = [];
+      }
+      $this->hasFiles = false;
+      if ($this->AuthCredentials !== null) {
+         $hadObjects = true;
+         $this->AuthCredentials = null;
+      }
+      if ($this->identity !== null) {
+         $hadObjects = true;
+         $this->identity = null;
+      }
+      if ($this->claims !== []) {
+         $hadObjects = true;
+         $this->claims = [];
+      }
+      if ($this->tokenHeaders !== []) {
+         $hadObjects = true;
+         $this->tokenHeaders = [];
+      }
+      if ($this->attributes !== []) {
+         $hadObjects = true;
+         $this->attributes = [];
+      }
+      if ($this->sessioned) {
+         $hadObjects = true;
+         $this->sessioned = false;
+         $this->Session = null;
+      }
+      if ($this->Header->Bodies !== null) {
+         $hadObjects = true;
+         $this->Header->Bodies = null;
+      }
+
       $this->scrub();
       $this->Body->reset();
       $this->shed();
-      $this->Session = null;
-      $this->sessioned = false;
-      $this->attributes = [];
       $this->base = '';
       $this->address = '';
       $this->peer = '';
@@ -1258,12 +1598,34 @@ class Request
       $this->method = '';
       $this->protocol = '';
       $this->closeConnection = false;
+
+      $Header = $this->Header;
+      if (
+         $hadObjects
+         || self::$headerObjects
+         || $Header->Bodies !== null
+         || $Header::class !== Header::class
+         || $this->Exchange !== null
+         || self::$exchangeSnapshots
+         || self::$cancellationOwners
+      ) {
+         /** @var Closure(object): void $PurgeHeader */
+         $PurgeHeader = self::$PurgeHeader;
+         $PurgeHeader($Header);
+         $this->drain();
+      }
    }
 
-   /** Alias `Packages::$rebound` by reference once per worker process. */
+   /** Alias `Packages::$rebound` and registry presence flags once per worker process. */
    private static function bind (): void
    {
       self::$reboundBound = true;
+      Exchange::watch(self::class);
+      Exchange::watch(Header::class);
+      Exchange::watch(Body::class);
+      Cancellation::watch(self::class);
+      Cancellation::watch(Header::class);
+      Cancellation::watch(Body::class);
       $Ref = Closure::bind(
          static function & (): bool {
             return Packages::$rebound;
@@ -1272,6 +1634,100 @@ class Request
          Packages::class
       );
       self::$rebound = &$Ref();
+      $ExchangeRef = Closure::bind(
+         static function & (): bool {
+            return Exchange::$tracked;
+         },
+         null,
+         Exchange::class
+      );
+      self::$exchangeSnapshots = &$ExchangeRef();
+      $CancellationRef = Closure::bind(
+         static function & (): bool {
+            return Cancellation::$tracked;
+         },
+         null,
+         Cancellation::class
+      );
+      self::$cancellationOwners = &$CancellationRef();
+      $HeaderObjectsRef = Closure::bind(
+         static function & (): bool {
+            return Header::$objects;
+         },
+         null,
+         Header::class
+      );
+      self::$headerObjects = &$HeaderObjectsRef();
+      $HeaderDirty = Closure::bind(
+         static function (object $Header): bool {
+            /** @var Header $Header */
+            return $Header->fields !== []
+               || isSet($Header->Cookies)
+               || $Header->Bodies !== null
+               || $Header->raw !== ''
+               || $Header->built;
+         },
+         null,
+         Header::class
+      );
+      self::$HeaderDirty = $HeaderDirty;
+      $QuarantineHeader = Closure::bind(
+         static function (object $Header): void {
+            /** @var Header $Header */
+            if (isSet($Header->Cookies)) {
+               Throwables::quarantine($Header->Cookies);
+               unset($Header->Cookies);
+            }
+            if ($Header->Bodies !== null) {
+               Throwables::quarantine($Header->Bodies);
+               $Header->Bodies = null;
+            }
+            if ($Header->fields !== []) {
+               Throwables::quarantine($Header->fields);
+               $Header->fields = [];
+            }
+            $Header->raw = '';
+            $Header->length = 0;
+            $Header->built = false;
+         },
+         null,
+         Header::class
+      );
+      self::$QuarantineHeader = $QuarantineHeader;
+      self::$PurgeHeader = Closure::bind(
+         static function (object $Header) use ($HeaderDirty, $QuarantineHeader): void {
+            /** @var Header $Header */
+            $rounds = 0;
+            do {
+               $Header->raw = '';
+               $Header->length = 0;
+               $Header->built = false;
+               $Header->clear();
+               $dirty = $HeaderDirty($Header);
+            }
+            while ($dirty && ++$rounds < 8);
+
+            if ($dirty) {
+               $QuarantineHeader($Header);
+            }
+         },
+         null,
+         Header::class
+      );
+      // ! Zero `use (...)` captures so PHP's tracing JIT compiles this closure
+      //   instead of falling back to `ZEND_BIND_STATIC` on every HTTP/1.1 miss.
+      self::$LoadHeader = Closure::bind(
+         /** @param array<string, string|array<int, string>> $fields */
+         static function (object $Header, array $fields, string $raw): void {
+            /** @var Header $Header */
+            $Header->raw = $raw;
+            $Header->length = strlen($raw);
+            $Header->fields = $fields;
+            $Header->built = true;
+         },
+         null,
+         Header::class
+      );
    }
 
    /**
@@ -1585,6 +2041,14 @@ class Request
     */
    final public function shed (): void
    {
+      // ! Clear object-holding slots BEFORE Header::clear() and scalar auth
+      //   clears so destructors on credentials/identity/claims/tokenHeaders
+      //   cannot re-populate Header or scalar auth fields after clear (CORR-R3-4).
+      $this->AuthCredentials = null;
+      $this->identity = null;
+      $this->claims = [];
+      $this->tokenHeaders = [];
+
       $this->Header->clear();
       $this->URI = '';
       $this->_URL = null;
@@ -1599,9 +2063,6 @@ class Request
       $this->AuthCredentials = null;
       $this->authToken = '';
       $this->authTokenParsed = false;
-      $this->identity = null;
-      $this->claims = [];
-      $this->tokenHeaders = [];
    }
 
    /**
@@ -1625,6 +2086,96 @@ class Request
     */
    public function assume (self $Template, Connection $Connection): void
    {
+      if (self::$reboundBound === false) {
+         self::bind();
+      }
+
+      // ! Release active Exchange and clear object-holding slots in a single
+      //   conditional pass strictly BEFORE Tenant B's template and connection
+      //   truth are installed.
+      $hadObjects = false;
+      if ($this->Exchange !== null) {
+         $hadObjects = true;
+         Exchange::release($this);
+      }
+
+      // @ Per-request state — scrub FIRST.
+      if ($this->Bodies !== null) {
+         $hadObjects = true;
+         $this->Bodies = null;
+      }
+      if ($this->Cancellation !== null) {
+         $hadObjects = true;
+         $this->Cancellation = null;
+      }
+      if ($this->_fields !== []) {
+         $hadObjects = true;
+         $this->_fields = [];
+      }
+      if ($this->_files !== []) {
+         $hadObjects = true;
+         $this->_files = [];
+      }
+      $this->hasFiles = false;
+      $this->authUsername = '';
+      $this->authPassword = '';
+      $this->authParsed = false;
+      if ($this->AuthCredentials !== null) {
+         $hadObjects = true;
+         $this->AuthCredentials = null;
+      }
+      $this->authToken = '';
+      $this->authTokenParsed = false;
+      if ($this->identity !== null) {
+         $hadObjects = true;
+         $this->identity = null;
+      }
+      if ($this->claims !== []) {
+         $hadObjects = true;
+         $this->claims = [];
+      }
+      if ($this->tokenHeaders !== []) {
+         $hadObjects = true;
+         $this->tokenHeaders = [];
+      }
+      $this->exclusions = [];
+      if ($this->attributes !== []) {
+         $hadObjects = true;
+         $this->attributes = [];
+      }
+      $this->pinned = false;
+
+      if ($this->sessioned) {
+         $hadObjects = true;
+         $this->sessioned = false;
+         $this->Session = null;
+      }
+      if ($this->Header->Bodies !== null) {
+         $hadObjects = true;
+         $this->Header->Bodies = null;
+      }
+      if (self::$ValidatedJson !== null) {
+         unset(self::$ValidatedJson[$this]);
+         if (count(self::$ValidatedJson) === 0) {
+            self::$ValidatedJson = null;
+         }
+      }
+
+      $customHeader = $this->Header::class !== Header::class;
+      if (self::$headerObjects || $customHeader) {
+         $this->Header->clear();
+      }
+      if (
+         $hadObjects
+         || self::$headerObjects
+         || $customHeader
+         || $this->Exchange !== null // @phpstan-ignore notIdentical.alwaysFalse (destructors during scrub may re-admit Exchange)
+         || self::$exchangeSnapshots
+         || self::$cancellationOwners
+      ) {
+         $this->drain(assuming: true);
+      }
+
       // @ Decode-derived state — overwrite from the template.
       $this->base = $Template->base;
       $this->method = $Template->method;
@@ -1658,37 +2209,6 @@ class Request
       $this->peer = $Connection->ip;
       $this->port = $Connection->port;
       $this->scheme = $Connection->encrypted ? 'https' : 'http';
-
-      // @ Per-request state — scrub (mirror of __clone / reset lists).
-      $this->Bodies = null;
-      $this->Cancellation = null;
-      if ($this->Exchange !== null) {
-         Exchange::release($this);
-      }
-      $this->_fields = [];
-      $this->_files = [];
-      $this->hasFiles = false;
-      $this->authUsername = '';
-      $this->authPassword = '';
-      $this->authParsed = false;
-      $this->AuthCredentials = null;
-      $this->authToken = '';
-      $this->authTokenParsed = false;
-      $this->identity = null;
-      $this->claims = [];
-      $this->tokenHeaders = [];
-      $this->exclusions = [];
-      $this->attributes = [];
-      $this->pinned = false;
-
-      $this->Session = null;
-      $this->sessioned = false;
-      if (self::$ValidatedJson !== null) {
-         unset(self::$ValidatedJson[$this]);
-         if (count(self::$ValidatedJson) === 0) {
-            self::$ValidatedJson = null;
-         }
-      }
    }
 
    /**
@@ -1760,6 +2280,22 @@ class Request
       if (self::$reboundBound === false) {
          self::bind();
       }
+      // ! SEC-R4-2 / SEC-R4-4: purge any prior Tenant A head state strictly
+      //   BEFORE installing Tenant B's connection, method, URI, stream, Body,
+      //   or Header so a displaced destructor cannot observe or forge Tenant B
+      //   and HTTP/2 heads always start with `raw === ''` / `length === 0`.
+      $Header = $this->Header;
+      /** @var Closure(object): bool $HeaderDirty */
+      $HeaderDirty = self::$HeaderDirty;
+      if ($Header::class !== Header::class || $HeaderDirty($Header)) {
+         /** @var Closure(object): void $PurgeHeader */
+         $PurgeHeader = self::$PurgeHeader;
+         $PurgeHeader($Header);
+         $this->drain();
+         if ($HeaderDirty($Header)) {
+            $PurgeHeader($Header);
+         }
+      }
       $Connection = (self::$rebound === false && $Package instanceof Connection)
          ? $Package
          : $Package->Connection;
@@ -1799,8 +2335,10 @@ class Request
       // # Request Header
       // ! No raw block: HPACK carries none, so `Header->raw` keeps its `''`
       //   and `Header->length` its `0`; `$Request->raw` builds the field
-      //   lines from the field map when it is read
-      // fields — adopt the lowercased map produced by the HTTP/2 decoder
+      //   lines from the field map when it is read.
+      //   Public `Request::adopt()` accepts untrusted `$fields`, so route
+      //   through `Header::adopt()` (flips `Header::$objects` & pre-clears)
+      //   rather than trusted `self::$LoadHeader` (SEC-R3-4).
       $this->Header->adopt($fields);
 
       // # Request Body
@@ -1903,6 +2441,26 @@ class Request
          $this->clear();
          $Package->consumed = 0;
          return $Package->rejected ? States::Rejected : States::Incomplete;
+      }
+
+      // ! SEC-R4-2 / SEC-R4-4: purge any prior Tenant A head objects strictly
+      //   BEFORE writing Tenant B's Body, connection truth, method, URI, or
+      //   Header so a displaced Header/Cookies destructor can never observe or
+      //   forge Tenant B's fields. Zero cost on clean hot HTTP/1.1 traffic.
+      $Header = $this->Header;
+      $customHeader = $Header::class !== Header::class;
+      if (self::$headerObjects || $Header->Bodies !== null || $customHeader) {
+         /** @var Closure(object): bool $HeaderDirty */
+         $HeaderDirty = self::$HeaderDirty;
+         if ($customHeader || $HeaderDirty($Header)) {
+            /** @var Closure(object): void $PurgeHeader */
+            $PurgeHeader = self::$PurgeHeader;
+            $PurgeHeader($Header);
+            $this->drain();
+            if ($HeaderDirty($Header)) {
+               $PurgeHeader($Header);
+            }
+         }
       }
 
       $separator_position = $Frame->separatorPosition;
@@ -2148,10 +2706,17 @@ class Request
       $this->closeConnection = $Frame->closeConnection;
 
       // # Request Header
-      // raw — exposes the (possibly X-Bootgly-Test-stripped) header block.
-      $this->Header->define(raw: $header_raw);
-      // fields — adopt the lowercased map produced by the same scan.
-      $this->Header->adopt($Frame->fields);
+      // raw & fields — prior head objects were already purged above before any
+      // Tenant B Body/connection/URI fields were written (SEC-R4-2).
+      if ($customHeader === false) {
+         /** @var Closure(object, array<string, string|array<int, string>>, string): void $LoadHeader */
+         $LoadHeader = self::$LoadHeader;
+         $LoadHeader($Header, $Frame->fields, $header_raw);
+      }
+      else {
+         $Header->adopt($Frame->fields);
+         $Header->define(raw: $header_raw);
+      }
 
       // # Request Body
       $this->Body->position = $separator_position + 4;

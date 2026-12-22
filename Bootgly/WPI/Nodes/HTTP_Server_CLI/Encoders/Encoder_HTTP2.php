@@ -104,10 +104,14 @@ final class Encoder_HTTP2
    private static null|Closure $Drop = null;
    /** @var null|Closure(Decoder_HTTP2, int, int, bool): mixed */
    private static null|Closure $SyncAdmit = null;
-   // # Reference aliases to `TCP_Packages::$rebound` and `$Relaying`, bound
-   //   once per worker so HTTP/2 framing skips the virtual `$Connection` getter
-   //   and detects Stream-0 pipelining on this exact Package with zero per-call overhead.
+   // # Reference aliases to `TCP_Packages::$rebound`, `$hasPendingResponses`,
+   //   and `$Relaying`, bound once per worker so HTTP/2 framing skips virtual
+   //   getters and detects Stream-0 pipelining on this exact Package with zero
+   //   per-call overhead.
    private static bool $rebound = false;
+   private static bool $hasPendingResponses = false;
+   /** @var null|Closure(object): bool */
+   private static null|Closure $HasPending = null;
    /** @var null|Packages */
    private static mixed $Relaying = null;
    private static bool $reboundBound = false;
@@ -124,6 +128,29 @@ final class Encoder_HTTP2
          TCP_Packages::class
       );
       self::$rebound = &$ReboundRef();
+      $PendingResponsesRef = Closure::bind(
+         static function & (): bool {
+            return TCP_Packages::$hasPendingResponses;
+         },
+         null,
+         TCP_Packages::class
+      );
+      self::$hasPendingResponses = &$PendingResponsesRef();
+      self::$HasPending = Closure::bind(
+         static function (object $Package): bool {
+            /** @var TCP_Packages $Package */
+            if (TCP_Packages::$PendingWatch === null || count(TCP_Packages::$PendingWatch) === 0) {
+               TCP_Packages::$PendingWatch = null;
+               TCP_Packages::$hasPendingResponses = false;
+
+               return false;
+            }
+
+            return $Package->Transfer !== null && $Package->Transfer->pendingResponses !== [];
+         },
+         null,
+         TCP_Packages::class
+      );
       $RelayingRef = Closure::bind(
          static function & (): mixed {
             return TCP_Packages::$Relaying;
@@ -491,7 +518,7 @@ final class Encoder_HTTP2
       $backpressured = $Package instanceof TCP_Packages
          && (
             $Package->pendingBuffer !== ''
-            || $Package->pendingResponses !== []
+            || (self::$hasPendingResponses && self::$HasPending !== null && (self::$HasPending)($Package))
             || $Package->writeRegistered
          );
 
@@ -613,7 +640,7 @@ final class Encoder_HTTP2
          $backpressured = $Package instanceof TCP_Packages
             && (
                $Package->pendingBuffer !== ''
-               || $Package->pendingResponses !== []
+               || (self::$hasPendingResponses && self::$HasPending !== null && (self::$HasPending)($Package))
                || $Package->writeRegistered
             );
          if ($bytes > 0 && $chunks === []) {

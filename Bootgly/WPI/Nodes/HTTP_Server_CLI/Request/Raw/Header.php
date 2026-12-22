@@ -23,6 +23,7 @@ use function strtolower;
 use function substr;
 use function trim;
 
+use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\WPI\Modules\HTTP;
@@ -103,6 +104,10 @@ class Header
    public protected(set) string $raw = '';
 
    // * Metadata
+   //   Monotonic flag flipped once a `Cookies` jar is instantiated or external
+   //   `adopt()` is called so hot HTTP/1.1 paths skip extra Header clears
+   //   while only trusted string-only parser fields exist.
+   private static bool $objects = false;
    /**
     * The length of `raw` in bytes — `0` on HTTP/2, which keeps no raw block.
     */
@@ -134,6 +139,9 @@ class Header
                $Cookies = new Cookies($this);
                $Cookies->Bodies = $this->Bodies;
                $this->Cookies = $Cookies;
+               if (self::$objects === false) {
+                  self::$objects = true;
+               }
             }
 
             return $this->Cookies;
@@ -189,6 +197,48 @@ class Header
     */
    public function assume (self $Template): void
    {
+      // ! Drop any previous request's Cookies / Bodies / adopted fields
+      //   BEFORE installing Tenant B's fields/raw so a destructor on Cookies
+      //   or fields cannot observe Tenant B's credentials or resurrect a stale
+      //   Cookies jar (SEC-R2-2 / SEC-R3-3).
+      if ($this->Bodies !== null) {
+         $this->Bodies = null;
+      }
+      // @phpstan-ignore notIdentical.alwaysFalse (Bodies destructor may re-arm Header->Bodies)
+      if (self::$objects || $this->Bodies !== null || $this::class !== self::class) {
+         $rounds = 0;
+         do {
+            $this->raw = '';
+            $this->length = 0;
+            $this->built = false;
+            $this->clear();
+            $dirty = $this->fields !== []
+               || isSet($this->Cookies)
+               || $this->Bodies !== null
+               || $this->raw !== ''
+               || $this->built;
+         }
+         while ($dirty && ++$rounds < 8);
+
+         if ($dirty) {
+            if (isSet($this->Cookies)) {
+               Throwables::quarantine($this->Cookies);
+               unset($this->Cookies);
+            }
+            if ($this->Bodies !== null) {
+               Throwables::quarantine($this->Bodies);
+               $this->Bodies = null;
+            }
+            if ($this->fields !== []) {
+               Throwables::quarantine($this->fields);
+               $this->fields = [];
+            }
+            $this->raw = '';
+            $this->length = 0;
+            $this->built = false;
+         }
+      }
+
       // * Data
       // ? Decoder_ templates are always adopted at parse time (built=true);
       //   this guard only fires for hand-made templates (tests, future uses).
@@ -197,15 +247,10 @@ class Header
       }
       $this->fields = $Template->fields;
       $this->raw = $Template->raw;
-      // ! A live head is charged to no ledger (only a snapshot's is)
-      $this->Bodies = null;
 
       // * Metadata
       $this->length = $Template->length;
       $this->built = true;
-      // Cookies parse lazily from `fields`; drop the previous request's
-      // instance so the next access re-binds to the assumed fields.
-      unset($this->Cookies);
    }
 
    /**
@@ -235,15 +280,57 @@ class Header
     */
    public function adopt (array $fields): void
    {
+      // ! Converge and drop any previous Cookies / Bodies / fields BEFORE
+      //   installing incoming fields so a displaced destructor cannot observe
+      //   Tenant B's head or resurrect a stale Cookies jar, while preserving
+      //   `$this->raw`/`$this->length` on fresh unbuilt `define() + adopt()`
+      //   callers (SEC-R2-2 / SEC-R3-3 / CORR-R4-2).
+      if ($this->built || $this->fields !== [] || isSet($this->Cookies) || $this->Bodies !== null) {
+         $raw = $this->raw;
+         $length = $this->length;
+         $rounds = 0;
+         do {
+            $this->raw = '';
+            $this->length = 0;
+            $this->built = false;
+            $this->clear();
+            $dirty = $this->fields !== []
+               || isSet($this->Cookies)
+               || $this->Bodies !== null
+               || $this->raw !== ''
+               || $this->built;
+         }
+         while ($dirty && ++$rounds < 8);
+
+         if ($dirty) {
+            if (isSet($this->Cookies)) {
+               Throwables::quarantine($this->Cookies);
+               unset($this->Cookies);
+            }
+            if ($this->Bodies !== null) {
+               Throwables::quarantine($this->Bodies);
+               $this->Bodies = null;
+            }
+            if ($this->fields !== []) {
+               Throwables::quarantine($this->fields);
+               $this->fields = [];
+            }
+            $this->raw = '';
+            $this->length = 0;
+            $this->built = false;
+         }
+         else {
+            $this->raw = $raw;
+            $this->length = $length;
+         }
+      }
+
+      if (self::$objects === false) {
+         self::$objects = true;
+      }
+
       $this->fields = $fields;
       $this->built = true;
-      // ? Fields replaced ⇒ the lazily-parsed cookie memo is stale. Drop it
-      //   so the next access re-binds to the adopted fields — required for
-      //   instances reused across requests (per-connection decode) and for
-      //   any future adopt() caller (e.g. the HTTP/2 head adoption).
-      if (isSet($this->Cookies)) {
-         unset($this->Cookies);
-      }
    }
 
       /**

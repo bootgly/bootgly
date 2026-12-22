@@ -26,16 +26,23 @@ use function time;
 use Closure;
 use WeakMap;
 
+use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\WPI\Endpoints\Servers\Decoder\States;
+use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Endpoints\Servers\Packages;
+use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCP_Packages;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages\Transfer;
 use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI as Server;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Header;
 
 
 class Decoder_ extends Decoders
@@ -155,13 +162,26 @@ class Decoder_ extends Decoders
    //   Reference alias to `TCP_Packages::$rebound`, bound once per worker so
    //   `$Package instanceof Connection` short-circuits unless peer-rebound.
    private static bool $rebound = false;
+   //   Reference alias to `TCP_Packages::$hasPendingResponses`, bound once per
+   //   worker so pipelined HTTP/1.1 skips the `$Package->pendingResponses`
+   //   virtual hook unless at least one response is queued.
+   private static bool $hasPendingResponses = false;
+   //   Reference aliases to monotonic registry allocation flags so empty-registry
+   //   cold recycle paths skip `self::detach()` with zero cross-class calls.
+   private static bool $exchangeSnapshots = false;
+   private static bool $cancellationOwners = false;
+   private static bool $ownershipScopes = false;
    private static bool $bound = false;
+   /** @var null|Closure(object): bool */
+   private static null|Closure $HasPending = null;
    /** @var null|Closure(TCP_Packages): int */
    private static null|Closure $Owed = null;
    /** @var null|Closure(TCP_Packages, int): (null|Connection) */
    private static null|Closure $ArmDeadline = null;
    /** @var null|Closure(Connection): void */
    private static null|Closure $EnrollCarry = null;
+   /** @var null|Closure(Request): void */
+   private static null|Closure $QuarantineExchange = null;
 
    public function decode (Packages $Package, string $buffer, int $size): States
    {
@@ -179,7 +199,7 @@ class Decoder_ extends Decoders
       //   earlier responses remain undrained and owed responses hit `MAX_PIPELINE`,
       //   so multipart uploads or handlers never leak temp files/quota.
       if (
-         ($Package->pendingBuffer !== '' || $Package->pendingResponses !== [])
+         ($Package->pendingBuffer !== '' || (self::$hasPendingResponses && self::$HasPending !== null && (self::$HasPending)($Package)))
          && self::tally($Package) >= self::MAX_PIPELINE
       ) {
          ($Connection ?? $Package->Connection)->close();
@@ -314,7 +334,7 @@ class Decoder_ extends Decoders
                $scan = $end + 4;
             }
             if ($heads >= self::MAX_PIPELINE) {
-               if ($Package->pendingBuffer !== '' || $Package->pendingResponses !== []) {
+               if ($Package->pendingBuffer !== '' || (self::$hasPendingResponses && self::$HasPending !== null && (self::$HasPending)($Package))) {
                   ($Connection ?? $Package->Connection)->close();
                }
                else {
@@ -369,7 +389,13 @@ class Decoder_ extends Decoders
             }
             $Package->decoded = $Request;
          }
-         $Request->assume($Template, $Connection ?? $Package->Connection);
+         $Peer = $Connection ?? $Package->Connection;
+         $Request->assume($Template, $Peer);
+         if (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body)) {
+            $Request = new Request;
+            $Package->decoded = $Request;
+            $Request->assume($Template, $Peer);
+         }
          Server::$Request = $Request;
 
          $Package->consumed = $size + $skipped;
@@ -569,6 +595,11 @@ class Decoder_ extends Decoders
             $Package->decoded = $Request;
          }
          $Request->assume($Template, $Connection);
+         if (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body)) {
+            $Request = new Request;
+            $Package->decoded = $Request;
+            $Request->assume($Template, $Connection);
+         }
          Server::$Request = $Request;
 
          $Package->consumed = $size + $skipped;
@@ -596,6 +627,10 @@ class Decoder_ extends Decoders
       //    accumulator and Body on the hot path; cold Incomplete/Rejected/h2c
       //    exits in `Request::decode()` call `clear()` for head/peer metadata.
       $Request->reset();
+      if (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body)) {
+         $Request = new Request;
+         $Package->decoded = $Request;
+      }
 
       // @
       $state = $Request->decode($Package, $buffer, $size);
@@ -632,7 +667,21 @@ class Decoder_ extends Decoders
             self::$Pool === null
             && (self::$Tainted === null || isSet(self::$Tainted[$Request]) === false)
          ) {
-            self::$Pool = $Request;
+            if (Exchange::release($Request) !== null) {
+               if (self::$exchangeSnapshots || self::$cancellationOwners) {
+                  self::detach($Request);
+               }
+            }
+            else if (
+               (
+                  self::$exchangeSnapshots === false
+                  && self::$cancellationOwners === false
+                  && self::$ownershipScopes === false
+               )
+               || self::detach($Request)
+            ) {
+               self::$Pool = $Request;
+            }
          }
       }
       else if (
@@ -642,7 +691,21 @@ class Decoder_ extends Decoders
       ) {
          $Request->scrub();
          $Request->shed();
-         self::$Pool = $Request;
+         if (Exchange::release($Request) !== null) {
+            if (self::$exchangeSnapshots || self::$cancellationOwners) {
+               self::detach($Request);
+            }
+         }
+         else if (
+            (
+               self::$exchangeSnapshots === false
+               && self::$cancellationOwners === false
+               && self::$ownershipScopes === false
+            )
+            || self::detach($Request)
+         ) {
+            self::$Pool = $Request;
+         }
       }
 
       // @ Write to local cache
@@ -713,6 +776,48 @@ class Decoder_ extends Decoders
       return $state;
    }
 
+   /**
+    * Detach weak lifecycle/cancellation registries from a recycled Request and
+    * report whether the instance is clean to park in the worker pool.
+    */
+   private static function detach (Request $Request): bool
+   {
+      $Header = $Request->Header;
+      $Body = $Request->Body;
+
+      $dirty = false;
+      $rounds = 0;
+      do {
+         $released = Exchange::release($Request) !== null;
+         $untracked = Exchange::untrack($Request, $Header, $Body);
+         $unlinked = Cancellation::unlink($Request, $Header, $Body);
+         $changed = $released || $untracked || $unlinked;
+         if ($changed) {
+            $dirty = true;
+         }
+      }
+      while ($changed && ++$rounds < 8);
+
+      if ($changed) {
+         $QuarantineExchange = self::$QuarantineExchange ??= Closure::bind(
+            static function (Request $Request): void {
+               if ($Request->Exchange !== null) {
+                  Throwables::quarantine($Request->Exchange);
+                  $Request->Exchange = null;
+               }
+            },
+            null,
+            Request::class
+         );
+         $QuarantineExchange($Request);
+         Exchange::untrack($Request, $Header, $Body, true);
+         Cancellation::unlink($Request, $Header, $Body, true);
+      }
+
+      return $dirty === false
+         && Ownership::inspect($Request, $Header, $Body) === false;
+   }
+
    /** Alias `TCP_Packages::$pipelineDepth` and `TCP_Packages::$rebound` once per worker process. */
    private static function bind (): void
    {
@@ -733,12 +838,67 @@ class Decoder_ extends Decoders
          TCP_Packages::class
       );
       self::$rebound = &$ReboundRef();
+      $PendingResponsesRef = Closure::bind(
+         static function & (): bool {
+            return TCP_Packages::$hasPendingResponses;
+         },
+         null,
+         TCP_Packages::class
+      );
+      self::$hasPendingResponses = &$PendingResponsesRef();
+      Exchange::watch(Request::class);
+      Exchange::watch(Header::class);
+      Exchange::watch(Body::class);
+      Cancellation::watch(Request::class);
+      Cancellation::watch(Header::class);
+      Cancellation::watch(Body::class);
+      Ownership::watch(Request::class);
+      Ownership::watch(Header::class);
+      Ownership::watch(Body::class);
+      $ExchangeRef = Closure::bind(
+         static function & (): bool {
+            return Exchange::$tracked;
+         },
+         null,
+         Exchange::class
+      );
+      self::$exchangeSnapshots = &$ExchangeRef();
+      $CancellationRef = Closure::bind(
+         static function & (): bool {
+            return Cancellation::$tracked;
+         },
+         null,
+         Cancellation::class
+      );
+      self::$cancellationOwners = &$CancellationRef();
+      $OwnershipRef = Closure::bind(
+         static function & (): bool {
+            return Ownership::$tracked;
+         },
+         null,
+         Ownership::class
+      );
+      self::$ownershipScopes = &$OwnershipRef();
+      self::$HasPending = Closure::bind(
+         static function (object $Package): bool {
+            if (TCP_Packages::$PendingWatch === null || count(TCP_Packages::$PendingWatch) === 0) {
+               TCP_Packages::$PendingWatch = null;
+               TCP_Packages::$hasPendingResponses = false;
+
+               return false;
+            }
+            /** @var TCP_Packages $Package */
+            return $Package->Transfer !== null && $Package->Transfer->pendingResponses !== [];
+         },
+         null,
+         TCP_Packages::class
+      );
    }
    /** Read owed responses still buffered in `$pendingBuffer`/`$pendingResponses`. */
    private static function tally (TCP_Packages $Package): int
    {
       self::$Owed ??= Closure::bind(
-         static fn (TCP_Packages $Package): int => $Package->owedResponses,
+         static fn (TCP_Packages $Package): int => $Package->Transfer !== null ? $Package->Transfer->owedResponses : 0,
          null,
          TCP_Packages::class
       );
@@ -750,13 +910,17 @@ class Decoder_ extends Decoders
    {
       self::$ArmDeadline ??= Closure::bind(
          static function (TCP_Packages $Package, int $timeout): null|Connection {
-            if ($Package->carryStarted === 0) {
+            $Transfer = $Package->Transfer ??= new Transfer;
+            if ($Transfer->carryStarted === 0) {
                $now = time();
-               $Package->carryStarted = $now;
-               $Package->carryDeadline = $now + $timeout;
+               $Transfer->carryStarted = $now;
+               $Transfer->carryDeadline = $now + $timeout;
             }
 
-            return $Package->Peer ?? ($Package instanceof Connection ? $Package : null);
+            return (TCP_Packages::$rebound === false && $Package instanceof Connection)
+               ? $Package
+               : ((TCP_Packages::$Peers !== null ? (TCP_Packages::$Peers[$Package] ?? null) : null)
+                  ?? ($Package instanceof Connection ? $Package : null));
          },
          null,
          TCP_Packages::class

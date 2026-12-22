@@ -25,9 +25,17 @@ abstract class Packages
 
 
    // * Config
-   public bool $cache;
+   public bool $cache {
+      get => ($this->state & 1) !== 0;
+      set (bool $value) {
+         $this->state = $value ? ($this->state | 1) : ($this->state & ~1);
+      }
+   }
 
    // * Data
+   // Packed state flags (bit 0: $cache = true, bit 1: $changed = true,
+   // bit 2: $expired = false) so constructor-bypassed doubles inherit defaults.
+   private int $state = 3;
    // # Endpoints
    // @ Per-connection decoder instance (stateful).
    // When null, the shared default `Server::$Decoder` is used.
@@ -38,7 +46,12 @@ abstract class Packages
    // `$Encoder::encode(...)` on whichever instance (or class) is active.
    public null|Encoder $Encoder = null;
 
-   public bool $changed;
+   public bool $changed {
+      get => ($this->state & 2) !== 0;
+      set (bool $value) {
+         $this->state = $value ? ($this->state | 2) : ($this->state & ~2);
+      }
+   }
    // # IO
    #[Secret]
    public string $input;
@@ -69,7 +82,12 @@ abstract class Packages
       }
    }
    // # Expiration
-   public bool $expired;
+   public bool $expired {
+      get => ($this->state & 4) !== 0;
+      set (bool $value) {
+         $this->state = $value ? ($this->state | 4) : ($this->state & ~4);
+      }
+   }
    // # Decoder outcome
    /**
     * Bytes consumed by the most recent `Decoder::decode()` call. Replaces
@@ -119,17 +137,12 @@ abstract class Packages
 
    public function __construct ()
    {
-      // * Config
-      $this->cache = true;
+      // * Config / Data / Metadata (cache=true, changed=true, expired=false)
+      $this->state = 3;
 
       // * Data
-      $this->changed = true;
       // # IO
       $this->input = '';
       $this->output = '';
-
-      // * Metadata
-      // # Expiration
-      $this->expired = false;
    }
 }

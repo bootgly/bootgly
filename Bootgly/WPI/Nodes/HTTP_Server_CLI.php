@@ -190,6 +190,7 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages;
 use Bootgly\WPI\Modules\HTTP;
 use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Modules\HTTP\Server;
@@ -396,6 +397,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    protected string $challengeOwner = '';
    /** @var null|Closure(Connection): void */
    private static null|Closure $Settle = null;
+   /** @var null|Closure(Packages): bool */
+   private static null|Closure $HasTransfer = null;
 
    public static Request $Request;
    public static Response $Response;
@@ -1952,6 +1955,19 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       // @@ The connections that carry no work
+      $HasTransfer = self::$HasTransfer ??= Closure::bind(
+         static function (Packages $Package): bool {
+            return $Package->Transfer !== null
+               && (
+                  $Package->Transfer->uploading !== []
+                  || $Package->Transfer->stagedUploading !== []
+                  || $Package->Transfer->pendingResponses !== []
+                  || $Package->Transfer->downloading !== []
+               );
+         },
+         null,
+         Packages::class
+      );
       /** @var array<int,resource> $Sockets */
       $Sockets = [];
       foreach (Connections::$Connections as $id => $Connection) {
@@ -1989,10 +2005,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $Connection->carry !== ''
             || $Connection->pendingBuffer !== ''
             || $Connection->writeRegistered
-            || $Connection->uploading !== []
-            || $Connection->stagedUploading !== []
-            || $Connection->pendingResponses !== []
-            || $Connection->downloading !== []
+            || ($HasTransfer)($Connection)
             || Ownership::check($Connection)
          ) {
             continue;
