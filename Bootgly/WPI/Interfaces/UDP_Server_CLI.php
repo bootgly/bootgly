@@ -22,6 +22,7 @@ use const LOCK_UN;
 use const PHP_BINARY;
 use const PHP_SAPI;
 use const SIG_BLOCK;
+use const SIG_DFL;
 use const SIG_IGN;
 use const SIG_SETMASK;
 use const SIGALRM;
@@ -279,6 +280,8 @@ class UDP_Server_CLI implements Servers
    protected static string $directory = '';
    /** @var array<int> The signal mask the launcher held: every worker — forked, revived or reloaded — serves under it. */
    protected static array $mask = [];
+   /** Whether a SIGUSR2 asked for a reload that revive() has yet to run. */
+   private bool $reloadPending = false;
    // # Socket
    protected null|string $socket;
    /**
@@ -939,7 +942,11 @@ class UDP_Server_CLI implements Servers
          //   in-flight drain; workers are stopped and the master re-execs.
          case SIGUSR2: // 12
             if ($this->Process->level === 'master') {
-               $this->reload();
+               // ! Never re-exec inside this dispatch: pcntl holds the signals
+               //   queued behind this one until it returns, and the exec
+               //   discards them — a stop among them would be lost. The
+               //   master loops reload from plain loop context via revive().
+               $this->reloadPending = true;
             }
             break;
 
@@ -1887,12 +1894,21 @@ class UDP_Server_CLI implements Servers
    }
 
    /**
-    * Refork the workers reaped by the SIGCHLD dispatch. Runs from the master
-    * loops — plain execution context — because a child forked inside
-    * `pcntl_signal_dispatch()` inherits its busy flag and goes signal-deaf.
+    * Renew the workers: run the reload a SIGUSR2 asked for, and refork the
+    * ones reaped by the SIGCHLD dispatch. Runs from the master loops — plain
+    * execution context — because a child forked inside
+    * `pcntl_signal_dispatch()` inherits its busy flag and goes signal-deaf,
+    * and a reload there discards the signals still queued.
     */
    protected function revive (): void
    {
+      // ? A reload replaces every worker, and this image with them: it is back
+      //   here only when it was aborted, or gave way to a stop
+      if ($this->reloadPending && $this->Process->stopping === false) {
+         $this->reloadPending = false;
+         $this->reload();
+      }
+
       // ? A stop owns the workers: nothing is reforked behind it
       if ($this->Process->stopping) {
          return;
@@ -2061,14 +2077,20 @@ class UDP_Server_CLI implements Servers
 
    /**
     * Microseconds the master may wait before its next turn: 0.5 s at most,
-    * never past the next queued refork (0 polls one already due). After the
-    * workers changed it re-checks soon — a SIGCHLD that lands between the
-    * turn's last dispatch and the wait would not cut the wait short.
+    * never past the next queued refork (0 polls one already due), and none
+    * with a reload pending. After the workers changed it re-checks soon — a
+    * SIGCHLD that lands between the turn's last dispatch and the wait would
+    * not cut the wait short.
     *
     * @param array<int,int> $PIDs The workers before the turn's revive().
     */
    private function gauge (array $PIDs): int
    {
+      // ?: A SIGUSR2 taken by the turn's last dispatch: its reload is next
+      if ($this->reloadPending) {
+         return 0;
+      }
+
       $wait = $this->Process->Children->PIDs === $PIDs ? 500_000 : 50_000;
 
       // @@ The next queued refork
@@ -2627,6 +2649,13 @@ class UDP_Server_CLI implements Servers
     * exits on that refusal). Files loaded before fork reload because the process
     * image is replaced (PHP cannot redefine already-loaded classes/closures in
     * place).
+    *
+    * A stop is not lost to the exec: one that arrives before the workers are
+    * gone ends this master as a stop does; a later one ends the PID by its
+    * default action (which the kernel does not apply to PID 1 of a container:
+    * there it must be sent again). Call it from plain loop context only
+    * (`revive()`): inside a signal dispatch the stops queued behind it are out
+    * of reach.
     */
    protected function reload (): void
    {
@@ -2639,6 +2668,17 @@ class UDP_Server_CLI implements Servers
       $entry = self::$argv[0] ?? '';
       if ($entry === '' || is_file($entry) === false) {
          $this->Logger->log(error: "Reload aborted: entry script '{$entry}' not found.@\\;");
+         return;
+      }
+
+      // ! Hold every signal until the exec: from here a stop stays pending in
+      //   the kernel, where it is looked for below. One pcntl caught earlier
+      //   waits in its queue, which the exec discards: dispatched now.
+      $Signals = self::mask();
+      pcntl_signal_dispatch();
+      if ($this->Process->stopping) {
+         self::unmask($Signals);
+
          return;
       }
 
@@ -2669,23 +2709,29 @@ class UDP_Server_CLI implements Servers
       if (self::$directory !== '') {
          @chdir(self::$directory);
       }
-      // ? A stop that arrived while this dispatch held every signal blocked
-      //   is still pending: unblocking it below would hand it to this image,
-      //   and the exec would discard it — honour it instead of re-executing.
-      //   Darwin has no sigtimedwait(): there such a stop is lost, and the
-      //   fresh image starts.
+      // ? A stop that arrived while every signal was held is still pending:
+      //   honour it instead of re-executing.
+      $Stops = [SIGHUP, SIGINT, SIGQUIT, SIGTERM];
       $Info = [];
       $pending = function_exists('pcntl_sigtimedwait')
-         ? @pcntl_sigtimedwait([SIGHUP, SIGINT, SIGQUIT, SIGTERM], $Info, 0, 1)
+         ? @pcntl_sigtimedwait($Stops, $Info, 0, 1)
          : false;
       if (is_int($pending) && $pending > 0) {
          $this->stop();
+         self::unmask($Signals);
+
          return;
       }
-      // ! reload() runs inside the SIGUSR2 dispatch, whose full block mask
-      //   SURVIVES execve — without a reset the fresh master (and every
-      //   worker it forks) would be born deaf to its lifecycle signals.
-      //   Restored to the launcher's mask, raw: nothing may throw here.
+      // ! One that arrives after that look (or before it on Darwin, which has
+      //   no sigtimedwait) would be caught once unblocked, and discarded by
+      //   the exec: by its default action it ends this PID instead.
+      foreach ($Stops as $signal) {
+         pcntl_signal($signal, SIG_DFL);
+      }
+      // ! The block mask SURVIVES execve — without a reset the fresh master
+      //   (and every worker it forks) would be born deaf to its lifecycle
+      //   signals. Restored to the launcher's mask, raw: nothing may throw
+      //   here.
       pcntl_sigprocmask(SIG_SETMASK, self::$mask);
       // @ The fresh image knows it is this reload by the PID exec keeps
       $environment = getenv();

@@ -138,6 +138,12 @@ return new Test(
          )
          ->assert();
 
+      // @ Reloading: from the signal handler, the exec would discard the
+      //   signals queued behind the SIGUSR2
+      yield new Assertion(description: 'a reload runs only from revive(), in plain loop context')
+         ->expect($Callers(['reload']), Op::Identical, ['revive'])
+         ->assert();
+
       // @ A worker revived while paused stays paused
       yield new Assertion(description: 'work() reads the paused state before instance() marks the process Running')
          ->expect($Before('work', 'Status::Paused', 'instance'), Op::Identical, true)

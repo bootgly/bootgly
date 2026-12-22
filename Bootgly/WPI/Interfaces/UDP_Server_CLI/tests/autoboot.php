@@ -54,7 +54,7 @@ return new Suite(
       '1.16-stats_reset_shape',
       // # 1.0.x (UDP-19, UDP-21): only revive() forks a worker; every loop reaps only through a PID 1 reap()
       '1.17-master_loop_pins',
-      // # 1.0.x (UDP-19): a reloaded master and its workers keep the launcher's mask
+      // # 1.0.x (UDP-19): a reloaded master and its workers keep the launcher's mask, and no stop is lost around the reload
       '1.18-reload_signal_state',
       // # 1.0.x (UDP-19): a master running as PID 1 reaps the orphans it inherits
       '1.19-pid1_orphan_reap',

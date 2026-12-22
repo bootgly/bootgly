@@ -80,28 +80,17 @@ $Server->on(Events::DatagramReceive, static fn (string $input): string => (strin
 $Server->start();
 PHP;
 
-      // @ Reserve a free loopback port.
-      $Reservation = stream_socket_server('udp://127.0.0.1:0', $code, $message, STREAM_SERVER_BIND);
-      $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-      $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-      if (is_resource($Reservation)) {
-         fclose($Reservation);
-      }
+      // @ Find a free loopback port below the ephemeral range: no socket bound
+      //   to port 0, here or in another process, takes it before the server does
+      do {
+         $port = random_int(20_000, 32_000);
+         $Socket = socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+         $free = @socket_bind($Socket, '127.0.0.1', $port);
+         socket_close($Socket);
+      } while ($free === false);
       $limit = BOOTGLY_STORAGE_DIR . "revive-refusal-{$port}.limit";
       @unlink($limit);
       @unlink("{$limit}.applied");
-
-      // ! A fixed pool of distinct sources
-      /** @var array<int,resource> $Clients */
-      $Clients = [];
-      while (count($Clients) < 16) {
-         $Client = stream_socket_server('udp://127.0.0.1:0', $code, $message, STREAM_SERVER_BIND);
-         if (is_resource($Client) === false) {
-            break;
-         }
-         stream_set_blocking($Client, false);
-         $Clients[] = $Client;
-      }
 
       $Environment = (array) getenv();
       $Environment['UDP_REVIVE_AUTOBOOT'] = BOOTGLY_ROOT_DIR . 'autoboot.php';
@@ -121,33 +110,26 @@ PHP;
       $Drain = static function () use ($Pipes, &$output): void {
          $output .= (string) stream_get_contents($Pipes[1]) . (string) stream_get_contents($Pipes[2]);
       };
-      /** Ask from source $index; the answering worker PID or 0. */
-      $Ask = static function (int $index) use (&$Clients, $port, $Drain): int {
-         $Drain();
-         $Client = $Clients[$index % count($Clients)];
-         while (@stream_socket_recvfrom($Client, 65_535) !== false) {
-            // drain late replies
-         }
-         stream_socket_sendto($Client, 'pid', 0, "127.0.0.1:{$port}");
-         $read = [$Client];
-         $write = null;
-         $except = null;
-         if (@stream_select($read, $write, $except, 0, 150_000) !== 1) {
-            return 0;
-         }
-
-         return (int) @stream_socket_recvfrom($Client, 65_535);
-      };
-      /** The distinct worker PIDs answering within $seconds (stops at 2). */
-      $Census = static function (float $seconds) use ($Ask): array {
+      $Alive = static fn (): bool => is_resource($Process) && proc_get_status($Process)['running'];
+      /**
+       * The PIDs of the workers answering, once $workers of them did, $seconds
+       * passed or the master is gone. The source picks the worker
+       * (SO_REUSEPORT), so each question comes from a new one: a fixed set may
+       * never reach them all.
+       */
+      $Census = static function (int $workers, float $seconds) use ($port, $Drain, $Alive): array {
          $PIDs = [];
          $deadline = hrtime(true) + (int) ($seconds * 1e9);
-         for ($index = 0; count($PIDs) < 2 && hrtime(true) < $deadline; $index++) {
-            $PID = $Ask($index);
-            if ($PID > 0) {
-               $PIDs[$PID] = true;
+         do {
+            $Drain();
+            $Client = socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+            socket_set_option($Client, SOL_SOCKET, SO_RCVTIMEO, ['sec' => 0, 'usec' => 150_000]);
+            @socket_sendto($Client, 'pid', 3, 0, '127.0.0.1', $port);
+            if (@socket_recvfrom($Client, $reply, 64, 0, $address, $peer) > 0) {
+               $PIDs[(int) $reply] = true;
             }
-         }
+            socket_close($Client);
+         } while (count($PIDs) < $workers && $Alive() && hrtime(true) < $deadline);
          $PIDs = array_keys($PIDs);
          sort($PIDs);
 
@@ -160,39 +142,42 @@ PHP;
             usleep(20_000);
          }
       };
-      $Alive = static fn (): bool => is_resource($Process) && proc_get_status($Process)['running'];
 
       $Observed = [];
+      $Workers = [];
       try {
-         $Initial = $Census(6.0);
-         $Observed['initial workers'] = count($Initial);
+         $Workers['at first'] = $Census(2, 10.0);
+         $Observed['initial workers'] = count($Workers['at first']);
+         [$victim, $survivor] = $Workers['at first'] + [0, 0];
 
          // @ Limit the master, then lose a worker
          touch($limit);
-         $deadline = hrtime(true) + 3_000_000_000;
-         while (is_file("{$limit}.applied") === false && hrtime(true) < $deadline) {
+         $deadline = hrtime(true) + 10_000_000_000;
+         while (is_file("{$limit}.applied") === false && $Alive() && hrtime(true) < $deadline) {
             usleep(20_000);
          }
          $Observed['limit applied'] = is_file("{$limit}.applied");
-         $victim = $Initial[0] ?? 0;
          if ($victim > 0) {
             posix_kill($victim, SIGKILL);
          }
+         // @ Wait for the refusal, then for the retries of the next 2.5 s
+         $deadline = hrtime(true) + 10_000_000_000;
+         while (str_contains($output, 'could not be reforked') === false && $Alive() && hrtime(true) < $deadline) {
+            $Idle(0.02);
+         }
          $Idle(2.5);
-         $Drain();
          $Observed['master survives the refused fork'] = $Alive();
-         $Observed['survivor serves'] = in_array($Initial[1] ?? -1, $Census(1.0), true);
+         $Workers['refused'] = $Census(1, 10.0);
+         $Observed['survivor serves'] = $Workers['refused'] === [$survivor];
          $Observed['refusal logged once'] = substr_count($output, 'could not be reforked');
 
-         // @ Lift the limit: the queued slot is reforked
+         // @ Lift the limit: the queued slot is reforked, by a retry that comes
+         //   every second
          @unlink($limit);
-         $Replaced = false;
-         $deadline = hrtime(true) + 4_000_000_000;
-         do {
-            $PIDs = $Census(0.5);
-            $Replaced = count($PIDs) === 2 && in_array($victim, $PIDs, true) === false;
-         } while ($Replaced === false && hrtime(true) < $deadline);
-         $Observed['slot reforked once forks succeed'] = $Replaced;
+         $Workers['lifted'] = $Census(2, 4.0);
+         $Observed['slot reforked once forks succeed'] = count($Workers['lifted']) === 2
+            && in_array($survivor, $Workers['lifted'], true)
+            && in_array($victim, $Workers['lifted'], true) === false;
          $Observed['master alive'] = $Alive();
       }
       finally {
@@ -205,9 +190,6 @@ PHP;
          }
          if (is_resource($Process)) {
             proc_close($Process);
-         }
-         foreach ($Clients as $Client) {
-            fclose($Client);
          }
          $cleanup = hrtime(true) + 500_000_000;
          while ($master > 0 && posix_kill(-$master, 0) && hrtime(true) < $cleanup) {
@@ -223,7 +205,14 @@ PHP;
          }
       }
 
-      yield new Assertion(description: 'a refused refork neither ends the master nor loses the slot')
+      $words = json_encode([
+         'workers that answered' => $Workers,
+         'last words of the server' => substr(trim((string) preg_replace('/\e\[[0-9;]*m|\s+/', ' ', $output)), -300),
+      ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+      yield new Assertion(
+         description: 'a refused refork neither ends the master nor loses the slot',
+         fallback: "Observed: {$words}",
+      )
          ->expect($Observed, Op::Identical, [
             'initial workers' => 2,
             'limit applied' => true,

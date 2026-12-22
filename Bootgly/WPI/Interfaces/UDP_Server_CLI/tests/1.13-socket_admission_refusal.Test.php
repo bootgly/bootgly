@@ -94,19 +94,24 @@ $Server->start();
 PHP;
 
       /**
-       * Run one session-isolated server for at most $seconds, then tear its
-       * whole group down. Returns its exit status (null while it still ran),
-       * whether a datagram was answered, and its console output.
+       * Run one session-isolated server until $Done — given whether a datagram
+       * was answered, and the console output so far — has seen what its leg
+       * waits for, the server exits or 10 s passed; then tear its whole group
+       * down. Returns its exit status (null while it still ran), whether a
+       * datagram was answered, and its console output.
        *
        * @return array{exit:null|int,served:bool,output:string,clean:bool}
        */
-      $Run = static function (int $pad, int $padw, float $seconds) use ($Script): array {
-         $Reservation = stream_socket_server('udp://127.0.0.1:0', $code, $message, STREAM_SERVER_BIND);
-         $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-         $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-         if (is_resource($Reservation)) {
-            fclose($Reservation);
-         }
+      $Run = static function (int $pad, int $padw, Closure $Done) use ($Script): array {
+         // @ Find a free loopback port below the ephemeral range: no socket
+         //   bound to port 0 — the client below, another process — takes it
+         //   before the server does
+         do {
+            $port = random_int(20_000, 32_000);
+            $Socket = socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+            $free = @socket_bind($Socket, '127.0.0.1', $port);
+            socket_close($Socket);
+         } while ($free === false);
 
          $Environment = (array) getenv();
          $Environment['UDP_REFUSAL_AUTOBOOT'] = BOOTGLY_ROOT_DIR . 'autoboot.php';
@@ -136,7 +141,7 @@ PHP;
          $output = '';
          $exit = null;
          $served = false;
-         $deadline = hrtime(true) + (int) ($seconds * 1e9);
+         $deadline = hrtime(true) + 10_000_000_000;
          do {
             $output .= (string) stream_get_contents($Pipes[1]) . (string) stream_get_contents($Pipes[2]);
             $Status = proc_get_status($Process);
@@ -151,7 +156,7 @@ PHP;
             if (@stream_select($read, $write, $except, 0, 100_000) === 1) {
                $served = $served || str_starts_with((string) @stream_socket_recvfrom($Client, 65_535), 'served:');
             }
-         } while (hrtime(true) < $deadline);
+         } while ($Done($served, $output) === false && hrtime(true) < $deadline);
 
          // ! The whole session group — a refork loop or a silent worker included.
          if ($master > 0) {
@@ -182,33 +187,50 @@ PHP;
          ];
       };
 
+      $atStartup = 'Listener rejected by the event backend during startup.';
+      $inWorker = 'Worker socket rejected by the event backend';
+      // ! What a leg waits for: an answer, or nothing but the server's exit
+      $Served = static fn (bool $served, string $output): bool => $served;
+      $Exited = static fn (bool $served, string $output): bool => false;
+
       // @ Control: no padding — serves, and reports its worker descriptor.
-      $Control = $Run(0, 0, 3.0);
+      $Control = $Run(0, 0, $Served);
       $descriptor = preg_match('/WORKER-FD=(\d+)/', $Control['output'], $Match) === 1 ? (int) $Match[1] : -1;
       // @ The launcher holds 1100 descriptors: refused before any fork.
-      $Startup = $Run(1100, 0, 3.0);
-      // @ The worker alone crosses FD_SETSIZE: the worker refuses, loudly.
-      $Worker = $Run(0, 1100, 2.0);
+      $Startup = $Run(1100, 0, $Exited);
+      // @ The worker alone crosses FD_SETSIZE: the worker refuses, loudly, and
+      //   so does the one that replaces it.
+      $Worker = $Run(0, 1100, static fn (bool $served, string $output): bool => substr_count($output, $inWorker) > 1);
       // @ The boundary, exact: the worker socket at FD_SETSIZE - 1 serves; at
       //   FD_SETSIZE the start is refused before any worker is forked — never
       //   a worker that refuses and is reforked again and again. (glibc's
       //   FD_SETSIZE, which bounds PHP's select(); the serving leg proves the
       //   boundary sits where it is assumed.)
-      $Below = $descriptor >= 0 ? $Run(1023 - $descriptor, 0, 2.5) : null;
-      $Edge = $descriptor >= 0 ? $Run(1024 - $descriptor, 0, 2.5) : null;
+      $Below = $descriptor >= 0 ? $Run(1023 - $descriptor, 0, $Served) : null;
+      $Edge = $descriptor >= 0 ? $Run(1024 - $descriptor, 0, $Exited) : null;
 
-      yield new Assertion(description: 'refused registrations never leave a silent worker')
+      // ! A server that never started for another reason says so here
+      $words = [];
+      foreach (['control' => $Control, 'startup' => $Startup, 'worker' => $Worker, 'below' => $Below, 'edge' => $Edge] as $leg => $Leg) {
+         $words[$leg] = substr(trim((string) preg_replace('/\e\[[0-9;]*m|\s+/', ' ', $Leg['output'] ?? '')), -160);
+      }
+      $words = json_encode($words, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+
+      yield new Assertion(
+         description: 'refused registrations never leave a silent worker',
+         fallback: "Last words of each server: {$words}",
+      )
          ->expect(
             [
                'control served' => $Control['served'],
                'startup exit' => $Startup['exit'],
-               'startup refusal logged' => str_contains($Startup['output'], 'Listener rejected by the event backend during startup.'),
-               'worker refusal logged' => str_contains($Worker['output'], 'Worker socket rejected by the event backend'),
+               'startup refusal logged' => str_contains($Startup['output'], $atStartup),
+               'worker refusal logged' => str_contains($Worker['output'], $inWorker),
                'worker never served' => $Worker['served'] === false,
                'worker descriptor reported' => $descriptor >= 0,
                'FD_SETSIZE - 1 serves' => $Below !== null && $Below['served'],
                'FD_SETSIZE refused at startup' => $Edge !== null && $Edge['exit'] === 1
-                  && str_contains($Edge['output'], 'Listener rejected by the event backend during startup.'),
+                  && str_contains($Edge['output'], $atStartup),
                'FD_SETSIZE never reforked' => $Edge !== null && str_contains($Edge['output'], 'recovered') === false,
                'groups clean' => $Control['clean'] && $Startup['clean'] && $Worker['clean']
                   && ($Below['clean'] ?? false) && ($Edge['clean'] ?? false),
