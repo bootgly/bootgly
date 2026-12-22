@@ -15,6 +15,7 @@ use const PHP_INT_MAX;
 use function array_search;
 use function array_splice;
 use function ceil;
+use function count;
 use function dechex;
 use function explode;
 use function feof;
@@ -140,6 +141,9 @@ class SSE extends Resource implements Disconnecting
    private static null|Closure $CancelHTTP2 = null;
    /** @var null|Closure(Connection): void */
    private static null|Closure $Settle = null;
+   private static bool $hasPendingResponses = false;
+   /** @var null|Closure(object): bool */
+   private static null|Closure $HasPending = null;
    private int $stream = 0;
    // # Supervisor
    private int $timer = 0;
@@ -1229,9 +1233,34 @@ class SSE extends Resource implements Disconnecting
          //   backpressured (`H-HSC-28`): overflow resets only this SSE stream
          //   via `$this->abort()` instead of overflowing `$Connection->pendingBuffer`
          //   and killing sibling multiplexed HTTP/2 streams.
+         if (self::$HasPending === null) {
+            $PendingRef = Closure::bind(
+               static function & (): bool {
+                  return Packages::$hasPendingResponses;
+               },
+               null,
+               Packages::class
+            );
+            self::$hasPendingResponses = &$PendingRef();
+            self::$HasPending = Closure::bind(
+               static function (object $Package): bool {
+                  /** @var Packages $Package */
+                  if (Packages::$PendingWatch === null || count(Packages::$PendingWatch) === 0) {
+                     Packages::$PendingWatch = null;
+                     Packages::$hasPendingResponses = false;
+
+                     return false;
+                  }
+
+                  return $Package->Transfer !== null && $Package->Transfer->pendingResponses !== [];
+               },
+               null,
+               Packages::class
+            );
+         }
          if (
             $Connection->pendingBuffer !== ''
-            || $Connection->pendingResponses !== []
+            || (self::$hasPendingResponses && (self::$HasPending)($Connection))
             || $Connection->writeRegistered
          ) {
             if ($vacant && $Stream->backlog !== '') {

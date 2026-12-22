@@ -18,6 +18,7 @@ use Throwable;
 use WeakMap;
 use WeakReference;
 
+use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\WPI\Endpoints\Servers\Disconnecting;
 use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Endpoints\Servers\Ownership\Scope;
@@ -37,6 +38,12 @@ final class Cancellation implements Disconnecting
    // * Metadata
    /** @var null|WeakMap<object,null|self> */
    private static null|WeakMap $Owners = null;
+   //   Monotonic flag flipped once a watched owner class enters `$Owners` so
+   //   hot pooled paths skip WeakMap checks while only unrelated owners (e.g.
+   //   `Fiber`) are registered.
+   private static bool $tracked = false;
+   /** @var array<class-string, true> */
+   private static array $watched = [];
    /** @var array<class-string,Closure(object):(null|self)> */
    private static array $Readers = [];
    /** @var array<class-string,Closure(object):void> */
@@ -199,7 +206,156 @@ final class Cancellation implements Disconnecting
       }
 
       $Owners[$Owner] = $Token;
+      if (self::$tracked === false && self::$watched !== []) {
+         foreach (self::$watched as $class => $_) {
+            if ($Owner instanceof $class) {
+               self::$tracked = true;
+               break;
+            }
+         }
+      }
       $Token->record($Owner);
+   }
+
+   /**
+    * Register an owner class whose presence in `$Owners` must flip `$tracked`
+    * so hot pooled paths skip WeakMap checks while only unrelated owners (e.g.
+    * `Fiber`) are registered.
+    *
+    * @param class-string $class
+    *
+    * @internal
+    */
+   public static function watch (string $class): void
+   {
+      if (isSet(self::$watched[$class])) {
+         return;
+      }
+
+      self::$watched[$class] = true;
+      if (self::$tracked === false && self::$Owners !== null) {
+         foreach (self::$Owners as $Existing => $Token) {
+            if ($Token !== null && $Existing instanceof $class) {
+               self::$tracked = true;
+               break;
+            }
+         }
+      }
+   }
+
+   /**
+    * Detach up to three owners from their linked cancellation tokens in
+    * `self::$Owners` without cancelling those tokens or affecting sibling
+    * owners, draining cross-owner re-entrant re-links across up to 8 passes,
+    * containing observer destructor throwables, and quarantining any surviving
+    * overflow tokens so all targets are guaranteed unlinked.
+    *
+    * Note: detaches `self::$Owners` WeakMap entries only — registered reader
+    * slots (`Request::$Cancellation`, `Response::$Cancellation`) and `Lease`
+    * properties are cleared by their own owners.
+    *
+    * @internal
+    */
+   public static function unlink (
+      object $Owner,
+      null|object $Second = null,
+      null|object $Third = null,
+      bool $quarantine = false,
+   ): bool
+   {
+      $Owners = self::$Owners;
+      if ($Owners === null) {
+         return false;
+      }
+
+      $removed = false;
+      $hops = 0;
+      if ($quarantine === false) {
+         while ($hops < 8) {
+            $progress = false;
+            if (($Token = $Owners[$Owner] ?? null) !== null) {
+               if ($Owner instanceof Fiber) {
+                  $Owners[$Owner] = null;
+               }
+               else {
+                  unset($Owners[$Owner]);
+               }
+               $Token->forget($Owner);
+               Throwables::drop($Token);
+               $progress = true;
+               $removed = true;
+            }
+            if ($Second !== null && ($Token = $Owners[$Second] ?? null) !== null) {
+               if ($Second instanceof Fiber) {
+                  $Owners[$Second] = null;
+               }
+               else {
+                  unset($Owners[$Second]);
+               }
+               $Token->forget($Second);
+               Throwables::drop($Token);
+               $progress = true;
+               $removed = true;
+            }
+            if ($Third !== null && ($Token = $Owners[$Third] ?? null) !== null) {
+               if ($Third instanceof Fiber) {
+                  $Owners[$Third] = null;
+               }
+               else {
+                  unset($Owners[$Third]);
+               }
+               $Token->forget($Third);
+               Throwables::drop($Token);
+               $progress = true;
+               $removed = true;
+            }
+            if ($progress === false) {
+               break;
+            }
+            ++$hops;
+         }
+      }
+
+      if ($quarantine || $hops >= 8) {
+         if (($Token = $Owners[$Owner] ?? null) !== null) {
+            if ($Owner instanceof Fiber) {
+               $Owners[$Owner] = null;
+            }
+            else {
+               unset($Owners[$Owner]);
+            }
+            $Token->forget($Owner);
+            Throwables::quarantine($Token);
+            unset($Token);
+            $removed = true;
+         }
+         if ($Second !== null && ($Token = $Owners[$Second] ?? null) !== null) {
+            if ($Second instanceof Fiber) {
+               $Owners[$Second] = null;
+            }
+            else {
+               unset($Owners[$Second]);
+            }
+            $Token->forget($Second);
+            Throwables::quarantine($Token);
+            unset($Token);
+            $removed = true;
+         }
+         if ($Third !== null && ($Token = $Owners[$Third] ?? null) !== null) {
+            if ($Third instanceof Fiber) {
+               $Owners[$Third] = null;
+            }
+            else {
+               unset($Owners[$Third]);
+            }
+            $Token->forget($Third);
+            Throwables::quarantine($Token);
+            unset($Token);
+            $removed = true;
+         }
+      }
+
+      return $removed;
    }
 
    /**
@@ -296,6 +452,14 @@ final class Cancellation implements Disconnecting
       }
 
       $Owners[$Owner] = $Token;
+      if (self::$tracked === false && self::$watched !== []) {
+         foreach (self::$watched as $class => $_) {
+            if ($Owner instanceof $class) {
+               self::$tracked = true;
+               break;
+            }
+         }
+      }
       $Token->record($Owner);
 
       return $Previous;
@@ -465,8 +629,9 @@ final class Cancellation implements Disconnecting
          try {
             $Handler($Target, $Reference, $this->cancelled);
          }
-         catch (Throwable) {
+         catch (Throwable $Error) {
             // Terminal observers are isolated from one another.
+            Throwables::drop($Error);
          }
 
          return false;
@@ -502,8 +667,9 @@ final class Cancellation implements Disconnecting
          try {
             $Evict($Fiber, $this, $binding);
          }
-         catch (Throwable) {
+         catch (Throwable $Error) {
             // Terminal observers are isolated from one another.
+            Throwables::drop($Error);
          }
 
          return false;
@@ -544,8 +710,9 @@ final class Cancellation implements Disconnecting
             try {
                $Target->disconnect();
             }
-            catch (Throwable) {
+            catch (Throwable $Error) {
                // Terminal observers are isolated from one another.
+               Throwables::drop($Error);
             }
          }
 
@@ -585,8 +752,9 @@ final class Cancellation implements Disconnecting
          try {
             $Observer($this, $this->cancelled);
          }
-         catch (Throwable) {
+         catch (Throwable $Error) {
             // Terminal observers are isolated from one another.
+            Throwables::drop($Error);
          }
 
          return false;
@@ -715,8 +883,9 @@ final class Cancellation implements Disconnecting
          try {
             $GuardHandler($GuardTarget, $GuardReference, $cancelled);
          }
-         catch (Throwable) {
+         catch (Throwable $Error) {
             // Cancellation/cleanup must continue through every observer.
+            Throwables::drop($Error);
          }
       }
 
@@ -743,8 +912,9 @@ final class Cancellation implements Disconnecting
             try {
                $Evict($Target, $this, $evictBinding);
             }
-            catch (Throwable) {
+            catch (Throwable $Error) {
                // Cancellation/cleanup must continue through every observer.
+               Throwables::drop($Error);
             }
          }
       }
@@ -753,16 +923,18 @@ final class Cancellation implements Disconnecting
          try {
             $CancelTarget->disconnect();
          }
-         catch (Throwable) {
+         catch (Throwable $Error) {
             // Cancellation/cleanup must continue through every observer.
+            Throwables::drop($Error);
          }
          if ($ExtraCancelTargets !== []) {
             foreach ($ExtraCancelTargets as $Target) {
                try {
                   $Target->disconnect();
                }
-               catch (Throwable) {
+               catch (Throwable $Error) {
                   // Cancellation/cleanup must continue through every observer.
+                  Throwables::drop($Error);
                }
             }
          }
@@ -773,8 +945,9 @@ final class Cancellation implements Disconnecting
             try {
                $Observer($this, $cancelled);
             }
-            catch (Throwable) {
+            catch (Throwable $Error) {
                // Cancellation/cleanup must continue through every observer.
+               Throwables::drop($Error);
             }
          }
       }

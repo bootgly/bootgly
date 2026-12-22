@@ -10,13 +10,24 @@
 
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI;
 
+
+use Closure;
+
+use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\WPI\Endpoints\Servers\Encoder;
+use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Endpoints\Servers\Packages;
+use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
 
 
 abstract class Encoders implements Encoder
 {
+   // * Metadata
+   /** @var null|Closure(Request): void */
+   private static null|Closure $QuarantineExchange = null;
+
+
    /**
     * @param int<0, max>|null $length
     * @param-out int<0, max>|null $length
@@ -59,5 +70,48 @@ abstract class Encoders implements Encoder
       }
 
       return Exchange::fetch($Request);
+   }
+
+   /**
+    * Detach weak lifecycle/cancellation registries from a Request and its
+    * sub-objects and report whether the instance is clean to park in the
+    * worker pool (refusing reuse if any registry carried an entry).
+    */
+   protected static function detach (Request $Request): bool
+   {
+      $Header = $Request->Header;
+      $Body = $Request->Body;
+
+      $dirty = false;
+      $rounds = 0;
+      do {
+         $released = Exchange::release($Request) !== null;
+         $untracked = Exchange::untrack($Request, $Header, $Body);
+         $unlinked = Cancellation::unlink($Request, $Header, $Body);
+         $changed = $released || $untracked || $unlinked;
+         if ($changed) {
+            $dirty = true;
+         }
+      }
+      while ($changed && ++$rounds < 8);
+
+      if ($changed) {
+         $QuarantineExchange = self::$QuarantineExchange ??= Closure::bind(
+            static function (Request $Request): void {
+               if ($Request->Exchange !== null) {
+                  Throwables::quarantine($Request->Exchange);
+                  $Request->Exchange = null;
+               }
+            },
+            null,
+            Request::class
+         );
+         $QuarantineExchange($Request);
+         Exchange::untrack($Request, $Header, $Body, true);
+         Cancellation::unlink($Request, $Header, $Body, true);
+      }
+
+      return $dirty === false
+         && Ownership::inspect($Request, $Header, $Body) === false;
    }
 }

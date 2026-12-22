@@ -317,5 +317,7 @@ return new Suite(
       '1.155-http2_sync_get_fast_path',
       // # 1.5.4 (Phase 4D): Per-connection 1-slot HPACK header-block memo, 2nd-sighting URI/query pre-fill, interleaved watch() coalescing, Phase 4C carry-overs & slot/GC bounds
       '1.156-http2_hpack_memo_and_interleaved_watch',
+      // # 1.5.x (REQ-21 / REQ-22 / ENC-20): Pooled Request WeakMap isolation (Exchange/Cancellation/Ownership) and destructor-safe error boundaries
+      '1.157-pool_weakmap_and_error_boundary',
    ]
 );

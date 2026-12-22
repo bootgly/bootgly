@@ -15,6 +15,7 @@ use function spl_object_id;
 use Throwable;
 use WeakMap;
 
+use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\WPI\Endpoints\Servers\Ownership\Scope;
 
 
@@ -45,6 +46,12 @@ final class Ownership
     * @var null|WeakMap<object,Scope>
     */
    private static null|WeakMap $Scopes = null;
+   //   Monotonic flag flipped once a watched scope class enters `$Scopes` so
+   //   hot pooled paths skip WeakMap checks while only unrelated scopes (e.g.
+   //   `Connection`) are registered.
+   private static bool $tracked = false;
+   /** @var array<class-string, true> */
+   private static array $watched = [];
    /**
     * Count of open (non-closed) `Lifetime` scopes currently registered in
     * `$Scopes`. While zero, `close()` on an already-closed `Lifetime` scope
@@ -76,6 +83,54 @@ final class Ownership
    }
 
    /**
+    * Register a scope class whose presence in `$Scopes` must flip `$tracked`
+    * so hot pooled paths skip WeakMap checks while only unrelated scopes (e.g.
+    * `Connection`) are registered.
+    *
+    * @param class-string $class
+    *
+    * @internal
+    */
+   public static function watch (string $class): void
+   {
+      if (isSet(self::$watched[$class])) {
+         return;
+      }
+
+      self::$watched[$class] = true;
+      if (self::$tracked === false && self::$Scopes !== null) {
+         foreach (self::$Scopes as $Existing => $_) {
+            if ($Existing instanceof $class) {
+               self::$tracked = true;
+               break;
+            }
+         }
+      }
+   }
+
+   /**
+    * Inspect whether any of up to three scopes carries an entry in `$Scopes`
+    * (live or closed tombstone) without mutating the registry.
+    *
+    * @internal
+    */
+   public static function inspect (
+      object $Scope,
+      null|object $Second = null,
+      null|object $Third = null,
+   ): bool
+   {
+      $Scopes = self::$Scopes;
+      if ($Scopes === null) {
+         return false;
+      }
+
+      return isSet($Scopes[$Scope])
+         || ($Second !== null && isSet($Scopes[$Second]))
+         || ($Third !== null && isSet($Scopes[$Third]));
+   }
+
+   /**
     * Attach one teardown owner to a live scope and return its mutable scope
     * state for direct O(1) detachment, or `null` when the scope was already
     * closed and `$Owner->disconnect()` was notified terminally.
@@ -85,6 +140,14 @@ final class Ownership
    public static function join (object $Scope, Disconnecting $Owner): null|Scope
    {
       $Scopes = self::$Scopes ??= new WeakMap;
+      if (self::$tracked === false && self::$watched !== []) {
+         foreach (self::$watched as $class => $_) {
+            if ($Scope instanceof $class) {
+               self::$tracked = true;
+               break;
+            }
+         }
+      }
       $State = $Scopes[$Scope] ?? null;
 
       if ($State === null) {
@@ -132,8 +195,9 @@ final class Ownership
          try {
             $Owner->disconnect();
          }
-         catch (Throwable) {
+         catch (Throwable $Error) {
             // Late ownership cannot reopen or break a closed scope.
+            Throwables::drop($Error);
          }
 
          return null;
@@ -231,6 +295,14 @@ final class Ownership
          $State = new Scope;
          $State->closed = true;
          $Scopes[$Scope] = $State;
+         if (self::$tracked === false && self::$watched !== []) {
+            foreach (self::$watched as $class => $_) {
+               if ($Scope instanceof $class) {
+                  self::$tracked = true;
+                  break;
+               }
+            }
+         }
 
          return;
       }
@@ -267,8 +339,9 @@ final class Ownership
          try {
             $Owner->disconnect();
          }
-         catch (Throwable) {
+         catch (Throwable $Error) {
             // One teardown owner cannot suppress another or the scope close.
+            Throwables::drop($Error);
          }
       }
    }

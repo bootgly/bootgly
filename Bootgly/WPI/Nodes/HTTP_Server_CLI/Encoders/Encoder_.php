@@ -11,6 +11,7 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders;
 
 
+use function count;
 use function defined;
 use function explode;
 use function function_exists;
@@ -35,7 +36,9 @@ use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ABI\Events\Emitter;
 use Bootgly\API\Workables\Server as SAPI;
 use Bootgly\API\Workables\Server\Middlewares;
+use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Endpoints\Servers\Packages;
+use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages as TCPPackages;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI as Server;
@@ -52,6 +55,8 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Exposition;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Events as RequestEvents;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Header;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Telemetry\Admissions;
 
@@ -124,10 +129,14 @@ class Encoder_ extends Encoders
    //   session, attributes, base, and peer/head state before parking into `$Pool`
    //   (`$Scrub` pairs with the adjacent `$Request->shed()` when `Template === null`;
    //   `$ScrubAll` includes `$Request->shed()` when `Template !== null`).
-   /** @var null|Closure(Request): void */
+   /** @var null|Closure(Request): bool */
    private static null|Closure $Scrub = null;
-   /** @var null|Closure(Request): void */
+   /** @var null|Closure(Request): bool */
    private static null|Closure $ScrubAll = null;
+   /** @var null|Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool */
+   private static null|Closure $DrainHead = null;
+   /** @var null|Closure(Request): bool */
+   private static null|Closure $SweepPayload = null;
    // # Cached RequestEvents enum object IDs and worker-lifetime admission-core
    //   closure — bound once in `bind()` to eliminate per-call `ZEND_BIND_STATIC`.
    private static int $receivedEvent = 0;
@@ -138,6 +147,15 @@ class Encoder_ extends Encoders
    //   exchange that ever started a `defer()` Fiber never parks `$Request` into
    //   `Decoder_::$Pool` (R2-SEC-1 / R2-SEC-2).
    private static int $deferrals = 0;
+   // # Reference aliases to monotonic registry allocation flags so empty-registry
+   //   HTTP/1.1 requests skip `Encoders::detach()` with zero cross-class calls.
+   private static bool $exchangeSnapshots = false;
+   private static bool $cancellationOwners = false;
+   private static bool $ownershipScopes = false;
+   // # Reference alias to `Header::$objects` so `Template === null` sync exits
+   //   skip `Header::clear()` / dirtiness checks while only string-only parser
+   //   fields exist.
+   private static bool $headerObjects = false;
    private static bool $bound = false;
    // # Whether kernel `SO_MEMINFO` + `SO_LINGER` inspection is available on this
    //   host (Linux + `ext-sockets`). When absent, adaptive `Connection: close`
@@ -365,15 +383,398 @@ class Encoder_ extends Encoders
          Response::class
       );
       self::$deferrals = &$DeferralsRef();
+      Exchange::watch(Request::class);
+      Exchange::watch(Header::class);
+      Exchange::watch(Body::class);
+      Cancellation::watch(Request::class);
+      Cancellation::watch(Header::class);
+      Cancellation::watch(Body::class);
+      Ownership::watch(Request::class);
+      Ownership::watch(Header::class);
+      Ownership::watch(Body::class);
+      $ExchangeRef = Closure::bind(
+         static function & (): bool {
+            return Exchange::$tracked;
+         },
+         null,
+         Exchange::class
+      );
+      self::$exchangeSnapshots = &$ExchangeRef();
+      $CancellationRef = Closure::bind(
+         static function & (): bool {
+            return Cancellation::$tracked;
+         },
+         null,
+         Cancellation::class
+      );
+      self::$cancellationOwners = &$CancellationRef();
+      $OwnershipRef = Closure::bind(
+         static function & (): bool {
+            return Ownership::$tracked;
+         },
+         null,
+         Ownership::class
+      );
+      self::$ownershipScopes = &$OwnershipRef();
+      $HeaderObjectsRef = Closure::bind(
+         static function & (): bool {
+            return Header::$objects;
+         },
+         null,
+         Header::class
+      );
+      self::$headerObjects = &$HeaderObjectsRef();
+      $headerObjects = &self::$headerObjects;
+      /** @var Closure(object): bool $HeaderDirty */
+      $HeaderDirty = Closure::bind(
+         static function (object $Header): bool {
+            /** @var Header $Header */
+            return $Header->fields !== []
+               || isSet($Header->Cookies)
+               || $Header->Bodies !== null
+               || $Header->raw !== ''
+               || $Header->built;
+         },
+         null,
+         Header::class
+      );
+      /** @var Closure(Request): bool $RequestDirty */
+      $RequestDirty = Closure::bind(
+         static function (Request $Request) use ($HeaderDirty, &$headerObjects): bool {
+            return $Request->attributes !== []
+               || $Request->_fields !== []
+               || $Request->identity !== null
+               || $Request->claims !== []
+               || $Request->tokenHeaders !== []
+               || $Request->sessioned
+               || $Request->Bodies !== null
+               || $Request->Cancellation !== null
+               || $Request->_files !== []
+               || $Request->AuthCredentials !== null
+               || $Request->Header->Bodies !== null
+               || $Request->pinned
+               || $Request->stream !== 0
+               || $Request->base !== ''
+               || $Request->Body->raw !== ''
+               || $Request->Body->input !== null
+               || (($headerObjects || $Request->Header::class !== Header::class) && $HeaderDirty($Request->Header));
+         },
+         null,
+         Request::class
+      );
+      /** @var Closure(Request): bool $HeadDirty */
+      $HeadDirty = Closure::bind(
+         static function (Request $Request) use ($HeaderDirty, &$headerObjects): bool {
+            return $Request->AuthCredentials !== null
+               || $Request->identity !== null
+               || $Request->claims !== []
+               || $Request->tokenHeaders !== []
+               || $Request->Header->Bodies !== null
+               || (($headerObjects || $Request->Header::class !== Header::class) && $HeaderDirty($Request->Header));
+         },
+         null,
+         Request::class
+      );
+      /** @var Closure(object): void $QuarantineHeader */
+      $QuarantineHeader = Closure::bind(
+         static function (object $Header): void {
+            /** @var Header $Header */
+            if (isSet($Header->Cookies)) {
+               Throwables::quarantine($Header->Cookies);
+               unset($Header->Cookies);
+            }
+            if ($Header->Bodies !== null) {
+               Throwables::quarantine($Header->Bodies);
+               $Header->Bodies = null;
+            }
+            if ($Header->fields !== []) {
+               Throwables::quarantine($Header->fields);
+               $Header->fields = [];
+            }
+            $Header->raw = '';
+            $Header->length = 0;
+            $Header->built = false;
+         },
+         null,
+         Header::class
+      );
+      /** @var Closure(Request, null|Exchange, bool): void $QuarantineDrain */
+      $QuarantineDrain = Closure::bind(
+         static function (Request $Request, null|Exchange $PriorExchange, bool $includeHead) use ($HeadDirty, $QuarantineHeader, &$headerObjects): void {
+            if ($Request->_fields !== []) {
+               Throwables::quarantine($Request->_fields);
+               $Request->_fields = [];
+            }
+            if ($Request->Exchange !== $PriorExchange && $Request->Exchange !== null) {
+               Throwables::quarantine($Request->Exchange);
+               $Request->Exchange = null;
+            }
+            if ($includeHead && $HeadDirty($Request)) {
+               if ($Request->AuthCredentials !== null) {
+                  Throwables::quarantine($Request->AuthCredentials);
+                  $Request->AuthCredentials = null;
+               }
+               if ($Request->identity !== null) {
+                  Throwables::quarantine($Request->identity);
+                  $Request->identity = null;
+               }
+               if ($Request->claims !== []) {
+                  Throwables::quarantine($Request->claims);
+                  $Request->claims = [];
+               }
+               if ($Request->tokenHeaders !== []) {
+                  Throwables::quarantine($Request->tokenHeaders);
+                  $Request->tokenHeaders = [];
+               }
+               if ($headerObjects || $Request->Header->Bodies !== null || $Request->Header::class !== Header::class) {
+                  $QuarantineHeader($Request->Header);
+               }
+            }
+         },
+         null,
+         Request::class
+      );
+      self::$DrainHead = Closure::bind(
+         /** @param null|array{0: null|Exchange, 1: array<string, mixed>, 2: string} $preScrub */
+         static function (Request $Request, bool $unpinned = false, null|array $preScrub = null) use ($HeadDirty, $HeaderDirty, $QuarantineDrain, &$headerObjects): bool {
+            $PriorExchange = $preScrub !== null ? $preScrub[0] : $Request->Exchange;
+            $hadSession = $Request->sessioned;
+            $priorAttributes = $preScrub !== null ? $preScrub[1] : $Request->attributes;
+            $priorBase = $preScrub !== null ? $preScrub[2] : $Request->base;
+            $PriorBodies = $Request->Bodies;
+            $PriorCancellation = $Request->Cancellation;
+            $priorFiles = $Request->_files;
+            $dirty = false;
+            $forgedPin = false;
+            // ! SEC-R4-3: a `scrub()` destructor on an unpinned exit may have
+            //   called `$Request->pin()`; clear it immediately so trailing
+            //   `shed()` still executes and `$Packages->decoded` detaches.
+            if ($unpinned && $Request->pinned) {
+               $forgedPin = true;
+               $dirty = true;
+               $Request->pinned = false;
+            }
+            if (
+               $Request->Body->raw !== ''
+               || $Request->Body->input !== null
+               || $Request->_fields !== []
+               || $Request->stream !== 0
+               || $Request->Exchange !== $PriorExchange
+               || $Request->attributes !== $priorAttributes
+               || $Request->base !== $priorBase
+            ) {
+               $dirty = true;
+            }
+            if ($Request->AuthCredentials !== null) {
+               $dirty = true;
+               $Request->AuthCredentials = null;
+            }
+            if ($Request->identity !== null) {
+               $dirty = true;
+               $Request->identity = null;
+            }
+            if ($Request->claims !== []) {
+               $dirty = true;
+               $Request->claims = [];
+            }
+            if ($Request->tokenHeaders !== []) {
+               $dirty = true;
+               $Request->tokenHeaders = [];
+            }
+            if ($Request->Header->Bodies !== null) {
+               $dirty = true;
+               $Request->Header->Bodies = null;
+            }
+            if ($headerObjects || $Request->Header::class !== Header::class) {
+               $dirty = true;
+               $Request->Header->clear();
+            }
+            // ! SEC-R3-5 / SEC-R4-3: if a head destructor called `$Request->pin()`,
+            //   reset it so the literal trailing `if ($Request->pinned === false) { $Request->shed(); }`
+            //   still runs and `$Packages->decoded` is cleared.
+            // @phpstan-ignore booleanAnd.rightAlwaysFalse (head destructor may call $Request->pin())
+            if ($unpinned && $Request->pinned) {
+               $Request->pinned = false;
+               $forgedPin = true;
+               $dirty = true;
+            }
+            if ($dirty === false) {
+               return false;
+            }
+            // ! SEC-R4-5 / SEC-R5-4: detect ANY head/Header re-arming, post-scrub
+            //   payload mutation, forged pin/stream, or destructor mutation of
+            //   pre-existing non-head slots (preserving clean pre-existing
+            //   Session/attributes on tainted keep-alive connections like 1.152 E3/T4).
+            $exchangeChanged = $Request->Exchange !== $PriorExchange;
+            $tampered = $forgedPin
+               || $exchangeChanged
+               || $HeadDirty($Request)
+               || $Request->Body->raw !== ''
+               || $Request->Body->input !== null
+               || $Request->_fields !== []
+               || $Request->stream !== 0
+               || $Request->sessioned !== $hadSession
+               || $Request->attributes !== $priorAttributes
+               || $Request->base !== $priorBase
+               || $Request->Bodies !== $PriorBodies
+               || $Request->Cancellation !== $PriorCancellation
+               || $Request->_files !== $priorFiles;
+            if ($tampered) {
+               // ! SEC-R5-3: converge and quarantine >8-round 2-stage destructors
+               //   before resetting `$pinned = false` as the final write.
+               $rounds = 0;
+               do {
+                  $again = false;
+                  if ($Request->_fields !== []) {
+                     $Request->_fields = [];
+                     $again = true;
+                  }
+                  if ($Request->Exchange !== $PriorExchange && $Request->Exchange !== null) {
+                     Exchange::release($Request);
+                     $again = true;
+                  }
+                  if ($HeadDirty($Request)) {
+                     $Request->AuthCredentials = null;
+                     $Request->identity = null;
+                     $Request->claims = [];
+                     $Request->tokenHeaders = [];
+                     if ($Request->Header->Bodies !== null) {
+                        $Request->Header->Bodies = null;
+                     }
+                     if (($headerObjects || $Request->Header::class !== Header::class) && $HeaderDirty($Request->Header)) {
+                        $Request->Header->clear();
+                     }
+                     $again = true;
+                  }
+                  if ($Request->Body->raw !== '') {
+                     $Request->Body->raw = '';
+                     $again = true;
+                  }
+                  if ($Request->Body->input !== null) {
+                     $Request->Body->input = null;
+                     $again = true;
+                  }
+               }
+               while ($again && ++$rounds < 8);
+
+               if ($again) {
+                  $QuarantineDrain($Request, $PriorExchange, true);
+               }
+               $Request->Body->raw = '';
+               $Request->Body->input = null;
+               if ($unpinned) {
+                  $Request->pinned = false;
+               }
+
+               return true;
+            }
+
+            return false;
+         },
+         null,
+         Request::class
+      );
+      self::$SweepPayload = Closure::bind(
+         static function (Request $Request) use ($QuarantineDrain): bool {
+            if (
+               $Request->Body->raw === ''
+               && $Request->Body->input === null
+               && $Request->_fields === []
+            ) {
+               return false;
+            }
+            $rounds = 0;
+            do {
+               $again = false;
+               if ($Request->_fields !== []) {
+                  $Request->_fields = [];
+                  $again = true;
+               }
+               if ($Request->Body->raw !== '') {
+                  $Request->Body->raw = '';
+                  $again = true;
+               }
+               if ($Request->Body->input !== null) {
+                  $Request->Body->input = null;
+                  $again = true;
+               }
+            }
+            while ($again && ++$rounds < 8);
+            if ($again) {
+               $QuarantineDrain($Request, null, false);
+            }
+            $Request->Body->raw = '';
+            $Request->Body->input = null;
+            if ($Request->Exchange !== null) {
+               Exchange::release($Request);
+            }
+
+            return true;
+         },
+         null,
+         Request::class
+      );
       self::$Scrub = Closure::bind(
-         static function (Request $Request): void {
-            $Request->Session = null;
-            $Request->sessioned = false;
-            $Request->_files = [];
+         static function (Request $Request) use ($RequestDirty, &$headerObjects): bool {
+            $dirty = false;
+            if ($Request->sessioned) {
+               $dirty = true;
+               $Request->sessioned = false;
+               $Request->Session = null;
+            }
+            if ($Request->_fields !== []) {
+               $dirty = true;
+               $Request->_fields = [];
+            }
+            if ($Request->_files !== []) {
+               $dirty = true;
+               $Request->_files = [];
+            }
             $Request->hasFiles = false;
-            $Request->Bodies = null;
-            $Request->Cancellation = null;
-            $Request->attributes = [];
+            if ($Request->Bodies !== null) {
+               $dirty = true;
+               $Request->Bodies = null;
+            }
+            if ($Request->Cancellation !== null) {
+               $dirty = true;
+               $Request->Cancellation = null;
+            }
+            if ($Request->attributes !== []) {
+               $dirty = true;
+               $Request->attributes = [];
+            }
+            if ($Request->Body->raw !== '') {
+               $dirty = true;
+               $Request->Body->raw = '';
+            }
+            if ($Request->Body->input !== null) {
+               $dirty = true;
+               $Request->Body->input = null;
+            }
+            if ($Request->AuthCredentials !== null) {
+               $dirty = true;
+               $Request->AuthCredentials = null;
+            }
+            if ($Request->identity !== null) {
+               $dirty = true;
+               $Request->identity = null;
+            }
+            if ($Request->claims !== []) {
+               $dirty = true;
+               $Request->claims = [];
+            }
+            if ($Request->tokenHeaders !== []) {
+               $dirty = true;
+               $Request->tokenHeaders = [];
+            }
+            if ($Request->Header->Bodies !== null) {
+               $dirty = true;
+               $Request->Header->Bodies = null;
+            }
+            if ($headerObjects || $Request->Header::class !== Header::class) {
+               $dirty = true;
+               $Request->Header->clear();
+            }
             $Request->base = '';
             $Request->address = '';
             $Request->peer = '';
@@ -382,20 +783,64 @@ class Encoder_ extends Encoders
             $Request->method = '';
             $Request->protocol = '';
             $Request->closeConnection = false;
+            if ($Request->Exchange !== null) {
+               Exchange::release($Request);
+
+               return false;
+            }
+            if ($dirty && $RequestDirty($Request)) {
+               return false;
+            }
+            if ($Request->pinned || $Request->stream !== 0) {
+               return false;
+            }
+
+            return true;
          },
          null,
          Request::class
       );
       self::$ScrubAll = Closure::bind(
-         static function (Request $Request): void {
-            $Request->shed();
-            $Request->Session = null;
-            $Request->sessioned = false;
-            $Request->_files = [];
+         static function (Request $Request) use ($HeaderDirty, $RequestDirty, &$headerObjects): bool {
+            $hadObjects = false;
+            if ($Request->sessioned) {
+               $hadObjects = true;
+               $Request->sessioned = false;
+               $Request->Session = null;
+            }
+            if ($Request->_fields !== []) {
+               $hadObjects = true;
+               $Request->_fields = [];
+            }
+            if ($Request->_files !== []) {
+               $hadObjects = true;
+               $Request->_files = [];
+            }
             $Request->hasFiles = false;
-            $Request->Bodies = null;
-            $Request->Cancellation = null;
-            $Request->attributes = [];
+            if ($Request->Bodies !== null) {
+               $hadObjects = true;
+               $Request->Bodies = null;
+            }
+            if ($Request->Cancellation !== null) {
+               $hadObjects = true;
+               $Request->Cancellation = null;
+            }
+            if ($Request->attributes !== []) {
+               $hadObjects = true;
+               $Request->attributes = [];
+            }
+            $Request->Body->raw = '';
+            $Request->Body->input = null;
+            if (
+               $Request->AuthCredentials !== null
+               || $Request->identity !== null
+               || $Request->claims !== []
+               || $Request->tokenHeaders !== []
+               || $Request->Header->Bodies !== null
+            ) {
+               $hadObjects = true;
+            }
+            $Request->shed();
             $Request->base = '';
             $Request->address = '';
             $Request->peer = '';
@@ -404,6 +849,31 @@ class Encoder_ extends Encoders
             $Request->method = '';
             $Request->protocol = '';
             $Request->closeConnection = false;
+            if ($Request->Exchange !== null) {
+               Exchange::release($Request);
+
+               return false;
+            }
+            // @phpstan-ignore booleanOr.rightAlwaysFalse (destructors during shed() may flip Header::$objects via live reference)
+            if ($hadObjects || $headerObjects || $Request->Header::class !== Header::class) {
+               if (
+                  $RequestDirty($Request)
+                  || $Request->authToken !== ''
+                  || $Request->authUsername !== ''
+                  || $Request->authPassword !== ''
+                  || $HeaderDirty($Request->Header)
+               ) {
+                  return false;
+               }
+            }
+            else if ($Request->attributes !== []) {
+               return false;
+            }
+            if ($Request->pinned || $Request->stream !== 0) {
+               return false;
+            }
+
+            return true;
          },
          null,
          Request::class
@@ -551,6 +1021,8 @@ class Encoder_ extends Encoders
       $deferrals = self::$deferrals;
       // @ Get callbacks
       $Request  = Server::$Request;
+      $stream = $Request->stream;
+      $isHTTP1 = $stream === 0;
       $Response = &Server::$Response;
       // ! Identity of the response handed to the onion, held by value. A
       //   handler-returned replacement is assigned through the alias above and
@@ -592,7 +1064,7 @@ class Encoder_ extends Encoders
       //   read it (`Connection: close`). An HTTP/2 stream never carries it:
       //   connection-specific fields are forbidden there, and the GOAWAY of
       //   the drain hands that connection back instead.
-      if (Server::$recycling && $Request->stream === 0) {
+      if (Server::$recycling && $isHTTP1) {
          $Request->closeConnection = true;
       }
 
@@ -691,19 +1163,21 @@ class Encoder_ extends Encoders
                   'peer' => $Request->peer,
                ]);
             }
+            Throwables::drop($Throwable);
             // ! The refused request's uploads, body and head go with it — its
             //   budget charge is already released
             if ($Request->hasFiles) {
                $Request->clean();
             }
+            $wasPinned = $Request->pinned;
             $Request->scrub();
             $Request->shed();
             // ?: An HTTP/2 stream: refuse that stream alone — the connection and
             //   its other streams live. Its HEADERS leave now, with the pending
             //   control frames: they are not flow-controlled
             $H2 = $Packages->decoded;
-            if ($Request->stream !== 0 && $H2 instanceof Decoder_HTTP2) {
-               $H2->deny($Request->stream, $refused ? 503 : 500);
+            if ($isHTTP1 === false && $H2 instanceof Decoder_HTTP2) {
+               $H2->deny($stream, $refused ? 503 : 500);
                if (
                   $Packages->rejected
                   || $Packages->Connection->status > Connections::STATUS_ESTABLISHED
@@ -719,25 +1193,47 @@ class Encoder_ extends Encoders
 
                return $raw;
             }
-            if ($Packages->decoded === $Request && $Request->stream === 0) {
+            if ($Packages->decoded === $Request && $isHTTP1) {
                if ($escaped || self::$deferrals !== $deferrals) {
                   self::$Tainted ??= new WeakMap;
                   self::$Tainted[$Request] = true;
-                  if ($Request->pinned === false) {
+                  if (
+                     $wasPinned === false
+                     || $Request->pinned === false
+                     || (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body))
+                  ) {
                      $Packages->decoded = null;
                   }
                }
-               else if ($Request->pinned === false) {
+               else if ($wasPinned === false) {
                   $Packages->decoded = null;
                   if (
-                     self::$Pool === null
+                     $Request->pinned === false
+                     && self::$Pool === null
                      && (self::$Tainted === null || isSet(self::$Tainted[$Request]) === false)
                   ) {
-                     /** @var Closure(Request): void $Scrub */
-                     $Scrub = self::$Scrub;
-                     $Scrub($Request);
-                     self::$Pool = $Request;
+                     /** @var Closure(Request): bool $ScrubAll */
+                     $ScrubAll = self::$ScrubAll;
+                     if (
+                        $ScrubAll($Request)
+                        && (
+                           (
+                              self::$exchangeSnapshots === false
+                              && self::$cancellationOwners === false
+                              && self::$ownershipScopes === false
+                           )
+                           || self::detach($Request)
+                        )
+                     ) {
+                        self::$Pool = $Request;
+                     }
                   }
+               }
+               else if (
+                  self::$ownershipScopes
+                  && Ownership::inspect($Request, $Request->Header, $Request->Body)
+               ) {
+                  $Packages->decoded = null;
                }
             }
             $Packages->reject($refused
@@ -753,12 +1249,12 @@ class Encoder_ extends Encoders
          $Response->reset($Packages, $Request);
       }
       catch (Throwable $Throwable) {
-         if (self::$deferrals !== $deferrals && $Request->stream === 0) {
+         if (self::$deferrals !== $deferrals && $isHTTP1) {
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
          }
-         else if ($Request->stream !== 0 && $Packages->decoded instanceof Decoder_HTTP2) {
-            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
+         else if ($isHTTP1 === false && $Packages->decoded instanceof Decoder_HTTP2) {
+            $_ = $Packages->decoded->Streams[$stream] ?? null;
          }
          $Exchange?->finish(null);
          throw $Throwable;
@@ -963,9 +1459,11 @@ class Encoder_ extends Encoders
                ? Catcher::respond($Request, Server::$Response, code: 503)
                : Catcher::respond($Request, Server::$Response, $Throwable);
          }
-         catch (Throwable) {
+         catch (Throwable $CatcherError) {
             $Errored = new Response(code: $refused ? 503 : 500, body: '');
+            Throwables::drop($CatcherError);
          }
+         Throwables::drop($Throwable);
          unset($Response);
          $Response = $Errored;
       }
@@ -1019,16 +1517,43 @@ class Encoder_ extends Encoders
                   'URI' => explode('?', $Request->URI, 2)[0],
                   'peer' => $Request->peer,
                ]);
+               Throwables::drop($Throwable);
                if ($Request->hasFiles) {
                   $Request->clean();
                }
+               $wasPinned = $Request->pinned;
+               $preScrub = ($isHTTP1 && $wasPinned === false)
+                  ? [Exchange::fetch($Request), $Request->attributes, $Request->base]
+                  : null;
                $Request->scrub();
-               if ($Request->stream === 0) {
+               if ($isHTTP1) {
                   self::$Tainted ??= new WeakMap;
                   self::$Tainted[$Request] = true;
+                  $headDirty = false;
+                  if ($wasPinned === false) {
+                     /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+                     $DrainHead = self::$DrainHead;
+                     $headDirty = $DrainHead($Request, true, $preScrub);
+                  }
+                  if (
+                     $Packages->decoded === $Request
+                     && (
+                        $headDirty
+                        || (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body))
+                     )
+                  ) {
+                     $Packages->decoded = null;
+                  }
                }
-               else if ($Packages->decoded instanceof Decoder_HTTP2) {
-                  $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
+               else {
+                  if ($Packages->decoded instanceof Decoder_HTTP2) {
+                     $_ = $Packages->decoded->Streams[$stream] ?? null;
+                  }
+                  if ($wasPinned === false && $Request->pinned) {
+                     /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+                     $DrainHead = self::$DrainHead;
+                     $DrainHead($Request, true);
+                  }
                }
                // @ The deferred work reads its own snapshot (`capture()`): the live
                //   head is no longer needed on this connection.
@@ -1070,9 +1595,11 @@ class Encoder_ extends Encoders
             try {
                $Errored = Catcher::respond($Request, Server::$Response, $Throwable);
             }
-            catch (Throwable) {
+            catch (Throwable $CatcherError) {
                $Errored = new Response(code: 500, body: '');
+               Throwables::drop($CatcherError);
             }
+            Throwables::drop($Throwable);
 
             // ? A deferred job may be admitted but still have emitted no
             //   wire. Terminalize its exchange with this 500: the registered
@@ -1096,13 +1623,39 @@ class Encoder_ extends Encoders
          if ($Request->hasFiles) {
             $Request->clean();
          }
+         $wasPinned = $Request->pinned;
+         $preScrub = ($isHTTP1 && $wasPinned === false)
+            ? [Exchange::fetch($Request), $Request->attributes, $Request->base]
+            : null;
          $Request->scrub();
-         if ($Request->stream === 0) {
+         if ($isHTTP1) {
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
+            $headDirty = false;
+            if ($wasPinned === false) {
+               /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+               $DrainHead = self::$DrainHead;
+               $headDirty = $DrainHead($Request, true, $preScrub);
+            }
+            if (
+               $Packages->decoded === $Request
+               && (
+                  $headDirty
+                  || (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body))
+               )
+            ) {
+               $Packages->decoded = null;
+            }
          }
-         else if ($Packages->decoded instanceof Decoder_HTTP2) {
-            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
+         else {
+            if ($Packages->decoded instanceof Decoder_HTTP2) {
+               $_ = $Packages->decoded->Streams[$stream] ?? null;
+            }
+            if ($wasPinned === false && $Request->pinned) {
+               /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+               $DrainHead = self::$DrainHead;
+               $DrainHead($Request, true);
+            }
          }
          // @ The deferred work reads its own snapshot (`capture()`): the live
          //   head is no longer needed on this connection.
@@ -1138,13 +1691,39 @@ class Encoder_ extends Encoders
          //   already redundant here — and it would otherwise sit on the
          //   connection until the next request, unreserved. Same rationale
          //   as the post-`Handled` scrub below.
+         $wasPinned = $Request->pinned;
+         $preScrub = ($isHTTP1 && $wasPinned === false)
+            ? [Exchange::fetch($Request), $Request->attributes, $Request->base]
+            : null;
          $Request->scrub();
-         if ($Request->stream === 0) {
+         if ($isHTTP1) {
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
+            $headDirty = false;
+            if ($wasPinned === false) {
+               /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+               $DrainHead = self::$DrainHead;
+               $headDirty = $DrainHead($Request, true, $preScrub);
+            }
+            if (
+               $Packages->decoded === $Request
+               && (
+                  $headDirty
+                  || (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body))
+               )
+            ) {
+               $Packages->decoded = null;
+            }
          }
-         else if ($Packages->decoded instanceof Decoder_HTTP2) {
-            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
+         else {
+            if ($Packages->decoded instanceof Decoder_HTTP2) {
+               $_ = $Packages->decoded->Streams[$stream] ?? null;
+            }
+            if ($wasPinned === false && $Request->pinned) {
+               /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+               $DrainHead = self::$DrainHead;
+               $DrainHead($Request, true);
+            }
          }
          // @ The deferred work reads its own snapshot (`capture()`): the live
          //   head is no longer needed on this connection.
@@ -1228,6 +1807,7 @@ class Encoder_ extends Encoders
                   'URI' => explode('?', $Request->URI, 2)[0],
                   'peer' => $Request->peer,
                ]);
+               Throwables::drop($Throwable);
             }
             else {
                // ! No output was selected, so the listener failure remains
@@ -1260,9 +1840,11 @@ class Encoder_ extends Encoders
                      ? Catcher::respond($Request, Server::$Response, code: 503)
                      : Catcher::respond($Request, Server::$Response, $Throwable);
                }
-               catch (Throwable) {
+               catch (Throwable $CatcherError) {
                   $Errored = new Response(code: $refused ? 503 : 500, body: '');
+                  Throwables::drop($CatcherError);
                }
+               Throwables::drop($Throwable);
 
                // Connection management ran before Handled. The fresh error
                // Response must retain the close framing selected there.
@@ -1314,13 +1896,39 @@ class Encoder_ extends Encoders
          if ($Request->hasFiles) {
             $Request->clean();
          }
+         $wasPinned = $Request->pinned;
+         $preScrub = ($isHTTP1 && $wasPinned === false)
+            ? [Exchange::fetch($Request), $Request->attributes, $Request->base]
+            : null;
          $Request->scrub();
-         if ($Request->stream === 0) {
+         if ($isHTTP1) {
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
+            $headDirty = false;
+            if ($wasPinned === false) {
+               /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+               $DrainHead = self::$DrainHead;
+               $headDirty = $DrainHead($Request, true, $preScrub);
+            }
+            if (
+               $Packages->decoded === $Request
+               && (
+                  $headDirty
+                  || (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body))
+               )
+            ) {
+               $Packages->decoded = null;
+            }
          }
-         else if ($Packages->decoded instanceof Decoder_HTTP2) {
-            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
+         else {
+            if ($Packages->decoded instanceof Decoder_HTTP2) {
+               $_ = $Packages->decoded->Streams[$stream] ?? null;
+            }
+            if ($wasPinned === false && $Request->pinned) {
+               /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+               $DrainHead = self::$DrainHead;
+               $DrainHead($Request, true);
+            }
          }
          // @ The deferred work reads its own snapshot (`capture()`): the live
          //   head is no longer needed on this connection.
@@ -1337,12 +1945,12 @@ class Encoder_ extends Encoders
       //   the connection, encoded below. Before `scrub()`: the protocol reads
       //   the request during the handoff
       if ($Response->code === 101 && $Response->transfer($Packages, $Exchange)) {
-         if (self::$deferrals !== $deferrals && $Request->stream === 0) {
+         if (self::$deferrals !== $deferrals && $isHTTP1) {
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
          }
-         else if ($Request->stream !== 0 && $Packages->decoded instanceof Decoder_HTTP2) {
-            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
+         else if ($isHTTP1 === false && $Packages->decoded instanceof Decoder_HTTP2) {
+            $_ = $Packages->decoded->Streams[$stream] ?? null;
          }
 
          return '';
@@ -1357,7 +1965,7 @@ class Encoder_ extends Encoders
       //   prevents kernel orphans. Without `SO_MEMINFO` (non-Linux / no `ext-sockets`),
       //   keeps the `ADAPTIVE_CLOSE_MAX_BYTES` (3 KiB) cap so `SO_SNDBUF` orphans
       //   stay bounded by userspace FDs.
-      $pressured = $Request->stream === 0
+      $pressured = $isHTTP1
          && self::$pressured
          && ($Response->stream === false || $Request->method === 'HEAD')
          && $Response->chunked === false
@@ -1383,6 +1991,7 @@ class Encoder_ extends Encoders
       //   worker-global `Server::$Request`, which nothing else ever clears.
       // !! KEEP THIS STRAIGHT-LINE AND UNCONDITIONAL — same tracing-JIT
       //   constraint as `Request::__clone` / `Request::reset`.
+      $wasPinned = $Request->pinned;
       $Request->scrub();
 
       // ?: Replay only when the admitted Response remains the active 200.
@@ -1418,31 +2027,82 @@ class Encoder_ extends Encoders
          ) {
             $length = strlen(self::$wire);
             $Exchange?->finish($Response->code);
-            if ($Packages->decoded === $Request && $Request->stream === 0) {
+            if ($Packages->decoded === $Request && $isHTTP1) {
                if (self::$deferrals !== $deferrals) {
                   self::$Tainted ??= new WeakMap;
                   self::$Tainted[$Request] = true;
-                  if ($Request->pinned === false) {
+                  if ($wasPinned === false || $Request->pinned === false) {
                      $Packages->decoded = null;
                   }
+                  else {
+                     $headDirty = false;
+                     if ($Packages->Template === null) {
+                        /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+                        $DrainHead = self::$DrainHead;
+                        $headDirty = $DrainHead($Request, false);
+                     }
+                     else {
+                        /** @var Closure(Request): bool $SweepPayload */
+                        $SweepPayload = self::$SweepPayload;
+                        $headDirty = $SweepPayload($Request);
+                     }
+                     if (
+                        $headDirty
+                        || (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body))
+                     ) {
+                        $Packages->decoded = null;
+                     }
+                  }
                }
-               else if ($Request->pinned === false) {
+               else if ($wasPinned === false) {
                   $Packages->decoded = null;
                   if (
-                     self::$Pool === null
+                     $Request->pinned === false
+                     && self::$Pool === null
                      && (self::$Tainted === null || isSet(self::$Tainted[$Request]) === false)
                   ) {
                      if ($Packages->Template === null) {
-                        /** @var Closure(Request): void $Scrub */
+                        /** @var Closure(Request): bool $Scrub */
                         $Scrub = self::$Scrub;
-                        $Scrub($Request);
+                        $scrubbed = $Scrub($Request);
                      }
                      else {
-                        /** @var Closure(Request): void $ScrubAll */
+                        /** @var Closure(Request): bool $ScrubAll */
                         $ScrubAll = self::$ScrubAll;
-                        $ScrubAll($Request);
+                        $scrubbed = $ScrubAll($Request);
                      }
-                     self::$Pool = $Request;
+                     if (
+                        $scrubbed
+                        && (
+                           (
+                              self::$exchangeSnapshots === false
+                              && self::$cancellationOwners === false
+                              && self::$ownershipScopes === false
+                           )
+                           || self::detach($Request)
+                        )
+                     ) {
+                        self::$Pool = $Request;
+                     }
+                  }
+               }
+               else {
+                  $headDirty = false;
+                  if ($Packages->Template === null) {
+                     /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+                     $DrainHead = self::$DrainHead;
+                     $headDirty = $DrainHead($Request, false);
+                  }
+                  else {
+                     /** @var Closure(Request): bool $SweepPayload */
+                     $SweepPayload = self::$SweepPayload;
+                     $headDirty = $SweepPayload($Request);
+                  }
+                  if (
+                     $headDirty
+                     || (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body))
+                  ) {
+                     $Packages->decoded = null;
                   }
                }
             }
@@ -1465,7 +2125,7 @@ class Encoder_ extends Encoders
             }
          }
          catch (Throwable $Throwable) {
-            if (self::$deferrals !== $deferrals && $Request->stream === 0) {
+            if (self::$deferrals !== $deferrals && $isHTTP1) {
                self::$Tainted ??= new WeakMap;
                self::$Tainted[$Request] = true;
             }
@@ -1500,12 +2160,12 @@ class Encoder_ extends Encoders
          // ! No final wire exists if adoption, serialization or cache
          //   preparation fails. Close accounting without inventing a status
          //   and preserve the caller-visible Throwable contract.
-         if (self::$deferrals !== $deferrals && $Request->stream === 0) {
+         if (self::$deferrals !== $deferrals && $isHTTP1) {
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
          }
-         else if ($Request->stream !== 0 && $Packages->decoded instanceof Decoder_HTTP2) {
-            $_ = $Packages->decoded->Streams[$Request->stream] ?? null;
+         else if ($isHTTP1 === false && $Packages->decoded instanceof Decoder_HTTP2) {
+            $_ = $Packages->decoded->Streams[$stream] ?? null;
          }
          $Exchange?->finish(null);
          throw $Throwable;
@@ -1514,31 +2174,82 @@ class Encoder_ extends Encoders
       // @ Commit only after the final representation is serializable.
       $Exchange?->finish($Response->code);
 
-      if ($Packages->decoded === $Request && $Request->stream === 0) {
+      if ($Packages->decoded === $Request && $isHTTP1) {
          if (self::$deferrals !== $deferrals) {
             self::$Tainted ??= new WeakMap;
             self::$Tainted[$Request] = true;
-            if ($Request->pinned === false) {
+            if ($wasPinned === false || $Request->pinned === false) {
                $Packages->decoded = null;
             }
+            else {
+               $headDirty = false;
+               if ($Packages->Template === null) {
+                  /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+                  $DrainHead = self::$DrainHead;
+                  $headDirty = $DrainHead($Request, false);
+               }
+               else {
+                  /** @var Closure(Request): bool $SweepPayload */
+                  $SweepPayload = self::$SweepPayload;
+                  $headDirty = $SweepPayload($Request);
+               }
+               if (
+                  $headDirty
+                  || (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body))
+               ) {
+                  $Packages->decoded = null;
+               }
+            }
          }
-         else if ($Request->pinned === false) {
+         else if ($wasPinned === false) {
             $Packages->decoded = null;
             if (
-               self::$Pool === null
+               $Request->pinned === false
+               && self::$Pool === null
                && (self::$Tainted === null || isSet(self::$Tainted[$Request]) === false)
             ) {
                if ($Packages->Template === null) {
-                  /** @var Closure(Request): void $Scrub */
+                  /** @var Closure(Request): bool $Scrub */
                   $Scrub = self::$Scrub;
-                  $Scrub($Request);
+                  $scrubbed = $Scrub($Request);
                }
                else {
-                  /** @var Closure(Request): void $ScrubAll */
+                  /** @var Closure(Request): bool $ScrubAll */
                   $ScrubAll = self::$ScrubAll;
-                  $ScrubAll($Request);
+                  $scrubbed = $ScrubAll($Request);
                }
-               self::$Pool = $Request;
+               if (
+                  $scrubbed
+                  && (
+                     (
+                        self::$exchangeSnapshots === false
+                        && self::$cancellationOwners === false
+                        && self::$ownershipScopes === false
+                     )
+                     || self::detach($Request)
+                  )
+               ) {
+                  self::$Pool = $Request;
+               }
+            }
+         }
+         else {
+            $headDirty = false;
+            if ($Packages->Template === null) {
+               /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+               $DrainHead = self::$DrainHead;
+               $headDirty = $DrainHead($Request, false);
+            }
+            else {
+               /** @var Closure(Request): bool $SweepPayload */
+               $SweepPayload = self::$SweepPayload;
+               $headDirty = $SweepPayload($Request);
+            }
+            if (
+               $headDirty
+               || (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body))
+            ) {
+               $Packages->decoded = null;
             }
          }
       }
