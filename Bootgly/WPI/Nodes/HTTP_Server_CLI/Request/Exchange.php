@@ -20,6 +20,7 @@ use Throwable;
 use WeakMap;
 use WeakReference;
 
+use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ACI\Events\Scheduler;
 use Bootgly\WPI\Endpoints\Servers\Disconnecting;
 use Bootgly\WPI\Events\Cancellation;
@@ -47,6 +48,11 @@ final class Exchange implements Disconnecting, Lease
    // * Metadata
    /** @var null|WeakMap<object,self> */
    private static null|WeakMap $Snapshots = null;
+   //   Monotonic flag flipped once a watched owner class enters `$Snapshots`
+   //   so hot pooled paths skip WeakMap checks while unused.
+   private static bool $tracked = false;
+   /** @var array<class-string, true> */
+   private static array $watched = [];
    /** @var null|Closure(Request):self */
    private static null|Closure $OpenRequest = null;
    /** @var null|Closure(Request):(null|self) */
@@ -465,6 +471,125 @@ final class Exchange implements Disconnecting, Lease
 
       $Snapshots = self::$Snapshots ??= new WeakMap;
       $Snapshots[$Owner] = $Exchange;
+      if (self::$tracked === false && self::$watched !== []) {
+         foreach (self::$watched as $class => $_) {
+            if ($Owner instanceof $class) {
+               self::$tracked = true;
+               break;
+            }
+         }
+      }
+   }
+
+   /**
+    * Register an owner class whose presence in `$Snapshots` must flip
+    * `$tracked` so hot pooled paths skip WeakMap checks while only unrelated
+    * snapshot owners are registered.
+    *
+    * @param class-string $class
+    *
+    * @internal
+    */
+   public static function watch (string $class): void
+   {
+      if (isSet(self::$watched[$class])) {
+         return;
+      }
+
+      self::$watched[$class] = true;
+      if (self::$tracked === false && self::$Snapshots !== null) {
+         foreach (self::$Snapshots as $Existing => $_) {
+            if ($Existing instanceof $class) {
+               self::$tracked = true;
+               break;
+            }
+         }
+      }
+   }
+
+   /**
+    * Remove weak lifecycle snapshots recorded in `self::$Snapshots` for up to
+    * three owners (e.g. a pooled Request and its Header/Body), draining
+    * cross-owner re-entrant re-tracking across up to 8 passes, containing
+    * destructor throwables, and quarantining any surviving overflow entries so
+    * all targets are guaranteed detached.
+    *
+    * Note: detaches `self::$Snapshots` WeakMap entries only — active `Request`
+    * aliases are cleared via `release()`, and `Response` slots via
+    * `track($Response, null)`.
+    *
+    * @internal
+    */
+   public static function untrack (
+      object $Owner,
+      null|object $Second = null,
+      null|object $Third = null,
+      bool $quarantine = false,
+   ): bool
+   {
+      $Snapshots = self::$Snapshots;
+      if ($Snapshots === null) {
+         return false;
+      }
+
+      $removed = false;
+      $hops = 0;
+      if ($quarantine === false) {
+         while ($hops < 8) {
+            $progress = false;
+            if (isSet($Snapshots[$Owner])) {
+               $Removed = $Snapshots[$Owner];
+               unset($Snapshots[$Owner]);
+               Throwables::drop($Removed);
+               $progress = true;
+               $removed = true;
+            }
+            if ($Second !== null && isSet($Snapshots[$Second])) {
+               $Removed = $Snapshots[$Second];
+               unset($Snapshots[$Second]);
+               Throwables::drop($Removed);
+               $progress = true;
+               $removed = true;
+            }
+            if ($Third !== null && isSet($Snapshots[$Third])) {
+               $Removed = $Snapshots[$Third];
+               unset($Snapshots[$Third]);
+               Throwables::drop($Removed);
+               $progress = true;
+               $removed = true;
+            }
+            if ($progress === false) {
+               break;
+            }
+            ++$hops;
+         }
+      }
+
+      if ($quarantine || $hops >= 8) {
+         if (isSet($Snapshots[$Owner])) {
+            $Remaining = $Snapshots[$Owner];
+            unset($Snapshots[$Owner]);
+            Throwables::quarantine($Remaining);
+            unset($Remaining);
+            $removed = true;
+         }
+         if ($Second !== null && isSet($Snapshots[$Second])) {
+            $Remaining = $Snapshots[$Second];
+            unset($Snapshots[$Second]);
+            Throwables::quarantine($Remaining);
+            unset($Remaining);
+            $removed = true;
+         }
+         if ($Third !== null && isSet($Snapshots[$Third])) {
+            $Remaining = $Snapshots[$Third];
+            unset($Snapshots[$Third]);
+            Throwables::quarantine($Remaining);
+            unset($Remaining);
+            $removed = true;
+         }
+      }
+
+      return $removed;
    }
 
    /**
@@ -726,8 +851,9 @@ final class Exchange implements Disconnecting, Lease
                   try {
                      $Package->reading($Socket);
                   }
-                  catch (Throwable) {
+                  catch (Throwable $Error) {
                      $Connection->close();
+                     Throwables::drop($Error);
                   }
                }
 
@@ -747,14 +873,16 @@ final class Exchange implements Disconnecting, Lease
                try {
                   $Package->reading($Socket);
                }
-               catch (Throwable) {
+               catch (Throwable $Error) {
                   $Connection->close();
+                  Throwables::drop($Error);
                }
             }
          });
       }
-      catch (Throwable) {
+      catch (Throwable $Error) {
          // Keep exchange cancellation settlement isolated from defer() failures.
+         Throwables::drop($Error);
       }
    }
 
@@ -815,8 +943,9 @@ final class Exchange implements Disconnecting, Lease
          try {
             $Observer($this, $this->code);
          }
-         catch (Throwable) {
+         catch (Throwable $Error) {
             // Same containment contract as observers present at transition.
+            Throwables::drop($Error);
          }
 
          return false;
@@ -960,8 +1089,9 @@ final class Exchange implements Disconnecting, Lease
             try {
                $Observer($this, $code);
             }
-            catch (Throwable) {
+            catch (Throwable $Error) {
                // Observability/ownership cleanup cannot break exchange teardown.
+               Throwables::drop($Error);
             }
          }
       }

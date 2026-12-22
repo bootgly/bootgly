@@ -120,15 +120,39 @@ final class Cookies
          return [];
       }
 
-      // ! Indexed `for` over a list (not `foreach` over a conditional 1-element
-      //   array): PHP 8.5/8.6 OPcache tracing JIT miscompiles `FE_FETCH_R` after
-      //   single-line warmup and silently drops subsequent `Cookie` header lines.
-      $cookieLines = is_array($rawCookies)
-         ? (array_is_list($rawCookies) ? $rawCookies : array_values($rawCookies))
-         : [$rawCookies];
+      // ? Single Cookie header line (common case): keep the multi-line loop in
+      //   a separate function (`collect()`) so a trace returning from `scan()`
+      //   guards on caller `func` and can never jump from multi-line back to
+      //   the single-line return site under PHP 8.5/8.6 tracing JIT (`PHP-7 #1`).
+      if (is_array($rawCookies) === false) {
+         $line = trim((string) $rawCookies);
+         if ($line === '') {
+            return [];
+         }
+
+         [$cookie] = self::scan($line, self::MAX_COOKIES, self::MAX_SEGMENTS);
+
+         return $cookie === [] ? [] : [$cookie];
+      }
+
+      // :
+      return self::collect($rawCookies);
+   }
+
+   /**
+    * Parse multiple `Cookie` header lines under the cumulative `MAX_COOKIES`
+    * and `MAX_SEGMENTS` caps.
+    *
+    * @param array<int|string, mixed> $rawCookies
+    *
+    * @return array<int, array<string, string>>
+    */
+   private static function collect (array $rawCookies): array
+   {
+      $cookieLines = array_is_list($rawCookies) ? $rawCookies : array_values($rawCookies);
       $cookies = [];
-      $parsed = 0;
-      $scanned = 0;
+      $remainingCookies = self::MAX_COOKIES;
+      $remainingSegments = self::MAX_SEGMENTS;
       $total = count($cookieLines);
 
       // @@
@@ -138,36 +162,71 @@ final class Cookies
             continue;
          }
 
-         $cookie = [];
-         $offset = 0;
-         $length = strlen($line);
+         [$cookie, $parsed, $scanned] = self::scan(
+            $line,
+            $remainingCookies,
+            $remainingSegments
+         );
+         $remainingCookies -= $parsed;
+         $remainingSegments -= $scanned;
 
-         // @@ Linear scan: skip consecutive delimiters in C via strspn() and
-         //    bound both valid pairs (`MAX_COOKIES`) and empty-key segments
-         //    (`MAX_SEGMENTS`).
-         while ($offset < $length) {
-            $offset += strspn($line, "; \t", $offset);
-            if ($offset >= $length) {
-               break;
-            }
+         if ($cookie !== []) {
+            $cookies[] = $cookie;
+         }
 
-            $end = strpos($line, ';', $offset);
-            if ($end === false) {
-               $segment = trim(substr($line, $offset));
-               $offset = $length;
-            }
-            else {
-               $segment = trim(substr($line, $offset, $end - $offset));
-               $offset = $end + 1;
-            }
+         if ($remainingCookies <= 0 || $remainingSegments <= 0) {
+            break;
+         }
+      }
 
-            if ($segment === '') {
-               continue;
-            }
-            if (++$scanned > self::MAX_SEGMENTS) {
-               break;
-            }
+      // :
+      return $cookies;
+   }
 
+   /**
+    * Scan one trimmed `Cookie` header line into a name=>value bucket under the
+    * runtime `$cookieLimit` / `$segmentLimit` budgets. Breaking explicitly on
+    * `$end === false` (instead of relying on `$offset = $length` to exit
+    * `while ($offset < $length)`) avoids a PHP 8.5/8.6 OPcache tracing-JIT
+    * bug where `$offset` fails to advance past `$length` on the final segment
+    * after single-line warmup (`PHP-7 #1`).
+    *
+    * @return array{0: array<string, string>, 1: int, 2: int}
+    */
+   private static function scan (string $line, int $cookieLimit, int $segmentLimit): array
+   {
+      $cookie = [];
+      $offset = 0;
+      $length = strlen($line);
+      $parsed = 0;
+      $scanned = 0;
+
+      // @@ Linear scan: skip consecutive delimiters in C via strspn() and
+      //    bound both valid pairs (`MAX_COOKIES`) and empty-key segments
+      //    (`MAX_SEGMENTS`).
+      while ($offset < $length) {
+         if ($parsed >= $cookieLimit || $scanned >= $segmentLimit) {
+            break;
+         }
+
+         $offset += strspn($line, "; \t", $offset);
+         if ($offset >= $length) {
+            break;
+         }
+
+         $end = strpos($line, ';', $offset);
+         if ($end === false) {
+            $segment = trim(substr($line, $offset));
+            $last = true;
+         }
+         else {
+            $segment = trim(substr($line, $offset, $end - $offset));
+            $offset = $end + 1;
+            $last = false;
+         }
+
+         if ($segment !== '') {
+            $scanned++;
             $eq = strpos($segment, '=');
             if ($eq === false) {
                $key = $segment;
@@ -178,26 +237,17 @@ final class Cookies
                $value = trim(substr($segment, $eq + 1));
             }
 
-            if ($key === '') {
-               continue;
-            }
-
-            $cookie[$key] = $value;
-            if (++$parsed >= self::MAX_COOKIES) {
-               break;
+            if ($key !== '') {
+               $cookie[$key] = $value;
+               $parsed++;
             }
          }
 
-         if ($cookie !== []) {
-            $cookies[] = $cookie;
-         }
-
-         if ($parsed >= self::MAX_COOKIES || $scanned > self::MAX_SEGMENTS) {
+         if ($last) {
             break;
          }
       }
 
-      // :
-      return $cookies;
+      return [$cookie, $parsed, $scanned];
    }
 }

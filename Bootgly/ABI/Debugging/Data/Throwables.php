@@ -113,6 +113,20 @@ abstract class Throwables implements Debugging
    // * Metadata
    /** @var WeakMap<Throwable,bool> */
    protected static WeakMap $reported;
+   /**
+    * Overflow quarantine for self-recreating destructor throwable chains and
+    * >8-hop re-arming WeakMap entries that outlive bounded drain budgets,
+    * keeping them contained without escaping the error boundary uncaught.
+    *
+    * Note: self-recreating destructors retained here can still throw during
+    * PHP engine shutdown (exit 255), and under `zend.exception_ignore_args=0`
+    * quarantined throwable backtraces may retain argument references until
+    * worker exit.
+    *
+    * @var array<int,mixed>
+    * @phpstan-ignore property.onlyWritten (overflow quarantine intentionally retains un-droppable throwing destructors)
+    */
+   private static array $Quarantine = [];
 
 
    public static function render (Throwable $Throwable, null|int $target = null): string
@@ -314,10 +328,70 @@ abstract class Throwables implements Debugging
          try {
             $Reporter($Throwable, $context);
          }
-         catch (Throwable) {
+         catch (Throwable $ReportError) {
             // ? A broken reporter must never cascade into the error path
+            self::drop($ReportError);
          }
       }
+   }
+
+   /**
+    * Release a reference while containing any throwables raised by its
+    * destructor (or by chained throwing destructors), reporting up to 8
+    * hops when `$context` is non-empty and quarantining overflow chains
+    * that exceed the 64-hop drain budget.
+    *
+    * @param array<string,mixed> $context
+    */
+   public static function drop (mixed &$Slot, array $context = []): void
+   {
+      $Local = $Slot;
+      $Slot = null;
+
+      $depth = 0;
+      while ($Local !== null && $depth < 64) { // @phpstan-ignore smaller.alwaysTrue (incremented on throwing destructor catch)
+         $Target = $Local;
+         $Local = null;
+
+         try {
+            unset($Target);
+         }
+         catch (Throwable $Drop) { // @phpstan-ignore catch.neverThrown (object destructors on unset can throw)
+            // ! Increment AFTER exception unwind: PHP 8.5 tracing JIT can
+            //   leave a pre-try counter in a register without spilling to
+            //   its CV before `unset($Target)` unwinds into this catch.
+            ++$depth;
+            if ($depth <= 8 && $context !== []) { // @phpstan-ignore smallerOrEqual.alwaysTrue (incremented on throwing destructor catch)
+               self::notify($Drop, $context);
+            }
+            $Local = $Drop;
+            unset($Drop);
+         }
+      }
+
+      if ($Local !== null) {
+         try {
+            unset($Local);
+         }
+         catch (Throwable $Overflow) { // @phpstan-ignore catch.neverThrown (bounded drop overflow containment)
+            if ($context !== []) {
+               self::notify($Overflow, $context);
+            }
+            self::$Quarantine[] = $Overflow;
+            unset($Overflow);
+         }
+      }
+   }
+
+   /**
+    * Retain an un-droppable overflow item (e.g. a >8-hop re-arming WeakMap
+    * entry) in the worker quarantine without triggering its destructor.
+    *
+    * @internal
+    */
+   public static function quarantine (mixed $Item): void
+   {
+      self::$Quarantine[] = $Item;
    }
 
    /**

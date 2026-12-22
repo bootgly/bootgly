@@ -73,6 +73,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2\Bodies;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2\Stream;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Frame as RequestFrame;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Header;
 
 
 /**
@@ -434,6 +435,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    private static null|Closure $HPACKTotal = null;
    /** @var null|Closure(object, array{0: string, 1: string, 2: null|array<string, string|string[]>}): void */
    private static null|Closure $Prime = null;
+   /** @var null|Closure(Request, TCP_Packages, string, string, array<string, string|array<int, string>>, string, int): void */
+   private static null|Closure $Adopt = null;
 
 
    public function __construct ()
@@ -2384,7 +2387,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          }
 
          $Request = new Request;
-         $Request->adopt($Package, $method, $target, $fields, '', $stream);
+         /** @var Closure(Request, TCP_Packages, string, string, array<string, string|array<int, string>>, string, int): void $Adopt */
+         $Adopt = self::$Adopt;
+         $Adopt($Request, $Package, $method, $target, $fields, '', $stream);
          if ($URICache !== null) {
             /** @var Closure(object, array{0: string, 1: string, 2: null|array<string, string|string[]>}): void $Prime */
             $Prime = self::$Prime;
@@ -2748,7 +2753,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       }
 
       $Request = new Request;
-      $Request->adopt($Package, $Stream->method, $Stream->target, $fields, $Stream->body, $Stream->id);
+      /** @var Closure(Request, TCP_Packages, string, string, array<string, string|array<int, string>>, string, int): void $Adopt */
+      $Adopt = self::$Adopt;
+      $Adopt($Request, $Package, $Stream->method, $Stream->target, $fields, $Stream->body, $Stream->id);
       // ? A JSON body that could not be decoded within the bodies share of
       //   the worker budget is refused before any handler decodes it — a
       //   stream without a body has nothing to price (`check()` passes an
@@ -5386,6 +5393,61 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
             $Request->_URL = $URICache[0];
             $Request->_query = $URICache[1];
             $Request->_queries = $URICache[2];
+         },
+         null,
+         Request::class
+      );
+      /** @var Closure(object, array<string, string|array<int, string>>): void $InstallHeader */
+      $InstallHeader = Closure::bind(
+         /** @param array<string, string|array<int, string>> $fields */
+         static function (object $Header, array $fields): void {
+            /** @var Header $Header */
+            $Header->fields = $fields;
+            $Header->built = true;
+         },
+         null,
+         Header::class
+      );
+      self::$Adopt = Closure::bind(
+         /** @param array<string, string|array<int, string>> $fields */
+         static function (
+            Request $Request,
+            TCP_Packages $Package,
+            string $method,
+            string $URI,
+            array $fields,
+            string $body,
+            int $stream,
+         ) use ($InstallHeader): void {
+            if (Request::$reboundBound === false) {
+               Request::bind();
+            }
+            $Connection = (Request::$rebound === false && $Package instanceof Connection)
+               ? $Package
+               : $Package->Connection;
+            $IP = $Connection->ip;
+            $Request->address = $IP;
+            $Request->peer = $IP;
+            $Request->port = $Connection->port;
+            $Request->scheme = $Connection->encrypted ? 'https' : 'http';
+            $Request->method = $method;
+            $Request->URI = $URI;
+            $Request->protocol = 'HTTP/2';
+            $Request->stream = $stream;
+            $InstallHeader($Request->Header, $fields);
+            $Body = $Request->Body;
+            if ($body === '') {
+               $Body->length = 0;
+               $Body->downloaded = 0;
+               $Body->position = 0;
+            }
+            else {
+               $length = strlen($body);
+               $Body->raw = $body;
+               $Body->length = $length;
+               $Body->downloaded = $length;
+               $Body->position = 0;
+            }
          },
          null,
          Request::class
