@@ -154,6 +154,7 @@ use function str_replace;
 use function str_starts_with;
 use function stream_get_meta_data;
 use function stream_isatty;
+use function stream_resolve_include_path;
 use function stream_select;
 use function stream_set_blocking;
 use function stream_set_timeout;
@@ -244,14 +245,26 @@ class TestCommand extends Command
     */
    private const int GENERATIONS = 4;
    /**
-    * INI settings the assertions re-exec carries to the child interpreter:
-    * the coverage backends read them at startup, so a `-d` given to the
-    * parent would otherwise be lost (`opcache.enable_cli=0` for the Native
-    * driver, `pcov.enabled=1` for PCOV, `xdebug.mode=coverage`).
+    * INI settings every interpreter the runner starts gets as `-d`: the
+    * assertions re-exec, the `--parallel` workers and the isolated `JIT: false`
+    * children. PHP hands a child none of its parent's `-d`, so any setting
+    * that is not named here falls back to php.ini in all of them:
+    *
+    * - `auto_prepend_file` runs before the framework boots, where a run
+    *   redirects its storage: without it, a suite writes to the real storage
+    *   directory. Such a file sets the variable `BOOTGLY_STORAGE_DIR` when it is
+    *   unset; the constant would beat the variable each parallel worker is given,
+    *   and put all of them in one directory;
+    * - the engine and the coverage backends read `memory_limit`, `opcache.*`,
+    *   `pcov.*` and `xdebug.mode` at startup (`opcache.enable_cli=0` for the
+    *   Native driver, `pcov.enabled=1` for PCOV, `xdebug.mode=coverage`);
+    * - `zend.exception_ignore_args` decides whether a trace holds arguments —
+    *   what a spec that looks for a secret in one reads.
     *
     * @var array<int,string>
     */
    private const array SETTINGS = [
+      'auto_prepend_file',
       'memory_limit',
       'opcache.enable',
       'opcache.enable_cli',
@@ -261,6 +274,7 @@ class TestCommand extends Command
       'pcov.enabled',
       'pcov.exclude',
       'xdebug.mode',
+      'zend.exception_ignore_args',
    ];
 
    // * Config
@@ -329,6 +343,12 @@ class TestCommand extends Command
    public private(set) bool $worker = false;
    /** True when this process runs as an isolated `JIT: false` child subprocess */
    public private(set) bool $isolated = false;
+   /**
+    * Interpreter options every runner this one starts gets — composed once, by `forward()`.
+    *
+    * @var list<string>
+    */
+   private array $settings = [];
    /** Active scope flag (`bootgly`, `console`, `web`) forwarded to isolated children */
    private null|string $scopeFlag = null;
    /** Active working directory forwarded to isolated children */
@@ -395,6 +415,10 @@ class TestCommand extends Command
          );
       }
 
+      // ! Read before any suite can change a setting or the working directory:
+      //   every runner started from here on must begin the way this one did
+      $settings = $this->forward();
+
       // ? Under `zend.assertions=-1` (production INI — the PHP 8.5 CLI package
       //   default) every native assert() is compiled out at parse time and can
       //   NEVER be re-enabled at runtime: thousands of `yield assert(...)`
@@ -408,25 +432,6 @@ class TestCommand extends Command
          /** @var array<int,string> $argv */
          $argv = (array) ($_SERVER['argv'] ?? []);
          $command = $argv === [] ? [BOOTGLY_ROOT_DIR . 'bootgly', 'test'] : $argv;
-
-         // ! The re-exec'd interpreter only gets the `-d` flags passed here:
-         //   carry the coverage settings a `php -d … bootgly test --coverage…`
-         //   line exists to set, or the child measures with the INI defaults
-         $settings = ['-d', 'zend.assertions=1', '-d', 'bootgly.assertions=1'];
-         foreach (self::SETTINGS as $setting) {
-            $value = ini_get($setting);
-            if ($value === false) {
-               continue;
-            }
-            // ! PHP's ini_get() returns "" for boolean Off/false/no — normalize
-            //   opcache.* directives to '0' so `-d opcache.enable_cli=Off` and
-            //   `-d opcache.jit=Off` survive re-exec instead of falling back to php.ini
-            $forwarded = ($value === '' && str_starts_with($setting, 'opcache.'))
-               ? '0'
-               : $value;
-            $settings[] = '-d';
-            $settings[] = "{$setting}={$forwarded}";
-         }
 
          // @ Replace this process when the platform allows it...
          if (function_exists('pcntl_exec')) {
@@ -1826,6 +1831,50 @@ class TestCommand extends Command
    }
 
    /**
+    * Compose the interpreter options of every runner this one starts:
+    * assertions on, then each of `SETTINGS` as this process has it.
+    *
+    * @return list<string>
+    */
+   private function forward (): array
+   {
+      // ?: Composed already
+      if ($this->settings !== []) {
+         return $this->settings;
+      }
+
+      // ! `bootgly.assertions` marks a runner that must not re-execute itself
+      $settings = ['-d', 'zend.assertions=1', '-d', 'bootgly.assertions=1'];
+
+      // @@
+      foreach (self::SETTINGS as $setting) {
+         $value = ini_get($setting);
+         // ? No extension that defines it is loaded
+         if ($value === false) {
+            continue;
+         }
+
+         // ! `Off`, `false` and `no` read back as '': opcache.* gets the 0 they mean
+         if ($value === '' && str_starts_with($setting, 'opcache.')) {
+            $value = '0';
+         }
+         // ! PHP found a relative file from the caller's directory and
+         //   include_path, and a runner may start with neither: hand it the
+         //   resolved path. An empty value goes as it is: it turns off the
+         //   file php.ini names.
+         else if ($value !== '' && $setting === 'auto_prepend_file') {
+            $value = stream_resolve_include_path($value) ?: $value;
+         }
+
+         $settings[] = '-d';
+         $settings[] = "{$setting}={$value}";
+      }
+
+      // :
+      return $this->settings = $settings;
+   }
+
+   /**
     * Execute the persistent parallel worker command loop over its control channel.
     */
    private function work (
@@ -2677,26 +2726,9 @@ class TestCommand extends Command
             $entry = $canonicalEntry;
          }
 
-         // ! Build child PHP command: carry every startup setting with opcache.jit=0
-         $command = [PHP_BINARY, '-d', 'zend.assertions=1', '-d', 'bootgly.assertions=1'];
-         foreach (self::SETTINGS as $setting) {
-            if ($setting === 'opcache.jit') {
-               $command[] = '-d';
-               $command[] = 'opcache.jit=0';
-               continue;
-            }
-            $value = ini_get($setting);
-            if ($value === false) {
-               continue;
-            }
-            $forwarded = ($value === '' && str_starts_with($setting, 'opcache.'))
-               ? '0'
-               : $value;
-            $command[] = '-d';
-            $command[] = "{$setting}={$forwarded}";
-         }
-         $command[] = $entry;
-         $command[] = 'test';
+         // ! Build child PHP command: every forwarded setting, then opcache.jit=0
+         //   — PHP keeps the last `-d` given for a setting
+         $command = [PHP_BINARY, ...$this->forward(), '-d', 'opcache.jit=0', $entry, 'test'];
 
          $registered = $suite !== null && $suite > 0 && $this->Suites !== null;
          if ($registered && $this->scopeFlag !== null) {
@@ -3308,20 +3340,7 @@ class TestCommand extends Command
          $entry = $canonicalEntry;
       }
 
-      $command = [PHP_BINARY, '-d', 'zend.assertions=1', '-d', 'bootgly.assertions=1'];
-      foreach (self::SETTINGS as $setting) {
-         $value = ini_get($setting);
-         if ($value === false) {
-            continue;
-         }
-         $forwarded = ($value === '' && str_starts_with($setting, 'opcache.'))
-            ? '0'
-            : $value;
-         $command[] = '-d';
-         $command[] = "{$setting}={$forwarded}";
-      }
-      $command[] = $entry;
-      $command[] = 'test';
+      $command = [PHP_BINARY, ...$this->forward(), $entry, 'test'];
 
       foreach (['bootgly', 'console', 'web'] as $flag) {
          if (isset($options[$flag])) {

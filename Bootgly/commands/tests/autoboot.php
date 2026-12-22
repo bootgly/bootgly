@@ -110,5 +110,7 @@ return new Suite(
       '13.2-project-queue-and-startup-units',
       // # 1.5.0: end-to-end two-project kit isolation across all 9 acceptance criteria
       '14.1-multi-project-isolation-e2e',
+      // # test: the runners a run starts keep the prepend file and the trace arguments it was given
+      '12.3-test-command-settings',
    ]
 );
