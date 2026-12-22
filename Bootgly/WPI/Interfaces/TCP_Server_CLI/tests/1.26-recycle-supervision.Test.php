@@ -40,12 +40,17 @@ use Bootgly\ACI\Tests\Suite\Test;
  *   the master's go has reached it: before, it would hold its recycle.
  * - A worker that served and then exits 75 from a handler, without announcing
  *   a recycle, is a crash.
+ *
+ * Nothing here is a matter of time: each refork ends with a save of the
+ * process state, which takes as long as the disk does, so every step waits for
+ * what the server did and gives up only on a server that stands still.
  */
 return new Test(
    description: 'Recycling: an unannounced exit 75 is a crash, a recycle on any path is a recycle, and a recycle ends the crash streak',
    skip: function_exists('posix_kill') === false
       || function_exists('posix_setsid') === false
-      || function_exists('proc_open') === false,
+      || function_exists('proc_open') === false
+      || is_dir('/proc/self') === false,
    test: new Assertions(Case: function (): Generator {
       $Script = <<<'PHP'
 $Session = posix_setsid();
@@ -66,22 +71,33 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 
 // # Each boot records itself; while the counter is positive it exits 75
 $counter = (string) getenv('SUPERVISION_COUNTER');
-$boots = (string) getenv('SUPERVISION_BOOTS');
-Emitter::$Instance->listen(Worker::Boot, static function () use ($counter, $boots): void {
+$notes = (string) getenv('SUPERVISION_NOTES');
+Emitter::$Instance->listen(Worker::Boot, static function () use ($counter, $notes): void {
    clearstatcache();
    $left = is_file($counter) ? (int) file_get_contents($counter) : 0;
    $PID = getmypid();
+   $Note = static function (string $word) use ($notes, $PID): void {
+      $time = hrtime(true);
+      file_put_contents($notes, "{$PID}:{$word}:{$time}\n", FILE_APPEND);
+   };
    if ($left > 0) {
       file_put_contents($counter, (string) ($left - 1));
-      file_put_contents($boots, "{$PID}:died\n", FILE_APPEND);
+      $Note('died');
       exit(75);
    }
    // ! Recorded from the event loop: the worker has told the master it
    //   booted, so a kill from now on is a worker that served — between
    //   `Boot` and the loop it would be a boot that failed
-   TCP_Server_CLI::$Event->defer(hrtime(true), static function () use ($boots, $PID): void {
-      file_put_contents($boots, "{$PID}:ok\n", FILE_APPEND);
+   TCP_Server_CLI::$Event->defer(hrtime(true), static function () use ($Note): void {
+      $Note('ok');
    });
+   // # Free to recycle: at once, or once the master's go reached it
+   $Watch = static function () use (&$Watch, $Note): void {
+      TCP_Server_CLI::$gated
+         ? TCP_Server_CLI::$Event->defer(hrtime(true) + 20_000_000, $Watch)
+         : $Note('free');
+   };
+   TCP_Server_CLI::$Event->defer(hrtime(true), $Watch);
 });
 
 $Server = new HTTP_Server_CLI(Modes::Foreground);
@@ -111,15 +127,16 @@ PHP;
          fclose($Reservation);
       }
       $counter = BOOTGLY_STORAGE_DIR . "recycle-supervision-{$port}.counter";
-      $boots = BOOTGLY_STORAGE_DIR . "recycle-supervision-{$port}.boots";
+      $notes = BOOTGLY_STORAGE_DIR . "recycle-supervision-{$port}.notes";
       @unlink($counter);
-      @unlink($boots);
+      @unlink($notes);
 
       $Environment = (array) getenv();
       $Environment['SUPERVISION_AUTOBOOT'] = BOOTGLY_ROOT_DIR . 'autoboot.php';
       $Environment['SUPERVISION_PORT'] = (string) $port;
       $Environment['SUPERVISION_COUNTER'] = $counter;
-      $Environment['SUPERVISION_BOOTS'] = $boots;
+      $Environment['SUPERVISION_NOTES'] = $notes;
+      $since = (int) hrtime(true);
       $Process = proc_open(
          [PHP_BINARY, '-d', 'opcache.jit=0', '-r', $Script],
          [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
@@ -135,36 +152,65 @@ PHP;
          $output .= (string) stream_get_contents($Pipes[1]) . (string) stream_get_contents($Pipes[2]);
       };
       /**
-       * The boots recorded so far.
+       * What the workers recorded so far.
        *
-       * @return array<int,array{int,string}> [PID, 'ok'|'died'] per boot, in order.
+       * @return array<int,array{int,string,int}> [PID, 'ok'|'died'|'free', hrtime], in order.
        */
-      $Boots = static function () use ($boots): array {
-         clearstatcache();
+      $Notes = static function () use ($notes): array {
          $Records = [];
-         foreach (explode("\n", trim((string) @file_get_contents($boots))) as $line) {
-            if ($line === '') {
-               continue;
-            }
-            [$PID, $outcome] = explode(':', $line, 2);
-            $Records[] = [(int) $PID, $outcome];
+         foreach (@file($notes, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $line) {
+            [$PID, $word, $time] = explode(':', $line, 3);
+            $Records[] = [(int) $PID, $word, (int) $time];
          }
 
          return $Records;
       };
-      /** Wait until $count boots are recorded; the last one or null. */
-      $Await = static function (int $count, float $seconds) use ($Boots, $Read): null|array {
-         $deadline = hrtime(true) + (int) ($seconds * 1_000_000_000);
+      /** The boots among them: `ok` or `died`, in order. */
+      $Boots = static fn (): array => array_values(array_filter(
+         $Notes(),
+         static fn (array $Record): bool => $Record[1] !== 'free'
+      ));
+      /**
+       * Wait until $Condition holds: false once the server stood still for 6 s
+       * — no boot, not a line logged. A slow host stretches every step, so the
+       * deadline restarts with each; 60 s bound a loop that leads nowhere.
+       */
+      $Until = static function (callable $Condition) use ($Notes, $Read, &$output): bool {
+         $limit = hrtime(true) + 60_000_000_000;
+         $reached = -1;
+         $deadline = 0;
          do {
             $Read();
-            $Records = $Boots();
-            if (count($Records) >= $count) {
-               return $Records[$count - 1];
+            if ($Condition()) {
+               return true;
+            }
+            $progress = count($Notes()) + strlen($output);
+            if ($progress !== $reached) {
+               $reached = $progress;
+               $deadline = min($limit, hrtime(true) + 6_000_000_000);
             }
             usleep(20_000);
          } while (hrtime(true) < $deadline);
 
-         return null;
+         return $Condition();
+      };
+      /** Wait until $count boots are recorded; the last one or null. */
+      $Await = static function (int $count) use ($Boots, $Until): null|array {
+         $Until(static fn (): bool => count($Boots()) >= $count);
+
+         return $Boots()[$count - 1] ?? null;
+      };
+      /** The state letter of $PID: `T` stopped, `Z` exited and not reaped yet. */
+      $Look = static function (int $PID): string {
+         $stat = (string) @file_get_contents("/proc/{$PID}/stat");
+
+         return substr($stat, (int) strrpos($stat, ')') + 2, 1);
+      };
+      /** The PIDs still draining a recycle, as the persisted state lists them; null when unreadable. */
+      $Retirees = static function () use ($port): null|array {
+         $JSON = (string) @file_get_contents(BOOTGLY_STORAGE_DIR . "pids/HTTP_Server_CLI.{$port}.json");
+
+         return json_decode($JSON, true)['retirees'] ?? null;
       };
       /** One request on a fresh connection; the answering worker PID or 0. */
       $Ask = static function (string $path = '/') use ($port, $Read): int {
@@ -187,9 +233,10 @@ PHP;
       $racer = null;
       $exited = 0;
       $Records = [];
+      $Noted = [];
       try {
          // @ The first worker serves
-         $first = $Await(1, 8.0);
+         $first = $Await(1);
          $Observed['the first worker booted'] = $first !== null && $first[1] === 'ok';
 
          // @ Four boots in a row exit 75: crashes, the last two backed off
@@ -197,14 +244,14 @@ PHP;
          if ($first !== null) {
             posix_kill($first[0], SIGKILL);
          }
-         $fifth = $Await(6, 8.0);
+         $fifth = $Await(6);
          $Observed['four boot exits, then a worker serves'] = $fifth !== null
             && $fifth[1] === 'ok'
             && array_column(array_slice($Boots(), 1, 4), 1) === ['died', 'died', 'died', 'died'];
 
          // @ The worker that served recycles: its replacement boots and serves
          $served = $Ask();
-         $replacement = $Await(7, 4.0);
+         $replacement = $Await(7);
          $Observed['the served worker answers and recycles'] = $fifth !== null && $served === $fifth[0]
             && $replacement !== null && $replacement[1] === 'ok';
 
@@ -212,7 +259,7 @@ PHP;
          //   restarted — the replacement recycles first
          file_put_contents($counter, '2');
          $again = $Ask();
-         $recovered = $Await(10, 4.0);
+         $recovered = $Await(10);
          $Observed['after a recycle, two boot exits and a worker serves'] = $replacement !== null
             && $again === $replacement[0]
             && $recovered !== null
@@ -222,27 +269,30 @@ PHP;
 
          // @ The master stopped while a worker serves, recycles and exits:
          //   once it continues, it reaps that exit before reading the beacon
-         $racer = $Await(11, 4.0);
+         $racer = $Await(11);
          // ! The racer was forked while its slot's previous worker drained: it
-         //   may recycle once that one is gone and the go has reached it —
-         //   read once a second — or it would hold its recycle through the stop
-         $previous = $recovered[0] ?? 0;
-         $deadline = hrtime(true) + 4_000_000_000;
-         while ($previous > 0 && posix_kill($previous, 0) && hrtime(true) < $deadline) {
-            usleep(20_000);
-         }
-         usleep(1_200_000);
+         //   may recycle once the go has reached it, or it would hold its
+         //   recycle through the stop. The turn that gave the go saves a state
+         //   without that worker, then reads the beacons: a master stopped
+         //   before that save would read the racer's when it continues
+         $free = $racer !== null && $Until(static fn (): bool => $Retirees() === [] && array_filter(
+            $Notes(),
+            static fn (array $Record): bool => $Record[0] === $racer[0] && $Record[1] === 'free'
+         ) !== []);
          $raced = 0;
+         $ended = false;
          if ($racer !== null && $master > 0) {
             posix_kill($master, SIGSTOP);
+            $Until(static fn (): bool => $Look($master) === 'T');
             $raced = $Ask();
-            // ! Its exit lands while the master is stopped
-            usleep(300_000);
+            // ! Its exit lands while the master is stopped: nobody reaps it
+            $ended = $Until(static fn (): bool => $Look($racer[0]) === 'Z');
             posix_kill($master, SIGCONT);
          }
-         $after = $Await(12, 4.0);
-         $Observed['a recycle reaped before its beacon was read'] = $racer !== null
+         $after = $Await(12);
+         $Observed['a recycle reaped before its beacon was read'] = $free
             && $raced === $racer[0]
+            && $ended
             && $after !== null
             && $after[1] === 'ok';
 
@@ -252,7 +302,7 @@ PHP;
             $Ask('/exit');
             $exited = $after[0];
          }
-         $last = $Await(13, 4.0);
+         $last = $Await(13);
          $Observed['after an exit 75 from a handler, a worker serves'] = $last !== null
             && $last[1] === 'ok'
             && $Ask() === $last[0];
@@ -265,6 +315,7 @@ PHP;
          }
          // ! Before the file goes with the cleanup
          $Records = $Boots();
+         $Noted = $Notes();
       }
       finally {
          // ! The whole session group; never PID 0/-1 (this runner's group).
@@ -284,7 +335,7 @@ PHP;
          }
          $clean = $master > 0 && posix_kill(-$master, 0) === false;
          @unlink($counter);
-         @unlink($boots);
+         @unlink($notes);
          foreach ((array) @scandir(BOOTGLY_STORAGE_DIR . 'pids') as $file) {
             if (str_starts_with((string) $file, "HTTP_Server_CLI.{$port}.")) {
                @unlink(BOOTGLY_STORAGE_DIR . "pids/{$file}");
@@ -292,8 +343,8 @@ PHP;
          }
       }
 
-      // ! Per worker PID, from the boots file: whichever path a recycle took,
-      //   the verdict on each worker is the same
+      // ! Per worker PID, from the recorded boots: whichever path a recycle
+      //   took, the verdict on each worker is the same
       $Logged = static function (int $PID, string $line) use ($output): bool {
          return str_contains($output, "(PID: {$PID}) {$line}");
       };
@@ -336,10 +387,16 @@ PHP;
          && $Logged($exited, 'recycl') === false;
       $Observed['group clean'] = $clean;
 
-      // ! Evidence for a failure: the boots and the master's verdict lines
+      // ! Evidence for a failure: what the workers recorded, and when — in ms
+      //   since the launch — and the master's verdict lines
       preg_match_all('/Worker #\d+ \(PID: \d+\) [^.]+/', $output, $Verdicts);
       $evidence = json_encode([
-         'boots' => array_map(static fn (array $Record): string => "{$Record[0]}:{$Record[1]}", $Records),
+         'notes' => array_map(static function (array $Record) use ($since): string {
+            [$PID, $word, $time] = $Record;
+            $time = intdiv($time - $since, 1_000_000);
+
+            return "{$PID}:{$word}@{$time}";
+         }, $Noted),
          'verdicts' => $Verdicts[0],
       ]);
 

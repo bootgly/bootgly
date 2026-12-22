@@ -826,7 +826,6 @@ return new Test(
          file_put_contents($inner, "#!/bin/bash\ncd '$base'\n"
             . "env AI_AGENT=1 BOOTGLY_ROOT_LEG=1 BOOTGLY_ROOT_LEG_STORAGE='$storage' " . PHP_BINARY
             // ! Assertions on up front: the runner would otherwise re-exec itself
-            //   with its own `-d` flags only, dropping the prepend
             . " -d zend.assertions=1 -d bootgly.assertions=1 -d opcache.jit=0 -d auto_prepend_file='$prepend' '" . BOOTGLY_ROOT_DIR . "bootgly' test $suite $case\n"
             . "s=\$?\nrm -rf '$storage'\nexit \$s\n");
          chmod($inner, 0o700);

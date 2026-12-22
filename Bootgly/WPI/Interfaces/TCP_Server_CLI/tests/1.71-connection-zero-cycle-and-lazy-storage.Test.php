@@ -98,7 +98,7 @@ return new Test(
       $gcWasEnabled = gc_enabled();
 
       $Sockets = [];
-      /** @var array<int, Connection> $TrackedConnections */
+      /** @var array<int, Connection|UDPConnection> $TrackedConnections */
       $TrackedConnections = [];
 
       $openPair = static function () use (&$Sockets): array {
@@ -471,6 +471,10 @@ return new Test(
          }
          $Sockets[] = $UdpSock;
          $UdpConn = new UDPConnection($UdpSock, '127.0.0.1:51799');
+         // ! Closed with the others: with the UDP stats on (an earlier case
+         //   leaves them so) its idle timer arms this process's SIGALRM, which
+         //   nothing handles here — the runner would die a second later
+         $TrackedConnections[] = $UdpConn;
          $udpLazy = $CallbacksProp->isInitialized($UdpConn) === false;
          $UdpConn->input = 'udp-payload-2a';
          $udpAlias = $UdpConn->callbacks[0] === 'udp-payload-2a';

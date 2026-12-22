@@ -21,6 +21,12 @@ use Bootgly\ACI\Tests\Suite\Test;
  * soon as the boot succeeds. A worker that died after it entered its event
  * loop — however young, a crash-on-request stream included — is reforked at
  * once, so a request that kills workers never backs a slot off.
+ *
+ * The schedule is read from the master's own turns. A turn that reforks ends
+ * with a save of the process state, which takes as long as the disk does, and
+ * the next death is seen only after it: the time between two boots measures
+ * that save too. So "at once" is the very turn that saw the death, and a delay
+ * is the first turn past it — which a slow host can only make come later.
  */
 return new Test(
    description: 'TCP-24: a slot that keeps dying at boot is reforked after a capped backoff, and recovers on its own',
@@ -43,8 +49,31 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Events;
 
 final class BackoffProbe extends TCP_Server_CLI
 {
+   // * Metadata
+   // # The empty slot: when each turn that found it so began (ns), and when
+   //   the first of them had queued its refork
+   private array $turns = [];
+   private int $queued = 0;
+
    public static function boot (mixed $Environment): void
    {
+   }
+
+   protected function heed (): void
+   {
+      $began = (int) hrtime(true);
+
+      parent::heed();
+
+      // ? The slot has its worker
+      if ($this->Process->Children->PIDs !== []) {
+         return;
+      }
+
+      if ($this->turns === []) {
+         $this->queued = (int) hrtime(true);
+      }
+      $this->turns[] = $began;
    }
 
    public function instance ()
@@ -63,7 +92,23 @@ final class BackoffProbe extends TCP_Server_CLI
 
    protected function describe (): array
    {
-      file_put_contents((string) getenv('TCP_BACKOFF_LOG') . '.saves', hrtime(true) . "\n", FILE_APPEND);
+      $log = (string) getenv('TCP_BACKOFF_LOG');
+      $now = (int) hrtime(true);
+      file_put_contents("{$log}.saves", "{$now}\n", FILE_APPEND);
+
+      // @ One line per refork, in ms: the turns since the death was seen, how
+      //   long the slot waited, and the age of the last turn that passed it by
+      if ($this->turns !== [] && $this->Process->Children->PIDs !== []) {
+         $seen = $this->turns[0];
+         $passed = $this->turns[count($this->turns) - 2] ?? $seen;
+         $line = json_encode([
+            'turns' => array_map(static fn (int $began): int => intdiv($began - $seen, 1_000_000), $this->turns),
+            'waited' => intdiv($now - $seen, 1_000_000),
+            'passed' => intdiv($passed - $this->queued, 1_000_000),
+         ]);
+         $this->turns = [];
+         file_put_contents("{$log}.reforks", "{$line}\n", FILE_APPEND);
+      }
 
       return parent::describe();
    }
@@ -93,7 +138,7 @@ PHP;
          fclose($Reservation);
       }
       $log = BOOTGLY_STORAGE_DIR . "tcp-revive-backoff-{$port}";
-      foreach (['boots', 'saves', 'arm'] as $suffix) {
+      foreach (['boots', 'saves', 'reforks', 'arm'] as $suffix) {
          @unlink("{$log}.{$suffix}");
       }
       /** hrtime stamps written to "{$log}.{$suffix}" at or after $since. */
@@ -102,6 +147,19 @@ PHP;
 
          return count(array_filter($Lines, static fn (string $line): bool => (int) $line >= $since && (int) $line <= $until));
       };
+      /** What the master recorded of each refork, in order. */
+      $Reforks = static fn (): array => array_map(
+         static fn (string $line): array => (array) json_decode($line, true),
+         @file("{$log}.reforks", FILE_IGNORE_NEW_LINES) ?: []
+      );
+      /**
+       * Whether a refork waited $delay ms and not one turn more — the last turn
+       * that passed the slot by came before that — or, due at once, was made by
+       * the turn that saw the death.
+       */
+      $Due = static fn (array $Refork, int $delay): bool => $delay === 0
+         ? count($Refork['turns'] ?? []) === 1
+         : ($Refork['waited'] ?? 0) >= $delay && ($Refork['passed'] ?? $delay) < $delay;
 
       $Environment = (array) getenv();
       $Environment['TCP_BACKOFF_AUTOBOOT'] = BOOTGLY_ROOT_DIR . 'autoboot.php';
@@ -149,18 +207,48 @@ PHP;
             fclose($Client);
          }
       };
-      $Idle = static function (float $seconds) use ($Drain): void {
+      /** Whether $Condition holds within $seconds, draining meanwhile. */
+      $Until = static function (callable $Condition, float $seconds) use ($Drain): bool {
          $deadline = hrtime(true) + (int) ($seconds * 1e9);
-         while (hrtime(true) < $deadline) {
+         do {
             $Drain();
+            if ($Condition()) {
+               return true;
+            }
             usleep(20_000);
-         }
+         } while (hrtime(true) < $deadline);
+
+         // ! Once more past the deadline: a pause of this runner is not the server's
+         $Drain();
+
+         return $Condition();
+      };
+      /**
+       * The worker that serves in place of $previous and what the master
+       * recorded of its refork — written once the worker is forked, so it may
+       * answer first: that record is due when there are as many as boots.
+       *
+       * @return array{int,array<string,mixed>} [0, []] when none does within 15 s.
+       */
+      $Replace = static function (int $previous, int $since) use ($Count, $Reforks, $Serving, $Until): array {
+         $PID = 0;
+         $served = $Until(static function () use (&$PID, $previous, $Serving): bool {
+            $PID = $Serving(0.2);
+
+            return $PID > 0 && $PID !== $previous;
+         }, 15.0);
+         $boots = $Count('boots', $since);
+
+         return $served && $Until(static fn (): bool => count($Reforks()) >= $boots, 15.0)
+            ? [$PID, $Reforks()[$boots - 1] ?? []]
+            : [0, []];
       };
       $Alive = static fn (): bool => is_resource($Process) && proc_get_status($Process)['running'];
 
       $Observed = [];
+      $evidence = '';
       try {
-         $original = $Serving(6.0);
+         $original = $Serving(10.0);
          $Observed['initial worker serves'] = $original > 0;
 
          // @ Every boot fails from now on: lose the serving worker
@@ -169,59 +257,61 @@ PHP;
          if ($original > 0) {
             posix_kill($original, SIGKILL);
          }
-         $Idle(3.0);
-         $window = (int) hrtime(true);
-         $boots = $Count('boots', $armed, $window);
-         $saves = $Count('saves', $armed, $window);
-         $Observed['still reforked (>= 3 boots in 3 s)'] = $boots >= 3;
-         $Observed['bounded (<= 6 boots in 3 s)'] = $boots <= 6;
-         $Observed['state saves bounded (<= 6 in 3 s)'] = $saves <= 6;
+         // # Its refork and the four after it, awaited: a slow host delays them.
+         //   The spin is counted over the first 3 s
+         $Observed['still reforked (a fifth boot)'] = $Until(static fn (): bool => count($Reforks()) >= 5, 30.0);
+         $window = $armed + 3_000_000_000;
+         $Until(static fn (): bool => hrtime(true) >= $window, 3.0);
+         $Observed['bounded (<= 6 boots in 3 s)'] = $Count('boots', $armed, $window) <= 6;
+         $Observed['state saves bounded (<= 6 in 3 s)'] = $Count('saves', $armed, $window) <= 6;
          $Observed['crash loop logged'] = str_contains($output, 'times in a row');
          // @ The schedule itself: two immediate retries, then 0.5 s, then 1 s
-         $Times = array_values(array_map('intval', array_filter(
-            @file("{$log}.boots", FILE_IGNORE_NEW_LINES) ?: [],
-            static fn (string $line): bool => (int) $line >= $armed && (int) $line <= $window
-         )));
-         $Gap = static fn (int $from, int $to): int => isSet($Times[$to], $Times[$from])
-            ? intdiv($Times[$to] - $Times[$from], 1_000_000)
-            : -1;
-         // ! Each retry under the first backoff step: a loaded runner boots a
-         //   worker in well over 100 ms, so the three boots are not timed together
-         $Observed['two immediate retries (each under 450 ms)'] = $Gap(0, 1) >= 0 && $Gap(0, 1) < 450
-            && $Gap(1, 2) >= 0 && $Gap(1, 2) < 450;
-         $Observed['then 0.5 s (450-900 ms)'] = $Gap(2, 3) >= 450 && $Gap(2, 3) < 900;
-         $Observed['then doubled to 1 s (950-1600 ms)'] = $Gap(3, 4) >= 950 && $Gap(3, 4) < 1_600;
+         [, $First, $Second, $Third, $Fourth] = $Reforks() + array_fill(0, 5, []);
+         $Observed['two immediate retries (in the turn that saw the death)'] = $Due($First, 0) && $Due($Second, 0);
+         $Observed['then 0.5 s'] = $Due($Third, 500);
+         $Observed['then doubled to 1 s'] = $Due($Fourth, 1_000);
+         // ! The shortest wait between two of those turns: a slow host makes
+         //   some longer, a master that sleeps too long makes them all
+         $Waits = [];
+         foreach ([$Third, $Fourth] as $Refork) {
+            $Turns = $Refork['turns'] ?? [];
+            foreach (array_slice($Turns, 1) as $index => $turn) {
+               $Waits[] = $turn - $Turns[$index];
+            }
+         }
+         $Observed['a turn every 0.5 s meanwhile (under 900 ms)'] = $Waits !== [] && min($Waits) < 900;
          $Observed['master alive while backing off'] = $Alive();
 
          // @ The boot succeeds again: the slot serves on its next refork
          @unlink("{$log}.arm");
-         $recovered = $Serving(6.5);
-         $Observed['slot serves again once its boot succeeds'] = $recovered > 0 && $recovered !== $original;
+         [$recovered] = $Replace($original, $armed);
+         $Observed['slot serves again once its boot succeeds'] = $recovered > 0;
 
          // @ A worker that served is reforked at once: its death resets the streak
          if ($recovered > 0) {
             posix_kill($recovered, SIGKILL);
          }
-         $replaced = $Serving(1.5);
-         $Observed['served worker reforked at once'] = $replaced > 0 && $replaced !== $recovered;
+         [$serving, $Refork] = $Replace($recovered, $armed);
+         $Observed['served worker reforked at once'] = $serving > 0 && $Due($Refork, 0);
 
          // @ A worker killed by a request had served: however young, it is
          //   reforked at once — a crash-on-request stream never backs a slot off
          $logged = substr_count($output, 'times in a row');
-         $slowest = 0.0;
-         $serving = $replaced;
+         $immediate = 0;
          for ($kill = 0; $kill < 5 && $serving > 0; $kill++) {
             $Crash();
-            $started = hrtime(true);
-            do {
-               $next = $Serving(0.2);
-            } while (($next === 0 || $next === $serving) && hrtime(true) - $started < 3_000_000_000);
-            $slowest = max($slowest, (hrtime(true) - $started) / 1e9);
-            $serving = $next !== $serving ? $next : 0;
+            [$serving, $Refork] = $Replace($serving, $armed);
+            $immediate += (int) $Due($Refork, 0);
          }
-         $Observed['served workers killed 5 times in a row reforked at once'] = $serving > 0 && $slowest < 1.0;
+         $Observed['served workers killed 5 times in a row reforked at once'] = $serving > 0 && $immediate === 5;
          $Observed['no backoff for served workers'] = substr_count($output, 'times in a row') === $logged;
          $Observed['master alive'] = $Alive();
+         $evidence = json_encode([
+            'reforks' => $Reforks(),
+            'boots in 3 s' => $Count('boots', $armed, $window),
+            'saves in 3 s' => $Count('saves', $armed, $window),
+            'output' => substr($output, -400),
+         ], JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES);
       }
       finally {
          // ! The whole session group; never PID 0/-1 (this runner's group).
@@ -239,7 +329,7 @@ PHP;
             usleep(10_000);
          }
          $Observed['group clean'] = $master > 0 && posix_kill(-$master, 0) === false;
-         foreach (['boots', 'saves', 'arm'] as $suffix) {
+         foreach (['boots', 'saves', 'reforks', 'arm'] as $suffix) {
             @unlink("{$log}.{$suffix}");
          }
          foreach ((array) @scandir(BOOTGLY_STORAGE_DIR . 'pids') as $file) {
@@ -249,16 +339,20 @@ PHP;
          }
       }
 
-      yield new Assertion(description: 'a boot crash loop is backed off, logged, and recovers on its own')
+      yield new Assertion(
+         description: 'a boot crash loop is backed off, logged, and recovers on its own',
+         fallback: "Failed — {$evidence}"
+      )
          ->expect($Observed, Op::Identical, [
             'initial worker serves' => true,
-            'still reforked (>= 3 boots in 3 s)' => true,
+            'still reforked (a fifth boot)' => true,
             'bounded (<= 6 boots in 3 s)' => true,
             'state saves bounded (<= 6 in 3 s)' => true,
             'crash loop logged' => true,
-            'two immediate retries (each under 450 ms)' => true,
-            'then 0.5 s (450-900 ms)' => true,
-            'then doubled to 1 s (950-1600 ms)' => true,
+            'two immediate retries (in the turn that saw the death)' => true,
+            'then 0.5 s' => true,
+            'then doubled to 1 s' => true,
+            'a turn every 0.5 s meanwhile (under 900 ms)' => true,
             'master alive while backing off' => true,
             'slot serves again once its boot succeeds' => true,
             'served worker reforked at once' => true,

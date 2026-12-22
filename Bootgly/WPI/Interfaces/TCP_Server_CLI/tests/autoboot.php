@@ -130,5 +130,7 @@ return new Suite(
       '1.71-connection-zero-cycle-and-lazy-storage',
       // # 1.5.5 (Phase 2B): Connection 768 B Zend MM bin (<= 43 backed slots), lazy cold Transfer split (25 properties), bitfields, WeakMap storage & PATCH BC
       '1.72-connection-cold-state-transfer-split',
+      // # 1.6.0: the workers reforked in one supervision turn are saved once, after the last of them
+      '1.73-revive-burst-save',
    ]
 );

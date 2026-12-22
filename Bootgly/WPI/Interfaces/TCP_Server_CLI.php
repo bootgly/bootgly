@@ -2486,6 +2486,7 @@ class TCP_Server_CLI implements Servers
       }
 
       $now = (int) hrtime(true);
+      $reforked = false;
 
       // @@ Refork every slot whose time has come
       foreach ($this->casualties as $deadIndex => $due) {
@@ -2521,7 +2522,7 @@ class TCP_Server_CLI implements Servers
             }
             $this->casualties[$deadIndex] = $now + 1_000_000_000;
 
-            return;
+            break;
          }
 
          // # Child process (new worker)
@@ -2582,9 +2583,14 @@ class TCP_Server_CLI implements Servers
          }
          $this->refusals = 0;
          $this->Process->Children->push($newPID, $deadIndex);
+         $reforked = true;
 
          $this->Logger->log(notice: "Worker #{$deadIndex} recovered (new PID: {$newPID})@.;");
+      }
 
+      // @ One save for the whole pass: a save waits for the disk, and one per
+      //   slot would keep every next slot empty behind it
+      if ($reforked) {
          $this->publish();
       }
    }

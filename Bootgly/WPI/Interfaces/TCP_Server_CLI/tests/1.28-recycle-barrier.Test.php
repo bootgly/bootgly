@@ -33,6 +33,11 @@ use Bootgly\ACI\Tests\Suite\Test;
  *
  * Either way the barrier crosses, the worker is listed as recycled, and its
  * slot is reforked once startup completes: a new worker answers.
+ *
+ * Which of the two the master meets first is decided by what each side did,
+ * never by how fast it did it: the barrier opens once a turn is over, lasts
+ * until the recycled worker is gone, and the drained connection is held until
+ * the master says it read the announcement.
  */
 return new Test(
    description: 'Recycling: a worker that recycles inside the startup barrier is not lost, and its slot is reforked after it',
@@ -59,7 +64,8 @@ final class BarrierProbe extends TCP_Server_CLI
    {
    }
 
-   // # A startup barrier like the HTTP Auto-TLS one, of a fixed length
+   // # A startup barrier like the HTTP Auto-TLS one, that lasts until the
+   //   worker that recycled is gone — 15 s at most
    protected function ready (): bool
    {
       $report = (string) getenv('BARRIER_REPORT');
@@ -69,10 +75,10 @@ final class BarrierProbe extends TCP_Server_CLI
          file_put_contents($temporary, $payload);
          rename($temporary, $target);
       };
-      $writeAtomic("{$report}.open", (string) json_encode($Workers));
 
-      $until = hrtime(true) + 4_000_000_000;
+      $until = hrtime(true) + 15_000_000_000;
       $turn = (int) getenv('BARRIER_TURN');
+      $opened = false;
       while (hrtime(true) < $until) {
          pcntl_signal_dispatch();
          $this->heed();
@@ -82,12 +88,18 @@ final class BarrierProbe extends TCP_Server_CLI
 
             return false;
          }
+         // ? Recycled and reaped, a retiree included
+         if ($this->recycled !== [] && $this->Process->Children->retirees === []) {
+            break;
+         }
+         // ! Opened once a turn is over: the next beacon read comes after the
+         //   sleep below, however long the master is held here
+         if ($opened === false) {
+            $writeAtomic("{$report}.open", (string) json_encode($Workers));
+            $opened = true;
+         }
          usleep($turn);
       }
-      // @ One final reap/heed pass after the last sleep: if SIGCHLD woke
-      //   usleep() right at or past $until, the loop exits before heeding.
-      pcntl_signal_dispatch();
-      $this->heed();
       $writeAtomic($report, 'crossed:' . json_encode($this->recycled));
 
       return true;
@@ -108,11 +120,12 @@ PHP;
 
       /**
        * Boot one server with a barrier of `$turn` microsecond turns; connect
-       * once inside the barrier and hold that connection `$hold` seconds.
+       * once inside the barrier and, with `$hold`, keep that connection open
+       * until the master read the worker's announcement.
        *
-       * @return array{0:array<string,mixed>,1:string,2:bool,3:int}
+       * @return array{0:array<string,mixed>,1:string,2:bool,3:int,4:string}
        */
-      $Run = static function (int $turn, float $hold) use ($Script): array {
+      $Run = static function (int $turn, bool $hold) use ($Script): array {
          // @ Reserve a free loopback port.
          $Reservation = stream_socket_server('tcp://127.0.0.1:0', $code, $message);
          $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
@@ -159,11 +172,18 @@ PHP;
 
             return null;
          };
+         /** Wait until the server says $text, 10 s at most. */
+         $Hear = static function (string $text) use ($Read): void {
+            $deadline = hrtime(true) + 10_000_000_000;
+            while (str_contains($Read(), $text) === false && hrtime(true) < $deadline) {
+               usleep(20_000);
+            }
+         };
          /** One exchange on a connection; the answering worker PID, or 0. */
          $Ask = static function ($Client): int {
             @fwrite($Client, 'x');
             $answer = '';
-            $deadline = hrtime(true) + 3_000_000_000;
+            $deadline = hrtime(true) + 10_000_000_000;
             while (hrtime(true) < $deadline) {
                $chunk = @fread($Client, 64);
                if ($chunk !== false && $chunk !== '') {
@@ -179,8 +199,9 @@ PHP;
          $Observed = [];
          $old = 0;
          $clean = false;
+         $verdict = null;
          try {
-            $opened = $Await("{$report}.open", 8.0);
+            $opened = $Await("{$report}.open", 10.0);
             // # Inside the barrier: the first connection recycles the worker
             $old = 0;
             $Client = $opened !== null
@@ -189,16 +210,14 @@ PHP;
             if ($Client !== false) {
                stream_set_blocking($Client, false);
                $old = $Ask($Client);
-               usleep((int) ($hold * 1_000_000));
+               // # Still drained when the master reads the announcement
+               $hold && $Hear("(PID: {$old}) recycling, forking its replacement");
                fclose($Client);
             }
-            $verdict = $Await($report, 8.0);
+            $verdict = $Await($report, 20.0);
 
             // # After the barrier: the slot is reforked and answers
-            $deadline = hrtime(true) + 4_000_000_000;
-            while (str_contains($Read(), 'recovered (new PID') === false && hrtime(true) < $deadline) {
-               usleep(20_000);
-            }
+            $Hear('recovered (new PID');
             $fresh = 0;
             $New = @stream_socket_client("tcp://127.0.0.1:{$port}", $code, $message, 2.0);
             if ($New !== false) {
@@ -248,11 +267,18 @@ PHP;
             }
          }
 
-         return [$Observed, $output, $clean, $old];
+         // ! What a failure says: the barrier's own verdict first
+         $evidence = json_encode([
+            'verdict' => $verdict,
+            'worker' => $old,
+            'output' => substr($output, -600),
+         ], JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES);
+
+         return [$Observed, $output, $clean, $old, "Failed — {$evidence}"];
       };
 
       // @ Reaped first: one long barrier turn, cut short by the worker's exit
-      [$Observed, $output, $clean, $old] = $Run(3_000_000, 0.0);
+      [$Observed, $output, $clean, $old, $evidence] = $Run(3_000_000, false);
       $Observed['logged as a recycle reaped before its beacon was read'] = $old > 0
          && str_contains($output, "(PID: {$old}) recycled, reforking");
       $Observed['never a death before startup completed'] = str_contains($output, 'died before startup completed') === false
@@ -260,7 +286,10 @@ PHP;
          && str_contains($output, 'Uncaught') === false;
       $Observed['group clean'] = $clean;
 
-      yield new Assertion(description: 'a recycle reaped inside the barrier, before its beacon was read, is no lost worker')
+      yield new Assertion(
+         description: 'a recycle reaped inside the barrier, before its beacon was read, is no lost worker',
+         fallback: $evidence
+      )
          ->expect($Observed, Op::Identical, [
             'the barrier opened' => true,
             'a worker answered inside it' => true,
@@ -274,7 +303,7 @@ PHP;
          ->assert();
 
       // @ Read first: short barrier turns while the worker still drains
-      [$Observed, $output, $clean, $old] = $Run(100_000, 1.2);
+      [$Observed, $output, $clean, $old, $evidence] = $Run(100_000, true);
       $Observed['the announcement relieved the worker inside the barrier'] = $old > 0
          && str_contains($output, "(PID: {$old}) recycling, forking its replacement")
          && str_contains($output, "(PID: {$old}) recycled.");
@@ -283,7 +312,10 @@ PHP;
          && str_contains($output, 'Uncaught') === false;
       $Observed['group clean'] = $clean;
 
-      yield new Assertion(description: 'a recycle announced inside the barrier relieves its worker — a retiree, not a lost worker')
+      yield new Assertion(
+         description: 'a recycle announced inside the barrier relieves its worker — a retiree, not a lost worker',
+         fallback: $evidence
+      )
          ->expect($Observed, Op::Identical, [
             'the barrier opened' => true,
             'a worker answered inside it' => true,

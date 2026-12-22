@@ -20,6 +20,11 @@ use Bootgly\ACI\Tests\Suite\Test;
  * are reforked and stop/resume signals are honoured without a keystroke — on
  * libedit and on GNU readline — Ctrl-D stops, TAB completes, and a
  * non-terminal stdin is read as plain lines instead of being spun on.
+ *
+ * A turn that reforks ends with a save of the process state, which takes as
+ * long as the disk does, and the master answers nothing meanwhile. So each
+ * step below waits for what the master did, and "at once" is timed from the
+ * end of that turn. The signals leg makes every such save take 0.6 s.
  */
 return new Test(
    description: 'TCP-29, TCP-30: the Interactive prompt never spins on a non-terminal stdin, executes piped lines and survives TAB',
@@ -61,6 +66,17 @@ final class ConsoleProbe extends TCP_Server_CLI
       }
 
       return parent::instance();
+   }
+
+   protected function publish (): void
+   {
+      // # A slow disk: like a flush, no signal cuts it short
+      $until = hrtime(true) + (int) getenv('CONSOLE_FLUSH') * 1_000;
+      while (($left = intdiv($until - hrtime(true), 1_000)) > 0) {
+         usleep($left);
+      }
+
+      parent::publish();
    }
 }
 
@@ -170,10 +186,58 @@ PHP;
             usleep(1_000);
          } while (hrtime(true) < $deadline);
 
-         return false;
+         // ! Once more past the deadline: a pause of this runner is not the server's
+         $Drain($Pipes, $output);
+
+         return $Condition();
+      };
+      /** Whether the output after its first $mark bytes says $text within $seconds. */
+      $Says = static function (string $text, int $mark, float $seconds, array $Pipes, string &$output) use ($Until): bool {
+         return $Until(static function () use (&$output, $mark, $text): bool {
+            return str_contains(substr($output, $mark), $text);
+         }, $seconds, $Pipes, $output);
       };
       /** Whether the master process still runs. */
       $Running = static fn ($Process): bool => is_resource($Process) && proc_get_status($Process)['running'];
+      /**
+       * Whether a master told to stop at $mark bytes of output ends by itself:
+       * its workers leave on their own SIGTERM, well under the 5 s after which
+       * it kills them, then it exits 0 — once it cleaned its state, which takes
+       * as long as the disk does.
+       */
+      $Stops = static function ($Process, int $mark, array $Pipes, string &$output) use ($Running, $Says, $Until): bool {
+         return $Says('Stopping', $mark, 10.0, $Pipes, $output)
+            && $Says('worker(s) stopped!', $mark, 3.0, $Pipes, $output)
+            && $Until(static fn (): bool => $Running($Process) === false, 10.0, $Pipes, $output)
+            && proc_get_status($Process)['exitcode'] === 0;
+      };
+      /** Whether the persisted state names a worker not in $Before: the turn that reforked it is over. */
+      $Saved = static function (int $port, array $Before): bool {
+         $JSON = (string) @file_get_contents(BOOTGLY_STORAGE_DIR . "pids/ConsoleProbe.{$port}.json");
+
+         return array_diff((array) (json_decode($JSON, true)['workers'] ?? []), $Before) !== [];
+      };
+      /** The modes of the master's terminal, as `stty -a` lists them. */
+      $Modes = static function (int $master): string {
+         $terminal = (string) @readlink("/proc/{$master}/fd/0");
+         $device = escapeshellarg($terminal);
+
+         return $terminal === '' ? '' : (string) shell_exec("stty -F {$device} -a 2>/dev/null");
+      };
+      /** Evidence for a failure: where the master is held, its workers, and the end of its output. */
+      $Look = static function (int $master, string $output) use ($Children): string {
+         [$Live, $Zombies] = $Children($master);
+         $stat = (string) @file_get_contents("/proc/{$master}/stat");
+         $evidence = json_encode([
+            'state' => substr($stat, (int) strrpos($stat, ')') + 2, 1),
+            'held in' => (string) @file_get_contents("/proc/{$master}/wchan"),
+            'live' => $Live,
+            'zombies' => $Zombies,
+            'output' => substr($output, -400),
+         ], JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES);
+
+         return "Failed — {$evidence}";
+      };
       /** Tear the session group down and remove this run's state inodes. */
       $Finish = static function ($Process, array $Pipes, int $master, int $port): bool {
          if ($master > 0) {
@@ -214,11 +278,15 @@ PHP;
 
             return count($Live) === 4 && $Zombies === [] && array_diff($Live, $Before) !== [];
          }, 1.5, $Pipes, $output);
+         $evidence = $Look($master, $output);
       }
       finally {
          $Observed['group clean'] = $Finish($Process, $Pipes, $master, $port);
       }
-      yield new Assertion(description: 'with stdin at EOF (/dev/null) the master stays idle and keeps reforking')
+      yield new Assertion(
+         description: 'with stdin at EOF (/dev/null) the master stays idle and keeps reforking',
+         fallback: $evidence
+      )
          ->expect($Observed, Op::Identical, [
             'idle at EOF' => true,
             'a death is reforked at EOF' => true,
@@ -231,14 +299,17 @@ PHP;
       [$Process, $Pipes, $master, $port, $output] = $Start('pipe');
       try {
          fwrite($Pipes[0], "status\nstop\n");
-         $Observed['piped stop exits 0'] = $Until(static fn (): bool => $Running($Process) === false, 4.0, $Pipes, $output)
-            && proc_get_status($Process)['exitcode'] === 0;
+         $Observed['piped stop exits 0'] = $Stops($Process, 0, $Pipes, $output);
          $Observed['piped status printed'] = str_contains($output, 'Worker #01');
+         $evidence = $Look($master, $output);
       }
       finally {
          $Observed['group clean'] = $Finish($Process, $Pipes, $master, $port);
       }
-      yield new Assertion(description: 'piped status and stop are executed as lines')
+      yield new Assertion(
+         description: 'piped status and stop are executed as lines',
+         fallback: $evidence
+      )
          ->expect($Observed, Op::Identical, [
             'piped stop exits 0' => true,
             'piped status printed' => true,
@@ -262,66 +333,79 @@ PHP;
 
       // @ Terminal: worker deaths and stop/resume signals need no keystroke
       $Observed = [];
-      [$Process, $Pipes, $master, $port, $output] = $Start('pty');
+      [$Process, $Pipes, $master, $port, $output] = $Start('pty', ['CONSOLE_FLUSH' => '600000']);
       try {
-         // # Every worker killed 2 ms apart
+         // ! Everything below happens under the armed prompt
+         $Observed['the prompt is armed'] = $Says('>_: ', 0, 10.0, $Pipes, $output);
+
+         // # Every worker killed 2 ms apart: the later deaths land inside the
+         //   save that ends the first one's turn, and are reforked right after
          [$Before] = $Children($master);
          foreach ($Before as $PID) {
             posix_kill($PID, SIGKILL);
             usleep(2_000);
          }
-         $Observed['a burst of deaths is reforked'] = $Until(static function () use ($Children, $master, $Before): bool {
-            [$Live, $Zombies] = $Children($master);
+         $Observed['a burst of deaths is reforked'] = $Until(static fn (): bool => $Saved($port, $Before), 10.0, $Pipes, $output)
+            && $Until(static function () use ($Children, $master, $Before): bool {
+               [$Live, $Zombies] = $Children($master);
 
-            return count($Live) === 4 && $Zombies === [] && array_intersect($Live, $Before) === [];
-         }, 1.5, $Pipes, $output);
+               return count($Live) === 4 && $Zombies === [] && array_intersect($Live, $Before) === [];
+            }, 0.4, $Pipes, $output);
 
          // # A worker reforked under the armed prompt exits through PHP: the
          //   operator's terminal stays in the prompt's raw mode
          [$Revived] = $Children($master);
          $Revived !== [] && posix_kill($Revived[0], SIGTERM);
-         $Until(static fn (): bool => false, 0.5, $Pipes, $output);
-         $tty = (string) @readlink("/proc/{$master}/fd/0");
-         $Observed['a revived worker exiting keeps the terminal raw'] = $tty !== ''
-            && str_contains((string) shell_exec('stty -F ' . escapeshellarg($tty) . ' -a 2>/dev/null'), '-icanon');
+         $Observed['a revived worker exiting keeps the terminal raw'] = $Until(static function () use ($Children, $master, $Revived): bool {
+            [$Live, $Zombies] = $Children($master);
 
-         // # A resume after a typed pause
+            return $Revived !== [] && in_array($Revived[0], [...$Live, ...$Zombies], true) === false;
+         }, 10.0, $Pipes, $output) && str_contains($Modes($master), '-icanon');
+
+         // # A resume after a typed pause: the pause is over once the prompt
+         //   is back after it
+         $mark = strlen($output);
          fwrite($Pipes[0], "pause\n");
-         $Until(static fn (): bool => false, 1.0, $Pipes, $output);
+         $paused = $Until(static function () use (&$output, $mark): bool {
+            return preg_match('/Pausing.*>_: /s', substr($output, $mark)) === 1;
+         }, 10.0, $Pipes, $output);
          $mark = strlen($output);
          posix_kill($master, SIGCONT);
-         $Observed['SIGCONT resumes'] = $Until(static function () use (&$output, $mark): bool {
-            return str_contains(substr($output, $mark), 'Resuming');
-         }, 1.5, $Pipes, $output);
+         $Observed['SIGCONT resumes'] = $paused && $Says('Resuming', $mark, 1.5, $Pipes, $output);
 
-         // # A stop that lands while the master reforks
+         // # A stop that lands while the master reforks: inside the save that
+         //   ends that turn, so it is due once the state names the replacement
          [$Before] = $Children($master);
          $Before !== [] && posix_kill($Before[0], SIGKILL);
          $replaced = $Until(static function () use ($Children, $master, $Before): bool {
             [$Live] = $Children($master);
 
             return array_diff($Live, $Before) !== [];
-         }, 1.5, $Pipes, $output);
-         // ! The master answers the stop at once; its exit then waits for
-         //   terminate() to collect the workers — the replacement may still be
-         //   booting, which a loaded host stretches past any tight bound
+         }, 10.0, $Pipes, $output);
          $mark = strlen($output);
          posix_kill($master, SIGTERM);
-         $Observed['a stop during a refork is honoured at once'] = $replaced
-            && $Until(static function () use (&$output, $mark): bool {
-               return str_contains(substr($output, $mark), 'Stopping');
-            }, 0.4, $Pipes, $output)
-            && $Until(static fn (): bool => $Running($Process) === false, 3.0, $Pipes, $output);
+         $Until(static function () use ($Saved, $port, $Before, &$output, $mark): bool {
+            return $Saved($port, $Before) || str_contains(substr($output, $mark), 'Stopping');
+         }, 10.0, $Pipes, $output);
+         $Observed['a stop during a refork is answered at once'] = $replaced
+            && $Says('Stopping', $mark, 0.4, $Pipes, $output);
+         $Observed['a stop during a refork ends the master by itself'] = $Stops($Process, $mark, $Pipes, $output);
+         $evidence = $Look($master, $output);
       }
       finally {
          $Observed['group clean'] = $Finish($Process, $Pipes, $master, $port);
       }
-      yield new Assertion(description: 'on a terminal, deaths are reforked and stop/resume signals are honoured without a keystroke')
+      yield new Assertion(
+         description: 'on a terminal, deaths are reforked and stop/resume signals are honoured without a keystroke',
+         fallback: $evidence
+      )
          ->expect($Observed, Op::Identical, [
+            'the prompt is armed' => true,
             'a burst of deaths is reforked' => true,
             'a revived worker exiting keeps the terminal raw' => true,
             'SIGCONT resumes' => true,
-            'a stop during a refork is honoured at once' => true,
+            'a stop during a refork is answered at once' => true,
+            'a stop during a refork ends the master by itself' => true,
             'group clean' => true,
          ])
          ->assert();
@@ -331,10 +415,8 @@ PHP;
       [$Process, $Pipes, $master, $port, $output] = $Start('pty');
       try {
          // ! Keys typed before the prompt is armed meet the kernel's own
-         //   line discipline: wait for the prompt
-         $Until(static function () use (&$output): bool {
-            return str_contains($output, '>_: ');
-         }, 5.0, $Pipes, $output);
+         //   line discipline, which eats them: wait for the prompt
+         $Observed['the prompt is armed'] = $Says('>_: ', 0, 10.0, $Pipes, $output);
          fwrite($Pipes[0], "\tsta\t");
          $Until(static fn (): bool => false, 0.5, $Pipes, $output);
          $Observed['TAB keeps the master'] = $Running($Process);
@@ -347,15 +429,24 @@ PHP;
          $Observed['TAB after a unique completion keeps the master'] = $Running($Process);
          // # TAB still completes: `hel` becomes `help`, run by Enter
          fwrite($Pipes[0], "\x15hel\t\n");
-         $Observed['TAB completes a command'] = $Until(static function () use (&$output): bool {
-            return str_contains($output, 'Stop the Server and all workers');
-         }, 2.0, $Pipes, $output);
+         $help = 'Stop the Server and all workers';
+         $Observed['TAB completes a command'] = $Says($help, 0, 2.0, $Pipes, $output);
+         $Observed['the prompt is back after it'] = $Says('>_: ', (int) strpos($output, $help), 10.0, $Pipes, $output);
 
-         // # Ctrl-V makes libedit read the next key inside the call: a worker
-         //   death then is reforked — never taken for a Ctrl-D
+         // # Ctrl-V makes libedit read the next key inside the call, with the
+         //   terminal's own signal keys off meanwhile: a worker death then is
+         //   reforked — never taken for a Ctrl-D. GNU readline never blocks in
+         //   callback mode, and nothing tells when it took the key
+         $libedit = readline_info('library_version') === 'EditLine wrapper';
          [$Before] = $Children($master);
+         $mark = strlen($output);
          fwrite($Pipes[0], "\x16");
-         $Until(static fn (): bool => false, 0.5, $Pipes, $output);
+         $Observed['Ctrl-V is taken'] = $libedit
+            ? $Until(static fn (): bool => str_contains($Modes($master), '-isig'), 10.0, $Pipes, $output)
+            : $Until(static fn (): bool => false, 0.5, $Pipes, $output) === false;
+         // ! The prompt still takes a read cut in its first 50 ms for a Ctrl-D,
+         //   and stops the server: the death comes later than that
+         usleep(100_000);
          // ! Never PID 0: that is this runner's own process group
          $Before !== [] && posix_kill($Before[0], SIGKILL);
          $Observed['a death after Ctrl-V is reforked, the master kept'] = $Until(static function () use ($Children, $master, $Before): bool {
@@ -363,28 +454,38 @@ PHP;
 
             return count($Live) === 4 && $Zombies === [] && array_diff($Live, $Before) !== [];
          }, 2.0, $Pipes, $output) && $Running($Process);
-         // ! The prompt is re-armed on the next turn: keys typed before that
-         //   meet the kernel's line discipline
-         $Until(static fn (): bool => false, 1.0, $Pipes, $output);
+         // ! On libedit the death ended the Ctrl-V and disarmed the prompt, which
+         //   is back once the turn that reforks is over; elsewhere it stayed
+         $Observed['the prompt is back after the refork'] = $libedit
+            ? $Says('>_: ', $mark, 10.0, $Pipes, $output)
+            : $Until(static fn (): bool => $Saved($port, $Before), 10.0, $Pipes, $output);
 
          // # Clear the line (Ctrl-U), then Ctrl-D on the empty line. GNU
          //   readline never blocks in callback mode, so its quoted-insert
          //   outlives the death and takes the first Ctrl-U literally: the
          //   second one clears the line there (a no-op on libedit)
+         $mark = strlen($output);
          fwrite($Pipes[0], "\x15\x15\x04");
-         $Observed['Ctrl-D stops with exit 0'] = $Until(static fn (): bool => $Running($Process) === false, 2.0, $Pipes, $output)
-            && proc_get_status($Process)['exitcode'] === 0;
+         $Observed['Ctrl-D stops with exit 0'] = $Stops($Process, $mark, $Pipes, $output);
          $Observed['Ctrl-D stopped the workers'] = str_contains($output, 'worker(s) stopped!');
+         $evidence = $Look($master, $output);
       }
       finally {
          $Observed['group clean'] = $Finish($Process, $Pipes, $master, $port);
       }
-      yield new Assertion(description: 'on a terminal, TAB keeps the master and Ctrl-D stops it cleanly')
+      yield new Assertion(
+         description: 'on a terminal, TAB keeps the master and Ctrl-D stops it cleanly',
+         fallback: $evidence
+      )
          ->expect($Observed, Op::Identical, [
+            'the prompt is armed' => true,
             'TAB keeps the master' => true,
             'TAB after a unique completion keeps the master' => true,
             'TAB completes a command' => true,
+            'the prompt is back after it' => true,
+            'Ctrl-V is taken' => true,
             'a death after Ctrl-V is reforked, the master kept' => true,
+            'the prompt is back after the refork' => true,
             'Ctrl-D stops with exit 0' => true,
             'Ctrl-D stopped the workers' => true,
             'group clean' => true,
@@ -398,31 +499,37 @@ PHP;
       $arm = BOOTGLY_STORAGE_DIR . 'console-arm-' . getmypid() . '-' . hrtime(true);
       [$Process, $Pipes, $master, $port, $output] = $Start('pty', ['CONSOLE_ARM' => $arm]);
       try {
+         $Observed['the prompt is armed'] = $Says('>_: ', 0, 10.0, $Pipes, $output);
          // ! Every initial boot past its arm check first: a boot still before
          //   it would fail too and put a second slot in the crash loop
-         $Until(static fn (): bool => count(@file("{$arm}.ready") ?: []) >= 4, 5.0, $Pipes, $output);
+         $Ready = static fn (): int => count(@file("{$arm}.ready") ?: []);
+         $Until(static fn (): bool => $Ready() >= 4, 5.0, $Pipes, $output);
          [$Before] = $Children($master);
          touch($arm);
          $since = (int) hrtime(true);
          $spent = $CPU($master);
          // ! Never PID 0: that is this runner's own process group
          $Before !== [] && posix_kill($Before[0], SIGKILL);
-         $Until(static fn (): bool => false, 3.0, $Pipes, $output);
-         $Boots = array_filter(
+         /** The boots recorded since the slot lost its worker, up to $until. */
+         $Boots = static fn (int $until): int => count(array_filter(
             @file("{$arm}.boots", FILE_IGNORE_NEW_LINES) ?: [],
-            static fn (string $line): bool => (int) $line >= $since
-         );
-         $Observed['backed off without a keystroke (4 to 7 boots in 3 s)'] = count($Boots) >= 4 && count($Boots) <= 7;
+            static fn (string $line): bool => (int) $line >= $since && (int) $line <= $until
+         ));
+         // # The fourth boot is the first one backed off: awaited, for a slow
+         //   host delays it. The spin is counted over the first 3 s
+         $fourth = $Until(static fn (): bool => $Boots(PHP_INT_MAX) >= 4, 10.0, $Pipes, $output);
+         $Until(static fn (): bool => hrtime(true) >= $since + 3_000_000_000, 3.0, $Pipes, $output);
+         $Observed['backed off without a keystroke (a fourth boot, 7 at most in 3 s)'] = $fourth
+            && $Boots($since + 3_000_000_000) <= 7;
          $Observed['idle while backing off'] = $CPU($master) - $spent < 0.3;
          @unlink($arm);
-         $Full = static function () use ($Children, $master): bool {
+         // # A boot past the arm check, beside the three that never died
+         $Observed['the slot serves again without a keystroke'] = $Until(static function () use ($Children, $master, $Ready): bool {
             [$Live, $Zombies] = $Children($master);
 
-            return count($Live) === 4 && $Zombies === [];
-         };
-         $Observed['the slot serves again without a keystroke'] = $Until($Full, 6.0, $Pipes, $output)
-            && $Until(static fn (): bool => false, 0.3, $Pipes, $output) === false
-            && $Full();
+            return $Ready() >= 5 && count($Live) === 4 && $Zombies === [];
+         }, 10.0, $Pipes, $output);
+         $evidence = $Look($master, $output);
       }
       finally {
          $Observed['group clean'] = $Finish($Process, $Pipes, $master, $port);
@@ -430,9 +537,13 @@ PHP;
          @unlink("{$arm}.boots");
          @unlink("{$arm}.ready");
       }
-      yield new Assertion(description: 'on a terminal, a slot whose boots keep failing is backed off without a spin or a keystroke')
+      yield new Assertion(
+         description: 'on a terminal, a slot whose boots keep failing is backed off without a spin or a keystroke',
+         fallback: $evidence
+      )
          ->expect($Observed, Op::Identical, [
-            'backed off without a keystroke (4 to 7 boots in 3 s)' => true,
+            'the prompt is armed' => true,
+            'backed off without a keystroke (a fourth boot, 7 at most in 3 s)' => true,
             'idle while backing off' => true,
             'the slot serves again without a keystroke' => true,
             'group clean' => true,
@@ -477,6 +588,7 @@ PHP;
       [$Process, $Pipes, $master, $port, $output] = $Start('pty', ['LD_PRELOAD' => $GNU]);
       try {
          $Observed['GNU readline mapped'] = str_contains((string) @file_get_contents("/proc/{$master}/maps"), 'libreadline.so');
+         $Observed['the prompt is armed'] = $Says('>_: ', 0, 10.0, $Pipes, $output);
          [$Before] = $Children($master);
          $Before !== [] && posix_kill($Before[0], SIGKILL);
          $Observed['a death is reforked'] = $Until(static function () use ($Children, $master, $Before): bool {
@@ -484,16 +596,21 @@ PHP;
 
             return count($Live) === 4 && $Zombies === [] && array_diff($Live, $Before) !== [];
          }, 1.5, $Pipes, $output);
+         $mark = strlen($output);
          posix_kill($master, SIGINT);
-         $Observed['SIGINT stops'] = $Until(static fn (): bool => $Running($Process) === false, 1.5, $Pipes, $output)
-            && proc_get_status($Process)['exitcode'] === 0;
+         $Observed['SIGINT stops'] = $Stops($Process, $mark, $Pipes, $output);
+         $evidence = $Look($master, $output);
       }
       finally {
          $Observed['group clean'] = $Finish($Process, $Pipes, $master, $port);
       }
-      yield new Assertion(description: 'on GNU readline, a death is reforked and SIGINT stops without a keystroke')
+      yield new Assertion(
+         description: 'on GNU readline, a death is reforked and SIGINT stops without a keystroke',
+         fallback: $evidence
+      )
          ->expect($Observed, Op::Identical, [
             'GNU readline mapped' => true,
+            'the prompt is armed' => true,
             'a death is reforked' => true,
             'SIGINT stops' => true,
             'group clean' => true,
