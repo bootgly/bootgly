@@ -123,11 +123,13 @@ abstract class Exposition
       $Access = Server::$Access;
       $Census = Server::$Census;
       $Observability = Observability::$Instance;
+      // ! A hook read passed straight to a call crashes PHP 8.5's tracing JIT
+      $token = $Request->token;
       if (
          $Access === null
          || $Census === null
          || $Observability === null
-         || $Access->authorize($Request->peer, $Request->token, $forwarded) === false
+         || $Access->authorize($Request->peer, $token, $forwarded) === false
       ) {
          // :
          return $Response->code(404)->send('');

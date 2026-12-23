@@ -98,5 +98,7 @@ return new Suite(
       '1.66-jwt_remote_cache_outage',
       // # 1.5.0: default JWT\Vault isolates directory, prefix, secret and records per project
       '1.67-jwt_vault_project_isolation',
+      // # 1.5.6: logins of unknown e-mails do not kill the process under the tracing JIT of PHP 8.5
+      '1.68-users_unknown_login_jit',
    ]
 );

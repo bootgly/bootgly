@@ -1074,8 +1074,12 @@ class Encoder_ extends Encoders
       //   per-request reset (nothing leaks forward); the guards keep the
       //   cost at one static read when no catalogs are registered
       if (Language::$roots !== []) {
-         Language::$locale = isSet($Request->headers['accept-language'])
-            ? Language::negotiate($Request->languages, $Request->exclusions)
+         // ! A hook read passed straight to a call crashes PHP 8.5's tracing JIT
+         $languages = isSet($Request->headers['accept-language'])
+            ? $Request->languages
+            : null;
+         Language::$locale = $languages !== null
+            ? Language::negotiate($languages, $Request->exclusions)
             : Language::$source;
       }
 

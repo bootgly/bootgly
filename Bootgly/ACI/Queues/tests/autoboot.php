@@ -62,5 +62,7 @@ return new Suite(
       '1.17-project-isolation',
       '3.7-worker-fail-loud',
       '4.6-redis-lua-and-ext-errors',
+      // # 1.5.6: one process enqueues without end under the tracing JIT of PHP 8.5
+      '1.18-file-enqueue-jit',
    ]
 );
