@@ -11,7 +11,8 @@
 - **MUST** — Inherit exact model and effort on every new session or subsession (subagent, workflow,
   worker) unless the user asks otherwise or a tool defines a specialized default: pass `inherit`
   when supported; otherwise pass the current session's exact model+effort ID (and verify), or ask
-  via the question tool if unresolvable.
+  via the question tool if unresolvable. A session is one conversation with its own context (a
+  thread, in some harnesses); a subagent belongs to the session that started it.
 - **SHOULD** — Search before inventing, in order: CLI scaffolders; shipped examples in `projects/`;
   docs (Markdown at `<page>/overview.md`, e.g. https://docs.bootgly.com/guide/database-migrations/overview.md,
   https://docs.bootgly.com/llms.txt, or MCP https://docs.bootgly.com/mcp); pinned source under
@@ -66,11 +67,11 @@
   with `#[Secret]` on that property; a parameter carrying one (resolver closures too) takes
   `#[SensitiveParameter]`; show or log a credential-bearing URL only through `URI::redact()`.
 - **RECOMMEND** — Adversarially review significant/sensitive changes before committing: ask via the
-  question tool for mode (multi-agent workflow for broad/sensitive diffs, or single reviewer),
-  scope, model and effort per round; validate findings and loop until zero non-test
-  `critical`/`high` (test-only ones get fixed without a new round). Every 5 rounds, if
-  `critical`/`high` stalls in one file/mechanism, pause and ask via the question tool: clean
-  refactor, surgical fix, or (if a host/PHP limit) workaround + upstream draft.
+  question tool for mode (multi-agent workflow for broad/sensitive diffs, or single reviewer) and
+  scope per round, model and effort once per session (default `inherit`); validate findings and loop
+  until zero non-test `critical`/`high` (test-only ones get fixed without a new round). Every 5
+  rounds, if `critical`/`high` stalls in one file/mechanism, pause and ask: clean refactor, surgical
+  fix, or (if a host/PHP limit) workaround + upstream draft.
 - **SHOULD** — Commit only when asked; an approval covers that commit only; never push unless asked.
 - **RECOMMEND** — Follow the project's commit convention; with none, use Conventional Commits
   (`feat(cart): add item quantities`). Never add a `Co-Authored-By` trailer to commit messages.
