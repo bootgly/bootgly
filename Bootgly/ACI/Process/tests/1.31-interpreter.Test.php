@@ -137,18 +137,27 @@ return new Test(
          ])
          ->assert();
 
-      // @ Confined, with the framework's error handler: a warning there is an exception
+      // @ Confined, where a warning nobody silenced is an exception, as in the
+      //   framework. The class alone: a boot looks for its storage, which is out
+      //   of reach when a worker of `--parallel` runs this
+      $Confined = <<<'PHP'
+         set_error_handler(static function (int $level, string $message): bool {
+            if ((error_reporting() & $level) !== 0) {
+               throw new ErrorException($message);
+            }
+
+            return true;
+         });
+         require $_SERVER['argv'][1];
+         echo json_encode(Bootgly\ACI\Process\Interpreter::inspect());
+         PHP;
+      $directory = dirname(__DIR__);
       $Pipes = [];
       $Process = proc_open(
-         [
-            PHP_BINARY,
-            '-d', 'open_basedir=' . BOOTGLY_ROOT_BASE,
-            '-r', 'require $_SERVER["argv"][1]; echo json_encode(\Bootgly\ACI\Process\Interpreter::inspect());',
-            BOOTGLY_ROOT_DIR . 'autoboot.php',
-         ],
+         [PHP_BINARY, '-d', "open_basedir={$directory}", '-r', $Confined, "{$directory}/Interpreter.php"],
          [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']],
          $Pipes,
-         BOOTGLY_ROOT_BASE
+         $directory
       );
       $output = trim((string) stream_get_contents($Pipes[1]));
       fclose($Pipes[1]);
