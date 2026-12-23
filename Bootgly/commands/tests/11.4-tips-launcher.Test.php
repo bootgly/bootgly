@@ -14,11 +14,15 @@ use function file_put_contents;
 use function getcwd;
 use function getenv;
 use function is_resource;
+use function json_encode;
+use function preg_match;
 use function proc_close;
 use function proc_open;
 use function putenv;
 use function rmdir;
 use function str_contains;
+use function str_replace;
+use function str_starts_with;
 use function stream_get_contents;
 use function unlink;
 
@@ -115,6 +119,61 @@ PHP;
             description: "without process spawning the PATH walk still finds the wrapper (exit {$code}: {$report})"
          );
 
+         // @@ Which wrapper the note tells apart, one process per answer: it is
+         //    printed once per run
+         $template = (string) file_get_contents(BOOTGLY_ROOT_BASE . '/Bootgly/commands/templates/bootgly.wrapper.bash');
+         $stamp = KitCommand::WRAPPER_STAMP;
+         $Answers = [];
+         foreach ([
+            'installed by v1.5.5' => (string) file_get_contents(__DIR__ . '/fixtures/bootgly.wrapper.v1.5.5.bash'),
+            'installed by this release' => $template,
+            'a generation that only starts like this one' => str_replace("\n{$stamp}\n", "\n{$stamp}0\n", $template),
+            'no stamp' => "#!/bin/bash\nexec /usr/bin/php /elsewhere/bootgly \"\$@\"\n",
+         ] as $installed => $wrapper) {
+            file_put_contents("{$bin}/bootgly", $wrapper);
+            $Process = proc_open(
+               [PHP_BINARY, '-r', $Script],
+               [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+               $pipes,
+               null,
+               $Environment
+            );
+            $note = '';
+            $report = '';
+            if (is_resource($Process) === true) {
+               $note = (string) stream_get_contents($pipes[1]);
+               $report = (string) stream_get_contents($pipes[2]);
+               fclose($pipes[1]);
+               fclose($pipes[2]);
+               proc_close($Process);
+            }
+            $Answers[$installed] = [
+               'tip' => preg_match('/TIP\[(.*)\]/', $report, $matches) === 1 ? $matches[1] : $report,
+               'another release' => str_contains($note, 'was installed by another release'),
+               'another kit' => str_contains($note, 'it runs the kit it points at, not this one'),
+               'setup' => str_contains($note, 'php bootgly setup'),
+            ];
+         }
+         $another = ['tip' => 'php ', 'another release' => true, 'another kit' => false, 'setup' => true];
+
+         yield assert(
+            assertion: $Answers === [
+               'installed by v1.5.5' => $another,
+               'installed by this release' => ['tip' => '', 'another release' => false, 'another kit' => false, 'setup' => false],
+               'a generation that only starts like this one' => $another,
+               'no stamp' => ['tip' => 'php ', 'another release' => false, 'another kit' => true, 'setup' => true],
+            ],
+            description: 'the wrapper of another release is pointed at `setup`, in words of its own — got: ' . json_encode($Answers)
+         );
+
+         // @ The text that the public installer and the kits up to v1.5.5 look
+         //   for is still in the wrapper of this release
+         yield assert(
+            assertion: str_starts_with($stamp, '# bootgly-wrapper: walk-up '),
+            description: "an older kit recognises the wrapper of this release — got: {$stamp}"
+         );
+         file_put_contents("{$bin}/bootgly", $template);
+
          // @ A non-executable `bootgly` earlier on PATH is skipped — the shell
          //   would never run it — so the executable wrapper after it decides
          file_put_contents("{$shadow}/bootgly", "#!/bin/bash\nexec /usr/bin/php /elsewhere/bootgly \"\$@\"\n");
@@ -150,10 +209,8 @@ PHP;
          putenv('BOOTGLY_DOCKER');
 
          // @ The stamp is what setup writes
-         $template = (string) file_get_contents(BOOTGLY_ROOT_BASE . '/Bootgly/commands/templates/bootgly.wrapper.bash');
-
          yield assert(
-            assertion: str_contains($template, KitCommand::WRAPPER_STAMP . "\n"),
+            assertion: str_contains($template, "\n{$stamp}\n"),
             description: 'the wrapper template carries the stamp `suggest()` looks for'
          );
       }
