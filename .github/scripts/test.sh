@@ -10,7 +10,7 @@
 #           BOOTGLY_CI_PHP            the PHP minor version the cell claims (preflight checks it)
 #           BOOTGLY_CI_XDEBUG         1 when the cell runs Xdebug in coverage mode (default 0: absent)
 #           BOOTGLY_CI_APCU           1 when the cell must run the APCu specs: ext-apcu with apc.enable_cli
-#           BOOTGLY_CI_JIT            0 to run `bootgly test` with `-d opcache.jit=disable` (after preflight checks the image's php.ini)
+#           BOOTGLY_CI_JIT            set for the published image: 0 to run on its php.ini as shipped (JIT off), 1 to turn the JIT on with `-d opcache.jit=1054`
 #           BOOTGLY_CI_PARALLEL       optional parallel worker count passed to `--parallel`
 #           BOOTGLY_CI_DURATIONS_TOP  optional slowest-suites count passed to `--durations`
 #           BOOTGLY_CI_DURATIONS_IN   optional timing ledger path passed to `--durations-in`
@@ -90,8 +90,8 @@ rm -f "$STATUS"
 # a session of its own inside the budget, so a group signal raised by
 # any descendant stops at the runner (which already survives SIGTERM).
 PHP_JIT_FLAGS=""
-if [ "${BOOTGLY_CI_JIT:-}" = "0" ]; then
-   PHP_JIT_FLAGS="-d opcache.jit=disable"
+if [ "${BOOTGLY_CI_JIT:-}" = "1" ]; then
+   PHP_JIT_FLAGS="-d opcache.jit=1054"
 fi
 export STATUS BUDGET SETSID TIMEOUT PHP_JIT_FLAGS
 # shellcheck disable=SC2016  # the inner shell expands $BUDGET, $STATUS, $SETSID, $TIMEOUT, $PHP_JIT_FLAGS and $@

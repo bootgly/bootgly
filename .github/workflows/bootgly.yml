@@ -218,11 +218,8 @@ jobs:
           # ! The published image's runtime: ./Dockerfile `base` stage. It is
           #   the only cell on GNU readline (the php images build ext-readline
           #   against it) and on `opcache.enable_cli=1` via `zz-bootgly.ini`.
-          #   Preflight verifies `zz-bootgly.ini` as shipped (tracing JIT),
-          #   then `BOOTGLY_CI_JIT=0` runs the blocking sweep with
-          #   `-d opcache.jit=disable` until PHP 8.5's tracing-JIT SIGSEGV (`PHP-7`)
-          #   is fixed upstream; `docker-image-jit` below tracks tracing JIT
-          #   non-blockingly on the exact same image.
+          #   `BOOTGLY_CI_JIT=0`: the suite runs on that file as shipped, with
+          #   the JIT off (preflight verifies it).
           - os: docker-image
             kind: container
             runner: ubuntu-24.04
@@ -230,9 +227,12 @@ jobs:
             budget: 1200
             jit: '0'
             experimental: false
-          # ! Non-blocking tracing-JIT canary over the exact shipped image:
-          #   exercises `zz-bootgly.ini`'s tracing JIT + `TSUITE-16` subprocess
-          #   isolation so upstream PHP 8.5 fixes for `PHP-7` stay observable.
+          # ! NOT what the image ships: the same image with the JIT turned on by
+          #   hand (`BOOTGLY_CI_JIT=1`: `-d opcache.jit=1054`, what
+          #   `BOOTGLY_JIT=1` does in the global command). PHP 8.5's tracing
+          #   JIT is known to crash up to 8.5.14 (php/php-src#26048), so this
+          #   cell never blocks: it shows when a PHP update cures it. The
+          #   suites that declare `JIT: false` run without the JIT here too.
           - os: docker-image-jit
             php: '8.5'
             kind: container

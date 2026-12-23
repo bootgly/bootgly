@@ -83,7 +83,7 @@ CLI tooling runs natively — use Docker for everything else.
 ### ⚙️ Dependencies
 
 - PHP 8.5+ ⚠️
-- Opcache + JIT enabled (+50% performance) 👍
+- Opcache enabled for the CLI 👍 (the JIT only from PHP 8.6: up to 8.5.14 it [can crash a server](https://github.com/php/php-src/issues/26048))
 
 > 🐳 **Docker:** `docker run -it bootgly/bootgly.kit` gives you the whole kit — framework, Console and Web — ready to create and run projects. `latest` and the `1` / `1.<minor>` aliases follow the highest stable they cover (a maintenance release moves only the aliases it is still the highest for); pin an exact version (`bootgly/bootgly.kit:<version>`) for a build that never moves. This repository publishes `bootgly/bootgly`, the framework image you build your own on — it is always pulled by an explicit tag (`<version>`, `1.<minor>`, `1`; never `latest`); see the [`Dockerfile`](Dockerfile) and the [Docker guide][DOCKER_GUIDE].
 
