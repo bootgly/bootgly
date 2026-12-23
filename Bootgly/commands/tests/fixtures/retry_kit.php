@@ -556,7 +556,9 @@ return static function (string $directory): array {
       if (isset($environment['SIGNAL']) || isset($environment['LOSE']) || str_contains((string) json_encode($plan), 'untrace')) {
          $settings['auto_prepend_file'] = "{$directory}/hook.php";
       }
-      foreach ($settings + ['zend.assertions' => '1', 'bootgly.assertions' => '1', 'opcache.jit' => '0'] as $setting => $value) {
+      // ! What PHP displays never goes before the document
+      $settings += ['zend.assertions' => '1', 'bootgly.assertions' => '1', 'opcache.jit' => '0', 'display_errors' => 'stderr'];
+      foreach ($settings as $setting => $value) {
          $options[] = '-d';
          $options[] = "{$setting}={$value}";
       }
@@ -580,6 +582,8 @@ return static function (string $directory): array {
       $code = proc_close($Process);
 
       [$stdout, $stderr] = array_map(static fn (string $file): string => (string) file_get_contents($file), $outputs);
+      // ! Where a coverage extension keeps the JIT off, every PHP process says so as it starts
+      $stderr = (string) preg_replace('/^\n?(?:PHP )?Warning: +JIT is incompatible with third party extensions .*\n/m', '', $stderr);
       $document = json_decode($stdout, true);
       $events = ['events' => [], 'acts' => []];
       foreach (array_keys($events) as $file) {
