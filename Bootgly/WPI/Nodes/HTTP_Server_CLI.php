@@ -43,7 +43,6 @@ use const STREAM_SERVER_LISTEN;
 use const STREAM_SOCK_DGRAM;
 use const STREAM_SOCK_STREAM;
 use const WNOHANG;
-use function array_chunk;
 use function array_key_first;
 use function array_keys;
 use function array_pop;
@@ -395,10 +394,15 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     */
    protected null|string $chartered = null;
    protected string $challengeOwner = '';
-   /** @var null|Closure(Connection): void */
-   private static null|Closure $Settle = null;
    /** @var null|Closure(Packages): bool */
    private static null|Closure $HasTransfer = null;
+   /** @var null|Closure(Connection, int): bool */
+   private static null|Closure $Awaits = null;
+   /**
+    * @var array<int,int> A reload's drain: the `writes` of each connection its
+    *      last pass left open, by connection id.
+    */
+   private array $passed = [];
 
    public static Request $Request;
    public static Response $Response;
@@ -1936,22 +1940,41 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    }
 
    /**
-    * A recycling worker's drain hands back the connections that carry no
-    * work, so their clients reconnect to a serving worker instead of holding
-    * this one: an HTTP/1 keep-alive connection between two requests (it
-    * answered one; it holds no partial request, no request body, stream,
-    * deferred response or pending output) is closed; an HTTP/2 connection
-    * gets a GOAWAY at once (`Decoder_HTTP2::retire()`) and is closed once no
-    * stream is open on it. A connection with unread input is left for the
-    * loop to read: its request is answered — with `Connection: close`.
-    * A connection that never answered a request is left alone: its client
-    * may be sending its first request right now.
+    * A worker's drain — its own recycle or the server's reload — hands back
+    * the connections that carry no work, so their clients reconnect to a
+    * serving worker instead of holding this one: an HTTP/1 keep-alive
+    * connection between two requests (it answered one; it holds no partial
+    * request, no request body, stream, deferred response or pending output)
+    * is closed; an HTTP/2 connection gets a GOAWAY at once
+    * (`Decoder_HTTP2::retire()`) and is closed once no stream is open on it.
+    * A connection with unread input is left for the loop to read: its request
+    * is answered — with `Connection: close`.
+    *
+    * A connection that never answered a request is left alone by a recycle:
+    * its client may be sending its first request right now, and the
+    * replacement serves everyone else. A reload leaves the server without a
+    * worker until the last one is gone, so it closes that connection too when
+    * nothing was ever read from it (`evict()`).
+    *
+    * A reload does not cut a request already on the wire: a connection just
+    * opened, or answered since the pass before, is left one pass
+    * (`DRAIN_INTERVAL`) to speak. The first pass has no pass before it: it
+    * leaves every connection that was not seen idle for a whole second. Nor
+    * does a drain of either kind cut a request that has arrived in part inside
+    * a TLS record, which only `expired` tells (`Packages::reading()`).
     */
    protected function shed (): void
    {
-      // @@ The protocol upgrades leave the slot's bus to the replacement
-      foreach (self::$Upgrades as $Upgrade) {
-         ($Upgrade['detach'])();
+      // @@ The protocol upgrades leave the slot's bus to the replacement — a
+      //    reload forks none: the slot's sessions are read for until it leaves
+      if ($this->reloading === false) {
+         foreach (self::$Upgrades as $Upgrade) {
+            ($Upgrade['detach'])();
+         }
+      }
+      // @ And nobody serves meanwhile: a client that never spoke leaves too
+      else {
+         $this->evict();
       }
 
       // @@ The connections that carry no work
@@ -1968,6 +1991,21 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          null,
          Packages::class
       );
+      // ! Whether the first pass of a reload awaits an answered connection: the
+      //   one-second sweep has not seen its last answer, or saw it less than a
+      //   whole second ago (`used` is the wall second it did, hence the 2) —
+      //   that it was seen alone says nothing of its age
+      $Awaits = self::$Awaits ??= Closure::bind(
+         static function (Connection $Connection, int $now): bool {
+            return $Connection->writes !== $Connection->expiredWrites
+               || $now - $Connection->used < 2;
+         },
+         null,
+         Connection::class
+      );
+      $now = time();
+      $passed = $this->passed;
+      $this->passed = [];
       /** @var array<int,resource> $Sockets */
       $Sockets = [];
       foreach (Connections::$Connections as $id => $Connection) {
@@ -1981,6 +2019,19 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          ) {
             continue;
          }
+
+         // ! Whether its next request may be on its way (read before
+         //   `retire()`, whose GOAWAY is a write): part of a TLS record is
+         //   here, or a reload finds it answered since the pass before
+         $awaited = ($Connection->encrypted && $Connection->expired)
+            || (
+               $this->reloading
+               && (
+                  isSet($passed[$id])
+                     ? $Connection->writes !== $passed[$id]
+                     : ($Awaits)($Connection, $now)
+               )
+            );
 
          // # HTTP/2 — no new stream here; closed once its streams are done
          $Decoder = $Connection->Decoder;
@@ -2000,9 +2051,14 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             continue;
          }
 
-         // ? Work the transport still owns
+         if ($this->reloading) {
+            $this->passed[$id] = $Connection->writes;
+         }
+
+         // ? A request that may be on the wire, or work the transport still owns
          if (
-            $Connection->carry !== ''
+            $awaited
+            || $Connection->carry !== ''
             || $Connection->pendingBuffer !== ''
             || $Connection->writeRegistered
             || ($HasTransfer)($Connection)
@@ -2017,45 +2073,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
          $Sockets[$id] = $Connection->Socket;
       }
-      // ?
-      if ($Sockets === []) {
-         return;
-      }
-
-      // ! Input already waiting (a request, or the peer's close) is read by
-      //   the loop first — keys are kept by the poll. Poll in bounded chunks
-      //   so a recycling worker with thousands of idle connections never
-      //   doubles its kernel watches or fails open on one bad descriptor.
-      // @@ Close the silent ones — connections with bytes still queued in kernel
-      //    `SO_SNDBUF` (in-flight response during graceful reload) linger via
-      //    `finish()`, while drained TCP/TLS sockets close in 0 ms (H-HSC-32).
-      $Settle = self::$Settle ??= Closure::bind(
-         static function (Connection $Connection): void {
-            Connection::settle($Connection);
-         },
-         null,
-         Connection::class
-      );
-      foreach (array_chunk($Sockets, 512, preserve_keys: true) as $Chunk) {
-         $Readable = $Chunk;
-         $Writes = [];
-         if (Selector::poll($Readable, $Writes, 0) === false) {
-            continue;
-         }
-
-         // @@ Close the silent ones in this chunk
-         foreach ($Chunk as $id => $Socket) {
-            if (isSet($Readable[$id])) {
-               continue;
-            }
-
-            $Connection = Connections::$Connections[$id] ?? null;
-            if ($Connection === null) {
-               continue;
-            }
-            ($Settle)($Connection);
-         }
-      }
+      $this->discharge($Sockets);
    }
 
    /** @return array<string,mixed> Persisted HTTP and Auto-TLS topology. */

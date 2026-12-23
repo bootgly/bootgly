@@ -1057,14 +1057,15 @@ class Encoder_ extends Encoders
       if (Server::$counting) {
          Server::count();
       }
-      // @ A recycling worker hands each HTTP/1 connection back after this
-      //   request — the one that triggered the recycle included — so its
-      //   keep-alive clients reconnect to a serving worker. Set on the
-      //   Request itself: the deferred, streamed, error and replay paths all
-      //   read it (`Connection: close`). An HTTP/2 stream never carries it:
-      //   connection-specific fields are forbidden there, and the GOAWAY of
-      //   the drain hands that connection back instead.
-      if (Server::$recycling && $isHTTP1) {
+      // @ A draining worker — a reload, a recycle — hands each HTTP/1
+      //   connection back after this request — the one that triggered the
+      //   recycle included — so its keep-alive clients reconnect to a serving
+      //   worker, and one that never stops asking cannot hold the drain. Set
+      //   on the Request itself: the deferred, streamed, error and replay
+      //   paths all read it (`Connection: close`). An HTTP/2 stream never
+      //   carries it: connection-specific fields are forbidden there, and the
+      //   GOAWAY of the drain hands that connection back instead.
+      if (Server::$draining && $isHTTP1) {
          $Request->closeConnection = true;
       }
 
@@ -1073,8 +1074,12 @@ class Encoder_ extends Encoders
       //   per-request reset (nothing leaks forward); the guards keep the
       //   cost at one static read when no catalogs are registered
       if (Language::$roots !== []) {
-         Language::$locale = isSet($Request->headers['accept-language'])
-            ? Language::negotiate($Request->languages, $Request->exclusions)
+         // ! A hook read passed straight to a call crashes PHP 8.5's tracing JIT
+         $languages = isSet($Request->headers['accept-language'])
+            ? $Request->languages
+            : null;
+         Language::$locale = $languages !== null
+            ? Language::negotiate($languages, $Request->exclusions)
             : Language::$source;
       }
 

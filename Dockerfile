@@ -2,7 +2,7 @@
 # ============================================================================
 # Bootgly PHP Framework — multi-stage image
 #
-#   base      → PHP 8.5 + required/recommended extensions + opcache/JIT tuning
+#   base      → PHP 8.5 + required/recommended extensions + opcache tuning (JIT off)
 #   framework → base + the framework source.
 #
 # This is the FRAMEWORK image: the ingredient, not the product. It is what the
@@ -21,7 +21,7 @@
 # ============================================================================
 
 ARG PHP_IMAGE=php:8.5-cli-bookworm
-ARG BOOTGLY_VERSION=1.5.5
+ARG BOOTGLY_VERSION=1.5.6
 ARG BOOTGLY_FRAMEWORK_SHA=unknown
 ARG BOOTGLY_FRAMEWORK_DIRTY=unknown
 ARG BOOTGLY_FRAMEWORK_TRACKED_DIFF_SHA256=unknown
@@ -43,7 +43,7 @@ RUN set -eux; \
     apt-get purge -y libonig-dev; \
     rm -rf /var/lib/apt/lists/*
 
-# ! opcache + JIT tuning (wins over defaults via conf.d/zz-*)
+# ! opcache tuning, JIT off (wins over defaults via conf.d/zz-*)
 COPY @/__php__/zz-bootgly.ini /usr/local/etc/php/conf.d/zz-bootgly.ini
 
 WORKDIR /bootgly

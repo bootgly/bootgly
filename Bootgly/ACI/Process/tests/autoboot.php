@@ -52,5 +52,7 @@ return new Suite(
       '1.29-state-project-isolation',
       // # 1.5.0: reusable TCP/Unix/Closure readiness waiter
       '1.30-waiter',
+      // # 1.5.6: the options PHP was started with, for a process that runs itself again
+      '1.31-interpreter',
    ]
 );

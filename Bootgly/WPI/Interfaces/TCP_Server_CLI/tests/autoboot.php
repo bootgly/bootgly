@@ -130,5 +130,11 @@ return new Suite(
       '1.71-connection-zero-cycle-and-lazy-storage',
       // # 1.5.5 (Phase 2B): Connection 768 B Zend MM bin (<= 43 backed slots), lazy cold Transfer split (25 properties), bitfields, WeakMap storage & PATCH BC
       '1.72-connection-cold-state-transfer-split',
+      // # 1.5.6: a reload waits only for the work in progress
+      '1.74-reload-drain',
+      // # 1.5.6: the pace of a reload's drain, and whom it sends away
+      '1.75-reload-units',
+      // # 1.5.6: over TLS, a request head inside a record that has not ended keeps its slot for 2 s, and no longer
+      '1.76-reclaim-torn-records',
    ]
 );

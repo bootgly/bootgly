@@ -215,8 +215,15 @@ class KitCommand extends Command
    protected string $repository = self::REPOSITORY;
    /** Where `boot` takes the resource templates from — the framework checkout. */
    protected string $templates = BOOTGLY_ROOT_DIR;
-   /** The line `setup` writes into the global wrapper — the walk-up one; a launcher copied onto PATH never carries it. */
-   public const string WRAPPER_STAMP = '# bootgly-wrapper: walk-up';
+   /** What the walk-up wrapper of every release carries: the public installer and the kits up to v1.5.5 look for this text alone. */
+   private const string WRAPPER_MARK = '# bootgly-wrapper: walk-up';
+   /**
+    * The line `setup` writes into the global wrapper — the walk-up one; a
+    * launcher copied onto PATH never carries it. It ends in the generation of
+    * the wrapper: raise it here and in the template when an installed copy must
+    * be replaced, since an upgrade never touches that copy.
+    */
+   public const string WRAPPER_STAMP = self::WRAPPER_MARK . ' 2';
    /** @var array<int,string> Files a container runtime leaves behind — Docker, then Podman. */
    protected array $markers = Container::MARKERS;
 
@@ -1898,9 +1905,10 @@ class KitCommand extends Command
     * image's own launcher is on PATH, or when the global wrapper is the
     * walk-up one that selects the kit around the working directory. Any
     * other `bootgly` (a stale wrapper pinned to another kit, a launcher
-    * copied onto PATH, an unrelated binary) would operate somewhere else, so
-    * the tip says `php bootgly`, which always means this kit — and a stale
-    * wrapper is pointed at `setup`, once per run.
+    * copied onto PATH, an unrelated binary) would operate somewhere else, and
+    * the walk-up wrapper of another release would run this kit with the PHP
+    * flags of that release, so the tip says `php bootgly`, which always means
+    * this kit — and a stale wrapper is pointed at `setup`, once per run.
     */
    public static function suggest (): string
    {
@@ -1932,17 +1940,21 @@ class KitCommand extends Command
       if ($global === null) {
          return 'php ';
       }
-      // ?: The walk-up wrapper — the stamp only `setup` writes; a launcher
-      //    copied or linked onto PATH carries the launcher's own text, never
-      //    the stamp
+      // ?: The walk-up wrapper of this release — the stamp only `setup` writes,
+      //    read as a whole line; a launcher copied or linked onto PATH carries
+      //    the launcher's own text, never the stamp
       static $noted = false;
       $wrapper = (string) @file_get_contents($global, false, null, 0, 65536);
-      if (str_contains($wrapper, self::WRAPPER_STAMP) === false) {
+      $stamp = self::WRAPPER_STAMP;
+      if (str_contains("\n{$wrapper}\n", "\n{$stamp}\n") === false) {
          if ($noted === false) {
             $noted = true;
+            // ! Another release's walk-up wrapper does run this kit
+            $state = str_contains($wrapper, self::WRAPPER_MARK)
+               ? 'was installed by another release — it runs the kit around the working directory with the PHP flags of that release'
+               : 'is not the walk-up wrapper of this release — it runs the kit it points at, not this one';
             CLI->Terminal->Output->render(
-               '@#Yellow:Note:@; the global @#cyan:bootgly@; on PATH is not the walk-up wrapper of this '
-               . 'release — it runs the kit it points at, not this one. Refresh it with '
+               "@#Yellow:Note:@; the global @#cyan:bootgly@; on PATH {$state}. Refresh it with "
                . '@#cyan:php bootgly setup@;.@.;'
             );
          }

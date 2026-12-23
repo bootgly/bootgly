@@ -1953,7 +1953,7 @@ return new Test(
             [Decoder_HTTP2::class, 'method', 'unwind'],
             [Encoder_HTTP2::class, 'property', 'Finish'],
             [Decoder_Framing::class, 'property', 'readNow'],
-            [HTTP_Server_CLI::class, 'property', 'Settle'],
+            [TCP_Server_CLI::class, 'property', 'Settle'],
             [SSE::class, 'property', 'Settle'],
             [SSE::class, 'method', 'settle'],
          ];

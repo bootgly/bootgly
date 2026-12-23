@@ -1540,6 +1540,16 @@ class Connection extends Packages
             ) {
                return -1 - $Transfer->carryStarted;
             }
+            // ! The same head over TLS, while its record has not ended: `$Torn`
+            //   has its `carryStarted`, for (c) and Tier 3 below, which would take
+            //   the connection for a silent or an idle one. Raw TCP has no head
+            //   to wait for
+            $tornAt = $Candidate->encrypted
+               && $Candidate->expired
+               && Packages::$Torn !== null
+               && (Server::$Decoder !== null || Server::$Decoders !== [])
+                  ? (Packages::$Torn[$Candidate] ?? 0)
+                  : 0;
             // ? Tier 2(b): persistently stalled outbound write (slow-read),
             //   anchored on `$pendingSince` (refreshed only per WRITE_PROGRESS_QUANTUM
             //   so active multi-second downloads are spared while 1 B/s trickles evict).
@@ -1573,7 +1583,7 @@ class Connection extends Packages
                && (($Candidate->readCounts >> 32) & 0xFFFFFFFF) === ($Candidate->readCounts & 0xFFFFFFFF)
             ) {
                $started = $Candidate->started;
-               $anchor = max(0, $started, $Candidate->readAt);
+               $anchor = $tornAt > 0 ? $tornAt : max(0, $started, $Candidate->readAt);
                $age = $now - $anchor;
                if (
                   $age > $minAge
@@ -1636,6 +1646,12 @@ class Connection extends Packages
                && $noTransfer
                && $Candidate->writeRegistered === false
             ) {
+               // ? Not idle: a head that has begun to arrive inside a TLS record
+               //   is spared as (a) spares a plain one, and stalled when it is not
+               if ($tornAt > 0) {
+                  return ($now - $tornAt) >= $minAge ? -1 - $tornAt : 0;
+               }
+
                $used = $Candidate->used;
                if (($now - $used) >= $minAge) {
                   return $used + 1;

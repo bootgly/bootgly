@@ -243,6 +243,7 @@ use Bootgly\ACI\Observability\Probes\Lag;
 use Bootgly\ACI\Observability\Probes\Transport;
 use Bootgly\ACI\Process;
 use Bootgly\ACI\Process\Events as Worker;
+use Bootgly\ACI\Process\Interpreter;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\API\Endpoints\Server\Status;
 use Bootgly\API\Environment;
@@ -267,6 +268,8 @@ use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Commands;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Configs;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Tap;
 use Io\Poll\Context;
 
@@ -331,6 +334,15 @@ class TCP_Server_CLI implements Servers
     * the node counts on its own through `count()` (HTTP: `'request'`).
     */
    public const string DISPATCH = 'connection';
+   // # Reload
+   /**
+    * Seconds between two passes of a reload's drain. No port of the server
+    * answers until its last worker is gone, so the passes come faster than
+    * the once a second of a recycle. A node may leave a connection that was
+    * just used, or just opened, one pass to speak: its next request may be on
+    * the wire.
+    */
+   protected const float DRAIN_INTERVAL = 0.25;
    // Every signal the master handles. One list: `start()` installs it and
    // `interacting()` re-installs it (Monitor's raw Input replaces some).
    private const array SIGNALS = [
@@ -566,6 +578,16 @@ class TCP_Server_CLI implements Servers
    private array $deadlines = [];
    /** @var resource|null A worker's own end of its beacon pair, until its recycle is announced. */
    private $Beacon = null;
+   /**
+    * Whether this worker drains because the whole server reloads — nothing
+    * serves meanwhile, and no replacement takes its slot — and not alone, for
+    * its own recycle.
+    */
+   protected bool $reloading = false;
+   /** @var null|Closure(Connection, int): bool */
+   private static null|Closure $Mute = null;
+   /** @var null|Closure(Connection): void */
+   private static null|Closure $Settle = null;
    /** @var array<int,int> Worker index => consecutive worker deaths before the event loop. */
    private array $streaks = [];
    /** Consecutive `pcntl_fork()` refusals in revive(); 0 once a fork succeeds. */
@@ -616,11 +638,12 @@ class TCP_Server_CLI implements Servers
     */
    public static bool $gated = false;
    /**
-    * Whether this worker is draining (`drain()`: a reload, a stop or a
-    * recycle): it accepts no new connection and finishes the ones it serves.
-    * A node refuses new long-lived work while it is set — an HTTP route's
-    * protocol switch answers `503`. Public for the nodes to read; never
-    * assign it.
+    * Whether this worker is draining (`drain()`: a reload or a recycle — set
+    * as soon as the recycle is decided): it accepts no new connection and
+    * finishes the ones it serves. A node hands each connection back with the
+    * answer it gives while it is set — HTTP/1 says `Connection: close` — and
+    * refuses new long-lived work: an HTTP route's protocol switch answers
+    * `503`. Public for the nodes to read; never assign it.
     */
    public static bool $draining = false;
    // # State
@@ -665,6 +688,13 @@ class TCP_Server_CLI implements Servers
    //   (reloading all code) while keeping its PID. Absolute script path + saved
    //   cwd survive a daemon chdir.
    protected static string $binary = '';
+   /**
+    * The interpreter options of the launch (`-d`, `-c`, `-n`): never in `argv`,
+    * so a re-exec without them would turn off what the command line turned on.
+    *
+    * @var array<int,string>
+    */
+   private static array $options = [];
    /** @var array<int,string> */
    protected static array $argv = [];
    protected static string $directory = '';
@@ -1148,6 +1178,8 @@ class TCP_Server_CLI implements Servers
       //   script, so it survives a working-directory change.
       $Included = get_included_files();
       self::$binary = PHP_BINARY;
+      // ! Before the process title is set: it is written over the command line
+      self::$options = Interpreter::inspect();
       /** @var array<int,string> $argv */
       $argv = $_SERVER['argv'] ?? [];
       self::$argv = array_merge(
@@ -1780,6 +1812,7 @@ class TCP_Server_CLI implements Servers
       //   master never reforks, so recycling there would only lose workers
       self::$dispatches = 0;
       self::$recycling = false;
+      self::$draining = false;
       self::$quota = self::draw(self::$maxRequests, self::$jitter, $index, $this->workers);
       if ($this->Mode !== Modes::Test && (self::$quota > 0 || self::$maxMemory > 0)) {
          // ? No beacon (the master could not create its pair): this worker
@@ -4808,6 +4841,7 @@ class TCP_Server_CLI implements Servers
 
       // @ Recycle — drained from the event loop once this dispatch returns
       self::$recycling = true;
+      self::$draining = true;
       posix_kill(posix_getpid(), SIGQUIT);
    }
 
@@ -4872,6 +4906,7 @@ class TCP_Server_CLI implements Servers
             notice: "Worker (PID: {$PID}) held its recycle while its slot's previous worker drained; recycling now.@.;"
          );
          self::$recycling = true;
+         self::$draining = true;
          posix_kill(posix_getpid(), SIGQUIT);
       }
    }
@@ -4890,6 +4925,12 @@ class TCP_Server_CLI implements Servers
     * worker instead of holding this one. Idempotent: a second SIGQUIT (a
     * reload or a stop racing a recycle) finds the drain running and returns.
     *
+    * A reload hands them back too: until the last worker is gone no port of
+    * the server answers, so a connection nobody is using must not hold it.
+    * Its passes run every `DRAIN_INTERVAL`, the first on the loop's next turn
+    * and never here: a handler that waits on a loop of its own dispatches
+    * this signal in the middle of its request, whose connection looks idle.
+    *
     * Whatever the reason, the connections a resident protocol holds open (a
     * WebSocket session: `Resident`) are told to leave — at once, and again at
     * every drain tick, for one that finished its handshake since — so they
@@ -4902,12 +4943,16 @@ class TCP_Server_CLI implements Servers
       if ($this->Process->level !== 'child') {
          return;
       }
-      // ? Already draining
+      // ? Already draining — a reload that finds a recycle running waits for
+      //   this worker as well: its next tick hands back what a reload does
       if ($this->Status === Status::Stopping) {
+         $this->reloading = true;
+
          return;
       }
 
       $this->Status = Status::Stopping;
+      $this->reloading = self::$recycling === false;
       self::$draining = true;
 
       // @ A recycle (`count()` raised it) says why, once, and tells the master
@@ -4965,28 +5010,39 @@ class TCP_Server_CLI implements Servers
          return;
       }
 
-      // @@ Otherwise poll once a second (the worker's timer owner): break the loop
-      //    once the in-flight connections have drained or the budget expires.
-      //    Breaking the loop returns from work() → stop() → the forked child exits.
-      $deadline = time() + self::$drainTimeout;
-      $this->repeat(1, function () use ($deadline): void {
+      // @@ Otherwise poll (on the worker's timer owner): break the loop once the
+      //    in-flight connections have drained or the budget expires. Breaking
+      //    the loop returns from work() → stop() → the forked child exits.
+      $deadline = (int) hrtime(true) + self::$drainTimeout * 1_000_000_000;
+      $Pass = function () use ($deadline): void {
          try {
             // @ A resident session established since leaves too
             $this->dismiss();
 
             // @ A connection whose work ended since is handed back too
-            if (self::$recycling) {
-               $this->shed();
-            }
+            $this->shed();
          }
          catch (Throwable $Throwable) {
             Throwables::notify($Throwable, ['origin' => 'worker.drain', 'phase' => 'tick']);
          }
 
-         if (count(Connections::$Connections) === 0 || time() >= $deadline) {
+         if (count(Connections::$Connections) === 0 || hrtime(true) >= $deadline) {
             self::$Event->loop = false; // @phpstan-ignore-line (property on the loop implementations)
          }
-      });
+      };
+
+      // ? A reload: on the loop's next turn, then every `DRAIN_INTERVAL`
+      $Loop = self::$Event;
+      if ($this->reloading) {
+         $Loop->defer((int) hrtime(true), $Pass);
+         if ($Loop instanceof Repeating) {
+            $Loop->repeat(self::DRAIN_INTERVAL, $Pass);
+
+            return;
+         }
+      }
+
+      $this->repeat(1, $Pass);
    }
    /**
     * Tell every resident protocol unit on this worker's connections (a
@@ -5036,15 +5092,104 @@ class TCP_Server_CLI implements Servers
       Timer::add(interval: $interval, handler: $Task, persistent: true);
    }
    /**
-    * Close, on a recycling worker's drain, the connections that carry no
-    * work — the node knows what work is. Called when the drain begins and at
-    * every drain tick. The transport cannot tell an idle raw TCP stream from
-    * one about to speak, so the default closes none: those connections stay
-    * until their peers close them, or `drainTimeout` ends the drain.
+    * Close, on a worker's drain — its own recycle or, with `$reloading` set,
+    * the whole server's reload —, the connections that carry no work: the node
+    * knows what work is. Called when the drain begins and at every drain tick.
+    * The transport cannot tell an idle raw TCP stream from one about to speak,
+    * so the default closes none: those connections stay until their peers
+    * close them, or `drainTimeout` ends the drain. A node whose protocol has
+    * the client speak first can (`evict()`).
     */
    protected function shed (): void
    {
       // ...
+   }
+   /**
+    * Close, on a reload, the connections that never said a word: nothing was
+    * read from them, nor written to them. A browser's preconnect, a proxy's
+    * pool and a port probe leave such connections open, and nothing else would
+    * end one before its idle timeout. For a node whose protocol has the client
+    * speak first. A client about to speak is not cut: one opened — or done with
+    * its TLS handshake — less than a pass (`DRAIN_INTERVAL`) ago, or whose
+    * first TLS record has not arrived whole, is left for a later pass.
+    */
+   protected function evict (): void
+   {
+      $Mute = self::$Mute ??= Closure::bind(
+         static function (Connection $Connection, int $since): bool {
+            return $Connection->writes === 0
+               && $Connection->readBytes === 0
+               && $Connection->startedNS <= $since
+               && ($Connection->encrypted && $Connection->expired) === false;
+         },
+         null,
+         Packages::class
+      );
+      $since = (int) hrtime(true) - (int) (self::DRAIN_INTERVAL * 1_000_000_000);
+
+      // @@
+      /** @var array<int,resource> $Sockets */
+      $Sockets = [];
+      foreach (Connections::$Connections as $id => $Connection) {
+         // ? A TLS handshake or a close in progress ends by its own deadline
+         if (
+            $Connection->status === Connections::STATUS_ESTABLISHED
+            && $Connection->lingering === 0
+            && ($Mute)($Connection, $since)
+            && is_resource($Connection->Socket)
+         ) {
+            $Sockets[$id] = $Connection->Socket;
+         }
+      }
+
+      $this->discharge($Sockets);
+   }
+   /**
+    * Close the connections of a drain whose sockets have nothing to read.
+    *
+    * @param array<int,resource> $Sockets Each connection's socket, by connection id.
+    */
+   protected function discharge (array $Sockets): void
+   {
+      // ?
+      if ($Sockets === []) {
+         return;
+      }
+
+      // ! Input already waiting (a request, or the peer's close) is read by
+      //   the loop first — keys are kept by the poll. Poll in bounded chunks
+      //   so a draining worker with thousands of idle connections never
+      //   doubles its kernel watches or fails open on one bad descriptor.
+      // @@ Close the silent ones — connections with bytes still queued in kernel
+      //    `SO_SNDBUF` (in-flight response during graceful reload) linger via
+      //    `finish()`, while drained TCP/TLS sockets close in 0 ms (H-HSC-32).
+      $Settle = self::$Settle ??= Closure::bind(
+         static function (Connection $Connection): void {
+            Connection::settle($Connection);
+         },
+         null,
+         Connection::class
+      );
+      foreach (array_chunk($Sockets, 512, preserve_keys: true) as $Chunk) {
+         $Readable = $Chunk;
+         $Writes = [];
+         if (Selector::poll($Readable, $Writes, 0) === false) {
+            continue;
+         }
+
+         // @@ Close the silent ones in this chunk
+         foreach ($Chunk as $id => $Socket) {
+            if (isSet($Readable[$id])) {
+               continue;
+            }
+
+            $Connection = Connections::$Connections[$id] ?? null;
+            if ($Connection === null) {
+               continue;
+            }
+            ($Settle)($Connection);
+         }
+      }
    }
 
    /**
@@ -5883,11 +6028,16 @@ class TCP_Server_CLI implements Servers
     * master into a fresh PHP image so the whole application — closures AND
     * autoloaded classes — is reloaded from disk. The master PID is preserved.
     *
-    * In-flight connections are drained first (no dropped requests); there is a
-    * brief window between the last old worker exiting and the fresh workers
-    * binding where new connections are refused. Files loaded before fork reload
-    * because the process image itself is replaced — unlike an in-place reboot,
-    * which PHP cannot do for already-defined classes/closures.
+    * In-flight work is drained first (no dropped requests), for `drainTimeout`
+    * seconds at most. An HTTP or a WebSocket server closes the connections that
+    * carry none (`shed()`), so they do not hold the reload; a raw TCP one, which
+    * cannot tell them apart, waits for their peers or for `drainTimeout`. New
+    * connections wait in the listen backlog from the moment the workers drain
+    * until the fresh ones accept. Files loaded before fork reload because the
+    * process image itself is replaced — unlike an in-place reboot, which PHP
+    * cannot do for already-defined classes/closures. The fresh image is given
+    * the options PHP was started with (`-d`, `-c`, `-n`) and reads `php.ini`
+    * again.
     */
    protected function reload (): void
    {
@@ -5993,7 +6143,8 @@ class TCP_Server_CLI implements Servers
          $Project = BOOTGLY_PROJECT;
          $Project->detached = true;
       }
-      pcntl_exec(self::$binary, self::$argv, getenv());
+      // ! With the options of the launch in front: only `php.ini` is read again
+      pcntl_exec(self::$binary, [...self::$options, ...self::$argv], getenv());
 
       // ? exec only returns on failure — workers are already gone. The relay
       //   owns the transferred lock at this point, so this detached process is

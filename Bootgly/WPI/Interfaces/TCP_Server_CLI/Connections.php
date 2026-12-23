@@ -1164,7 +1164,8 @@ class Connections implements WPI\Connections, Acceptor
     *     the listener backlog is actively overflowing (`$saturated`);
     * 2. Oldest stalled connection aged >= 2 s (probing `$Carrying` slow-headers
     *    first, then stalled writes anchored on progress-refreshed `$pendingSince`,
-    *    stateless silent sockets, or silent stalled body/trailer uploads);
+    *    stateless silent sockets, a request head inside a TLS record that has
+    *    not ended (anchored on `$Torn`), or silent stalled body/trailer uploads);
     * 3. Oldest idle answered stateless keep-alive connection aged >= 2 s with
     *    no queued/active transfers.
     *

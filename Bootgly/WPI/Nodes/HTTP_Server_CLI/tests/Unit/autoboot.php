@@ -319,5 +319,9 @@ return new Suite(
       '1.156-http2_hpack_memo_and_interleaved_watch',
       // # 1.5.x (REQ-21 / REQ-22 / ENC-20): Pooled Request WeakMap isolation (Exchange/Cancellation/Ownership) and destructor-safe error boundaries
       '1.157-pool_weakmap_and_error_boundary',
+      // # 1.5.6: what a reload hands back, pass by pass
+      '1.159-shed_reload',
+      // # 1.5.6: the hooks that the encoder reads do not kill the worker under the tracing JIT of PHP 8.5
+      '1.160-encoder_hooks_jit_live',
    ]
 );
