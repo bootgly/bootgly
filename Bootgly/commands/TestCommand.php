@@ -22,10 +22,12 @@ use const E_ERROR;
 use const E_PARSE;
 use const E_RECOVERABLE_ERROR;
 use const E_USER_ERROR;
+use const FILE_APPEND;
 use const FILTER_VALIDATE_BOOL;
 use const JSON_INVALID_UTF8_SUBSTITUTE;
 use const JSON_THROW_ON_ERROR;
 use const JSON_UNESCAPED_SLASHES;
+use const LOCK_EX;
 use const PHP_BINARY;
 use const PHP_EOL;
 use const SIG_IGN;
@@ -47,6 +49,7 @@ use function array_keys;
 use function array_map;
 use function array_merge;
 use function array_slice;
+use function array_splice;
 use function array_unique;
 use function array_values;
 use function basename;
@@ -107,6 +110,7 @@ use function lstat;
 use function ltrim;
 use function max;
 use function mb_strlen;
+use function mb_substr;
 use function microtime;
 use function min;
 use function ob_end_clean;
@@ -216,6 +220,7 @@ use Bootgly\ACI\Tests\Suite;
 use Bootgly\ACI\Tests\Suite\Outputs;
 use Bootgly\ACI\Tests\Suites;
 use Bootgly\ACI\Tests\Suites\Durations;
+use Bootgly\ACI\Tests\Suites\Retries;
 use Bootgly\ACI\Tests\Suites\Scheduler;
 use Bootgly\ACI\Tests\Suites\Workers;
 use Bootgly\ACI\Tests\Temporaries;
@@ -277,6 +282,16 @@ class TestCommand extends Command
       'zend.exception_ignore_args',
    ];
 
+   /**
+    * Where a process died when no case was under way: a boot, a teardown.
+    */
+   private const array OUTSIDE = ['case' => 0, 'file' => null];
+   /**
+    * How much of each text of a failed case a trace keeps: it is written again
+    * for every case, with all that failed before.
+    */
+   private const int EXCERPT = 1_000;
+
    // * Config
    public int $group = 1;
 
@@ -303,6 +318,7 @@ class TestCommand extends Command
       'Merge raw coverage snapshots (paths/glob) and render/gate without running suites' => ['--coverage-merge=GLOB'],
       'Run suites in parallel across N isolated workers @#Black:(default: 1; bare/auto = CPU count)@;' => ['--parallel[=N|auto]'],
       'Run only shard K of N using LPT deterministic partitioning' => ['--shard=K/N'],
+      'Run each failed suite again, alone, up to N times; one that then passes is reported as flaky @#Black:(default: never; at most 3 failed suites)@;' => ['--retry=N'],
       'Print the N slowest test suites @#Black:(default: 10)@;' => ['--durations[=N]'],
       'Load historical suite durations JSON for LPT scheduling and sharding' => ['--durations-in=PATH'],
       'Write measured suite durations JSON to PATH' => ['--durations-out=PATH'],
@@ -335,6 +351,8 @@ class TestCommand extends Command
    private bool $gated = true;
    /** Whether durations persistence succeeded — tracked apart from coverage gate */
    private bool $persisted = true;
+   /** How many workers died with every suite of theirs reported: the run failed, no suite did */
+   private int $deaths = 0;
    /** POSIX signal number (`SIGINT`/`SIGTERM`) that interrupted a parallel pool */
    private int $interrupted = 0;
    /** Set once the sweep reached its own end — an abrupt end leaves it false */
@@ -349,6 +367,8 @@ class TestCommand extends Command
     * @var list<string>
     */
    private array $settings = [];
+   /** Script every worker of this run starts — resolved once, by `run()` */
+   private string $entry = '';
    /** Active scope flag (`bootgly`, `console`, `web`) forwarded to isolated children */
    private null|string $scopeFlag = null;
    /** Active working directory forwarded to isolated children */
@@ -375,6 +395,8 @@ class TestCommand extends Command
    private bool $isolatedFailFastAborted = false;
    /** Coordinator parent PID recorded at parallel worker startup */
    private int $parentPid = 0;
+   /** Slot directory of this parallel worker, `''` outside one */
+   private string $slot = '';
    /** True when this run executes standalone `--coverage-merge` without suites */
    private bool $merged = false;
    /** The running sweep — the verdict handler reads its tally after an abrupt end */
@@ -394,6 +416,23 @@ class TestCommand extends Command
    private string $title = '';
    /** Whether tally() already printed the active suite's line */
    private bool $tallied = false;
+   /**
+    * How many times each failed case of the active suite runs again — read from
+    * it when it returns, or from the isolated child that ran it.
+    *
+    * @var null|array<int,int>
+    */
+   private null|array $retries = null;
+   /**
+    * How the process of the active suite died, when it is an isolated child: the
+    * case that was under way there (`file` empty when nobody knows, `null` when
+    * it died outside every case), and what ended it. `null` when none did.
+    *
+    * @var null|array{case:int,file:null|string,message:string}
+    */
+   private null|array $death = null;
+   /** File where the active suite keeps what a SIGKILL would lose, `''` when no retry would read it */
+   private string $trace = '';
    /** Caller Display mask saved at the start of the active suite */
    private int $segments = Display::MESSAGE;
    // # Live card
@@ -418,6 +457,11 @@ class TestCommand extends Command
       // ! Read before any suite can change a setting or the working directory:
       //   every runner started from here on must begin the way this one did
       $settings = $this->forward();
+      /** @var array<int,string> $argv */
+      $argv = (array) ($_SERVER['argv'] ?? []);
+      $entry = $argv[0] ?? '';
+      $entry = is_file($entry) ? $entry : BOOTGLY_ROOT_DIR . 'bootgly';
+      $this->entry = realpath($entry) ?: $entry;
 
       // ? Under `zend.assertions=-1` (production INI — the PHP 8.5 CLI package
       //   default) every native assert() is compiled out at parse time and can
@@ -429,8 +473,6 @@ class TestCommand extends Command
       //   inherited by every process the suites spawn, silencing this guard in
       //   children that never re-executed and letting them run hollow.
       if (ini_get('zend.assertions') !== '1' && get_cfg_var('bootgly.assertions') === false) {
-         /** @var array<int,string> $argv */
-         $argv = (array) ($_SERVER['argv'] ?? []);
          $command = $argv === [] ? [BOOTGLY_ROOT_DIR . 'bootgly', 'test'] : $argv;
 
          // @ Replace this process when the platform allows it...
@@ -670,17 +712,21 @@ class TestCommand extends Command
                $tally = $Suites === null
                   ? 'no suite ran'
                   : "{$Suites->total} suites: {$failed} failed,"
-                     . " {$Suites->skipped} skipped, {$Suites->passed} passed";
+                     . " {$Suites->skipped} skipped, {$Suites->passed} passed"
+                     . ($Suites->flaky > 0 ? ", {$Suites->flaky} flaky" : '');
                if ($this->gated === false) {
                   $tally .= ', coverage failed';
                }
                if ($this->persisted === false) {
                   $tally .= ', durations failed';
                }
+               if ($this->deaths > 0) {
+                  $tally .= $this->deaths === 1 ? ', 1 worker died' : ", {$this->deaths} workers died";
+               }
                // ? A sweep that ended early because a case failed is FAILED, not
                //   incomplete — exit-on-failure is a deliberate end, not a hijack.
                $verdict = match (true) {
-                  $failed > 0, $this->gated === false, $this->persisted === false => 'FAILED',
+                  $failed > 0, $this->gated === false, $this->persisted === false, $this->deaths > 0 => 'FAILED',
                   $this->completed === false => 'INCOMPLETE',
                   default => 'PASSED',
                };
@@ -1065,6 +1111,42 @@ class TestCommand extends Command
          return false;
       }
 
+      // ! With a retry, every suite runs in the pool — in a pool of one when the
+      //   run is serial: only a suite with a process of its own can be ended
+      //   whole, and run again, before the run is over
+      $retry = null;
+      $retryOption = $options['retry'] ?? null;
+      if ($this->worker === false && $this->isolated === false && $retryOption !== null) {
+         if (is_string($retryOption) === false) {
+            fwrite(STDERR, '[test] --retry requires how many times a failed suite runs again (e.g. --retry=1).' . PHP_EOL);
+
+            return false;
+         }
+         try {
+            $retry = Retries::parse($retryOption);
+         }
+         catch (InvalidArgumentException $Exception) {
+            fwrite(STDERR, '[test] ' . $this->clean($Exception->getMessage()) . PHP_EOL);
+
+            return false;
+         }
+         if ($this->sweeping === false) {
+            fwrite(STDERR, '[test] Drop --retry or --fail-fast: a retry waits for the whole run.' . PHP_EOL);
+
+            return false;
+         }
+         if (function_exists('proc_open') === false) {
+            fwrite(STDERR, '[test] --retry requires proc_open(), which is unavailable in this PHP build.' . PHP_EOL);
+
+            return false;
+         }
+      }
+      // ! A case may ask for its own retries, and no run knows before it ends
+      //   whether it had one. `--fail-fast` runs nothing twice
+      $Retries = $this->worker === false && $this->isolated === false && $this->sweeping && function_exists('proc_open')
+         ? new Retries($retry)
+         : null;
+
       $shardPart = null;
       $shardTotal = null;
       $shardOption = $options['shard'] ?? null;
@@ -1191,7 +1273,7 @@ class TestCommand extends Command
 
             return false;
          }
-         if ($targeted || $shardOption !== null || $parallelOption !== null || $failFast !== false) {
+         if ($targeted || $shardOption !== null || $parallelOption !== null || $retryOption !== null || $failFast !== false) {
             fwrite(STDERR, '[test] --coverage-merge aggregates existing snapshots without running suites; drop execution flags.' . PHP_EOL);
 
             return false;
@@ -1383,7 +1465,7 @@ class TestCommand extends Command
       // @ Build Coverage instance when requested
       $gated = true;
       $Coverage = null;
-      $parallelMode = $this->worker === false && $this->isolated === false && $parallel > 1;
+      $parallelMode = $this->worker === false && $this->isolated === false && ($parallel > 1 || $retry !== null);
       if (
          $coverageEnabled || $coverageDriver !== null || $coverageReport !== null || $coverageDiff
          || $coveragePaths !== [] || $Gate !== null
@@ -1514,7 +1596,8 @@ class TestCommand extends Command
                $Suites,
                $Coverage,
                is_string($workerCoverage) ? $workerCoverage : '',
-               is_string($workerSocket) ? $workerSocket : ''
+               is_string($workerSocket) ? $workerSocket : '',
+               isset($options['retry'])
             );
          }
          finally {
@@ -1558,9 +1641,9 @@ class TestCommand extends Command
          $this->Level = $resolvedOutput;
          Display::$segments = $isolatedClaim['segments'];
 
-         $passed = false;
+         $this->trace = $isolatedClaim['trace'];
          try {
-            $passed = $this->execute(
+            $this->execute(
                suiteDir: $targetSuiteDir,
                caseIndex: $targetCase,
                suiteIndex: $targetIndex,
@@ -1579,7 +1662,9 @@ class TestCommand extends Command
 
          $this->completed = true;
 
-         return $passed;
+         // : The verdict is in the report: any other status means the process
+         //   died after it (`isolate()`)
+         return true;
       }
 
       // ! How many suites this run is ACCOUNTABLE for — a fact of the run, not
@@ -1606,6 +1691,15 @@ class TestCommand extends Command
          $Scheduler = new Scheduler($Suites->directories, $HistoricalDurations);
          $plan = $Scheduler->plan($shardPart, $shardTotal);
       }
+      // ? A targeted run repeats what it was asked to run
+      else if ($retry !== null) {
+         $plan = [[
+            'index' => $suite_index,
+            'directory' => $Suites->directories[$suite_index - 1],
+            'weight' => 1.0,
+            'case' => $case_index,
+         ]];
+      }
 
       $MeasuredDurations = ($durationsLimit !== null || $durationsOut !== null)
          ? new Durations()
@@ -1614,9 +1708,14 @@ class TestCommand extends Command
       $MergedSnapshot = null;
       $parallelCoverageErrors = [];
       $parallelAborted = false;
+      $Suites->Retries = $Retries;
 
       if ($parallelMode) {
-         /** @var array<int, array{index: int, directory: string, weight: float}> $plan */
+         $outside = count($Suites->directories) - count($plan ?? []);
+         if ($outside > 0) {
+            $Suites->skipped += $outside;
+         }
+         /** @var array<int, array{index: int, directory: string, weight: float, case?: int}> $plan */
          [$MergedSnapshot, $parallelCoverageErrors, $parallelAborted] = $this->dispatch(
             Suites: $Suites,
             plan: $plan,
@@ -1626,13 +1725,17 @@ class TestCommand extends Command
             coverageNativeMode: $coverageNativeMode,
             options: $options,
             MeasuredDurations: $MeasuredDurations,
-            workerCwd: $workerCwd
+            workerCwd: $workerCwd,
+            Retries: $Retries
          );
          if ($this->interrupted !== 0) {
             $this->completed = true;
             exit(128 + $this->interrupted);
          }
          $Suites->summarize();
+         if ($Retries !== null) {
+            $this->conclude($Retries);
+         }
       }
       else {
          // ? A sweeping run visits every suite; quiet mutes the ACI per-case
@@ -1646,25 +1749,76 @@ class TestCommand extends Command
          Suite::$exitOnFailure = $this->sweeping === false;
          Suite::$quiet = $this->view === 'heatmap';
          Suite::$output = $Level;
+         // ! A suite may change it, and a retry begins the way this run did
+         /** @var array<string, string> $environment */
+         $environment = getenv();
 
          try {
             $Suites->iterate(
                suite: $suite_index,
                case: $case_index,
-               iterator: function (string $suite_dir, int $index, int $suite): Suite {
+               iterator: function (string $suite_dir, int $index, int $suite) use ($Retries): Suite {
+                  $cases = count(Results::$cases);
+                  $assertions = Assertions::$count;
+                  $failures = $this->failures;
+                  $started = microtime(true);
                   try {
-                     return $this->test($suite_dir, $index, $suite);
+                     $Suite = $this->test($suite_dir, $index, $suite);
                   }
                   catch (Throwable $Throwable) {
                      $this->record($Throwable, $suite_dir);
 
                      throw $Throwable;
                   }
+
+                  // ? What runs again is counted once, when its retries are over
+                  if (
+                     $Retries !== null
+                     && ($this->retries ?? []) !== []
+                     && $Retries->hold($this->report($Suite, $suite, $suite_dir, $cases, $assertions, $started))
+                  ) {
+                     array_splice(Results::$cases, $cases);
+                     Assertions::$count = $assertions;
+                     $this->failures = $failures;
+                  }
+
+                  return $Suite;
                },
                plan: $plan,
                Durations: $MeasuredDurations
             );
+            if ($Retries !== null && $Retries->pending !== []) {
+               // ! Counted as failed until here: their retries count them anew
+               $Suites->failed -= count($Retries->held);
+               // ! The suites ran in this process: a socket one of them left
+               //   open is still open here, and would be in the retry too
+               $this->release();
+               [$RetriedSnapshot, $retriedCoverageErrors] = $this->dispatch(
+                  Suites: $Suites,
+                  plan: [],
+                  parallel: 1,
+                  Coverage: $Coverage,
+                  coverageDriver: $coverageDriver,
+                  coverageNativeMode: $coverageNativeMode,
+                  options: $options,
+                  MeasuredDurations: null,
+                  workerCwd: $workerCwd,
+                  Retries: $Retries,
+                  environment: $environment
+               );
+               if ($this->interrupted !== 0) {
+                  $this->completed = true;
+                  exit(128 + $this->interrupted);
+               }
+               if ($RetriedSnapshot !== null) {
+                  $this->IsolatedSnapshots[] = $RetriedSnapshot;
+               }
+               $this->isolatedCoverageErrors = [...$this->isolatedCoverageErrors, ...$retriedCoverageErrors];
+            }
             $Suites->summarize();
+            if ($Retries !== null) {
+               $this->conclude($Retries);
+            }
          }
          finally {
             Suite::$exitOnFailure = $previousExit;
@@ -1827,7 +1981,7 @@ class TestCommand extends Command
       $this->completed = true;
 
       // :
-      return $Suites->failed === 0 && $this->failures === 0 && $gated && $this->persisted;
+      return $Suites->failed === 0 && $this->failures === 0 && $this->deaths === 0 && $gated && $this->persisted;
    }
 
    /**
@@ -1881,7 +2035,8 @@ class TestCommand extends Command
       Suites $Suites,
       null|Coverage $Coverage,
       string $coverageFile = '',
-      string $controlSocket = ''
+      string $controlSocket = '',
+      bool $tracing = false
    ): void
    {
       // ! Own process group so the coordinator can cleanly reap any forked E2E
@@ -1933,6 +2088,8 @@ class TestCommand extends Command
          }
          $failures = [];
          $crashed = false;
+         $death = null;
+         $message = '';
          // ! Only suppress crash synthesis on a legitimate --fail-fast exit after
          //   an assertion failure; in sweeping mode (or when no prior failure was
          //   recorded) an abrupt mid-suite exit or fatal error is always a crash.
@@ -1952,6 +2109,7 @@ class TestCommand extends Command
             $message = $isFatal
                ? "Worker terminated with fatal error in {$fatal['file']}:{$fatal['line']}: {$fatal['message']}"
                : "Worker process exited abruptly while running {$inflight['directory']}.";
+            $death = $this->death ?? $Suite->running ?? self::OUTSIDE;
             $failures[] = "(suite): {$message}";
             $cases[] = [
                'suite' => $inflight['directory'],
@@ -1973,6 +2131,10 @@ class TestCommand extends Command
             'assertions' => Assertions::$count - $inflight['assertionsBefore'],
             'elapsed_ms' => $elapsedMs,
             'cases' => $cases,
+            'records' => $Suite instanceof Suite ? $this->trim($Suite->records) : [],
+            'reached' => $Suite->reached ?? [],
+            'unrecorded' => $Suite->unrecorded ?? 0,
+            'death' => $death !== null ? ['message' => $message] + $death : null,
             'aborted' => true,
             'crashed' => $crashed,
             'tallied' => $this->tallied,
@@ -1985,7 +2147,7 @@ class TestCommand extends Command
          @fflush(STDOUT);
       });
 
-      // @@ Read commands (`RUN <token> <index> <nonce> <resultFile>` or `QUIT`)
+      // @@ Read commands (`RUN <token> <index>[/<case>] <nonce> <resultFile>` or `QUIT`)
       //   On POSIX, bind and unlink a per-dispatch Unix domain socket inside
       //   the 0700 slot directory and close BOTH server and client handles
       //   BEFORE executing the suite so zero control FDs leak to child processes.
@@ -2069,7 +2231,10 @@ class TestCommand extends Command
          }
 
          $runToken = $parts[1];
-         $suiteIndex = (int) $parts[2];
+         // ? `<index>/<case>` runs one case of the suite
+         $target = explode('/', $parts[2], 2);
+         $suiteIndex = (int) $target[0];
+         $caseIndex = (int) ($target[1] ?? 0);
          $nonce = $parts[3];
          $resultFile = $parts[4];
          if ($suiteIndex < 1 || isset($Suites->directories[$suiteIndex - 1]) === false) {
@@ -2085,6 +2250,8 @@ class TestCommand extends Command
             continue;
          }
          $suiteDir = $Suites->directories[$suiteIndex - 1];
+         $this->slot = dirname($resultFile);
+         $this->trace = $tracing ? $resultFile . Workers::TRACE : '';
 
          $casesBefore = count(Results::$cases);
          $assertionsBefore = Assertions::$count;
@@ -2101,39 +2268,25 @@ class TestCommand extends Command
          ];
 
          $Suite = null;
-         $failed = false;
          $thrown = null;
          try {
-            $Suite = $this->test($suiteDir, 0, $suiteIndex);
-            if ($Suite->failed > 0) {
-               $failed = true;
-            }
+            $Suite = $this->test($suiteDir, $caseIndex, $suiteIndex);
          }
          catch (Throwable $Throwable) {
             $this->record($Throwable, $suiteDir);
-            $failed = true;
             $origin = $Throwable::class;
             $thrown = "{$origin}: {$Throwable->getMessage()} in {$Throwable->getFile()}:{$Throwable->getLine()}";
          }
 
          $Resolved = $Suite ?? $this->Suite;
-         $elapsedMs = round((microtime(true) - $started) * 1000.0, 2);
-         $payload = [
-            'index' => $suiteIndex,
-            'directory' => $suiteDir,
-            'failed' => $failed,
-            'passed' => $Resolved instanceof Suite ? $Resolved->passed : 0,
-            'skipped' => $Resolved instanceof Suite ? $Resolved->skipped : 0,
-            'failed_cases' => $Resolved instanceof Suite ? max($failed ? 1 : 0, $Resolved->failed) : 1,
-            'assertions' => Assertions::$count - $assertionsBefore,
-            'elapsed_ms' => $elapsedMs,
-            'cases' => array_slice(Results::$cases, $casesBefore),
-            'tallied' => $this->tallied,
-         ];
-         if ($thrown !== null && ($Resolved === null || $this->view === 'heatmap')) {
-            $payload['crashed'] = true;
-            $payload['thrown'] = true;
-            $payload['failures'] = ["(suite): {$thrown}"];
+         $payload = $this->report($Resolved, $suiteIndex, $suiteDir, $casesBefore, $assertionsBefore, $started);
+         if ($thrown !== null) {
+            $payload['failed'] = true;
+            if ($Resolved === null || $this->view === 'heatmap') {
+               $payload['crashed'] = true;
+               $payload['thrown'] = true;
+               $payload['failures'] = ["(suite): {$thrown}"];
+            }
          }
 
          $encoded = json_encode(
@@ -2149,13 +2302,7 @@ class TestCommand extends Command
          //   (which trigger SIGPIPE in PHP's shutdown stream destructor after
          //   ext-pcntl restores default signal dispositions) and worker heap
          //   stays bounded across long PCOV runs.
-         gc_collect_cycles();
-         foreach (get_resources('stream') as $Stream) {
-            $metadata = @stream_get_meta_data($Stream);
-            if (str_contains($metadata['stream_type'], 'socket')) {
-               @fclose($Stream);
-            }
-         }
+         $this->release();
 
          @fflush(STDOUT);
          $this->announce($runToken, $nonce);
@@ -2174,6 +2321,93 @@ class TestCommand extends Command
             );
          }
          $Snapshot->write($coverageFile);
+      }
+   }
+
+   /**
+    * Report the outcome of one suite, as a worker hands it to its pool.
+    *
+    * @param null|Suite $Suite `null` when it never loaded.
+    * @param int $cases How many entries `Results::$cases` had before it ran.
+    * @param int $assertions The value of `Assertions::$count` before it ran.
+    * @param float $started When it started, from `microtime(true)`.
+    *
+    * @return array<string, mixed>
+    */
+   private function report (null|Suite $Suite, int $index, string $directory, int $cases, int $assertions, float $started): array
+   {
+      $failed = $Suite === null || $Suite->failed > 0;
+
+      return [
+         'index' => $index,
+         'directory' => $directory,
+         'failed' => $failed,
+         'passed' => $Suite->passed ?? 0,
+         'skipped' => $Suite->skipped ?? 0,
+         'failed_cases' => $Suite->failed ?? 1,
+         'assertions' => Assertions::$count - $assertions,
+         'elapsed_ms' => round((microtime(true) - $started) * 1000.0, 2),
+         'cases' => array_slice(Results::$cases, $cases),
+         'records' => $Suite !== null ? $this->trim($Suite->records) : [],
+         'reached' => $Suite->reached ?? [],
+         'unrecorded' => $Suite->unrecorded ?? 0,
+         'retries' => $this->retries ?? [],
+         'death' => $this->death,
+         'tallied' => $this->tallied,
+      ];
+   }
+
+   /**
+    * Trace what a SIGKILL would lose: the case under way and the ones that
+    * failed before it — for the pool, or the runner of an isolated child, to
+    * tell a retry what it has to prove.
+    */
+   private function trace (): void
+   {
+      // ? Nothing runs again, or a process that a suite forked
+      if ($this->trace === '' || getmypid() !== $this->owner) {
+         return;
+      }
+
+      $failed = [];
+      foreach ($this->Suite->records ?? [] as $record) {
+         if ($record['status'] !== 'failed') {
+            continue;
+         }
+
+         foreach (['description', 'message'] as $text) {
+            $excerpt = mb_substr($record[$text] ?? '', 0, self::EXCERPT);
+            if ($excerpt !== ($record[$text] ?? '')) {
+               $record[$text] = "{$excerpt}…";
+            }
+         }
+         $failed[] = $record;
+      }
+      $encoded = json_encode(
+         [
+            'death' => $this->death ?? $this->Suite->running ?? self::OUTSIDE,
+            'records' => $this->trim($failed),
+            'unrecorded' => $this->Suite->unrecorded ?? 0,
+         ],
+         JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE
+      );
+      // ? A trace that is not there says that nobody knows; an old one would lie
+      if (is_string($encoded) === false || $this->persist($this->trace, $encoded) === false) {
+         @unlink($this->trace);
+      }
+   }
+
+   /**
+    * Release the cyclic graphs and the socket streams the suites left behind.
+    */
+   private function release (): void
+   {
+      gc_collect_cycles();
+      foreach (get_resources('stream') as $Stream) {
+         $metadata = @stream_get_meta_data($Stream);
+         if (str_contains($metadata['stream_type'], 'socket')) {
+            @fclose($Stream);
+         }
       }
    }
 
@@ -2300,6 +2534,7 @@ class TestCommand extends Command
     *
     * @return null|array{
     *    report: string,
+    *    trace: string,
     *    coverage: string,
     *    registered: bool,
     *    suiteDir: string,
@@ -2449,6 +2684,7 @@ class TestCommand extends Command
 
       return [
          'report' => "{$canonicalDir}/report.json",
+         'trace' => ($decoded['trace'] ?? false) === true ? "{$canonicalDir}/report.json" . Workers::TRACE : '',
          'coverage' => ($decoded['coverage'] ?? false) === true ? "{$canonicalDir}/coverage.json" : '',
          'registered' => $registered,
          'suiteDir' => $suiteDir,
@@ -2502,7 +2738,7 @@ class TestCommand extends Command
       null|Coverage $Coverage,
       string $reportFile,
       string $coverageFile = ''
-   ): bool
+   ): void
    {
       // ! Own process group so the parent can cleanly reap any forked server
       //   descendants if this isolated child crashes or is interrupted
@@ -2553,7 +2789,9 @@ class TestCommand extends Command
 
          $crashed = $isFatal || $hasFailure === false || $this->sweeping === true;
          $failures = [];
+         $death = null;
          if ($crashed) {
+            $death = $Suite->running ?? self::OUTSIDE;
             $message = $isFatal
                ? "Isolated JIT: false child terminated with fatal error in {$fatal['file']}:{$fatal['line']}: {$fatal['message']}"
                : "Isolated JIT: false child exited abruptly while running {$suiteDir}.";
@@ -2584,6 +2822,8 @@ class TestCommand extends Command
             'finished' => ($Suite instanceof Suite && isSet($Suite->finished)) ? $Suite->finished : microtime(true),
             'assertions' => Assertions::$count - $assertionsBefore,
             'records' => $Suite instanceof Suite ? $Suite->records : [],
+            'reached' => $Suite->reached ?? [],
+            'death' => $death,
             'cases' => $cases,
             'tallied' => $crashed ? false : $this->tallied,
             'thrown' => null,
@@ -2627,7 +2867,9 @@ class TestCommand extends Command
          'finished' => ($Resolved instanceof Suite && isSet($Resolved->finished)) ? $Resolved->finished : microtime(true),
          'assertions' => Assertions::$count - $assertionsBefore,
          'records' => $Resolved instanceof Suite ? $Resolved->records : [],
+         'reached' => $Resolved->reached ?? [],
          'cases' => array_slice(Results::$cases, $casesBefore),
+         'retries' => $this->retries ?? [],
          'tallied' => $this->tallied,
          'thrown' => $thrown,
          'aborted' => false,
@@ -2659,8 +2901,6 @@ class TestCommand extends Command
       }
 
       @fflush(STDOUT);
-
-      return $thrown === null && $Suite->failed === 0;
    }
 
    /**
@@ -2712,6 +2952,7 @@ class TestCommand extends Command
       $exitCode = -1;
       $termsig = 0;
       $report = null;
+      $trace = null;
       $Snapshot = null;
       $coverageReadFailed = false;
       $parentGone = false;
@@ -2774,6 +3015,7 @@ class TestCommand extends Command
             'output' => $Output->value,
             'segments' => $segments,
             'coverage' => $coverageFile !== '',
+            'trace' => $this->trace !== '',
          ], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
          if ($this->persist("{$workspace}/.isolate.claim", $claimPayload) === false) {
             throw new RuntimeException("Could not persist isolated JIT: false claim for {$suiteDir}.");
@@ -2834,6 +3076,11 @@ class TestCommand extends Command
             }
          }
 
+         // ! From here on the cases are the child's: if this process dies, nobody
+         //   knows which one was under way
+         $this->death = ['case' => 0, 'file' => '', 'message' => ''];
+         $this->trace();
+
          $opened = @proc_open($command, $descriptors, $pipes, $working, $environment);
          if (is_resource($opened) === false) {
             throw new RuntimeException("Could not spawn isolated JIT: false child for {$suiteDir}.");
@@ -2853,6 +3100,11 @@ class TestCommand extends Command
             }
             if (function_exists('posix_getpgid')) {
                $group = @posix_getpgid($PID) === $PID;
+            }
+            // ! The child leads a group of its own: name it, for the pool to
+            //   end it if this worker dies first
+            if ($this->slot !== '') {
+               $this->persist("{$this->slot}/" . Workers::ISOLATED, (string) $PID);
             }
          }
 
@@ -3045,6 +3297,9 @@ class TestCommand extends Command
                   }
                }
             }
+            if ($report === null && $this->trace !== '') {
+               $trace = json_decode((string) @file_get_contents($reportFile . Workers::TRACE), true);
+            }
             if ($coverageFile !== '' && is_file($coverageFile)) {
                try {
                   $Snapshot = Snapshot::read($coverageFile);
@@ -3083,7 +3338,11 @@ class TestCommand extends Command
             }
             pcntl_async_signals($previousAsync);
          }
+         if ($this->slot !== '') {
+            @unlink("{$this->slot}/" . Workers::ISOLATED);
+         }
          self::reclaim($workspace);
+         $this->death = null;
       }
 
       if ($interrupted !== 0) {
@@ -3113,6 +3372,23 @@ class TestCommand extends Command
             $message = "Isolated JIT: false child exited {$exitCode} without writing a report for {$suiteDir}.";
          }
 
+         // ! What the child traced: the case it died in, and the ones that had failed
+         $this->bury(is_array($trace) ? ($trace['death'] ?? null) : null, $message);
+         if (is_array($trace)) {
+            $Suite->records = $this->restore($trace['records'] ?? null);
+            $Suite->failed = count($Suite->records) + (is_int($trace['unrecorded'] ?? null) ? $trace['unrecorded'] : 0);
+            $Suite->case = $this->death['case'] ?? 0;
+            foreach ($Suite->records as $record) {
+               Results::record(
+                  suite: $Suite->name,
+                  case: $record['case'],
+                  file: $record['file'],
+                  status: 'failed',
+                  message: $record['message']
+               );
+            }
+         }
+
          throw new RuntimeException($message);
       }
 
@@ -3129,32 +3405,12 @@ class TestCommand extends Command
          $Suite->elapsed = $Suite->finished - $Suite->started;
       }
 
-      /** @var array<int, array{case:int,file:string,status:string,results:array<int,bool|null>,description:null|string,message:null|string,debug:null|string,elapsed:null|string}> $records */
-      $records = [];
-      if (is_array($report['records'] ?? null)) {
-         foreach ($report['records'] as $entry) {
-            if (is_array($entry) === false) {
-               continue;
-            }
-            $results = [];
-            if (is_array($entry['results'] ?? null)) {
-               foreach ($entry['results'] as $item) {
-                  $results[] = is_bool($item) ? $item : null;
-               }
-            }
-            $records[] = [
-               'case' => is_int($entry['case'] ?? null) ? $entry['case'] : 0,
-               'file' => is_string($entry['file'] ?? null) ? $entry['file'] : '',
-               'status' => is_string($entry['status'] ?? null) ? $entry['status'] : 'skipped',
-               'results' => $results,
-               'description' => is_string($entry['description'] ?? null) ? $entry['description'] : null,
-               'message' => is_string($entry['message'] ?? null) ? $entry['message'] : null,
-               'debug' => is_string($entry['debug'] ?? null) ? $entry['debug'] : null,
-               'elapsed' => is_string($entry['elapsed'] ?? null) ? $entry['elapsed'] : null,
-            ];
-         }
+      $Suite->records = $this->restore($report['records'] ?? null);
+      foreach (is_array($report['reached'] ?? null) ? $report['reached'] : [] as $file => $results) {
+         $Suite->reached[$file] = is_array($results)
+            ? array_map(static fn (mixed $result): null|bool => is_bool($result) ? $result : null, array_values($results))
+            : false;
       }
-      $Suite->records = $records;
 
       $childAssertions = is_scalar($report['assertions'] ?? null)
          ? (int) $report['assertions']
@@ -3183,6 +3439,22 @@ class TestCommand extends Command
       }
 
       $this->tallied = ($report['tallied'] ?? false) === true;
+      $this->retries = [];
+      foreach (is_array($report['retries'] ?? null) ? $report['retries'] : [] as $case => $limit) {
+         if (is_int($case) && is_int($limit)) {
+            $this->retries[$case] = $limit;
+         }
+      }
+
+      // ? A child that reported ends with status 0, whatever it reported: one
+      //   that did not died later, and that is a failure of no case
+      $lost = ($report['aborted'] ?? false) !== true && ($termsig > 0 || $exitCode > 0);
+      if ($lost) {
+         $detail = trim($stderr);
+         $ending = $termsig > 0 ? "killed by signal {$termsig}" : "exited {$exitCode}";
+         $message = "Isolated JIT: false child {$ending} after it ran {$suiteDir}" . ($detail !== '' ? ": {$detail}" : '.');
+         $this->bury(null, $message);
+      }
 
       if (is_array($report['thrown'] ?? null)) {
          $thrownClass = is_string($report['thrown']['class'] ?? null) ? $report['thrown']['class'] : RuntimeException::class;
@@ -3190,7 +3462,7 @@ class TestCommand extends Command
          $thrownFile = is_string($report['thrown']['file'] ?? null) ? $report['thrown']['file'] : '';
          $thrownLine = is_int($report['thrown']['line'] ?? null) ? $report['thrown']['line'] : 0;
          $location = $thrownFile !== '' ? " (at {$thrownFile}:{$thrownLine})" : '';
-         $detail = "{$thrownMessage}{$location}";
+         $detail = "{$thrownMessage}{$location}" . ($lost ? " — then: {$message}" : '');
          throw match ($thrownClass) {
             LogicException::class => new LogicException($detail),
             InvalidArgumentException::class => new InvalidArgumentException($detail),
@@ -3211,8 +3483,16 @@ class TestCommand extends Command
             $crashDetail = "Isolated JIT: false child exited abruptly while running {$suiteDir}.";
          }
          $this->tallied = false;
+         $this->bury($report['death'] ?? null, $crashDetail);
 
          throw new RuntimeException($crashDetail);
+      }
+      if ($lost) {
+         $this->tallied = false;
+         // ! Every case had ended: the failure is the suite's
+         $Suite->case = 0;
+
+         throw new RuntimeException($message);
       }
 
       // @ Mirror Suite::summarize()'s incremental Results accounting so an
@@ -3243,6 +3523,60 @@ class TestCommand extends Command
       }
 
       return $Suite;
+   }
+
+   /**
+    * Bury the process of the active suite: keep the case that was under way when
+    * it died, and what ended it.
+    *
+    * @param mixed $death The case and its file, as it was reported; `null` when nobody knows.
+    */
+   private function bury (mixed $death, string $message): void
+   {
+      $death = is_array($death) ? $death : ['case' => 0, 'file' => ''];
+
+      $this->death = [
+         'case' => is_int($death['case'] ?? null) ? $death['case'] : 0,
+         'file' => is_string($death['file'] ?? null) ? $death['file'] : null,
+         'message' => $message,
+      ];
+   }
+
+   /**
+    * Restore the case records an isolated child wrote.
+    *
+    * @return array<int, array{case:int,file:string,status:string,results:array<int,bool|null>,description:null|string,message:null|string,debug:null|string,elapsed:null|string,thrown?:true}>
+    */
+   private function restore (mixed $entries): array
+   {
+      $records = [];
+      foreach (is_array($entries) ? $entries : [] as $entry) {
+         if (is_array($entry) === false) {
+            continue;
+         }
+         $results = [];
+         if (is_array($entry['results'] ?? null)) {
+            foreach ($entry['results'] as $item) {
+               $results[] = is_bool($item) ? $item : null;
+            }
+         }
+         $record = [
+            'case' => is_int($entry['case'] ?? null) ? $entry['case'] : 0,
+            'file' => is_string($entry['file'] ?? null) ? $entry['file'] : '',
+            'status' => is_string($entry['status'] ?? null) ? $entry['status'] : 'skipped',
+            'results' => $results,
+            'description' => is_string($entry['description'] ?? null) ? $entry['description'] : null,
+            'message' => is_string($entry['message'] ?? null) ? $entry['message'] : null,
+            'debug' => is_string($entry['debug'] ?? null) ? $entry['debug'] : null,
+            'elapsed' => is_string($entry['elapsed'] ?? null) ? $entry['elapsed'] : null,
+         ];
+         if (($entry['thrown'] ?? null) === true) {
+            $record['thrown'] = true;
+         }
+         $records[] = $record;
+      }
+
+      return $records;
    }
 
    /**
@@ -3300,10 +3634,13 @@ class TestCommand extends Command
    }
 
    /**
-    * Coordinate parallel suite execution across isolated worker subprocesses.
+    * Coordinate suite execution across isolated worker subprocesses: every
+    * `--parallel` run, a serial one with `--retry` in a pool of one, and the
+    * failed cases a serial run runs again (`$plan` is empty then).
     *
-    * @param array<int, array{index: int, directory: string, weight: float}> $plan
+    * @param array<int, array{index: int, directory: string, weight: float, case?: int}> $plan
     * @param array<string, bool|int|string> $options
+    * @param null|array<string, string> $environment The environment of the workers, `null` for this process's own.
     *
     * @return array{0: null|Snapshot, 1: array<int, string>, 2: bool} `[MergedSnapshot, coverageErrors, abortedByFailFast]`
     */
@@ -3316,31 +3653,17 @@ class TestCommand extends Command
       string $coverageNativeMode,
       array $options,
       null|Durations $MeasuredDurations,
-      null|string $workerCwd = null
+      null|string $workerCwd = null,
+      null|Retries $Retries = null,
+      #[SensitiveParameter] null|array $environment = null
    ): array
    {
-      $outside = count($Suites->directories) - count($plan);
-      if ($outside > 0) {
-         $Suites->skipped += $outside;
-      }
-
-      if ($plan === []) {
+      if ($plan === [] && ($Retries->pending ?? []) === []) {
          return [null, [], false];
       }
 
       // ! Build worker PHP command forwarding INI settings, scope, view, and driver
-      /** @var array<int, string> $argv */
-      $argv = (array) ($_SERVER['argv'] ?? []);
-      $entry = $argv[0] ?? (BOOTGLY_ROOT_DIR . 'bootgly');
-      if (is_file($entry) === false) {
-         $entry = BOOTGLY_ROOT_DIR . 'bootgly';
-      }
-      $canonicalEntry = realpath($entry);
-      if ($canonicalEntry !== false) {
-         $entry = $canonicalEntry;
-      }
-
-      $command = [PHP_BINARY, ...$this->forward(), $entry, 'test'];
+      $command = [PHP_BINARY, ...$this->forward(), $this->entry, 'test'];
 
       foreach (['bootgly', 'console', 'web'] as $flag) {
          if (isset($options[$flag])) {
@@ -3353,6 +3676,10 @@ class TestCommand extends Command
       }
       if ($this->sweeping === false) {
          $command[] = '--fail-fast';
+      }
+      // ! A worker retries nothing: it traces its cases, for a retry to be judged by
+      if ($Retries?->limit !== null) {
+         $command[] = "--retry={$Retries->limit}";
       }
       if (Results::$enabled === false) {
          $command[] = "--view={$this->view}";
@@ -3372,8 +3699,7 @@ class TestCommand extends Command
 
       // ! Sanitized worker environment — strip agent markers so the `bootgly`
       //   launcher never wraps workers in a second stdout-capturing process
-      /** @var array<string, string> $environment */
-      $environment = getenv();
+      $environment ??= getenv();
       foreach ([
          ...array_merge(...array_values(Agent::MARKERS)),
          'AI_AGENT',
@@ -3405,8 +3731,8 @@ class TestCommand extends Command
          coverage: $Coverage !== null
       );
 
-      // @ Execute pool and aggregate each completed suite report atomically
-      $unstarted = $Workers->execute($plan, function (array $report) use ($Suites, $MeasuredDurations): void {
+      // ! Aggregate one completed suite report atomically
+      $fold = static function (array $report) use ($Suites, $MeasuredDurations): void {
          $directory = is_string($report['directory'] ?? null) ? $report['directory'] : '';
          $elapsedMs = is_scalar($report['elapsed_ms'] ?? null) ? (float) $report['elapsed_ms'] : 0.0;
          if ($MeasuredDurations !== null && $directory !== '') {
@@ -3417,7 +3743,8 @@ class TestCommand extends Command
          if ($failed) {
             $Suites->failed++;
          }
-         else {
+         // ? A flaky suite is counted by `$Suites->flaky`, never as a pass
+         else if (($report['flaky'] ?? false) === false) {
             $Suites->passed++;
          }
 
@@ -3433,8 +3760,28 @@ class TestCommand extends Command
                   }
                }
             }
+         }
+      };
 
+      // @ Execute pool: aggregate and print each suite as it completes
+      $unstarted = $Workers->execute($plan, function (array $report) use ($fold): void {
+         // ? What runs again is counted once, when its retries are over
+         $attempt = is_int($report['attempt'] ?? null) ? $report['attempt'] : 0;
+         if ($attempt === 0 && ($report['held'] ?? false) === false) {
+            $fold($report);
+         }
+
+         if (Results::$enabled) {
             return;
+         }
+
+         $directory = is_string($report['directory'] ?? null) ? $report['directory'] : '';
+         if ($attempt > 0) {
+            $index = is_int($report['index'] ?? null) ? $report['index'] : 0;
+            $limit = is_int($report['limit'] ?? null) ? $report['limit'] : 0;
+            $clean = $this->clean($directory);
+            $case = is_int($report['case'] ?? null) && $report['case'] > 0 ? " case {$report['case']}" : '';
+            fwrite(STDOUT, "[test] retry {$attempt} of {$limit}: ({$index}) {$clean}{$case} ran again, alone" . PHP_EOL);
          }
 
          $stdout = is_string($report['stdout'] ?? null) ? $report['stdout'] : '';
@@ -3465,7 +3812,21 @@ class TestCommand extends Command
          if ($stderr !== '') {
             fwrite(STDERR, $stderr);
          }
-      });
+      }, $Retries);
+
+      // @@ The one report that counts for each suite that had a retry
+      foreach ($Retries->reports ?? [] as $report) {
+         $fold($report);
+      }
+
+      // @@ A worker that died with no suite left to blame fails the run itself
+      foreach ($Workers->deaths as $death) {
+         $this->deaths++;
+         Results::record(suite: '(worker)', case: 0, file: '', status: 'failed', message: $death);
+         if (Results::$enabled === false) {
+            fwrite(STDOUT, "\033[91m✘\033[0m " . $this->clean($death) . PHP_EOL);
+         }
+      }
 
       $Suites->skipped += $unstarted;
       $this->interrupted = $Workers->interrupted;
@@ -3478,7 +3839,7 @@ class TestCommand extends Command
          return [null, [], true];
       }
       if ($Workers->errors !== []) {
-         return [null, $Workers->errors, false];
+         return [null, array_values($Workers->errors), false];
       }
       if ($Workers->Snapshots === []) {
          return [null, [], false];
@@ -3492,6 +3853,69 @@ class TestCommand extends Command
       }
 
       return [$Merged, [], false];
+   }
+
+   /**
+    * Report what the retries found: in the results document, in the human
+    * summary, and as a warning and a job summary line on GitHub Actions.
+    */
+   private function conclude (Retries $Retries): void
+   {
+      // ? Nothing asked for a retry
+      if ($Retries->limit === null && $Retries->held === []) {
+         return;
+      }
+
+      if (Results::$enabled) {
+         Results::$retry = [
+            'limit' => $Retries->limit,
+            'refusal' => $Retries->refusal,
+            'recovered' => $Retries->recovered,
+            'flaky' => $Retries->flaky,
+            'failed' => $Retries->failed,
+         ];
+      }
+      else {
+         fwrite(STDOUT, $Retries->format());
+      }
+
+      // ? Outside GitHub, or nothing flaky. A container cell is given the
+      //   summary file alone: the suites take a user's paths there
+      $summary = getenv('GITHUB_STEP_SUMMARY');
+      $summary = is_string($summary) ? $summary : '';
+      if ($Retries->flaky === [] || ($summary === '' && getenv('GITHUB_ACTIONS') !== 'true')) {
+         return;
+      }
+
+      // @ STDERR: GitHub reads commands there too, and stdout may be a document
+      foreach ($Retries->annotate() as $command) {
+         fwrite(STDERR, $command . PHP_EOL);
+      }
+      if ($summary !== '') {
+         $items = implode(PHP_EOL, $Retries->digest()) . PHP_EOL;
+         if (@file_put_contents($summary, $items, FILE_APPEND | LOCK_EX) === false) {
+            $path = $this->clean($summary);
+            fwrite(STDERR, "[test] retry: the job summary could not be written to '{$path}'." . PHP_EOL);
+         }
+      }
+   }
+
+   /**
+    * Trim the case records of a suite to what a retry is judged by.
+    *
+    * @param array<int,array{case:int,file:string,status:string,results:array<int,bool|null>,description:null|string,message:null|string,debug:null|string,elapsed:null|string,thrown?:true}> $records
+    *
+    * @return list<array{case:int,file:string,status:string,results:array<int,bool|null>,description:null|string,message:null|string,thrown?:true}>
+    */
+   private function trim (array $records): array
+   {
+      $trimmed = [];
+      foreach ($records as $record) {
+         unset($record['debug'], $record['elapsed']);
+         $trimmed[] = $record;
+      }
+
+      return $trimmed;
    }
 
    /**
@@ -4018,6 +4442,7 @@ class TestCommand extends Command
       $Fieldset->title = '@#green: Test usage @;';
       $Fieldset->content = 'bootgly test @#Black: [suite] [case] @;@.;';
       $Fieldset->content .= 'bootgly test @#Black: --parallel[=N|auto] [--shard=K/N] [--durations[=N]] @;@.;';
+      $Fieldset->content .= 'bootgly test @#Black: [suite] [case] --retry=N @;@.;';
       $Fieldset->content .= 'bootgly test @#Black: [suite] --coverage [--coverage-export=PATH] @;@.;';
       $Fieldset->content .= 'bootgly test @#Black: --coverage-merge=GLOB [--coverage-report=FORMAT[:PATH]] @;@.;';
       $Fieldset->content .= 'bootgly test @#Black: [suite] --view=heatmap @;@.;';
@@ -4032,6 +4457,7 @@ class TestCommand extends Command
       $examples .= '@#Black:bootgly test 23 1@;' . PHP_EOL;
       $examples .= '@#Black:bootgly test --parallel=auto --durations=15@;  (parallel across CPU cores + top 15 slowest suites)' . PHP_EOL;
       $examples .= '@#Black:bootgly test --parallel=4 --shard=1/4 --durations-in=durations.json@;  (LPT-balanced CI shard)' . PHP_EOL;
+      $examples .= '@#Black:bootgly test --parallel=4 --retry=1@;  (run each failed suite again, alone; a pass is reported as flaky)' . PHP_EOL;
       $examples .= '@#Black:bootgly test --parallel=4 --coverage --coverage-export=shard-1.cov.json@;  (export raw coverage snapshot)' . PHP_EOL;
       $examples .= '@#Black:bootgly test --coverage-merge=\'shards/*.cov.json\' --coverage-path=Bootgly/ --coverage-floor=80@;  (merge snapshots + gate)' . PHP_EOL;
       $examples .= '@#Black:bootgly test --view=heatmap@;' . PHP_EOL;
@@ -4102,6 +4528,19 @@ class TestCommand extends Command
       //   the include must never be blamed on the previous suite
       $this->Suite = null;
       $this->tallied = false;
+      $this->retries = null;
+      $this->death = null;
+      // ! A probe Suite that a case builds is not the one this run traces, and
+      //   a case may run a suite by a runner of its own, in this process
+      $Tracer = Suite::$Tracer;
+      if ($this->trace !== '') {
+         Suite::$Tracer = function (Suite $Moved): void {
+            if ($Moved === $this->Suite) {
+               $this->trace();
+            }
+         };
+         $this->trace();
+      }
       $previousCount = Suites::$count;
       if ($suite !== null) {
          Suites::$count = $suite;
@@ -4365,12 +4804,14 @@ class TestCommand extends Command
          Suite::$quiet = $quiet;
          Suite::$output = $output;
          Suite::$Observer = null;
+         Suite::$Tracer = $Tracer;
          if ($suite !== null) {
             Suites::$count = $previousCount;
          }
          // @ Suite output — the suite's one line, under the Display and output
          //   level restored above, never from a forked worker
          if ($returned && $this->Suite instanceof Suite) {
+            $this->retries ??= $this->Suite->retries;
             $this->tally($this->Suite, $this->suite, $title);
          }
          if ($JIT !== false) {
@@ -4598,7 +5039,7 @@ class TestCommand extends Command
    /**
     * Map Suite records into heatmap cells — one per assertion, in execution order.
     *
-    * @param array<int,array{case:int,file:string,status:string,results:array<int,bool|null>,description:null|string,message:null|string,debug:null|string,elapsed:null|string}> $records
+    * @param array<int,array{case:int,file:string,status:string,results:array<int,bool|null>,description:null|string,message:null|string,debug:null|string,elapsed:null|string,thrown?:true}> $records
     *
     * @return array<int,string>
     */

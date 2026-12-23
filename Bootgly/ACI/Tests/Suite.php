@@ -86,6 +86,8 @@ class Suite
    public static Outputs $output = Outputs::Assertion;
    /** Runner-view observer — notified with the owning Suite after each case record. */
    public static null|Closure $Observer = null;
+   /** Runner trace — notified with the owning Suite each time it moves to another case, or is handed one, before that case runs. */
+   public static null|Closure $Tracer = null;
    // pretesting
    /** @var array<object> */
    public array $testables;
@@ -115,15 +117,81 @@ class Suite
    public int $skipped;
    /**
     * Files of the cases handed to a Tester — a case that ran, even when its
-    * runner does not record it (a Suite without `autoReport`).
-    * @var array<string,true>
+    * runner does not record it (a Suite without `autoReport`) — each with the
+    * results of its assertions, or `false` when it did not run to its end.
+    * @var array<string,false|array<int,bool|null>>
     */
-   private array $reached = [];
+   public array $reached = [];
+   /**
+    * Files of the cases handed to a Tester that declare `Test->retry`, with
+    * the number each one declares.
+    * @var array<string,int>
+    */
+   private array $declared = [];
+   /**
+    * How many times each failed case runs again, by case index — `[]` unless
+    * those cases alone decide this Suite: every failure is in a case that
+    * declares `Test->retry`, and every case of the run was reached.
+    * @var array<int,int>
+    */
+   public array $retries {
+      get {
+         // ? A failure without a record
+         if ($this->unrecorded !== 0) {
+            return [];
+         }
+
+         $retries = [];
+         $reached = $this->reached;
+         // @@
+         foreach ($this->records as $record) {
+            if ($record['status'] === 'failed') {
+               $retry = $this->declared[$record['file']] ?? null;
+               // ? A failure that is not of such a case
+               if ($retry === null || $record['case'] < 1) {
+                  return [];
+               }
+               $retries[$record['case']] = $retry;
+            }
+            if ($record['status'] !== 'skipped' || $record['message'] !== self::UNREACHED) {
+               $reached[$record['file']] = $record['results'];
+            }
+         }
+
+         // ? A case that did not run proves nothing, whatever a retry finds
+         foreach ($this->expect() as $file) {
+            if (isSet($reached[$file]) === false) {
+               return [];
+            }
+         }
+
+         // :
+         return $retries;
+      }
+   }
    /**
     * Ordered per-case records (status + per-assertion results) for runner views.
-    * @var array<int,array{case:int,file:string,status:string,results:array<int,bool|null>,description:null|string,message:null|string,debug:null|string,elapsed:null|string}>
+    * `thrown` tells a failure that is of no assertion: the last result, a
+    * `false`, stands for the Throwable that ended the case.
+    * @var array<int,array{case:int,file:string,status:string,results:array<int,bool|null>,description:null|string,message:null|string,debug:null|string,elapsed:null|string,thrown?:true}>
     */
    public array $records;
+   /**
+    * How many failures this Suite only counts: no record tells of them, so
+    * nobody knows of which case they are.
+    */
+   public int $unrecorded {
+      get {
+         $unrecorded = $this->failed;
+         foreach ($this->records as $record) {
+            if ($record['status'] === 'failed') {
+               $unrecorded--;
+            }
+         }
+
+         return $unrecorded;
+      }
+   }
    /**
     * Whether this run expects cases and not one ran, nor was even handed to a
     * Tester: whatever drove the Suite never ran them. A case recorded only as
@@ -188,7 +256,55 @@ class Suite
    public float $finished;
    public float $elapsed;
    // # Output
-   public int $case = 0;
+   public int $case = 0 {
+      set {
+         $this->case = $value;
+         $this->handed = null;
+
+         if (self::$Tracer !== null) {
+            (self::$Tracer)($this);
+         }
+      }
+   }
+   /**
+    * The last case handed to a Tester since `case` moved: a runner does not have
+    * to move it.
+    * @var null|array{case:int,file:string}
+    */
+   private null|array $handed = null;
+   /**
+    * The case under way: the one the run is at, when it neither ran to its end
+    * nor has a record — `null` between two cases, `file` empty when this Suite
+    * registers no such case.
+    * @var null|array{case:int,file:string}
+    */
+   public null|array $running {
+      get {
+         $running = $this->handed;
+         if ($running === null) {
+            if ($this->case < 1) {
+               return null;
+            }
+            $running = ['case' => $this->case, 'file' => $this->expect()[$this->case] ?? ''];
+         }
+
+         ['case' => $case, 'file' => $file] = $running;
+         if ($file === '') {
+            return $running;
+         }
+         if (($this->reached[$file] ?? false) !== false) {
+            return null;
+         }
+         // ? A Suite may list one file twice: only its own record ends a case
+         foreach ($this->records as $record) {
+            if ($record['file'] === $file && $record['case'] === $case) {
+               return null;
+            }
+         }
+
+         return $running;
+      }
+   }
    public int $target;
    public static int $width = 0;
    /** Whether this Suite's header banner already printed to an unmuted Display */
@@ -489,9 +605,20 @@ class Suite
 
       $Test->Fixture ??= $this->Fixture;
 
+      $running = self::$Tracer !== null ? $this->running : null;
+
       $this->Tester = new Tester($this, $Test);
       // ! Reached — never settled as "not reached", recorded or not
-      $this->reached[$Test->file ?? (current($this->tests) ?: '')] = true;
+      $file = $Test->file ?? (current($this->tests) ?: '');
+      $this->reached[$file] = false;
+      $this->handed = ['case' => $Test->case ?? 0, 'file' => $file];
+      if ($Test->retry !== null) {
+         $this->declared[$file] = $Test->retry;
+      }
+      // ? Told already by a runner that moved `case` to it
+      if (self::$Tracer !== null && $this->running !== $running) {
+         (self::$Tracer)($this);
+      }
 
       if (key($this->tests) < $this->assertions) {
          next($this->tests);
@@ -671,7 +798,7 @@ class Suite
       // !
       $recorded = $this->reached;
       foreach ($this->records as $record) {
-         $recorded[$record['file']] = true;
+         $recorded[$record['file']] = $record['results'];
       }
 
       // @@
@@ -680,7 +807,7 @@ class Suite
          if (isSet($recorded[$file])) {
             continue;
          }
-         $recorded[$file] = true;
+         $recorded[$file] = false;
 
          $unreached++;
          $this->skipped++;

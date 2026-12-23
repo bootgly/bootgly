@@ -16,6 +16,7 @@ use const JSON_THROW_ON_ERROR;
 use const SIGINT;
 use const SIGKILL;
 use const SIGTERM;
+use function array_column;
 use function array_shift;
 use function basename;
 use function bin2hex;
@@ -23,6 +24,7 @@ use function chmod;
 use function clearstatcache;
 use function closedir;
 use function count;
+use function ctype_digit;
 use function defined;
 use function dirname;
 use function explode;
@@ -35,6 +37,7 @@ use function function_exists;
 use function fwrite;
 use function is_array;
 use function is_file;
+use function is_int;
 use function is_resource;
 use function is_string;
 use function json_decode;
@@ -92,12 +95,18 @@ use Bootgly\ACI\Tests\Coverage\Snapshot;
  * planned queue as workers become idle, multiplexes stdout/stderr via
  * `stream_select()` without deadlocking pipes, handles abrupt crashes and
  * `--fail-fast` teardown without leaving orphan processes, and collects one
- * raw `Coverage\Snapshot` per worker when coverage is active.
+ * raw `Coverage\Snapshot` per worker when coverage is active. A failed suite, or
+ * one failed case of it, can run again, alone and in a fresh worker, once every
+ * other suite has ended (`Retries`). A worker that dies fails the suite it was
+ * running, even when that one had reported; one that dies when its suites are
+ * over fails the run (`$deaths`).
  *
  * @phpstan-type WorkerInflight array{index: int, directory: string, nonce: string, file: string, started: float}
  * @phpstan-type WorkerSlot array{
  *    slot: int,
  *    token: string,
+ *    target: string,
+ *    suite: string,
  *    directory: string,
  *    coverage: null|string,
  *    Process: resource,
@@ -121,6 +130,22 @@ final class Workers
     * one suite's structured result JSON.
     */
    public const string MARKER = '__BOOTGLY_WORKER_DONE__';
+   /**
+    * File of a worker's slot directory with the PID that leads the process
+    * group of the isolated `JIT: false` child it is running. The worker ends
+    * that group itself and removes the file; a worker that died left both.
+    */
+   public const string ISOLATED = 'isolated.pid';
+   /**
+    * Suffix of the file, beside a suite's result file, where a worker started
+    * with `--retry` keeps what a SIGKILL would lose: the case under way and the
+    * ones that failed before it.
+    */
+   public const string TRACE = '.trace';
+   /**
+    * The largest process ID a system call takes (`pid_t` is a signed 32-bit integer).
+    */
+   private const int LARGEST_PID = 0x7FFFFFFF;
 
    // * Config
    /**
@@ -167,9 +192,17 @@ final class Workers
    /**
     * Coverage collection errors encountered while gathering worker snapshots.
     *
-    * @var array<int, string>
+    * @var array<int|string, string>
     */
    public private(set) array $errors = [];
+   /**
+    * How each worker died that ended badly after the last of its suites had
+    * reported: a failure of the run, of no suite it could name. An interrupted
+    * run records none from then on: the signal may have ended the worker too.
+    *
+    * @var list<string>
+    */
+   public private(set) array $deaths = [];
    /**
     * Total number of worker slots spawned during execution.
     */
@@ -182,6 +215,25 @@ final class Workers
     * POSIX signal number (`SIGINT`/`SIGTERM`) that interrupted execution, or `0` if none.
     */
    public private(set) int $interrupted = 0;
+   /**
+    * Whether each worker runs one suite only, so that its coverage snapshot
+    * holds the hits of that suite alone and can be dropped with its attempt.
+    */
+   private bool $solo = false;
+   /**
+    * Coverage snapshot files of a solo pool, by what each worker ran (see
+    * `target()`) — read once every retry is over.
+    *
+    * @var array<int|string, string>
+    */
+   private array $exports = [];
+   /**
+    * Process groups this pool ended and nobody has seen gone yet — recorded
+    * only when failed suites run again.
+    *
+    * @var null|list<int>
+    */
+   private null|array $groups = null;
 
 
    /**
@@ -248,28 +300,38 @@ final class Workers
     * Execute all planned suites across the worker pool and invoke `$Handler`
     * with each suite's completed result payload.
     *
-    * @param array<int, array{index: int, directory: string, weight: float}> $plan
+    * With `$Retries`, what it holds runs again once the plan is over: alone, in
+    * a worker of its own, up to the `limit` of each one or until it passes.
+    * Every worker of the plan was reaped by then, its process group with it, so
+    * nothing of the first attempt is left to disturb the next one. `$Handler`
+    * receives each attempt, numbered by `attempt` (`0` is the plan's own, `held`
+    * when it waits for its retries); `$Retries->reports` has the one that counts
+    * for each suite held. An interrupted plan retries nothing. An empty plan
+    * runs only what `$Retries` already holds.
+    *
+    * @param array<int, array{index: int, directory: string, weight: float, case?: int}> $plan A `case` (1-based) runs that case only.
     * @param Closure(array<string, mixed>): void $Handler
     *
     * @return int Number of suites left unstarted or aborted after `--fail-fast` or a signal.
     */
-   public function execute (array $plan, Closure $Handler): int
+   public function execute (array $plan, Closure $Handler, null|Retries $Retries = null): int
    {
       $this->Snapshots = [];
       $this->errors = [];
+      $this->deaths = [];
       $this->spawned = 0;
       $this->aborted = false;
       $this->interrupted = 0;
+      // ! Only a suite that may run again whole has its hits dropped
+      $this->solo = $this->coverage && $Retries?->limit !== null;
+      $this->exports = [];
+      $this->groups = $Retries === null ? null : [];
 
-      if ($plan === []) {
+      if ($plan === [] && ($Retries->pending ?? []) === []) {
          return 0;
       }
 
-      $queue = $plan;
-      $limit = min($this->concurrency, count($queue));
-      $aborted = false;
       $interrupted = 0;
-      $unstarted = 0;
 
       // ! Trap SIGINT/SIGTERM while the pool is active so Ctrl+C or a CI
       //   budget timeout aborts every worker process group cleanly instead
@@ -291,6 +353,151 @@ final class Workers
             });
          }
       }
+
+      try {
+         if ($Retries === null) {
+            return $this->drive($plan, $Handler, $interrupted);
+         }
+
+         $cases = array_column($plan, 'case', 'index');
+         $unstarted = $this->drive($plan, static function (array $report) use ($Handler, $Retries, $cases): void {
+            $index = is_int($report['index'] ?? null) ? $report['index'] : 0;
+            $report['attempt'] = 0;
+            $report['held'] = $Retries->hold($report, $cases[$index] ?? 0);
+            $Handler($report);
+         }, $interrupted);
+         $this->repeat($Handler, $interrupted, $Retries);
+         $this->gather($interrupted);
+         // ? A signal after the last check of the pool still ends the run
+         if ($this->interrupted === 0 && self::intercept($interrupted) !== 0) {
+            $this->interrupted = $interrupted;
+            $this->aborted = true;
+         }
+
+         return $unstarted;
+      }
+      finally {
+         self::purge($this->workspace);
+
+         if ($previousAsync !== null) {
+            foreach ($previousHandlers as $sig => $Saved) {
+               pcntl_signal($sig, $Saved);
+            }
+            pcntl_async_signals($previousAsync);
+         }
+      }
+   }
+
+   /**
+    * Run what `$Retries` holds again, one at a time, each until it passes or
+    * its attempts are over.
+    *
+    * @param Closure(array<string, mixed>): void $Handler
+    */
+   private function repeat (Closure $Handler, int &$interrupted, Retries $Retries): void
+   {
+      // @@
+      foreach ($Retries->pending as $item) {
+         for ($attempt = 1; $attempt <= $item['limit']; $attempt++) {
+            // ? An interrupted run starts no retry
+            if ($this->aborted || self::intercept($interrupted) !== 0) {
+               $this->interrupted = $interrupted;
+               $this->aborted = true;
+
+               return;
+            }
+
+            // ! Nothing of the attempts before this one is left to hold a port or a file
+            $this->settle();
+
+            // ! The attempt measures its coverage anew: in a solo pool, over what
+            //   the same target measured before
+            $measured = [$this->Snapshots, $this->exports, $this->errors];
+            if ($this->solo) {
+               unset($this->errors[self::target($item)]);
+            }
+
+            $passed = false;
+            $this->drive([$item], static function (array $report) use ($Handler, $Retries, $item, $attempt, &$passed): void {
+               $report['attempt'] = $attempt;
+               $report['limit'] = $item['limit'];
+               $report['case'] = $item['case'];
+               $passed = $Retries->judge($report, $item['case']);
+               $Handler($report);
+            }, $interrupted);
+            if ($passed) {
+               break;
+            }
+
+            // @ A retry that failed measures nothing
+            [$this->Snapshots, $this->exports, $this->errors] = $measured;
+         }
+      }
+   }
+
+   /**
+    * Wait until every process group this pool killed is gone: a SIGKILL returns
+    * before its targets have released what they held.
+    */
+   private function settle (): void
+   {
+      if (function_exists('posix_kill') === false) {
+         return;
+      }
+
+      // ! Bounded: where no init reaps them, dead orphans stay in their group, holding nothing
+      $deadline = microtime(true) + 2.0;
+      foreach ($this->groups ?? [] as $PID) {
+         while (@posix_kill(-$PID, 0) && microtime(true) < $deadline) {
+            usleep(5_000);
+         }
+      }
+      $this->groups = [];
+   }
+
+   /**
+    * Merge the coverage snapshots of a solo pool into one, reading a file at a
+    * time: there is one per suite. A signal ends it.
+    */
+   private function gather (int &$interrupted): void
+   {
+      if ($this->solo === false) {
+         return;
+      }
+
+      $Merged = null;
+      foreach ($this->exports as $target => $file) {
+         if (self::intercept($interrupted) !== 0) {
+            return;
+         }
+
+         try {
+            $Snapshot = Snapshot::read($file);
+            $Merged = $Merged === null ? $Snapshot : Snapshot::merge([$Merged, $Snapshot]);
+         }
+         catch (Throwable $Throwable) {
+            $this->errors[$target] = "Suite {$target}: {$Throwable->getMessage()}";
+         }
+      }
+
+      if ($Merged !== null) {
+         $this->Snapshots = [$Merged];
+      }
+   }
+
+   /**
+    * Drive the worker pool over a queue of suites until each one has reported.
+    *
+    * @param array<int, array{index: int, directory: string, weight: float, case?: int}> $queue
+    * @param Closure(array<string, mixed>): void $Handler
+    *
+    * @return int Number of suites left unstarted or aborted after `--fail-fast` or a signal.
+    */
+   private function drive (array $queue, Closure $Handler, int &$interrupted): int
+   {
+      $limit = min($this->concurrency, count($queue));
+      $aborted = false;
+      $unstarted = 0;
 
       /** @var array<int, WorkerSlot> $pool */
       $pool = [];
@@ -408,7 +615,8 @@ final class Workers
                         break;
                      }
 
-                     $next = array_shift($queue);
+                     // ? A solo worker leaves the next suite to its replacement
+                     $next = $this->solo ? null : array_shift($queue);
                      if ($next !== null) {
                         $this->dispatch($worker, $next);
                      }
@@ -450,7 +658,7 @@ final class Workers
                   if (self::intercept($interrupted) !== 0) {
                      break;
                   }
-                  $crashed = $this->reap($worker, $status);
+                  $crashed = $this->reap($worker, $status, $interrupted);
                   unset($pool[$slot]);
 
                   if ($crashed !== null) {
@@ -465,7 +673,7 @@ final class Workers
                      break;
                   }
 
-                  // @ Replace a crashed worker if more work remains
+                  // @ Replace a crashed or solo worker if more work remains
                   if ($queue !== []) {
                      $replacement = ++$this->spawned;
                      $fresh = $this->spawn($replacement);
@@ -500,14 +708,6 @@ final class Workers
       finally {
          if ($pool !== []) {
             $this->abort($pool);
-         }
-         self::purge($this->workspace);
-
-         if ($previousAsync !== null) {
-            foreach ($previousHandlers as $sig => $Saved) {
-               pcntl_signal($sig, $Saved);
-            }
-            pcntl_async_signals($previousAsync);
          }
       }
 
@@ -608,6 +808,8 @@ final class Workers
       return [
          'slot' => $slot,
          'token' => $token,
+         'target' => '',
+         'suite' => '',
          'directory' => $directory,
          'coverage' => $coverage,
          'Process' => $Process,
@@ -628,7 +830,7 @@ final class Workers
     * idle worker over its control channel.
     *
     * @param WorkerSlot $worker
-    * @param array{index: int, directory: string, weight: float} $item
+    * @param array{index: int, directory: string, weight: float, case?: int} $item
     */
    private function dispatch (array &$worker, array $item): void
    {
@@ -636,6 +838,8 @@ final class Workers
       $index = $item['index'];
       $file = "{$worker['directory']}/suite-{$index}-{$nonce}.json";
 
+      $worker['target'] = self::target($item);
+      $worker['suite'] = $item['directory'];
       $worker['inflight'] = [
          'index' => $index,
          'directory' => $item['directory'],
@@ -644,8 +848,20 @@ final class Workers
          'started' => microtime(true),
       ];
 
-      $worker['pending'] = "RUN {$worker['token']} {$index} {$nonce} {$file}\n";
+      $worker['pending'] = "RUN {$worker['token']} {$worker['target']} {$nonce} {$file}\n";
       $this->deliver($worker);
+   }
+
+   /**
+    * Compose what a worker is told to run: a suite, or `<suite>/<case>`.
+    *
+    * @param array{index: int, case?: int, ...} $item
+    */
+   private static function target (array $item): string
+   {
+      $case = $item['case'] ?? 0;
+
+      return $case > 0 ? "{$item['index']}/{$case}" : (string) $item['index'];
    }
 
    /**
@@ -800,6 +1016,7 @@ final class Workers
             'stdout' => $capturedStdout,
             'stderr' => $capturedStderr,
             'crashed' => true,
+            'death' => ['case' => 0, 'file' => '', 'message' => 'Parallel worker completed without writing its suite result payload.'],
          ];
       }
 
@@ -816,10 +1033,11 @@ final class Workers
     *
     * @param WorkerSlot $worker
     * @param array{command: string, pid: int, running: bool, signaled: bool, stopped: bool, exitcode: int, termsig: int, stopsig: int} $status
+    * @param int $interrupted The signal that interrupted the run, or `0`.
     *
     * @return null|array<string, mixed>
     */
-   private function reap (array &$worker, array $status): null|array
+   private function reap (array &$worker, array $status, int &$interrupted): null|array
    {
       $inflight = $worker['inflight'];
       $worker['inflight'] = null;
@@ -845,17 +1063,37 @@ final class Workers
       );
 
       // @ Reap the worker and kill any orphaned descendants in its process group
+      // ! A dying process closes its pipes before it can be waited for, and only
+      //   its status tells the signal
+      $deadline = microtime(true) + 2.0;
+      while ($status['running'] && microtime(true) < $deadline) {
+         usleep(1_000);
+         $status = proc_get_status($worker['Process']);
+      }
       $exitCode = $status['exitcode'];
       $signal = $status['termsig'];
       $closed = proc_close($worker['Process']);
       if ($exitCode === -1 && $closed >= 0) {
          $exitCode = $closed;
       }
-      self::signal($PID, defined('SIGKILL') ? (int) SIGKILL : 9, $ownedGroup, alive: false);
+      $this->kill($worker, $ownedGroup, alive: false);
+      // ! Nobody reads it any more, and a run that retries has a slot per attempt
+      self::purge("{$worker['directory']}/storage");
 
       // @ Graceful exit: collect worker coverage snapshot if requested
       if ($inflight === null) {
-         if ($this->coverage && is_string($worker['coverage'])) {
+         // ? A signal that reached this process may have reached its workers too
+         if (($signal > 0 || $exitCode > 0) && self::intercept($interrupted) === 0) {
+            $ending = $signal > 0 ? "was killed by signal {$signal}" : "exited with code {$exitCode}";
+            $stderr = trim($worker['stderr']);
+            $this->deaths[] = "A worker process {$ending} after its last suite, {$worker['suite']}."
+               . ($stderr !== '' ? ' ' . substr($stderr, -400) : '');
+         }
+
+         if ($this->solo && is_string($worker['coverage'])) {
+            $this->exports[$worker['target']] = $worker['coverage'];
+         }
+         else if ($this->coverage && is_string($worker['coverage'])) {
             try {
                $this->Snapshots[] = Snapshot::read($worker['coverage']);
             }
@@ -871,12 +1109,19 @@ final class Workers
       //   coverage (its earlier suites' hits never reached disk) and salvage any
       //   partial result written by the worker's shutdown handler.
       if ($this->coverage) {
-         $this->errors[] = "Worker slot {$worker['slot']} exited while running {$inflight['directory']} before exporting its coverage snapshot.";
+         $error = "Worker slot {$worker['slot']} exited while running {$inflight['directory']} before exporting its coverage snapshot.";
+         if ($this->solo) {
+            $this->errors[$worker['target']] = $error;
+         }
+         else {
+            $this->errors[] = $error;
+         }
       }
 
       $elapsedMs = round((microtime(true) - $inflight['started']) * 1000.0, 2);
       $report = $this->read($inflight['file']);
-      if ($report !== null) {
+      // ? Its shutdown handler wrote it, and named what ended the suite
+      if ($report !== null && ($report['aborted'] ?? false) === true) {
          $report['failed'] = true;
          $report['stdout'] = $worker['stdout'];
          $report['stderr'] = $worker['stderr'];
@@ -884,13 +1129,44 @@ final class Workers
          return $report;
       }
 
+      $moment = $report !== null ? 'after it ran' : 'while running';
       $reason = $signal > 0
-         ? "Worker process killed by signal {$signal} while running {$inflight['directory']}."
-         : "Worker process exited abruptly (code {$exitCode}) while running {$inflight['directory']}.";
+         ? "Worker process killed by signal {$signal} {$moment} {$inflight['directory']}."
+         : "Worker process exited abruptly (code {$exitCode}) {$moment} {$inflight['directory']}.";
       $stderr = trim($worker['stderr']);
       if ($stderr !== '') {
          $reason .= ' ' . substr($stderr, -400);
       }
+      $crash = [
+         'suite' => $inflight['directory'],
+         'case' => 0,
+         'file' => '',
+         'status' => 'failed',
+         'message' => $reason,
+         'elapsed_ms' => $elapsedMs,
+         'skips' => [],
+      ];
+
+      // ! The suite had reported: the death is one more failure of it, of no
+      //   case it could name — what it left behind ended the process
+      if ($report !== null) {
+         return [
+            'failed' => true,
+            'failed_cases' => (is_int($report['failed_cases'] ?? null) ? $report['failed_cases'] : 0) + 1,
+            'cases' => [...(is_array($report['cases'] ?? null) ? $report['cases'] : []), $crash],
+            'failures' => [...(is_array($report['failures'] ?? null) ? $report['failures'] : []), "(suite): {$reason}"],
+            'stdout' => $worker['stdout'],
+            'stderr' => $worker['stderr'],
+            'crashed' => true,
+            'thrown' => false,
+            'death' => ['case' => 0, 'file' => '', 'message' => $reason],
+         ] + $report;
+      }
+
+      // ! It left no report: what it traced names the case, and the ones that
+      //   had failed. Without a trace nobody knows which case it was
+      $trace = $this->read($inflight['file'] . self::TRACE);
+      $death = is_array($trace['death'] ?? null) ? $trace['death'] : ['case' => 0, 'file' => ''];
 
       return [
          'index' => $inflight['index'],
@@ -901,21 +1177,15 @@ final class Workers
          'failed_cases' => 1,
          'assertions' => 0,
          'elapsed_ms' => $elapsedMs,
-         'cases' => [[
-            'suite' => $inflight['directory'],
-            'case' => 0,
-            'file' => '',
-            'status' => 'failed',
-            'message' => $reason,
-            'elapsed_ms' => $elapsedMs,
-            'skips' => [],
-         ]],
-         'records' => [],
+         'cases' => [$crash],
+         'records' => is_array($trace['records'] ?? null) ? $trace['records'] : [],
+         'unrecorded' => is_int($trace['unrecorded'] ?? null) ? $trace['unrecorded'] : 0,
          'failures' => ["(suite): {$reason}"],
          'title' => $inflight['directory'],
          'stdout' => $worker['stdout'],
          'stderr' => $worker['stderr'],
          'crashed' => true,
+         'death' => ['message' => $reason] + $death,
       ];
    }
 
@@ -1042,7 +1312,7 @@ final class Workers
       //   (and any still-running worker PID) without signaling reaped PIDs
       foreach ($pool as $slot => &$worker) {
          $alive = isset($dead[$slot]) === false;
-         self::signal($worker['PID'], $sigkill, $worker['group'], alive: $alive);
+         $this->kill($worker, $worker['group'], alive: $alive);
          if ($alive) {
             @proc_terminate($worker['Process'], $sigkill);
          }
@@ -1054,6 +1324,33 @@ final class Workers
          @proc_close($worker['Process']);
       }
       unset($worker);
+   }
+
+   /**
+    * Kill what is left of a worker: its process group and, when it died while
+    * it ran a `JIT: false` suite, the group of that suite's own process.
+    *
+    * @param WorkerSlot $worker
+    */
+   private function kill (array $worker, bool $group, bool $alive): void
+   {
+      $sigkill = defined('SIGKILL') ? (int) SIGKILL : 9;
+
+      self::signal($worker['PID'], $sigkill, $group, alive: $alive);
+      if ($this->groups !== null && $group) {
+         $this->groups[] = $worker['PID'];
+      }
+
+      // ? A leader is a PID above 1: `kill(-1)` reaches every process of the
+      //   user. A number no PID can be was not written by the runner
+      $isolated = trim((string) @file_get_contents("{$worker['directory']}/" . self::ISOLATED));
+      if (ctype_digit($isolated) === false || (int) $isolated <= 1 || (int) $isolated > self::LARGEST_PID) {
+         return;
+      }
+      self::signal((int) $isolated, $sigkill, group: true, alive: false);
+      if ($this->groups !== null) {
+         $this->groups[] = (int) $isolated;
+      }
    }
 
    /**

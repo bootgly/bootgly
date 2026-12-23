@@ -12,6 +12,7 @@ namespace Bootgly\ACI\Tests\Suite;
 
 
 use Closure;
+use InvalidArgumentException;
 
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Fixture;
@@ -51,6 +52,15 @@ class Test
     * E2E) may invoke prepare() ahead of time without conflict.
     */
    public null|Fixture $Fixture;
+   /**
+    * How many times this case runs again when it fails (`>= 1`), `null` for
+    * never: alone, in a fresh process, once every suite of the run has ended.
+    *
+    * For a case with a known defect that makes it fail now and then: a pass on
+    * a retry is reported as flaky, never as a pass. A comment beside it names
+    * the defect, and both leave when that is fixed.
+    */
+   public private(set) null|int $retry;
 
    // * Data
    /**
@@ -87,8 +97,14 @@ class Test
       bool $ignore = false,
       null|Closure $retest = null,
       null|Fixture $Fixture = null,
+      null|int $retry = null,
    )
    {
+      // ?
+      if ($retry !== null && $retry < 1) {
+         throw new InvalidArgumentException("A test case retry must be >= 1, got {$retry}.");
+      }
+
       // * Config
       $this->description = $description;
       $this->Separator = $Separator ?? new Separator;
@@ -96,6 +112,7 @@ class Test
       $this->ignore = $ignore;
       $this->retest = $retest;
       $this->Fixture = $Fixture;
+      $this->retry = $retry;
 
       // * Data
       $this->test = $test;

@@ -317,6 +317,7 @@ return new Lint(
       new Exemption(rule: Rules::Sections, path: 'Bootgly/ACI/Tests/Suite.php', reason: $writable, symbol: 'Suite::$failed'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/ACI/Tests/Suite.php', reason: $writable, symbol: 'Suite::$finished'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/ACI/Tests/Suite.php', reason: $writable, symbol: 'Suite::$passed'),
+      new Exemption(rule: Rules::Sections, path: 'Bootgly/ACI/Tests/Suite.php', reason: 'Its Tester writes it, and the runner that folds an isolated child, as they write `records`', symbol: 'Suite::$reached'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/ACI/Tests/Suite.php', reason: $writable, symbol: 'Suite::$records'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/ACI/Tests/Suite.php', reason: $writable, symbol: 'Suite::$skipped'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/ACI/Tests/Suite.php', reason: $writable, symbol: 'Suite::$started'),

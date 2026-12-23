@@ -143,5 +143,8 @@ return new Suite(
       '7.4.1-Coverage-Snapshot_and_merge',
       '9.8.1-Suites-Durations_and_Scheduler',
       '9.8.2-Suites-Parallel_and_CLI_parity',
+      // # 1.6.0: a failed suite, or a failed case that asks for it, runs again
+      '9.8.3-Suites-Retries',
+      '9.5.3-Suite-retries',
    ]
 );

@@ -94,6 +94,8 @@ class Tester
    private string $filename;
    // # Result
    private bool $passed;
+   /** Whether what failed is no assertion: the case threw, or something did after its last one */
+   private bool $thrown = false;
    // # Output
    private false|string $debugged;
    // @ Profiling
@@ -331,6 +333,7 @@ class Tester
       $reporting = error_reporting(E_ALL);
       $runner = getmypid() ?: 0;
       $segments = Display::$segments;
+      $asserted = false;
 
       try {
          ob_start();
@@ -401,12 +404,14 @@ class Tester
    
             $this->results[] = true;
          }
+         $asserted = true;
 
          $this->contain($runner);
          Display::$segments = $segments;
          $this->postest();
 
          // ---
+         $this->Suite->reached[$this->filename] = $this->results;
          if ($this->Suite->autoReport) {
             $this->pass();
          }
@@ -420,6 +425,8 @@ class Tester
 
          // ---
          $this->AssertionError = $AssertionError;
+         // ? A Fixture may assert too, when it is disposed
+         $this->thrown = $asserted;
 
          $this->descriptions[] = Assertion::$description;
          $this->results[] = false;
@@ -454,6 +461,12 @@ class Tester
          $origin = $Throwable::class;
          $message = "{$origin}: {$Throwable->getMessage()} in {$Throwable->getFile()}:{$Throwable->getLine()}";
          $this->AssertionError = new AssertionError(message: $message);
+         // ? What a `finally` throws replaces the assertion that had failed
+         $Cause = $Throwable;
+         while ($Cause !== null && $Cause instanceof AssertionError === false) {
+            $Cause = $Cause->getPrevious();
+         }
+         $this->thrown = $Cause === null;
 
          $this->descriptions[] = Assertion::$description;
          $this->results[] = false;
@@ -668,6 +681,7 @@ class Tester
          'message' => $help,
          'debug' => $this->debugged ?: null,
          'elapsed' => $this->elapsed,
+         ...($this->thrown ? ['thrown' => true] : []),
       ];
       if (Suite::$Observer !== null) {
          (Suite::$Observer)($this->Suite);

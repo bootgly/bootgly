@@ -112,5 +112,9 @@ return new Suite(
       '14.1-multi-project-isolation-e2e',
       // # test: the runners a run starts keep the prepend file and the trace arguments it was given
       '12.3-test-command-settings',
+      // # 1.6.0: test --retry=N, a failed suite again, alone — or a case that declares it
+      '12.4-test-command-retry',
+      '12.5-test-command-retry-processes',
+      '12.6-test-command-retry-declared',
    ]
 );

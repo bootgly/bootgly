@@ -67,6 +67,7 @@ class Test extends Base implements Handling
     * @param array<Closure> $requests
     * @param array<Middleware> $middlewares
     * @param array<null|int> $responseLengths
+    * @param null|int $retry How many times this case runs again, alone on a server of its own, when it fails.
     */
    public function __construct (
       // * Data (required)
@@ -85,6 +86,8 @@ class Test extends Base implements Handling
       array $middlewares = [],
       null|int $responseLength = null,
       array $responseLengths = [],
+      // * Config (optional - inherited)
+      null|int $retry = null,
    )
    {
       // @
@@ -107,6 +110,7 @@ class Test extends Base implements Handling
          ignore: $ignore,
          retest: $retest,
          Fixture: $Fixture,
+         retry: $retry,
       );
 
       // * Data
