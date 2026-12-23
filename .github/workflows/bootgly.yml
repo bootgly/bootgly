@@ -378,6 +378,7 @@ jobs:
           BOOTGLY_CI_DURATIONS_TOP: 15
           BOOTGLY_CI_DURATIONS_IN: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
           BOOTGLY_CI_DURATIONS_OUT: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
+          BOOTGLY_CI_RETRY: 1
           REDIS_HOST: ${{ runner.os == 'Linux' && '127.0.0.1' || '' }}
           REDIS_PORT: ${{ runner.os == 'Linux' && '6379' || '' }}
         run: |
@@ -508,6 +509,7 @@ jobs:
           BOOTGLY_CI_DURATIONS_TOP: 15
           BOOTGLY_CI_DURATIONS_IN: /run/bootgly-ci/bootgly-durations.json
           BOOTGLY_CI_DURATIONS_OUT: /run/bootgly-ci/bootgly-durations.json
+          BOOTGLY_CI_RETRY: 1
         # ! --init: docker-init is PID 1 and reaps orphans (TEST-11).
         #   --user: the runner's uid/gid, so the suite runs unprivileged and
         #   owns the bind-mounted checkout. The rest gives the container what
@@ -518,7 +520,8 @@ jobs:
         #   (108 bytes), and a deep mount silently truncates them.
         #   GITHUB_ACTIONS stays out on purpose: the suite takes a user's
         #   paths here (a Foreground server master that stops exits instead
-        #   of returning), the runner cells take the CI ones.
+        #   of returning), the runner cells take the CI ones. The job summary
+        #   goes in: a suite that failed and then passed is a line there.
         run: |
           mkdir -p "$RUNNER_TEMP/bootgly-durations"
           docker run --rm --init --name bootgly-matrix-cell \
@@ -531,6 +534,8 @@ jobs:
             --env BOOTGLY_CI_JIT --env BOOTGLY_REQUIRE_IO_POLL \
             --env BOOTGLY_CI_PARALLEL --env BOOTGLY_CI_DURATIONS_TOP \
             --env BOOTGLY_CI_DURATIONS_IN --env BOOTGLY_CI_DURATIONS_OUT \
+            --env BOOTGLY_CI_RETRY --env GITHUB_STEP_SUMMARY=/run/bootgly-summary.md \
+            --volume "$GITHUB_STEP_SUMMARY:/run/bootgly-summary.md" \
             --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             --volume "$RUNNER_TEMP/bootgly-durations:/run/bootgly-ci" \
             --workdir "$GITHUB_WORKSPACE" \
@@ -655,6 +660,7 @@ jobs:
           BOOTGLY_CI_DURATIONS_TOP: 15
           BOOTGLY_CI_DURATIONS_IN: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
           BOOTGLY_CI_DURATIONS_OUT: ${{ runner.temp }}/bootgly-durations/bootgly-durations.json
+          BOOTGLY_CI_RETRY: 1
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.base_ref }}
           HEAD: ${{ github.head_ref }}

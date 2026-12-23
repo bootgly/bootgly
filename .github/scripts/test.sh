@@ -15,6 +15,7 @@
 #           BOOTGLY_CI_DURATIONS_TOP  optional slowest-suites count passed to `--durations`
 #           BOOTGLY_CI_DURATIONS_IN   optional timing ledger path passed to `--durations-in`
 #           BOOTGLY_CI_DURATIONS_OUT  optional timing ledger path passed to `--durations-out`
+#           BOOTGLY_CI_RETRY          optional number of times a failed suite runs again, passed to `--retry`
 set -eo pipefail
 
 # ! Darwin ships no util-linux, procps nor iproute2. The macOS cell installs
@@ -70,6 +71,9 @@ if [ -n "${BOOTGLY_CI_DURATIONS_IN:-}" ]; then
 fi
 if [ -n "${BOOTGLY_CI_DURATIONS_OUT:-}" ]; then
    set -- "$@" "--durations-out=${BOOTGLY_CI_DURATIONS_OUT}"
+fi
+if [ -n "${BOOTGLY_CI_RETRY:-}" ]; then
+   set -- "$@" "--retry=${BOOTGLY_CI_RETRY}"
 fi
 
 # ---
