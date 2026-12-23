@@ -298,10 +298,20 @@ class WS_Server_CLI extends TCP_Server_CLI implements WS, Server
     * replacement already serving the slot: read here, a broadcast meant for
     * the slot would reach this worker's emptied rooms instead. Its sessions
     * are closed with `1001 Going Away` by the transport, on every drain and
-    * stop (`Session::retire()`).
+    * stop (`Session::retire()`). On a reload no replacement serves the slot:
+    * its mailbox is read until this worker leaves, and a connection that never
+    * sent a byte of its handshake is closed (`evict()`): it is no session yet,
+    * so nothing else would end it before its idle timeout.
     */
    protected function shed (): void
    {
+      // ? No replacement on a reload, and no worker serves until this one leaves
+      if ($this->reloading) {
+         $this->evict();
+
+         return;
+      }
+
       // @ The slot's mailbox belongs to its replacement now
       Relay::detach();
    }

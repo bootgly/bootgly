@@ -217,10 +217,15 @@ return new Test(
          // ! No connection to close: the mailbox alone
          Connections::$Connections = [];
          $WS = (new ReflectionClass(WS_Server_CLI::class))->newInstanceWithoutConstructor();
-         Closure::bind(fn () => $this->shed(), $WS, WS_Server_CLI::class)();
+         $Pass = Closure::bind(fn (bool $reloading) => [$this->reloading = $reloading, $this->shed()], $WS, WS_Server_CLI::class);
+         // # A reload forks no replacement: nobody else would read it
+         $Pass(true);
+         $kept = $Read($Relay->Socket) && Relay::$Instance === $Relay;
+         $Pass(false);
 
          $Shed = [
             'the mailbox was read here' => $read,
+            'still read while the server reloads' => $kept,
             'no longer read here' => $Read($Relay->Socket) === false,
             'no relay left in this worker' => Relay::$Instance === null,
          ];
@@ -243,6 +248,7 @@ return new Test(
       yield new Assertion(description: 'a recycling WebSocket worker leaves the slot\'s mailbox to its replacement')
          ->expect($Shed, Op::Identical, [
             'the mailbox was read here' => true,
+            'still read while the server reloads' => true,
             'no longer read here' => true,
             'no relay left in this worker' => true,
          ])
@@ -283,14 +289,17 @@ return new Test(
          Display::show(Display::NONE);
 
          $Drain = Closure::bind(fn () => $this->drain(), $Spy, TCP_Server_CLI::class);
+         $Reloading = Closure::bind(fn (): bool => $this->reloading, $Spy, TCP_Server_CLI::class);
          $Drain();
          $once = $Spy->sheds;
+         $alone = $Reloading() === false;
          $Drain();
          $Drained = [
             'shed at once, before any drain tick' => $once,
             'the loop ends: nothing in flight' => $Select->loop === false,
             'a second SIGQUIT finds the drain running' => $Spy->sheds,
             'the worker is flagged draining' => TCP_Server_CLI::$draining,
+            'it leaves alone, until a reload waits for it too' => $alone && $Reloading(),
          ];
       }
       finally {
@@ -438,6 +447,7 @@ return new Test(
             'the loop ends: nothing in flight' => true,
             'a second SIGQUIT finds the drain running' => 1,
             'the worker is flagged draining' => true,
+            'it leaves alone, until a reload waits for it too' => true,
          ])
          ->assert();
       yield new Assertion(description: 'the drain flag is put back after the drain units: the suites after this one see the worker as it was')
@@ -611,7 +621,7 @@ return new Test(
          ->assert();
 
       // @@ await(): a gated worker's read of the go
-      $Gate = [TCP_Server_CLI::$gated, TCP_Server_CLI::$counting, TCP_Server_CLI::$recycling];
+      $Gate = [TCP_Server_CLI::$gated, TCP_Server_CLI::$counting, TCP_Server_CLI::$recycling, TCP_Server_CLI::$draining];
       $Quit = pcntl_signal_get_handler(SIGQUIT);
       $quits = 0;
       $Awaited = [];
@@ -622,7 +632,8 @@ return new Test(
          });
          /**
           * One gated worker, $Status, past a limit or not, whose beacon got
-          * $said: [gated, recycling, SIGQUITs] after one await().
+          * $said: [gated, recycling (and flagged draining), SIGQUITs] after
+          * one await().
           *
           * @return array{bool,bool,int}
           */
@@ -643,13 +654,14 @@ return new Test(
             TCP_Server_CLI::$gated = true;
             TCP_Server_CLI::$counting = $counting;
             TCP_Server_CLI::$recycling = false;
+            TCP_Server_CLI::$draining = false;
             $quits = 0;
             Closure::bind(fn () => $this->await(), $Server, TCP_Server_CLI::class)();
             pcntl_signal_dispatch();
             fclose($Pair[0]);
             fclose($Pair[1]);
 
-            return [TCP_Server_CLI::$gated, TCP_Server_CLI::$recycling, $quits];
+            return [TCP_Server_CLI::$gated, TCP_Server_CLI::$recycling && TCP_Server_CLI::$draining, $quits];
          };
          $Awaited = [
             'no go yet' => $Await(Status::Running, false, ''),
@@ -659,7 +671,7 @@ return new Test(
          ];
       }
       finally {
-         [TCP_Server_CLI::$gated, TCP_Server_CLI::$counting, TCP_Server_CLI::$recycling] = $Gate;
+         [TCP_Server_CLI::$gated, TCP_Server_CLI::$counting, TCP_Server_CLI::$recycling, TCP_Server_CLI::$draining] = $Gate;
          pcntl_signal(SIGQUIT, $Quit);
          Display::show($segments);
       }

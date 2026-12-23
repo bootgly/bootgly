@@ -1714,7 +1714,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    }
 
    /**
-    * Graceful local shutdown — a recycling worker's drain: queue
+    * Graceful local shutdown — a worker's drain, recycle or reload: queue
     * GOAWAY(NO_ERROR) naming the last stream this connection processes, and
     * refuse every stream the peer opens after it (`REFUSED_STREAM`, which
     * the peer retries on a new connection — a serving worker). The streams
