@@ -90,12 +90,12 @@ if (ini_get('memory_limit') !== '-1') {
    $failures[] = 'memory_limit is not -1';
 }
 
-// ? JIT override: both BOOTGLY_CI_JIT=0 (blocking docker-image) and
-//   BOOTGLY_CI_JIT=1 (tracing-JIT canary) verify that the image's shipped
-//   zz-bootgly.ini actually activates OPcache CLI and tracing JIT; then
-//   BOOTGLY_CI_JIT=0 runs `bootgly test` with `-d opcache.jit=disable`
-//   (disabling the JIT buffer at startup so no suite can re-enable it) to
-//   avoid PHP 8.5 tracing-JIT SIGSEGVs (PHP-7).
+// ? The published image: both cells that run on it verify that its shipped
+//   zz-bootgly.ini turns OPcache on for the CLI and the JIT off (that file says
+//   why). BOOTGLY_CI_JIT=0 (blocking docker-image) then runs `bootgly test` on
+//   that php.ini as it is; BOOTGLY_CI_JIT=1 (the canary docker-image-jit) turns
+//   the JIT on by hand, with `-d opcache.jit=1054`: that must work here too, or
+//   the canary would test nothing.
 $CIJIT = (string) getenv('BOOTGLY_CI_JIT');
 if (in_array($CIJIT, ['', '0', '1'], true) === false) {
    $failures[] = "BOOTGLY_CI_JIT is '{$CIJIT}', not 0 or 1";
@@ -111,12 +111,15 @@ else if ($CIJIT === '0' || $CIJIT === '1') {
    $jitStatus = is_array($opcacheStatus) && is_array($opcacheStatus['jit'] ?? null)
       ? $opcacheStatus['jit']
       : null;
-   if (
-      $jitStatus === null
-      || ($jitStatus['on'] ?? false) !== true
-      || (int) ($jitStatus['buffer_size'] ?? 0) <= 0
-   ) {
-      $failures[] = "OPcache JIT is not active in shipped php.ini (BOOTGLY_CI_JIT={$CIJIT})";
+   $mode = (string) ini_get('opcache.jit');
+   if ($mode !== 'disable' || $jitStatus === null || ($jitStatus['on'] ?? false) !== false) {
+      $failures[] = "opcache.jit is '{$mode}' in shipped php.ini: the image must ship the JIT disabled (BOOTGLY_CI_JIT={$CIJIT})";
+   }
+   if ($CIJIT === '1') {
+      exec(escapeshellarg(PHP_BINARY) . " -d opcache.jit=1054 -r 'exit((opcache_get_status(false)[\"jit\"][\"on\"] ?? false) === true ? 0 : 1);'", $answer, $code);
+      if ($code !== 0) {
+         $failures[] = '`-d opcache.jit=1054` does not turn the JIT on (BOOTGLY_CI_JIT=1)';
+      }
    }
 }
 
@@ -193,7 +196,7 @@ $INI = php_ini_loaded_file() ?: '(none)';
 $scanned = str_replace(["\n", ' '], '', (string) php_ini_scanned_files());
 $CLI = ini_get('opcache.enable_cli') ?: '0';
 $JIT = ini_get('opcache.jit') ?: 'unset';
-$JITNote = $CIJIT === '0' ? ' (test run: opcache.jit=disable)' : '';
+$JITNote = $CIJIT === '1' ? ' (test run: opcache.jit=1054)' : '';
 $enabled = implode(',', $modes) ?: 'off';
 $xdebug = extension_loaded('xdebug') ? $enabled : 'absent';
 $readline = defined('READLINE_LIB') ? READLINE_LIB : 'unknown';

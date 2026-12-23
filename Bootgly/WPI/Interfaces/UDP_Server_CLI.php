@@ -158,6 +158,7 @@ use Bootgly\ACI\Observability\Metric;
 use Bootgly\ACI\Observability\Probes\Lag;
 use Bootgly\ACI\Observability\Probes\Transport;
 use Bootgly\ACI\Process;
+use Bootgly\ACI\Process\Interpreter;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\API\Endpoints\Server\Status;
 use Bootgly\API\Environment;
@@ -275,6 +276,13 @@ class UDP_Server_CLI implements Servers
    //   pcntl_exec so the master re-execs into a fresh image (same PID). UDP is
    //   connectionless, so reload has no in-flight connections to drain.
    protected static string $binary = '';
+   /**
+    * The interpreter options of the launch (`-d`, `-c`, `-n`): never in `argv`,
+    * so a re-exec without them would turn off what the command line turned on.
+    *
+    * @var array<int,string>
+    */
+   private static array $options = [];
    /** @var array<int,string> */
    protected static array $argv = [];
    protected static string $directory = '';
@@ -1209,6 +1217,8 @@ class UDP_Server_CLI implements Servers
       //   previous reload identity and log qualifier untouched.
       $Included = get_included_files();
       self::$binary = PHP_BINARY;
+      // ! Before the process title is set: it is written over the command line
+      self::$options = Interpreter::inspect();
       /** @var array<int,string> $argv */
       $argv = $_SERVER['argv'] ?? [];
       self::$argv = array_merge(
@@ -2648,7 +2658,8 @@ class UDP_Server_CLI implements Servers
     * and serve once it leaves (the image carries a PID-bound marker, so it never
     * exits on that refusal). Files loaded before fork reload because the process
     * image is replaced (PHP cannot redefine already-loaded classes/closures in
-    * place).
+    * place). The fresh image is given the options PHP was started with (`-d`,
+    * `-c`, `-n`) and reads `php.ini` again.
     *
     * A stop is not lost to the exec: one that arrives before the workers are
     * gone ends this master as a stop does; a later one ends the PID by its
@@ -2736,7 +2747,8 @@ class UDP_Server_CLI implements Servers
       // @ The fresh image knows it is this reload by the PID exec keeps
       $environment = getenv();
       $environment[self::RELOAD] = (string) posix_getpid();
-      pcntl_exec(self::$binary, self::$argv, $environment);
+      // ! With the options of the launch in front: only `php.ini` is read again
+      pcntl_exec(self::$binary, [...self::$options, ...self::$argv], $environment);
 
       // ? exec only returns on failure.
       $this->Logger->log(error: 'Reload failed: could not re-exec the master.@\;');

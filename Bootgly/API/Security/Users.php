@@ -219,7 +219,9 @@ class Users
       $row = $this->select($email);
       // ? Unknown identifier — one decoy verify (uniform timing)
       if ($row === null) {
-         $this->Password->verify($password, $this->decoy);
+         // ! A hook read passed straight to a call crashes PHP 8.5's tracing JIT
+         $decoy = $this->decoy;
+         $this->Password->verify($password, $decoy);
 
          return null;
       }
@@ -307,7 +309,9 @@ class Users
       $row = $this->locate($user);
       // ? Unknown account — one decoy verify (uniform timing)
       if ($row === null) {
-         $this->Password->verify($password, $this->decoy);
+         // ! A hook read passed straight to a call crashes PHP 8.5's tracing JIT
+         $decoy = $this->decoy;
+         $this->Password->verify($password, $decoy);
 
          return false;
       }
@@ -379,12 +383,15 @@ class Users
          return false;
       }
 
+      // ! A hook read passed straight to a call crashes PHP 8.5's tracing JIT
+      $time = $this->time;
+
       // @ Only unverified accounts are stamped — repeat confirms are no-ops.
       $Operation = $this->execute(
          $this->Database
             ->table(new Identifier($this->table))
             ->update()
-            ->set(new Identifier($this->verified), $this->time)
+            ->set(new Identifier($this->verified), $time)
             ->filter(new Identifier($this->key), Operators::Equal, $user)
             ->filter(new Identifier($this->verified), Operators::IsNull, null)
       );

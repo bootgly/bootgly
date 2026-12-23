@@ -11,10 +11,16 @@
 namespace Bootgly\commands;
 
 
+use const BOOTGLY_ROOT_DIR;
 use const BOOTGLY_STORAGE_DIR;
 use const BOOTGLY_WORKING_DIR;
+use const PATH_SEPARATOR;
+use const PHP_BINARY;
+use const PHP_VERSION_ID;
 use function array_diff;
 use function array_filter;
+use function array_map;
+use function array_slice;
 use function array_values;
 use function assert;
 use function chgrp;
@@ -45,6 +51,8 @@ use function str_contains;
 use function str_ends_with;
 use function str_starts_with;
 use function sys_get_temp_dir;
+use function time;
+use function touch;
 use function unlink;
 use ReflectionMethod;
 
@@ -89,7 +97,7 @@ return new Test(
             "{$root}/kit/bootgly", "{$root}/kit",
             "{$root}/sticky/kit/projects/App", "{$root}/sticky/kit/projects",
             "{$root}/sticky/kit/bootgly", "{$root}/sticky/kit", "{$root}/sticky",
-            "{$root}/plain", "{$root}/php", "{$root}/fallback", "{$root}/wrapper", "{$root}/hostile",
+            "{$root}/plain", "{$root}/php", "{$root}/probe", "{$root}/ran", "{$root}/fallback", "{$root}/wrapper", "{$root}/hostile",
             "{$root}/install/bootgly", "{$root}/install",
             $root,
          ] as $target) {
@@ -108,8 +116,20 @@ return new Test(
             "{$root}/kit/bootgly",
             "#!/usr/bin/env php\n<?php\ndefine('BOOTGLY_WORKING_BASE', __DIR__);\n"
          );
-         // # A stand-in interpreter that prints its argv, one per line
-         file_put_contents("{$root}/php", "#!/bin/sh\nprintf '%s\\n' \"\$@\"\n");
+         // # A stand-in interpreter that prints its argv, one per line. The
+         //   question about its version (`-n`) is answered by STUB_ANSWER, or
+         //   by the PHP of this suite; STUB_MARK tells that it ran at all
+         $PHP = escapeshellarg(PHP_BINARY);
+         file_put_contents("{$root}/php", <<<SH
+#!/bin/sh
+[ -z "\$STUB_MARK" ] || touch "\$STUB_MARK"
+if [ "\$1" = -n ]; then
+   [ -z "\$STUB_ANSWER" ] || exit "\$STUB_ANSWER"
+   exec {$PHP} "\$@"
+fi
+printf '%s\\n' "\$@"
+
+SH);
          chmod("{$root}/php", 0755);
          // # The recorded fallback (its content never runs here)
          file_put_contents("{$root}/fallback", '');
@@ -120,8 +140,9 @@ return new Test(
 
          $run = static function (string $cwd, string $environment = '') use ($root): array {
             $output = [];
+            // ! Never the BOOTGLY_JIT this suite was started with
             exec(
-               "cd " . escapeshellarg($cwd) . " && {$environment} " . escapeshellarg("{$root}/wrapper") . " 2>/dev/null",
+               "unset BOOTGLY_JIT; cd " . escapeshellarg($cwd) . " && {$environment} " . escapeshellarg("{$root}/wrapper") . " 2>/dev/null",
                $output
             );
 
@@ -154,6 +175,134 @@ return new Test(
                && ($argv[count($argv) - 1] ?? '') === $expected,
             description: 'BOOTGLY_JIT=0 preserves ordinary launcher resolution — got: '
                . implode(' | ', $argv)
+         );
+
+         // @@ The JIT by the version of the PHP that runs: off below 8.6 and
+         //    when the question fails; BOOTGLY_JIT decides instead of it
+         $Flags = [];
+         foreach ([
+            '8.6 or later' => 'STUB_ANSWER=0',
+            'below 8.6' => 'STUB_ANSWER=1',
+            'no answer' => 'STUB_ANSWER=139',
+            'below 8.6, turned on' => 'STUB_ANSWER=1 BOOTGLY_JIT=1',
+            'below 8.6, neither 0 nor 1' => 'STUB_ANSWER=1 BOOTGLY_JIT=off',
+            '8.6 or later, turned off' => 'STUB_ANSWER=0 BOOTGLY_JIT=0',
+         ] as $case => $environment) {
+            $Flags[$case] = implode(' ', array_slice($run("{$root}/plain", $environment), 0, -1));
+         }
+         $forced = '-d opcache.enable=1 -d opcache.enable_cli=1';
+         $buffer = '-d opcache.jit_buffer_size=256M';
+         yield assert(
+            assertion: $Flags === [
+               '8.6 or later' => "{$forced} -d opcache.jit=1054 {$buffer}",
+               'below 8.6' => "{$forced} -d opcache.jit=disable {$buffer}",
+               'no answer' => "{$forced} -d opcache.jit=disable {$buffer}",
+               'below 8.6, turned on' => "{$forced} -d opcache.jit=1054 {$buffer}",
+               'below 8.6, neither 0 nor 1' => "{$forced} -d opcache.jit=disable {$buffer}",
+               '8.6 or later, turned off' => '-d opcache.jit=disable',
+            ],
+            description: 'the wrapper chooses the JIT mode by the PHP version, and BOOTGLY_JIT by hand — got: '
+               . json_encode($Flags)
+         );
+
+         // @@ What `setup` installs and what the image ships each run, on this
+         //    very PHP, the code that its tracing JIT gets wrong: a local lost
+         //    when an internal function throws, and a hooked property passed
+         //    straight to a call, which kills PHP 8.5
+         $probe = "{$root}/probe";
+         file_put_contents($probe, <<<'PHP'
+<?php
+function probe (int $divisor): bool
+{
+   for ($attempt = 0; $attempt < 2; $attempt++) {
+      try {
+         $result = intdiv(1, $divisor);
+      }
+      catch (Throwable) {
+         $result = false;
+      }
+      if ($result !== false) {
+         return true;
+      }
+   }
+
+   return false;
+}
+final class Sink
+{
+   public function take (int $value): int
+   {
+      return $value;
+   }
+}
+final class Source
+{
+   private int $hooked {
+      get => 1;
+   }
+
+
+   public function pass (Sink $Sink): int
+   {
+      return $Sink->take($this->hooked);
+   }
+}
+$lost = 0;
+set_error_handler(static function () use (&$lost): bool {
+   $lost++;
+
+   return true;
+});
+for ($i = 0; $i < 1000; $i++) {
+   probe(1);
+}
+for ($i = 0; $i < 50; $i++) {
+   probe(0);
+}
+$Source = new Source;
+$Sink = new Sink;
+$passed = 0;
+for ($i = 0; $i < 1000; $i++) {
+   $passed += $Source->pass($Sink);
+}
+echo "\n", ini_get('opcache.enable_cli'), ' ', ini_get('opcache.jit'), " lost {$lost} passed {$passed}";
+PHP);
+         // ! OPcache leaves a file younger than two seconds uncompiled
+         touch($probe, time() - 60);
+         $flags = array_slice($run("{$root}/plain"), 0, -1);
+         $INI = escapeshellarg('PHP_INI_SCAN_DIR=' . PATH_SEPARATOR . BOOTGLY_ROOT_DIR . '@/__php__');
+         $Modes = [];
+         foreach ([
+            'wrapper' => "{$PHP} " . implode(' ', array_map(escapeshellarg(...), $flags)),
+            'image' => "env {$INI} {$PHP}",
+         ] as $shipped => $command) {
+            $output = [];
+            exec("{$command} " . escapeshellarg($probe) . ' 2>/dev/null', $output);
+            $Modes[$shipped] = $output[count($output) - 1] ?? '';
+         }
+         $mode = PHP_VERSION_ID < 80600 ? 'disable' : '1054';
+         yield assert(
+            assertion: $Modes === ['wrapper' => "1 {$mode} lost 0 passed 1000", 'image' => '1 disable lost 0 passed 1000'],
+            description: 'the wrapper and the image ini run in a JIT mode that this PHP gets right — got: '
+               . json_encode($Modes)
+         );
+
+         // @@ The version is asked only once everything is trusted: with a
+         //    launcher that others can write, the binary never runs
+         chmod("{$root}/fallback", 0666);
+         $refusal = [];
+         exec(
+            'cd ' . escapeshellarg("{$root}/plain") . ' && STUB_MARK=' . escapeshellarg("{$root}/ran") . ' '
+               . escapeshellarg("{$root}/wrapper") . ' 2>&1; echo "status=$?"',
+            $refusal
+         );
+         chmod("{$root}/fallback", 0644);
+         yield assert(
+            assertion: ($refusal[count($refusal) - 1] ?? '') === 'status=126'
+               && str_contains(implode(' ', $refusal), 'untrusted Bootgly launcher')
+               && is_file("{$root}/ran") === false,
+            description: 'no program runs before the launcher is trusted — got: ' . implode(' | ', $refusal)
+               . (is_file("{$root}/ran") ? ' / the binary ran' : '')
          );
 
          // @@ A launcher anyone else could have written is NOT trusted: the
@@ -268,13 +417,15 @@ return new Test(
             chmod("{$root}/loose", 0755);
             $refusal = [];
             exec(
-               'cd ' . escapeshellarg("{$root}/plain") . ' && ' . escapeshellarg("{$root}/loose") . ' 2>&1; echo "status=$?"',
+               'cd ' . escapeshellarg("{$root}/plain") . ' && STUB_MARK=' . escapeshellarg("{$root}/ran") . ' '
+                  . escapeshellarg("{$root}/loose") . ' 2>&1; echo "status=$?"',
                $refusal
             );
             yield assert(
                assertion: ($refusal[count($refusal) - 1] ?? '') === 'status=126'
-                  && str_contains(implode(' ', $refusal), 'untrusted Bootgly PHP binary'),
-               description: 'a binary whose direct parent is a sticky directory is refused — got: '
+                  && str_contains(implode(' ', $refusal), 'untrusted Bootgly PHP binary')
+                  && is_file("{$root}/ran") === false,
+               description: 'a binary whose direct parent is a sticky directory is refused and never runs — got: '
                   . implode(' | ', $refusal)
             );
          }

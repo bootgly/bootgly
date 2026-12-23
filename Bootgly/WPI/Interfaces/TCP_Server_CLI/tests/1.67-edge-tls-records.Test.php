@@ -222,10 +222,11 @@ return new Test(
          $doneAt = 0.0;
          $startedA = microtime(true);
          $Loop->loop = true;
-         $Loop->defer(microtime(true) + 2.5, static function () use ($Loop): void {
+         $Stop = $Loop->defer(microtime(true) + 2.5, static function () use ($Loop): void {
             $Loop->loop = false;
          });
          $Loop->loop();
+         $Loop->cancel($Stop);
          $repA = $reapClient($HandleA);
          $tookA = $doneAt > 0.0 ? $doneAt - $startedA : -1.0;
          $okA = strlen($received) === 65_536 && $received === $expectedA && ($repA['ok'] ?? false) === true
@@ -262,10 +263,11 @@ return new Test(
          $doneAt = 0.0;
          $startedB = microtime(true);
          $Loop->loop = true;
-         $Loop->defer(microtime(true) + 2.5, static function () use ($Loop): void {
+         $Stop = $Loop->defer(microtime(true) + 2.5, static function () use ($Loop): void {
             $Loop->loop = false;
          });
          $Loop->loop();
+         $Loop->cancel($Stop);
          $repB = $reapClient($HandleB);
          $tookB = $doneAt > 0.0 ? $doneAt - $startedB : -1.0;
          $okB = strlen($received) === 65_536 && $received === $expectedB && ($repB['ok'] ?? false) === true

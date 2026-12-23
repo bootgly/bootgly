@@ -132,5 +132,11 @@ return new Suite(
       '1.72-connection-cold-state-transfer-split',
       // # 1.6.0: the workers reforked in one supervision turn are saved once, after the last of them
       '1.73-revive-burst-save',
+      // # 1.5.6: a reload waits only for the work in progress
+      '1.74-reload-drain',
+      // # 1.5.6: the pace of a reload's drain, and whom it sends away
+      '1.75-reload-units',
+      // # 1.5.6: over TLS, a request head inside a record that has not ended keeps its slot for 2 s, and no longer
+      '1.76-reclaim-torn-records',
    ]
 );

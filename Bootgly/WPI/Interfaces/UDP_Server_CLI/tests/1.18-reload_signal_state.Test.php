@@ -14,6 +14,7 @@ use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\WPI\Interfaces\UDP_Server_CLI;
 use Bootgly\WPI\Interfaces\UDP_Server_CLI\Configs;
@@ -113,7 +114,12 @@ if (
       pcntl_sigprocmask(SIG_SETMASK, $Mask);
       sort($Mask);
 
-      return json_encode(['pid' => getmypid(), 'mask' => $Mask]);
+      return json_encode([
+         'pid' => getmypid(),
+         'mask' => $Mask,
+         // # What the command line set, then what `php.ini` did
+         'settings' => ini_get('serialize_precision') . ' ' . ini_get('precision'),
+      ]);
    });
    $Server->start();
    exit(0);
@@ -121,7 +127,7 @@ if (
 
 
 return new Test(
-   description: 'A reloaded UDP master and its workers keep the launcher signal mask, and no stop is lost around the reload',
+   description: 'A reloaded UDP master and its workers keep the launcher signal mask and the PHP options of the launch, and no stop is lost around the reload',
    skip: function_exists('posix_kill') === false
       || function_exists('posix_setsid') === false
       || function_exists('proc_open') === false
@@ -180,13 +186,18 @@ return new Test(
 
          return $Signals;
       };
+      // ! The machine's own `php.ini` files, then this spec's
+      $Settings = Temporaries::reserve('udp-reload-settings');
+      file_put_contents("{$Settings}/probe.ini", "serialize_precision = 5\nprecision = 5\n");
+      $Environment = ['PHP_INI_SCAN_DIR' => ":{$Settings}"] + (array) getenv();
       /** Launch the embedded probe on $port: [process, master PID]. */
-      $Launch = static function (int $port, string $moment): array {
+      $Launch = static function (int $port, string $moment) use ($Environment): array {
          $Process = proc_open(
-            [PHP_BINARY, __FILE__, '--udp-reload-probe', BOOTGLY_ROOT_BASE, (string) $port, $moment],
+            [PHP_BINARY, '-d', 'serialize_precision=7', __FILE__, '--udp-reload-probe', BOOTGLY_ROOT_BASE, (string) $port, $moment],
             [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
             $Pipes,
             BOOTGLY_ROOT_BASE,
+            $Environment,
          );
 
          return [$Process, is_resource($Process) ? (int) proc_get_status($Process)['pid'] : 0];
@@ -250,7 +261,8 @@ return new Test(
       };
 
       // @ A plain reload: the fresh image and its workers keep the launcher mask
-      $Reload = $Run('', static function (mixed $Process, int $port, int $master, array $Served) use ($Poll, $Blocked, $End): array {
+      $Reload = $Run('', static function (mixed $Process, int $port, int $master, array $Served) use ($Poll, $Blocked, $End, $Settings): array {
+         file_put_contents("{$Settings}/probe.ini", "serialize_precision = 6\nprecision = 6\n");
          posix_kill($master, SIGUSR2);
          $After = $Poll($port, static fn (array $Data): bool => $Data['pid'] !== $Served['pid'], 10.0);
          // ! The reloaded master may still be inside its start transaction
@@ -268,6 +280,7 @@ return new Test(
             'worker mask before' => $Served['mask'],
             'reloaded worker mask' => $After['mask'] ?? null,
             'reloaded master mask' => $Mask,
+            'the -d of the launch and the php.ini of the moment' => [$Served['settings'], $After['settings'] ?? null],
             'reloaded master on SIGTERM' => $End($Process, $port, $After['pid'] ?? 0),
          ];
       });
@@ -291,13 +304,16 @@ return new Test(
          });
       }
       fclose($Client);
+      @unlink("{$Settings}/probe.ini");
+      @rmdir($Settings);
 
-      yield new Assertion(description: 'reload re-execs under the launcher mask, never the one it holds the signals with')
+      yield new Assertion(description: 'reload re-execs under the launcher mask, never the one it holds the signals with, and with the -d of the launch')
          ->expect($Reload, Op::Identical, [
             [
                'worker mask before' => [SIGWINCH],
                'reloaded worker mask' => [SIGWINCH],
                'reloaded master mask' => [SIGWINCH],
+               'the -d of the launch and the php.ini of the moment' => ['7 5', '7 6'],
                'reloaded master on SIGTERM' => 'exit 0',
             ],
             true,

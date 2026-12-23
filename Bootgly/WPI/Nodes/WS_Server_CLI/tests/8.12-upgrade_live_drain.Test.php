@@ -121,10 +121,11 @@ if (
  *   another connection (3) recycle the worker; the session gets `1001` and
  *   EOF under 2 s, and the replacement worker answers the next request;
  * - reload (SIGUSR2 to the master): the session gets `1001` and EOF under
- *   2 s. An upgrade request arriving during the drain is refused with `503`
- *   — never `101` — both on a keep-alive connection that already carried a
- *   request and on a connection accepted before the drain whose request
- *   comes 1.5 s into it: on this node no session is ever established after
+ *   2 s. An upgrade request half sent when the drain begins, and completed
+ *   during it, is refused with `503` — never `101` — both on a keep-alive
+ *   connection that already carried a request and on one that carried none,
+ *   whose rest comes 1.5 s into it (without a half request the drain closes
+ *   both, idle): on this node no session is ever established after
  *   the drain began, so the drain's every-tick retire pass has no session to
  *   reach there. A deferred upgrade accepted before the drain and emitted
  *   during it serializes no `101`: `503`, then the connection closes. The
@@ -133,10 +134,12 @@ if (
  *   and EOF under 2 s.
  *
  * Dedicated `WS_Server_CLI` (one worker): reload and stop give the session
- * `1001` and EOF under 2 s too; and a connection accepted before the reload
- * whose handshake comes 1.5 s into the drain gets its `101` from the
+ * `1001` and EOF under 2 s too. A handshake half sent when the reload begins
+ * is not cut: its rest comes 1.5 s into the drain and gets the `101` from the
  * draining worker, then `1001` at the drain's next tick, within ~1 s: the
- * every-tick retire pass reaches it.
+ * every-tick retire pass reaches it. A connection that never sent a byte is
+ * closed while that one is still awaited, with nothing sent: it would hold the
+ * reload until its idle timeout (15 s).
  */
 return new Test(
    description: 'WS-14: draining, reloading and stopping workers close WebSocket sessions with 1001 at once, on the HTTP node and the dedicated server',
@@ -526,6 +529,11 @@ return new Test(
             fwrite($Keep, "GET /pid HTTP/1.1\r\nHost: 127.0.0.1:{$port}\r\n\r\n");
             [$kept] = $Answer($Keep);
             fwrite($Deferred, $Upgrade('/ws-defer', $port));
+            // ! Half an upgrade request keeps a connection open in the drain
+            $half = substr($Upgrade('/ws', $port), 0, 40);
+            $rest = substr($Upgrade('/ws', $port), 40);
+            fwrite($Keep, $half);
+            fwrite($Late, $half);
             // ! The deferred upgrade is accepted and held; the late peer is accepted
             usleep(300_000);
             stream_set_blocking($Deferred, false);
@@ -535,7 +543,7 @@ return new Test(
             posix_kill($master, SIGUSR2);
             $States = $Watch(
                ['session' => $Session, 'keep' => $Keep, 'late' => $Late, 'deferred' => $Deferred],
-               [[0.4, 'keep', $Upgrade('/ws', $port)], [1.5, 'late', $Upgrade('/ws', $port)]],
+               [[0.4, 'keep', $rest], [1.5, 'late', $rest]],
                $t0,
                3.5,
                static fn (array $States): bool => $Ended($States, ['session', 'deferred'])
@@ -597,27 +605,31 @@ return new Test(
                'stop — the master exited' => $exited,
             ];
          });
-         // @ Dedicated WS_Server_CLI — reload (with a late handshake), then stop
+         // @ Dedicated WS_Server_CLI — reload (with a late handshake and a silent peer), then stop
          $WS = $Run('ws', 0, static function (int $port, int $master, $Process) use ($Open, $Dial, $Upgrade, $Watch, $Decode, $Ended, $Exit, &$Timings, $Round): array {
             $Session = $Open($port, '/');
             $Late = $Dial($port);
-            if ($Session === false || $Late === false) {
+            $Silent = $Dial($port);
+            if ($Session === false || $Late === false || $Silent === false) {
                return ['session open and echoing' => $Session !== false, 'peers connected' => false];
             }
-            // ! The late peer is accepted by the worker before the drain
+            // ! Half a handshake keeps a connection open in the drain
+            fwrite($Late, substr($Upgrade('/', $port), 0, 40));
+            // ! Both peers are accepted by the worker before the drain
             usleep(300_000);
 
             $t0 = hrtime(true);
             posix_kill($master, SIGUSR2);
             $States = $Watch(
-               ['session' => $Session, 'late' => $Late],
-               [[1.5, 'late', $Upgrade('/', $port)]],
+               ['session' => $Session, 'late' => $Late, 'silent' => $Silent],
+               [[1.5, 'late', substr($Upgrade('/', $port), 40)]],
                $t0,
                4.0,
-               static fn (array $States): bool => $Ended($States, ['session', 'late'])
+               static fn (array $States): bool => $Ended($States, ['session', 'late', 'silent'])
             );
             fclose($Session);
             fclose($Late);
+            fclose($Silent);
             $SessionDecoded = $Decode("HTTP/1.1 101 x\r\n\r\n{$States['session']['wire']}");
             $LateDecoded = $Decode($States['late']['wire']);
             $head = $States['late']['head'];
@@ -628,6 +640,7 @@ return new Test(
                'late head' => $Round($head),
                'late close' => $Round($close),
                'late eof' => $Round($States['late']['eof']),
+               'silent eof' => $Round($States['silent']['eof']),
             ];
 
             // @ The fresh image serves; then it stops
@@ -657,10 +670,12 @@ return new Test(
                'reload — session: Close 1001 and nothing else' => $SessionDecoded['frames'] === ['close 1001'],
                'reload — session: EOF under 2 s' => $States['session']['eof'] !== null && $States['session']['eof'] < 2.0,
                'reload — session: Close before the first drain tick' => $States['session']['close'] !== null && $States['session']['close'] < 0.9,
-               'handshake 1.5 s into the drain: 101' => $LateDecoded['status'],
-               'handshake 1.5 s into the drain: then Close 1001 only' => $LateDecoded['frames'],
-               'handshake 1.5 s into the drain: Close within 1.3 s of its 101' => $head !== null && $close !== null && $close - $head < 1.3,
-               'handshake 1.5 s into the drain: EOF' => $States['late']['eof'] !== null,
+               'never sent a byte: ended before the late handshake, nothing sent' => $States['silent']['eof'] !== null
+                  && $States['silent']['eof'] < 1.5 && $States['silent']['wire'] === '',
+               'handshake ended 1.5 s into the drain: 101' => $LateDecoded['status'],
+               'handshake ended 1.5 s into the drain: then Close 1001 only' => $LateDecoded['frames'],
+               'handshake ended 1.5 s into the drain: Close within 1.3 s of its 101' => $head !== null && $close !== null && $close - $head < 1.3,
+               'handshake ended 1.5 s into the drain: EOF' => $States['late']['eof'] !== null,
                'the fresh image upgrades' => $Fresh !== false,
                'stop — session: Close 1001 and nothing else' => $FreshDecoded['frames'] === ['close 1001'],
                'stop — session: EOF under 2 s' => ($Stopped['fresh']['eof'] ?? null) !== null && $Stopped['fresh']['eof'] < 2.0,
@@ -736,7 +751,7 @@ return new Test(
          ])
          ->assert();
 
-      yield new Assertion(description: "dedicated WS_Server_CLI, reload and stop: 1001 at once; a handshake made mid-drain gets 101, then 1001 at the next tick ({$timings})")
+      yield new Assertion(description: "dedicated WS_Server_CLI, reload and stop: 1001 at once; a handshake ended mid-drain gets 101, then 1001 at the next tick; a silent peer is closed ({$timings})")
          ->expect($WS, Op::Identical, [
             'server up' => true,
             'session open and echoing' => true,
@@ -744,10 +759,11 @@ return new Test(
             'reload — session: Close 1001 and nothing else' => true,
             'reload — session: EOF under 2 s' => true,
             'reload — session: Close before the first drain tick' => true,
-            'handshake 1.5 s into the drain: 101' => 101,
-            'handshake 1.5 s into the drain: then Close 1001 only' => ['close 1001'],
-            'handshake 1.5 s into the drain: Close within 1.3 s of its 101' => true,
-            'handshake 1.5 s into the drain: EOF' => true,
+            'never sent a byte: ended before the late handshake, nothing sent' => true,
+            'handshake ended 1.5 s into the drain: 101' => 101,
+            'handshake ended 1.5 s into the drain: then Close 1001 only' => ['close 1001'],
+            'handshake ended 1.5 s into the drain: Close within 1.3 s of its 101' => true,
+            'handshake ended 1.5 s into the drain: EOF' => true,
             'the fresh image upgrades' => true,
             'stop — session: Close 1001 and nothing else' => true,
             'stop — session: EOF under 2 s' => true,

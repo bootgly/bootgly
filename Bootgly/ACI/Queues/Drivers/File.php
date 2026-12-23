@@ -121,7 +121,9 @@ class File extends Driver
    {
       // ! Stamp availability so the file name matches the serialized state
       if ($Job->available <= 0) {
-         $Job->postpone($this->now);
+         // ! A hook read passed straight to a call crashes PHP 8.5's tracing JIT
+         $now = $this->now;
+         $Job->postpone($now);
       }
 
       // @

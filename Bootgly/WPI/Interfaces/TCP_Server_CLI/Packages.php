@@ -477,6 +477,14 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    //   fresh connections early due to integer `time()` wall-second quantization.
    /** @phpstan-ignore property.onlyWritten (read via Closure::bind from Connection::probe()) */
    private int $startedNS = 0;
+   /**
+    * Wall second of the read that first found part of a TLS record on an
+    * encrypted connection, while that part is here. The later bytes of the
+    * record do not move it. Static, so that a connection pays no slot for it.
+    *
+    * @var null|WeakMap<self,int>
+    */
+   private static null|WeakMap $Torn = null;
    //   The exact stateful decoder instance eligible for capacity reclamation
    //   (HTTP/1.1 body decoders via `Request::mark()`, or unsettled/idle/stalled
    //   HTTP/2 connections via `Decoder_HTTP2::mark()`). Object identity ensures
@@ -1155,15 +1163,38 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          if ($buffer !== false) {
             $input = $buffer;
             $received = strlen($buffer);
-            if ($buffer === '') {
-               $this->expired = true;
+            if ($Connection->encrypted) {
+               // ? OpenSSL hands a TLS record over only once it is whole: a read
+               //   of a ready socket that returned nothing means part of one
+               //   arrived — or a record without data, as a key update: PHP
+               //   cannot tell them apart —, and nothing else on the connection
+               //   tells. `expired` keeps saying so until bytes come out, and
+               //   `$Torn` since when: neither a drain nor the reclaim of a full
+               //   worker takes such a peer for idle. A held carry with no decoder
+               //   is not marked: the read may be the one that releases it (the
+               //   end of a deferral), of a socket nothing says is ready
+               if ($received > 0) {
+                  if ($this->expired) {
+                     $this->expired = false;
+                     unset(self::$Torn[$this]);
+                  }
+               }
+               else if (
+                  $this->expired === false
+                  && ($this->carry === '' || $this->Decoder !== null)
+               ) {
+                  $this->expired = true;
+                  self::$Torn ??= new WeakMap;
+                  self::$Torn[$this] = time();
+               }
             }
-            if (
-               ($this->flags & 256) !== 0
-               && $Connection->encrypted === false
-               && $received < self::READ
-            ) {
-               $this->drained = true;
+            else {
+               if ($buffer === '') {
+                  $this->expired = true;
+               }
+               if (($this->flags & 256) !== 0 && $received < self::READ) {
+                  $this->drained = true;
+               }
             }
          }
       }

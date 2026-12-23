@@ -115,13 +115,14 @@ class SetupCommand extends Command
     * A root invocation is refused before any PHP binary or launcher is selected,
     * so a sudo caller's checkout is never promoted to EUID 0.
     *
-    * JIT is forced at the launcher because it CANNOT be turned on later:
-    * `opcache.jit` is not writable at runtime (ini_set() returns false), so a
-    * missing php.ini setting is unrecoverable once PHP has started. Bootgly
-    * is a long-lived CLI runtime — its hottest functions run fully
-    * interpreted without the tracing JIT, which reads as "the framework is
-    * slow" rather than "the runtime was misconfigured". BOOTGLY_JIT=0 opts
-    * out; the native code-coverage driver needs it.
+    * OPcache is forced on at the launcher, and the JIT mode is chosen there,
+    * because it CANNOT be turned on later: `opcache.jit` is not writable at
+    * runtime (ini_set() returns false), so a missing php.ini setting is
+    * unrecoverable once PHP has started. The wrapper asks its PHP binary for
+    * the version at every start: off on PHP 8.5, whose tracing JIT can kill a
+    * server (php/php-src#26048), `1054` from 8.6. BOOTGLY_JIT=1 turns it on
+    * whatever the version. BOOTGLY_JIT=0 turns it off and leaves OPcache to
+    * the php.ini; the native code-coverage driver needs it.
     *
     * @param string $PHP Absolute PHP binary path.
     * @param string $script Absolute fallback launcher path.

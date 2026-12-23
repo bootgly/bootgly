@@ -11,6 +11,7 @@
 use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ACI\Observability;
 use Bootgly\ACI\Observability\Metrics\Counter;
+use Bootgly\ACI\Process\Interpreter;
 
 // ! The agent-output wrapper launches the real test runner as a child. Give
 // that child its own POSIX session before any process-control suite boots, so
@@ -111,72 +112,7 @@ if (
       // is the canonical victim: the child lost the flag and died on the
       // driver's own precondition. Recover them from the real command line
       // where the platform exposes it; elsewhere this is a no-op.
-      $options = [];
-      $cmdline = is_file('/proc/self/cmdline') ? @file_get_contents('/proc/self/cmdline') : false;
-      if (is_string($cmdline) && $cmdline !== '') {
-         // ! Everything between the binary and the script is an interpreter
-         //   option. Forward the ones that change the runtime the child boots
-         //   into; skip the rest without forwarding (an option we do not model
-         //   must never be guessed at), and stop at the first token that is not
-         //   an option at all — that is the script.
-         $valued = ['-d', '--define', '-c', '--php-ini'];
-         $flags = ['-n', '--no-php-ini', '-C', '-e'];
-
-         $parts = explode("\0", rtrim($cmdline, "\0"));
-         $count = count($parts);
-         for ($i = 1; $i < $count; $i++) {
-            $part = $parts[$i];
-
-            // : The script — the options end here
-            if ($part === '' || $part[0] !== '-') {
-               break;
-            }
-
-            // ? Value in the next element: `-d k=v`, `--define k=v`, `-c path`
-            if (in_array($part, $valued, true)) {
-               if (isset($parts[$i + 1])) {
-                  $options[] = $part;
-                  $options[] = $parts[$i + 1];
-                  $i++;
-               }
-               continue;
-            }
-            // ? Standalone
-            if (in_array($part, $flags, true)) {
-               $options[] = $part;
-               continue;
-            }
-            // ? `-n` clustered ahead of a value-taking short option: `-nd k=v`
-            //   and `-ndk=v` both mean `-n` plus `-d …`
-            if (str_starts_with($part, '-nd')) {
-               $options[] = '-n';
-               $rest = substr($part, 3);
-               if ($rest === '') {
-                  if (isset($parts[$i + 1])) {
-                     $options[] = '-d';
-                     $options[] = $parts[$i + 1];
-                     $i++;
-                  }
-                  continue;
-               }
-               $options[] = "-d{$rest}";
-               continue;
-            }
-            // ? Value attached: `-dk=v`, `-cpath`, `--define=k=v`
-            if (
-               str_starts_with($part, '-d')
-               || str_starts_with($part, '-c')
-               || str_starts_with($part, '--define')
-               || str_starts_with($part, '--php-ini')
-            ) {
-               $options[] = $part;
-               continue;
-            }
-
-            // ? An option we do not model (`-r`, `-f`, `-a`, `--`) — never
-            //   guessed at, and never a reason to stop looking for the ones we do
-         }
-      }
+      $options = Interpreter::inspect();
 
       $self = [PHP_BINARY, ...$options, $entry];
       foreach (array_slice($arguments, 1) as $arg) {
