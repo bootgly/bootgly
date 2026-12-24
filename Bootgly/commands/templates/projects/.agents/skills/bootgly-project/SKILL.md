@@ -25,7 +25,8 @@ the user's under a name Bootgly ships keeps that Bootgly skill out — so a skil
   each platform package's examples — its `bootgly-build-<platform>` skill says which to start from. Read or run
   one where it is (section 7); copy it only when you will build on it.
 - **Name**: each segment starts uppercase and uses letters, digits, `_` or `-` (`Shop`, `App/API`).
-  The first segment is never `Bootgly`, `Console`, `Web`, `Data`, `Graphics`, `Embedded` or `Mobile`.
+  The first segment is never `Bootgly`, `Console`, `Web`, `AI`, `Data`, `Desktop`, `Embedded`,
+  `Graphics` or `Mobile`.
 - **Platform package**: a platform's classes come from its package at the kit root (`<kit>/Console/`, `<kit>/Web/`)
   once it is set up (its `autoboot.php` exists); a prepared kit has both. Add `--platform=web` or `--platform=console`
   to the create only when one is missing: it sets it up, its build skill included, and re-imports its deleted examples.

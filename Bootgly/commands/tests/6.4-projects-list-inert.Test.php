@@ -265,6 +265,35 @@ return new Test(
             description: '`project <x> info` runs no signature (its own nor the others), renders every metadata row as text, reads interfaces from the registry and marks an invalid signature'
          );
 
+         // @ A project older than the reservation of its name
+         $write("{$directory}/projects/Bootgly.projects.php", <<<'PHP'
+         <?php
+
+         return [
+            'Desktop/App' => ['interfaces' => ['CLI']],
+            'Desktops' => ['interfaces' => ['CLI']],
+            'ai/Old' => ['interfaces' => ['CLI']],
+         ];
+
+         PHP);
+         $write("{$directory}/projects/Desktop/App/App.Project.php", $sign('', "   name: 'App', description: 'OLDER-{$nonce}'"));
+         $write("{$directory}/projects/Desktops/Desktops.Project.php", $sign('', "   name: 'Desktops'"));
+         $write("{$directory}/projects/ai/Old/Old.Project.php", $sign('', "   name: 'Old'"));
+         [$status, $listed] = $run(["{$directory}/bootgly", 'projects', 'list'], $environment, $directory);
+         $listed = (string) preg_replace('/\x1b\[[0-9;]*m/', '', $listed);
+         $warned = preg_match_all('/projects\/(\S+) uses (\S+), a name reserved/u', $listed, $names);
+
+         // # Leg 5b — it is still listed, and the reserved name is pointed out in any letter case; a longer name is not
+         yield assert(
+            assertion: $status === 0
+               && str_contains($listed, "OLDER-{$nonce}")
+               && $warned === 2
+               && $names[1] === ['Desktop/App', 'ai/Old']
+               && $names[2] === ['Desktop', 'AI']
+               && str_contains($listed, 'It still runs, but the two can clash: rename the project.'),
+            description: "a registered project under a reserved root is listed with a warning, and `Desktops` is not (exit {$status}, {$warned} warnings)"
+         );
+
          // @ Import — a git repository whose root signature is a symbolic link
          $environment['GIT_CONFIG_NOSYSTEM'] = '1';
          $environment['GIT_CONFIG_GLOBAL'] = '/dev/null';

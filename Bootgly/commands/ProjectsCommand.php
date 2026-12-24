@@ -711,6 +711,7 @@ class ProjectsCommand extends Command
     * interfaces the registry binds it to and the description its signature
     * carries. The description takes whatever width the terminal leaves after
     * the fixed columns, clipped rather than wrapped: a table row is one line.
+    * A project whose name was reserved after it was created is pointed out.
     *
     * @return bool
     */
@@ -782,6 +783,20 @@ class ProjectsCommand extends Command
       $Output->write(PHP_EOL);
       $Table->render();
       $Output->write(PHP_EOL);
+
+      // @ A project older than the reservation of its name still runs: say so
+      //   while a rename is calm, before the two clash
+      foreach (array_keys($all) as $folder) {
+         $reserved = $this->match($folder);
+         if ($reserved === null) {
+            continue;
+         }
+
+         $Output->render(
+            "@#Yellow:Note:@; @#Cyan:projects/" . $this->clean($folder) . "@; uses @#Cyan:{$reserved}@;, a name reserved for a "
+            . 'Bootgly platform. It still runs, but the two can clash: rename the project.@.;'
+         );
+      }
 
       return true;
    }
@@ -2058,16 +2073,34 @@ class ProjectsCommand extends Command
             . 'only letters, numbers, `_` or `-` (e.g. `App` or `App/API`).';
       }
       // ? Reserved platform namespace root (would shadow the framework/platform namespaces)
-      $root = strtolower(explode('/', $path)[0]);
-      foreach (Projects::RESERVED as $reserved) {
-         if ($root === strtolower($reserved)) {
-            return "Invalid project path: @#cyan:" . $this->clean($path) . "@;. @#cyan:{$reserved}@; is a reserved Bootgly "
-               . 'namespace root (framework/platform) and cannot be used as a project name.';
-         }
+      $reserved = $this->match($path);
+      if ($reserved !== null) {
+         return "Invalid project path: @#cyan:" . $this->clean($path) . "@;. @#cyan:{$reserved}@; is a reserved Bootgly "
+            . 'namespace root (framework/platform) and cannot be used as a project name.';
       }
 
       // :
       return true;
+   }
+
+   /**
+    * Match a project path against the reserved platform roots.
+    *
+    * @param string $path
+    *
+    * @return null|string The reserved root the path starts with; null when it takes none.
+    */
+   private function match (string $path): null|string
+   {
+      $root = strtolower(explode('/', $path)[0]);
+      foreach (Projects::RESERVED as $reserved) {
+         if ($root === strtolower($reserved)) {
+            return $reserved;
+         }
+      }
+
+      // :
+      return null;
    }
 
    /**

@@ -120,7 +120,7 @@ abstract class Projects
     * PHP resolves namespaces case-insensitively.
     *
     * Current platforms: `Console`, `Web` (plus the framework root `Bootgly`).
-    * Reserved for future platforms: `Data`, `Graphics`, `Embedded`, `Mobile`.
+    * Reserved for future platforms: `AI`, `Data`, `Desktop`, `Embedded`, `Graphics`, `Mobile`.
     *
     * @var array<int,string>
     */
@@ -128,9 +128,11 @@ abstract class Projects
       'Bootgly',
       'Console',
       'Web',
+      'AI',
       'Data',
-      'Graphics',
+      'Desktop',
       'Embedded',
+      'Graphics',
       'Mobile',
    ];
    // # Inspect
@@ -890,7 +892,7 @@ abstract class Projects
       if (self::vet($path) === false) {
          return false;
       }
-      // ? Reserved platform namespace root (Bootgly, Console, Web)
+      // ? Reserved platform namespace root
       $root = strtolower($path);
       foreach (self::RESERVED as $reserved) {
          $reserved = strtolower($reserved);
