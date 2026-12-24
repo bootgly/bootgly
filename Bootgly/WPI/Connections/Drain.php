@@ -20,11 +20,14 @@ namespace Bootgly\WPI\Connections;
  * `Capacity` and `Acceptor` pattern so existing owners stay valid without
  * implementing it.
  *
- * Contract: `$drained` may be `true` only when the last `fread()` in
- * `reading()` proved the kernel receive queue empty (an `EAGAIN` empty read,
- * or a plain unencrypted TCP read returning strictly fewer bytes than
- * requested on a socket whose PHP stream read buffer is `0`) and no unread
- * bytes remain in PHP's read buffer or in OpenSSL.
+ * Contract: `$drained` may be `true` only when `reading()` ended with a proof
+ * that the kernel receive queue is empty and no unread bytes remain in PHP's
+ * read buffer or in OpenSSL. On plain TCP the proof is an `EAGAIN` empty read,
+ * or a read returning strictly fewer bytes than requested on a socket whose PHP
+ * stream read buffer is `0`. Over TLS it is a raw peek of the queue
+ * (`stream_socket_recvfrom()` with `STREAM_PEEK`) that returns `false` right
+ * after a whole record was read. An empty TLS `fread()` proves nothing: OpenSSL
+ * also gives one when it has to write first, or at the end of the stream.
  *
  * Implementing `Drain` also opts the owner out of the loop's buffered-bytes
  * probe (`unread_bytes`, OpenSSL plaintext) that non-`Drain` owners get after

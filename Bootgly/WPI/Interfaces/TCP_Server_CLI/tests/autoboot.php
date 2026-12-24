@@ -136,7 +136,11 @@ return new Suite(
       '1.75-reload-units',
       // # 1.5.6: over TLS, a request head inside a record that has not ended keeps its slot for 2 s, and no longer
       '1.76-reclaim-torn-records',
+      // # 1.5.8: over TLS, HTTP/2 takes the records that wait behind the one read, and an empty queue proves the socket drained
+      '1.78-tls-records-behind',
       // # 1.5.8: a launch over a storage it refuses says so
       '1.79-refused-storage-notice',
+      // # 1.5.8: a TLS record without data, and a session that a fatal alert ended
+      '1.80-tls-records-without-data',
    ]
 );
