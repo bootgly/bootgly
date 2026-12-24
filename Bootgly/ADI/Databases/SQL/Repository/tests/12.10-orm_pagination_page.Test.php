@@ -83,8 +83,8 @@ return new Test(
 
       yield assert(
          assertion: count($Database->queries) === 2
-            && $Database->queries[0]['sql'] === 'SELECT "id", "name", "email", "active" FROM "orm_users" WHERE "active" = ?1 ORDER BY "name" ASC, "id" ASC LIMIT 5 OFFSET 5'
-            && $Database->queries[0]['parameters'] === [true]
+            && $Database->queries[0]['sql'] === 'SELECT "id", "name", "email", "active" FROM "orm_users" WHERE "active" = ?1 ORDER BY "name" ASC, "id" ASC LIMIT 5 OFFSET ?2'
+            && $Database->queries[0]['parameters'] === [true, 5]
             && $Database->queries[1]['sql'] === 'SELECT COUNT(*) AS "total" FROM "orm_users" WHERE "active" = ?1'
             && $Database->queries[1]['parameters'] === [true],
          description: 'Repository::paginate dispatches the sliced items query and one pipelined COUNT(*)'
@@ -118,7 +118,8 @@ return new Test(
       $Bare = $Repository->paginate();
 
       yield assert(
-         assertion: $Database->queries[2]['sql'] === 'SELECT "id", "name", "email", "active" FROM "orm_users" ORDER BY "id" ASC LIMIT 10'
+         assertion: $Database->queries[2]['sql'] === 'SELECT "id", "name", "email", "active" FROM "orm_users" ORDER BY "id" ASC LIMIT 10 OFFSET ?1'
+            && $Database->queries[2]['parameters'] === [0]
             && $Database->queries[3]['sql'] === 'SELECT COUNT(*) AS "total" FROM "orm_users"',
          description: 'Repository::paginate defaults to page one with the primary-key tiebreak order'
       );

@@ -27,6 +27,7 @@ use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Matches;
 use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Nulls;
 use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Operators;
 use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Orders;
+use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Waits;
 use Bootgly\ADI\Databases\SQL\Builder\Dialect;
 use Bootgly\ADI\Databases\SQL\Builder\Identifier;
 use Bootgly\ADI\Databases\SQL\Builder\Query;
@@ -62,8 +63,9 @@ class Selection
    /** @var array<int,array<int,array{column:BackedEnum|Stringable,operator:Operators,value:mixed,junction:Junctions}|array{column:BackedEnum|Stringable,value:mixed,match:Matches,junction:Junctions}|array{nest:Closure,junction:Junctions}>> */
    private array $guards = [];
    private null|int $limited = null;
-   private int $offset = 0;
+   private null|int $offset = null;
    private null|Locks $Lock = null;
+   private null|Waits $Wait = null;
 
 
    public function __construct (Model $Model, Dialect $Dialect)
@@ -98,12 +100,12 @@ class Selection
       if ($this->limited !== null) {
          $Builder->limit($this->limited, $this->offset);
       }
-      else if ($this->offset > 0) {
+      else if ($this->offset !== null) {
          $Builder->skip($this->offset);
       }
 
       if ($this->Lock !== null) {
-         $Builder->lock($this->Lock);
+         $Builder->lock($this->Lock, $this->Wait);
       }
 
       return $Builder->compile();
@@ -186,22 +188,24 @@ class Selection
    }
 
    /**
-    * Lock selected rows where supported by the dialect.
+    * Lock selected rows. A dialect with no such lock refuses it at `compile()`.
     */
-   public function lock (Locks $Lock): static
+   public function lock (Locks $Lock, null|Waits $Wait = null): static
    {
       $this->Lock = $Lock;
+      $this->Wait = $Wait;
 
       return $this;
    }
 
    /**
-    * Limit selected row count and optional offset.
+    * Limit selected row count and optional offset. An offset left out keeps
+    * the one `skip()` set.
     */
-   public function limit (int $count, int $offset = 0): static
+   public function limit (int $count, null|int $offset = null): static
    {
       $this->limited = $count;
-      $this->offset = $offset;
+      $this->offset = $offset ?? $this->offset;
 
       return $this;
    }

@@ -12,9 +12,10 @@ namespace Bootgly\ADI\Databases\SQL\Builder\Dialects;
 
 
 use function implode;
-use function preg_replace_callback;
-use InvalidArgumentException;
+use function str_contains;
+use function substr;
 
+use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Capabilities;
 use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Matches;
 use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Nulls;
 use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Orders;
@@ -26,6 +27,19 @@ use Bootgly\ADI\Databases\SQL\Builder\Dialect;
  */
 class PostgreSQL extends Dialect
 {
+   // @ Besides the standard text: `E'…'` strings with backslash escapes, which
+   //   go on after a line break, nested comments, dollar quotes, and names,
+   //   which may hold a `$`. A carriage return also ends a `--` comment.
+   protected const string OPAQUE = <<<'REGEX'
+   [eE]' (?: [^'\\]++ | \\. | '' | ' [\x20\t\f\x0B]*+ [\n\r] \s*+ ' )*+ (?: ' | \z )
+   | '[^']*+ (?: '' [^']*+ )*+ (?: ' | \z )
+   | "[^"]*+ (?: "" [^"]*+ )*+ (?: " | \z )
+   | --[^\n\r]*+
+   | (?<comment> /\* (?: [^*/]++ | \*+(?!/) | /(?!\*) | (?&comment) )*+ (?: \*/ | \z ) )
+   | \$ (?<tag> (?: [A-Za-z_\x80-\xFF][A-Za-z0-9_\x80-\xFF]*+ )?+ ) \$ (?: [^$]++ | \$(?!\k<tag>\$) )*+ (?: \$\k<tag>\$ | \z )
+   | [A-Za-z_\x80-\xFF][A-Za-z0-9_$\x80-\xFF]*+
+   REGEX;
+
    // * Config
    // ...
 
@@ -35,6 +49,24 @@ class PostgreSQL extends Dialect
    // * Metadata
    // ...
 
+
+   /**
+    * Check if PostgreSQL supports one feature capability.
+    */
+   public function check (Capabilities $Capability): bool
+   {
+      return match ($Capability) {
+         // @ `HAVING` never sees an alias.
+         Capabilities::Alias,
+         Capabilities::Untargeted => false,
+         Capabilities::FullJoin,
+         Capabilities::KeyLock,
+         Capabilities::Lock,
+         Capabilities::Output,
+         Capabilities::Target,
+         Capabilities::Upsert => true,
+      };
+   }
 
    /**
     * Quote one PostgreSQL identifier name.
@@ -57,17 +89,17 @@ class PostgreSQL extends Dialect
     */
    public function rebase (string $sql, int $offset): string
    {
-      $rebased = preg_replace_callback(
-         '/\$(\d+)/',
-         fn (array $matches): string => $this->mark($offset + (int) $matches[1]),
-         $sql
-      );
-
-      if ($rebased === null) {
-         throw new InvalidArgumentException('SQL subquery placeholders could not be rewritten.');
+      // ?: No mark in it, or nothing before it to count
+      if (str_contains($sql, '$') === false || ($offset === 0 && $this->mark(1) === '$1')) {
+         return $sql;
       }
 
-      return $rebased;
+      // :
+      return $this->scan(
+         $sql,
+         '\$\d++',
+         fn (string $mark): string => $this->mark($offset + (int) substr($mark, 1))
+      );
    }
 
    /**
@@ -99,6 +131,24 @@ class PostgreSQL extends Dialect
 
       // :
       return $SQL;
+   }
+
+   /**
+    * PostgreSQL row slicing with a bound offset.
+    *
+    * The row count stays in the text. The plan of a statement is chosen once
+    * for every value after its fifth execution, and with an unknown count the
+    * planner supposes a tenth of the rows: it then walks the index of the
+    * `ORDER BY` where the one of the filter answers, or plans each time.
+    *
+    * @param array<int,mixed> $parameters
+    */
+   public function paginate (null|int $limited, null|int $offset, array &$parameters): string
+   {
+      $SQL = $limited === null ? '' : " LIMIT {$limited}";
+
+      // :
+      return $offset === null ? $SQL : "{$SQL} OFFSET {$this->bind($offset, $parameters)}";
    }
 
    /**

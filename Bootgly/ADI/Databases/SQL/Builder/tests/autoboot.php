@@ -30,5 +30,13 @@ return new Suite(
       '9.12-sql_builder_aggregates',
       '9.13-sql_builder_assignments',
       '9.14-sql_builder_literal_match',
+      '9.15-sql_builder_bound_expressions',
+      '9.16-sql_builder_conditions',
+      '9.17-sql_builder_reconcile',
+      '9.18-sql_builder_joins_locks',
+      '9.19-sql_builder_routing',
+      '9.20-sql_builder_sqlite',
+      '9.21-sql_builder_postgresql_live',
+      '9.22-sql_builder_mysql_live',
    ]
 );

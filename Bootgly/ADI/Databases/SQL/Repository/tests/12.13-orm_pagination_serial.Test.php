@@ -98,7 +98,8 @@ return new Test(
 
       yield assert(
          assertion: count($Database->queries) === 1
-            && str_contains($Items->SQL, 'LIMIT 2'),
+            && str_contains($Items->SQL, 'LIMIT 2 OFFSET ?1')
+            && $Items->parameters === [0],
          description: 'Serial surfaces receive only the items query while it is pending'
       );
 

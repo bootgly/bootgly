@@ -99,7 +99,7 @@ return new Test(
 
       yield assert(
          assertion: str_contains($wire, Encoder::COM_STMT_EXECUTE . pack('V', 77))
-            && $MySQL->statements[$SQL]['statement'] === 77,
+            && $MySQL->statements[$Owner->statement]['statement'] === 77,
          description: 'The sibling executes the statement id the prepare-OK returned'
       );
 
@@ -163,8 +163,8 @@ return new Test(
       //   site must stay safe on its own anyway.
       $Cache = new ReflectionProperty(MySQL::class, 'statements');
       $Cache->setValue($MySQL, [
-         $SQL => ['statement' => 77, 'parameters' => 1, 'columns' => 0],
-         'SELECT other' => ['statement' => 90, 'parameters' => 0, 'columns' => 0],
+         $Displaced->statement => ['SQL' => $SQL, 'statement' => 77, 'parameters' => 1, 'columns' => 0],
+         'other' => ['SQL' => 'SELECT other', 'statement' => 90, 'parameters' => 0, 'columns' => 0],
       ]);
 
       fwrite($server, $MySQL->Encoder->frame($prepared(88), 1));
@@ -180,8 +180,8 @@ return new Test(
       );
 
       yield assert(
-         assertion: $MySQL->statements[$SQL]['statement'] === 88
-            && isset($MySQL->statements['SELECT other']),
+         assertion: $MySQL->statements[$Displaced->statement]['statement'] === 88
+            && isset($MySQL->statements['other']),
          description: 'An overwrite costs no unrelated cache entry'
       );
 
@@ -213,7 +213,7 @@ return new Test(
 
       yield assert(
          assertion: str_contains($wire, Encoder::COM_STMT_CLOSE . pack('V', 11))
-            && array_keys($MySQL->statements) === ['SELECT ? AS w'],
+            && array_column($MySQL->statements, 'SQL') === ['SELECT ? AS w'],
          description: 'The statement cache still closes on the wire what the LRU evicts'
       );
 

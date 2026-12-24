@@ -40,12 +40,12 @@ return new Test(
          ->compile();
 
       yield assert(
-         assertion: $Query->SQL === 'SELECT "id", "name" FROM "users" WHERE "active" = $1 AND "id" > $2 GROUP BY "id", "name" ORDER BY "name" ASC LIMIT 10 OFFSET 5',
+         assertion: $Query->SQL === 'SELECT "id", "name" FROM "users" WHERE "active" = $1 AND "id" > $2 GROUP BY "id", "name" ORDER BY "name" ASC LIMIT 10 OFFSET $3',
          description: 'Builder compiles SELECT with filter, group, order and limit clauses'
       );
 
       yield assert(
-         assertion: $Query->parameters === [true, 10],
+         assertion: $Query->parameters === [true, 10, 5],
          description: 'Builder extracts SELECT filter parameters in order'
       );
 

@@ -12,6 +12,7 @@ namespace Bootgly\ADI\Databases\SQL\Drivers;
 
 
 use function array_key_first;
+use function array_search;
 use function array_shift;
 use function array_splice;
 use function array_unshift;
@@ -27,6 +28,7 @@ use function ord;
 use function preg_match;
 use function rtrim;
 use function spl_object_id;
+use function str_repeat;
 use function stream_socket_client;
 use function stripos;
 use function strlen;
@@ -35,8 +37,11 @@ use function strtoupper;
 use function substr;
 use DateTimeImmutable;
 use Throwable;
+use WeakMap;
 use WeakReference;
 
+use Bootgly\ABI\Debugging\Data\Vars\Redactable;
+use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\Events\Emitter;
 use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Events\Scheduler;
@@ -68,6 +73,9 @@ use Bootgly\ADI\Databases\SQL\Operation;
  */
 class MySQL extends Driver
 {
+   use Redactable;
+
+
    /**
     * What a kept session runs before anyone else does: named locks a command
     * took once its caller was gone — GET_LOCK granted after the caller
@@ -90,13 +98,24 @@ class MySQL extends Driver
       4082 => false, // Connection memory limit exceeded (MySQL)
    ];
 
+   // @ Statements one SQL text keeps for the types bound to it: past it, the
+   //   oldest one leaves, and the types it had cost a prepare again.
+   private const int VARIANTS = 8;
+   // @ Statements named and not prepared yet
+   private const int PENDING = 256;
+
    // * Config
    public Authentication $Authentication;
    public Encoder $Encoder;
    public Decoder $Decoder;
 
    // * Data
-   /** @var array<string,array{statement:int,parameters:int,columns:int}> */
+   /**
+    * Prepared statements of the session, least recently used first, by a name
+    * of this driver: one SQL text has a statement for each set of types.
+    *
+    * @var array<string,array{SQL:string,statement:int,parameters:int,columns:int}>
+    */
    public private(set) array $statements = [];
    public private(set) int $thread = 0;
    public private(set) int $capabilities = 0;
@@ -145,10 +164,23 @@ class MySQL extends Driver
    private null|Operation $Reset = null;
    // @ COM_STMT_PREPARE response in flight for the pipeline head.
    private bool $preparing = false;
-   // @ SQL texts whose COM_STMT_PREPARE is already on the wire — a sibling
-   //   created inside that window must not prepare the same statement again.
-   /** @var array<string,true> */
+   // @ SQL text of each statement whose COM_STMT_PREPARE is composed and not
+   //   answered — a sibling created inside that window must not prepare the
+   //   same statement again.
+   /** @var array<string,string> */
    private array $pending = [];
+   // @ Types bound to each statement of one SQL text, two bytes per value as
+   //   `Encoder::bind()` tells them, oldest first.
+   /** @var array<string,array<string,string>> */
+   private array $types = [];
+   // @ Statements named so far: a name never serves twice, so a command that
+   //   waits with one never meets the statement of other types behind it.
+   private int $named = 0;
+   // @ Parameters already bound of each operation that waits for its
+   //   prepare-OK: the EXECUTE that follows it sends them as they are.
+   /** @var WeakMap<Operation,string> */
+   #[Secret]
+   private WeakMap $Bound;
    // @ Parameter/column definition packets left to consume after prepare-OK.
    private int $definitions = 0;
    // @ Binary protocol rows (COM_STMT_EXECUTE) for the current result set.
@@ -175,6 +207,9 @@ class MySQL extends Driver
       $this->Authentication = new Authentication($Config);
       $this->Encoder = new Encoder;
       $this->Decoder = new Decoder;
+
+      // * Metadata
+      $this->Bound = new WeakMap;
    }
 
    /**
@@ -212,9 +247,23 @@ class MySQL extends Driver
             return $Operation;
          }
 
-         // # Binary protocol — prepared statements keyed by SQL text
-         $Operation->statement = $Operation->SQL;
-         $entry = $this->statements[$Operation->SQL] ?? null;
+         // # Binary protocol — one prepared statement per SQL text and types
+         //   bound to it
+         $count = count($Operation->parameters);
+
+         try {
+            $types = '';
+            $bound = $this->Encoder->bind($Operation->parameters, $types);
+         }
+         // @ A value the encoder refuses: with a statement at hand the EXECUTE
+         //   below refuses it again, and without one the prepare-OK comes first.
+         catch (Throwable) {
+            $bound = $Operation->parameters;
+            $types = str_repeat("\x06\x00", $count);
+         }
+
+         $Operation->statement = $this->sign($Operation->SQL, $types);
+         $entry = $this->statements[$Operation->statement] ?? null;
          // ! Stale flags from a previous attempt never survive into this one
          $Operation->prepared = $entry !== null;
 
@@ -223,8 +272,6 @@ class MySQL extends Driver
             //   as many values as the statement declared, so one too many or
             //   too few shifts every value into the wrong bytes — stored as
             //   numbers nobody bound, with no error.
-            $count = count($Operation->parameters);
-
             if ($count !== $entry['parameters']) {
                $noun = $entry['parameters'] === 1 ? 'parameter' : 'parameters';
 
@@ -232,12 +279,12 @@ class MySQL extends Driver
             }
 
             // @ Cache hit — LRU touch and execute directly.
-            unset($this->statements[$Operation->SQL]);
-            $this->statements[$Operation->SQL] = $entry;
+            unset($this->statements[$Operation->statement]);
+            $this->statements[$Operation->statement] = $entry;
 
             $Operation->write = $this->Encoder->encode(Encoder::EXECUTE, [
                'statement' => $entry['statement'],
-               'parameters' => $Operation->parameters,
+               'parameters' => $bound,
             ]);
 
             // ! These bytes carry the server id, and they may sit in the FIFO
@@ -255,14 +302,19 @@ class MySQL extends Driver
          //   id this one is about to displace. The head itself never skips —
          //   that is what makes a marker left behind by a dead owner cost one
          //   extra pass instead of a hang.
-         if (isset($this->pending[$Operation->SQL]) && ($this->Pipeline[0] ?? null) !== $Operation) {
+         if (isset($this->pending[$Operation->statement]) && ($this->Pipeline[0] ?? null) !== $Operation) {
             $Operation->write = '';
 
             return $Operation;
          }
 
          // : Cache miss — COM_STMT_PREPARE first; EXECUTE follows the prepare-OK
-         $this->pending[$Operation->SQL] = true;
+         $this->pending[$Operation->statement] = $Operation->SQL;
+
+         if (is_string($bound)) {
+            $this->Bound[$Operation] = $bound;
+         }
+
          $Operation->write = $this->Encoder->encode(Encoder::PREPARE, $Operation->SQL);
 
          return $Operation;
@@ -1297,6 +1349,8 @@ class MySQL extends Driver
       $this->Writing = null;
       $this->Reset = null;
       $this->statements = [];
+      $this->types = [];
+      $this->Bound = new WeakMap;
       $this->pending = [];
       $this->Holders = [];
       $this->Decoder = new Decoder;
@@ -1374,9 +1428,11 @@ class MySQL extends Driver
          $this->preparing = false;
          // ! The prepare is off the wire either way — a marker kept past this
          //   point would leak one entry per distinct SQL for the session.
-         unset($this->pending[$Operation->SQL]);
+         unset($this->pending[$Operation->statement]);
 
          if ($first === 0xFF) {
+            $this->forget($Operation->SQL, $Operation->statement);
+
             return $this->fail($Operation, $payload);
          }
 
@@ -1388,7 +1444,7 @@ class MySQL extends Driver
          $parameters = $fields['parameters'] ?? 0;
          $parameters = is_int($parameters) ? $parameters : 0;
 
-         $existing = $this->statements[$Operation->SQL] ?? null;
+         $existing = $this->statements[$Operation->statement] ?? null;
 
          // ? This prepare-OK displaces an id no other path would ever close:
          //   the LRU below closes what it *evicts*, discard() returns early
@@ -1400,15 +1456,34 @@ class MySQL extends Driver
          // ? Cache full — evict the least recently used statement on the wire
          elseif ($this->SQLConfig->statements > 0 && count($this->statements) >= $this->SQLConfig->statements) {
             $evicted = (string) array_key_first($this->statements);
-            $this->closing[$this->statements[$evicted]['statement']] = true;
-            unset($this->statements[$evicted]);
+            $this->forget($this->statements[$evicted]['SQL'], $evicted);
          }
 
-         $this->statements[$Operation->SQL] = [
+         $this->statements[$Operation->statement] = [
+            'SQL' => $Operation->SQL,
             'statement' => $statement,
             'parameters' => $parameters,
             'columns' => $columns,
          ];
+
+         // ? Named by a call of another number of values: its types are the
+         //   ones of the call that executes it now, or none yet.
+         $known = $this->types[$Operation->SQL][$Operation->statement] ?? null;
+
+         if ($known !== null && strlen($known) !== $parameters * 2) {
+            $types = '';
+
+            try {
+               $this->Encoder->bind($Operation->parameters, $types);
+            }
+            // @ Refused again, and told, by the EXECUTE below
+            catch (Throwable) {
+            }
+
+            $this->types[$Operation->SQL][$Operation->statement] = strlen($types) === $parameters * 2
+               ? $types
+               : str_repeat("\x06\x00", $parameters);
+         }
 
          // ! Parameter/column definition packets to consume (+EOFs pre-5.7.5)
          $eofs = ($this->capabilities & Capabilities::DEPRECATE_EOF)
@@ -1556,7 +1631,7 @@ class MySQL extends Driver
          return $Operation;
       }
 
-      $entry = $this->statements[$Operation->SQL] ?? null;
+      $entry = $this->statements[$Operation->statement] ?? null;
 
       // ?
       if ($entry === null) {
@@ -1582,8 +1657,9 @@ class MySQL extends Driver
          // ! Pending COM_STMT_CLOSE packets are prepended by the Querying flush.
          $Operation->write = $this->Encoder->encode(Encoder::EXECUTE, [
             'statement' => $entry['statement'],
-            'parameters' => $Operation->parameters,
+            'parameters' => $this->Bound[$Operation] ?? $Operation->parameters,
          ]);
+         unset($this->Bound[$Operation]);
 
          // ! Same frozen shape as a cache hit — hold the id until it flushes.
          $this->Holders[$entry['statement']][spl_object_id($Operation)] = WeakReference::create($Operation);
@@ -1828,27 +1904,109 @@ class MySQL extends Driver
    }
 
    /**
-    * Discard the operation statement when the cache is disabled.
+    * Name the statement one SQL text takes for the types of its values.
     *
-    * With `statements === 0` every command prepares its own server statement:
-    * queue a COM_STMT_CLOSE for it as soon as the command completes so the
-    * server does not accumulate prepared statements.
+    * MySQL keeps a placeholder whose type the SQL leaves open — `SELECT ?`, a
+    * `JSON_OBJECT()` argument — at the type an earlier execution gave it, and
+    * converts a later value to that type: the same SQL with other types is
+    * another server statement. A null gives a placeholder no type, so it fits
+    * any of them. A text keeps `VARIANTS` of them at most.
+    *
+    * @param string $types What `Encoder::bind()` tells of the values.
     */
-   private function discard (Operation $Operation): void
+   private function sign (string $SQL, string $types): string
    {
-      // ?
-      if ($Operation->prepared === false || $this->SQLConfig->statements > 0) {
-         return;
+      $variants = $this->types[$SQL] ?? [];
+
+      // ?: The types of an earlier call, value by value
+      $statement = array_search($types, $variants, true);
+
+      if ($statement !== false) {
+         return $statement;
       }
 
-      $entry = $this->statements[$Operation->SQL] ?? null;
+      // @@ The same types but for a null, on either side
+      foreach ($variants as $statement => $known) {
+         $merged = $this->Encoder->merge($known, $types);
 
-      if ($entry === null) {
+         // ?:
+         if ($merged !== null) {
+            $this->types[$SQL][$statement] = $merged;
+
+            return $statement;
+         }
+
+         // ?: Another number of values: the count the server declares, now or
+         //    when it answers, refuses one of the two calls. Nothing is kept.
+         if (strlen($known) !== strlen($types)) {
+            return $statement;
+         }
+      }
+
+      // @ Too many statements of this text — give up the oldest
+      if (count($variants) >= self::VARIANTS) {
+         $this->forget($SQL, (string) array_key_first($variants));
+      }
+
+      // @ Too many statements nobody prepared — an operation dropped before it
+      //   is sent leaves its own behind
+      if (count($this->pending) >= self::PENDING) {
+         $oldest = (string) array_key_first($this->pending);
+         $this->forget($this->pending[$oldest], $oldest);
+      }
+
+      $this->named++;
+      $statement = "bootgly_{$this->named}";
+      $this->types[$SQL][$statement] = $types;
+
+      // :
+      return $statement;
+   }
+
+   /**
+    * Forget one statement of a SQL text: no later call finds it, and the
+    * server closes it once no command that names it waits.
+    */
+   private function forget (string $SQL, string $statement): void
+   {
+      unset($this->pending[$statement], $this->types[$SQL][$statement]);
+
+      if (($this->types[$SQL] ?? null) === []) {
+         unset($this->types[$SQL]);
+      }
+
+      $entry = $this->statements[$statement] ?? null;
+      $Head = $this->Pipeline[0] ?? null;
+
+      // ? The head is between its prepare-OK and its EXECUTE: it still needs
+      //   the statement, and discards it when it completes.
+      if ($entry === null || ($this->phase === 'definitions' && $Head?->statement === $statement)) {
          return;
       }
 
       $this->closing[$entry['statement']] = true;
-      unset($this->statements[$Operation->SQL]);
+      unset($this->statements[$statement]);
+   }
+
+   /**
+    * Discard the operation statement when no later command can find it.
+    *
+    * With `statements === 0` every command prepares its own server statement,
+    * and one forgotten while its command waited is in the same place: queue a
+    * COM_STMT_CLOSE for it as soon as the command completes so the server does
+    * not accumulate prepared statements.
+    */
+   private function discard (Operation $Operation): void
+   {
+      // ?
+      if (
+         $Operation->prepared === false
+         || ($this->SQLConfig->statements > 0 && isset($this->types[$Operation->SQL][$Operation->statement]))
+      ) {
+         return;
+      }
+
+      $this->forget($Operation->SQL, $Operation->statement);
    }
 
    /**

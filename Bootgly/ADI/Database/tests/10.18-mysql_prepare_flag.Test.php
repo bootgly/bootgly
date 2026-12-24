@@ -66,7 +66,7 @@ return new Test(
 
       yield assert(
          assertion: $Stale->finished === false && $Stale->prepared === true
-            && array_keys($MySQL->statements) === ['UPDATE a SET x = ?'],
+            && array_column($MySQL->statements, 'SQL') === ['UPDATE a SET x = ?'],
          description: 'The re-prepared statement is cached before the execute resolves'
       );
 

@@ -6,12 +6,16 @@ namespace Bootgly\ADI\Databases\SQL\Repository\Tests\Paginating;
 use function assert;
 use function base64_encode;
 use function rtrim;
+use function str_ends_with;
 use function strtr;
 use InvalidArgumentException;
 
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Locks;
 use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Operators;
 use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Orders;
+use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Waits;
+use Bootgly\ADI\Databases\SQL\Builder\Dialects\PostgreSQL;
 use Bootgly\ADI\Databases\SQL\Builder\Dialects\SQLite;
 use Bootgly\ADI\Databases\SQL\Builder\Identifier;
 use Bootgly\ADI\Databases\SQL\Model\Column;
@@ -153,6 +157,36 @@ return new Test(
       yield assert(
          assertion: $mismatched,
          description: 'Selection::seek rejects mismatched order and value counts'
+      );
+
+      // # Slicing and locks of a selection
+      $Sliced = new Selection($Model, new SQLite)->skip(20)->limit(10)->compile();
+      $Reset = new Selection($Model, new SQLite)->skip(20)->limit(10, 0)->compile();
+      $Locked = new Selection($Model, new PostgreSQL)->lock(Locks::Update, Waits::Skip)->compile();
+
+      yield assert(
+         assertion: $Sliced->parameters === [20]
+            && $Reset->parameters === [0]
+            && $Sliced->SQL === $Reset->SQL
+            && str_ends_with($Locked->SQL, ' FOR UPDATE SKIP LOCKED'),
+         description: 'Selection::limit() keeps the offset skip() set, and lock() takes what to wait for'
+      );
+
+      $First = new Selection($Model, new PostgreSQL)->limit(10)->skip(0)->compile();
+      $refused = '';
+
+      try {
+         new Selection($Model, new PostgreSQL)->skip(-1)->compile();
+      }
+      catch (InvalidArgumentException $Exception) {
+         $refused = $Exception->getMessage();
+      }
+
+      yield assert(
+         assertion: str_ends_with($First->SQL, ' LIMIT 10 OFFSET $1')
+            && $First->parameters === [0]
+            && $refused === 'SQL offset must be a non-negative integer.',
+         description: 'Selection::skip() writes a zero offset and refuses a negative one'
       );
    }
 );

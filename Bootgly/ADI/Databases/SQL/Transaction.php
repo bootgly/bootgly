@@ -117,7 +117,8 @@ class Transaction implements Awaiting, Querying
          return $this->fail($SQL, $parameters, 'SQL transaction is not active.');
       }
 
-      if ($Normalized->reading === false) {
+      // ? With no replica to route to, nobody asks what the text does.
+      if ($this->Database->ReplicaPools !== [] && $Normalized->reading === false) {
          $this->Database->touch($Scope);
       }
 

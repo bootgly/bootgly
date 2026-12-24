@@ -5,6 +5,7 @@ namespace Bootgly\ADI\Databases\SQL\Schema\Tests\MySQLLock;
 
 use const BOOTGLY_STORAGE_DIR;
 use function assert;
+use function count;
 use function fclose;
 use function fsockopen;
 use function getenv;
@@ -17,6 +18,10 @@ use function unlink;
 
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ADI\Databases\SQL;
+use Bootgly\ADI\Databases\SQL\Builder;
+use Bootgly\ADI\Databases\SQL\Builder\Query;
+use Bootgly\ADI\Databases\SQL\Operation;
+use Bootgly\ADI\Databases\SQL\Querying;
 use Bootgly\ADI\Databases\SQL\Schema\Guard;
 
 
@@ -44,6 +49,40 @@ return new Test(
       yield assert(
          assertion: $Dialect->transactions === false,
          description: 'MySQL DDL stays non-transactional (implicit commits)'
+      );
+
+      // # The release stays on the primary
+      //   The guard hands the query over with its classification: as bare text
+      //   a SELECT could be sent to a replica, which holds no such lock.
+      $Database = new SQL(['driver' => 'sqlite', 'database' => ':memory:']);
+      $Spy = new class ($Database) implements Querying {
+         public bool $pipelining = true;
+         /** @var array<int,string|Builder|Query> */
+         public array $queries = [];
+         private SQL $Database;
+
+         public function __construct (SQL $Database)
+         {
+            $this->Database = $Database;
+         }
+
+         public function query (string|Builder|Query $query, array $parameters = [], null|object $Scope = null): Operation
+         {
+            $this->queries[] = $query;
+
+            return $this->Database->query($query, $parameters);
+         }
+      };
+      $Guard = new Guard($Database, $Database->Pool, $Dialect, 'x', 'x.lock', 'Migration');
+      $Guard->execute([new Query('SELECT 1 AS a', []), 'SELECT 2 AS b'], $Spy);
+
+      yield assert(
+         assertion: count($Spy->queries) === 2
+            && $Spy->queries[0] instanceof Query
+            && $Spy->queries[0]->reading === false
+            && $Spy->queries[1] instanceof Query
+            && $Spy->queries[1]->reading,
+         description: 'Guard::execute() keeps the classification of every query'
       );
 
       // # Live advisory contention — two sessions dispute one GET_LOCK

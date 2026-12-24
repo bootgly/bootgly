@@ -40,12 +40,12 @@ return new Test(
          ->compile();
 
       yield assert(
-         assertion: $Query->SQL === 'SELECT "users"."id" FROM "users" LEFT JOIN "profiles" ON "users"."id" = "profiles"."user_id" WHERE "users"."name" ILIKE $1 AND to_tsvector(\'simple\', "profiles"."bio") @@ plainto_tsquery(\'simple\', $2) OFFSET 20',
+         assertion: $Query->SQL === 'SELECT "users"."id" FROM "users" LEFT JOIN "profiles" ON "users"."id" = "profiles"."user_id" WHERE "users"."name" ILIKE $1 AND to_tsvector(\'simple\', "profiles"."bio") @@ plainto_tsquery(\'simple\', $2) OFFSET $3',
          description: 'Builder compiles JOIN, ILIKE, full-text match and OFFSET without orderBy/where syntax'
       );
 
       yield assert(
-         assertion: $Query->parameters === ['%ada%', 'database'],
+         assertion: $Query->parameters === ['%ada%', 'database', 20],
          description: 'Builder extracts match parameters in order'
       );
 

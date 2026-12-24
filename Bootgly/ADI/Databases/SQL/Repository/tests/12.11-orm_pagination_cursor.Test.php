@@ -84,8 +84,8 @@ return new Test(
 
       yield assert(
          assertion: count($Database->queries) === 1
-            && $Items->SQL === 'SELECT "id", "name", "email", "active" FROM "orm_users" ORDER BY "name" ASC, "id" ASC LIMIT 3'
-            && $Items->parameters === [],
+            && $Items->SQL === 'SELECT "id", "name", "email", "active" FROM "orm_users" ORDER BY "name" ASC, "id" ASC LIMIT 3 OFFSET ?1'
+            && $Items->parameters === [0],
          description: 'Cursor mode probes limit+1 rows without a COUNT(*) operation'
       );
 
@@ -117,8 +117,8 @@ return new Test(
       $Items = $Repository->paginate($Selection, $Next);
 
       yield assert(
-         assertion: $Items->SQL === 'SELECT "id", "name", "email", "active" FROM "orm_users" WHERE (("name" > ?1) OR ("name" = ?2 AND "id" > ?3)) ORDER BY "name" ASC, "id" ASC LIMIT 3'
-            && $Items->parameters === ['Bob', 'Bob', 7],
+         assertion: $Items->SQL === 'SELECT "id", "name", "email", "active" FROM "orm_users" WHERE (("name" > ?1) OR ("name" = ?2 AND "id" > ?3)) ORDER BY "name" ASC, "id" ASC LIMIT 3 OFFSET ?4'
+            && $Items->parameters === ['Bob', 'Bob', 7, 0],
          description: 'Cursor tokens compile to keyset OR-chain predicates with the key tiebreak'
       );
 
@@ -143,8 +143,8 @@ return new Test(
       $Items = $Repository->paginate($Descending, new Pagination(limit: 2, cursor: Pagination::encode(['Bob', 7])));
 
       yield assert(
-         assertion: $Items->SQL === 'SELECT "id", "name", "email", "active" FROM "orm_users" WHERE "active" = ?1 AND (("name" < ?2) OR ("name" = ?3 AND "id" > ?4)) ORDER BY "name" DESC, "id" ASC LIMIT 3'
-            && $Items->parameters === [true, 'Bob', 'Bob', 7],
+         assertion: $Items->SQL === 'SELECT "id", "name", "email", "active" FROM "orm_users" WHERE "active" = ?1 AND (("name" < ?2) OR ("name" = ?3 AND "id" > ?4)) ORDER BY "name" DESC, "id" ASC LIMIT 3 OFFSET ?5'
+            && $Items->parameters === [true, 'Bob', 'Bob', 7, 0],
          description: 'Descending keyset pagination compiles strict Less comparisons after user filters'
       );
 
@@ -168,8 +168,8 @@ return new Test(
       );
 
       yield assert(
-         assertion: $Items->SQL === 'SELECT "id", "name", "email", "active" FROM "orm_users" WHERE (("email" > ?1) OR ("email" = ?2 AND "id" > ?3)) ORDER BY "email" ASC, "id" ASC LIMIT 3'
-            && $Items->parameters === ['bob@example.test', 'bob@example.test', 7],
+         assertion: $Items->SQL === 'SELECT "id", "name", "email", "active" FROM "orm_users" WHERE (("email" > ?1) OR ("email" = ?2 AND "id" > ?3)) ORDER BY "email" ASC, "id" ASC LIMIT 3 OFFSET ?4'
+            && $Items->parameters === ['bob@example.test', 'bob@example.test', 7, 0],
          description: 'Keyset predicates resolve mapped properties to their SQL columns'
       );
 

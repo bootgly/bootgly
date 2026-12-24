@@ -41,6 +41,11 @@ return new Test(
          description: 'A statement cache miss writes COM_STMT_PREPARE first'
       );
 
+      yield assert(
+         assertion: is_string($MySQL->__debugInfo()["\0" . MySQL::class . "\0Bound"]),
+         description: 'The values bound ahead of the EXECUTE stay out of a dump'
+      );
+
       $MySQL->advance($Operation);
       $prepare = (string) fread($server, 8192);
 
@@ -89,7 +94,7 @@ return new Test(
       );
 
       yield assert(
-         assertion: $MySQL->statements['SELECT name FROM samples WHERE id = ? AND active = ? AND score > ? AND tag = ? AND created < ? AND note = ?']['statement'] === 3
+         assertion: $MySQL->statements[$Operation->statement]['statement'] === 3
             && $Operation->prepared && $Operation->state === OperationStates::Reading,
          description: 'The prepare-OK caches the statement metadata'
       );
@@ -111,5 +116,73 @@ return new Test(
 
       fclose($server);
       $Connection->disconnect();
+
+      // # Past the eighth value the NULL bitmap takes another byte
+      $row = [null, 1, 2, 3, 4, 5, 6, 7, true, null];
+      $types = '';
+
+      yield assert(
+         assertion: $MySQL->Encoder->bind($row, $types) === "\x01\x02\x01"
+               . "\x06\x00" . str_repeat("\x08\x00", 7) . "\x01\x00" . "\x06\x00"
+               . pack('P7', 1, 2, 3, 4, 5, 6, 7) . "\x01"
+            && $types === "\x06\x00" . str_repeat("\x08\x00", 8) . "\x06\x00",
+         description: 'Ten values with a null at each end set one bit in each byte, and a boolean is told as an integer'
+      );
+
+      yield assert(
+         assertion: $MySQL->Encoder->merge("\x08\x00", "\x08\x00\x08\x00") === null
+            && $MySQL->Encoder->merge("\x08\x00\x08\x00", "\x08\x00") === null
+            && $MySQL->Encoder->merge('', "\x06\x00") === null,
+         description: 'Another number of values has other types'
+      );
+
+      // # The parameters alone, and their types
+      $Encoder = $MySQL->Encoder;
+      $types = 'left by another call';
+      $bound = $Encoder->bind(['a' => 7, 'b' => null, 'c' => 'x'], $types);
+
+      yield assert(
+         assertion: $types === "\x08\x00\x06\x00\xFD\x00"
+            && $bound === "\x02\x01{$types}" . pack('P', 7) . "\x01x"
+            && $Encoder->encode($Encoder::EXECUTE, ['statement' => 3, 'parameters' => $bound])
+               === $Encoder->encode($Encoder::EXECUTE, ['statement' => 3, 'parameters' => [7, null, 'x']]),
+         description: 'bind() writes the bitmap, the types and the values that EXECUTE carries'
+      );
+
+      yield assert(
+         assertion: $Encoder->bind([], $types) === '' && $types === '',
+         description: 'No parameter binds nothing'
+      );
+
+      yield assert(
+         assertion: $Encoder->bind([true, false, -1.5], $types) === "\x00\x01\x01\x00\x01\x00\x05\x00\x01\x00" . pack('e', -1.5)
+            && $types === "\x08\x00\x08\x00\x05\x00",
+         description: 'A boolean is one byte, told as an integer, and a float is a double'
+      );
+
+      // ! The types of each value, by name
+      $of = static function (mixed ...$values) use ($Encoder): string {
+         $types = '';
+         $Encoder->bind($values, $types);
+
+         return $types;
+      };
+      $row = [1, 1.5, false, 'x', $Moment, null];
+
+      yield assert(
+         assertion: $Encoder->merge($of(...$row), $of(null, null, null, null, null, null)) === $of(...$row)
+            && $Encoder->merge($of(null, null, null, null, null, null), $of(...$row)) === $of(...$row)
+            && $Encoder->merge($of(...$row), $of(2, 2.5, true, $Moment, 'y', null)) === $of(...$row)
+            && $Encoder->merge('', '') === '',
+         description: 'merge() gives a null the type of the other call, and a date is a text'
+      );
+
+      foreach ([[1, 1.5], [1, 'x'], [1.5, true], [1.5, 'x'], [true, 'x']] as [$one, $other]) {
+         yield assert(
+            assertion: $Encoder->merge($of(null, $one), $of(1, $other)) === null
+               && $Encoder->merge($of(null, $other), $of(1, $one)) === null,
+            description: 'merge() refuses two types on one placeholder: ' . json_encode([$one, $other])
+         );
+      }
    }
 );

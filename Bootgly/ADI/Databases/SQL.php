@@ -58,7 +58,12 @@ class SQL extends Database implements Awaiting, Querying
    public protected(set) bool $pipelining = true;
 
    // * Data
-   /** @var array<int,Pool> */
+   /**
+    * One pool per read replica. A write made while there is none opens no
+    * read-after-write window: one attached later does not know of it.
+    *
+    * @var array<int,Pool>
+    */
    public array $ReplicaPools = [];
 
    // * Metadata
@@ -130,7 +135,7 @@ class SQL extends Database implements Awaiting, Querying
 
       $Pool->assign($Operation);
 
-      if ($Normalized->reading === false) {
+      if ($this->ReplicaPools !== [] && $Normalized->reading === false) {
          $this->touch($Scope);
       }
 
@@ -500,7 +505,7 @@ class SQL extends Database implements Awaiting, Querying
     */
    private function route (Normalized $Normalized, object $Scope): Pool
    {
-      if ($Normalized->reading === false || $this->ReplicaPools === []) {
+      if ($this->ReplicaPools === [] || $Normalized->reading === false) {
          return $this->Pool;
       }
 

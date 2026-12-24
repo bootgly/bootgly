@@ -4,6 +4,7 @@ namespace Bootgly\ADI\Databases\SQL\Schema\Tests\DDL;
 
 
 use function assert;
+use function count;
 use function ini_set;
 use function preg_match;
 use function str_contains;
@@ -358,5 +359,41 @@ return new Test(
          assertion: $ratios() === $expected && $stable,
          description: 'Schema renders float defaults with shortest round-trip digits under any precision ini'
       );
+
+      // # Expressions with bound values — DDL has no parameters
+      foreach (['pgsql', 'mysql', 'sqlite'] as $driver) {
+         $Bound = new Expression('? + 1', [1]);
+         $Engine = new SQL(['driver' => $driver])->structure();
+         $attempts = [
+            static fn () => $Engine->create('t', static function (Blueprint $Table) use ($Bound): void {
+               $Table->add('n', Types::Integer)->default = $Bound;
+            }),
+            static fn () => $Engine->create('t', static function (Blueprint $Table) use ($Bound): void {
+               $Table->add('n', Types::Integer)->check($Bound);
+            }),
+         ];
+
+         if ($driver === 'pgsql') {
+            $attempts[] = static fn () => $Engine->alter('t', static function (Blueprint $Table) use ($Bound): void {
+               $Table->change('n', Types::Integer)->cast($Bound);
+            });
+         }
+
+         $refused = 0;
+
+         foreach ($attempts as $Attempt) {
+            try {
+               $Attempt();
+            }
+            catch (InvalidArgumentException) {
+               $refused++;
+            }
+         }
+
+         yield assert(
+            assertion: $refused === count($attempts),
+            description: "Schema refuses an expression with bound values on {$driver} instead of printing its marks"
+         );
+      }
    }
 );

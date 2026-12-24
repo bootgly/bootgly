@@ -12,8 +12,8 @@ namespace Bootgly\ADI\Databases\SQL\Builder\Dialects;
 
 
 use function implode;
-use function preg_replace_callback;
-use InvalidArgumentException;
+use function str_contains;
+use function substr;
 
 use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Capabilities;
 use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Matches;
@@ -27,6 +27,16 @@ use Bootgly\ADI\Databases\SQL\Builder\Dialect;
  */
 class SQLite extends Dialect
 {
+   // @ Besides the standard text: names in backticks and in brackets.
+   protected const string OPAQUE = <<<'REGEX'
+   '[^']*+ (?: '' [^']*+ )*+ (?: ' | \z )
+   | "[^"]*+ (?: "" [^"]*+ )*+ (?: " | \z )
+   | `[^`]*+ (?: `` [^`]*+ )*+ (?: ` | \z )
+   | \[ [^\]]*+ (?: \] | \z )
+   | --[^\n]*+
+   | /\* [^*]*+ (?: \*+(?!/) [^*]*+ )*+ (?: \*/ | \z )
+   REGEX;
+
    // * Config
    // ...
 
@@ -48,7 +58,17 @@ class SQLite extends Dialect
     */
    public function check (Capabilities $Capability): bool
    {
-      return $Capability !== Capabilities::Output;
+      return match ($Capability) {
+         // @ It takes the alias, but a column of the same name comes first.
+         Capabilities::Alias,
+         Capabilities::KeyLock,
+         Capabilities::Lock,
+         Capabilities::Output => false,
+         Capabilities::FullJoin,
+         Capabilities::Target,
+         Capabilities::Untargeted,
+         Capabilities::Upsert => true,
+      };
    }
 
    /**
@@ -72,17 +92,17 @@ class SQLite extends Dialect
     */
    public function rebase (string $sql, int $offset): string
    {
-      $rebased = preg_replace_callback(
-         '/\?(\d+)/',
-         fn (array $matches): string => $this->mark($offset + (int) $matches[1]),
-         $sql
-      );
-
-      if ($rebased === null) {
-         throw new InvalidArgumentException('SQL subquery placeholders could not be rewritten.');
+      // ?: No mark in it, or nothing before it to count
+      if (str_contains($sql, '?') === false || ($offset === 0 && $this->mark(1) === '?1')) {
+         return $sql;
       }
 
-      return $rebased;
+      // :
+      return $this->scan(
+         $sql,
+         '\?\d++',
+         fn (string $mark): string => $this->mark($offset + (int) substr($mark, 1))
+      );
    }
 
    /**
@@ -118,6 +138,30 @@ class SQLite extends Dialect
 
       // :
       return " LIMIT {$count} OFFSET {$offset}";
+   }
+
+   /**
+    * SQLite row slicing with a bound offset.
+    *
+    * The row count stays in the text: recent versions of SQLite plan with the
+    * value of a bound one, and compile the statement again on each execution.
+    * A bound offset does not do that.
+    *
+    * @param array<int,mixed> $parameters
+    */
+   public function paginate (null|int $limited, null|int $offset, array &$parameters): string
+   {
+      // ?
+      if ($limited === null && $offset === null) {
+         return '';
+      }
+
+      // ! The mandatory row count, as in `slice()`: negative is unlimited.
+      $count = $limited ?? -1;
+      $SQL = " LIMIT {$count}";
+
+      // :
+      return $offset === null ? $SQL : "{$SQL} OFFSET {$this->bind($offset, $parameters)}";
    }
 
    /**

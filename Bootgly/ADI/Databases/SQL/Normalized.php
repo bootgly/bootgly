@@ -11,16 +11,12 @@
 namespace Bootgly\ADI\Databases\SQL;
 
 
-use function ltrim;
-use function preg_match;
-use function str_contains;
-use function strcspn;
-use function strtoupper;
-use function substr;
-use function trim;
+use function strlen;
+use function strspn;
 use InvalidArgumentException;
 
 use Bootgly\ADI\Databases\SQL\Builder;
+use Bootgly\ADI\Databases\SQL\Builder\Classifier;
 use Bootgly\ADI\Databases\SQL\Builder\Query;
 
 
@@ -33,13 +29,21 @@ class Normalized
    public private(set) string $SQL;
    /** @var array<int|string,mixed> */
    public private(set) array $parameters;
-   public private(set) bool $reading;
 
    // * Data
-   // ...
+   private null|Query $Query = null;
 
    // * Metadata
-   // ...
+   /**
+    * Whether a replica may answer it. The text is classified when somebody
+    * asks, which only a database with replicas does.
+    */
+   public bool $reading {
+      get => $this->read ??= $this->Query === null
+         ? Classifier::check($this->SQL)
+         : $this->Query->reading;
+   }
+   private null|bool $read = null;
 
 
    /**
@@ -50,55 +54,25 @@ class Normalized
     */
    public function __construct (string|Builder|Query $query, array $parameters = [])
    {
-      $reading = false;
-
       if ($query instanceof Builder) {
-         $Query = $query->compile();
-         $reading = $Query->reading;
-         $query = $Query->SQL;
-         $parameters = $Query->parameters;
+         $query = $query->compile();
       }
-      else if ($query instanceof Query) {
-         $reading = $query->reading;
+
+      if ($query instanceof Query) {
+         // * Data
+         $this->Query = $query;
+
          $parameters = $query->parameters;
          $query = $query->SQL;
       }
-      else {
-         $reading = $this->check($query);
-      }
 
-      if (trim($query) === '') {
+      // ? The characters `trim()` takes, with no copy of the text
+      if (strspn($query, " \n\r\t\v\0") === strlen($query)) {
          throw new InvalidArgumentException('SQL cannot be empty.');
       }
 
       // * Config
       $this->SQL = $query;
       $this->parameters = $parameters;
-      $this->reading = $reading;
-   }
-
-   /**
-    * Check whether a raw SQL string is safe to route to a replica.
-    */
-   private function check (string $SQL): bool
-   {
-      $SQL = ltrim($SQL);
-      $upper = strtoupper($SQL);
-      $token = substr($upper, 0, strcspn($upper, " \t\r\n("));
-
-      return match ($token) {
-         'SELECT', 'SHOW' => true,
-         'EXPLAIN' => str_contains($upper, 'ANALYZE') === false,
-         'WITH' => $this->write($upper) === false,
-         default => false,
-      };
-   }
-
-   /**
-    * Check whether SQL text contains write tokens.
-    */
-   private function write (string $SQL): bool
-   {
-      return preg_match('/\b(ALTER|CREATE|DELETE|DROP|INSERT|MERGE|TRUNCATE|UPDATE)\b/', $SQL) === 1;
    }
 }

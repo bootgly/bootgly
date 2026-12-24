@@ -28,7 +28,6 @@ use BackedEnum;
 use InvalidArgumentException;
 use Stringable;
 
-use Bootgly\ADI\Databases\SQL\Builder\Expression;
 use Bootgly\ADI\Databases\SQL\Builder\Query;
 use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\Capabilities;
 use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\Types;
@@ -101,10 +100,7 @@ class PostgreSQL extends Dialect
             $action = "ALTER COLUMN {$name} TYPE {$type}";
 
             if ($Change->expression !== null) {
-               $expression = $Change->expression instanceof Expression
-                  ? $Change->expression->SQL
-                  : $Change->expression;
-               $action = "{$action} USING {$expression}";
+               $action = "{$action} USING {$Change->expression}";
             }
 
             $actions[] = $action;
@@ -367,8 +363,8 @@ class PostgreSQL extends Dialect
       }
 
       foreach ($Column->checks as $check) {
-         $expression = $check instanceof Expression ? $check->SQL : $check;
-         $segments[] = "CHECK ({$expression})";
+         // @ An expression with bound values refuses to be text: DDL binds none.
+         $segments[] = "CHECK ({$check})";
       }
 
       if ($Column->Reference !== null) {

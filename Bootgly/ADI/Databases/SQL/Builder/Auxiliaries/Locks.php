@@ -16,6 +16,8 @@ namespace Bootgly\ADI\Databases\SQL\Builder\Auxiliaries;
  */
 enum Locks: string
 {
+   case KeyShare = 'FOR KEY SHARE';
+   case NoKeyUpdate = 'FOR NO KEY UPDATE';
    case Share = 'FOR SHARE';
    case Update = 'FOR UPDATE';
 }

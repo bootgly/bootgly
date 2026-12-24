@@ -27,5 +27,7 @@ enum Operators: string
    case IsTrue = 'IS TRUE';
    case Less = '<';
    case LessOrEqual = '<=';
+   case NotBetween = 'NOT BETWEEN';
+   case NotIn = 'NOT IN';
    case Unequal = '<>';
 }

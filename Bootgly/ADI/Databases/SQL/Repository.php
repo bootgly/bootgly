@@ -479,7 +479,9 @@ class Repository
             $Selection->seek($orders, $Pagination->decode(count($orders)));
          }
 
-         $Selection->limit($Pagination->limit + 1);
+         // ! The keyset already places the page: a caller's skip() must not
+         //   move it again.
+         $Selection->limit($Pagination->limit + 1, 0);
 
          $Items = $this->Querying->query($Selection->compile(), Scope: $Scope);
          $Count = null;

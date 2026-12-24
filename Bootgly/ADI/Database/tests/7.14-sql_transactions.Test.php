@@ -86,6 +86,20 @@ return new Test(
       fwrite($server, $complete('SELECT 1'));
       $Database->advance($Inside);
 
+      $refused = '';
+
+      try {
+         $Transaction->query(" \n");
+      }
+      catch (InvalidArgumentException $Exception) {
+         $refused = $Exception->getMessage();
+      }
+
+      yield assert(
+         assertion: $refused === 'SQL cannot be empty.',
+         description: 'Transaction refuses an empty SQL text'
+      );
+
       $Save = $Transaction->save();
       $Database->advance($Save);
       $wire = fread($server, 8192);
@@ -131,6 +145,43 @@ return new Test(
       yield assert(
          assertion: $Commit->state === OperationStates::Finished && $Transaction->depth === 0,
          description: 'Commit finishes the transaction state'
+      );
+
+      fclose($server);
+      $Database->Connection->disconnect();
+
+      // # With a replica, a write in the transaction keeps the next reads on the primary
+      [$client, $server] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+      stream_set_blocking($client, false);
+      stream_set_blocking($server, false);
+      $Database = new SQL([
+         'pool' => ['min' => 0, 'max' => 1],
+         'routing' => ['sticky' => 60.0],
+         'replicas' => [['host' => 'replica.local', 'pool' => ['min' => 0, 'max' => 0]]],
+      ]);
+      $Database->Connection->attach($client);
+      $Transaction = $Database->begin();
+      $Begin = $Transaction->Operation;
+      $Database->advance($Begin);
+      fread($server, 8192);
+      fwrite($server, $complete('BEGIN'));
+      $Database->advance($Begin);
+
+      $pools = [];
+
+      foreach (['SELECT 1', 'SELECT id FROM t FOR UPDATE'] as $SQL) {
+         $Inside = $Transaction->query($SQL);
+         $Database->advance($Inside);
+         fread($server, 8192);
+         fwrite($server, $complete('SELECT 0'));
+         $Database->advance($Inside);
+         $pools[] = $Inside->error === null
+            && $Database->query('SELECT 1')->Pool === $Database->ReplicaPools[0];
+      }
+
+      yield assert(
+         assertion: $pools === [true, false],
+         description: 'A read in the transaction opens no read-after-write window, and one that locks does'
       );
 
       fclose($server);

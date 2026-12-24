@@ -12,6 +12,7 @@ namespace Bootgly\ADI\Databases\SQL\Schema;
 
 
 use const PHP_INT_SIZE;
+use function array_values;
 use function hash;
 use function hexdec;
 use function is_array;
@@ -119,7 +120,9 @@ class Guard
       $Querying ??= $this->Database;
 
       foreach ($this->normalize($queries) as $Query) {
-         $Operation = $Querying->query($Query->SQL, $Query->parameters);
+         // ! With the classification it already has: as bare text, the release
+         //   of an advisory lock could be routed to a replica.
+         $Operation = $Querying->query(new SQLQuery($Query->SQL, array_values($Query->parameters), $Query->reading));
          $this->Pool->wait($Operation);
       }
    }

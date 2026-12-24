@@ -17,7 +17,6 @@ use BackedEnum;
 use InvalidArgumentException;
 use Stringable;
 
-use Bootgly\ADI\Databases\SQL\Builder\Expression;
 use Bootgly\ADI\Databases\SQL\Builder\Query;
 use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\Capabilities;
 use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\Types;
@@ -245,8 +244,8 @@ class SQLite extends Dialect
       }
 
       foreach ($Column->checks as $check) {
-         $expression = $check instanceof Expression ? $check->SQL : $check;
-         $segments[] = "CHECK ({$expression})";
+         // @ An expression with bound values refuses to be text: DDL binds none.
+         $segments[] = "CHECK ({$check})";
       }
 
       if ($Column->Reference !== null) {

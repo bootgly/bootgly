@@ -421,8 +421,8 @@ class MySQL extends Dialect
       }
 
       foreach ($Column->checks as $check) {
-         $expression = $check instanceof Expression ? $check->SQL : $check;
-         $segments[] = "CHECK ({$expression})";
+         // @ An expression with bound values refuses to be text: DDL binds none.
+         $segments[] = "CHECK ({$check})";
       }
 
       return implode(' ', $segments);
