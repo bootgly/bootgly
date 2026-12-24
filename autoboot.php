@@ -146,7 +146,7 @@ if (defined('BOOTGLY_UPLOADS_DIR') === true) {
 }
 define('BOOTGLY_UPLOADS_DIR', BOOTGLY_STORAGE_DIR . 'temp/files/downloaded/');
 
-define('BOOTGLY_VERSION', '1.5.7');
+define('BOOTGLY_VERSION', '1.5.8');
 
 // ? Platform interface override for embedded runtimes (e.g. WASM) that behave as a console.
 // BOOTGLY_SAPI answers "which platform interface"; PHP_SAPI stays for "what can this process actually do".

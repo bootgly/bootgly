@@ -52,6 +52,8 @@ use RecursiveIteratorIterator;
 use RuntimeException;
 use SplFileInfo;
 
+use Bootgly\ABI\Context;
+
 
 /**
  * Own every artifact produced by one benchmark invocation.
@@ -98,7 +100,7 @@ final class Artifacts
       $root ??= BOOTGLY_STORAGE_DIR . "tests/benchmarks/{$caseName}/runs";
       $root = rtrim($root, DIRECTORY_SEPARATOR);
 
-      if (is_dir($root) === false && @mkdir($root, 0775, true) === false && is_dir($root) === false) {
+      if (@Context::share($root) === false) {
          throw new RuntimeException("Can not create benchmark run root: {$root}");
       }
 
@@ -230,7 +232,7 @@ final class Artifacts
    public static function commit (string $file, string $contents): void
    {
       $parent = dirname($file);
-      if (is_dir($parent) === false && @mkdir($parent, 0775, true) === false && is_dir($parent) === false) {
+      if (@Context::share($parent) === false) {
          throw new RuntimeException("Can not create artifact directory: {$parent}");
       }
 

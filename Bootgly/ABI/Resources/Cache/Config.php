@@ -584,10 +584,11 @@ class Config
       if (((int) $state['mode'] & 0022) !== 0) {
          $mode = (int) $state['mode'];
          $octal = decoct($mode & 07777);
+         $path = Context::quote($directory);
          $remedy = match (true) {
-            ($mode & 0020) !== 0 && ($mode & 0002) !== 0 => "chmod go-w {$directory}",
-            ($mode & 0002) !== 0 => "chmod o-w {$directory}",
-            default => "chmod g-w {$directory}",
+            ($mode & 0020) !== 0 && ($mode & 0002) !== 0 => "chmod go-w {$path}",
+            ($mode & 0002) !== 0 => "chmod o-w {$path}",
+            default => "chmod g-w {$path}",
          };
          $reason = "directory {$directory} is group/world-writable (0{$octal}); run `{$remedy}`";
 
@@ -725,18 +726,20 @@ class Config
    /**
     * Format an actionable ancestor permission refusal reason, recommending
     * `chmod +t <dir>` (`1775`) alongside `chmod g-w <dir>` for non-sticky
-    * group-writable directories and `chmod o-w <dir>` for world-writable ones.
+    * group-writable directories and `chmod o-w <dir>` for world-writable ones
+    * (both in one command when it is both).
     */
    private static function describe (string $path, int $mode): string
    {
       $octal = decoct($mode & 07777);
       $group = ($mode & 0020) !== 0;
       $world = ($mode & 0002) !== 0;
+      $target = Context::quote($path);
 
       return match (true) {
-         $group && $world => "ancestor {$path} is group/world-writable without the sticky bit (0{$octal}); run `chmod +t {$path}` (1775) or `chmod g-w {$path}` and `chmod o-w {$path}`",
-         $world => "ancestor {$path} is world-writable without the sticky bit (0{$octal}); run `chmod o-w {$path}`",
-         default => "ancestor {$path} is group/world-writable without the sticky bit (0{$octal}); run `chmod +t {$path}` (1775) or `chmod g-w {$path}`",
+         $group && $world => "ancestor {$path} is group/world-writable without the sticky bit (0{$octal}); run `chmod o-w,+t {$target}` (1775) or `chmod go-w {$target}`",
+         $world => "ancestor {$path} is world-writable without the sticky bit (0{$octal}); run `chmod o-w {$target}`",
+         default => "ancestor {$path} is group/world-writable without the sticky bit (0{$octal}); run `chmod +t {$target}` (1775) or `chmod g-w {$target}`",
       };
    }
 

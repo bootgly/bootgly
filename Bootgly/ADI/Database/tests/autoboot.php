@@ -202,5 +202,9 @@ return new Suite(
       '4.23-pool-listener_queries',
       // # 1.5.7: awaiters and listeners run when the pool call that finished their operation ends
       '4.24-announcements',
+      // # 1.5.8: a session goes with the error the server ends it with
+      '4.25-pool-ending_errors',
+      // # 1.5.8: … and so does a Redis session
+      '8.18-kv_redis_ending_errors',
    ]
 );

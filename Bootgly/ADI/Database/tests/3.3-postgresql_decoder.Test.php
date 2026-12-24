@@ -27,15 +27,18 @@ return new Test(
          description: 'Decoder emits ReadyForQuery after remaining bytes arrive'
       );
 
-      $errorPayload = "SERROR\0Mboom\0\0";
+      $errorPayload = "SFEHLER\0VERROR\0Mboom\0\0";
       $errorLength = pack('N', strlen($errorPayload) + 4);
       $error = "E{$errorLength}{$errorPayload}";
       $Messages = $Decoder->decode($error);
       $Message = $Messages[0] ?? null;
 
       yield assert(
-         assertion: $Message instanceof Message && $Message->fields['severity'] === 'ERROR' && $Message->fields['message'] === 'boom',
-         description: 'Decoder maps ErrorResponse fields'
+         assertion: $Message instanceof Message
+            && $Message->fields['severity'] === 'ERROR'
+            && $Message->fields['severity_localized'] === 'FEHLER'
+            && $Message->fields['message'] === 'boom',
+         description: 'Decoder maps ErrorResponse fields, the severity never translated apart from the localized one'
       );
 
       $columnCount = pack('n', 1);

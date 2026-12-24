@@ -33,8 +33,8 @@ use Bootgly\ADI\Databases\SQL\Drivers\PostgreSQL\Message;
 class Decoder
 {
    private const array ERRORS = [
-      'S' => 'severity',
-      'V' => 'severity_localized',
+      'S' => 'severity_localized',
+      'V' => 'severity',
       'C' => 'code',
       'M' => 'message',
       'D' => 'detail',

@@ -1989,6 +1989,15 @@ return new Test(
             // HTTP_Server_CLI::prime() refuses before $this->own($AutoTLS->path)
             $primeMethod = new ReflectionMethod(HTTP_Server_CLI::class, 'prime');
             $primeErr = $catchMessage(static fn () => $primeMethod->invoke($Server));
+            // — and before the challenges, when only they are in the refused storage
+            $elsewhere = dirname($storage) . '/acme-elsewhere/';
+            mkdir($elsewhere, 0700);
+            $Property = new ReflectionProperty(HTTP_Server_CLI::class, 'AutoTLS');
+            $Property->setValue($Server, new AutoTLS(
+               domains: ['localhost'], email: 'ops@example.com', port: 5002, path: $elsewhere, challenges: $AutoTLS->challenges
+            ));
+            $challengesErr = $catchMessage(static fn () => $primeMethod->invoke($Server));
+            $Property->setValue($Server, $AutoTLS);
 
             echo json_encode([
                'seeded' => $Snapshot !== null
@@ -2032,6 +2041,7 @@ return new Test(
                'swapsPruneBlocked' => $swapsPruneBlocked,
                'swapsStateIntact' => $swapsStateIntact,
                'primeErr' => $primeErr,
+               'challengesErr' => $challengesErr,
             ]);
          }
          finally {
@@ -2044,25 +2054,30 @@ return new Test(
          }
          PHP;
          [$acmeUnsafeData, $acmeUnsafeRaw] = $spawn($acmeUnsafeStorage, $acmeUnsafeCode);
+         // ! Refused, with the reason and the command that corrects it
+         $remedied = static fn (mixed $message): bool
+            => preg_match('/could not be prepared safely: .+ run `chmod /', (string) $message) === 1;
 
          yield assert(
             assertion: is_array($acmeUnsafeData)
                && ($acmeUnsafeData['seeded'] ?? false) === true
                && ($acmeUnsafeData['saveBlocked'] ?? false) === true
                && ($acmeUnsafeData['dropBlocked'] ?? false) === true
-               && str_contains((string) ($acmeUnsafeData['forgeErr'] ?? ''), 'could not be prepared safely')
-               && str_contains((string) ($acmeUnsafeData['renewErr'] ?? ''), 'could not be prepared safely')
+               && $remedied($acmeUnsafeData['forgeErr'] ?? '')
+               && $remedied($acmeUnsafeData['renewErr'] ?? '')
                && ($acmeUnsafeData['renewLockAbsent'] ?? false) === true
-               && str_contains((string) ($acmeUnsafeData['generateErr'] ?? ''), 'could not be prepared safely')
+               && $remedied($acmeUnsafeData['generateErr'] ?? '')
                && ($acmeUnsafeData['keyUntouched'] ?? false) === true
-               && str_contains((string) ($acmeUnsafeData['persistErr'] ?? ''), 'could not be prepared safely')
+               && $remedied($acmeUnsafeData['persistErr'] ?? '')
                && ($acmeUnsafeData['urlUntouched'] ?? false) === true
-               && str_contains((string) ($acmeUnsafeData['resetErr'] ?? ''), 'could not be prepared safely')
+               && $remedied($acmeUnsafeData['resetErr'] ?? '')
                && ($acmeUnsafeData['resetUntouched'] ?? false) === true
-               && str_contains((string) ($acmeUnsafeData['certPrepareErr'] ?? ''), 'could not be prepared safely')
+               && $remedied($acmeUnsafeData['certPrepareErr'] ?? '')
                && ($acmeUnsafeData['claimBlocked'] ?? false) === true
                && ($acmeUnsafeData['writeBlocked'] ?? false) === true
-               && str_contains((string) ($acmeUnsafeData['primeErr'] ?? ''), 'could not be prepared safely'),
+               && $remedied($acmeUnsafeData['primeErr'] ?? '')
+               && $remedied($acmeUnsafeData['challengesErr'] ?? '')
+               && str_starts_with((string) $acmeUnsafeData['challengesErr'], 'Auto-TLS challenge directory '),
             description: "pre-existing ACME/AutoTLS leaves under 0777 storage/projects/<scope> fail closed in Challenges::save()/drop(), AutoTLS::forge()/renew(), Account::generate()/persist()/reset(), Certificates::prepare(), Swaps::claim()/write(), and HTTP_Server_CLI::prime() ({$acmeUnsafeRaw})"
          );
 
@@ -2192,10 +2207,11 @@ return new Test(
 
          yield assert(
             assertion: is_array($stickySessData)
-               && ($stickySessData['establishError'] ?? '') === 'Failed to prepare the Session Cache key directory.'
+               && str_starts_with($stickySessData['establishError'] ?? '', 'Failed to prepare the Session Cache key directory: ')
+               && str_contains($stickySessData['establishError'] ?? '', 'run `chmod ')
                && ($stickySessData['keyCreatedOnUnsafe'] ?? true) === false
                && ($stickySessData['keySeededOnSafe'] ?? false) === true
-               && ($stickySessData['importError'] ?? '') === 'Session Cache key path ancestor is unsafe.',
+               && str_starts_with($stickySessData['importError'] ?? '', 'Session Cache key path ancestor is unsafe: '),
             description: "mounted Session\\Handlers\\Cache with CacheResource(memory) and pre-existing sessions/ under 01777 storage/projects/Alpha fails closed in both establish() and import() ({$stickySessRaw})"
          );
 
@@ -7056,6 +7072,7 @@ return new Test(
                mkdir($openLocalStorage, 0755, true);
                chmod($openLocalProj, 0755);
             }
+            chmod($openLocalProj, 0775);
             chmod($openLocalStorage, 0775);
 
             $rtParent = "{$base}/rt-local-proj";
@@ -7299,9 +7316,10 @@ return new Test(
                   && ($localOwnerData['symLiveTargetUID'] ?? -1) === 0
                   && ($localOwnerData['symLiveTargetUID'] ?? -1) !== ($localOwnerData['runtimeUID'] ?? 0)
                   && is_string($localOwnerData['openLocalRefusal'] ?? null)
-                  && str_contains($localOwnerData['openLocalRefusal'], 'group/world-writable')
+                  && str_contains($localOwnerData['openLocalRefusal'], 'group-writable')
                   && str_contains($localOwnerData['openLocalRefusal'], '0775')
-                  && str_contains($localOwnerData['openLocalRefusal'], 'chmod g-w')
+                  && str_contains($localOwnerData['openLocalRefusal'], "`chmod g-w {$openLocalStorage}`")
+                  && str_contains($localOwnerData['openLocalRefusal'], "`chmod g-w {$openLocalProj}`")
                   && ($localOwnerData['openLocalEntries'] ?? null) === []
                   && ($localOwnerData['openLocalMode'] ?? -1) === 0o775
                   && ($localOwnerData['openLocalUID'] ?? -1) === 0
@@ -7419,16 +7437,17 @@ return new Test(
             Context::bind('StoreSym', '{$storeSymStorage}/');
             \$Server = new HTTP_Server_CLI(Modes::Daemon);
             \$Server->configure(new Configs(host: '127.0.0.1', port: 65113, workers: 1, user: \$runtimeUser));
-            \$issue = (function (): null|string {
+            [\$issue, \$notice] = (function (): array {
                \$this->store();
 
-               return \$this->issue;
+               return [\$this->issue, \$this->notice];
             })->bindTo(\$Server, TCP_Server_CLI::class)();
             clearstatcache(true);
             \$outsideStat = @lstat('{$storeSymOutside}');
             \$outsideLogsExists = @lstat('{$storeSymOutside}/logs') !== false;
             echo json_encode([
                'issue' => \$issue,
+               'notice' => \$notice,
                'outsideUID' => is_array(\$outsideStat) ? (int) \$outsideStat['uid'] : -1,
                'outsideLogsExists' => \$outsideLogsExists,
             ]);
@@ -7451,6 +7470,7 @@ return new Test(
                   && is_array($storeSymData)
                   && str_contains((string) ($storeSymData['issue'] ?? ''), 'could not be created safely')
                   && str_contains((string) ($storeSymData['issue'] ?? ''), 'symbolic link')
+                  && ($storeSymData['notice'] ?? '') === $storeSymData['issue']
                   && ($storeSymData['outsideUID'] ?? -1) === 0
                   && ($storeSymData['outsideLogsExists'] ?? true) === false,
                description: "Demotable::store() creates and hands over logs/ on a fresh mounted Context::\$root and refuses a symlinked Context::\$root without touching the target ({$storeFreshRaw}; sym={$storeSymRaw})"

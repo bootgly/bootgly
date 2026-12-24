@@ -29,6 +29,7 @@ use function microtime;
 use function min;
 use function socket_import_stream;
 use function socket_set_option;
+use function str_starts_with;
 use function stream_get_meta_data;
 use function strtolower;
 use function substr;
@@ -97,6 +98,17 @@ class Redis extends Driver
       'subscribe' => true,
       'sunsubscribe' => true,
       'unsubscribe' => true,
+   ];
+   /**
+    * How the errors a server hangs up after begin.
+    */
+   private const array ENDINGS = [
+      'DENIED KeyDB is running in protected mode',
+      'DENIED Redis is running in protected mode',
+      'DENIED Running in protected mode', // Valkey
+      'ERR Protocol error',
+      'ERR max number of clients',
+      'UNBLOCKED force unblock', // A failover; CLIENT UNBLOCK leaves the session
    ];
    /**
     * Seconds a peer gets to answer the ClientHello under `prefer`, capped at
@@ -921,7 +933,22 @@ class Redis extends Driver
          }
 
          if ($reply instanceof RuntimeException) {
-            $Active->fail($reply->getMessage());
+            $error = $reply->getMessage();
+            $Active->fail($error);
+
+            // ? The server hangs up after it: the session ends here, not on the
+            //   next command it is lent to
+            foreach (self::ENDINGS as $ending) {
+               if (str_starts_with($error, $ending)) {
+                  if ($Active !== $Operation) {
+                     $this->Completed[] = $Active;
+                  }
+
+                  $this->abort($Operation, 'Redis socket closed.');
+
+                  return;
+               }
+            }
          }
          else {
             $Active->response = $reply;

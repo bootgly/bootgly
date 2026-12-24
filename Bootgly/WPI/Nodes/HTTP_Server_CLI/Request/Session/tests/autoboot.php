@@ -39,5 +39,7 @@ return new Suite(
       '7.1-cache-handler-lifetime_floor',
       // # 1.5.0: File and Cache session handlers isolate per mounted project
       '8.1-project_isolation',
+      // # 1.5.8: a session refused for the mode of a folder says which chmod to run
+      '8.2-refusal_remedy',
    ]
 );

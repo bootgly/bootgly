@@ -86,6 +86,15 @@ return new Test(
             description: 'a sticky world-writable storage root is reported with its full mode and remediation guidance'
          );
 
+         // @ A path a shell would split is quoted, and one command corrects 0777.
+         mkdir("{$base}/my kit", 0755);
+         chmod("{$base}/my kit", 0777);
+         $message = $construct("{$base}/my kit");
+         yield assert(
+            assertion: $message === "Unsafe process state directory at {$base}/my kit/pids/: world-writable (0777; chmod go-w '{$base}/my kit'): {$base}/my kit",
+            description: 'the command of the refusal can be pasted into a shell and is enough on its own'
+         );
+
          // @ `pids` is not a directory.
          mkdir("{$base}/file", 0755);
          chmod("{$base}/file", 0755);

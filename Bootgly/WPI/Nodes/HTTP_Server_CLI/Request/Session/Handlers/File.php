@@ -31,6 +31,7 @@ use function glob;
 use function hash;
 use function hash_equals;
 use function hash_hmac;
+use function implode;
 use function is_array;
 use function is_dir;
 use function is_link;
@@ -530,7 +531,8 @@ class File implements Committing
 
       if (is_dir($directory) === false) {
          if (Context::prepare($directory) === false) {
-            throw new RuntimeException('Failed to prepare the File session save directory.');
+            $reason = Context::$reason;
+            throw new RuntimeException("Failed to prepare the File session save directory: {$reason}");
          }
          $mask = umask(0077);
          try {
@@ -943,6 +945,8 @@ class File implements Committing
          throw new RuntimeException('File session save directory has unsafe metadata.');
       }
 
+      // ! Every ancestor others may write to: named together, so one correction is enough
+      $loose = [];
       $ancestor = dirname($directory);
       while (true) {
          $state = @lstat($ancestor);
@@ -957,11 +961,15 @@ class File implements Committing
          $writable = ($mode & 0022) !== 0;
          $sticky = ($mode & 01000) !== 0;
          $owner = (int) $state['uid'];
-         if (
-            ($EUID !== null && $owner !== $rootUID && $owner !== $EUID)
-            || ($writable && $sticky === false)
-         ) {
-            throw new RuntimeException('File session save path ancestor is replaceable.');
+         if ($EUID !== null && $owner !== $rootUID && $owner !== $EUID) {
+            throw new RuntimeException(
+               "File session save path ancestor is replaceable: {$ancestor} is owned by uid {$owner} (expected root or uid {$EUID})"
+            );
+         }
+         if ($writable && $sticky === false) {
+            // ! The project's own storage: the sticky bit would not make it acceptable
+            $own = $ancestor === rtrim(Context::$root, '/');
+            $loose[] = Context::describe('ancestor', $ancestor, $mode, stickyGroup: $own === false);
          }
 
          if ($ancestor === DIRECTORY_SEPARATOR) {
@@ -972,6 +980,12 @@ class File implements Committing
             break;
          }
          $ancestor = $parent;
+      }
+
+      // ?
+      if ($loose !== []) {
+         $reason = implode('; ', $loose);
+         throw new RuntimeException("File session save path ancestor is replaceable: {$reason}");
       }
    }
 }

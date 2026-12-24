@@ -1428,11 +1428,15 @@ class State
          $adminMode = (int) $administrator['mode'];
          if (($adminMode & 0002) !== 0) {
             $mode = decoct($adminMode & 07777);
-            return "world-writable (0{$mode}; chmod o-w {$storage}): {$storage}";
+            // ! 0777 loses both bits at once: `o-w` alone would leave 0775, refused below
+            $remedy = ($adminMode & 01020) === 0020 ? 'go-w' : 'o-w';
+            $path = Context::quote($storage);
+            return "world-writable (0{$mode}; chmod {$remedy} {$path}): {$storage}";
          }
          if (($adminMode & 0020) !== 0 && ($adminMode & 01000) === 0) {
             $mode = decoct($adminMode & 07777);
-            return "group-writable without sticky bit (0{$mode}; chmod +t {$storage} (1775) or chmod g-w {$storage}): {$storage}";
+            $path = Context::quote($storage);
+            return "group-writable without sticky bit (0{$mode}; chmod +t {$path} (1775) or chmod g-w {$path}): {$storage}";
          }
          if ($checkOwner && in_array((int) $administrator['uid'], $trustedOwners, true) === false) {
             return "owner {$administrator['uid']} {$ownerReason}: {$storage}";

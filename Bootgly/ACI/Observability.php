@@ -16,11 +16,10 @@ use function file_get_contents;
 use function filemtime;
 use function glob;
 use function is_array;
-use function is_dir;
 use function json_decode;
-use function mkdir;
 use function time;
 
+use Bootgly\ABI\Context;
 use Bootgly\ABI\IO\FS\File;
 use Bootgly\ACI\Observability\Collectors;
 use Bootgly\ACI\Observability\Collectors\Process;
@@ -108,9 +107,7 @@ class Observability
    {
       // ? Ensure the destination directory exists
       $dir = dirname($path);
-      if ( is_dir($dir) === false ) {
-         @mkdir($dir, 0775, true);
-      }
+      @Context::share($dir);
 
       // @ Encode + atomic write (synced temporary + rename)
       $bytes = $this->export($Exporter);

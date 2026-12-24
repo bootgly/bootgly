@@ -25,5 +25,11 @@ return new Suite(
    suiteName: __NAMESPACE__,
    tests: [
       '1.1-context-contract',
+      // # 1.5.8: a refusal names every loosened folder of the chain
+      '1.2-refusal-chain',
+      // # 1.5.8: folders a group shares, below a storage it cannot write to
+      '1.3-share',
+      // # 1.5.8: the commands a refusal names
+      '1.4-remedy',
    ]
 );

@@ -658,6 +658,11 @@ class PostgreSQL extends Driver
                //   `revoked` keeps fallback() from running it a second time.
                $Holder->revoked = true;
                $Holder->expire();
+
+               // ? The server ended the session in what came early
+               if ($this->aborted) {
+                  return $this->advance($Operation);
+               }
             }
          }
 
@@ -1345,6 +1350,45 @@ class PostgreSQL extends Driver
    }
 
    /**
+    * Whether a message is the error the server ends the session with: FATAL or
+    * PANIC, whatever the SQLSTATE. Servers older than 9.6 and some poolers send
+    * only the localized field.
+    */
+   private function judge (Message $Message): bool
+   {
+      if ($Message->type !== 'E') {
+         return false;
+      }
+
+      $severity = $Message->fields['severity'] ?? $Message->fields['severity_localized'] ?? '';
+
+      return $severity === 'FATAL' || $severity === 'PANIC';
+   }
+
+   /**
+    * End the session on the error the server ended it with: the operation it
+    * answers fails with that error, the others with the loss of the socket.
+    */
+   private function end (Operation $Operation, string $error, null|string $code): Operation
+   {
+      // ? Only its own pool call sends a sibling to another pool: that one is
+      //   left to find the socket closed by itself.
+      foreach ([...$this->Pipeline, $this->Writing] as $Queued) {
+         if ($Queued !== null && $Queued !== $Operation && $Queued->finished === false && $Queued->retriable) {
+            return $Operation->fail($error, $code);
+         }
+      }
+
+      // ? One already answered keeps its own error
+      if ($Operation->finished === false) {
+         $Operation->quarantine = true;
+         $Operation->fail($error, $code);
+      }
+
+      return $this->abort($Operation, 'PostgreSQL socket closed.');
+   }
+
+   /**
     * Withdraw a plaintext batch that the stream accepted no bytes from.
     */
    private function withdraw (Operation $Operation): void
@@ -1786,6 +1830,11 @@ class PostgreSQL extends Driver
          $this->Backlog = [];
 
          $this->deliver($Operation, $Backlog);
+
+         // ? The server ended the session in it: nothing is left to read
+         if ($this->aborted) {
+            return $Operation->state;
+         }
       }
 
       $Decoder = $this->Decoder;
@@ -1857,6 +1906,12 @@ class PostgreSQL extends Driver
                if ($Active === null) {
                   if ($Message->type === 'K' || $Message->type === 'S' || $Message->type === 'N' || $Message->type === 'A') {
                      $this->apply($Operation, $Message);
+                  }
+                  // ? Said behind the last answer: the session is not idle, it is over
+                  else if ($this->judge($Message)) {
+                     $this->abort($Operation, 'PostgreSQL socket closed.');
+
+                     return $Operation->state;
                   }
 
                   continue;
@@ -2238,6 +2293,15 @@ class PostgreSQL extends Driver
          $code = $Message->fields['code'] ?? '';
          $code = is_string($code) ? $code : '';
 
+         if (is_scalar($message) === false) {
+            $message = 'PostgreSQL error.';
+         }
+
+         // ? No ReadyForQuery follows
+         if ($this->judge($Message)) {
+            return $this->end($Operation, (string) $message, $code === '' ? null : $code);
+         }
+
          if ($Operation->statement !== '') {
             if ($Operation->prepared === false) {
                // ? No ParseComplete arrived — the backend never registered the
@@ -2264,10 +2328,6 @@ class PostgreSQL extends Driver
                   $Operation->prepared = false;
                }
             }
-         }
-
-         if (is_scalar($message) === false) {
-            $message = 'PostgreSQL error.';
          }
 
          return $Operation->fail((string) $message, $code === '' ? null : $code);

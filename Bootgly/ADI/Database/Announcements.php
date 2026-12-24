@@ -189,6 +189,9 @@ final class Announcements
       $Fiber = Fiber::getCurrent();
       $dying = $Fiber !== null && self::$Dying !== null && isset(self::$Dying[$Fiber]);
       $context = $Fiber === null ? 0 : spl_object_id($Fiber);
+      // ! A strong local kept on the Fiber's own stack while a listener waits would
+      //   keep a destroyed request, and the session it holds, until a GC run.
+      unset($Fiber);
       self::$contexts[$context] = (self::$contexts[$context] ?? 0) + 1;
       self::$waiting = false;
       $Events = [];

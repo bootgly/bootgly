@@ -2367,8 +2367,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
       // ? Validate/prepare project storage ancestors before handing off the tree
       if (Context::prepare($AutoTLS->path) === false) {
+         $reason = Context::$reason;
          throw new RuntimeException(
-            "Auto-TLS storage tree `{$AutoTLS->path}` could not be prepared safely."
+            "Auto-TLS storage tree `{$AutoTLS->path}` could not be prepared safely: {$reason}"
          );
       }
 
@@ -2397,8 +2398,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
       if (str_starts_with($AutoTLS->challenges, $AutoTLS->path) === false) {
          if (Context::prepare($AutoTLS->challenges) === false) {
+            $reason = Context::$reason;
             throw new RuntimeException(
-               "Auto-TLS challenge directory `{$AutoTLS->challenges}` could not be prepared safely."
+               "Auto-TLS challenge directory `{$AutoTLS->challenges}` could not be prepared safely: {$reason}"
             );
          }
          if (is_dir($AutoTLS->challenges) === false) {

@@ -24,11 +24,11 @@ use function fwrite;
 use function getmypid;
 use function is_dir;
 use function is_file;
-use function mkdir;
 use function preg_match;
 use function time;
 use function unlink;
 
+use Bootgly\ABI\Context;
 use Bootgly\ACI\Process;
 
 
@@ -62,11 +62,7 @@ class Lock
     */
    public function acquire (): bool
    {
-      $dir = dirname($this->file);
-
-      if (is_dir($dir) === false) {
-         mkdir($dir, 0775, true);
-      }
+      Context::share(dirname($this->file));
 
       $guard = @fopen("{$this->file}.guard", 'c');
       if ($guard === false) {

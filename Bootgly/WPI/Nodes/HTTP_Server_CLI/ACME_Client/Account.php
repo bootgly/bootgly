@@ -236,8 +236,9 @@ class Account
    public function reset (): void
    {
       if (Context::prepare($this->path, create: false) === false) {
+         $reason = Context::$reason;
          throw new RuntimeException(
-            "ACME account directory `{$this->path}` could not be prepared safely."
+            "ACME account directory `{$this->path}` could not be prepared safely: {$reason}"
          );
       }
       // ? Deletes honor the containment boundary too — a symlinked account
@@ -297,8 +298,9 @@ class Account
          );
       }
       if (Context::prepare($this->path) === false) {
+         $reason = Context::$reason;
          throw new RuntimeException(
-            "ACME account directory `{$this->path}` could not be prepared safely."
+            "ACME account directory `{$this->path}` could not be prepared safely: {$reason}"
          );
       }
 
@@ -417,8 +419,9 @@ class Account
          );
       }
       if (Context::prepare($this->path) === false) {
+         $reason = Context::$reason;
          throw new RuntimeException(
-            "ACME account directory `{$this->path}` could not be prepared safely."
+            "ACME account directory `{$this->path}` could not be prepared safely: {$reason}"
          );
       }
       if (is_dir($this->path) === false) {

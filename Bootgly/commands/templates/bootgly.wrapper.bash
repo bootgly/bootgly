@@ -142,4 +142,5 @@ JIT=1054
 if [ "${BOOTGLY_JIT:-}" != 1 ] && ! "$BINARY" -n -r 'exit(PHP_VERSION_ID < 80600 ? 1 : 0);' </dev/null >/dev/null 2>&1; then
    JIT=disable
 fi
-exec "$BINARY" -d opcache.enable=1 -d opcache.enable_cli=1 -d opcache.jit="$JIT" -d opcache.jit_buffer_size=256M "$SCRIPT" "$@"
+# ! 128M is the most PHP takes on arm64: past it the JIT stays off, with a warning ahead of every answer
+exec "$BINARY" -d opcache.enable=1 -d opcache.enable_cli=1 -d opcache.jit="$JIT" -d opcache.jit_buffer_size=128M "$SCRIPT" "$@"

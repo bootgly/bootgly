@@ -115,7 +115,7 @@ use Time\Duration;
  *   registered with `Event::EdgeTriggered` + `Event::ReadHangUp` so PHP 8.6's
  *   per-wait `buffered_readers` scan stays off (`$scanning === false`). Level
  *   semantics are preserved via harvest-time forced `modifyEvents()` rearming,
- *   exempted for plain TCP owners that prove draining through `Connections\Drain`.
+ *   exempted for owners that prove draining through `Connections\Drain`.
  * - **TLS** (`.docs/PHP/BUGS.md` `PHP-2`): awaited Fiber reads surface
  *   `SSL_pending()` via `Probe::surface()` and resume via the tick queue when
  *   `unread_bytes > 0`; persistent core `add()` owners (`Connections\Drain`)
