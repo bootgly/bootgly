@@ -22,6 +22,7 @@ use function is_resource;
 use function microtime;
 use function restore_error_handler;
 use function set_error_handler;
+use function stream_get_meta_data;
 use function stream_socket_get_name;
 use function strlen;
 use function substr;
@@ -29,6 +30,7 @@ use Throwable;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
+use Bootgly\ABI\Events\Selector\Probe;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\WPI;
 use Bootgly\WPI\Interfaces\TCP_Client_CLI as Client;
@@ -376,7 +378,8 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
       // Close connection if input data is empty to avoid unnecessary loop?
       // TODO remove?
       if ($buffer === '') {
-         if (@feof($Socket)) {
+         // ! `feof()` can move a TLS record out of the event loop's sight
+         if ($this->Connection->encrypted ? Probe::end($Socket) : @feof($Socket)) {
             $this->Connection->peerEOF = true;
             $this->Connection->close();
          }
@@ -403,6 +406,18 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
       // # Hook
       if ($Client?->onDataRead !== null) {
          ($Client->onDataRead)($Socket, $this->Connection, $this);
+      }
+
+      // ? Over TLS, the read behind the last record may have met the end (a
+      //   `close_notify`, a damaged record), and no event tells it again
+      if (
+         $this->Connection->encrypted
+         && $this->Connection->draining === false
+         && is_resource($Socket)
+         && stream_get_meta_data($Socket)['eof']
+      ) {
+         $this->Connection->peerEOF = true;
+         $this->Connection->close();
       }
 
       return true;
@@ -443,7 +458,7 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
 
             if ($buffer === false) break;
             if ($buffer === '') {
-               if (@feof($Socket)) {
+               if (Probe::end($Socket)) {
                   break;
                }
                if ($timeout === null || $timed === false || microtime(true) - $started >= $timeout) {

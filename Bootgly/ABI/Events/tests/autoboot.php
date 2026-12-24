@@ -42,5 +42,6 @@ return new Suite(
       '2.10-selector-bound',
       '2.11-selector-poll',
       '2.12-selector-probe',
+      '2.13-selector-probe_end',
    ]
 );

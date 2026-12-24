@@ -57,6 +57,7 @@ use function stream_socket_shutdown;
 use function strlen;
 use function substr;
 use function time;
+use function usleep;
 use Closure;
 use Error;
 use RuntimeException;
@@ -66,6 +67,8 @@ use Throwable;
 use WeakMap;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
+use Bootgly\ABI\Events\Selector;
+use Bootgly\ABI\Events\Selector\Probe;
 use Bootgly\ACI\Events\Scheduler;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\API\Workables\Server as SAPI;
@@ -1069,7 +1072,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          : ((self::$Peers !== null ? (self::$Peers[$this] ?? null) : null) ?? ($this instanceof Connection ? $this : $this->Connection));
 
       try {
-         $EOF = @feof($Socket);
+         // ! `feof()` can move a TLS record out of the event loop's sight
+         $EOF = $Connection->encrypted ? Probe::end($Socket) : @feof($Socket);
       }
       catch (Throwable) {
          $EOF = false;
@@ -1303,7 +1307,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          //   closes in 0 ms via `spare()` without a duplicate syscall, while an
          //   unread half-closer (`>= 4 KiB`) lingers without `EVENT_READ` instead
          //   of leaving `LAST_ACK` orphans (H-HSC-32).
-         if (@feof($Socket)) {
+         if ($Connection->encrypted ? Probe::end($Socket) : @feof($Socket)) {
             if ($this->idle === false) {
                $this->flags |= 514;
                $this->unwatch($Socket);
@@ -4220,8 +4224,6 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
       $close = array_key_exists('close', $queued) ? (bool) $queued['close'] : false;
 
-      $read = 0; // int Socket read in bytes
-
       // @ Check free space in dir of file
       try {
          if (disk_free_space(dirname($file)) < $length) {
@@ -4232,24 +4234,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          return false;
       }
 
-      // @ Set over / rate
-      $over = 0;
-      $rate = 1 * 1024 * 1024; // 1 MB (1048576) = Max rate to read/send data file by loop
-
-      if ($length > 0 && $length < $rate) {
-         $rate = $length;
-      }
-      else if ($length > $rate) {
-         $over = $length % $rate;
-      }
-
       // @ Download File
-      if ($over > 0) {
-         $read += $this->download($Socket, $Handler, $over, $over);
-         $length -= $over;
-      }
-
-      $read += $this->download($Socket, $Handler, $rate, $length);
+      $rate = 1 * 1024 * 1024; // 1 MB (1048576) = Max rate to read data file by loop
+      $read = $this->download($Socket, $Handler, $rate, $length);
    
       // @ Try to close the file Handler
       try {
@@ -4607,23 +4594,31 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    /**
     * Download data from the client
     *
+    * It returns with fewer bytes than asked when the peer ends, when the file
+    * takes no more, or when nothing arrives for `$connectionIdleTimeout`
+    * seconds (`0`: no limit). It waits for the bytes: the event loop stops
+    * meanwhile. What the peer sent behind the file goes to the next
+    * `reading()`: a caller that reads the socket itself takes it before it
+    * yields to the loop.
+    *
     * @param resource $Socket 
     * @param resource $Handler 
-    * @param int $rate 
+    * @param int $rate The most one read takes.
     * @param int $length 
     *
-    * @return int 
+    * @return int The bytes stored.
     */
    public function download (&$Socket, &$Handler, int $rate, int $length): int
    {
-      $read = 0;
       $stored = 0;
+      $idle = Server::$connectionIdleTimeout;
+      $silent = microtime(true);
 
       while ($stored < $length) {
          // ! Socket
-         // @ Read buffer from Client
+         // @ Read buffer from Client: never past the length, what follows it is not of the file
          try {
-            $buffer = @fread($Socket, $rate); // @phpstan-ignore-line
+            $buffer = @fread($Socket, min($rate, $length - $stored)); // @phpstan-ignore-line
          }
          catch (Throwable) {
             break;
@@ -4631,41 +4626,75 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
          if ($buffer === false) break;
 
-         $read += strlen($buffer);
-
-         // @ Write part of data (if exists) using Handler
-         while ($read) {
-            // ! File
+         // ? Nothing to read: the peer ended, or its next bytes are on the way.
+         //   Only an empty read asks for the end: over TLS, after any other one
+         //   OpenSSL may still hold the rest of a record
+         if ($buffer === '') {
             try {
-               $written = @fwrite($Handler, $buffer, $read); // @phpstan-ignore-line
+               if (@Probe::end($Socket)) break;
+
+               $reads = [$Socket];
+               $writes = [];
+               $interrupted = false;
+               // ! A signal ends the wait early: the time since the last bytes is what counts
+               $ready = @Selector::poll($reads, $writes, 1, interrupted: $interrupted);
+               // ? No wait on this descriptor (PHP 8.5, from `FD_SETSIZE` on)
+               if ($ready === false && $interrupted === false) {
+                  usleep(1_000);
+               }
             }
             catch (Throwable) {
                break;
             }
 
-            if ($written === false) break;
-            if ($written === 0) continue;
+            if ($idle > 0 && microtime(true) - $silent >= $idle) break;
 
-            $stored += $written;
+            continue;
+         }
 
-            if ($written < $read) {
-               $buffer = substr($buffer, $written);
-               $read -= $written;
-               continue;
+         $silent = microtime(true);
+
+         // @@ Write what was read using Handler
+         $size = strlen($buffer);
+         while ($size > 0) {
+            // ! File
+            try {
+               $written = @fwrite($Handler, $buffer, $size);
+            }
+            catch (Throwable) {
+               break 2;
             }
 
-            break;
-         }
+            // ? A file that takes nothing will not take it later (a full disk)
+            if ($written === false || $written === 0) break 2;
 
-         // @ Check Socket EOF (End-Of-File)
-         try {
-            $end = @feof($Socket);
+            $stored += $written;
+            $size -= $written;
+            if ($size > 0) {
+               $buffer = substr($buffer, $written);
+            }
          }
-         catch (Throwable) {
-            break;
-         }
+      }
 
-         if ($end) break;
+      // ? Over TLS the file may end inside a record: OpenSSL holds the rest,
+      //   and no `Io\Poll` wait reports it
+      if ($stored > 0 && isSet(Server::$Event) && is_resource($Socket)) {
+         Probe::surface($Socket);
+
+         if (stream_get_meta_data($Socket)['unread_bytes'] > 0) {
+            $Rest = $Socket;
+            Server::$Event->defer((int) hrtime(true), function () use ($Rest): void {
+               // ? Not when they were taken meanwhile, by another read or by the caller
+               if (is_resource($Rest) && stream_get_meta_data($Rest)['unread_bytes'] > 0) {
+                  $this->reading($Rest);
+               }
+
+               // ? Whoever took them may have met the end behind them, and no event tells it again
+               if (is_resource($Rest) && stream_get_meta_data($Rest)['eof']) {
+                  $this->reading($Rest);
+               }
+            });
+         }
       }
 
       return $stored;

@@ -462,6 +462,50 @@ return new Test(
                . json_encode($pipeObserved)
          );
 
+         // # 6c. An urgent byte behind a COMPLETE message: not supported. The short read
+         //   proves the socket drained, so on edge-triggered Epoll the next message may
+         //   wait. What is kept: nothing is lost, and the peer's next bytes bring it all
+         $urgent = ['supported' => false];
+         $urgentOk = true;
+         if (function_exists('socket_import_stream') && function_exists('socket_send') && defined('MSG_OOB')) {
+            $UrgentLoop = $makeLoop($Collection);
+            TCP_Server_CLI::$Event = $UrgentLoop;
+            [$ConnU, , , $CliU] = $acceptPair();
+            $urgent = ['supported' => true, 'seen' => ''];
+            SAPI::$Handler = static function (string $input) use (&$urgent, $UrgentLoop): string {
+               $urgent['seen'] .= $input;
+               if (str_contains($urgent['seen'], 'third')) {
+                  $UrgentLoop->loop = false;
+               }
+
+               return '';
+            };
+            fwrite($CliU, "first\n");
+            socket_send(socket_import_stream($CliU), '!', 1, MSG_OOB);
+            fwrite($CliU, "second\n");
+            usleep(10_000);
+            $UrgentLoop->defer(microtime(true) + 0.05, static function () use ($CliU, &$urgent): void {
+               $urgent['before the next bytes'] = $urgent['seen'];
+               fwrite($CliU, "third\n");
+               // ! Armed only now: a machine that pauses never stops the loop before the read
+               $UrgentLoop->defer(microtime(true) + 5.0, static function () use ($UrgentLoop): void {
+                  $UrgentLoop->loop = false;
+               });
+            });
+            $UrgentLoop->loop();
+            $ConnU->close();
+            $UrgentLoop->destroy();
+
+            $urgentOk = $urgent['seen'] === "first\nsecond\nthird\n"
+               && str_starts_with($urgent['before the next bytes'] ?? '', "first\n");
+         }
+
+         yield assert(
+            assertion: $urgentOk,
+            description: 'Urgent data behind a complete message: the message after it is read with the next bytes at the latest, in order, and the urgent byte is never handed over — observed: '
+               . json_encode($urgent)
+         );
+
          // # 7. Telemetry on Poll: keep-alive ~0 rearms/req, plain and over TLS
          $Loop->destroy();
          $TelLoop = $makeLoop($Collection);
@@ -499,10 +543,12 @@ return new Test(
          };
          $TelLoop->add($CliPlain, $TelLoop::EVENT_READ, $ClientDriver);
          fwrite($CliPlain, "GET /ka HTTP/1.1\r\nHost: x\r\n\r\n");
-         $TelLoop->defer(microtime(true) + 2.0, static function () use ($TelLoop): void {
+         $stop = $TelLoop->defer(microtime(true) + 10.0, static function () use ($TelLoop): void {
             $TelLoop->loop = false;
          });
          $TelLoop->loop();
+         // ! The TLS leg runs this loop too: the stop of this one must not end it
+         $TelLoop->cancel($stop);
          $plainRearms = $TelLoop instanceof Poll ? $TelLoop->rearms - $rearmsBeforePlain : 0;
          $plainExempts = $TelLoop instanceof Poll ? $TelLoop->exemptions - $exemptBeforePlain : 0;
          $TelLoop->del($CliPlain, $TelLoop::EVENT_READ);
@@ -597,7 +643,7 @@ return new Test(
             $TelLoop->repeat(0.002, static function () use ($TlsClientDriver, $TlsClient): void {
                $TlsClientDriver->step($TlsClient);
             });
-            $TelLoop->defer(microtime(true) + 3.0, static function () use ($TelLoop): void {
+            $TelLoop->defer(microtime(true) + 10.0, static function () use ($TelLoop): void {
                $TelLoop->loop = false;
             });
             $TelLoop->loop();

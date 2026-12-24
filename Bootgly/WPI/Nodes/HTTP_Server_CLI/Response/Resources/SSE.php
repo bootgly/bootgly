@@ -18,7 +18,6 @@ use function ceil;
 use function count;
 use function dechex;
 use function explode;
-use function feof;
 use function is_finite;
 use function is_string;
 use function json_encode;
@@ -36,6 +35,7 @@ use Throwable;
 use WeakReference;
 
 use Bootgly\ABI\Debugging\Data\Throwables;
+use Bootgly\ABI\Events\Selector\Probe;
 use Bootgly\ACI\Events\Repeating;
 use Bootgly\ACI\Events\Timer;
 use Bootgly\WPI\Endpoints\Servers\Disconnecting;
@@ -702,7 +702,7 @@ class SSE extends Resource implements Disconnecting
          return;
       }
       // ? Peer closed the socket
-      if (@feof($Connection->Socket)) {
+      if (@Probe::end($Connection->Socket)) {
          $http1 = $this->stream === 0;
          $this->disconnect();
          if ($http1) {

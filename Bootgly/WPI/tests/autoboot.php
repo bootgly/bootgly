@@ -15,5 +15,7 @@ return new Suite(
    suiteName: __NAMESPACE__,
    tests: [
       '1.1-sapi',
+      // # 1.6.0: on TLS, asking a peer for its end never hides a record from the loop
+      '1.2-tls_end_probe',
    ]
 );

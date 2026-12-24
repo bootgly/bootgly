@@ -144,5 +144,7 @@ return new Suite(
       '1.79-refused-storage-notice',
       // # 1.5.8: a TLS record without data, and a session that a fatal alert ended
       '1.80-tls-records-without-data',
+      // # 1.6.0: a download takes a body in parts, and always returns
+      '1.90-download-parts',
    ]
 );

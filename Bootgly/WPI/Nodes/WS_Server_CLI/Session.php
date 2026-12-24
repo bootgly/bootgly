@@ -14,7 +14,6 @@ namespace Bootgly\WPI\Nodes\WS_Server_CLI;
 use const PHP_INT_MAX;
 use const ZLIB_ENCODING_RAW;
 use function deflate_init;
-use function feof;
 use function hrtime;
 use function inflate_init;
 use function intdiv;
@@ -32,6 +31,7 @@ use SensitiveParameter;
 use Throwable;
 
 use Bootgly\ABI\Debugging\Data\Throwables;
+use Bootgly\ABI\Events\Selector\Probe;
 use Bootgly\ACI\Events\Timer;
 use Bootgly\WPI\Endpoints\Servers\Disconnecting;
 use Bootgly\WPI\Endpoints\Servers\Resident;
@@ -850,7 +850,7 @@ class Session implements Disconnecting, Resident
       }
 
       // ? Peer closed the socket.
-      if (@feof($Connection->Socket)) {
+      if (@Probe::end($Connection->Socket)) {
          $this->disconnect();
          $Connection->close();
          return;

@@ -13,7 +13,6 @@ namespace Bootgly\WPI\Nodes\WS_Client_CLI;
 
 use const ZLIB_ENCODING_RAW;
 use function deflate_init;
-use function feof;
 use function hrtime;
 use function inflate_init;
 use function is_int;
@@ -26,6 +25,7 @@ use DeflateContext;
 use InflateContext;
 use InvalidArgumentException;
 
+use Bootgly\ABI\Events\Selector\Probe;
 use Bootgly\ACI\Events\Repeating;
 use Bootgly\ACI\Events\Timer;
 use Bootgly\WPI\Interfaces\TCP_Client_CLI\Connections\Connection;
@@ -285,6 +285,7 @@ class Session
       else if ($this->Connection->output !== '') {
          // ! Read dispatch precedes write dispatch in Select. Stop reading so
          //   a simultaneous peer EOF cannot discard the queued close frame.
+         $this->Connection->draining = true;
          $this->Client->Event->del(
             $this->Connection->Socket,
             $this->Client->Event::EVENT_READ
@@ -534,7 +535,7 @@ class Session
 
       // ? Peer closed the socket (EOF) — reap an abrupt TCP close that sent no
       //   WS close frame, firing `Disconnected` and ending the loop.
-      if (@feof($Connection->Socket)) {
+      if (@Probe::end($Connection->Socket)) {
          $this->disconnect();
          $Connection->close();
          return;
