@@ -91,7 +91,7 @@ use Io\Poll\Context;
  * Phase 2B Lever 1 (1.5.5 — Connection 768 B Zend MM bin & lazy cold Transfer split):
  * - Shrinks `Connection` from 91 backed slots (1,536 B Zend MM bin) to <= 43
  *   unique backed slots (empirical 768 B/obj Zend MM bin, saving 768 B/conn)
- *   via an `@internal final class Transfer` holding the 25 strictly cold
+ *   via an `@internal final class Transfer` holding the 26 strictly cold
  *   properties (with `Redactable` + `#[Secret(['buffer'])]` on `pendingResponses`),
  *   bitfield compaction (`ServerPackages::$state`, `Packages::$flags`,
  *   `Packages::$readCounts`, `Connection::$closeFlags`, `Connection::$life`,
@@ -118,7 +118,7 @@ use Io\Poll\Context;
  *   WeakMap teardown, and strict SemVer PATCH BC.
  */
 return new Test(
-   description: 'TCP_Server_CLI: Connection 768 B bin (<= 43 backed slots), lazy cold Transfer split (25 properties), zero-alloc H1/H2/WS/Raw/shed, bitfield & wrap bounds, OffsetDecoder/gatheredNS isolation, redaction, and PATCH BC',
+   description: 'TCP_Server_CLI: Connection 768 B bin (<= 43 backed slots), lazy cold Transfer split (26 properties), zero-alloc H1/H2/WS/Raw/shed, bitfield & wrap bounds, OffsetDecoder/gatheredNS isolation, redaction, and PATCH BC',
    test: function () {
       $oldContext = isSet(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : null;
       $oldIdle = TCP_Server_CLI::$connectionIdleTimeout;
@@ -295,7 +295,7 @@ return new Test(
          $transferClean = $TransferClass->isFinal()
             && str_contains($transferDoc, '@internal')
             && $TransferClass->getConstructor() === null
-            && count($TransferClass->getProperties()) === 25
+            && count($TransferClass->getProperties()) === 26
             && $transferMethods === ['__debugInfo'];
 
          $hotBackedOk = new ReflectionProperty(ServerPackages::class, 'carried')->isVirtual() === false
@@ -305,7 +305,7 @@ return new Test(
 
          yield assert(
             assertion: $backedCount <= 43 && $realBytesPerObj === 768 && $transferClean && $hotBackedOk,
-            description: "Connection has {$backedCount} backed slots (<= 43), empirical Zend MM allocation === {$realBytesPerObj} B/obj (768 B bin), 4 hot properties stay backed, and Transfer is @internal final with 25 properties + Redactable::__debugInfo"
+            description: "Connection has {$backedCount} backed slots (<= 43), empirical Zend MM allocation === {$realBytesPerObj} B/obj (768 B bin), 4 hot properties stay backed, and Transfer is @internal final with 26 properties + Redactable::__debugInfo"
          );
 
          // # 2) Zero Transfer allocation across hot paths (bare, plain IO, gather, default-idle + WS inspect, reconcile, H1, H2, WS, Raw, shed, sibling during/after queue+drain+wipe, close)

@@ -26,11 +26,14 @@ use function stream_socket_get_name;
 use function strlen;
 use function substr;
 use Throwable;
+use TypeError;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\WPI;
+use Bootgly\WPI\Connections\TLS;
+use Bootgly\WPI\Events\Interests;
 use Bootgly\WPI\Interfaces\TCP_Client_CLI as Client;
 use Bootgly\WPI\Interfaces\TCP_Client_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Client_CLI\Connections\Connection;
@@ -85,6 +88,20 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
     * to `Connection`'s scope.
     */
    protected bool $unbuffered = false;
+   /**
+    * Whether a write is running: the socket may have taken bytes that `$output` still shows.
+    */
+   public private(set) bool $sending = false;
+   /**
+    * What the TLS session waits for instead of what was tried, which the socket
+    * was ready for: `TLS::WRITE` after a read, `TLS::READ` after a write,
+    * `TLS::NONE` otherwise. The loop watches the socket for that (`cross()`).
+    */
+   private int $crossed = TLS::NONE;
+   /** Whether the loop watched the socket for reads when it crossed. */
+   private bool $watched = true;
+   /** Set with the first write of a TLS session that moved nothing. */
+   private null|TLS $TLS = null;
 
    public Connection $Connection;
 
@@ -178,7 +195,8 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
     * a full socket returns — fails the connection as plain TCP does instead
     * of waiting for a socket that never drains: it is told from a full
     * socket by the warning its retry raises, caught by a handler of its own
-    * whatever the application's handler returns, or by a peer already gone.
+    * whatever the application's handler returns, by a peer already gone, or by
+    * what the session waits for (`TLS->diagnose()`).
     *
     * @param resource $Socket
     * @param null|int<0, max> $length
@@ -187,6 +205,12 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
     */
    public function writing (&$Socket, null|int $length = null): bool
    {
+      // ? The socket takes bytes again and a read waited for that, or a write
+      //   that waited for the server is tried again
+      if ($this->crossed !== TLS::NONE && $this->uncross($Socket) === false) {
+         return false;
+      }
+
       // !
       $buffer = $this->output;
       $pending = strlen($buffer);
@@ -199,6 +223,7 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
       }
 
       // @
+      $this->sending = true;
       try {
          while ($written < $target) {
             $chunk = substr($buffer, $written, $target - $written);
@@ -228,14 +253,26 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
                   restore_error_handler();
                }
                // ? A failed write never recovers: fail as plain TCP does. The
-               //   failure warns, except on OpenSSL 3.0 once the reset has
-               //   been read: there only the lost peer tells it from a full
-               //   socket.
+               //   failure warns, except on OpenSSL 3.0: once the reset has
+               //   been read, where only the lost peer tells it from a full
+               //   socket, and once a fatal alert has.
                if (
                   $sent === 0
                   && ($failed || @stream_socket_get_name($Socket, true) === false)
                ) {
                   $sent = false;
+               }
+               else if ($sent === 0) {
+                  $waited = ($this->TLS ??= new TLS)->diagnose($Socket);
+                  // ? Ended: no write will move anything
+                  if ($waited === TLS::NONE) {
+                     $sent = false;
+                  }
+                  // ? A renegotiation, or a part of a key update, waits for the
+                  //   server, and the socket stays writable meanwhile
+                  else if ($waited === TLS::READ) {
+                     $this->cross($Socket, TLS::READ);
+                  }
                }
             }
             // ! Released before the unsent remainder is copied again below:
@@ -246,6 +283,7 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
                // ! Preserve any prefix accepted by earlier writes in this
                //   call before close() exposes the remainder to accounting.
                $this->output = substr($buffer, $written);
+               $this->sending = false;
                return $this->fail($Socket, 'write', $written);
             }
             // ? Zero progress — the kernel buffer is full. Yield back to the
@@ -265,12 +303,14 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
                   // ! Reconcile a prefix accepted before this zero-progress
                   //   deadline just like false/exception terminal writes.
                   $this->output = substr($buffer, $written);
+                  $this->sending = false;
                   return $this->fail($Socket, 'write', $written);
                }
                break;
             }
 
             $written += $sent;
+            $this->TLS?->clear();
 
             // # Progress hook
             // ? Unlike DataWrite (full-buffer completion), this fires after
@@ -290,6 +330,8 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
       catch (Throwable) {
          // ! A stream exception after partial progress must not resurrect
          //   bytes already accepted by the kernel.
+         // ! Thrown by a signal handler right after a write, it hides what that write
+         //   took: `$sending` stays set, and nobody takes the output for unsent
          unset($chunk);
          $this->output = substr($buffer, $written);
          return $this->fail($Socket, 'write', $written);
@@ -298,6 +340,7 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
       // @ Consume exactly the accepted bytes — the suffix stays queued for
       //   the next write-ready event
       $this->output = substr($buffer, $written);
+      $this->sending = false;
 
       // @ Set Stats
       $Client = $this->Connection->Client;
@@ -338,6 +381,18 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
    ): bool
    {
       $this->drained = false;
+      // ? The server sent something: a write waited for that
+      if ($this->crossed !== TLS::NONE) {
+         $lent = $this->crossed === TLS::READ && $this->watched === false;
+         if ($this->uncross($Socket) === false) {
+            return false;
+         }
+         // ?: The protocol reads nothing for now (an HTTP/1.1 request on its way):
+         //    the write takes what the session waited for, and nothing else
+         if ($lent) {
+            return $this->writing($Socket);
+         }
+      }
 
       // ? Reactor fast lane: an ordinary plain TCP dispatch is unsized and
       //   untimed. Adopt its one nonblocking read directly; TLS retains the
@@ -357,7 +412,7 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
 
          $input = $buffer === false ? '' : $buffer;
          $received = $buffer === false ? 0 : strlen($buffer);
-         if ($buffer === '' && @feof($Socket) === false) {
+         if ($buffer === '' && $this->check($Socket) === false) {
             $this->expired = true;
          }
          if ($buffer !== false && $this->unbuffered && $received < 65535) {
@@ -376,7 +431,9 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
       // Close connection if input data is empty to avoid unnecessary loop?
       // TODO remove?
       if ($buffer === '') {
-         if (@feof($Socket)) {
+         // ? Crossed: the session lives, and `feof()` could take its next
+         //   record out of the kernel queue, where no event reports it
+         if ($this->crossed !== TLS::WRITE && $this->check($Socket)) {
             $this->Connection->peerEOF = true;
             $this->Connection->close();
          }
@@ -406,6 +463,23 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
       }
 
       return true;
+   }
+   /**
+    * Check whether the server ended the stream, after a read that returned nothing.
+    *
+    * @param resource $Socket
+    *
+    * @return bool `false` too when a signal handler closed the connection since that read: it was
+    *         ended here, and `feof()` takes no closed stream.
+    */
+   private function check ($Socket): bool
+   {
+      try {
+         return @feof($Socket);
+      }
+      catch (TypeError) {
+         return false;
+      }
    }
    /**
     * Receive through the sized, timed or encrypted compatibility path.
@@ -440,6 +514,18 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
             // @phpstan-ignore argument.type
             $buffer = @fread($Socket, $length ?? 65535);
             #$buffer = @stream_socket_recvfrom($Socket, $length ?? 65535);
+
+            // ? The read of a dispatch: the session may have to write first
+            if (
+               $buffer === ''
+               && $length === null
+               && $timeout === null
+               && TLS::probe($Socket, $buffer, 65535)
+            ) {
+               $this->cross($Socket, TLS::WRITE);
+               $this->expired = true;
+               break;
+            }
 
             if ($buffer === false) break;
             if ($buffer === '') {
@@ -491,6 +577,95 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
       }
 
       return [$buffer, $input, $received];
+   }
+
+   /**
+    * Watch the socket for what the TLS session waits for, instead of what was
+    * tried: the socket is ready for that one, and would be reported at once, on
+    * every pass, for as long as the server leaves the session waiting.
+    *
+    * @param resource $Socket
+    * @param int $status `TLS::WRITE` after a read, `TLS::READ` after a write.
+    */
+   private function cross ($Socket, int $status): void
+   {
+      $Event = $this->Connection->Event;
+      // ? No reactor watches this socket
+      if ($Event === null) {
+         return;
+      }
+
+      [$awaited, $tried] = $status === TLS::WRITE
+         ? [$Event::EVENT_WRITE, $Event::EVENT_READ]
+         : [$Event::EVENT_READ, $Event::EVENT_WRITE];
+      $this->crossed = $status;
+      $this->watched = $Event instanceof Interests
+         ? $Event->find($Socket, $Event::EVENT_READ)
+         : true;
+      if ($Event->add($Socket, $awaited, $this->Connection) === false) {
+         $this->Connection->close();
+
+         return;
+      }
+      $Event->del($Socket, $tried);
+
+      if ($status === TLS::READ) {
+         $this->TLS?->defer($Event, function () use ($Socket): void {
+            if ($this->crossed === TLS::READ && $this->Connection->status <= Connection::STATUS_ESTABLISHED) {
+               $this->uncross($Socket);
+            }
+         });
+      }
+   }
+   /**
+    * Watch the socket again for what was watched before the session crossed: for
+    * reads only if the protocol took them then and still does, and for writes
+    * while output is owed.
+    *
+    * @param resource $Socket
+    *
+    * @return bool `false` when the loop refused the socket, and the connection was
+    *         closed.
+    */
+   private function uncross ($Socket): bool
+   {
+      $waited = $this->crossed;
+      $this->crossed = TLS::NONE;
+
+      $Event = $this->Connection->Event;
+      if ($Event === null) {
+         return true;
+      }
+
+      $this->TLS?->cancel($Event);
+      // ? The protocol stopped its reads meanwhile (a WebSocket session that closes)
+      if (
+         $waited === TLS::READ
+         && $Event instanceof Interests
+         && $Event->find($Socket, $Event::EVENT_READ) === false
+      ) {
+         $this->watched = false;
+      }
+
+      $registered = true;
+      if ($this->watched) {
+         $registered = $Event->add($Socket, $Event::EVENT_READ, $this->Connection);
+      }
+      else {
+         $Event->del($Socket, $Event::EVENT_READ);
+      }
+      if ($this->output === '') {
+         $Event->del($Socket, $Event::EVENT_WRITE);
+      }
+      else if ($registered) {
+         $registered = $Event->add($Socket, $Event::EVENT_WRITE, $this->Connection);
+      }
+      if ($registered === false) {
+         $this->Connection->close();
+      }
+
+      // :
+      return $registered;
    }
 
    public function write (&$Socket, null|int $length = null): bool

@@ -30,6 +30,7 @@ use function count;
 use function ctype_digit;
 use function fclose;
 use function fread;
+use function function_exists;
 use function fwrite;
 use function hrtime;
 use function in_array;
@@ -39,7 +40,9 @@ use function max;
 use function microtime;
 use function min;
 use function mt_rand;
+use function pcntl_async_signals;
 use function pcntl_fork;
+use function pcntl_signal_dispatch;
 use function pcntl_waitpid;
 use function posix_kill;
 use function spl_object_id;
@@ -73,6 +76,7 @@ use LogicException;
 use RuntimeException;
 use SensitiveParameter;
 use Throwable;
+use TypeError;
 use WeakMap;
 
 use Bootgly\ABI\Configs as Configuring;
@@ -185,6 +189,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       'verify_peer',
       'verify_peer_name',
    ];
+   /** The h2 offer added to the TLS options (ALPN) — event-driven mode, which speaks HTTP/1.1 only, makes none. */
+   private const string OFFER = 'h2,http/1.1';
    // | Timeout
    /** Connection timeout in seconds (0 = no timeout). */
    public int|float $connectTimeout = 30;
@@ -246,6 +252,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * null (default): offer h2 via TLS-ALPN when `secure` is set; cleartext stays HTTP/1.1.
     * true: also speak h2c prior-knowledge on cleartext connections (explicit opt-in).
     * false: never negotiate HTTP/2.
+    * Synchronous and batch modes: an event-driven client speaks HTTP/1.1 only and never offers h2.
     */
    public null|bool $enableHTTP2 = null;
 
@@ -271,8 +278,6 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    /** Whether the pool minimum was already warmed up. */
    private bool $warmed = false;
    // # Retry
-   /** Retry re-dispatches scheduled on the event loop. */
-   protected int $retrying = 0;
    /** Re-dispatches in progress: requests changing connection, in none of the pending maps. */
    protected int $placing = 0;
    /** @var array<int,array{Request:Request,timer:int}> Armed backoff campaigns, keyed by Request object id. */
@@ -289,10 +294,20 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    protected bool $wired = false;
    /** Whether requests are being batched (deferred drain) */
    protected bool $batching = false;
-   /** Next Request for the connect callback (set before connect()) */
+   /**
+    * The request prepared by `request()` (event-driven): every connection opened sends it, and an
+    * answer whose connection stays open uses it up.
+    */
    protected null|Request $nextRequest = null;
+   /** Whether no connection has sent the request prepared yet: only then an answer sends it. */
+   private bool $fresh = false;
    /** Cached Request template for event-driven reuse (avoids allocation per cycle) */
    protected null|Request $cachedRequest = null;
+   /**
+    * The origin the application configured, while a redirect hop holds the client at its target
+    * (`null`: the client is at the origin configured).
+    */
+   private null|Configs $Home = null;
    /**
     * Canonical event-driven wire memo, isolated from the Request's public
     * diagnostic mirrors so application callbacks cannot replace trusted bytes.
@@ -355,12 +370,22 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * Every concern arrives as its own Configs value object, in any order:
     * `configure(new HTTP_Client_CLI\Configs(host: '127.0.0.1', port: 8080))`.
     *
-    * Another host, port or TLS options end every request not answered yet (code 0): it was
-    * made for the previous origin and does not go to the new one. `drain()` first to keep them.
-    * Three cases are not covered: an event-driven client keeps the connection it is using, and
-    * sends the next request on it; on an adopted reactor, a connection still opening in a Fiber
-    * stays in use for the new origin; and a call made by the loop while a synchronous
-    * `request()` waits is undone when that request returns.
+    * Another host, port or TLS options are another origin, and a request belongs to the one it
+    * was made for: it never goes, credentials included, to another.
+    *
+    * - Synchronous and batch modes: every request not answered yet ends with code 0, the one
+    *   whose connection is still opening included, when that dial ends. `drain()` first to keep
+    *   them. A call made by a timer or a signal handler while a `request()` waits stays in
+    *   force after that request returns. The pool is built again whatever changed: configuring
+    *   the same origin closes its connections too, and the request waiting on one fails, unless
+    *   it may go out again: an idempotent method, sent on a reused connection, with no byte of
+    *   the answer received.
+    * - Event-driven mode: a request already sent is still answered, by the origin that got it,
+    *   and its redirect is delivered, not followed. One prepared by `request()` before is
+    *   dropped: call `configure()` first. The next request of a response callback is sent on a
+    *   new connection, dialed right after the callback, and the previous one is closed; a dial
+    *   that fails calls back with code 0 `'Connection Failed'`, and what that callback asks for
+    *   waits for `connect()`.
     *
     * @param Configuring ...$Configs One Configs per concern.
     *
@@ -387,41 +412,60 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          return;
       }
 
-      // ! Client — the resolution below rewrites `$secure` before the
-      //   transport is ever handed it
-      $host = $Config->host;
+      $this->turn(function () use ($Config): array {
+         // # HTTP/2
+         if ($Config->enableHTTP2 !== null) {
+            $this->enableHTTP2 = $Config->enableHTTP2;
+         }
+
+         // ! Where a redirect hop left the client is not an origin of its own: configured there,
+         //   it leaves its own origin all the same
+         $hopped = $this->Home !== null;
+         if ($hopped) {
+            $this->Home = null;
+            $this->origin++;
+         }
+
+         return $this->aim($Config, $hopped);
+      });
+   }
+   /**
+    * Point the client at an origin — the one configured, or the target of a redirect hop — and
+    * end what belongs to the previous one.
+    *
+    * @param Configs $Config The Configs carrying the origin.
+    * @param bool $moved Whether the client leaves its origin even for the same host, port and TLS options.
+    *
+    * @return array<int,Connection> The pooled connections of the previous origin, for `turn()` to close.
+    */
+   private function aim (Configs $Config, bool $moved = false): array
+   {
+      // ! The resolution below rewrites `$secure` before the transport is ever handed it
       $secure = $Config->secure;
       $pool = $Config->pool;
-      $enableHTTP2 = $Config->enableHTTP2;
 
       // @ Auto-set peer_name for hostname verification if secure transport is enabled
       if ($secure !== null && !isset($secure['peer_name'])) {
-         $secure['peer_name'] = $host;
-      }
-
-      // # HTTP/2
-      if ($enableHTTP2 !== null) {
-         $this->enableHTTP2 = $enableHTTP2;
+         $secure['peer_name'] = $Config->host;
       }
       // @ Offer h2 via TLS-ALPN unless HTTP/2 is disabled
-      if ($secure !== null && $this->enableHTTP2 !== false) {
-         $secure['alpn_protocols'] ??= 'h2,http/1.1';
+      if ($secure !== null && $this->enableHTTP2 !== false && $this->eventDriven === false) {
+         $secure['alpn_protocols'] ??= self::OFFER;
       }
 
-      // ? Another origin, or other TLS options: what is pending or queued was made for
-      //   the previous one, credentials included. It fails here, before the host changes
-      if (
-         $this->eventDriven === false
-         && ($this->host !== $Config->host || $this->port !== $Config->port || $this->secure !== $secure)
-      ) {
+      // @ With the resolved context (peer name, ALPN offer)
+      $moved = $this->point($Config, $secure) || $moved;
+
+      // ? Another origin, or other TLS options: what is not answered yet was made for the
+      //   previous one, credentials included, and ends here
+      if ($moved && $this->eventDriven) {
+         // ! What is in flight is answered on its own connection; the templates are not sent
+         $this->nextRequest = null;
+         $this->cachedRequest = null;
+      }
+      else if ($moved) {
          $this->scrap();
       }
-
-      parent::adopt($Config);
-
-      // ! The resolved context (peer name, ALPN offer) replaces the raw one the
-      //   transport just adopted.
-      $this->secure = $secure;
 
       // ---
       // ! The pool is per-origin by construction: reconfiguring retires every
@@ -436,9 +480,62 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       $this->Pool = new Pool($pool);
       $this->warmed = false;
 
-      foreach ($Retired as $Connection) {
-         $Connection->close();
+      // :
+      return $Retired;
+   }
+   /**
+    * Point the client at another origin in one step, out of the reach of signal handlers: one that
+    * calls `configure()`, `abort()` or `request()` runs right before the step or right after it.
+    *
+    * @param Closure():array<int,Connection> $Step It returns the connections it retires, closed last.
+    */
+   private function turn (Closure $Step): void
+   {
+      // ! Without the extension there is no handler to hold
+      $held = function_exists('pcntl_async_signals') && pcntl_async_signals(false);
+      try {
+         $Retired = $Step();
       }
+      finally {
+         if ($held) {
+            pcntl_async_signals(true);
+         }
+      }
+
+      try {
+         // @ The signals that came meanwhile
+         if ($held) {
+            pcntl_signal_dispatch();
+         }
+      }
+      finally {
+         // ! Outside the step: a close may dial again for an unsent request of the same origin
+         foreach ($Retired as $Connection) {
+            $Connection->close();
+         }
+      }
+   }
+   /**
+    * Take the client back to the origin the application configured, when a redirect hop holds it
+    * elsewhere.
+    */
+   private function restore (): void
+   {
+      // ?
+      if ($this->Home === null) {
+         return;
+      }
+
+      $this->turn(function (): array {
+         $Home = $this->Home;
+         // ? A signal handler configured an origin, or took the client back, right before
+         if ($Home === null) {
+            return [];
+         }
+         $this->Home = null;
+
+         return $this->aim($Home);
+      });
    }
 
    /**
@@ -502,6 +599,10 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
       // @ Mark as event-driven mode
       $this->eventDriven = true;
+      // ? Configured before: this mode speaks HTTP/1.1 only, so the h2 offer is taken back
+      if (($this->secure['alpn_protocols'] ?? null) === self::OFFER) {
+         unset($this->secure['alpn_protocols']);
+      }
 
       match ($Event) {
          Events::WorkerStarted => $this->onWorkerStarted = $Callback,
@@ -532,19 +633,58 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
       // @ On client connection: encode and queue the request for writing
       $this->onClientConnect = function ($Socket, $Connection) use ($HTTP_Client_CLI) {
+         /** @var null|Request $Carried The request of this dial, if any */
+         $Carried = $Connection->Cargo;
+         $Connection->Cargo = null;
+         // ! While nobody else holds the connection: closed by a signal handler, its socket tells
+         //   nothing any more
+         $meta = $Connection->encrypted ? stream_get_meta_data($Socket) : [];
+
          // @ Call user's connect hook if set
          if ($HTTP_Client_CLI->httpOnConnect !== null) {
+            $Prepared = $HTTP_Client_CLI->nextRequest;
+            $fresh = $HTTP_Client_CLI->fresh;
             ($HTTP_Client_CLI->httpOnConnect)($Socket, $Connection);
+
+            // ? What the hook prepares is for this connection, which has a request already: it
+            //   goes nowhere, and the one prepared before stays
+            if (
+               $Carried !== null
+               && $HTTP_Client_CLI->nextRequest !== $Prepared
+               && $Connection->origin === $HTTP_Client_CLI->origin
+            ) {
+               $HTTP_Client_CLI->nextRequest = $Prepared;
+               $HTTP_Client_CLI->fresh = $fresh;
+            }
          }
 
-         $Template = $HTTP_Client_CLI->nextRequest;
+         // ! In the registry from the end of that hook on, which does not see it there: an abort()
+         //   before the check below left its number, and one after it finds the connection
+         if ($Connection->status === Connection::STATUS_ESTABLISHED) {
+            $Connections = $HTTP_Client_CLI->Connections;
+            $Connections->Connections[$Connection->id] = $Connection;
+         }
+
+         // ! With no request of its own (event-driven), the one prepared: read before the check
+         //   below, so one prepared for another origin never passes it
+         $Template = $Carried ?? $HTTP_Client_CLI->nextRequest;
+
+         // ? Another origin was configured, by the hook or a signal handler, or the hook closed
+         //   the connection: nothing is sent on it. Nor is a request made for another origin
+         if (
+            $Connection->origin !== $HTTP_Client_CLI->origin
+            || $Connection->status !== Connection::STATUS_ESTABLISHED
+            || ($Carried !== null && $Carried->origin !== $Connection->origin)
+         ) {
+            $Connection->close();
+            return;
+         }
 
          // # HTTP/2 negotiation (sync/batch modes)
          if ($HTTP_Client_CLI->eventDriven === false) {
             $h2 = false;
             if ($Connection->encrypted) {
                // @ TLS: honor the ALPN-negotiated protocol
-               $meta = stream_get_meta_data($Socket);
                $h2 = ($meta['crypto']['alpn_protocol'] ?? '') === 'h2';
             }
             else if ($HTTP_Client_CLI->enableHTTP2 === true) {
@@ -569,11 +709,9 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                );
 
                if ($Template !== null) {
-                  $HTTP_Client_CLI->nextRequest = null;
-
                   // ? A fresh Session refusing the stream is a permanent
                   //   per-request failure (header list beyond the peer cap)
-                  if ($HTTP_Client_CLI->submit($Session, $socketId, $Template) === 0) {
+                  if ($HTTP_Client_CLI->submit($Session, $Connection, $Template) === 0) {
                      $Template->Response->code = 0;
                      $Template->Response->status = 'Request Header Fields Too Large';
                      $Template->completed = true;
@@ -602,18 +740,15 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          }
 
          // @ Event-driven: nextRequest is a shared template — keep it for other
-         //   connections. Create a per-socket Request for decode state tracking.
-         // @ Sync/batch: one-to-one mapping — consume nextRequest.
-         if ($HTTP_Client_CLI->eventDriven) {
-            $Request = new Request;
-            $Request($Template->method, $Template->URI);
-            $Request->connectionState = 'waiting';
+         //   connections. A per-socket copy tracks the decode state, and holds the
+         //   headers and the body a 100 Continue or a followed 307/308 sends.
+         // @ Sync/batch, or dialed for one (`move()`): one-to-one mapping.
+         if ($Carried === null) {
+            $HTTP_Client_CLI->fresh = false;
 
-            $HTTP_Client_CLI->send($Request, $Connection, $Template);
+            $HTTP_Client_CLI->send($HTTP_Client_CLI->copy($Template), $Connection, $Template);
          }
          else {
-            $HTTP_Client_CLI->nextRequest = null;
-
             $HTTP_Client_CLI->send($Template, $Connection);
          }
       };
@@ -638,7 +773,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          }
 
          $Request = $HTTP_Client_CLI->pendingRequests[$socketId] ?? null;
-         if ($Request === null) {
+         // ? Nothing was asked for since the last answer: these bytes answer no request
+         if ($Request === null || $Request->connectionState === 'idle') {
             return;
          }
 
@@ -649,6 +785,12 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          if ($newSize > 0) {
             $HTTP_Client_CLI->bytesReceived += $newSize;
             $Request->bytesReceived += $newSize;
+
+            // ? Lost to a signal handler since it was found, and sent again on another connection.
+            //   With bytes received, from here on, a request that is lost ends
+            if (($HTTP_Client_CLI->pendingRequests[$socketId] ?? null) !== $Request) { // @phpstan-ignore nullCoalesce.offset (a signal handler runs between any two steps)
+               return;
+            }
 
             if (
                $HTTP_Client_CLI->maxResponseBytes > 0
@@ -839,7 +981,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
          // @ Response complete — a redirect is decided once, before anything
          //   about the Request moves (M3)
-         $target = $HTTP_Client_CLI->redirect($Request, $Request->Response->closeConnection);
+         $target = $HTTP_Client_CLI->redirect($Request, $Connection, $Request->Response->closeConnection);
 
          // ? Refused, past the hop cap or a downgrade: the request fails loudly
          if (is_string($target)) {
@@ -859,7 +1001,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                $Request->bytesReceived = 0;
                $Request->interims = 0;
 
-               $HTTP_Client_CLI->send($Request, $Connection);
+               $HTTP_Client_CLI->send($Request, $Connection, held: true);
             }
             else {
                // @ Another connection: the sync follow() loop re-dials. halt()
@@ -879,51 +1021,77 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          if ($HTTP_Client_CLI->eventDriven) {
             // @ Event-driven: fire hook, reuse connection
             $Request->connectionState = 'idle';
+            $HTTP_Client_CLI->deliver($Request, $receivedNS);
+            $next = $HTTP_Client_CLI->take($Request->Response->closeConnection === false);
+            // ! Before the check below: of the origin it finds, even when a signal handler configures
+            //   another one right after it
+            $host = $HTTP_Client_CLI->host;
+            $port = $HTTP_Client_CLI->port;
 
-            if ($HTTP_Client_CLI->onResponse !== null) {
-               ($HTTP_Client_CLI->onResponse)($Request, $Request->Response, $receivedNS);
+            // ? Nothing to send, or not on this connection: it closes, was closed by the
+            //   callback, or belongs to a previous origin
+            if (
+               $next === null
+               || $Request->Response->closeConnection
+               || $Connection->origin !== $HTTP_Client_CLI->origin
+               || $Connection->status !== Connection::STATUS_ESTABLISHED
+            ) {
+               $HTTP_Client_CLI->advance($Request, $Connection, $next, $receivedNS);
             }
-
-            // @ Handle connection close
-            if ($Request->Response->closeConnection) {
-               unset($HTTP_Client_CLI->pendingRequests[$socketId]);
-               $Connection->close();
-               return;
-            }
-
-            // @ Auto-send next request if callback queued one via request()
-            if ($HTTP_Client_CLI->nextRequest !== null) {
-               $next = $HTTP_Client_CLI->nextRequest;
+            // @ Auto-send the request prepared, by the callback or before it
+            else {
+               // @ Reuse the memoized encoding — valid only for this very
+               //   Request at the origin its bytes were built for
+               $memo = $HTTP_Client_CLI->recall($next);
 
                // ? The response callback receives this same mutable Request.
                //   Revalidate after it returns and before consuming the queued
-               //   request or changing transport.
-               if (Request::check($next->method, $next->URI, $next->protocol) === false) {
+               //   request or changing transport (`recall()` did it for a memo).
+               if ($memo === null && Request::check($next->method, $next->URI, $next->protocol) === false) {
                   throw new InvalidArgumentException('Invalid HTTP client request-line.');
                }
-               $HTTP_Client_CLI->nextRequest = null;
 
-               // @ Reuse existing Request object when method+URI match (avoid allocation)
-               if ($next->method === $Request->method && $next->URI === $Request->URI) {
-                  $Request->pendingBuffer = '';
-                  $Request->connectionState = 'waiting';
-                  $Request->completed = false;
-                  $Request->bytesReceived = 0;
-                  $Request->interims = 0;
+               // ! Whether a connection was given this very Request before
+               $repeated = $next->reused;
+               $next->reused = true;
+
+               // @ Reuse the Request of this connection when the same one is asked for (avoid
+               //   allocation): what it holds is what a 100 Continue or a followed 307/308 sends
+               if (
+                  $next->method === $Request->method
+                  && $next->URI === $Request->URI
+                  && $next->Header->fields === $Request->Header->fields
+                  && $next->Body->raw === $Request->Body->raw
+               ) {
+                  $Pending = $Request;
+                  $Pending->pendingBuffer = '';
+                  $Pending->connectionState = 'waiting';
+                  $Pending->completed = false;
+                  $Pending->bytesReceived = 0;
+                  $Pending->interims = 0;
                   // ! A new logical request on the same object: its redirect
                   //   budget starts over
-                  $Request->redirectCount = 0;
+                  $Pending->redirectCount = 0;
                   // @ Skip Response->reset() — a memo hit skips repopulation,
                   // so Response retains correct data from previous cycle
                   // $Request stays in pendingRequests[$socketId]
                }
                else {
-                  $HTTP_Client_CLI->pendingRequests[$socketId] = $next;
+                  // ? The cached Request another connection already keeps its answer in: this
+                  //   one gets its own, and only the encoded bytes are shared
+                  $Pending = $repeated ? $HTTP_Client_CLI->copy($next) : $next;
+                  $HTTP_Client_CLI->pendingRequests[$socketId] = $Pending;
                }
 
-               // @ Reuse the memoized encoding — valid only for this very
-               //   Request at the origin its bytes were built for (HCLI-4/5)
-               $memo = $HTTP_Client_CLI->recall($next);
+               // ? Closed by a signal handler since the check above, which found no request here
+               if ($Connection->status !== Connection::STATUS_ESTABLISHED) { // @phpstan-ignore notIdentical.alwaysFalse (a signal handler runs between any two steps)
+                  unset($HTTP_Client_CLI->pendingRequests[$socketId]);
+                  $Pending->connectionState = 'idle';
+                  $Pending->completed = true;
+                  $HTTP_Client_CLI->advance($Request, $Connection, $next, $receivedNS);
+                  return;
+               }
+
                if ($memo !== null) {
                   $Connection->output = $memo;
                }
@@ -940,11 +1108,11 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                         $next->URI,
                         $next->protocol,
                         $headerRaw,
-                        host: $HTTP_Client_CLI->host ?? '127.0.0.1',
-                        port: $HTTP_Client_CLI->port ?? 80,
+                        host: $host ?? '127.0.0.1',
+                        port: $port ?? 80,
                         length: $length
                      );
-                     $next->connectionState = 'waiting-100-continue';
+                     $Pending->connectionState = 'waiting-100-continue';
                   }
                   else {
                      $Connection->output = $HTTP_Client_CLI->Encoder::encode(
@@ -953,12 +1121,16 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                         $next->protocol,
                         $headerRaw,
                         $next->Body->raw,
-                        $HTTP_Client_CLI->host ?? '127.0.0.1',
-                        $HTTP_Client_CLI->port ?? 80,
+                        $host ?? '127.0.0.1',
+                        $port ?? 80,
                         $length
                      );
 
-                     $HTTP_Client_CLI->remember($next, $Connection->output);
+                     // ? Only the cached Request comes back, and only one that did is worth
+                     //   remembering: targets in rotation never pay for it
+                     if ($repeated && $next === $HTTP_Client_CLI->cachedRequest) {
+                        $HTTP_Client_CLI->remember($next, $Connection->output, $host, $port);
+                     }
                   }
                }
 
@@ -1040,7 +1212,11 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          }
 
          $Request = $HTTP_Client_CLI->pendingRequests[$Connection->id] ?? null;
-         if ($Request !== null) {
+         // ? Answered, and nothing asked for since: the close ends no request
+         if ($Request !== null && $Request->connectionState === 'idle') {
+            unset($HTTP_Client_CLI->pendingRequests[$Connection->id]);
+         }
+         else if ($Request !== null) {
             $Response = $Request->Response;
             // ! A chunked body is never ended by the close (read before settle()
             //   swaps its decoder out)
@@ -1065,8 +1241,10 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                $Request->connectionState = 'idle';
                unset($HTTP_Client_CLI->pendingRequests[$Connection->id]);
 
-               if ($HTTP_Client_CLI->eventDriven && $HTTP_Client_CLI->onResponse !== null) {
-                  ($HTTP_Client_CLI->onResponse)($Request, $Response, $completedNS);
+               if ($HTTP_Client_CLI->eventDriven) {
+                  $HTTP_Client_CLI->deliver($Request, $completedNS);
+
+                  $HTTP_Client_CLI->advance($Request, $Connection, $HTTP_Client_CLI->take(false), $completedNS);
                }
             }
             else if (
@@ -1087,7 +1265,6 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                //   still holds every byte of the request (none was sent)
                $Request->replayed = true;
                $Request->reused = false;
-               unset($HTTP_Client_CLI->pendingRequests[$Connection->id]);
 
                $Request->pendingBuffer = '';
                $Request->Response->reset();
@@ -1095,7 +1272,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                $Request->connectionState = 'waiting';
                $Request->completed = false;
 
-               if ($HTTP_Client_CLI->replay($Request) === false) {
+               if ($HTTP_Client_CLI->replay($Request, $Connection) === false) {
                   // ? Replay dial failed — surface the transport failure
                   $Response->code = 0;
                   $Response->status = 'Connection Closed';
@@ -1122,8 +1299,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                $Request->connectionState = 'idle';
                unset($HTTP_Client_CLI->pendingRequests[$Connection->id]);
 
-               if ($HTTP_Client_CLI->eventDriven && $HTTP_Client_CLI->onResponse !== null) {
-                  ($HTTP_Client_CLI->onResponse)($Request, $Response, $completedNS);
+               if ($HTTP_Client_CLI->eventDriven) {
+                  $HTTP_Client_CLI->deliver($Request, $completedNS);
                }
             }
          }
@@ -1227,6 +1404,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * run on a complete response before anything about its Request moves.
     *
     * @param Request $Request The request whose Response is complete.
+    * @param Connection $Connection The connection that carried it.
     * @param bool $closing Whether its connection closes after this response.
     *
     * @return null|string|array{host: string, name: string, port: int, path: string, secure: bool, same: bool}
@@ -1234,7 +1412,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     *         fails with code 0 and this status; the target: followed — the
     *         Request is already rewritten for it.
     */
-   private function redirect (Request $Request, bool $closing): null|string|array
+   private function redirect (Request $Request, Connection $Connection, bool $closing): null|string|array
    {
       // !
       $Response = $Request->Response;
@@ -1251,6 +1429,12 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       // ? No target named: the 3xx is the answer
       $location = $Response->Header->get('Location');
       if ($location === null || $location === '') {
+         return null;
+      }
+
+      // ? The client left the origin that answers (event-driven): not a base to resolve from,
+      //   and nothing of this request goes to the new one
+      if ($Connection->origin !== $this->origin) {
          return null;
       }
 
@@ -1285,6 +1469,10 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             $allowed = false;
          }
 
+         // ? The policy configured another origin, or aborted: the hop was for the previous one
+         if ($Connection->origin !== $this->origin) {
+            return null;
+         }
          if ($allowed !== true) {
             return 'Redirect Refused';
          }
@@ -1294,6 +1482,12 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       //   allow but that needs another connection is delivered as the final 3xx
       if (($target['same'] === false || $closing) && ($this->eventDriven || $this->batching)) {
          return null;
+      }
+
+      // ! Asked for again meanwhile, the request of an event-driven connection may be the very
+      //   one prepared, which goes to its own target
+      if ($Request === $this->nextRequest) {
+         $this->nextRequest = $this->copy($Request);
       }
 
       // @ Followed — only now does the Request change
@@ -1341,16 +1535,16 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    /**
     * Remember one canonical encoding and every input that defines it.
     */
-   private function remember (Request $Request, string $wire): void
+   private function remember (Request $Request, string $wire, null|string $host, null|int $port): void
    {
       $Request->encoded = $wire;
-      $Request->encodedHost = $this->host;
-      $Request->encodedPort = $this->port;
+      $Request->encodedHost = $host;
+      $Request->encodedPort = $port;
 
       $this->Encodings[$Request] = [
          'wire' => $wire,
-         'host' => $this->host,
-         'port' => $this->port,
+         'host' => $host,
+         'port' => $port,
          'method' => $Request->method,
          'URI' => $Request->URI,
          'protocol' => $Request->protocol,
@@ -1392,10 +1586,14 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * @param Connection $Connection The transport connection.
     * @param null|Request $Template Encode source when the Request is a
     * per-socket clone (event-driven mode); defaults to the Request itself.
+    * @param bool $held Whether the connection carries the Request already (a redirect leg). It is
+    * not registered again: lost to a signal handler, it may be on another connection by now.
     *
     * @return void
     */
-   private function send (Request $Request, Connection $Connection, null|Request $Template = null): void
+   private function send (
+      Request $Request, Connection $Connection, null|Request $Template = null, bool $held = false
+   ): void
    {
       // !
       $Template ??= $Request;
@@ -1406,7 +1604,18 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          throw new InvalidArgumentException('Invalid HTTP client request-line.');
       }
 
-      $this->pendingRequests[$Connection->id] = $Request;
+      // ! Before confirm(): of the origin it finds, even when a signal handler configures another
+      //   one right after it, which leaves an event-driven connection open
+      $host = $this->host;
+      $port = $this->port;
+
+      if ($held === false) {
+         $this->pendingRequests[$Connection->id] = $Request;
+      }
+      // ?
+      if ($this->confirm($Request, $Connection) === false) {
+         return;
+      }
 
       // @ Track when request was sent for timeout detection
       $Request->sentAt = microtime(true);
@@ -1430,8 +1639,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                $Template->URI,
                $Template->protocol,
                $headerRaw,
-               host: $this->host ?? '127.0.0.1',
-               port: $this->port ?? 80,
+               host: $host ?? '127.0.0.1',
+               port: $port ?? 80,
                length: $length
             );
             $Request->connectionState = 'waiting-100-continue';
@@ -1443,8 +1652,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                $Template->protocol,
                $headerRaw,
                $Template->Body->raw,
-               $this->host ?? '127.0.0.1',
-               $this->port ?? 80,
+               $host ?? '127.0.0.1',
+               $port ?? 80,
                $length
             );
 
@@ -1453,7 +1662,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             //   Expect path is deliberately excluded — replaying its
             //   headers-only encoding would skip the 100-continue state.
             if ($this->eventDriven) {
-               $this->remember($Template, $Connection->output);
+               $this->remember($Template, $Connection->output, $host, $port);
             }
          }
       }
@@ -1465,6 +1674,204 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       if ($this->eventDriven === false) {
          $this->watch($Request);
       }
+   }
+
+   /**
+    * Whether a connection still serves the client, asked right after every registration of a
+    * request on it, in `send()` and `submit()`: a signal handler that called `configure()` or
+    * `abort()` right before found no request to end there. From here on, it does, and it finds the
+    * connection, which is in the registry from the end of the application's connect hook. (The
+    * next request of an event-driven connection, whose failure calls back, is checked where it is
+    * registered.)
+    *
+    * @param Request $Request The request just registered, with none of its bytes written.
+    * @param Connection $Connection The connection it is registered on.
+    *
+    * @return bool When false, the connection is closed, and the request ended or, one that may go
+    *    out again, was sent on another connection.
+    */
+   private function confirm (Request $Request, Connection $Connection): bool
+   {
+      // ?:
+      if ($Connection->origin === $this->origin && $Connection->status === Connection::STATUS_ESTABLISHED) {
+         return true;
+      }
+
+      // @ close() fires the disconnect hook, which ends what the connection carries
+      $Connection->close();
+      // ? That hook, here or in a signal handler, has settled the request: ended, or sent again
+      if (
+         ($this->pendingRequests[$Connection->id] ?? null) !== $Request
+         && in_array($Request, $this->pendingStreams[$Connection->id] ?? [], true) === false
+      ) {
+         // ? Ended before the redirect that brought it here reset its Response
+         if ($Request->completed && $Request->Response->status === '') {
+            $this->fail($Request);
+         }
+
+         return false;
+      }
+      // ! Closed before this registration, that hook did not see it, nor what the connect hook has
+      //   registered since. Whatever state the request came in (a redirect leg was ended, and reset
+      //   since), it ends here, with a status
+      unset(
+         $this->pendingRequests[$Connection->id],
+         $this->pendingStreams[$Connection->id],
+         $this->Sessions[$Connection->id]
+      );
+      $this->Pool->drop($Connection);
+      $this->fail($Request);
+
+      // :
+      return false;
+   }
+
+   /**
+    * Call the response callback of an event-driven request.
+    *
+    * The loop goes on while the callback runs, whatever it closes: what it asks for is in no
+    * pending map yet. The caller halts afterwards.
+    *
+    * @param Request $Request The request that ended.
+    * @param int $receivedNS The monotonic time its answer, or its failure, arrived at.
+    *
+    * @return void
+    */
+   private function deliver (Request $Request, int $receivedNS): void
+   {
+      // ?
+      if ($this->onResponse === null) {
+         return;
+      }
+
+      $this->placing++;
+      try {
+         ($this->onResponse)($Request, $Request->Response, $receivedNS);
+      }
+      finally {
+         $this->placing--;
+      }
+   }
+
+   /**
+    * Take the request prepared, when the answer just delivered is the one that sends it: no
+    * connection has sent it yet, and no `abort()` came after it.
+    *
+    * @param bool $staying Whether the answer leaves its connection open: it uses up a request
+    *    already sent, too, and a later `connect()` does not send it again. One not sent, which
+    *    an `abort()` came after, stays for that `connect()`.
+    *
+    * @return null|Request
+    */
+   private function take (bool $staying): null|Request
+   {
+      $Next = $this->nextRequest;
+      // ?
+      if ($Next === null) {
+         return null;
+      }
+
+      $due = $this->fresh && $Next->origin === $this->origin;
+      if ($due || ($staying && $this->fresh === false)) {
+         $this->nextRequest = null;
+      }
+
+      // :
+      return $due ? $Next : null;
+   }
+
+   /**
+    * Go on after the callback of an answer, when the connection that brought it sends nothing.
+    *
+    * @param Request $Request The request that was answered.
+    * @param Connection $Connection The connection that carried it.
+    * @param null|Request $Next The request to send on another connection, if any.
+    * @param int $receivedNS The monotonic arrival time of the answer.
+    *
+    * @return void
+    */
+   private function advance (Request $Request, Connection $Connection, null|Request $Next, int $receivedNS): void
+   {
+      // ! Another connection takes the place of one that belongs to a previous origin: the one
+      //   dialed below, or one the callback opened
+      $closing = $Request->Response->closeConnection || (
+         $Connection->origin !== $this->origin
+         && ($Next !== null || array_any(
+            $this->Connections->Connections, fn (Connection $Other): bool => $Other->origin === $this->origin
+         ))
+      );
+
+      if ($Next !== null) {
+         $this->move($Next, $receivedNS);
+      }
+
+      // ! Last: with nothing pending, the disconnect hook stops the loop
+      if ($closing) {
+         $Connection->close();
+      }
+      // ? Closed already, by its peer or by the callback, which held the loop
+      if ($Connection->status !== Connection::STATUS_ESTABLISHED) {
+         $this->halt();
+      }
+   }
+
+   /**
+    * Send an event-driven request on a new connection, to the origin the client is configured
+    * for now.
+    *
+    * The loop goes on meanwhile, however the dial ends: the caller halts afterwards.
+    *
+    * @param Request $Next The request to send.
+    * @param int $receivedNS The monotonic arrival time of the answer it follows.
+    *
+    * @return void
+    */
+   private function move (Request $Next, int $receivedNS): void
+   {
+      $this->placing++;
+      try {
+         // ! Its own copy: other connections may hold the one prepared
+         $Request = $this->copy($Next);
+         // ? Nobody holds this request: the failure reaches the callback. One whose origin the
+         //   client left, or abandoned, since it was taken is not worth a dial
+         if ($Next->origin !== $this->origin || $this->launch($Request) === false) {
+            // ? Its connection opened, and was lost to a signal handler: the disconnect hook, which
+            //   names it so, has called back
+            if ($Request->Response->status === 'Connection Lost') {
+               return;
+            }
+
+            $Request->Response->status = 'Connection Failed';
+            $Request->connectionState = 'idle';
+            $Request->completed = true;
+
+            $this->deliver($Request, $receivedNS);
+         }
+      }
+      finally {
+         $this->placing--;
+      }
+   }
+
+   /**
+    * Copy an event-driven request for another connection, with decode state of its own.
+    *
+    * @param Request $Request The request to copy.
+    *
+    * @return Request
+    */
+   private function copy (Request $Request): Request
+   {
+      $Copy = new Request;
+      $Copy($Request->method, $Request->URI);
+      $Copy->protocol = $Request->protocol;
+      $Copy->Header->fields = $Request->Header->fields;
+      $Copy->Body->encode($Request->Body->raw);
+      $Copy->connectionState = 'waiting';
+      $Copy->origin = $Request->origin;
+
+      // :
+      return $Copy;
    }
 
    /**
@@ -1484,6 +1891,10 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       // ! With `Expect: 100-continue` only the head was given to the connection
       $body = $Request->connectionState === 'waiting-100-continue' ? '' : $Request->Body->raw;
 
+      // ? Lost in the middle of a write, to a signal handler: the origin may have read all of it
+      if ($Connection->sending) {
+         return false;
+      }
       // ? Shorter than head and body: a part was sent, and a large body is not copied to see it
       if (strlen($Connection->output) <= strlen($body)) {
          return false;
@@ -1664,12 +2075,13 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * Open an HTTP/2 stream for a Request on a negotiated Session.
     *
     * @param Session $Session The h2 connection engine.
-    * @param int $socketId The connection socket ID.
+    * @param Connection $Connection The transport connection.
     * @param Request $Request The request to submit.
     *
-    * @return int The allocated stream ID, or 0 when the Session cannot open.
+    * @return int The allocated stream ID, or 0 when the Session cannot open. With an ID the request
+    *    was consumed: it is in flight, or it ended with its connection (`confirm()`).
     */
-   private function submit (Session $Session, int $socketId, Request $Request): int
+   private function submit (Session $Session, Connection $Connection, Request $Request): int
    {
       // !
       $scheme = $this->secure !== null ? 'https' : 'http';
@@ -1693,7 +2105,12 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          return 0;
       }
 
-      $this->pendingStreams[$socketId][$stream] = $Request;
+      $this->pendingStreams[$Connection->id][$stream] = $Request;
+      // ?
+      if ($this->confirm($Request, $Connection) === false) {
+         return $stream;
+      }
+
       $Request->sentAt = microtime(true);
 
       // @ Every dispatch arms its own response deadline
@@ -1716,8 +2133,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     */
    private function flush (Session $Session, Connection $Connection): void
    {
-      // ? Nothing queued
-      if ($Session->outbox === '') {
+      // ? Nothing queued, or nowhere to write it: the request just submitted ended with its connection
+      if ($Session->outbox === '' || $Connection->status !== Connection::STATUS_ESTABLISHED) {
          return;
       }
 
@@ -1738,6 +2155,25 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     */
    private function dispatch (Request $Request, Connection $Connection): bool
    {
+      // ? The client left its origin, or abandoned it, while it was held here: a retired
+      //   connection closed on the way ran a dial of the queue, and that dial waited
+      if ($Request->origin !== $this->origin) {
+         $this->Pool->release($Connection);
+         $this->fail($Request);
+
+         // : The request was consumed (failed) — nothing left to queue
+         return true;
+      }
+
+      // ? Dialed for a previous origin: it came to the pool while a signal handler was moving the
+      //   client, after the pool of that origin was emptied
+      if ($Connection->origin !== $Request->origin) {
+         // @ close() fires the disconnect hook: pool drop
+         $Connection->close();
+
+         return false;
+      }
+
       $Session = $this->Sessions[$Connection->id] ?? null;
 
       // ?: HTTP/1.1 — one request per connection
@@ -1749,7 +2185,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       }
 
       // @ HTTP/2 — one stream on the multiplexed Session
-      $stream = $this->submit($Session, $Connection->id, $Request);
+      $stream = $this->submit($Session, $Connection, $Request);
       if ($stream !== 0) {
          $this->flush($Session, $Connection);
 
@@ -1824,18 +2260,26 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $done = $Session->done;
          $Session->done = [];
 
-         foreach ($done as $stream => $record) {
-            $Request = $this->pendingStreams[$socketId][$stream] ?? null;
-            if ($Request === null) {
-               continue;
-            }
+         // ! Held: a request that goes out again is in no pending map until it is placed. The end
+         //   of this read halts
+         try {
+            $this->placing++;
+            foreach ($done as $stream => $record) {
+               $Request = $this->pendingStreams[$socketId][$stream] ?? null;
+               if ($Request === null) {
+                  continue;
+               }
 
-            unset($this->pendingStreams[$socketId][$stream]);
-            if (($this->pendingStreams[$socketId] ?? []) === []) {
-               unset($this->pendingStreams[$socketId]);
-            }
+               unset($this->pendingStreams[$socketId][$stream]);
+               if (($this->pendingStreams[$socketId] ?? []) === []) {
+                  unset($this->pendingStreams[$socketId]);
+               }
 
-            $this->conclude($Request, $record, $Session, $Connection, $socketId);
+               $this->conclude($Request, $record, $Session, $Connection);
+            }
+         }
+         finally {
+            $this->placing--;
          }
       }
 
@@ -1853,6 +2297,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          // @ close() fires the disconnect hook: it fails the remaining
          //   pendingStreams, drops from the pool, promotes and halts
          $Connection->close();
+         // ? Closed already, while the answers above held the loop
+         $this->halt();
 
          return;
       }
@@ -1872,7 +2318,6 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * @param array{stream:int,code:int,headerRaw:string,body:string,error:null|Errors,retryable:bool,status:null|string} $record
     * @param Session $Session The h2 connection engine.
     * @param Connection $Connection The transport connection.
-    * @param int $socketId The connection socket ID.
     *
     * @return void
     */
@@ -1880,8 +2325,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       Request $Request,
       array $record,
       Session $Session,
-      Connection $Connection,
-      int $socketId
+      Connection $Connection
    ): void
    {
       $Response = $Request->Response;
@@ -1938,7 +2382,14 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       $Response->Body->waiting = false;
 
       // # Redirect — the same decision point as the HTTP/1.1 path
-      $target = $this->redirect($Request, closing: false);
+      $target = $this->redirect($Request, $Connection, closing: false);
+      // ? The redirect policy configured another origin, or aborted, with this request in no
+      //   pending map: it ends here, as the others did there
+      if ($Connection->origin !== $this->origin) {
+         $this->fail($Request);
+
+         return;
+      }
       if (is_string($target)) {
          // ? Refused, past the hop cap or a downgrade: the request fails loudly
          $Response->code = 0;
@@ -1951,7 +2402,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             $Response->reset();
             $Request->connectionState = 'waiting';
 
-            if ($this->submit($Session, $socketId, $Request) !== 0) {
+            if ($this->submit($Session, $Connection, $Request) !== 0) {
                return;
             }
          }
@@ -1988,8 +2439,6 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
       // @@ Dial the configured minimum sequentially (blocking TCP+TLS)
       while ($this->Pool->created < $this->Pool->min) {
-         $this->nextRequest = null; // idle attach
-
          $before = $this->Pool->created;
          if ($this->connect() === false || $this->Pool->created === $before) {
             $this->Pool->penalize();
@@ -2104,7 +2553,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       $starved = $this->Queue !== []
          && $this->pendingRequests === []
          && $this->pendingStreams === []
-         && $this->retrying === 0
+         && $this->Retries === []
          && $this->dialing === 0;
 
       // ? Only a change arms: a server that keeps sending frames must not renew the windows
@@ -2142,14 +2591,19 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * pending. The request is in no pending map until it is placed, so it is held here.
     *
     * @param Request $Request The request, already reset for the new attempt.
+    * @param null|Connection $Lost The HTTP/1.1 connection it is still registered on, if any: it
+    *    leaves it only once it is held here.
     *
     * @return bool False when no connection could be dialed — the caller fails it.
     */
-   private function replay (Request $Request): bool
+   private function replay (Request $Request, null|Connection $Lost = null): bool
    {
-      $this->placing++;
-
       try {
+         $this->placing++;
+         if ($Lost !== null) {
+            unset($this->pendingRequests[$Lost->id]);
+         }
+
          $Connection = $this->Pool->acquire();
          if ($Connection !== null && $this->dispatch($Request, $Connection)) {
             return true;
@@ -2165,6 +2619,10 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $this->watch($Request, queued: $this->starved === false);
          $this->limit();
          $this->wake();
+         // ? Emptied by a signal handler since it was found full: no release will promote it
+         if ($this->Pool->created < $this->Pool->max) {
+            $this->promote();
+         }
 
          // :
          return true;
@@ -2189,7 +2647,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $this->pendingRequests !== []
          || $this->pendingStreams !== []
          || $this->Queue !== []
-         || $this->retrying > 0
+         || $this->Retries !== []
          || $this->dialing > 0
       ) {
          return;
@@ -2246,12 +2704,16 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       unset($this->pendingRequests[$socketId]);
 
       // @ Event-driven: the failure IS the response callback
-      if ($this->eventDriven && $this->onResponse !== null) {
-         ($this->onResponse)($Request, $Response, $receivedNS);
+      if ($this->eventDriven) {
+         $this->deliver($Request, $receivedNS);
       }
 
       // @ close() fires the disconnect hook: pool drop + promote + halt
       $Connection->close();
+      // ? The callback closed it: that hook ran while the callback held the loop
+      if ($this->eventDriven) {
+         $this->halt();
+      }
    }
    /**
     * Move the bytes of a body still being collected into the Response body — the
@@ -2348,16 +2810,15 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       // @ Retry campaigns — cancel each armed backoff and settle its request
       foreach ($Retrying as $campaign) {
          $this->Event->cancel($campaign['timer']);
-         $this->retrying--;
          $this->fail($campaign['Request']);
-      }
-      if ($this->retrying < 0) {
-         $this->retrying = 0;
       }
 
       // @ h1 in flight — fail, then close (the hook finds nothing to replay)
       foreach ($Pending as $socketID => $Request) {
-         $this->fail($Request);
+         // ? Event-driven, and answered already: its Response stays as delivered
+         if ($this->eventDriven === false || $Request->connectionState !== 'idle') {
+            $this->fail($Request);
+         }
          $Connection = $this->Connections->Connections[$socketID] ?? null;
          $Connection?->close();
       }
@@ -2389,12 +2850,10 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * of a redirected request must re-dispatch against the leg's origin.
     *
     * @param Request $Request The redirected request.
-    * @param array<string,mixed>|null $configured The caller's TLS options, carried
-    *                                             across every hop.
     *
     * @return void
     */
-   private function follow (Request $Request, null|array $configured): void
+   private function follow (Request $Request): void
    {
       // ? Nothing to follow — every sync request passes through here
       /** @phpstan-ignore identical.alwaysFalse, booleanAnd.alwaysFalse */
@@ -2418,26 +2877,53 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             $Request->interims = 0;
             $Request->reused = false;
 
-            // ! The same origin keeps the leg's TLS context. Another one gets the
-            //   caller's options minus those scoped to the origin they were
-            //   configured for (client identity, loosened verification, SNI):
-            //   a CA bundle or a pinned fingerprint still apply there
-            $secure = null;
-            if ($resolved['same']) {
-               $secure = $this->secure;
-            }
-            else if ($resolved['secure']) {
-               $secure = $configured ?? [];
-               foreach (self::ORIGIN_OPTIONS as $option) {
-                  unset($secure[$option]);
+            // @ Reconfigure for the new target (retires the previous origin's pool), and take
+            //   the request there
+            $this->turn(function () use ($Request, $resolved): array {
+               // ? Another origin was configured since the hop was decided
+               if ($Request->origin !== $this->origin) {
+                  return [];
                }
-               $secure['peer_name'] = $resolved['name'];
-            }
 
-            // @ Reconfigure for the new target (retires the previous origin's pool)
-            $this->configure(
-               new Configs(host: $resolved['host'], port: $resolved['port'], secure: $secure)
-            );
+               // ! The origin of the application, kept when the first hop leaves it
+               $Home = $this->Home ?? new Configs(
+                  host: $this->host ?? '127.0.0.1', port: $this->port ?? 80, workers: $this->workers, secure: $this->secure
+               );
+
+               // ! The same origin keeps the leg's TLS context. Another one gets the
+               //   caller's options minus those scoped to the origin they were
+               //   configured for (client identity, loosened verification, SNI):
+               //   a CA bundle or a pinned fingerprint still apply there
+               $secure = null;
+               if ($resolved['same']) {
+                  $secure = $this->secure;
+               }
+               else if ($resolved['secure']) {
+                  $secure = $Home->secure ?? [];
+                  foreach (self::ORIGIN_OPTIONS as $option) {
+                     unset($secure[$option]);
+                  }
+                  $secure['peer_name'] = $resolved['name'];
+               }
+
+               $Retired = $this->aim(new Configs(
+                  host: $resolved['host'], port: $resolved['port'], workers: $this->workers, secure: $secure
+               ));
+               $Request->origin = $this->origin;
+
+               // ? The client never left, or the chain came back
+               $home = $this->host === $Home->host && $this->port === $Home->port && $this->secure === $Home->secure;
+               $this->Home = $home ? null : $Home;
+
+               return $Retired;
+            });
+
+            // ? Another origin was configured, or the client abandoned its work: the request ends here
+            if ($Request->origin !== $this->origin) {
+               $this->fail($Request);
+
+               return;
+            }
 
             $this->wire();
 
@@ -2556,6 +3042,11 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          return false;
       }
 
+      // ? Another origin was configured meanwhile: the request does not go there
+      if ($Request->origin !== $this->origin) {
+         return false;
+      }
+
       // ? Deterministic failures never become transient by retrying
       if (
          $Request->Response->status === 'Response Too Large'
@@ -2599,9 +3090,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       $Request->interims = 0;
       $Request->reused = false;
 
-      // @ Schedule the re-dispatch on the event loop
-      $this->retrying++;
-      $timerID = $this->Event->defer(microtime(true) + $delay, function () use ($Request): void {
+      $Dispatch = function () use ($Request): void {
          // ? A torn-down campaign (scrap cancelled it, or the reactor fired
          //   this timer past an ineffective same-tick cancel) must never
          //   re-dispatch: its Response was already handed back
@@ -2610,40 +3099,49 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             $this->halt();
             return;
          }
-         unset($this->Retries[$id]);
-         $this->retrying--;
 
-         // ? Defense in depth: a request completed by any other path while
-         //   its backoff was armed must never be re-dispatched
-         //   (the flag mutates between scheduling and firing)
-         /** @phpstan-ignore if.alwaysFalse */
-         if ($Request->completed) {
+         // ! Held before it leaves the campaigns: a signal handler that closes the idle
+         //   connections before replay() holds it would stop the loop
+         try {
+            $this->placing++;
+            unset($this->Retries[$id]);
+
+            // ? Defense in depth: a request completed by any other path while
+            //   its backoff was armed must never be re-dispatched
+            //   (the flag mutates between scheduling and firing)
+            /** @phpstan-ignore booleanNot.alwaysTrue, booleanAnd.leftAlwaysTrue */
+            if (!$Request->completed && $this->replay($Request) === false) {
+               // ? Dial failed — the request stays failed
+               $Request->completed = true;
+               $this->unwatch($Request);
+               if ($Request->Response->code === 0 && $Request->Response->status === '') {
+                  $Request->Response->status = 'Connection Failed';
+               }
+            }
+         }
+         finally {
+            $this->placing--;
             $this->halt();
-            return;
          }
+      };
 
-         if ($this->replay($Request)) {
-            return;
-         }
-
-         // ? Dial failed — the request stays failed
-         $Request->completed = true;
-         $this->unwatch($Request);
-         if ($Request->Response->code === 0 && $Request->Response->status === '') {
-            $Request->Response->status = 'Connection Failed';
-         }
-         $this->halt();
-      });
-      $this->Retries[spl_object_id($Request)] = ['Request' => $Request, 'timer' => $timerID];
+      // @ Schedule the re-dispatch on the event loop
+      // ! Held until it is in the campaigns: a signal handler that closes the last connection
+      //   before would stop the loop, and take its timer
+      try {
+         $this->placing++;
+         $timerID = $this->Event->defer(microtime(true) + $delay, $Dispatch);
+         $this->Retries[spl_object_id($Request)] = ['Request' => $Request, 'timer' => $timerID];
+      }
+      finally {
+         $this->placing--;
+      }
 
       return true;
    }
 
    /**
-    * Dial a new connection with the request claimed as the connect handoff.
-    *
-    * The claim is the single `$nextRequest` slot the connect callback consumes;
-    * a failed dial releases it so no later dial can ship a stale request.
+    * Dial a new connection for a request (sync/batch modes).
     *
     * @param Request $Request The request the new connection must carry.
     *
@@ -2663,23 +3161,13 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          return true;
       }
 
-      // ! Claim — exactly one dial is ever in flight per client
-      $this->nextRequest = $Request;
-
-      $connected = false;
-      try {
-         $connected = $this->connect() !== false;
-      }
-      finally {
-         // ? A failed dial releases the claim; a successful one was already
-         //   consumed by the connect callback
-         if ($connected === false && $this->nextRequest === $Request) {
-            $this->nextRequest = null;
-         }
+      // ? The client left its origin, or abandoned it, while it was held (see `dispatch()`)
+      if ($Request->origin !== $this->origin) {
+         return false;
       }
 
       // :
-      return $connected;
+      return $this->launch($Request) !== false;
    }
    /**
     * Run the event loop until all pending requests complete.
@@ -2705,7 +3193,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             $this->pendingRequests === []
             && $this->pendingStreams === []
             && $this->Queue === []
-            && $this->retrying === 0
+            && $this->Retries === []
             && $this->dialing === 0
          ) {
             return;
@@ -2721,6 +3209,19 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
          // @ Re-arm the persistent reactor (a previous drain may have stopped it)
          $this->Event->loop = true; // @phpstan-ignore-line (property on the Select impl)
+         // ? A signal handler ended everything since the check above, with the loop still off:
+         //   nothing would stop it. From here on, what ends the last request does
+         if (
+            $this->pendingRequests === []
+            && $this->pendingStreams === []
+            && $this->Queue === []
+            && $this->Retries === []
+            && $this->dialing === 0
+         ) {
+            $this->Event->loop = false; // @phpstan-ignore-line (property on the Select impl)
+
+            return;
+         }
          $this->Event->loop();
       }
       finally {
@@ -2750,16 +3251,23 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          // ! Read on every pass: a close() below runs the disconnect hook, which moves requests
          $Connection = $this->Connections->Connections[$id] ?? null;
 
+         // ? Dialed for this request, lost to that hook, or its bytes are on their way
+         if ($Request->reused === false || $Connection === null || $Connection->output === '') {
+            continue;
+         }
+
+         try {
+            $peeked = @stream_socket_recvfrom($Connection->Socket, 1, STREAM_PEEK);
+         }
+         // ? Closed by a signal handler since it was read: its hook has moved the request
+         catch (TypeError) {
+            continue;
+         }
+
          // ? Nothing to read (`false`) is what a live connection answers. Anything else is its
          //   end, or bytes nobody asked for — unless a part of the request was sent: then it
          //   may be an early answer
-         if (
-            $Request->reused
-            && $Connection !== null
-            && $Connection->output !== ''
-            && @stream_socket_recvfrom($Connection->Socket, 1, STREAM_PEEK) !== false
-            && $this->compare($Request, $Connection)
-         ) {
+         if ($peeked !== false && $this->compare($Request, $Connection)) {
             // @ close() fires the disconnect hook, which sends the request again
             $Connection->close();
          }
@@ -2768,6 +3276,11 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    /**
     * Abandon every queued, in-flight and retrying request and close every
     * connection — pooled keep-alive ones included.
+    *
+    * A request whose connection is still opening is abandoned too: it is never
+    * sent, and its call returns when that dial ends, with its socket closed.
+    * An event-driven client keeps the request prepared, sent by its next
+    * `connect()` only.
     *
     * The client stays usable: the next `request()` dials afresh. The pool
     * floor (`pool['min']`) is not re-warmed — warm-up is per configuration,
@@ -2782,6 +3295,12 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     */
    public function abort (): void
    {
+      // ? On a redirect hop: the call that made it ends here, and the client goes home
+      $this->restore();
+
+      // ! A dial that waits belongs to nobody from here on: it closes its socket when it wakes
+      $this->origin++;
+
       $this->scrap();
 
       // @ Idle keep-alive connections hold reactor registrations too — sweep
@@ -2862,7 +3381,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       $pending = fn (): bool => $this->pendingRequests !== []
          || $this->pendingStreams !== []
          || $this->Queue !== []
-         || $this->retrying > 0
+         || $this->Retries !== []
          || $this->dialing > 0;
 
       try {
@@ -2877,7 +3396,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                $this->pendingRequests === []
                && $this->pendingStreams === []
                && $this->Queue === []
-               && $this->retrying === 0
+               && $this->Retries === []
                && $this->dialing === 0
             ) {
                break;
@@ -2892,7 +3411,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                $starving
                && $this->pendingRequests === []
                && $this->pendingStreams === []
-               && $this->retrying === 0
+               && $this->Retries === []
                && $this->dialing === 0
                && array_any($this->Queue, static fn (Request $Request): bool => $Request->timers === [])
             ) {
@@ -2984,11 +3503,23 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    /**
     * Send an HTTP request.
     *
-    * In event-driven mode (after `on()` was called): prepares the request
-    * and marks it as pending for auto-send by the event loop.
+    * In event-driven mode (after `on()` was called): prepares one request, in
+    * the place of the one prepared before. Every connection opened from then on
+    * by `connect()` sends it. When none did, the next answer does, once, right
+    * after its callback, which is where most requests are prepared: on the
+    * connection that answered, or on a new one when that one closes. The answer
+    * of a connection that stays open uses the prepared request up: a `connect()`
+    * with no `request()` before it opens an idle connection then. One that a
+    * `connect()` sent stays prepared after an answer that closes its connection
+    * or a failure (code 0), of this request or of another in flight, and the
+    * next `connect()` sends it again; one that an answer sent does not. A
+    * failure sends nothing by itself: to try a request again, prepare it again
+    * and call `connect()`.
     *
     * In synchronous mode (default): connects, sends the request,
-    * and waits for the response.
+    * and waits for the response. One made by a signal handler while the client follows a
+    * redirect of another call fails with code 0 `'Connection Failed'`, and nothing is sent:
+    * the client is at the target of the redirect then, not at the origin configured.
     *
     * @param string $method HTTP method.
     * @param string $URI Request URI.
@@ -3005,21 +3536,30 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       mixed $body = null
    ): self|Response
    {
+      // ! First: the request is for this origin, whatever a signal handler configures from here on
+      $origin = $this->origin;
+
       // @ Event-driven mode: reuse cached Request when method+URI match (avoid allocation)
+      $Cached = $this->cachedRequest;
       if ($this->eventDriven
-         && $this->cachedRequest !== null
-         && $this->cachedRequest->method === $method
-         && $this->cachedRequest->URI === $URI
+         && $Cached !== null
+         && $Cached->method === $method
+         && $Cached->URI === $URI
          && $headers === []
          && $body === null
       ) {
          // ? This branch bypasses Request::__invoke(), so validate before the
          //   cached template can select any private memo or transport.
-         if (Request::check($method, $URI, $this->cachedRequest->protocol) === false) {
+         if (Request::check($method, $URI, $Cached->protocol) === false) {
             throw new InvalidArgumentException('Invalid HTTP client request-line.');
          }
 
-         $this->nextRequest = $this->cachedRequest;
+         // ? Not for the origin configured meanwhile
+         if ($origin === $this->origin) {
+            $Cached->origin = $origin;
+            $this->nextRequest = $Cached;
+            $this->fresh = true;
+         }
          return $this;
       }
 
@@ -3027,14 +3567,28 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       $Request = new Request;
       $Request($method, $URI, $headers, $body);
       $Request->connectionState = 'waiting';
-
-      $this->nextRequest = $Request;
+      $Request->origin = $origin;
 
       // @ Event-driven mode: cache and return self
       if ($this->eventDriven) {
-         $this->cachedRequest = $Request;
+         // ? Not for the origin configured meanwhile
+         if ($origin === $this->origin) {
+            $this->nextRequest = $Request;
+            $this->fresh = true;
+            // ? With headers or a body, it is not what a later call without them asks for
+            $this->cachedRequest = $headers === [] && $body === null ? $Request : null;
+         }
          $this->wire();
          return $this;
+      }
+
+      // ? A redirect hop of another call holds the client at its target: not an origin of this
+      //   request, which ends like any other the client cannot send
+      if ($this->Home !== null) {
+         $this->Logger->log(warning: 'Request not sent: the client is following a redirect of another one.@\\;');
+         $this->fail($Request);
+
+         return $Request->Response;
       }
 
       // @ Sync/batch mode — the reactor is persistent (constructor-built)
@@ -3053,7 +3607,6 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             break;
          }
 
-         $this->nextRequest = null;
          if ($this->dispatch($Request, $Connection)) {
             $placed = true;
             break;
@@ -3079,11 +3632,14 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       }
       else if ($placed === false) {
          // @ Pool exhausted — queue until a connection frees (batch overflow)
-         $this->nextRequest = null;
          $this->Queue[] = $Request;
          // ! Queued requests are not dispatched yet: only the caller's absolute
          //   deadlines bound their wait for capacity, unless nothing is in flight
          $this->watch($Request, queued: $this->starved === false);
+         // ? Emptied by a signal handler since it was found full: no release will promote it
+         if ($this->Pool->created < $this->Pool->max) {
+            $this->promote();
+         }
          // ? Asked here too: with a request in flight, a batch does not pay for the call
          if ($this->starved || ($this->pendingRequests === [] && $this->pendingStreams === [])) {
             $this->limit();
@@ -3101,32 +3657,17 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          return $Request->Response;
       }
 
-      // ! The caller's origin. Every redirect hop re-targets this long-lived,
-      //   pool-owning client and nothing else puts it back, so the redirect
-      //   target would silently become its permanent destination (HCLI-7).
-      //   The restore happens AFTER the retry loops, never between them: the
-      //   Request carries the redirect target's URI from the moment it is
-      //   redirected, so a retry must re-dispatch against the leg's origin —
-      //   restoring earlier would send that URI, and a 307/308 body with it, to
-      //   the origin the caller configured. `$configured` doubles as the TLS
-      //   carry across hops: a redirect must not drop `verify_peer`, the CA
-      //   bundle, the client certificate or a pinned fingerprint.
-      $host = $this->host;
-      $port = $this->port;
-      $workers = $this->workers;
-      $configured = $this->secure;
-
       try {
          // @ Sync mode: drain and return completed Response
          $this->drain();
 
          // @ Follow cross-origin redirects (sync mode only)
-         $this->follow($Request, $configured);
+         $this->follow($Request);
 
          // @ Retry if failed (timeout or connection reset) — capped by maxRetries
          while ($Request->Response->code === 0 && $this->retry($Request)) {
             $this->drain();
-            $this->follow($Request, $configured);
+            $this->follow($Request);
          }
 
          // @ HTTP-level retry (opt-in via $retryOn, e.g. 429/503) — honors Retry-After
@@ -3136,22 +3677,21 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             && $this->retry($Request, HTTP: true)
          ) {
             $this->drain();
-            $this->follow($Request, $configured);
+            $this->follow($Request);
          }
       }
       finally {
-         // ? Only when a hop actually moved the client: a restore is a full
-         //   re-target, and it would retire the pool of a chain that ended home
-         if ($this->host !== $host || $this->port !== $port || $this->secure !== $configured) {
-            $this->configure(
-               new Configs(host: $host ?? '127.0.0.1', port: $port ?? 80, secure: $configured)
-            );
+         // ! Every redirect hop re-targets this long-lived, pool-owning client, so the redirect
+         //   target would silently become its permanent destination (HCLI-7). The restore comes
+         //   AFTER the retry loops, never between them: the Request carries the redirect target's
+         //   URI from the moment it is redirected, so a retry must re-dispatch against the leg's
+         //   origin — restoring earlier would send that URI, and a 307/308 body with it, to the
+         //   origin the caller configured.
+         // ? Only from where a hop of this call left the client: an origin configured meanwhile
+         //   stays
+         if ($Request->origin === $this->origin) {
+            $this->restore();
          }
-
-         // ! Last, not first: `Configs` defaults `workers` to 0 and `configure()`
-         //   applies it unconditionally, so it would overwrite the restore with
-         //   0 — every hop zeroed it on the way here
-         $this->workers = $workers;
       }
 
       return $Request->Response;

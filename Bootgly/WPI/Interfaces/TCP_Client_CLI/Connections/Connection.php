@@ -55,13 +55,17 @@ class Connection extends Packages
    // # Owner (the TCP/WS client that opened this connection — dispatch back-ref).
    public null|Client $Client = null;
    /** Reactor this connection registered in — deregistration must target it. */
-   private null|(Events&Loops&Scheduler) $Event = null;
+   public private(set) null|(Events&Loops&Scheduler) $Event = null;
+   /** What it was dialed for (`TCP_Client_CLI->launch()`), until the connect hook takes it. */
+   public null|object $Cargo = null;
    // # Remote
    public string $address;
    public int $port;
 
    // * Metadata
    public int $id;
+   /** The origin its client was configured for when it was dialed (`TCP_Client_CLI->origin`). */
+   public private(set) int $origin;
    public bool $encrypted;
    /** True only when the remote peer, rather than a local abort, ended the stream. */
    public bool $peerEOF;
@@ -83,17 +87,22 @@ class Connection extends Packages
    /**
     * @param resource $Socket
    * @param bool $secure Whether secure SSL/TLS handshake is required
+   * @param null|int $origin The origin it was dialed for; `null` = the one its client is configured for now
+   * @param null|object $Cargo What it was dialed for
     */
    public function __construct (
       &$Socket,
       bool $secure = false,
       null|Client $Client = null,
       null|float $deadline = null,
-      null|int $monotonicDeadline = null
+      null|int $monotonicDeadline = null,
+      null|int $origin = null,
+      null|object $Cargo = null
    )
    {
       $this->Socket = $Socket;
       $this->Client = $Client;
+      $this->Cargo = $Cargo;
       // ! Stamp the reactor at construction: the owner may adopt another one
       //   later, but THIS socket lives in the reactor it was registered with
       $this->Event = $Client?->Event;
@@ -108,6 +117,7 @@ class Connection extends Packages
 
       // * Metadata
       $this->id = (int) $Socket;
+      $this->origin = $origin ?? $Client->origin ?? 0;
       $this->encrypted = false;
       $this->peerEOF = false;
       // # Status
@@ -139,9 +149,23 @@ class Connection extends Packages
          return;
       }
 
+      // ? Abandoned, or another origin was configured, since it was dialed
+      if ($Client !== null && $Client->origin !== $this->origin) {
+         $this->close();
+         return;
+      }
+
       // @ Call On Connection connect
       if ($Client?->onClientConnect !== null) {
-         ($Client->onClientConnect)($Socket, $this);
+         try {
+            ($Client->onClientConnect)($Socket, $this);
+         }
+         catch (Throwable $Throwable) {
+            // ! Nobody gets this connection: what the hook left on it goes out no more
+            $this->close();
+
+            throw $Throwable;
+         }
       }
    }
 
@@ -169,17 +193,20 @@ class Connection extends Packages
 
       $this->status = self::STATUS_CLOSED;
 
-      if ($Client?->onClientDisconnect !== null) {
-         ($Client->onClientDisconnect)($this);
+      try {
+         if ($Client?->onClientDisconnect !== null) {
+            ($Client->onClientDisconnect)($this);
+         }
       }
-
-      // @ Destroy itself
-      // ! Local handle: PHP rejects this array write when chained through the
-      //   client's protected(set) $Connections ("Cannot indirectly modify...",
-      //   verified on 8.4/8.5 against this class); a local read sidesteps it
-      if ($Client !== null) {
-         $Connections = $Client->Connections;
-         unset($Connections->Connections[$this->id]);
+      finally {
+         // @ Destroy itself, whatever the hook threw
+         // ! Local handle: PHP rejects this array write when chained through the
+         //   client's protected(set) $Connections ("Cannot indirectly modify...",
+         //   verified on 8.4/8.5 against this class); a local read sidesteps it
+         if ($Client !== null) {
+            $Connections = $Client->Connections;
+            unset($Connections->Connections[$this->id]);
+         }
       }
 
       return true;

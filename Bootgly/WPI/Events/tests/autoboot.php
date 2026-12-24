@@ -5,7 +5,7 @@ namespace Bootgly\WPI\Events;
 use Bootgly\ACI\Tests\Suite;
 
 // The `Poll` event loop (PHP 8.6's `Io\Poll`) against the contract `Select` keeps.
-// Where PHP has no `Io\Poll` (PHP < 8.6) only 1.1 and 1.21's token pins run;
+// Where PHP has no `Io\Poll` (PHP < 8.6) only 1.1, 1.21's token pins and 1.28 run;
 // every other case is skipped, and `BOOTGLY_REQUIRE_IO_POLL=1` runs them anyway,
 // so a missing `Io\Poll` fails.
 return new Suite(
@@ -47,5 +47,7 @@ return new Suite(
       '1.25-poll_edge_writes',
       '1.26-poll_scan_guard',
       '1.27-poll_edge_db_drivers',
+      // # 1.5.9: what a loop watches a socket for (`Interests`), on both loops
+      '1.28-loop_interests',
    ]
 );

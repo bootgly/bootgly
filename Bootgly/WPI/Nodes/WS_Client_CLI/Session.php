@@ -248,9 +248,22 @@ class Session
 
    /**
     * Send a close frame and tear the connection down.
+    *
+    * On a session that dropped, there is nothing left to close: its reconnection, if any, is given
+    * up, and `WS_Client_CLI->connect()` returns, at the end of the dial when the client is dialing.
+    *
+    * @return bool Whether a close was initiated here, or is still draining.
     */
    public function close (int $code = 1000, string $reason = ''): bool
    {
+      // ? Dropped already
+      if ($this->disconnected && $this->closing === false) {
+         $this->closing = true;
+         $this->Client->cancel($this);
+
+         return false;
+      }
+
       // ? Idempotent while a close is draining; never enqueue a second close
       //   frame. Once disconnected there is no close left to initiate.
       if ($this->closing) {

@@ -269,14 +269,13 @@ return new Test(
          $owed = Closure::bind(fn (): bool => $this->pendingBuffer !== '', $Connection, Packages::class)();
          $Deliver($Client, $Socket, $Seal($state, "\x02\x50", 21));
          $Connection->reading($Socket);
-         $writes = 0;
+         // # Before PHP 8.6 no single write tells it: it takes `TLS::ATTEMPTS` of them in a row
          $deadline = microtime(true) + 2.0;
-         while ($Connection->status <= Connections::STATUS_ESTABLISHED && $writes < 50 && microtime(true) < $deadline) {
+         while ($Connection->status <= Connections::STATUS_ESTABLISHED && microtime(true) < $deadline) {
             while ((string) fread($Client, 1_048_576) !== '') {
                usleep(100);
             }
             $Connection->writing($Socket);
-            $writes++;
             usleep(1_000);
          }
          $Alerted = [$owed, $Connection->status > Connections::STATUS_ESTABLISHED];

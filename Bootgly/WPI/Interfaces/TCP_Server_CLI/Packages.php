@@ -28,7 +28,6 @@ use function fopen;
 use function fread;
 use function fseek;
 use function fstat;
-use function function_exists;
 use function fwrite;
 use function get_resource_type;
 use function hrtime;
@@ -49,8 +48,6 @@ use function set_error_handler;
 use function spl_object_id;
 use function sprintf;
 use function stream_get_meta_data;
-use function stream_select;
-use function stream_socket_get_crypto_status;
 use function stream_socket_get_name;
 use function stream_socket_recvfrom;
 use function stream_socket_shutdown;
@@ -70,6 +67,7 @@ use Bootgly\ACI\Events\Scheduler;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\API\Workables\Server as SAPI;
 use Bootgly\WPI;
+use Bootgly\WPI\Connections\TLS;
 use Bootgly\WPI\Endpoints\Servers\Decoder;
 use Bootgly\WPI\Endpoints\Servers\Decoder\States;
 use Bootgly\WPI\Endpoints\Servers\Disconnecting;
@@ -77,7 +75,7 @@ use Bootgly\WPI\Endpoints\Servers\Feeding;
 use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Endpoints\Servers\Packages as Server_Packages;
 use Bootgly\WPI\Endpoints\Servers\Resuming;
-use Bootgly\WPI\Events\Poll;
+use Bootgly\WPI\Events\Interests;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI as Server;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
@@ -110,10 +108,10 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    private const int RECORD = 16_384;
    /**
     * Wakeups of the worker that take one record without a look at the kernel
-    * queue, after a look that found none to take: a level-triggered loop gains
-    * nothing from the look alone. With the look they make 7: a period of 8 falls
-    * in step with a client that keeps 4 or 8 requests open, and may always look
-    * behind the last of them.
+    * queue, after a look that found none to take: the look alone costs more than
+    * it brings, even the re-arm of an edge-triggered loop that an empty queue
+    * spares. With the look they make 7: a period of 8 falls in step with a client
+    * that keeps 4 or 8 requests open, and may always look behind the last of them.
     */
    private const int PULL_LULL = 6;
    /**
@@ -176,6 +174,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    // ! Same-class mirror of `Connections::STATUS_ESTABLISHED` (avoids cross-class
    //   constant fetches on the transport read/relay/write hot paths).
    private const int STATUS_ESTABLISHED = 2;
+   // # Beside the awaited direction of a parked connection: it took reads before
+   private const int WATCHED = 4;
 
    // * Data
    // @ Per-connection decoder instance (stateful): enroll connections whose
@@ -454,6 +454,14 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    private static int $readingDepth = 0;
    //   Wakeups of this worker left before `pull()` looks at a queue again
    private static int $lull = 0;
+   /**
+    * Connections whose TLS session waits for the opposite of what was tried, and
+    * which the loop watches for that instead (`park()`): `TLS::WRITE` after a
+    * read, `TLS::READ` after a write; plus `WATCHED` when it took reads before.
+    *
+    * @var null|WeakMap<self, int>
+    */
+   private static null|WeakMap $Parked = null;
    private static null|self $OffsetOwner = null;
    private static null|Decoder $OffsetTarget = null;
    /** @var null|WeakMap<self, Decoder> */
@@ -883,8 +891,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    /**
     * Whether `Connections::accept()` proved PHP's stream read buffer is `0` on
     * this socket. Only unbuffered accepted connections may claim `$drained =
-    * true`: plain TCP on a short read, TLS on an empty queue (`pull()`). Adopted
-    * or direct test connections stay `false` and re-arm. Stamped by
+    * true`: plain TCP on a short read, TLS when `pull()` finds the queue empty.
+    * Adopted or direct test connections stay `false` and re-arm. Stamped by
     * `Connections::admit()` through a closure bound to `Connection`'s scope.
     */
    protected bool $unbuffered {
@@ -1159,6 +1167,15 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          return $negotiation !== false;
       }
 
+      // ? The peer sent something: a write waited for that
+      if (
+         self::$Parked !== null
+         && ((self::$Parked[$this] ?? 0) & TLS::READ) !== 0
+         && $this->unpark($Connection, $Socket) === false
+      ) {
+         return false;
+      }
+
       // ? Stale gather: a read a caller unwound with a Throwable left its
       //   responses held — they leave before anything else. (The reactor
       //   never does: a Throwable out of a read ends the worker.)
@@ -1193,6 +1210,14 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          catch (Throwable) {
             $buffer = false;
          }
+         if (
+            $buffer === ''
+            && $Connection->encrypted
+            && TLS::probe($Socket, $buffer, self::READ)
+            && $this->park($Connection, $Socket, TLS::WRITE) === false
+         ) {
+            return false;
+         }
 
          if ($buffer !== false) {
             $input = $buffer;
@@ -1212,14 +1237,14 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                      $this->expired = false;
                      unset(self::$Torn[$this]);
                   }
-                  // ? One read, one record: the others may be here already. A
-                  //   multiplexed protocol takes them now, and an edge-triggered
-                  //   loop is spared a re-arm when there are none. Behind a full
-                  //   record there is nearly always another (an upload)
+                  // ? One read, one record: the others may be here already, and
+                  //   a multiplexed protocol takes them now. Any other takes one
+                  //   per wakeup, so it does not pay for the look: it costs more
+                  //   than the re-arm that an empty queue spares
                   if (
-                     $received < self::RECORD
+                     $received < self::PULL_BYTES
                      && ($this->flags & 256) !== 0
-                     && ($this->Decoder instanceof Resuming || Server::$Event instanceof Poll)
+                     && $this->Decoder instanceof Resuming
                   ) {
                      $received += $this->pull($Connection, $Socket, $input);
                   }
@@ -1293,7 +1318,19 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       //   $input conjunct keeps a partial sized read decodable below. A live
       //   socket with a held carry decodes it (a parked deferral released
       //   the requests pipelined behind it).
-      if ($buffer === '' && $input === '') {
+      //   A parked one lives, and `feof()` could take its next record out of
+      //   the kernel queue, where no event reports it.
+      if (
+         $buffer === ''
+         && $input === ''
+         && self::$Parked !== null
+         && isSet(self::$Parked[$this])
+      ) {
+         if ($this->carry === '') {
+            return false;
+         }
+      }
+      else if ($buffer === '' && $input === '') {
          // ? A half-closed peer still reads: owed output drains, then the
          //   connection closes — never cut short by the peer's FIN. On non-
          //   `Disconnecting` decoders (plain HTTP/1.x, `Decoder_Streaming` SSE,
@@ -1605,8 +1642,10 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       return $this->settle($input, $inputLength, $Decoder, $state);
    }
    /**
-    * Look at the kernel queue behind the TLS record just read, and take the
-    * records of a multiplexed protocol (`Resuming`: HTTP/2) that wait there.
+    * Look at the kernel queue behind the TLS record just read from a peer of a
+    * multiplexed protocol (`Resuming`: HTTP/2), and take the records that wait
+    * there. Every other protocol keeps one record per wakeup, with no look:
+    * their limits count what one read brings.
     *
     * OpenSSL hands over one record per read, and a peer that gets one answer
     * at a time sends its next requests one record each: read one per wakeup,
@@ -1619,8 +1658,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     * - only whole records that can carry data are taken. One that has not
     *   ended, an alert and a key update stay in the queue, and the next wakeup
     *   finds them first, as it would without this;
-    * - every other protocol keeps one record per wakeup: their limits count
-    *   what one read brings.
+    * - a look that takes none is followed by `PULL_LULL` wakeups without one.
     *
     * @param Connection $Connection
     * @param resource $Socket
@@ -1630,37 +1668,25 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    private function pull (Connection $Connection, &$Socket, string &$input): int
    {
-      // ! What the read may still take
-      $room = $this->Decoder instanceof Resuming
-         ? self::PULL_BYTES - strlen($input)
-         : 0;
-      $edge = Server::$Event instanceof Poll && Server::$Event->edge;
-      // ?
-      if ($edge === false) {
-         if ($room <= 0) {
-            return 0;
-         }
-         if (self::$lull > 0) {
-            self::$lull--;
+      // ? A look that found nothing just before
+      if (self::$lull > 0) {
+         self::$lull--;
 
-            return 0;
-         }
+         return 0;
       }
 
       // @ `false`: nothing waits (`EAGAIN`). `''`: the FIN does.
-      $queue = @stream_socket_recvfrom($Socket, $room > 0 ? self::PULL_PEEK : 1, STREAM_PEEK);
+      $queue = @stream_socket_recvfrom($Socket, self::PULL_PEEK, STREAM_PEEK);
       if ($queue === false) {
          $this->drained = true;
          self::$lull = self::PULL_LULL;
 
          return 0;
       }
-      if ($room <= 0) {
-         return 0;
-      }
 
       // @@ Record by record: type (23 = application data), version, length
       $length = strlen($queue);
+      $room = self::PULL_BYTES - strlen($input);
       $offset = 0;
       $pulled = 0;
       $records = 0;
@@ -2576,6 +2602,21 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $Connection = (self::$rebound === false && $this instanceof Connection)
          ? $this
          : ((self::$Peers !== null ? (self::$Peers[$this] ?? null) : null) ?? ($this instanceof Connection ? $this : $this->Connection));
+      // ? The socket takes bytes again and a read waited for that, or a write
+      //   that waited for the peer is tried again
+      if (
+         self::$Parked !== null
+         && ($parked = self::$Parked[$this] ?? 0) !== 0
+         && ($buffer === '' || ($parked & TLS::READ) !== 0)
+      ) {
+         if ($this->unpark($Connection, $Socket) === false) {
+            return false;
+         }
+         // ?: Only the read waited
+         if ($buffer === '' && $this->idle) {
+            return true;
+         }
+      }
       if ($Connection->handshaking) {
          // ! EVENT_WRITE is level-triggered when read is not registered (and
          //   re-armed on harvest when read is also registered on edge epoll).
@@ -3227,7 +3268,10 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     * which PHP reports as a zero-byte write. A failed TLS write is told from
     * a full socket by the warning its retry raises, caught by a handler of
     * its own whatever the application's handler returns, by a peer already
-    * gone, or by the state of the session (`diagnose()`).
+    * gone, or by the state of the session (`TLS->diagnose()`).
+    *
+    * A session that waits for its peer keeps the suffix, its deadline and
+    * `writeRegistered`, and is watched for reads meanwhile (`park()`).
     *
     * @param resource $Socket
     */
@@ -3249,6 +3293,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          return true;
       }
 
+      $waited = TLS::WRITE;
       try {
          $sent = @fwrite($Socket, $buffer, $length); // @phpstan-ignore-line
       }
@@ -3283,25 +3328,18 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          //   writable until the write deadline. Fail as plain TCP does. The
          //   failure warns, except on OpenSSL 3.0: after a reset, where only
          //   the lost peer tells it from a full socket, and after a fatal
-         //   alert (`diagnose()`).
+         //   alert (`TLS->diagnose()`).
          if (
             $sent === 0
             && ($failed || @stream_socket_get_name($Socket, true) === false)
          ) {
             $sent = false;
          }
-         else if ($sent === 0 && self::diagnose($Socket)) {
-            // @ A session that lives (its peer only ended its half, and the
-            //   socket has just got room) takes bytes now, or fills the socket.
-            //   Before PHP 8.6, one whose send buffer the system keeps below
-            //   two records may do neither, and is cut
-            try {
-               $sent = @fwrite($Socket, $buffer, $length); // @phpstan-ignore-line
-            }
-            catch (Throwable) {
-               $sent = false;
-            }
-            if ($sent === 0 && self::diagnose($Socket)) {
+         else if ($sent === 0) {
+            $Transfer = $this->Transfer ??= new Transfer;
+            $waited = ($Transfer->TLS ??= new TLS)->diagnose($Socket);
+            // ? Ended: no write will move anything
+            if ($waited === TLS::NONE) {
                $sent = false;
             }
          }
@@ -3313,6 +3351,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
       $written = $sent;
       if ($sent > 0) {
+         $this->Transfer?->TLS?->clear();
          $this->writtenTotal += $sent;
          if (($this->flags & 4) === 0 && $this->writtenTotal >= self::LARGE_WRITE_THRESHOLD) {
             $this->flags |= 4;
@@ -3326,6 +3365,14 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             $this->flags |= 128;
 
             return false;
+         }
+         if ($waited === TLS::READ) {
+            $Connection = (self::$rebound === false && $this instanceof Connection)
+               ? $this
+               : ((self::$Peers !== null ? (self::$Peers[$this] ?? null) : null) ?? ($this instanceof Connection ? $this : $this->Connection));
+            if ($this->park($Connection, $Socket, TLS::READ) === false) {
+               return false;
+            }
          }
          // @ Advance stall progress only for subsequent deferred drains,
          //   requiring `WRITE_PROGRESS_QUANTUM` bytes before refreshing
@@ -3342,33 +3389,6 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
 
       return true;
-   }
-   /**
-    * Tell a TLS session that seems dead from a full socket, after a write that
-    * moved nothing and gave no warning.
-    *
-    * PHP 8.6 knows what the write waits for: nothing, when it failed. Before it,
-    * a dead session is one whose peer has ended on a socket with room.
-    *
-    * @param resource $Socket
-    */
-   private static function diagnose ($Socket): bool
-   {
-      // ?: 0 = `STREAM_CRYPTO_STATUS_NONE`
-      if (function_exists('stream_socket_get_crypto_status')) {
-         return stream_socket_get_crypto_status($Socket) === 0;
-      }
-      if (stream_get_meta_data($Socket)['eof'] === false) {
-         return false;
-      }
-
-      // @
-      $read = null;
-      $write = [$Socket];
-      $except = null;
-
-      // :
-      return @stream_select($read, $write, $except, 0) === 1;
    }
    /** Advance deferred write progress and refresh `$pendingSince` per quantum. */
    private function advance (int $bytes): void
@@ -4144,7 +4164,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $this->reconcile();
 
       if ($this->writeRegistered) {
-         if (isset(Server::$Event)) {
+         // ? A parked read still waits for the same event
+         if (isset(Server::$Event) && (self::$Parked === null || isSet(self::$Parked[$this]) === false)) {
             try {
                Server::$Event->del($Socket, Server::$Event::EVENT_WRITE);
             }
@@ -5086,7 +5107,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
    }
    /**
-    * Stop reading a connection that only drains owed output before it closes.
+    * Stop reading a connection that only drains owed output before it closes: at
+    * once, or as soon as a TLS session that waits for its peer goes on.
     *
     * @param resource $Socket
     */
@@ -5096,10 +5118,135 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          return;
       }
 
+      if (self::$Parked !== null && isSet(self::$Parked[$this])) {
+         self::$Parked[$this] &= ~self::WATCHED;
+         // ? The output waits for what the peer sends: nothing else would report it
+         if ((self::$Parked[$this] & TLS::READ) !== 0) {
+            return;
+         }
+      }
+
       try {
          Server::$Event->del($Socket, Server::$Event::EVENT_READ);
       }
       catch (Throwable) {}
+   }
+   /**
+    * Watch the socket for what the TLS session waits for, instead of what was
+    * tried and would be reported at once, on every pass, for as long as the peer
+    * likes: for room when a read has to write first (the bytes it leaves in the
+    * kernel queue report the socket), for bytes when a write has to read first
+    * (the socket has room).
+    *
+    * `$writeRegistered` stays as it is: a read owes no output for this, and an
+    * idle connection must still be told from one that owes some; a write that
+    * waits for the peer still owes it, up to the same deadline.
+    *
+    * @param resource $Socket
+    * @param int $awaited `TLS::WRITE` after a read, `TLS::READ` after a write.
+    *
+    * @return bool `false` when the loop refused the socket, and the connection was
+    *         closed.
+    */
+   private function park (Connection $Connection, $Socket, int $awaited): bool
+   {
+      // ? No event loop to wait on
+      if (isSet(Server::$Event) === false) {
+         return true;
+      }
+
+      $Event = Server::$Event;
+      // ! What was watched before stays so while one wait follows another
+      $parked = self::$Parked !== null ? (self::$Parked[$this] ?? 0) : 0;
+      if ($parked !== 0) {
+         $watched = $parked & self::WATCHED;
+      }
+      else if ($Event instanceof Interests) {
+         $watched = $Event->find($Socket, $Event::EVENT_READ) ? self::WATCHED : 0;
+      }
+      else {
+         $watched = ($this->flags & 2) === 0 ? self::WATCHED : 0;
+      }
+
+      try {
+         $registered = $Event->add(
+            $Socket,
+            $awaited === TLS::WRITE ? $Event::EVENT_WRITE : $Event::EVENT_READ,
+            $Connection
+         );
+      }
+      catch (Throwable) {
+         $registered = false;
+      }
+      if ($registered === false) {
+         $Connection->close();
+
+         return false;
+      }
+
+      self::$Parked ??= new WeakMap;
+      self::$Parked[$this] = $awaited | $watched;
+      try {
+         $Event->del($Socket, $awaited === TLS::WRITE ? $Event::EVENT_READ : $Event::EVENT_WRITE);
+      }
+      catch (Throwable) {}
+      // ?: The socket tells when it has room
+      if ($awaited === TLS::WRITE) {
+         return true;
+      }
+
+      $this->Transfer?->TLS?->defer($Event, function () use ($Connection, $Socket): void {
+         if (
+            $Connection->status <= self::STATUS_ESTABLISHED
+            && self::$Parked !== null
+            && ((self::$Parked[$this] ?? 0) & TLS::READ) !== 0
+         ) {
+            $this->unpark($Connection, $Socket);
+         }
+      });
+
+      return true;
+   }
+   /**
+    * Watch the socket of a parked connection again for what was watched before:
+    * for reads if it took them then, and for room while output is owed.
+    *
+    * @param resource $Socket
+    *
+    * @return bool `false` when the loop refused the socket, and the connection was
+    *         closed.
+    */
+   private function unpark (Connection $Connection, $Socket): bool
+   {
+      $watched = ((self::$Parked[$this] ?? 0) & self::WATCHED) !== 0;
+      unset(self::$Parked[$this]);
+
+      $Event = Server::$Event;
+      $this->Transfer?->TLS?->cancel($Event);
+      $registered = true;
+      try {
+         if ($watched) {
+            $registered = $Event->add($Socket, $Event::EVENT_READ, $Connection);
+         }
+         else {
+            $Event->del($Socket, $Event::EVENT_READ);
+         }
+         if ($this->writeRegistered === false) {
+            $Event->del($Socket, $Event::EVENT_WRITE);
+         }
+         else if ($registered) {
+            $registered = $Event->add($Socket, $Event::EVENT_WRITE, $this);
+         }
+      }
+      catch (Throwable) {
+         $registered = false;
+      }
+      if ($registered === false) {
+         $Connection->close();
+      }
+
+      // :
+      return $registered;
    }
    /**
     * Discard what the peer of a lingering connection still sends, closing at
@@ -5120,6 +5267,17 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
       catch (Throwable) {
          $buffer = false;
+      }
+      // ? Not lingering yet: TLS is still on, and may have to write first
+      if (
+         $buffer === ''
+         && $this->lingering === 0
+         && $Connection->encrypted
+         && TLS::probe($Socket, $buffer, self::READ)
+      ) {
+         $this->park($Connection, $Socket, TLS::WRITE);
+
+         return true;
       }
       if (
          $buffer !== false

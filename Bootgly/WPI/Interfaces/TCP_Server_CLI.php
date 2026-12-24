@@ -15,6 +15,7 @@ use const AF_UNIX;
 use const BOOTGLY_ENVIRONMENT;
 use const LOCK_EX;
 use const LOCK_NB;
+use const LOCK_UN;
 use const MSG_CTRUNC;
 use const MSG_TRUNC;
 use const P_PID;
@@ -47,6 +48,7 @@ use const SO_RCVTIMEO;
 use const SO_SNDTIMEO;
 use const SO_TYPE;
 use const SOCK_STREAM;
+use const SOCKET_EADDRINUSE;
 use const SOCKET_EINTR;
 use const SOL_SOCKET;
 use const SOL_TCP;
@@ -68,14 +70,17 @@ use const WNOHANG;
 use const WNOWAIT;
 use function array_chunk;
 use function array_diff;
+use function array_diff_key;
 use function array_filter;
 use function array_is_list;
 use function array_key_exists;
 use function array_key_first;
+use function array_key_last;
 use function array_keys;
 use function array_map;
 use function array_merge;
 use function array_pad;
+use function array_search;
 use function array_slice;
 use function array_values;
 use function basename;
@@ -145,6 +150,7 @@ use function pcntl_wifexited;
 use function pcntl_wifsignaled;
 use function pcntl_wtermsig;
 use function posix_get_last_error;
+use function posix_getgid;
 use function posix_getgrnam;
 use function posix_getpid;
 use function posix_getppid;
@@ -155,6 +161,7 @@ use function posix_kill;
 use function posix_setgid;
 use function posix_setsid;
 use function posix_setuid;
+use function posix_strerror;
 use function preg_match;
 use function putenv;
 use function random_bytes;
@@ -244,6 +251,7 @@ use Bootgly\ACI\Observability\Probes\Transport;
 use Bootgly\ACI\Process;
 use Bootgly\ACI\Process\Events as Worker;
 use Bootgly\ACI\Process\Interpreter;
+use Bootgly\ACI\Process\State;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\API\Endpoints\Server\Status;
 use Bootgly\API\Environment;
@@ -599,7 +607,14 @@ class TCP_Server_CLI implements Servers
 
    protected Commands $Commands;
    protected Process $Process;
+   /** Whether this process, or the image it was reloaded from, dropped from root to its identity. */
    protected bool $demoted = false;
+   /**
+    * Listener index => the socket `claim()` bound for it on a reload, until `listen()` pools it.
+    *
+    * @var array<int,resource>
+    */
+   private array $Claimed = [];
 
    /** The first non-loopback IPv4 of the machine — null when none is resolvable */
    public null|string $network {
@@ -1237,6 +1252,11 @@ class TCP_Server_CLI implements Servers
          $this->Logger->log(error: '@\;Reload aborted: the inherited listener handoff was invalid.@\;');
          exit(1);
       }
+      // ! What the old image did not hand over is bound now, before any setup:
+      //   a listener that cannot be bound leaves the configuration here
+      if ($handoff === true && $this->listen(reloaded: true) === false) {
+         exit(1);
+      }
 
       // ? A memory ceiling no worker can honor is refused, as the Configs
       //   refuse every limit no worker could reach: one not above the memory
@@ -1275,7 +1295,7 @@ class TCP_Server_CLI implements Servers
 
       // ? On an ordinary launch there is no handoff, so retain the early bind
       //   probe across every configured listener and its permission diagnostic.
-      if ($this->Listeners === []) {
+      if ($handoff !== true) {
          $Probes = [];
          /** @var array<int,array<int,string>> $boundByPort */
          $boundByPort = [];
@@ -1377,7 +1397,7 @@ class TCP_Server_CLI implements Servers
       //   still has the launch privileges. Each worker inherits only its own
       //   accept queue; the demoted master retains the pool for crash recovery
       //   and a privilege-safe reload handoff.
-      if ($this->Listeners === [] && $this->listen() === false) {
+      if ($handoff !== true && $this->listen() === false) {
          exit(1);
       }
 
@@ -1552,7 +1572,7 @@ class TCP_Server_CLI implements Servers
                'port' => $spec['port'],
                'scheme' => rtrim($spec['scheme'], ':/')
             ],
-            $endpoints
+            array_values($endpoints)
          );
       }
 
@@ -2221,31 +2241,65 @@ class TCP_Server_CLI implements Servers
       return $this->Socket;
    }
 
-   /** Bind the master-owned SO_REUSEPORT pool across every configured listener and worker. */
-   private function listen (): bool
+   /**
+    * Bind the master-owned SO_REUSEPORT pool across every configured listener and worker.
+    *
+    * @param bool $reloaded Whether the pool holds the listeners the previous image handed over.
+    *    They are kept, and an additional listener that cannot be bound is left out with a critical
+    *    record: there is no previous image to fall back to. The primary one is always required. A
+    *    listener that binds, but not once per worker, goes on with one socket for all of them.
+    */
+   private function listen (bool $reloaded = false): bool
    {
-      $this->Listeners = [];
-      $this->pool = [];
+      if ($reloaded === false) {
+         $this->Listeners = [];
+         $this->pool = [];
+      }
       $endpoints = $this->resolve();
       $workers = max(1, $this->workers);
       /** @var array<int,array<int,string>> $boundByPort */
       $boundByPort = [];
+      foreach ($this->pool as $keys) {
+         $resolved = self::locate($this->Listeners[$keys[0] ?? -1] ?? null);
+         if ($resolved !== null) {
+            $boundByPort[$resolved['port']][] = $resolved['host'];
+         }
+      }
 
       foreach ($endpoints as $listenerIndex => $spec) {
-         $this->pool[$listenerIndex] = [];
+         // ? Handed over by the previous image: kept as it is, however many
+         //   workers there are now — they share its sockets
+         if (isSet($this->pool[$listenerIndex])) {
+            continue;
+         }
+
          $bindPort = $spec['port'];
+         /** @var array<int,resource> $Bound */
+         $Bound = [];
+         $failure = '';
 
          for ($worker = 0; $worker < $workers; $worker++) {
-            $Listener = $this->open(assign: false, listener: $listenerIndex, port: $bindPort);
+            // ! On a reload, `claim()` may hold the first one already
+            $Listener = $worker === 0 ? ($this->Claimed[$listenerIndex] ?? null) : null;
+            $Listener ??= $this->open(assign: false, listener: $listenerIndex, port: $bindPort);
+            // ? `open()` logged the cause
             if ($Listener === false) {
-               foreach ($this->Listeners as $Bound) {
-                  fclose($Bound);
+               // ?: Out of descriptors, most likely: one is enough, the others are given back
+               if ($reloaded && $worker > 0) {
+                  foreach (array_slice($Bound, 1) as $Spare) {
+                     fclose($Spare);
+                  }
+                  $Bound = [$Bound[0]];
+                  $address = self::format($spec['host'], $bindPort);
+                  $this->Logger->log(
+                     warning: "@\\;The {$workers} workers share one socket on {$address}: another one could not be opened.@\\;"
+                  );
+                  break;
                }
-               $this->Listeners = [];
-               $this->pool = [];
-
-               return false;
+               $failure = 'it could not be bound';
+               break;
             }
+            $Bound[] = $Listener;
             // ? Kernel-resolved endpoint collision check across distinct
             //   listener indices (catches hostname/IP aliases on SO_REUSEPORT)
             //   and ephemeral `port: 0` pinning across sibling workers.
@@ -2254,17 +2308,11 @@ class TCP_Server_CLI implements Servers
                if ($resolved !== null) {
                   foreach ($boundByPort[$resolved['port']] ?? [] as $existingHost) {
                      if (Configs::collide($existingHost, $resolved['host'])) {
-                        fclose($Listener);
-                        foreach ($this->Listeners as $Bound) {
-                           fclose($Bound);
-                        }
-                        $this->Listeners = [];
-                        $this->pool = [];
+                        $failure = 'another listener is bound to the same endpoint';
                         $this->Logger->log(
                            error: "@\\;Conflicting listeners resolved to the same bound endpoint ({$resolved['host']}:{$resolved['port']}).@.;"
                         );
-
-                        return false;
+                        break 2;
                      }
                   }
                   $boundByPort[$resolved['port']][] = $resolved['host'];
@@ -2273,13 +2321,331 @@ class TCP_Server_CLI implements Servers
                   }
                }
             }
+         }
+
+         if ($failure !== '') {
+            foreach ($Bound as $Listener) {
+               fclose($Listener);
+            }
+            // ? Serve without it: the others still answer
+            if ($reloaded && $listenerIndex > 0) {
+               $address = self::format($spec['host'], $spec['port']);
+               $this->Logger->log(critical: "@\\;Reloaded without the listener {$address}: {$failure}.@\\;");
+               $this->forfeit($listenerIndex);
+               continue;
+            }
+
+            foreach ($this->Listeners as $Listener) {
+               fclose($Listener);
+            }
+            $this->Listeners = [];
+            $this->pool = [];
+
+            return false;
+         }
+
+         $this->pool[$listenerIndex] = [];
+         foreach ($Bound as $Listener) {
             $key = count($this->Listeners);
             $this->Listeners[$key] = $Listener;
             $this->pool[$listenerIndex][] = $key;
          }
       }
+      $this->Claimed = [];
 
       return true;
+   }
+
+   /**
+    * Give up an additional listener a reload could not bind, so that nothing
+    * reports, prepares or waits for it. The next reload tries it again.
+    */
+   protected function forfeit (int $index): void
+   {
+      unset($this->listeners[$index]);
+   }
+
+   /**
+    * What the primary listener serves, for the image after a reload: see
+    * `restore()`. Nodes add what their own listeners carry.
+    *
+    * @return array<string,mixed> Only what JSON carries unchanged is handed over.
+    */
+   protected function recall (): array
+   {
+      $spec = $this->resolve()[0];
+
+      // :
+      return ['secure' => $spec['secure'], 'scheme' => $spec['scheme']];
+   }
+
+   /**
+    * Add the primary listener of the previous image to the configuration, as
+    * it was: with its own TLS options, never with those of another listener.
+    *
+    * @param array{host:string,port:int} $former Its address.
+    * @param array<string,mixed> $primary What it served — see `recall()`.
+    *
+    * @return int Its listener index.
+    */
+   protected function restore (array $former, #[SensitiveParameter] array $primary): int
+   {
+      // ! After every other one, so that no listener changes its index
+      $listeners = $this->resolve();
+      $index = (int) array_key_last($listeners) + 1;
+      /** @var null|array<string,mixed> $secure */
+      $secure = $primary['secure'] ?? null;
+      $scheme = $primary['scheme'] ?? null;
+
+      $listeners[$index] = [
+         'host' => $former['host'],
+         'port' => $former['port'],
+         'secure' => $secure,
+         'scheme' => is_string($scheme) ? $scheme : $listeners[0]['scheme']
+      ];
+      $this->listeners = $listeners;
+
+      // :
+      return $index;
+   }
+
+   /**
+    * Make an additional listener the primary one, and the primary one an
+    * additional: each keeps its address and everything it is configured with.
+    */
+   protected function transpose (int $index): void
+   {
+      $listeners = $this->resolve();
+      [$listeners[0], $listeners[$index]] = [$listeners[$index], $listeners[0]];
+      $this->listeners = $listeners;
+
+      $this->host = $listeners[0]['host'];
+      $this->port = $listeners[0]['port'];
+      $this->secure = $listeners[0]['secure'];
+      $this->socket = "{$listeners[0]['scheme']}://";
+
+      // @@ What is kept by listener index
+      $Decoders = self::$Decoders;
+      $Protocols = self::$ListenerProtocols;
+      unset(
+         self::$Decoders[0], self::$Decoders[$index],
+         self::$ListenerProtocols[0], self::$ListenerProtocols[$index]
+      );
+      foreach ([0 => $index, $index => 0] as $to => $from) {
+         if (isSet($Decoders[$from])) {
+            self::$Decoders[$to] = $Decoders[$from];
+         }
+         if (isSet($Protocols[$from])) {
+            self::$ListenerProtocols[$to] = $Protocols[$from];
+         }
+      }
+   }
+
+   /**
+    * The instance of the former primary port ended by a reload that moved it:
+    * nodes remove what they keep under its name, as `conclude()` does on a stop.
+    */
+   protected function dissolve (State $Former): void
+   {
+      // ...
+   }
+
+   /**
+    * Claim the configured primary address on a reload: bind it, unless the
+    * previous image serves it already, and lock its instance when the port is
+    * another one.
+    *
+    * @param array<int,array{host:string,port:int}> $Relayed The addresses of the previous image.
+    * @param array<int,array<int,resource>> $Grouped Its listeners, by the same index. The former
+    *    primary one is closed here when it is what holds the wanted address.
+    * @param array<int,array{host:string,port:int}> $Named The addresses of the configuration.
+    *
+    * @return array{string,null|resource} Why the address cannot be taken (`''` when it is), and the
+    *    socket bound on it, if any.
+    */
+   private function claim (array $Relayed, array &$Grouped, array $Named): array
+   {
+      $endpoint = $Named[0];
+      $former = $Relayed[0];
+      $Listener = null;
+      $State = $this->Process->State;
+      $moved = $endpoint['port'] !== $former['port'];
+
+      // ? The port names the instance. One that another instance holds is not
+      //   bound, not even for a moment: the kernel would hand it clients of that
+      //   instance
+      $locked = $moved && is_file($State->pidLockFile);
+      if ($locked && $State->lock(LOCK_EX | LOCK_NB) === false) {
+         return ['the instance lock of its port could not be taken', null];
+      }
+
+      if (in_array($endpoint, $Relayed, true) === false) {
+         // ? A listener bound by root, before the server dropped its privileges,
+         //   shares its port with no socket of this identity. On the same port
+         //   the former primary has to leave first; a port only root binds
+         //   (EACCES) is no reason to give it up.
+         if (
+            $this->demoted
+            && $moved === false
+            && $endpoint['port'] > 0
+            && in_array($former, $Named, true) === false
+         ) {
+            $code = 0;
+            $message = '';
+            $address = self::format($endpoint['host'], $endpoint['port']);
+            $Probe = @stream_socket_server(
+               "tcp://{$address}",
+               $code,
+               $message,
+               STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
+               stream_context_create($this->build(null))
+            );
+            if ($Probe !== false) {
+               fclose($Probe);
+            }
+            // ? PHP gives the message of a refused bind, never its number
+            else if ($message === posix_strerror(SOCKET_EADDRINUSE)) {
+               foreach ($Grouped[0] as $Socket) {
+                  fclose($Socket);
+               }
+               unset($Grouped[0]);
+            }
+         }
+
+         // ? `open()` logs the cause
+         $Listener = $this->open(assign: false);
+         if ($Listener === false) {
+            $locked && $State->lock(LOCK_UN);
+
+            return ['it could not be bound', null];
+         }
+
+         // ? A name may lead to the address of another listener
+         $bound = self::locate($Listener);
+         foreach ($Grouped as $index => $Group) {
+            $served = in_array($Relayed[$index], $Named, true) ? self::locate($Group[0] ?? null) : null;
+            if (
+               $bound !== null && $served !== null
+               && $bound['port'] === $served['port']
+               && Configs::collide($bound['host'], $served['host'])
+            ) {
+               fclose($Listener);
+               $locked && $State->lock(LOCK_UN);
+
+               return ['another listener is bound to the same endpoint', null];
+            }
+         }
+      }
+
+      // ? No lock file yet: only creating it can fail
+      if ($moved && $locked === false && $State->lock(LOCK_EX | LOCK_NB) === false) {
+         return ['the instance lock of its port could not be taken', $Listener];
+      }
+
+      // :
+      return ['', $Listener];
+   }
+
+   /**
+    * Go on under the former primary address, when the configured one cannot be
+    * claimed on a reload. An address is only ever served as it is configured
+    * or, when the configuration names it nowhere, as the previous image served
+    * it; the refused one becomes an additional listener, or leaves.
+    *
+    * @param array{host:string,port:int} $former The former primary address.
+    * @param null|int $index The additional listener that names it, if any.
+    * @param null|array<string,mixed> $primary What was served there (`recall()`), if known.
+    * @param string $refusal Why the configured address cannot be claimed.
+    * @param bool $served Whether the configured address can still be served.
+    *
+    * @return null|int The listener index of the refused address from now on; null when no address
+    *    can go on without being exposed.
+    */
+   private function retain (
+      array $former,
+      null|int $index,
+      #[SensitiveParameter] null|array $primary,
+      string $refusal,
+      bool $served
+   ): null|int
+   {
+      $listeners = $this->resolve();
+      $wanted = self::format($listeners[0]['host'], $listeners[0]['port']);
+      $kept = self::format($former['host'], $former['port']);
+      $named = $index !== null;
+
+      if ($index === null) {
+         // ? Never guess what an address served, nor answer for one that the
+         //   configuration secures in another way: in cleartext, or asking its
+         //   clients for less
+         $risk = $primary === null ? "what {$kept} was serving is not known" : '';
+         /** @var null|array<string,mixed> $secure */
+         $secure = $primary['secure'] ?? null;
+         // ! What a server presents, not what it demands
+         $presented = [
+            'local_cert' => true, 'local_pk' => true, 'passphrase' => true,
+            'SNI_server_certs' => true, 'alpn_protocols' => true
+         ];
+         $literal = @inet_pton($former['host']) !== false;
+         foreach ($primary === null ? [] : $listeners as $spec) {
+            $host = Configs::normalize($spec['host']);
+            if (
+               empty($spec['secure'])
+               || $spec['port'] !== $former['port']
+               // ? A name, on either side, may lead to the address of the other
+               || ($literal && @inet_pton($host) !== false && Configs::collide($host, $former['host']) === false)
+            ) {
+               continue;
+            }
+
+            $address = self::format($spec['host'], $spec['port']);
+            if (empty($secure)) {
+               $risk = "{$kept} would answer in cleartext for {$address}, which is configured with TLS";
+            }
+            else if (array_diff_key($spec['secure'], $presented) != array_diff_key($secure, $presented)) {
+               $risk = "{$kept} would answer for {$address}, which is configured with other TLS options";
+            }
+         }
+         if ($primary === null || $risk !== '') {
+            $this->Logger->log(
+               critical: "@\\;Server ended by the reload: {$wanted} cannot be the primary address, {$refusal}, and {$risk}. Start the server again.@\\;"
+            );
+
+            return null;
+         }
+
+         $index = $this->restore($former, $primary);
+      }
+
+      // @ The former address names the instance: it is the primary one
+      $this->transpose($index);
+      if ($served === false) {
+         $this->forfeit($index);
+      }
+      $this->Process->State->qualify((string) $former['port']);
+      Record::$qualifier = (string) $former['port'];
+
+      $listeners = $this->resolve();
+      $modes = [];
+      foreach ([0, $index] as $listener) {
+         $modes[] = empty($listeners[$listener]['secure'] ?? null) ? 'in cleartext' : 'over TLS';
+      }
+      if ($named && $served) {
+         $this->Logger->log(
+            warning: "@\\;Reloaded with {$kept} still the primary listener, not {$wanted}: {$refusal}. Both answer as configured, {$kept} {$modes[0]} and {$wanted} {$modes[1]}, and the instance keeps the port {$former['port']}. A restart moves it.@\\;"
+         );
+
+         return $index;
+      }
+
+      $how = $named ? 'as configured' : 'as before the reload';
+      $other = $served ? "{$wanted} answers {$modes[1]}, as an additional listener" : "{$wanted} has no listener";
+      $this->Logger->log(
+         critical: "@\\;Reloaded on the former address {$kept}, not on {$wanted}: {$refusal}. {$kept} answers {$modes[0]}, {$how}; {$other}. The next reload tries it again; a server launched as root takes a restart.@\\;"
+      );
+
+      // :
+      return $index;
    }
 
    /**
@@ -2387,6 +2753,13 @@ class TCP_Server_CLI implements Servers
          self::$context = $context;
       }
       if (stream_context_set_options($Listener, $context) === false) { // @phpstan-ignore identical.alwaysFalse
+         return false;
+      }
+      // ! Workers may share a listener (a reload that raised them): the one
+      //   that loses the race for a connection must not sleep in accept() —
+      //   it would leave the queues only it reads unread. An accepted socket
+      //   does not inherit the flag.
+      if (stream_set_blocking($Listener, false) === false) {
          return false;
       }
       if ( ! empty($secure) ) {
@@ -5467,9 +5840,9 @@ class TCP_Server_CLI implements Servers
       @socket_set_option($Control, SOL_SOCKET, SO_RCVTIMEO, ['sec' => 5, 'usec' => 0]);
       @socket_set_option($Control, SOL_SOCKET, SO_SNDTIMEO, ['sec' => 5, 'usec' => 0]);
 
-      // Bound endpoints and demotion identity are immutable across a hot
-      // reload. Changing any listener or identity requires a full stop/start
-      // so the new privileged binds and ownership transition can be performed.
+      // The fresh image matches its own endpoints with the `listeners` sent
+      // here. The rest is what an image up to 1.5.7 compares whole: without it,
+      // a downgrade by a reload would be refused.
       $endpoints = $this->resolve();
       $contract = [
          'host' => $this->host,
@@ -5506,6 +5879,14 @@ class TCP_Server_CLI implements Servers
          ];
          if ($batchIndex === 0) {
             $envelope['contract'] = $contract;
+            // ! Beside the contract, where an image up to 1.5.7 ignores them
+            $envelope['demoted'] = $this->demoted;
+            $primary = $this->recall();
+            $encoded = json_encode($primary);
+            // ? Only what arrives as it left: an option holding an object does not
+            if (is_string($encoded) && json_decode($encoded, true) === $primary) {
+               $envelope['primary'] = $primary;
+            }
          }
          $payload = json_encode($envelope);
          if (is_string($payload) === false) {
@@ -5646,21 +6027,10 @@ class TCP_Server_CLI implements Servers
       @socket_set_option($Control, SOL_SOCKET, SO_RCVTIMEO, ['sec' => 5, 'usec' => 0]);
       @socket_set_option($Control, SOL_SOCKET, SO_SNDTIMEO, ['sec' => 5, 'usec' => 0]);
 
-      $endpoints = $this->resolve();
-      $expectedContract = [
-         'host' => $this->host,
-         'port' => $this->port,
-         'listeners' => array_map(
-            static fn (array $spec): array => [
-               'host' => $spec['host'],
-               'port' => $spec['port']
-            ],
-            $endpoints
-         ),
-         'user' => $this->user,
-         'group' => $this->group,
-         'mode' => $this->Mode->value
-      ];
+      /** @var array<int,array{host:string,port:int}> $Relayed */
+      $Relayed = [];
+      /** @var null|array<string,mixed> $primary */
+      $primary = null;
       $maxBatches = intdiv(
          self::RELOAD_HANDOFF_MAX_RESOURCES + self::RELOAD_HANDOFF_BATCH_SIZE - 1,
          self::RELOAD_HANDOFF_BATCH_SIZE
@@ -5801,8 +6171,29 @@ class TCP_Server_CLI implements Servers
          $contract = is_array($decoded) ? ($decoded['contract'] ?? null) : null;
 
          if ($batchIndex === 0) {
+            $contract = is_array($contract) ? $contract : [];
+            // ? An image up to 1.5.7 does not tell: a `user` on a process that is not root
+            $demoted = is_array($decoded) ? ($decoded['demoted'] ?? isset($contract['user'])) : false;
+            $this->demoted = $demoted === true && posix_getuid() !== 0;
+            $served = is_array($decoded) ? ($decoded['primary'] ?? null) : null;
             if (
-               $contract !== $expectedContract
+               is_array($served)
+               && array_key_exists('secure', $served)
+               && ($served['secure'] === null || is_array($served['secure']))
+            ) {
+               /** @var array<string,mixed> $served */
+               $primary = $served;
+            }
+            foreach (is_array($contract['listeners'] ?? null) ? $contract['listeners'] : [] as $index => $listener) {
+               $host = is_array($listener) ? ($listener['host'] ?? null) : null;
+               $port = is_array($listener) ? ($listener['port'] ?? null) : null;
+               if (is_int($index) === false || is_string($host) === false || is_int($port) === false) {
+                  return $Abort($Client, $Resources, $Descriptors);
+               }
+               $Relayed[$index] = ['host' => Configs::normalize($host), 'port' => $port];
+            }
+            if (
+               isset($Relayed[0]) === false
                || is_int($reportedBatches) === false
                || $reportedBatches < 1
                || $reportedBatches > $maxBatches
@@ -5882,37 +6273,23 @@ class TCP_Server_CLI implements Servers
          return $Abort($Client, $Resources, $AllListeners);
       }
 
+      // ? Every address of the previous image comes with its listeners
       ksort($Grouped);
-      if (
-         $Grouped === []
-         || array_keys($Grouped) !== range(0, count($endpoints) - 1)
-      ) {
+      ksort($Relayed);
+      if (array_keys($Grouped) !== array_keys($Relayed)) {
          return $Abort($Client, $Resources, [$StateLock, ...$AllListeners]);
       }
 
-      // A reload may lower the worker count. Descriptors with no consumer
-      // per listener must be closed before the fork; retaining an unused
-      // SO_REUSEPORT queue in the master would black-hole incoming connections.
-      $needed = max(1, $this->workers);
-      /** @var array<int,resource> $FlatListeners */
-      $FlatListeners = [];
-      /** @var array<int,array<int,int>> $Pool */
-      $Pool = [];
+      // ? ...each listener bound to its address, and no two on the same one
       /** @var array<int,array<int,string>> $boundByPort */
       $boundByPort = [];
-
-      foreach ($Grouped as $listenerIndex => $Group) {
+      foreach ($Grouped as $position => $Group) {
          ksort($Group);
-         if (
-            $Group === []
-            || array_keys($Group) !== range(0, count($Group) - 1)
-         ) {
+         if (array_keys($Group) !== range(0, count($Group) - 1)) {
             return $Abort($Client, $Resources, [$StateLock, ...$AllListeners]);
          }
-         $expectedHost = $endpoints[$listenerIndex]['host'];
-         $expectedPort = $endpoints[$listenerIndex]['port'];
-         $pinnedHost = $expectedHost;
-         $pinnedPort = $expectedPort;
+         $pinnedHost = $Relayed[$position]['host'];
+         $pinnedPort = $Relayed[$position]['port'];
          $groupBound = null;
          foreach ($Group as $Listener) {
             if ($this->validate($Listener, $pinnedPort, $pinnedHost) === false) {
@@ -5930,10 +6307,13 @@ class TCP_Server_CLI implements Servers
                if ($pinnedPort === 0) {
                   $pinnedPort = $bound['port'];
                }
-               if (@inet_pton(Configs::normalize($pinnedHost)) === false) {
+               if (@inet_pton($pinnedHost) === false) {
                   $pinnedHost = $bound['host'];
                }
             }
+         }
+         if ($groupBound === null) {
+            return $Abort($Client, $Resources, [$StateLock, ...$AllListeners]);
          }
          // ? Cross-listener kernel endpoint collision check on reload (mirrors
          //   start()/listen()/instance() for reloaded `port: 0` & hostname endpoints).
@@ -5943,37 +6323,12 @@ class TCP_Server_CLI implements Servers
             }
          }
          $boundByPort[$groupBound['port']][] = $groupBound['host'];
-         if (count($Group) > $needed) {
-            foreach (array_slice($Group, $needed) as $Unused) {
-               fclose($Unused);
-            }
-            $Group = array_slice($Group, 0, $needed);
-         }
-
-         $Pool[$listenerIndex] = [];
-         foreach ($Group as $Listener) {
-            if (
-               $this->prepare($Listener, $listenerIndex) === false
-               || $this->admit($Listener) === false
-            ) {
-               return $Abort($Client, $Resources, [$StateLock, ...$AllListeners]);
-            }
-            $key = count($FlatListeners);
-            $FlatListeners[$key] = $Listener;
-            $Pool[$listenerIndex][] = $key;
-         }
+         $Grouped[$position] = $Group;
       }
 
-      if ($this->Process->State->adopt($StateLock) === false) {
-         return $Abort($Client, $Resources, [$StateLock, ...$FlatListeners]);
-      }
-      if ($this->import($Resources) === false) {
-         $this->Process->State->detach();
-         return $Abort($Client, $Resources, $FlatListeners);
-      }
-
-      $this->Listeners = $FlatListeners;
-      $this->pool = $Pool;
+      // @ The handoff is complete. Release the relay before anything is bound:
+      //   its copies keep every former address taken, the ones that left the
+      //   configuration included.
       $ackDeadline = hrtime(true) + 5_000_000_000;
       $ackSent = false;
       do {
@@ -5982,20 +6337,10 @@ class TCP_Server_CLI implements Servers
             break;
          }
       } while (hrtime(true) < $ackDeadline);
-      $acknowledged = $ackSent === 2;
-      fclose($Client);
-      if ($acknowledged === false) {
-         $this->Process->State->detach();
-         foreach ($this->Listeners as $Listener) {
-            fclose($Listener);
-         }
-         $this->Listeners = [];
-         $this->pool = [];
-         foreach ($Resources as $Resource) {
-            is_resource($Resource) && fclose($Resource);
-         }
-         return false;
+      if ($ackSent !== 2) {
+         return $Abort($Client, $Resources, [$StateLock, ...$AllListeners]);
       }
+      fclose($Client);
 
       // The relay exits immediately after ACK; reap it before signal handlers
       // are installed so the fresh master never begins with a zombie child.
@@ -6019,6 +6364,147 @@ class TCP_Server_CLI implements Servers
             pcntl_waitpid($PID, $status);
          }
       }
+
+      // !! Never refuse the handoff for a changed configuration: the old image
+      //   has drained its workers and replaced itself, so a refusal IS the outage.
+      //
+      // ? Only root changes identity. Compared with the one this process has, not
+      //   with the one configured before: it is said for as long as they differ.
+      if (posix_getuid() !== 0) {
+         // ! With no `user`, a restart in a container takes the default one
+         $user = $this->user ?? ($this->demoted && Container::check() ? self::RUNTIME_USER : null);
+         $account = $user === null ? false : posix_getpwnam($user);
+         $team = $this->group === null || $user === null ? false : posix_getgrnam($this->group);
+         $differs = $account === false
+            ? $user !== null || $this->demoted
+            : $account['uid'] !== posix_getuid()
+               || ($this->group === null ? $account['gid'] : ($team['gid'] ?? -1)) !== posix_getgid();
+         if ($differs) {
+            $UID = posix_getuid();
+            $GID = posix_getgid();
+            $this->Logger->log(
+               warning: "@\\;Reloaded with the user and group of the running server (uid {$UID}, gid {$GID}): those of the configuration take a restart.@\\;"
+            );
+         }
+      }
+
+      // @ Before any address is claimed, close what this configuration gives up:
+      //   what the node cannot use, and every listener no address of it names.
+      //   The former primary one waits: the server may have to stay on it.
+      if ($this->import($Resources) === false) {
+         return $Abort($Client, $Resources, [$StateLock, ...$AllListeners]);
+      }
+      $Name = static fn (array $spec): array => [
+         'host' => Configs::normalize($spec['host']),
+         'port' => $spec['port']
+      ];
+      $Named = array_map($Name, $this->resolve());
+      foreach ($Grouped as $position => $Group) {
+         if ($position > 0 && in_array($Relayed[$position], $Named, true) === false) {
+            foreach ($Group as $Listener) {
+               fclose($Listener);
+            }
+            unset($Grouped[$position]);
+         }
+      }
+
+      // ? A primary address that cannot be claimed leaves the server on its former
+      //   one, under the lock it already holds
+      $State = $this->Process->State;
+      $former = $Relayed[0];
+      $Former = clone $State;
+      $Former->qualify((string) $former['port']);
+      [$refusal, $Claimed] = $this->claim($Relayed, $Grouped, $Named);
+      $claimedIndex = 0;
+      if ($refusal !== '') {
+         // ? The lock only names the instance: an address handed over goes on
+         //   without it, and so does one bound now, unless a lock file says that
+         //   another instance may have it
+         $served = in_array($Named[0], $Relayed, true)
+            || ($Claimed !== null && is_file($State->pidLockFile) === false);
+         if ($Claimed !== null && $served === false) {
+            fclose($Claimed);
+            $Claimed = null;
+         }
+         $index = array_search($former, $Named, true);
+         $claimedIndex = $this->retain($former, $index === false ? null : $index, $primary, $refusal, $served);
+         if ($claimedIndex === null) {
+            // ! `retain()` said why. The instance ends as a stop would end it
+            if ($Former->adopt($StateLock)) {
+               $this->dissolve($Former);
+               $Former->clean();
+            }
+            exit(1);
+         }
+      }
+      if ($Claimed !== null) {
+         $this->Claimed = [$claimedIndex => $Claimed];
+      }
+
+      // @ Take each relayed listener whose address is still served, whatever its
+      //   position. The former primary one is closed when it moved, and an address
+      //   that joined the configuration is bound by `listen()`.
+      $Matched = [];
+      foreach (array_map($Name, $this->resolve()) as $listenerIndex => $endpoint) {
+         foreach ($Grouped as $position => $Group) {
+            if ($Relayed[$position] === $endpoint) {
+               $Matched[$listenerIndex] = $Group;
+               unset($Grouped[$position]);
+               break;
+            }
+         }
+      }
+      foreach ($Grouped as $Group) {
+         foreach ($Group as $Listener) {
+            fclose($Listener);
+         }
+      }
+
+      // A reload may lower the worker count. Descriptors with no consumer
+      // per listener must be closed before the fork; retaining an unused
+      // SO_REUSEPORT queue in the master would black-hole incoming connections.
+      $needed = max(1, $this->workers);
+      /** @var array<int,resource> $FlatListeners */
+      $FlatListeners = [];
+      /** @var array<int,array<int,int>> $Pool */
+      $Pool = [];
+      foreach ($Matched as $listenerIndex => $Group) {
+         foreach (array_slice($Group, $needed) as $Unused) {
+            fclose($Unused);
+         }
+
+         $Pool[$listenerIndex] = [];
+         foreach (array_slice($Group, 0, $needed) as $Listener) {
+            if (
+               $this->prepare($Listener, $listenerIndex) === false
+               || $this->admit($Listener) === false
+            ) {
+               return $Abort($Client, $Resources, [$StateLock, ...$AllListeners]);
+            }
+            $key = count($FlatListeners);
+            $FlatListeners[$key] = $Listener;
+            $Pool[$listenerIndex][] = $key;
+         }
+      }
+
+      // ? The primary port names the instance. With another one, `claim()` took its
+      //   lock: the former instance ends here, as a stop would end it.
+      if ($former['port'] !== ($this->port ?? 0)) {
+         if ($Former->adopt($StateLock)) {
+            $this->dissolve($Former);
+            $Former->clean();
+            $Former->detach();
+         }
+         else {
+            fclose($StateLock);
+         }
+      }
+      else if ($State->adopt($StateLock) === false) {
+         return $Abort($Client, $Resources, [$StateLock, ...$AllListeners]);
+      }
+
+      $this->Listeners = $FlatListeners;
+      $this->pool = $Pool;
 
       return true;
    }

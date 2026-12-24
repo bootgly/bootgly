@@ -46,7 +46,7 @@ return new Test(
                   'queue' => count($this->Queue),
                   'created' => $this->Pool->created,
                   'connections' => count($this->Connections->Connections),
-                  'retrying' => $this->retrying
+                  'retrying' => count($this->Retries)
                ];
             }
          };

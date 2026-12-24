@@ -123,5 +123,16 @@ return new Suite(
       //   requests of an embedded client wait and end by the same rules
       '11.5-h2-queued_pool',
       '8.7-embedded-waiting_requests',
+      // # 1.5.9: a request never goes to an origin it was not made for, whatever the client was
+      //   doing when another one was configured
+      '7.8-configure-in_use',
+      // # 1.5.9: an event-driven request is sent once, whatever its callback does, and each
+      //   connection keeps its own answer; `abort()` reaches a request whose dial still waits
+      '7.9-event_driven-asked_requests',
+      '8.8-embedded-abort_dial',
+      // # 1.5.9: `configure()` and `abort()` reach a queued request held while another one is dialed
+      '11.6-h2-held_request',
+      // # 1.5.9: the same between any two steps of a call, where only a signal handler can come
+      '7.10-configure-by_signal',
    ]
 );
