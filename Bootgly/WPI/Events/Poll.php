@@ -78,6 +78,7 @@ use Bootgly\WPI\Events;
 use Bootgly\WPI\Events\Capacity;
 use Bootgly\WPI\Events\Fibers;
 use Bootgly\WPI\Events\Fibers\State;
+use Bootgly\WPI\Events\Interests;
 use Bootgly\WPI\Events\Poll\Kernel;
 use Io\Poll\Backend;
 use Io\Poll\Event;
@@ -132,7 +133,7 @@ use Time\Duration;
  *   critical section, but re-entering or mutating a `Poll` instance from an
  *   asynchronous `pcntl_async_signals(true)` handler is unsupported.
  */
-class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signalling, Capacity
+class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signalling, Capacity, Interests
 {
    /**
     * Shortest recurring interval, in seconds (`Timers::RESOLUTION`).
@@ -1169,6 +1170,27 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
       }
 
       return true;
+   }
+
+   /**
+    * Tell whether a socket is registered for a flag.
+    *
+    * @param resource $Socket
+    * @param int $flag `EVENT_CONNECT`, `EVENT_READ` or `EVENT_WRITE`.
+    *
+    * @return bool Whether `add()` registered it and no `del()` removed it since.
+    *    False for any other flag. A Fiber that awaits the socket does not count.
+    */
+   public function find ($Socket, int $flag): bool
+   {
+      $id = (int) $Socket;
+
+      return match ($flag) {
+         self::EVENT_CONNECT => isSet($this->connecting[$id]),
+         self::EVENT_READ => isSet($this->reading[$id]),
+         self::EVENT_WRITE => isSet($this->writing[$id]),
+         default => false,
+      };
    }
 
    /**

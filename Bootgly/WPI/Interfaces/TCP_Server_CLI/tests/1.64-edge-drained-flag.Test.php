@@ -34,10 +34,9 @@ use Io\Poll\Context;
  * Verifies the full `$drained` truth table across plain accepted connections,
  * unaccepted/direct connections, TLS, handshakes, relieving, `follow()`,
  * `discard()`, OOB-split incomplete framing (a lone head and a pipelined tail
- * behind a complete request), and Poll telemetry (keep-alive takes ~0 forced
- * rearms/req on the server side, plain and over TLS, where the empty kernel
- * queue is the proof). Runs on both `Poll` (PHP 8.6+) and `Select` (PHP 8.5
- * parity), which takes no proof over TLS: it has nothing to re-arm.
+ * behind a complete request), and Poll telemetry (plain
+ * keep-alive ~0 forced rearms/req vs TLS ~1 forced rearm/req). Runs on both
+ * `Poll` (PHP 8.6+) and `Select` (PHP 8.5 parity).
  */
 return new Test(
    description: 'TCP_Server_CLI Packages: Drain::$drained table, unaccepted guard, OOB incomplete recovery, and Poll rearm telemetry',
@@ -506,7 +505,7 @@ return new Test(
                . json_encode($urgent)
          );
 
-         // # 7. Telemetry on Poll: keep-alive ~0 rearms/req, plain and over TLS
+         // # 7. Telemetry on Poll (plain keep-alive ~0 rearms/req vs TLS ~1 rearm/req) + TLS drained=false
          $Loop->destroy();
          $TelLoop = $makeLoop($Collection);
          TCP_Server_CLI::$Event = $TelLoop;
@@ -554,11 +553,10 @@ return new Test(
          $TelLoop->del($CliPlain, $TelLoop::EVENT_READ);
          $ConnPlain->close();
 
-         // ! TLS keep-alive: the last read proves the socket drained, on Poll alone, and is spared its rearm
-         $isPoll = $TelLoop instanceof Poll;
-         $tlsDrained = $isPoll;
+         // ! TLS keep-alive: drained === false on TLS and ~1 forced rearm/dispatch on Poll
+         $tlsDrainedFalse = true;
          $tlsReplies = 5;
-         $tlsExempts = 5;
+         $tlsRearms = 5;
          $tlsScanning = false;
          if (extension_loaded('openssl')) {
             $Key = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
@@ -638,7 +636,7 @@ return new Test(
                }
             };
 
-            $exemptBeforeTls = $TelLoop instanceof Poll ? $TelLoop->exemptions : 0;
+            $rearmsBeforeTls = $TelLoop instanceof Poll ? $TelLoop->rearms : 0;
             $TelLoop->loop = true;
             $TelLoop->repeat(0.002, static function () use ($TlsClientDriver, $TlsClient): void {
                $TlsClientDriver->step($TlsClient);
@@ -648,30 +646,31 @@ return new Test(
             });
             $TelLoop->loop();
 
-            $tlsDrained = $TlsPkg->drained;
+            $tlsDrainedFalse = $TlsPkg->drained === false;
             $tlsReplies = $TlsClientDriver->replies;
-            $tlsExempts = $TelLoop instanceof Poll ? $TelLoop->exemptions - $exemptBeforeTls : 5;
+            $tlsRearms = $TelLoop instanceof Poll ? $TelLoop->rearms - $rearmsBeforeTls : 5;
             $tlsScanning = $TelLoop instanceof Poll ? ($TelLoop->edge && $TelLoop->scanning) : false;
             $TlsConn->close();
          }
 
+         $isPoll = $TelLoop instanceof Poll;
          $TelLoop->destroy();
 
          yield assert(
             assertion: $ClientDriver->replies === 10
-               && $tlsDrained === $isPoll
+               && $tlsDrainedFalse === true
                && $tlsReplies === 5
                && $tlsScanning === false
-               && ($isPoll === false || ($plainExempts >= 10 && $plainRearms <= 12 && $tlsExempts >= 5)),
-            description: 'Keep-alive telemetry: 10 plain and 5 TLS requests exempt on server side, scanning=false — observed: '
+               && ($isPoll === false || ($plainExempts >= 10 && $plainRearms <= 12 && $tlsRearms >= 5)),
+            description: 'Keep-alive telemetry: 10 plain reqs exempt on server side, 5 TLS reqs keep drained=false and rearm, scanning=false — observed: '
                . json_encode([
                   'poll' => $isPoll,
                   'plainReplies' => $ClientDriver->replies,
                   'plainExempts' => $plainExempts,
                   'plainRearms' => $plainRearms,
                   'tlsReplies' => $tlsReplies,
-                  'tlsDrained' => $tlsDrained,
-                  'tlsExempts' => $tlsExempts,
+                  'tlsDrainedFalse' => $tlsDrainedFalse,
+                  'tlsRearms' => $tlsRearms,
                   'scanning' => $tlsScanning,
                ])
          );

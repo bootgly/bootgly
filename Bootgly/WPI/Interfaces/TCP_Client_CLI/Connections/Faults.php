@@ -25,7 +25,7 @@ enum Faults
    case Refused;
    /** The address did not answer within its share of the budget, and budget is left for another. */
    case Timeout;
-   /** A local fault: no client, a socket that could not be prepared, a reactor that refused it, a wait bridge that stopped suspending, or a connect hook that closed the connection it was given. */
+   /** A local fault: no client, a socket that could not be prepared, a reactor that refused it, a wait bridge that stopped suspending, a connect hook that closed the connection it was given, or a dial abandoned, or left behind by another origin, meanwhile. */
    case Local;
    /** The TCP connection was established and the TLS handshake failed. */
    case TLS;

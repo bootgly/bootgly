@@ -111,7 +111,11 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
    protected array $subprotocols = [];      // offered subprotocols (validate the server's choice)
 
    // * Metadata
+   protected int $armed = 0;                // origin the handshake was armed for (its URI and headers go to no other)
    protected int $attempt = 0;              // consecutive reconnect attempts (reset on connect)
+   protected int $scheduled = 0;            // number of the reconnection its timer will make (0 = none waits)
+   private static int $schedules = 0;       // reconnections scheduled so far, which number them
+   protected bool $cancelled = false;       // the application gave up the campaign (`cancel()`)
    protected int $reconnectStartedAt = 0;   // monotonic nanoseconds when the current reconnect campaign began (0 = idle)
    protected bool $wired = false;
    // # Concurrency (open()/run() — many clients on one shared loop)
@@ -144,6 +148,11 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
     *
     * Every concern arrives as its own Configs value object, in any order:
     * `configure(new WS_Client_CLI\Configs(host: '127.0.0.1', port: 8083))`.
+    *
+    * Another host, port or TLS options are another origin. A session already open goes on with
+    * the previous one, but the client does not reconnect: the URI and the headers given to
+    * `connect()`, credentials included, were for that origin. `connect()` returns when the
+    * session drops; call it again for the new origin.
     *
     * @param Configuring ...$Configs One Configs per concern.
     *
@@ -180,11 +189,7 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
          $secure['peer_name'] = $host;
       }
 
-      parent::adopt($Config);
-
-      // ! The resolved context (peer name) replaces the raw one the transport
-      //   just adopted.
-      $this->secure = $secure;
+      $this->point($Config, $secure);
 
       // @ permessage-deflate offer toggle.
       $this->compression = $Config->compression;
@@ -266,8 +271,15 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
       $this->URI = $URI;
       $this->headers = $headers;
       $this->subprotocols = $subprotocols;
+      $this->armed = $this->origin;
       $this->attempt = 0;
+      $this->scheduled = 0;
+      $this->cancelled = false;
       $this->reconnectStartedAt = 0;
+      // ? The session of an earlier call is over: a late close() on it gives up nothing of this one
+      if ($this->Session?->disconnected) {
+         $this->Session->closing = true;
+      }
       $this->wire();
 
       // @ Install the SIGALRM handler so the liveness supervisor + reconnect
@@ -278,10 +290,15 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
       // @ Dial. On failure, retry with backoff when reconnect is enabled, else bail.
       $Socket = $this->dial();
       if ($Socket === false) {
-         if ($this->reconnect === false) {
+         // ? Or another origin was configured while it waited: nothing to dial again
+         if ($this->reconnect === false || $this->armed !== $this->origin) {
             return false;
          }
          $this->retry();
+         // ? Another origin was configured since that check: nothing waits, and nothing would end the loop
+         if ($this->scheduled === 0) {
+            return false;
+         }
       }
 
       // @@ Re-enable + run the event loop until the connection closes (and, when
@@ -325,8 +342,15 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
       $this->URI = $URI;
       $this->headers = $headers;
       $this->subprotocols = $subprotocols;
+      $this->armed = $this->origin;
       $this->attempt = 0;
+      $this->scheduled = 0;
+      $this->cancelled = false;
       $this->reconnectStartedAt = 0;
+      // ? The session of an earlier call is over: a late close() on it gives up nothing of this one
+      if ($this->Session?->disconnected) {
+         $this->Session->closing = true;
+      }
       $this->wire();
 
       // @ Install the SIGALRM handler for the per-session liveness supervisors.
@@ -409,10 +433,30 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
 
    /**
     * Schedule an auto-reconnect with capped exponential backoff, or stop the
-    * event loop once the attempt budget is exhausted.
+    * event loop once the attempt budget is exhausted, another origin is configured
+    * or the application gave the reconnection up.
     */
    protected function retry (): void
    {
+      // ? Given up while the client was dialing
+      if ($this->cancelled) {
+         $this->Event->destroy();
+         return;
+      }
+
+      // ? Another origin was configured: the armed request, credentials included, is not for it
+      if ($this->armed !== $this->origin) {
+         $this->Logger->log(warning: 'Not reconnecting: another origin was configured.@\\;');
+         $this->Event->destroy();
+         return;
+      }
+
+      // ? Scheduled already: a TLS handshake that fails closes its connection, whose disconnect
+      //   hook comes here, and ends the dial, whose caller does too
+      if ($this->scheduled !== 0) {
+         return;
+      }
+
       // ! Stamp the campaign start on its first attempt, so the monotonic budget
       //   below measures the whole reconnect campaign (not a single backoff).
       //   $attempt is reset to 0 on every successful (re)connection, so each new
@@ -451,11 +495,44 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
       $this->attempt++;
       $this->Logger->log(debug: "Reconnecting (attempt {$this->attempt}) in {$delay}s...@\\;");
 
-      $this->defer($delay, function (): void {
-         if ($this->dial() === false) {
+      $scheduled = ++self::$schedules;
+      $this->scheduled = $scheduled;
+      $this->defer($delay, function () use ($scheduled): void {
+         // ? The client was asked to connect again meanwhile: this campaign is over
+         if ($this->scheduled !== $scheduled) {
+            return;
+         }
+         $this->scheduled = 0;
+
+         if ($this->armed !== $this->origin || $this->dial() === false) {
             $this->retry();
          }
       });
+   }
+
+   /**
+    * Give up the reconnection after a session dropped: the event loop ends, and `connect()`
+    * returns. One that waits is not made. One the client is dialing ends with its dial, and the
+    * connection it opens, if any, is closed. Called by `Session->close()`.
+    *
+    * @param Session $Session The session that dropped; one the client has replaced since changes nothing.
+    */
+   public function cancel (Session $Session): void
+   {
+      // ?
+      if ($this->Session !== $Session) {
+         return;
+      }
+
+      $this->cancelled = true;
+      // ? Nothing waits: the client is dialing, or the Disconnected hook runs, before anything is
+      //   scheduled. Whatever comes next finds it cancelled
+      if ($this->scheduled === 0) {
+         return;
+      }
+
+      $this->scheduled = 0;
+      $this->Event->destroy();
    }
 
    /**
@@ -567,11 +644,28 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
          }
          $Client = $Connection->Client;
 
+         // ? Another origin was configured between the request and its dial, by a signal handler
+         if ($Client->armed !== $Connection->origin) {
+            $Connection->close();
+
+            return;
+         }
+
          $Session = new Session($Connection, $Client->key, $Client);
          // @ Carry what we offered so the decoder can reject unoffered choices.
          $Session->offeredSubprotocols = $Client->subprotocols;
          $Session->offeredCompression = $Client->compression;
+         $Dropped = $Client->Session;
          $Client->Session = $Session;
+         // ? The application closed the session that dropped while this dial waited: no session
+         //   begins. From here on, it closes this one
+         if ($Client->cancelled) {
+            $Client->Session = $Dropped;
+            $Connection->close();
+
+            return;
+         }
+
          $Connection->output = $Client->request;
          $Client->Event->add($Socket, $Client->Event::EVENT_WRITE, $Connection);
       };
@@ -697,9 +791,12 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
          $Client = $Connection->Client;
 
          $Session = $Client->Session;
-         if ($Session !== null) {
-            $Session->disconnect();
+         // ? A connection that ended before its session began (a TLS handshake that failed): the one
+         //   the client holds is of an earlier connection, and says nothing of this one
+         if ($Session?->Connection !== $Connection) {
+            $Session = null;
          }
+         $Session?->disconnect();
 
          // ? Concurrent mode (open()/run()): drop this connection and stop the
          //   shared loop only when the LAST one closes. No per-client reconnect.
@@ -713,7 +810,7 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
 
          // ? Single blocking connect(): reconnect only on an abrupt transport drop —
          //   not after a graceful close (user/server close frame, protocol fault, or
-         //   handshake reject, which set Session->closing).
+         //   handshake reject, which set Session->closing). Given up, retry() ends the loop.
          if ($Client->reconnect && ($Session === null || $Session->closing === false)) {
             $Client->retry();
          }

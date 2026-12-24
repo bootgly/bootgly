@@ -50,6 +50,36 @@ if (class_exists('TCPClientAccountingConnection', false) === false) {
    }
 }
 
+if (class_exists('TCPClientInterruptedStream', false) === false) {
+   /** A stream that takes a write, and throws as a signal handler does right after it. */
+   class TCPClientInterruptedStream
+   {
+      public static string $taken = '';
+      public static bool $throws = true;
+      /** @var resource */
+      public $context;
+
+
+      public function stream_open (): bool
+      {
+         return true;
+      }
+      public function stream_write (string $data): int
+      {
+         self::$taken .= $data;
+         if (self::$throws) {
+            throw new RuntimeException('of the handler');
+         }
+
+         return strlen($data);
+      }
+      public function stream_eof (): bool
+      {
+         return false;
+      }
+   }
+}
+
 
 return new Test(
    description: 'It should preserve the exact unsent suffix after a terminal partial write',
@@ -135,6 +165,33 @@ return new Test(
                ['connection_aborted' => 1],
                true,
             ],
+         )
+         ->assert();
+
+      // @ What the socket took of a write is known when it returns, and only then
+      stream_wrapper_register('tcp-client-interrupted', TCPClientInterruptedStream::class);
+      $results = [];
+      foreach (['returned' => false, 'thrown' => true] as $how => $throws) {
+         TCPClientInterruptedStream::$taken = '';
+         TCPClientInterruptedStream::$throws = $throws;
+         $Stream = fopen('tcp-client-interrupted://', 'r+');
+         $Interrupted = new TCPClientAccountingConnection($Stream, $Client);
+         $Interrupted->output = 'request';
+         $results[$how] = [
+            $Interrupted->writing($Stream), TCPClientInterruptedStream::$taken,
+            $Interrupted->output, $Interrupted->sending, $Interrupted->closed
+         ];
+      }
+      stream_wrapper_unregister('tcp-client-interrupted');
+
+      yield new Assertion(
+         description: 'A write that ends in a throw leaves its connection in doubt, and one that returns does not',
+         fallback: 'The output shown was taken for unsent!'
+      )
+         ->expect(
+            [$Connection->sending, $results],
+            \Bootgly\ACI\Tests\Assertion\Auxiliaries\Op::Identical,
+            [false, ['returned' => [true, 'request', '', false, false], 'thrown' => [false, 'request', 'request', true, true]]],
          )
          ->assert();
    })

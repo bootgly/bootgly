@@ -1519,7 +1519,7 @@ return new Test(
             $unixRejected = $ValidateMethod->invoke($Receiver, $UnixSock, $p0, '127.0.0.1') === false
                && $ValidateMethod->invoke($Receiver, $UnixSock, 0) === false;
 
-            // @ Contract mismatch fails closed
+            // @ A changed listener list is taken: the primary is kept, the listener that left is closed
             $relayed2 = $received && $RelayMethod->invoke($Receiver);
             $relayPID2 = (int) getenv('BOOTGLY_RELOAD_HANDOFF_PID');
             if ($relayPID2 > 1) {
@@ -1536,7 +1536,16 @@ return new Test(
             $Mismatched->configure(new Configs(
                host: '127.0.0.1', port: $p0, workers: 2, Listeners: [new Listener(port: $pWrong)]
             ));
-            $rejectedMismatch = $relayed2 && $ReceiveMethod->invoke($Mismatched) === false;
+            $changeTaken = $relayed2
+               && $ReceiveMethod->invoke($Mismatched) === true
+               && array_keys($PoolProp->getValue($Mismatched)) === [0]
+               && count($ListenersProp->getValue($Mismatched)) === 2;
+            foreach ($ListenersProp->getValue($Mismatched) as $Fd) {
+               is_resource($Fd) && fclose($Fd);
+            }
+            $ListenersProp->setValue($Mismatched, []);
+            $PoolProp->setValue($Mismatched, []);
+            $Mismatched->Process->State->detach();
             $ReapChild($relayPID2);
             $Receiver->Process->State->clean();
 
@@ -1977,11 +1986,11 @@ return new Test(
 
             yield assert(
                assertion: $senderBound && $relayed && $received && $portsOk
-                  && $hostMismatchRejected && $unixRejected && $rejectedMismatch
+                  && $hostMismatchRejected && $unixRejected && $changeTaken
                   && $ephReceived && $bigRelayHandled && $nonListRejected
                   && $ephMismatchRejected && $crossCollisionRejected && $shortHeadHandled
                   && $hostPinRejected,
-               description: 'relay()/receive() handles 211-FD 2-batch handoff, real relay() >36 KiB framing, 2-byte short head, ephemeral port: 0 reload/mismatch, sibling host pinning, cross-listener collision, host/AF_UNIX validation, contract mismatch and non-list rejection'
+               description: 'relay()/receive() handles 211-FD 2-batch handoff, real relay() >36 KiB framing, 2-byte short head, ephemeral port: 0 reload/mismatch, sibling host pinning, cross-listener collision, host/AF_UNIX validation, a changed listener list and non-list rejection'
             );
          }
       }

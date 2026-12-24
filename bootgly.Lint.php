@@ -500,6 +500,7 @@ return new Lint(
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$encodedHost'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$encodedPort'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$interims'),
+      new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$origin'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$originalBody'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$originalMethod'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$pendingBuffer'),

@@ -14,6 +14,7 @@ use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Interfaces\TCP_Client_CLI;
 use Bootgly\WPI\Interfaces\TCP_Client_CLI\Connections\Connection;
+use Bootgly\WPI\Interfaces\TCP_Client_CLI\Packages;
 
 
 if (class_exists('TCPClientReadingProbeConnection', false) === false) {
@@ -192,6 +193,21 @@ return new Test(
                'silent' => ['read' => false, 'peerEOF' => false, 'expired' => true, 'closed' => false],
                'eof' => ['read' => false, 'peerEOF' => true, 'expired' => false, 'closed' => true],
             ])
+            ->assert();
+
+         // @ 5: The stream closed here between the read and the look for its end, as by a signal handler
+         $ended = null;
+         try {
+            $ended = Closure::bind(static fn (Packages $Package): bool => $Package->check($Socket), null, Packages::class)($Connection);
+         }
+         catch (TypeError $Error) {
+            $ended = $Error->getMessage();
+         }
+
+         yield new Assertion(
+            description: 'A stream closed here since the read has no end to look for, and nothing is thrown'
+         )
+            ->expect([is_resource($Socket), $ended], Op::Identical, [false, false])
             ->assert();
       }
       finally {

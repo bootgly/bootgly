@@ -29,7 +29,7 @@ return new Test(
          {
             return [
                'queue' => count($this->Queue),
-               'retrying' => $this->retrying,
+               'retrying' => count($this->Retries),
                'pending' => count($this->pendingRequests)
             ];
          }

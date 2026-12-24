@@ -137,6 +137,8 @@ class Connections implements WPI\Connections
     * @param null|int $monotonicDeadline The dial's deadline (`hrtime(true)` nanoseconds).
     * @param null|float $dialDeadline The TCP stage's deadline (`microtime(true)` seconds), at most the dial's.
     * @param null|int $dialMonotonicDeadline The TCP stage's deadline (`hrtime(true)` nanoseconds).
+    * @param null|int $origin The origin the dial started for (`TCP_Client_CLI->origin`); `null` = the client's now.
+    * @param null|object $Cargo What the dial is for, handed to the connection.
     *
     * @return bool Whether the connection was established.
     */
@@ -144,7 +146,9 @@ class Connections implements WPI\Connections
       null|float $deadline = null,
       null|int $monotonicDeadline = null,
       null|float $dialDeadline = null,
-      null|int $dialMonotonicDeadline = null
+      null|int $dialMonotonicDeadline = null,
+      null|int $origin = null,
+      null|object $Cargo = null
    ): bool
    {
       $this->Fault = null;
@@ -158,6 +162,7 @@ class Connections implements WPI\Connections
       // ! By value: the client's slot is overwritten by the next dial, and a
       //   reference here would follow it (use-after-overwrite)
       $Socket = $Client->Socket;
+      $origin ??= $Client->origin;
 
       $Client->Event->del($Socket, $Client->Event::EVENT_CONNECT);
 
@@ -273,6 +278,14 @@ class Connections implements WPI\Connections
             && ($dialMonotonicDeadline === null || (int) hrtime(true) < $dialMonotonicDeadline)
          );
       }
+      // ? Abandoned, or another origin was configured, while this dial waited: nobody asks for
+      //   it any more, nor for the next address of its name
+      if ($Client->origin !== $origin) {
+         fclose($Socket);
+         $this->Fault = Faults::Local;
+         $this->errors['connection']++;
+         return false;
+      }
       if ($selected !== 1) {
          fclose($Socket);
          // ! A local fault (set by parking()) stays; otherwise the wait ran out — the dial's
@@ -299,7 +312,9 @@ class Connections implements WPI\Connections
          $secure,
          $Client,
          $deadline,
-         $monotonicDeadline
+         $monotonicDeadline,
+         $origin,
+         $Cargo
       );
       if ($unbuffered) {
          self::$StampUnbuffered ??= Closure::bind(
@@ -328,7 +343,11 @@ class Connections implements WPI\Connections
       $this->connections++;
 
       // @ Set Connection
-      $this->Connections[(int) $Socket] = $Connection;
+      $this->Connections[$Connection->id] = $Connection;
+      // ? Closed by a signal handler since the check above, when it was not here to leave
+      if ($Connection->status !== Connection::STATUS_ESTABLISHED) { // @phpstan-ignore notIdentical.alwaysFalse (a signal handler runs between any two steps)
+         unset($this->Connections[$Connection->id]);
+      }
 
       return true;
    }

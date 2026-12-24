@@ -12,6 +12,7 @@ return new Test(
       $B1 = 19909; // 127.0.0.2 — asks for a client certificate
       $B2 = 19910; // 127.0.0.2 — does not
       $B3 = 19919; // 127.0.0.2 — trusted by the bundle, but named attacker.example
+      $C = 19929; // 127.0.0.1 — cleartext
       $directory = sys_get_temp_dir() . '/hcli106-' . getmypid();
       @mkdir($directory, 0700, true);
       $files = [];
@@ -32,7 +33,7 @@ return new Test(
       $serve = require __DIR__ . '/fixtures/origin.php';
       $ask = ['verify_peer' => true, 'verify_peer_name' => false, 'allow_self_signed' => true, 'capture_peer_cert' => true];
       $logs = [];
-      foreach (['A1', 'A2', 'B1', 'B2', 'B3'] as $name) {
+      foreach (['A1', 'A2', 'B1', 'B2', 'B3', 'C'] as $name) {
          $logs[$name] = "{$directory}/{$name}.log";
          touch($logs[$name]);
          $files[] = $logs[$name];
@@ -44,6 +45,8 @@ return new Test(
             . "Content-Length: 0\r\nConnection: close\r\n\r\n",
          '/to-b3' => "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.2:{$B3}/landing\r\n"
             . "Content-Length: 0\r\nConnection: close\r\n\r\n",
+         '/to-c' => "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{$C}/to-b2\r\n"
+            . "Content-Length: 0\r\nConnection: close\r\n\r\n",
          '/self' => "HTTP/1.1 302 Found\r\nLocation: /landed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
          default => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
       };
@@ -52,6 +55,7 @@ return new Test(
          $Client->configure(new HTTP_Client_CLI\Configs(host: $host, port: $port, secure: $secure, enableHTTP2: false));
          $Client->timeout = 3;
          $Client->connectTimeout = 2;
+         $Client->allowInsecureRedirect = true;
          $Response = $Client->request('GET', $URI);
 
          return [$Response->code, $Response->status];
@@ -78,6 +82,7 @@ return new Test(
          $PIDs[] = $serve("127.0.0.2:{$B1}", $route, $logs['B1'], ['local_cert' => $B] + $ask);
          $PIDs[] = $serve("127.0.0.2:{$B2}", $route, $logs['B2'], ['local_cert' => $B, 'verify_peer' => false]);
          $PIDs[] = $serve("127.0.0.2:{$B3}", $route, $logs['B3'], ['local_cert' => $Misnamed, 'verify_peer' => false]);
+         $PIDs[] = $serve("127.0.0.1:{$C}", $route, $logs['C']);
          usleep(300000);
 
          $trusted = ['cafile' => $bundle, 'local_cert' => $identity];
@@ -97,6 +102,9 @@ return new Test(
          $pinnedHop = $request('127.0.0.1', $A2, ['cafile' => $bundle, 'peer_fingerprint' => ['sha256' => $fingerprint]], '/to-b2');
          // @ (f) The same origin keeps the leg's context
          $sameHop = $request('127.0.0.1', $A2, $loosened, '/self');
+         // @ (g) A cleartext hop on the way does not lose the CA bundle
+         $clearHop = $request('127.0.0.1', $A2, ['cafile' => $bundle], '/to-c');
+         $clearHopLoosened = $request('127.0.0.1', $A2, $loosened, '/to-c');
 
          $Received = array_map($read, $logs);
       }
@@ -146,9 +154,15 @@ return new Test(
       );
 
       yield assert(
-         assertion: $loosenedHop[0] === 0 && $pinnedHop[0] === 0 && $landings($Received['B2']) === 1,
+         assertion: $loosenedHop[0] === 0 && $pinnedHop[0] === 0 && $landings($Received['B2']) === 2,
          description: 'Neither loosened verification nor a pin for another certificate lets a hop through: '
             . json_encode([$loosenedHop, $pinnedHop, $landings($Received['B2'])])
+      );
+
+      yield assert(
+         assertion: $clearHop === [200, 'OK'] && $clearHopLoosened[0] === 0 && count($Received['C']) === 2,
+         description: 'After a cleartext hop, the next origin is still verified with the options of the caller: '
+            . json_encode([$clearHop, $clearHopLoosened])
       );
 
       yield assert(
