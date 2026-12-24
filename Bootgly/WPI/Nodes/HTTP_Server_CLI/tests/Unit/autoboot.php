@@ -323,5 +323,7 @@ return new Suite(
       '1.159-shed_reload',
       // # 1.5.6: the hooks that the encoder reads do not kill the worker under the tracing JIT of PHP 8.5
       '1.160-encoder_hooks_jit_live',
+      // # 1.5.7: what an open multipart/form-data stream costs over HTTP/2
+      '1.161-http2_form_streams',
    ]
 );

@@ -35,6 +35,7 @@ use function min;
 use function ord;
 use function pack;
 use function rtrim;
+use function stripos;
 use function strlen;
 use function strncmp;
 use function strpbrk;
@@ -69,6 +70,7 @@ use Bootgly\WPI\Modules\HTTP2\HPACK;
 use Bootgly\WPI\Modules\HTTP2\Settings;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI as Server;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Downloading;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2\Bodies;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2\Stream;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
@@ -111,6 +113,15 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
     * plus the body) fit this batch alongside both send windows.
     */
    public const int DATA_BATCH = 1024 * 1024;
+   // @ Octets of a form gathered before its parser gets them: one transport
+   //   read, as over HTTP/1.1. A parser call and its disk write cost some
+   //   forty small DATA frames, and the peer picks the size of its frames.
+   private const int FORM_BATCH = TCP_Packages::READ;
+   // @ Octets a form may have in flight past the default window, which a round
+   //   trip of 50 ms would hold to about 1 MB/s. They go on to disk, so what
+   //   is retained does not grow; those a refusal finds on their way are
+   //   discarded (`Bodies::expect()`).
+   private const int FORM_CREDIT = 512 * 1024;
    // @ Large file segments reopen at most once per 4 KiB of useful credit.
    //   Small files retain byte-granular flow-control behavior, while a peer
    //   cannot turn every one-byte WINDOW_UPDATE on a huge file into a full
@@ -209,7 +220,11 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    public static int $list = 16384;
    /** @var int Stream resets tolerated per 10s window before GOAWAY (CVE-2023-44487) */
    public static int $resets = 64;
-   /** @var int Aggregate decoded request-body ceiling per HTTP/2 connection (default: 10 MiB). */
+   /**
+    * @var int Aggregate decoded request-body ceiling per HTTP/2 connection
+    * (default: 10 MiB). With what its multipart forms keep in memory, the
+    * allocator footprint of all of them is bounded by three times this.
+    */
    public static int $maxConnectionBodySize = 10 * 1024 * 1024;
    /** @var int HTTP/2-only request-body ceiling per worker (default: 64 MiB). */
    public static int $maxWorkerBodySize = 64 * 1024 * 1024;
@@ -437,6 +452,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    private static null|Closure $Prime = null;
    /** @var null|Closure(Request, TCP_Packages, string, string, array<string, string|array<int, string>>, string, int): void */
    private static null|Closure $Adopt = null;
+   /** What a form parser gets in place of the connection's package. */
+   private static null|Packages $Carrier = null;
 
 
    public function __construct ()
@@ -768,7 +785,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                         | (($retired <= self::RETIRED_MASK ? $retired : self::RETIRED_MASK) << self::RETIRED_SHIFT);
                      break;
                   }
-                  $this->reset($stream, Errors::StreamClosed);
+                  $this->discard($stream, $payload);
                   break;
                }
 
@@ -797,16 +814,33 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                //   or per-worker decoded-body ceiling. deny() closes the
                //   stream and releases every byte it already owned.
                $bytes = strlen($data);
-               if (
-                  strlen($Stream->body) + $bytes > Request::$maxBodySize
-                  || $this->Bodies->reserve($bytes, strlen($Stream->body)) === false
-               ) {
+               $held = strlen($Stream->body);
+               $received = $held + $bytes;
+               $limit = Request::$maxBodySize;
+               // ? The parser already took part of a form: count it whole
+               $form = $Stream->Downloading !== null;
+               if ($form) {
+                  $received = $Stream->received += $bytes;
+                  $limit = Request::$maxFileSize;
+               }
+               if ($received > $limit || $this->Bodies->reserve($bytes, $held) === false) {
                   if ($this->refuse($stream, 413) !== null) {
                      return States::Rejected;
                   }
                   break;
                }
                $Stream->body .= $data;
+               // ? A form goes to its parser a batch at a time; the last one
+               //   goes in dispatch(), which ends it
+               if ($form && $held + $bytes >= self::FORM_BATCH && ($flags & self::FLAG_END_STREAM) === 0) {
+                  $code = $this->ingest($Stream);
+                  if ($code !== 0) {
+                     if ($this->refuse($stream, $code) !== null) {
+                        return States::Rejected;
+                     }
+                     break;
+                  }
+               }
                if ($bytes > 0) {
                   $this->dataProgress += $bytes;
                   if ($this->dataProgress >= 4_096) {
@@ -933,7 +967,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                               || $Connection->status > self::STATUS_ESTABLISHED // @phpstan-ignore greater.alwaysFalse (pump() may close the connection)
                               || $Package->lingering > 0
                            ) {
-                              return States::Rejected;
+                              return $this->abandon($form);
                            }
                         }
                      }
@@ -943,7 +977,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                   //   Transfer them to the accounting transport writer before
                   //   this Complete boundary can hand execution to the router.
                   if ($this->outbox !== '' && ($this->flush($Package) === false || self::check($Package) === false)) {
-                     return States::Rejected;
+                     return $this->abandon($form);
                   }
                   if (
                      ($this->counters & self::FLAG_WATCH_DIRTY) !== 0
@@ -1021,6 +1055,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
 
                // ?: Block complete in one frame?
                if (($flags & self::FLAG_END_HEADERS) !== 0) {
+                  $trailed = $this->trailing;
                   if (
                      $this->ending === false
                      && $offset < $length
@@ -1063,13 +1098,13 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                                     || $Connection->status > self::STATUS_ESTABLISHED // @phpstan-ignore greater.alwaysFalse (pump() may close the connection)
                                     || $Package->lingering > 0
                                  ) {
-                                    return States::Rejected;
+                                    return $this->abandon($trailed);
                                  }
                               }
                            }
                         }
                         if ($this->outbox !== '' && ($this->flush($Package) === false || self::check($Package) === false)) {
-                           return States::Rejected;
+                           return $this->abandon($trailed);
                         }
                         if (($this->counters & self::FLAG_WATCH_DIRTY) !== 0) {
                            $this->watch();
@@ -1145,6 +1180,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                   $this->continuations = 0;
                   $block = $this->fragments;
                   $this->fragments = '';
+                  $trailed = $this->trailing;
                   // @ Ownership moved to the event-local HPACK decode input.
                   $this->reserve($this->measure());
                   if (
@@ -1189,13 +1225,13 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                                     || $Connection->status > self::STATUS_ESTABLISHED // @phpstan-ignore greater.alwaysFalse (pump() may close the connection)
                                     || $Package->lingering > 0
                                  ) {
-                                    return States::Rejected;
+                                    return $this->abandon($trailed);
                                  }
                               }
                            }
                         }
                         if ($this->outbox !== '' && ($this->flush($Package) === false || self::check($Package) === false)) {
-                           return States::Rejected;
+                           return $this->abandon($trailed);
                         }
                         if (($this->counters & self::FLAG_WATCH_DIRTY) !== 0) {
                            $this->watch();
@@ -1951,7 +1987,11 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                if (Request::$allowedHosts !== [] && Request::allow($memo[5]) === false) {
                   return $this->refuse($stream, 400);
                }
-               if ($size !== null && $size > Request::$maxBodySize) {
+               if (
+                  $size !== null
+                  && $size > min(Request::$maxBodySize, Request::$maxFileSize)
+                  && $size > (self::detect($map) === '' ? Request::$maxBodySize : Request::$maxFileSize)
+               ) {
                   return $this->refuse($stream, 413);
                }
             }
@@ -2248,7 +2288,11 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          }
 
          // ? Request body caps apply from the declared length on
-         if ($size !== null && $size > Request::$maxBodySize) {
+         if (
+            $size !== null
+            && $size > min(Request::$maxBodySize, Request::$maxFileSize)
+            && $size > (self::detect($map) === '' ? Request::$maxBodySize : Request::$maxFileSize)
+         ) {
             return $this->refuse($stream, 413);
          }
 
@@ -2425,9 +2469,24 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       }
 
       $deadline = 0;
+      $boundary = '';
       if ($this->ending === false) {
+         // ? A form with files is parsed as it arrives (same policy as HTTP/1.1)
+         $type = self::detect($map);
+         if ($type !== '') {
+            $boundary = RequestFrame::delimit($type);
+            if ($boundary === '') {
+               return $this->refuse($stream, 400);
+            }
+         }
+
          $now = (int) hrtime(true);
          $seconds = max(1, static::$maxRequestWallTime);
+         // ? The parser refuses a form past its own deadline, but only when
+         //   octets reach it: the stream ends with it, whatever the peer sends
+         if ($boundary !== '') {
+            $seconds = min($seconds, Decoder_Downloading::BODY_DEADLINE);
+         }
          $remaining = PHP_INT_MAX - $now;
          $timeout = $seconds > intdiv($remaining, self::NANOSECOND)
             ? $remaining
@@ -2465,6 +2524,29 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $Stream->fields = $map;
       if ($size !== null) {
          $Stream->length = $size;
+      }
+      if ($boundary !== '') {
+         $Request = new Request;
+         $Request->Body->waiting = true;
+         $Request->Body->streaming = true;
+         // ! Unknown until END_STREAM, whatever `content-length` says
+         $Request->Body->length = null;
+         $Downloading = new Decoder_Downloading;
+         $Downloading->init($boundary);
+         $Downloading->Request = $Request;
+         $Stream->Downloading = $Downloading;
+         // ? One that fits the default window needs no more
+         if ($size === null || $size > $this->Local->window) {
+            $credit = pack('N', self::FORM_CREDIT);
+            $Stream->supply += self::FORM_CREDIT;
+            $this->outbox .= Frame::pack(self::FRAME_WINDOW_UPDATE, 0, $stream, $credit);
+            // ! Once for the connection: with it granted, what the peer may still
+            //   send never falls below it (`$replenish` gives back sooner)
+            if ($this->supply < self::FORM_CREDIT) {
+               $this->supply += self::FORM_CREDIT;
+               $this->outbox .= Frame::pack(self::FRAME_WINDOW_UPDATE, 0, 0, $credit);
+            }
+         }
       }
       $this->RawStreams[$stream] = $Stream;
       $this->opened++;
@@ -2713,8 +2795,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       }
 
       /** @var TCP_Packages $Package */
+      $Downloading = $Stream->Downloading;
+      $received = $Downloading === null ? strlen($Stream->body) : $Stream->received;
       // ? Declared content-length must match the received body (RFC 9113 §8.1.1)
-      if ($Stream->length !== null && $Stream->length !== strlen($Stream->body)) {
+      if ($Stream->length !== null && $Stream->length !== $received) {
          // @ Stream already transitioned `$ended = true` before `dispatch()`:
          //   latch `$incompleteAborts` so undispatched/dispatched peers cannot
          //   rotate CL-mismatched uploads to bypass `R13-H1`.
@@ -2752,10 +2836,30 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          unset($fields['x-bootgly-test']);
       }
 
-      $Request = new Request;
+      // ? The form ends only here: no refusal comes after it, so the files it
+      //   hands over reach the encoder, which removes them. The caller does it
+      //   when the connection is lost before that
+      if ($Downloading !== null && $received > 0) {
+         $Request = $Downloading->Request;
+         $Request->Body->length = $received;
+         $code = $this->ingest($Stream);
+         if ($code !== 0) {
+            $this->incompleteAborts = max($this->incompleteAborts + 1, 2);
+            $this->refuse($Stream->id, $code);
+            return false;
+         }
+         $Stream->Downloading = null;
+      }
+      else {
+         $Request = new Request;
+      }
       /** @var Closure(Request, TCP_Packages, string, string, array<string, string|array<int, string>>, string, int): void $Adopt */
       $Adopt = self::$Adopt;
       $Adopt($Request, $Package, $Stream->method, $Stream->target, $fields, $Stream->body, $Stream->id);
+      if ($Downloading !== null) {
+         $Request->Body->length = $received;
+         $Request->Body->downloaded = $received;
+      }
       // ? A JSON body that could not be decoded within the bodies share of
       //   the worker budget is refused before any handler decodes it — a
       //   stream without a body has nothing to price (`check()` passes an
@@ -2934,8 +3038,11 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          }
          if ($ended === false) {
             $this->incompleteAborts = max($this->incompleteAborts + 1, 2);
+            $this->Bodies->expect($Stream->supply, $this->supply);
+            // ! The answer is complete: the peer may stop sending, and still
+            //   read it (RFC 9113 §8.1)
             $this->outbox .= Frame::pack(
-               self::FRAME_RST_STREAM, 0, $stream, pack('N', Errors::Cancel->value)
+               self::FRAME_RST_STREAM, 0, $stream, pack('N', Errors::None->value)
             );
          }
          if ($this->hold() === false) {
@@ -2957,8 +3064,57 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
     */
    private function refuse (int $stream, int $code): null|States
    {
+      // ! Refused at its head, with a body to come: the stream was never opened
+      $bodied = $this->ending === false && isSet($this->RawStreams[$stream]) === false;
+
+      $State = $this->deny($stream, $code);
+      if ($bodied && $State === null) {
+         // ! The answer is complete: the peer may stop sending, and still read
+         //   it (RFC 9113 §8.1)
+         $this->outbox .= Frame::pack(
+            self::FRAME_RST_STREAM, 0, $stream, pack('N', Errors::None->value)
+         );
+         $this->Bodies->expect($this->Local->window, $this->supply);
+      }
+
       // :
-      return $this->deny($stream, $code);
+      return $State;
+   }
+
+   /**
+    * Reject a package whose request is complete, but whose connection was lost
+    * before the encoder could have it.
+    *
+    * @param bool $bodied Whether a body, or the trailers after it, ended the
+    *        request: `Server::$Request` is then the one that may own files,
+    *        and no encoder will remove them.
+    */
+   private function abandon (bool $bodied): States
+   {
+      if ($bodied) {
+         Server::$Request->clean();
+      }
+
+      // :
+      return States::Rejected;
+   }
+
+   /**
+    * Take the DATA of a stream that is closed, or that the peer has ended.
+    *
+    * ! A method of its own: the same test written in `decode()` costs every
+    *   DATA frame some 250 instructions, though it never runs for them.
+    */
+   private function discard (int $stream, int $payload): void
+   {
+      // ?: On its way when the server ended the stream (RFC 9113 §5.1). The
+      //    peer did nothing to be charged for, and the reset has told it
+      if (isSet($this->RawStreams[$stream]) === false && $this->Bodies->discard($payload)) {
+         return;
+      }
+
+      // @
+      $this->reset($stream, Errors::StreamClosed);
    }
 
    /**
@@ -3004,6 +3160,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          }
          $removed = true;
       }
+      else if ($stream === $this->peak && $this->ending === false && $error !== Errors::StreamClosed) {
+         // ! Reset at its head, with a body to come: the stream was never opened
+         $this->Bodies->expect($this->Local->window, $this->supply);
+      }
 
       // @ Bound server-emitted error RST_STREAM amplification (H-HSC-21):
       //   charge `count()` BEFORE `park()` (mirroring `FRAME_RST_STREAM`) so
@@ -3022,6 +3182,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       }
       if ($incomplete) {
          $this->incompleteAborts = max($this->incompleteAborts + 1, 2);
+         $this->Bodies->expect($Stream->supply, $this->supply);
       }
 
       if ($removed) {
@@ -3805,6 +3966,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                return true;
             }
 
+            $form = $Stream->Downloading !== null;
             $released = $Stream->Buffers->retained;
             unset($this->RawStreams[$id], $this->outputDeadlines[$id], $this->backlogOffsets[$id], $this->streamDrainProgress[$id], $this->streamSent[$id]);
             if ($this->opened > 0) {
@@ -3821,15 +3983,26 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                return true;
             }
             $this->incompleteAborts = max($this->incompleteAborts + 1, 2);
+            $this->Bodies->expect($Stream->supply, $this->supply);
             if ($this->churn >= 2) {
                $this->abortedAt = $now;
             }
 
+            // ? A form past its deadline gets the 408 of HTTP/1.1, and a reset
+            //   that lets the client read it (RFC 9113 §8.1)
+            if ($form) {
+               $this->outbox .= Frame::pack(
+                  self::FRAME_HEADERS,
+                  self::FLAG_END_HEADERS | self::FLAG_END_STREAM,
+                  $id,
+                  HPACK::encode([[':status', '408']])
+               );
+            }
             $this->outbox .= Frame::pack(
                self::FRAME_RST_STREAM,
                0,
                $id,
-               pack('N', Errors::EnhanceYourCalm->value)
+               pack('N', ($form ? Errors::None : Errors::EnhanceYourCalm)->value)
             );
             $requests = true;
             continue;
@@ -5452,6 +5625,77 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          null,
          Request::class
       );
+   }
+
+   /**
+    * The media type of a request head that announces a form with files
+    * (`multipart/form-data`), `''` for any other. The last of a repeated field
+    * counts, as over HTTP/1.1.
+    *
+    * @param array<string, string|array<int, string>> $fields
+    */
+   private static function detect (array $fields): string
+   {
+      $type = $fields['content-type'] ?? '';
+      if (is_array($type)) {
+         $type = $type[count($type) - 1] ?? '';
+      }
+
+      return stripos($type, 'multipart/form-data') === 0 ? $type : '';
+   }
+
+   /**
+    * Hand the gathered octets of a form to its parser, which ends the form
+    * once `Body->length` is known and reached.
+    *
+    * It never sees the connection's package: when it ends it clears the package's decoder,
+    * and it refuses in HTTP/1.1 bytes. It gets one that carries nothing, and the stream
+    * answers with the status returned here.
+    *
+    * @return int `0`, or the status that refuses the request.
+    */
+   private function ingest (Stream $Stream): int
+   {
+      /** @var Decoder_Downloading $Downloading */
+      $Downloading = $Stream->Downloading;
+      $Carrier = self::$Carrier ??= new class extends Packages {
+         public function __construct ()
+         {}
+         /** @param resource $Socket */
+         public function writing (&$Socket, null|int $length = null): bool
+         {
+            return false;
+         }
+         /** @param resource $Socket */
+         public function reading (&$Socket): bool
+         {
+            return false;
+         }
+      };
+      $Carrier->rejected = false;
+
+      $data = $Stream->body;
+      $bytes = strlen($data);
+      $Stream->body = '';
+      $this->Bodies->release($bytes);
+
+      $held = $Downloading->Bodies->retained;
+      $State = $Downloading->decode($Carrier, $data, $bytes);
+      // ! What the parser keeps in memory counts with the other bodies of the
+      //   connection: one connection never takes the whole share of the worker
+      $fits = $this->Bodies->count($Downloading->Bodies->retained - $held);
+
+      // ?: Ended, or refused: never `0` without a complete form
+      if ($State !== States::Incomplete) {
+         return $State === States::Complete ? 0 : ($Downloading->refused ?: 400);
+      }
+
+      // ! A connection opens many forms at once: none keeps a descriptor
+      //   between its batches
+      $Downloading->suspend();
+
+      // :
+      return $fits ? 0 : 413;
    }
 
    /** Opt this connection's read loop into zero-copy offset slicing for pipelined frames. */

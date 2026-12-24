@@ -37,6 +37,7 @@ use SQLite3Stmt;
 use Throwable;
 
 use Bootgly\ABI\Events\Emitter;
+use Bootgly\ADI\Database\Announcements;
 use Bootgly\ADI\Database\Operation as DatabaseOperation;
 use Bootgly\ADI\Database\Operation\OperationStates;
 use Bootgly\ADI\Database\Operation\Result;
@@ -175,7 +176,7 @@ class SQLite extends Driver
 
          // @ Events — SQL connection opened (guarded: zero-alloc when no listeners)
          $Emitter = Emitter::$Instance;
-         $Emitter->check(Events::Connected) && $Emitter->emit(Events::Connected, $this->Connection);
+         $Emitter->check(Events::Connected) && Announcements::interject(Events::Connected, $this->Connection);
       }
 
       // ? Pool liveness — attach a placeholder stream (SQLite has no wire socket).

@@ -29,6 +29,9 @@ return new Test(
 
       $Stray = new Connection($Database->Config);
       $StrayOperation = new Operation($Stray, 'SELECT 2 AS value');
+      // ! One this pool served, on a connection it no longer counts
+      $StrayOperation->Pool = $Database->Pool;
+      $StrayOperation->Protocol = $Operation->Protocol;
       $StrayOperation->fail('stray');
       $Database->Pool->release($StrayOperation);
 
@@ -36,6 +39,21 @@ return new Test(
          assertion: $Database->Pool->created === 1 && count($Database->Pool->busy) === 1,
          description: 'Releasing an untracked connection does not decrement created count'
       );
+
+      // ! A connection another pool holds: this one refuses the pin, and never closes it
+      [$other, $far] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+      $Stray->attach($other);
+      $Pinned = new Operation($Stray, 'SELECT 3 AS value');
+      $Database->Pool->assign($Pinned);
+
+      yield assert(
+         assertion: $Pinned->error === 'Database operation lost the connection it was pinned to.'
+            && is_resource($Stray->socket)
+            && $Database->Pool->created === 1,
+         description: 'A refused pin leaves the connection of another pool open'
+      );
+      $Stray->disconnect();
+      fclose($far);
 
       $Operation->fail('boom');
       $Database->Connection->disconnect();

@@ -29,9 +29,9 @@ use Bootgly\ABI\Configs as Configuring;
 class Configs implements Configuring
 {
    // * Config
-   /** Maximum bytes of a single uploaded file. */
+   /** Maximum bytes of a multipart body, and of each uploaded file in it. */
    public private(set) null|int $maxFileSize;
-   /** Maximum bytes of a request body. */
+   /** Maximum bytes of any other request body. */
    public private(set) null|int $maxBodySize;
    /** Maximum header field lines of one HTTP/1 request (more is answered `431`). */
    public private(set) null|int $maxHeaderFields;

@@ -23,6 +23,7 @@ use Bootgly\WPI\Endpoints\Servers\Lifetime;
 use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers\Shares;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Downloading;
 
 
 /**
@@ -51,6 +52,12 @@ final class Stream implements Lifetime
    // # Request body (DATA frames accumulate here until END_STREAM)
    public string $body = '';
    public Bodies $Bodies;
+   // @ Parser of a `multipart/form-data` body: it takes `$body` a batch at a
+   //   time, and writes the files to disk.
+   public null|Decoder_Downloading $Downloading = null;
+   // @ Octets of a form received, those `$Downloading` already took included
+   //   (the `$body` of any other request holds all of its own).
+   public int $received = 0;
 
    // * Metadata
    public readonly int $id;
@@ -176,6 +183,13 @@ final class Stream implements Lifetime
       if ($this->body !== '') {
          $this->Bodies->release(strlen($this->body));
          $this->body = '';
+      }
+      // ? An upload cut short: its temporary files go with it
+      if ($this->Downloading !== null) {
+         $Downloading = $this->Downloading;
+         $this->Downloading = null;
+         $this->Bodies->count(-$Downloading->Bodies->retained);
+         $Downloading->disconnect();
       }
 
       if ($this->chunks !== []) {

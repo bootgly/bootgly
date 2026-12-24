@@ -109,5 +109,19 @@ return new Suite(
       '13.1-response_timeout_range',
       // # 1.5.0: the E2E harness listens before it forks its mock server
       '9.5-harness-listen_refusal',
+      // # 1.5.7: a request that changes connection keeps the loop until it is placed or
+      //   fails, and over HTTP/2 a POST the origin may have processed is never sent again
+      '11.3-h2-replay_held',
+      // # 1.5.7: a request lost with its reused HTTP/1.1 connection goes out again only when
+      //   its method is idempotent, or when none of it was sent
+      '14.1-reuse-lost_connection',
+      // # 1.5.7: a request that waits for an HTTP/2 stream always ends, and one made for an
+      //   origin is never sent to the next one the client is configured for
+      '11.4-h2-queued_wait',
+      '7.7-configure-pending_requests',
+      // # 1.5.7: a queued request leaves by any connection of the pool that can take it, and the
+      //   requests of an embedded client wait and end by the same rules
+      '11.5-h2-queued_pool',
+      '8.7-embedded-waiting_requests',
    ]
 );

@@ -39,6 +39,7 @@ use WeakReference;
 use Bootgly\ABI\Events\Emitter;
 use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Events\Scheduler;
+use Bootgly\ADI\Database\Announcements;
 use Bootgly\ADI\Database\Config as DatabaseConfig;
 use Bootgly\ADI\Database\Connection;
 use Bootgly\ADI\Database\Connection\ConnectionStates;
@@ -379,6 +380,12 @@ class MySQL extends Driver
 
       if ($Operation->state === OperationStates::Authenticating) {
          $state = $this->read($Operation);
+
+         // ? Its deadline passed while a listener of `Connected` waited: nothing of
+         //   it was sent, so the session it opened serves the next caller.
+         if ($state === OperationStates::Querying && $Operation->expire()) {
+            return $Operation;
+         }
 
          if ($state !== OperationStates::Authenticating) {
             return $this->advance($Operation);
@@ -775,9 +782,10 @@ class MySQL extends Driver
 
       // @ Detach the operation from the wire — its response is applied to a
       //   stand-in nobody waits for, so the object the pool took away is
-      //   never read, written or resolved by this driver again.
+      //   never read, written or resolved by this driver again. It is failed
+      //   from the start, so its end is not announced (see `Operation::fail()`).
       $Stand = new Operation(null, $Operation->SQL);
-      $Stand->state = OperationStates::Reading;
+      $Stand->state = OperationStates::Failed;
       $Stand->statement = $Operation->statement;
       $Stand->prepared = $Operation->prepared;
 
@@ -831,7 +839,7 @@ class MySQL extends Driver
       }
 
       $Stand = new Operation(null, self::RESET);
-      $Stand->state = OperationStates::Reading;
+      $Stand->state = OperationStates::Failed;
       $this->Reset = $Stand;
 
       // @ Its place in the FIFO is its place on the wire: behind a head whose
@@ -906,6 +914,35 @@ class MySQL extends Driver
             return array_shift($Queue);
          }
       }
+   }
+
+   /**
+    * Probe an idle session before the pool lends it (see `Driver::probe()`).
+    * The server never speaks unasked except to say goodbye (4031): any packet ends it.
+    */
+   public function probe (): bool
+   {
+      // ?: Answers are still owed here — the next reader takes them; only a
+      //    hang-up with nothing left to read ends the session now
+      $socket = $this->Connection->socket;
+      $owed = $this->Pipeline !== [];
+
+      if ($owed && is_resource($socket) && feof($socket) === false) {
+         return true;
+      }
+
+      // ?:
+      if ($owed === false && $this->Connection->listen() === '') {
+         return true;
+      }
+
+      // @ Nobody asked for this: its end is not announced
+      $Idle = new Operation(null, '');
+      $Idle->state = OperationStates::Failed;
+      $this->abort($Idle, 'MySQL socket closed.');
+
+      // :
+      return false;
    }
 
    /**
@@ -1643,9 +1680,24 @@ class MySQL extends Driver
       if ($first === 0x00) {
          $this->Authentication->authenticated = true;
 
+         $this->Connection->transition(ConnectionStates::Authenticated);
+
          // @ Events — SQL connection authenticated (guarded: zero-alloc when no listeners)
+         $socket = $this->Connection->socket;
          $Emitter = Emitter::$Instance;
-         $Emitter->check(Events::Connected) && $Emitter->emit(Events::Connected, $this->Connection);
+         $Emitter->check(Events::Connected) && Announcements::interject(Events::Connected, $this->Connection);
+
+         // ? The session was lost, or the operation given up, while a listener waited:
+         //   the connection may carry somebody else's handshake by now.
+         if ($this->Connection->socket !== $socket) {
+            if ($Operation->finished) {
+               return $Operation;
+            }
+
+            $Operation->quarantine = true;
+
+            return $Operation->fail('MySQL connection was torn down before the query was sent.');
+         }
 
          $this->Connection->transition();
          $Operation->state = OperationStates::Querying;
@@ -1783,7 +1835,6 @@ class MySQL extends Driver
       //   off the wire, so nothing is resolved and no query event is emitted.
       if ($this->abandoned) {
          $this->discard($Operation);
-         $this->Connection->transition();
 
          return $Operation->fail('MySQL abandoned command response was drained.');
       }
@@ -1811,7 +1862,6 @@ class MySQL extends Driver
       $Operation->affected = $affected;
 
       $this->discard($Operation);
-      $this->Connection->transition();
 
       // :
       return $Operation->resolve(new Result(
@@ -1839,7 +1889,6 @@ class MySQL extends Driver
       // ? Command errors leave the session usable — keep the connection Ready.
       if ($this->Authentication->authenticated) {
          $this->discard($Operation);
-         $this->Connection->transition();
       }
 
       // : The errno is the locale-independent identity — the message half of

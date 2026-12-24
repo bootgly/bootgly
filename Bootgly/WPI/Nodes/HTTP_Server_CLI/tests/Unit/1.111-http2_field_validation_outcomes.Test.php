@@ -69,9 +69,8 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
  *   the scheme check before the method policy; the method policy before the
  *   authority resolution; the authority grammar before the body cap, which an
  *   otherwise valid 20 MB declaration shows live (413). The 413 and the 400
- *   to the open 20 MB requests are each a lone HEADERS END_STREAM, no
- *   `RST_STREAM(NO_ERROR)` after it: the shape of open defect WPI COMPLIANCE
- *   DEC-9, whose fix flips those rows.
+ *   to the open 20 MB requests are each a HEADERS END_STREAM followed by
+ *   `RST_STREAM(NO_ERROR)`: the client may stop sending and still read it.
  *
  * Not pinned here: a value that starts or ends with SP/HTAB (accepted today,
  * malformed under §8.2.1 — WPI COMPLIANCE DEC-6) and trailer fields
@@ -315,13 +314,12 @@ return new Test(
                'TRACE over the wrong scheme' => $Reset(69),
                'TRACE without any authority' => $Canned(71, '501'),
                'TRACE with a userinfo authority' => $Canned(73, '501'),
-               // ! The shape of open defect WPI COMPLIANCE DEC-9 in both rows
-               //   below: the answer to a stream the client has not ended
-               //   carries no RST_STREAM(NO_ERROR) — a fix of DEC-9 flips them.
-               //   The first one also proves the body cap live, so the 400
-               //   after it proves the authority grammar runs first.
-               '20 MB declared body alone' => $Canned(75, '413'),
-               '20 MB declared body with a userinfo authority' => $Canned(77, '400'),
+               // ! The answer to a stream the client has not ended comes with
+               //   RST_STREAM(NO_ERROR) (RFC 9113 §8.1). The first one also
+               //   proves the body cap live, so the 400 after it proves the
+               //   authority grammar runs first.
+               '20 MB declared body alone' => ['frames' => [...$Canned(75, '413')['frames'], '75 RST 0'], 'seen' => null],
+               '20 MB declared body with a userinfo authority' => ['frames' => [...$Canned(77, '400')['frames'], '77 RST 0'], 'seen' => null],
             ])
             ->assert();
 
