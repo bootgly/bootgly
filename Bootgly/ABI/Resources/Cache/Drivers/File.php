@@ -45,6 +45,7 @@ use RecursiveIteratorIterator;
 use RuntimeException;
 use SplFileInfo;
 
+use Bootgly\ABI\Context;
 use Bootgly\ABI\IO\FS\File as FSFile;
 use Bootgly\ABI\Resources\Cache\Atomic;
 use Bootgly\ABI\Resources\Cache\Config;
@@ -558,7 +559,7 @@ class File extends Driver implements Atomic
             Config::forget();
          }
          else {
-            @mkdir($this->Config->path, 0775, true);
+            @Context::share($this->Config->path);
          }
       }
 

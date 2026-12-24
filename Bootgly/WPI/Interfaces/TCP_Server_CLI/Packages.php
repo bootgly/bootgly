@@ -14,6 +14,7 @@ namespace Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use const PHP_EOL;
 use const PHP_INT_MAX;
 use const SEEK_SET;
+use const STREAM_PEEK;
 use const STREAM_SHUT_WR;
 use function array_key_exists;
 use function array_key_first;
@@ -27,6 +28,7 @@ use function fopen;
 use function fread;
 use function fseek;
 use function fstat;
+use function function_exists;
 use function fwrite;
 use function get_resource_type;
 use function hrtime;
@@ -41,11 +43,16 @@ use function lstat;
 use function max;
 use function microtime;
 use function min;
+use function ord;
 use function restore_error_handler;
 use function set_error_handler;
 use function spl_object_id;
 use function sprintf;
+use function stream_get_meta_data;
+use function stream_select;
+use function stream_socket_get_crypto_status;
 use function stream_socket_get_name;
+use function stream_socket_recvfrom;
 use function stream_socket_shutdown;
 use function strlen;
 use function substr;
@@ -70,6 +77,7 @@ use Bootgly\WPI\Endpoints\Servers\Feeding;
 use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Endpoints\Servers\Packages as Server_Packages;
 use Bootgly\WPI\Endpoints\Servers\Resuming;
+use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI as Server;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
@@ -84,6 +92,30 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     * such a read holds `READ` bytes, whatever its length.
     */
    public const int READ = 65_536;
+   /**
+    * TLS records behind the first one of a read (`pull()`): how many of them
+    * one wakeup takes at most, and how many bytes the read may hold with them.
+    * An HTTP/2 frame takes 9 bytes at least and completes one request at most,
+    * so records that join a read do not bring it past the 256 requests its
+    * decoder answers in one. The look asks for as much, record headers included.
+    * Only behind a record without data, one more may join, whatever its length.
+    */
+   private const int PULL = 32;
+   private const int PULL_BYTES = 2_304;
+   private const int PULL_PEEK = 2_560;
+   /**
+    * The most a TLS record carries. A read that asks for less could leave the
+    * rest of one inside OpenSSL, where no event reports it.
+    */
+   private const int RECORD = 16_384;
+   /**
+    * Wakeups of the worker that take one record without a look at the kernel
+    * queue, after a look that found none to take: a level-triggered loop gains
+    * nothing from the look alone. With the look they make 7: a period of 8 falls
+    * in step with a client that keeps 4 or 8 requests open, and may always look
+    * behind the last of them.
+    */
+   private const int PULL_LULL = 6;
    /**
     * Lingering close (RFC 9112 §9.6): how many bytes a connection that
     * closes after its last response — a rejection, `Connection: close` —
@@ -420,6 +452,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    //   handles simultaneous multi-instance re-entrancy (`1.139`) and direct
    //   out-of-loop `decode()` calls without pinning strong static refs.
    private static int $readingDepth = 0;
+   //   Wakeups of this worker left before `pull()` looks at a queue again
+   private static int $lull = 0;
    private static null|self $OffsetOwner = null;
    private static null|Decoder $OffsetTarget = null;
    /** @var null|WeakMap<self, Decoder> */
@@ -848,10 +882,10 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    public private(set) bool $drained = false;
    /**
     * Whether `Connections::accept()` proved PHP's stream read buffer is `0` on
-    * this socket. Only unbuffered accepted plain TCP connections may claim
-    * `$drained = true` on a short read; adopted or direct test connections stay
-    * `false` and re-arm. Stamped by `Connections::admit()` through a closure
-    * bound to `Connection`'s scope.
+    * this socket. Only unbuffered accepted connections may claim `$drained =
+    * true`: plain TCP on a short read, TLS on an empty queue (`pull()`). Adopted
+    * or direct test connections stay `false` and re-arm. Stamped by
+    * `Connections::admit()` through a closure bound to `Connection`'s scope.
     */
    protected bool $unbuffered {
       get => ($this->flags & 256) !== 0;
@@ -1177,6 +1211,17 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                   if ($this->expired) {
                      $this->expired = false;
                      unset(self::$Torn[$this]);
+                  }
+                  // ? One read, one record: the others may be here already. A
+                  //   multiplexed protocol takes them now, and an edge-triggered
+                  //   loop is spared a re-arm when there are none. Behind a full
+                  //   record there is nearly always another (an upload)
+                  if (
+                     $received < self::RECORD
+                     && ($this->flags & 256) !== 0
+                     && ($this->Decoder instanceof Resuming || Server::$Event instanceof Poll)
+                  ) {
+                     $received += $this->pull($Connection, $Socket, $input);
                   }
                }
                else if (
@@ -1558,6 +1603,117 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
 
       return $this->settle($input, $inputLength, $Decoder, $state);
+   }
+   /**
+    * Look at the kernel queue behind the TLS record just read, and take the
+    * records of a multiplexed protocol (`Resuming`: HTTP/2) that wait there.
+    *
+    * OpenSSL hands over one record per read, and a peer that gets one answer
+    * at a time sends its next requests one record each: read one per wakeup,
+    * they would never be answered together again.
+    *
+    * The look is a raw peek, under OpenSSL, so it consumes nothing:
+    *
+    * - an empty queue is the proof `$drained` asks for: the record before it
+    *   was read whole, so OpenSSL holds nothing either;
+    * - only whole records that can carry data are taken. One that has not
+    *   ended, an alert and a key update stay in the queue, and the next wakeup
+    *   finds them first, as it would without this;
+    * - every other protocol keeps one record per wakeup: their limits count
+    *   what one read brings.
+    *
+    * @param Connection $Connection
+    * @param resource $Socket
+    * @param string $input The bytes of the read, which the records join.
+    *
+    * @return int The bytes that joined.
+    */
+   private function pull (Connection $Connection, &$Socket, string &$input): int
+   {
+      // ! What the read may still take
+      $room = $this->Decoder instanceof Resuming
+         ? self::PULL_BYTES - strlen($input)
+         : 0;
+      $edge = Server::$Event instanceof Poll && Server::$Event->edge;
+      // ?
+      if ($edge === false) {
+         if ($room <= 0) {
+            return 0;
+         }
+         if (self::$lull > 0) {
+            self::$lull--;
+
+            return 0;
+         }
+      }
+
+      // @ `false`: nothing waits (`EAGAIN`). `''`: the FIN does.
+      $queue = @stream_socket_recvfrom($Socket, $room > 0 ? self::PULL_PEEK : 1, STREAM_PEEK);
+      if ($queue === false) {
+         $this->drained = true;
+         self::$lull = self::PULL_LULL;
+
+         return 0;
+      }
+      if ($room <= 0) {
+         return 0;
+      }
+
+      // @@ Record by record: type (23 = application data), version, length
+      $length = strlen($queue);
+      $offset = 0;
+      $pulled = 0;
+      $records = 0;
+      while ($records < self::PULL && $offset + 5 < $length && $queue[$offset] === "\x17") {
+         $size = (ord($queue[$offset + 3]) << 8) | ord($queue[$offset + 4]);
+         $offset += 5 + $size;
+         // ? Too short for a frame of 9 bytes and its tag (an alert takes 19, a key update 22, an empty record of
+         //   TLS 1.2 24), not whole, or too much for one read
+         if ($size < 25 || $offset > $length || $size > $room - $pulled) {
+            break;
+         }
+
+         try {
+            $buffer = @fread($Socket, self::RECORD); // @phpstan-ignore-line
+         }
+         catch (Throwable) {
+            $buffer = false;
+         }
+         if ($buffer === false || $buffer === '') {
+            // ? A damaged record, or an alert: it ended the session, and no event
+            //   tells that twice. The next pass reads once more, to close
+            if ($buffer === false || stream_get_meta_data($Socket)['eof']) {
+               $Ended = $Socket;
+               Server::$Event->defer((int) hrtime(true), static function () use ($Connection, $Ended): void {
+                  if ($Connection->status <= self::STATUS_ESTABLISHED && is_resource($Ended)) {
+                     $Connection->reading($Ended);
+                  }
+               });
+            }
+            // ? A record without data after all, and OpenSSL may hold part of the
+            //   one behind it: marked as `reading()` does. Its rest brings an event
+            else {
+               $this->expired = true;
+               self::$Torn ??= new WeakMap;
+               self::$Torn[$this] = time();
+            }
+            break;
+         }
+
+         $bytes = strlen($buffer);
+         $input .= $buffer;
+         $pulled += $bytes;
+         $records++;
+         // ? More than the record can carry (16 bytes are its tag): OpenSSL passed
+         //   over one without data, and what was seen of the queue is out of step
+         if ($bytes > $size - 16) {
+            break;
+         }
+      }
+      self::$lull = $records > 0 ? 0 : self::PULL_LULL;
+
+      // :
+      return $pulled;
    }
    /**
     * Perform one bounded non-blocking follow-up read (`<= READ`) immediately
@@ -3070,8 +3226,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     * transport/event-registration failure — a failed TLS write included,
     * which PHP reports as a zero-byte write. A failed TLS write is told from
     * a full socket by the warning its retry raises, caught by a handler of
-    * its own whatever the application's handler returns, or by a peer
-    * already gone.
+    * its own whatever the application's handler returns, by a peer already
+    * gone, or by the state of the session (`diagnose()`).
     *
     * @param resource $Socket
     */
@@ -3125,13 +3281,29 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          // ? A failed write never recovers: a dead TLS session parked behind
          //   the write watcher would spin the worker on a socket that stays
          //   writable until the write deadline. Fail as plain TCP does. The
-         //   failure warns, except after a reset on OpenSSL 3.0, where only
-         //   the lost peer tells it from a full socket.
+         //   failure warns, except on OpenSSL 3.0: after a reset, where only
+         //   the lost peer tells it from a full socket, and after a fatal
+         //   alert (`diagnose()`).
          if (
             $sent === 0
             && ($failed || @stream_socket_get_name($Socket, true) === false)
          ) {
             $sent = false;
+         }
+         else if ($sent === 0 && self::diagnose($Socket)) {
+            // @ A session that lives (its peer only ended its half, and the
+            //   socket has just got room) takes bytes now, or fills the socket.
+            //   Before PHP 8.6, one whose send buffer the system keeps below
+            //   two records may do neither, and is cut
+            try {
+               $sent = @fwrite($Socket, $buffer, $length); // @phpstan-ignore-line
+            }
+            catch (Throwable) {
+               $sent = false;
+            }
+            if ($sent === 0 && self::diagnose($Socket)) {
+               $sent = false;
+            }
          }
       }
 
@@ -3170,6 +3342,33 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
 
       return true;
+   }
+   /**
+    * Tell a TLS session that seems dead from a full socket, after a write that
+    * moved nothing and gave no warning.
+    *
+    * PHP 8.6 knows what the write waits for: nothing, when it failed. Before it,
+    * a dead session is one whose peer has ended on a socket with room.
+    *
+    * @param resource $Socket
+    */
+   private static function diagnose ($Socket): bool
+   {
+      // ?: 0 = `STREAM_CRYPTO_STATUS_NONE`
+      if (function_exists('stream_socket_get_crypto_status')) {
+         return stream_socket_get_crypto_status($Socket) === 0;
+      }
+      if (stream_get_meta_data($Socket)['eof'] === false) {
+         return false;
+      }
+
+      // @
+      $read = null;
+      $write = [$Socket];
+      $except = null;
+
+      // :
+      return @stream_select($read, $write, $except, 0) === 1;
    }
    /** Advance deferred write progress and refresh `$pendingSince` per quantum. */
    private function advance (int $bytes): void

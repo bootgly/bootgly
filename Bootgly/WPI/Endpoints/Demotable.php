@@ -31,6 +31,7 @@ use function hexdec;
 use function implode;
 use function in_array;
 use function is_array;
+use function is_dir;
 use function is_link;
 use function is_string;
 use function is_writable;
@@ -100,7 +101,7 @@ trait Demotable
    private null|string $notice = null;
    /** The fallback File sink store() installed for a Daemon with no sinks configured — see retire(). */
    private null|FileHandler $Fallback = null;
-   /** What a root launch found wrong with `storage/logs` — said even when the fallback yields. */
+   /** What the launch found wrong with the storage (`storage/logs` alone when root demotes) — said even when the fallback yields. */
    private null|string $issue = null;
    /** Whether store() already decided — it runs once, as soon as the transport is configured. */
    private bool $stored = false;
@@ -123,7 +124,9 @@ trait Demotable
     * held. A project that configured `Logger::$Sinks` keeps them, and the
     * fallback stands in only until start(): a sink registered in between — the
     * Web App's own File sink, at that very path — takes its place, notice
-    * included (see retire()). Either way, on a root launch with a runtime
+    * included (see retire()). A storage the launch refuses is said in that
+    * notice, with its remedy, or in its place when no log file can be made
+    * there. Either way, on a root launch with a runtime
     * `user` NO root process ever holds a file sink: the file root would
     * create — through whatever the runtime identity left at that pathname
     * since the last boot handed it the directory — is exactly the write a
@@ -176,6 +179,19 @@ trait Demotable
       //   sinks is the one that keeps writing through them — the notice waits
       //   for start(), where the fallback is confirmed or yields
       if (posix_getuid() !== 0 || $this->user === null) {
+         // ? A storage this identity refuses: said here, on the launch, or
+         //   nowhere. It takes the log files with it when `logs/` has yet to be
+         //   made, and always from root, whose sink walks the path on every
+         //   write: the notice would promise files that are never written
+         if (Context::prepare(create: false) === false) {
+            $reason = Context::$reason;
+            $logged = posix_getuid() !== 0 && is_dir(Context::locate('logs'));
+            $lost = $logged
+               ? 'no session or upload is kept there'
+               : 'nothing is kept there — sessions, uploads, logs';
+            $this->issue = "{$this->prefix()} is refused, and {$lost}: {$reason}@.;";
+            $notice = $logged && $notice !== null ? "{$notice} — {$this->issue}" : $this->issue;
+         }
          Logger::$Sinks = $Sinks;
          $this->notice = $notice;
 
@@ -265,6 +281,7 @@ trait Demotable
       //   identity may be able to write there on its own
       $issue = null;
       $pinned = null;
+      $localCause = null;
       if (Context::$project !== '' && Context::$root !== '') {
          [$localCause, $pinned] = $this->confirm($this->base(), $UID);
          if ($localCause !== null) {
@@ -279,8 +296,11 @@ trait Demotable
       }
       // ? Said even when the project brought its own sinks — it is the one
       //   signal the operator gets when those sinks cannot write there
+      //   (and in the notice's place when a refused storage has no `logs/`
+      //   yet: the runtime identity will not make one there either)
       if ($issue !== null) {
-         $notice = $notice === null ? $issue : "$notice — $issue";
+         $logged = $localCause === null || is_dir(Context::locate('logs'));
+         $notice = $logged && $notice !== null ? "$notice — $issue" : $issue;
       }
 
       // ! The notice waits for settle(): the daemon master is itself forked
@@ -351,6 +371,8 @@ trait Demotable
          $cache = str_starts_with($name, 'cache');
          $name = $this->qualify($name);
          $path = $local ? Context::locate($name) : BOOTGLY_STORAGE_DIR . $name;
+         // ! As it goes into a command to paste
+         $target = Context::quote($path);
 
          $refusal = null;
          if ($localCause !== null) {
@@ -372,7 +394,7 @@ trait Demotable
                      && (int) $entry['uid'] !== $UID
                      && str_starts_with($issue, "{$prefix}{$name} ");
                   $refusal = $foreign
-                     ? "{$issue} The workers run as {$this->user} and write there: `chown -R {$this->user}: {$path}` before starting."
+                     ? "{$issue} The workers run as {$this->user} and write there: `chown -R {$this->user}: {$target}` before starting."
                      : $issue;
                }
             }
@@ -392,7 +414,7 @@ trait Demotable
                if ($open !== 0) {
                   $found = decoct((int) $entry['mode'] & 0o777);
                   $wanted = decoct($mode);
-                  $refusal = "{$prefix}{$name} is group/world-writable ({$found}): its workers require {$wanted}. Run `chmod {$wanted} {$path}` as {$this->user} — it owns it — before starting.";
+                  $refusal = "{$prefix}{$name} is group/world-writable ({$found}): its workers require {$wanted}. Run `chmod {$wanted} {$target}` as {$this->user} — it owns it — before starting.";
                }
             }
          }
@@ -436,6 +458,7 @@ trait Demotable
          if ($found !== null && $said === false) {
             $reason = $found[1];
             $this->ancestors["{$name}:{$ancestor}"] = false;
+            $target = Context::quote($ancestor);
             $fails = match (true) {
                $sessions => 'the session store refuses such a path, so every session access will fail',
                $cache => "the workers' caches cannot be kept there and move to a private temporary directory",
@@ -446,10 +469,10 @@ trait Demotable
             $cause = match ($reason) {
                'link' => "is a symbolic link — {$fails}: point the storage directory at the real path",
                'kind' => "is not a directory — {$fails}",
-               'owner' => "is owned by neither root nor {$this->user} — {$fails}. Give it to root: `chown root: {$ancestor}`",
-               'group' => "is group-writable without the sticky bit — {$fails}. `chmod +t {$ancestor}` (1775) or `chmod g-w {$ancestor}`",
-               'world' => "is world-writable — {$fails}. `chmod o-w {$ancestor}`",
-               default => "is group/world-writable without the sticky bit — {$fails}. `chmod go-w {$ancestor}`",
+               'owner' => "is owned by neither root nor {$this->user} — {$fails}. Give it to root: `chown root: {$target}`",
+               'group' => "is group-writable without the sticky bit — {$fails}. `chmod +t {$target}` (1775) or `chmod g-w {$target}`",
+               'world' => "is world-writable — {$fails}. `chmod o-w {$target}`",
+               default => "is group/world-writable without the sticky bit — {$fails}. `chmod go-w {$target}`",
             };
             $this->Logger->log(
                warning: "@\;{$prefix}{$name}: its ancestor {$ancestor} {$cause}.@\;"
@@ -492,6 +515,8 @@ trait Demotable
       $sawRuntimeOwner = false;
       /** @var array<int,array{0:string,1:int}> $unverifiedRoot */
       $unverifiedRoot = [];
+      // ! Every folder others may write to: named together, so one correction is enough
+      $loose = [];
       $cursor = $localBase;
       while (true) {
          clearstatcache(true, $cursor);
@@ -525,36 +550,18 @@ trait Demotable
             if ($UID !== 0 && $owner === $UID) {
                $sawRuntimeOwner = true;
             }
-            $octal = decoct($mode & 0o7777);
             $world = ($mode & 0o002) !== 0;
             $group = ($mode & 0o020) !== 0;
             $sticky = ($mode & 0o1000) !== 0;
             $isStickyTemp = $isLocal === false
                && $sticky
                && in_array($cursor, ['/tmp', '/var/tmp', '/dev/shm'], true);
-            if ($isLocal === true) {
-               if (($mode & 0o022) !== 0) {
-                  $remedy = match (true) {
-                     $world && $group => "chmod go-w {$cursor}",
-                     $world => "chmod o-w {$cursor}",
-                     default => "chmod g-w {$cursor}",
-                  };
-
-                  return ["directory {$cursor} is group/world-writable (0{$octal}); run `{$remedy}`", null];
-               }
-            }
-            elseif (($world && $isStickyTemp === false) || ($group && $sticky === false)) {
-               return [
-                  match (true) {
-                     $world && $group && $sticky === false =>
-                        "ancestor {$cursor} is group-writable without the sticky bit and world-writable (0{$octal}); run `chmod +t {$cursor}` (1775) or `chmod g-w {$cursor}` and `chmod o-w {$cursor}`",
-                     $world =>
-                        "ancestor {$cursor} is world-writable (0{$octal}); run `chmod o-w {$cursor}`",
-                     default =>
-                        "ancestor {$cursor} is group-writable without the sticky bit (0{$octal}); run `chmod +t {$cursor}` (1775) or `chmod g-w {$cursor}`",
-                  },
-                  null,
-               ];
+            if (
+               $isLocal
+                  ? $world || $group
+                  : ($world && $isStickyTemp === false) || ($group && $sticky === false)
+            ) {
+               $loose[] = Context::describe($label, $cursor, $mode, stickyGroup: $isLocal === false);
             }
             if (
                $rootUID !== 0
@@ -575,6 +582,11 @@ trait Demotable
             break;
          }
          $cursor = $parent;
+      }
+
+      // ?:
+      if ($loose !== []) {
+         return [implode('; ', $loose), null];
       }
 
       // ?: Absent local root — create and validate through Context::prepare()
@@ -1123,6 +1135,7 @@ trait Demotable
             if (isSet($this->ancestors["{$name}:{$path}"]) === false) {
                $this->ancestors["{$name}:{$path}"] = $owned;
                $found = decoct($permissions);
+               $target = Context::quote($path);
                // ! Another account's tree is given away; a shared directory of
                //   root's, the shared multi-project `storage/projects`
                //   container, or a project root `storage/projects/<scope>` is
@@ -1135,18 +1148,18 @@ trait Demotable
                      ? ", keeping `{$projectRoot}` root-owned (`0755`),"
                      : '';
                   $remedy = (int) $entry['uid'] !== 0
-                     ? "it belongs to root with traversable permissions (`chown root: {$path}` and `chmod 755 {$path}`, or `chmod 1775 {$path}` for shared-group kits) and{$keepRoot} only {$prefix}{$name} is made {$this->user}'s"
-                     : "it is closed to others (`chmod 755 {$path}`, or `chmod 1775 {$path}` for shared-group kits) and{$keepRoot} only {$prefix}{$name} is made {$this->user}'s by hand";
+                     ? "it belongs to root with traversable permissions (`chown root: {$target}` and `chmod 755 {$target}`, or `chmod 1775 {$target}` for shared-group kits) and{$keepRoot} only {$prefix}{$name} is made {$this->user}'s"
+                     : "it is closed to others (`chmod 755 {$target}`, or `chmod 1775 {$target}` for shared-group kits) and{$keepRoot} only {$prefix}{$name} is made {$this->user}'s by hand";
                }
                elseif ($projectRootSegment) {
                   $remedy = (int) $entry['uid'] !== 0
-                     ? "it belongs to root with traversable permissions (`chown root: {$path}` and `chmod 755 {$path}`) and only {$prefix}{$name} is made {$this->user}'s"
-                     : "it is closed to others (`chmod 755 {$path}`) and only {$prefix}{$name} is made {$this->user}'s by hand";
+                     ? "it belongs to root with traversable permissions (`chown root: {$target}` and `chmod 755 {$target}`) and only {$prefix}{$name} is made {$this->user}'s"
+                     : "it is closed to others (`chmod 755 {$target}`) and only {$prefix}{$name} is made {$this->user}'s by hand";
                }
                else {
                   $remedy = $owned
-                     ? "it is {$this->user}'s: `chown -R {$this->user}: {$path}`"
-                     : "it is closed to others (`chmod go-w {$path}`) or {$prefix}{$name} is made {$this->user}'s by hand, with every directory above it one {$this->user} can enter";
+                     ? "it is {$this->user}'s: `chown -R {$this->user}: {$target}`"
+                     : "it is closed to others (`chmod go-w {$target}`) or {$prefix}{$name} is made {$this->user}'s by hand, with every directory above it one {$this->user} can enter";
                }
                $this->Logger->log(
                   warning: "@\;{$prefix}{$walked} ({$found}) is neither root's and closed to others nor {$this->user}'s: root makes nothing below it, so the workers cannot write {$prefix}{$name} until {$remedy}.@\;"
@@ -1159,7 +1172,7 @@ trait Demotable
          //   every such ancestor, and the directory itself when it is not the
          //   runtime identity's, in one remedy
          if ($created === false && $traversable($entry) === false) {
-            $closed = [$path];
+            $closed = [Context::quote($path)];
             $below = $walked;
             foreach (array_slice($parents, $index + 1) as $next) {
                $below = "{$below}/{$next}";
@@ -1168,7 +1181,7 @@ trait Demotable
                   break;
                }
                if ((int) $deeper['uid'] === 0 && $traversable($deeper) === false) {
-                  $closed[] = $base . $below;
+                  $closed[] = Context::quote($base . $below);
                }
             }
             $chmod = implode(' ', $closed);
@@ -1176,7 +1189,7 @@ trait Demotable
             $target = $base . implode('/', $parents) . "/{$leaf}";
             $found = @lstat($target);
             if (is_array($found) && (int) $found['uid'] !== $UID) {
-               $own = " and `chown -R {$this->user}: {$target}`";
+               $own = " and `chown -R {$this->user}: " . Context::quote($target) . '`';
             }
             $modes = decoct($permissions);
 
@@ -1351,8 +1364,8 @@ trait Demotable
          return;
       }
 
-      // @ The fallback and its notice give way — what a root launch found
-      //   wrong with storage/logs is still said
+      // @ The fallback and its notice give way — what the launch found wrong
+      //   with the storage is still said
       $this->Fallback = null;
       $this->notice = $this->issue;
       $Sinks = new Handlers;

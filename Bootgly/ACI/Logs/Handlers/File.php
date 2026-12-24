@@ -12,6 +12,7 @@ namespace Bootgly\ACI\Logs\Handlers;
 
 
 use const BOOTGLY_ENVIRONMENT;
+use const BOOTGLY_STORAGE_DIR;
 use const LOCK_EX;
 use const LOCK_NB;
 use const LOCK_UN;
@@ -169,7 +170,17 @@ class File extends Handler
             return false;
          }
          if (Context::prepare($directory) === false) {
-            return false;
+            return $this->refuse($path, Context::$reason);
+         }
+         // ! The kit's storage, when this write is what creates it: every project
+         //   kept under it is refused when the group can write to it, which a
+         //   umask of 0002 would allow — what is below it follows the umask
+         if (
+            defined('BOOTGLY_STORAGE_DIR') === true
+            && str_starts_with("{$directory}/", BOOTGLY_STORAGE_DIR) === true
+            && is_dir(BOOTGLY_STORAGE_DIR) === false
+         ) {
+            @mkdir(BOOTGLY_STORAGE_DIR, 0o755, true);
          }
          // ! A privileged writer creates a directory its own walk accepts —
          //   root's and writable by nobody else — whatever the umask says

@@ -59,7 +59,9 @@ namespace Bootgly\ABI {
          else if (\is_dir($source) === true) {
             // ? Layered copies land on a destination an earlier source made
             if (\is_dir($destination) === false) {
-               \mkdir($destination);
+               // ! Never group-writable, whatever the umask: a project folder is
+               //   above its `storage/`, and `Context::prepare()` refuses it then
+               \mkdir($destination, 0755);
             }
 
             $paths = \scandir($source);

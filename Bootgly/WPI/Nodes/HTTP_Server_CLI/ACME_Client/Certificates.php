@@ -949,8 +949,9 @@ class Certificates
       }
 
       if (Context::prepare($directory) === false) {
+         $reason = Context::$reason;
          throw new RuntimeException(
-            "ACME storage directory `{$directory}` could not be prepared safely."
+            "ACME storage directory `{$directory}` could not be prepared safely: {$reason}"
          );
       }
       if (is_dir($directory) === false) {

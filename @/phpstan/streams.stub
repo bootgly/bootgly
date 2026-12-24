@@ -1,0 +1,23 @@
+<?php
+/*
+ * --------------------------------------------------------------------------
+ * Bootgly PHP Framework
+ * Developed by Rodrigo Vieira (@rodrigoslayertech)
+ * Copyright (c) 2023-present Bootgly and contributors
+ * Licensed under MIT
+ * --------------------------------------------------------------------------
+ */
+
+// What the last operation of a TLS stream waits for, new in PHP 8.6: `Packages`
+// asks it where it exists, and the 8.5 target does not know it. Signature read by
+// reflection on PHP 8.6.1; 0 = nothing, 1 = to read, 2 = to write.
+
+
+namespace {
+   /**
+    * @param resource $stream
+    *
+    * @return 0|1|2
+    */
+   function stream_socket_get_crypto_status ($stream): int {}
+}

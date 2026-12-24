@@ -65,5 +65,7 @@ return new Suite(
       '9.9-file-linkless-creation',
       // # 1.5.0: Backlog discovers storage/projects/<scope>/logs and storage/logs/<project> without following symlinks
       '10.4-backlog-project-discovery',
+      // # 1.5.8: what a refused storage loses is reported with its remedy
+      '9.10-file-refused-storage',
    ]
 );

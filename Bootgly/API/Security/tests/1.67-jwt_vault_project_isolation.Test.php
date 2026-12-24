@@ -292,6 +292,30 @@ return new Test(
                $Cleanup($freshBase);
             }
          }
+
+         // # 5. A project folder the group can write to: refused, with the command that corrects it
+         $looseBase = (string) realpath(Temporaries::reserve('jwt-vault-loose'));
+         try {
+            mkdir("{$looseBase}/App", 0755);
+            chmod("{$looseBase}/App", 0775);
+            Context::bind($projectA, "{$looseBase}/App/storage/");
+            $looseMessage = '';
+            try {
+               new Vault();
+            }
+            catch (RuntimeException $Exception) {
+               $looseMessage = $Exception->getMessage();
+            }
+            yield assert(
+               assertion: str_starts_with($looseMessage, 'JWT cache path could not be prepared safely: ')
+                  && str_contains($looseMessage, "`chmod g-w {$looseBase}/App`")
+                  && is_dir("{$looseBase}/App/storage") === false,
+               description: "a refused Vault says which chmod to run ({$looseMessage})"
+            );
+         }
+         finally {
+            $Cleanup($looseBase);
+         }
       }
       finally {
          foreach ([$projectA, $projectB] as $project) {

@@ -512,7 +512,8 @@ class Vault implements Cache
       }
 
       if (Context::prepare($path) === false) {
-         throw new RuntimeException('JWT cache path could not be prepared safely.');
+         $reason = Context::$reason;
+         throw new RuntimeException("JWT cache path could not be prepared safely: {$reason}");
       }
 
       if (is_dir($path) === false) {

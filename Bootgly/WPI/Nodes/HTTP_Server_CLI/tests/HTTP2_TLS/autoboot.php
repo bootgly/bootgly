@@ -181,5 +181,7 @@ return new Suite(
       '3.2-read_batch_tls',
       // # 1.5.0 (OL-POLL-1): h2 preface + HEADERS in TLS 1.3 Finished flight + scanning=false
       '3.3-edge_preface_with_finished',
+      // # A burst of small records: one read takes several, within what the decoder answers
+      '3.4-records_burst_tls',
    ]
 );

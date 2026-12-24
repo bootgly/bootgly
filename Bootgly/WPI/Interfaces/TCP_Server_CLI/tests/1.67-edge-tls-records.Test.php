@@ -33,7 +33,7 @@ use Io\Poll\Context;
  * (b) 4 x 16 KiB (= 64 KiB) TLS records in one burst → all 64 KiB received
  *     intact under the same bound (proves `Packages::reading()`'s
  *     1-record-per-`fread` never deadlocks requests > 16 KiB under ET: a TLS
- *     short read never claims `drained`);
+ *     read with records behind it never claims `drained`);
  * (c) TLS 1.3 HTTP GET sent immediately with client Finished (no further
  *     client bytes ever sent) → answered promptly with `200 OK`;
  * (d) `$Loop->scanning === false` on Poll across all TLS connections.

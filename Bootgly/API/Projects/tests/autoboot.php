@@ -30,5 +30,7 @@ return new Suite(
       '3.3-shipped-hooks',
       '2.8-inspect',
       '2.9-register-replace',
+      // # 1.5.8: what a umask of 0002 may leave group-writable
+      '2.10-umask',
    ]
 );

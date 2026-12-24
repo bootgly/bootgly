@@ -191,7 +191,7 @@ SH);
             $Flags[$case] = implode(' ', array_slice($run("{$root}/plain", $environment), 0, -1));
          }
          $forced = '-d opcache.enable=1 -d opcache.enable_cli=1';
-         $buffer = '-d opcache.jit_buffer_size=256M';
+         $buffer = '-d opcache.jit_buffer_size=128M';
          yield assert(
             assertion: $Flags === [
                '8.6 or later' => "{$forced} -d opcache.jit=1054 {$buffer}",

@@ -28,6 +28,7 @@ use function preg_match;
 use function rtrim;
 use function spl_object_id;
 use function stream_socket_client;
+use function stripos;
 use function strlen;
 use function strpos;
 use function strtoupper;
@@ -73,6 +74,21 @@ class MySQL extends Driver
     * stopped waiting — must not outlive it on a pooled session.
     */
    private const string RESET = 'DO RELEASE_ALL_LOCKS()';
+   /**
+    * The errors a server hangs up after, and whether one counts against the
+    * health of a replica: not when the statement caused it. Not the SQLSTATE
+    * class `08`: 1047 is in it and leaves the session open.
+    */
+   private const array ENDINGS = [
+      1053 => true, // Server shutdown in progress
+      1153 => false, // Got a packet bigger than 'max_allowed_packet' bytes
+      1156 => false, // Got packets out of order
+      1927 => true, // Connection was killed (MariaDB)
+      // # MySQL only: from 4000 on, MariaDB has errors of its own (see fail())
+      4031 => true, // Disconnected because of inactivity (MySQL)
+      4081 => false, // Global connection memory limit exceeded (MySQL)
+      4082 => false, // Connection memory limit exceeded (MySQL)
+   ];
 
    // * Config
    public Authentication $Authentication;
@@ -1089,6 +1105,13 @@ class MySQL extends Driver
             $Active = $this->Pipeline[0] ?? ($Operation->finished ? null : $Operation);
 
             if ($Active === null) {
+               // ? An error behind the last answer: nobody asked, the session is over
+               if (($Message->payload[0] ?? '') === "\xFF") {
+                  $this->abort($Operation, 'MySQL socket closed.');
+
+                  return $Operation->state;
+               }
+
                continue;
             }
 
@@ -1304,6 +1327,26 @@ class MySQL extends Driver
 
       // :
       return $Operation;
+   }
+
+   /**
+    * End the session on the error the server ended it with: the operation it
+    * answers fails with that error, the others with the loss of the socket.
+    */
+   private function end (Operation $Operation, string $error, int $code): Operation
+   {
+      // ? Only its own pool call sends a sibling to another pool: that one is
+      //   left to find the socket closed by itself.
+      foreach ($this->Pipeline as $Queued) {
+         if ($Queued !== $Operation && $Queued->finished === false && $Queued->retriable) {
+            return $Operation->fail($error, (string) $code);
+         }
+      }
+
+      $Operation->quarantine = self::ENDINGS[$code];
+      $Operation->fail($error, (string) $code);
+
+      return $this->abort($Operation, 'MySQL socket closed.');
    }
 
    /**
@@ -1886,9 +1929,23 @@ class MySQL extends Driver
       $code = is_int($code) ? $code : 0;
       $message = is_string($fields['message'] ?? null) ? $fields['message'] : '';
 
+      // ? The server hangs up after it — on MariaDB, 4031 is a missing trigger, 4081 and 4082
+      //   an unknown variable or field: its session goes on
+      if (isset(self::ENDINGS[$code]) && ($code < 4000 || stripos($this->version, 'MariaDB') === false)) {
+         return $this->end($Operation, "{$code}: {$message}", $code);
+      }
+
       // ? Command errors leave the session usable — keep the connection Ready.
       if ($this->Authentication->authenticated) {
          $this->discard($Operation);
+      }
+      // ? A refused login counts against a replica, as a refused dial does
+      else if (
+         $Operation->state === OperationStates::Startup
+         || $Operation->state === OperationStates::Authenticating
+         || $Operation->state === OperationStates::Password
+      ) {
+         $Operation->quarantine = true;
       }
 
       // : The errno is the locale-independent identity — the message half of

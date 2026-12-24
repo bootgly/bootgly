@@ -14,6 +14,7 @@ namespace Bootgly\ACI\Tests\Assertion\Snapshots;
 use const BOOTGLY_STORAGE_DIR;
 use const E_NOTICE;
 use const E_WARNING;
+use function dirname;
 use function file_exists;
 use function restore_error_handler;
 use function serialize;
@@ -30,6 +31,7 @@ use stdClass;
 use Throwable;
 use UnexpectedValueException;
 
+use Bootgly\ABI\Context;
 use Bootgly\ABI\IO\FS\File;
 use Bootgly\ACI\Tests\Assertion\Snapshot;
 
@@ -95,8 +97,8 @@ class FileStorageSnapshot extends Snapshot
          path: "{$directory}{$snapshot}.snap"
       );
 
-      // ! The directory only — its "already exists" is no failure
-      $File->Basedir->create();
+      // ! The directory only
+      @Context::share(dirname("{$directory}{$snapshot}"));
       // @ A refusal belongs to the restore that met it — never to the value captured after it
       $this->refused = false;
       $this->captured = $File->replace(serialize($data), 0644, durable: false);

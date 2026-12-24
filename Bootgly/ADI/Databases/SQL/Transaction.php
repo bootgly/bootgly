@@ -178,11 +178,15 @@ class Transaction implements Awaiting, Querying
 
       // ? A listener may have lost the session, and the next caller's transaction
       //   may be on the same Connection by now: this COMMIT would end that one.
-      //   Nothing is left to commit: closed, the object can begin again.
+      //   Nothing is left to commit: closed, the object can begin again — but
+      //   not by an inner level, or its next begin() would open, and commit, a
+      //   transaction apart from the outer one.
       if ($this->verify() === false) {
-         $this->depth = 0;
-         $this->savepoints = [];
-         $this->Connection = null;
+         if ($this->depth <= 1) {
+            $this->depth = 0;
+            $this->savepoints = [];
+            $this->Connection = null;
+         }
 
          return $this->fail('COMMIT', [], 'SQL transaction is not active.');
       }
