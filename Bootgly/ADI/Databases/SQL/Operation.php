@@ -16,6 +16,7 @@ use function microtime;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\Events\Emitter;
+use Bootgly\ADI\Database\Announcements;
 use Bootgly\ADI\Database\Connection;
 use Bootgly\ADI\Database\Operation as DatabaseOperation;
 use Bootgly\ADI\Database\Operation\OperationStates;
@@ -93,13 +94,13 @@ class Operation extends DatabaseOperation
 
       // @ Events — query executed (guarded: zero-alloc when no listeners)
       $Emitter = Emitter::$Instance;
-      $Emitter->check(Events::Executed) && $Emitter->emit(Events::Executed, $this);
+      $Emitter->check(Events::Executed) && Announcements::emit(Events::Executed, $this);
 
       // ?: Slow query — only when detection is enabled (no microtime() otherwise)
       if (self::$slow > 0.0) {
          $elapsed = microtime(true) - $this->started;
          if ($elapsed >= self::$slow) {
-            $Emitter->check(Events::Slow) && $Emitter->emit(Events::Slow, $this, $elapsed);
+            $Emitter->check(Events::Slow) && Announcements::emit(Events::Slow, $this, $elapsed);
          }
       }
 
@@ -126,7 +127,19 @@ class Operation extends DatabaseOperation
       //   run through fail() cannot be unwound by a broken one)
       if ($failed === false) {
          $Emitter = Emitter::$Instance;
-         $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $this);
+         if ($Emitter->check(Events::Failed)) {
+            $Attempt = $this;
+
+            // ? Another pool may run the operation again before this is heard, in
+            //   the same pool call or while an earlier listener waits: what is
+            //   announced is a copy of the failed attempt, of which no driver knows.
+            if ($this->retriable && Announcements::$held > 0) {
+               $Attempt = clone $this;
+               $Attempt->Protocol = null;
+            }
+
+            Announcements::emit(Events::Failed, $Attempt);
+         }
       }
 
       return $this;

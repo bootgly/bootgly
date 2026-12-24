@@ -110,6 +110,11 @@ class Redis extends Driver
     * late, and they wait for the ServerHello until the operation's deadline.
     */
    public const float HANDSHAKE_BUDGET = 1.0;
+   /**
+    * Reads one probe of an idle session takes at most (8 KiB each), so a push
+    * backlog never holds the worker.
+    */
+   private const int DRAIN = 8;
 
    // * Config
    public Encoder $Encoder;
@@ -632,6 +637,62 @@ class Redis extends Driver
             return true;
          }
       }
+
+      // :
+      return false;
+   }
+
+   /**
+    * Probe an idle session before the pool lends it (see `Driver::probe()`).
+    * RESP3 pushes are out of band and dropped, as read() does; anything else ends it.
+    */
+   public function probe (): bool
+   {
+      // ?: Answers are still owed here — the next reader takes them; only a
+      //    hang-up with nothing left to read ends the session now
+      $socket = $this->Connection->socket;
+      $owed = $this->Pipeline !== [];
+
+      if ($owed && is_resource($socket) && feof($socket) === false) {
+         return true;
+      }
+
+      // @@
+      for ($reads = 0; $owed === false; $reads++) {
+         // ?: It has said this much, so it is alive — read() takes the rest,
+         //    within the deadline of the operation handed this connection
+         if ($reads === self::DRAIN) {
+            return true;
+         }
+
+         $bytes = $this->Connection->listen();
+
+         // ?
+         if ($bytes === null) {
+            break;
+         }
+
+         // ?:
+         if ($bytes === '') {
+            return true;
+         }
+
+         try {
+            $replies = $this->Decoder->decode($bytes);
+         }
+         catch (Throwable) {
+            break;
+         }
+
+         foreach ($replies as $reply) {
+            if ($reply instanceof Push === false) {
+               break 2;
+            }
+         }
+      }
+
+      $Idle = new Operation(null, '');
+      $this->abort($Idle, 'Redis socket closed.');
 
       // :
       return false;

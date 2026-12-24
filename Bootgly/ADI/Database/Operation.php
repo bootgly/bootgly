@@ -15,6 +15,7 @@ use function microtime;
 use Closure;
 
 use Bootgly\ACI\Events\Readiness;
+use Bootgly\ADI\Database\Announcements;
 use Bootgly\ADI\Database\Connection;
 use Bootgly\ADI\Database\Driver;
 use Bootgly\ADI\Database\Operation\OperationStates;
@@ -65,12 +66,23 @@ class Operation
     * An awaiter parked on socket readiness uses "readable" as a proxy for
     * "finished"; a co-located sibling advancing the shared connection can
     * consume that readability and finish this operation, so the completion
-    * itself must be able to reschedule the awaiter.
+    * itself must be able to reschedule the awaiter. When a pool call finishes
+    * it, the hook runs as that call returns (see `Announcements`). By then the
+    * call may run a failed operation again on its `FallbackPool`: `finished` is
+    * `false`, and whoever waits goes on, arming the hook again.
     */
    public null|Closure $Waker = null;
 
    // * Metadata
    public private(set) float $deadline;
+   /** Another pool may still run it, should it fail. */
+   public bool $retriable {
+      get => $this->FallbackPool !== null
+         && $this->FallbackPool !== $this->Pool
+         && $this->fallback === false
+         && $this->cancelled === false
+         && $this->revoked === false;
+   }
 
 
    /**
@@ -116,7 +128,7 @@ class Operation
 
       if ($Waker !== null) {
          $this->Waker = null;
-         $Waker($this);
+         Announcements::wake($Waker, $this);
       }
 
       return $this;
@@ -137,7 +149,7 @@ class Operation
 
       if ($Waker !== null) {
          $this->Waker = null;
-         $Waker($this);
+         Announcements::wake($Waker, $this);
       }
 
       return $this;

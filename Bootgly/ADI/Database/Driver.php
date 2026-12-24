@@ -199,6 +199,19 @@ abstract class Driver
    }
 
    /**
+    * Probe an idle session before the pool lends it: `false` once the server
+    * ended it. The default is for drivers with no server at the other end.
+    *
+    * It runs in the middle of the pool's scan, so it never waits and reads a
+    * bounded amount. A driver that finds the session ended tears it down, and
+    * hands back what died with it through `drain()`.
+    */
+   public function probe (): bool
+   {
+      return true;
+   }
+
+   /**
     * Drain operations completed internally by this driver.
     *
     * @return array<int,Operation>

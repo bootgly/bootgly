@@ -14,6 +14,7 @@ namespace Bootgly\ADI\Database;
 use function array_key_last;
 use function array_shift;
 use function count;
+use function hrtime;
 use function is_resource;
 use function max;
 use function microtime;
@@ -24,6 +25,7 @@ use WeakMap;
 
 use Bootgly\ABI\Events\Selector;
 use Bootgly\ACI\Events\Scheduler;
+use Bootgly\ADI\Database\Announcements;
 use Bootgly\ADI\Database\Config;
 use Bootgly\ADI\Database\Connection;
 use Bootgly\ADI\Database\Connection\ConnectionStates;
@@ -41,6 +43,18 @@ class Pool
    public const int DEFAULT_FAILURES = 2;
    public const float DEFAULT_RETRY = 5.0;
    public const float DEFAULT_JITTER = 0.25;
+   /**
+    * Idle time, in nanoseconds, past which a session is probed before it is lent.
+    * Below it the last answer is proof enough, so a busy pool pays no probe — and
+    * losing any session voids that proof for the others (see drop()).
+    */
+   private const int GRACE = 500_000_000;
+   /**
+    * Seconds the slot of a session given up while it was being opened stays
+    * counted when a listener of `Connected` had a statement running there. It
+    * bounds how fast clients that leave open sessions the server has not ended.
+    */
+   private const float HOLD = 1.0;
 
    // * Config
    public Config $Config;
@@ -82,7 +96,8 @@ class Pool
    //   their session was dropped — at the withdrawal, or later while it was
    //   still draining them (see `lingering`) — but the server finishes what
    //   it was asked before it notices. Each counts against `max` until the
-   //   statement's own deadline. Keyed by append order, never by the
+   //   statement's own deadline, or for HOLD when the session was still being
+   //   opened. Keyed by append order, never by the
    //   operation: an object id is recycled once the withdrawn operation is
    //   freed, and a recycled key would overwrite or erase a live entry.
    /** @var array<int,float> */
@@ -106,14 +121,20 @@ class Pool
    //   behind the next caller's BEGIN, inside their transaction. Consulted
    //   when an exclusive operation acquires, never to hold a connection out of
    //   `idle`: a claimant its caller dropped must not pin the connection.
-   //   Weak, so a dropped claimant leaves no entry behind.
-   /** @var array<int,WeakMap<Operation,true>> */
+   //   Weak, so a dropped claimant leaves no entry behind. The value tells the
+   //   operation its session is opened for: only that one gives up a session
+   //   that is not ready yet.
+   /** @var array<int,WeakMap<Operation,bool>> */
    private array $claims = [];
    // @ Kept sessions whose owner was orphaned — a withdrawn statement that
    //   reached the server, an adopted transaction — reset once before they
    //   are lent again (see taint()).
    /** @var array<int,true> */
    private array $tainted = [];
+   // @ When each session last returned to `idle` (monotonic, in nanoseconds):
+   //   one that idled past GRACE, or has no entry, is probed before it is lent.
+   /** @var array<int,float|int> */
+   private array $parked = [];
    // @ Round-robin cursor for co-locating pipelined operations across connections.
    private int $cursor = 0;
 
@@ -156,50 +177,49 @@ class Pool
          return $Pool->advance($Operation);
       }
 
-      if ($this->fallback($Operation)) {
-         return $Operation;
-      }
+      // ! What ends below is announced once this call has settled everything:
+      //   its awaiters and listeners may use this very session.
+      ++Announcements::$held;
 
-      // ! Whether this operation ever reached the wire, read before expire()
-      //   fails it and the answer is lost.
-      $sent = $Operation->state !== OperationStates::Queued;
+      try {
+         // ? Failed before this call, and another pool runs it now: nothing is
+         //   left to do here.
+         if ($Operation->FallbackPool === null || $this->fallback($Operation) === false) {
+            // ! Whether this operation ever reached the wire, read before
+            //   expire() fails it and the answer is lost.
+            $state = $Operation->state;
 
-      if ($Operation->expire()) {
-         $this->retire($Operation, $sent);
+            if ($Operation->expire()) {
+               $this->retire($Operation, $state !== OperationStates::Queued);
+            }
+            else if ($state === OperationStates::Pending) {
+               $this->place($Operation);
+            }
+            else {
+               // @ assign() always sets a Driver on Pending → !Pending operations.
+               //   The null guard covers raw Operations that bypass assign().
+               $Protocol = $Operation->Protocol ?? $this->place($Operation)->Protocol;
 
-         $this->fallback($Operation);
+               if ($Protocol !== null) {
+                  $Protocol->advance($Operation);
+                  $released = $this->drain($Protocol, $Operation);
 
-         return $Operation;
-      }
+                  if ($Operation->finished && $released === false) {
+                     $this->release($Operation);
+                  }
+               }
+            }
 
-      if ($Operation->state === OperationStates::Pending) {
-         $this->assign($Operation);
-         $this->fallback($Operation);
-
-         return $Operation;
-      }
-
-      // @ assign() always sets a Driver on Pending → !Pending operations.
-      //   The null guard covers raw Operations that bypass assign().
-      $Protocol = $Operation->Protocol;
-
-      if ($Protocol === null) {
-         $Operation = $this->assign($Operation);
-         $Protocol = $Operation->Protocol;
-
-         if ($Protocol === null) {
-            return $Operation;
+            if ($Operation->FallbackPool !== null) {
+               $this->fallback($Operation);
+            }
          }
       }
-
-      $Protocol->advance($Operation);
-      $released = $this->drain($Protocol, $Operation);
-
-      if ($Operation->finished && $released === false) {
-         $this->release($Operation);
+      finally {
+         if (--Announcements::$held === 0 && Announcements::$waiting) {
+            Announcements::deliver();
+         }
       }
-
-      $this->fallback($Operation);
 
       return $Operation;
    }
@@ -213,6 +233,20 @@ class Pool
 
       if ($Pool !== null && $Pool !== $this) {
          return $Pool->wait($Operation);
+      }
+
+      // ? A listener that waits here holds the whole worker: it is refused at once
+      //   instead of being lent a session that drains a withdrawn statement.
+      if ($Operation->Protocol === null && $Pool !== null && $Operation->state === OperationStates::Pending) {
+         if (Announcements::check()) {
+            $this->forget($Operation);
+            $Operation->fail('Database pool has no capacity for the operation.');
+         }
+         else {
+            // ! Lent a session now, it has no readiness yet: the next advance
+            //   arms it.
+            $this->advance($Operation);
+         }
       }
 
       $interrupted = false;
@@ -329,6 +363,25 @@ class Pool
          return $Pool->cancel($Operation);
       }
 
+      ++Announcements::$held;
+
+      try {
+         $this->stop($Operation);
+
+         return $Operation;
+      }
+      finally {
+         if (--Announcements::$held === 0 && Announcements::$waiting) {
+            Announcements::deliver();
+         }
+      }
+   }
+
+   /**
+    * Cancel one operation of this pool.
+    */
+   private function stop (Operation $Operation): Operation
+   {
       // ! The withdrawal is the caller's own decision, so it is recorded before
       //   anything else is consulted. Every route out of this method has to
       //   leave the work withdrawn — a parked refusal, a driver that refuses, a
@@ -465,6 +518,25 @@ class Pool
          return $Pool->withdraw($Operation);
       }
 
+      ++Announcements::$held;
+
+      try {
+         $this->leave($Operation);
+
+         return $Operation;
+      }
+      finally {
+         if (--Announcements::$held === 0 && Announcements::$waiting) {
+            Announcements::deliver();
+         }
+      }
+   }
+
+   /**
+    * Withdraw one operation of this pool.
+    */
+   private function leave (Operation $Operation): Operation
+   {
       // ! Recorded first, as cancel() records it: whatever happens below, a
       //   later advance() must never reach fallback() and re-dispatch it.
       $Operation->revoked = true;
@@ -487,14 +559,24 @@ class Pool
       //   half-written batch, a reserved connection with nobody left to read:
       //   a client's disconnect rate cannot open sessions past `max` while
       //   those statements run within it. Registered before retire(), whose
-      //   release may already promote into the freed slot.
+      //   release may already promote into the freed slot. Not on a session
+      //   still being opened, where only a listener of `Connected` sends:
+      //   release() holds that slot as it ends the session, for HOLD at most,
+      //   whether or not the listener withdraws its statement.
       $reading = $Operation->state === OperationStates::Reading;
       $running = $reading || $Operation->state === OperationStates::Querying;
       $Connection = $Operation->Connection;
       $Protocol = $Operation->Protocol;
+      $ready = $Connection?->state === ConnectionStates::Ready;
       $key = null;
 
-      if ($running && $Operation->deadline > 0.0 && $Protocol !== null && $Protocol::LINGERING) {
+      if (
+         $running
+         && $Operation->deadline > 0.0
+         && $Protocol !== null
+         && $Protocol::LINGERING
+         && $ready
+      ) {
          $this->quarantine[] = $Operation->deadline;
          $key = array_key_last($this->quarantine);
       }
@@ -504,7 +586,9 @@ class Pool
       //   A transaction's reserved connection is never handed to the next
       //   caller, so nobody would drain a stand-in left there — it is
       //   reconciled the pool's own way, which drops a session with no reader.
-      $locked = $Connection !== null && isset($this->locked[spl_object_id($Connection)]);
+      //   Before the session is ready no transaction is open there yet: the
+      //   BEGIN it is opened for still has to be sent.
+      $locked = $ready && isset($this->locked[spl_object_id($Connection)]);
 
       // ! A statement that reached the server may leave its session carrying
       //   what it does once its caller is gone — a lock granted after the
@@ -532,7 +616,7 @@ class Pool
 
       // ? The session survived — detached, or a sibling still reads on it: the
       //   connection itself still counts, so the slot is not held twice.
-      if ($key !== null && $Connection !== null && $Connection->Protocol === $Protocol) {
+      if ($key !== null && $Connection->Protocol === $Protocol) {
          unset($this->quarantine[$key]);
 
          // ? Its answer is owed to a stand-in the session kept: the statement
@@ -642,13 +726,15 @@ class Pool
       //   reservation back — a failed lock operation does — and lend that open
       //   transaction to the next caller, whose statements would then run, and
       //   vanish, inside it. Nothing proves the BEGIN did not run, so the
-      //   session goes: the server rolls back whatever it opened.
+      //   session goes: the server rolls back whatever it opened. On a session
+      //   still being opened it was never sent, and release() ends that one.
       if (
          $sent
          && $Operation->lock
          && $Protocol !== null
          && $Connection !== null
          && $Connection->Protocol === $Protocol
+         && $Connection->state === ConnectionStates::Ready
          && $Protocol->detached
       ) {
          $Protocol->sever($Operation, 'Database transaction start was abandoned after reaching the server.');
@@ -665,6 +751,12 @@ class Pool
    private function drain (Driver $Protocol, Operation $Operation): bool
    {
       $Completed = $Protocol->drain();
+
+      // ?:
+      if ($Completed === []) {
+         return false;
+      }
+
       $released = false;
 
       // @ Failure-first release is deliberate: a failed sibling may be the
@@ -727,6 +819,14 @@ class Pool
       $id = spl_object_id($Connection);
       $Protocol = $Operation->Protocol;
 
+      // ? This pool never lent it that connection, which is another's to end: it
+      //   was sent through its driver and only waited for here — a listener of
+      //   `Connected` prepares a replica's session this way — or its pin was
+      //   refused.
+      if (($Pool === null || $Protocol === null) && isset($this->counted[$id]) === false) {
+         return $this;
+      }
+
       // ? The driver this operation was assigned to is no longer the one on the
       //   connection: its session was torn down and the pool has since rebuilt
       //   on the same Connection object. The claim died with that session, and
@@ -738,8 +838,10 @@ class Pool
       // ! Its claim on the connection settles here — below the guard above, so
       //   a release for a torn-down session never takes a claim from the one
       //   rebuilt on the same Connection object.
-      if (isset($this->claims[$id])) {
-         unset($this->claims[$id][$Operation]);
+      $Claims = $this->claims[$id] ?? null;
+
+      if ($Claims !== null) {
+         unset($Claims[$Operation]);
       }
 
       // ? The reservation is this operation's to release, and the intent lives
@@ -769,8 +871,22 @@ class Pool
       //   An operation that holds a claim but has not flushed does not keep
       //   it here: its caller may never come back for it. acquire() keeps
       //   exclusive operations off the connection while that claim is live.
-      if ($usable && $Protocol !== null && $Protocol->check()) {
+      //   With no claim left, what it owes is a statement a listener of
+      //   `Connected` sent through the driver: nobody reads it either, and the
+      //   next operation handed the connection drains it.
+      if ($usable && $Protocol !== null && $Protocol->check() && $Claims !== null && count($Claims) > 0) {
          return $this;
+      }
+
+      // ? A listener of `Connected` waited through the pool for a statement of its
+      //   own: the session it prepares still belongs to the operation it is
+      //   opened for.
+      if ($alive && $usable === false && $Claims !== null) {
+         foreach ($Claims as $opening) {
+            if ($opening) {
+               return $this;
+            }
+         }
       }
 
       unset($this->busy[$id]);
@@ -779,7 +895,26 @@ class Pool
          unset($this->idle[$id]);
          unset($this->locked[$id]);
 
-         if ($alive) {
+         // ! Through the driver, never around it: a listener of `Connected` may
+         //   wait there for a statement of its own, which would read the next
+         //   session on this same Connection.
+         $Session = $Connection->Protocol;
+
+         if ($alive && $Session !== null) {
+            // ? The server goes on with a statement the listener sent, waited
+            //   for or withdrawn: with its slot free at once, clients that keep
+            //   leaving would open sessions there without bound.
+            if ($Session::LINGERING && ($Session->check() || $Session->detached)) {
+               $this->quarantine[] = microtime(true) + self::HOLD;
+            }
+
+            $Session->sever($Operation, 'Database connection was closed before it was ready.');
+
+            foreach ($Session->drain() as $Completed) {
+               $this->Settled[$Completed] = true;
+            }
+         }
+         else if ($alive) {
             $Connection->disconnect();
          }
 
@@ -790,7 +925,7 @@ class Pool
          return $this;
       }
 
-      if ($Operation->state === OperationStates::Finished) {
+      if ($this->failures > 0 && $Operation->state === OperationStates::Finished) {
          $this->recover();
       }
 
@@ -836,12 +971,15 @@ class Pool
       //   branch above disconnects for the same reason, so this does too.
       if (isset($this->counted[$id])) {
          $this->idle[$id] = $Connection;
+         $this->parked[$id] = hrtime(true);
       }
       else {
          $Connection->disconnect();
       }
 
-      $this->promote();
+      if ($this->pending !== []) {
+         $this->promote();
+      }
 
       return $this;
    }
@@ -850,6 +988,43 @@ class Pool
     * Assign an available connection and protocol to an operation.
     */
    public function assign (Operation $Operation): Operation
+   {
+      $placed = false;
+      ++Announcements::$held;
+
+      try {
+         $this->place($Operation, true);
+
+         // ? A driver may run it, and fail it, as it is placed.
+         if ($Operation->FallbackPool !== null) {
+            $this->fallback($Operation);
+         }
+
+         $placed = true;
+
+         return $Operation;
+      }
+      finally {
+         try {
+            // ? The driver threw, or this Fiber is destroyed in a listener the
+            //   driver told at once: the operation never reaches its caller.
+            if ($placed === false) {
+               $this->withdraw($Operation);
+            }
+         }
+         finally {
+            if (--Announcements::$held === 0 && Announcements::$waiting) {
+               $this->announce($Operation);
+            }
+         }
+      }
+   }
+
+   /**
+    * Hand an operation a connection and its driver, or park it: `$asked` when its
+    * caller asks for it just now.
+    */
+   private function place (Operation $Operation, bool $asked = false): Operation
    {
       // ? A finished operation must never be re-prepared — on synchronous
       //   drivers prepare() executes, so a cancelled or refused statement
@@ -878,7 +1053,7 @@ class Pool
          $Operation->Connection = null;
       }
 
-      $Connection = $this->acquire($Operation->Connection, $Operation->lock === false);
+      $Connection = $this->acquire($Operation->Connection, $Operation->lock === false, $asked);
 
       if ($Connection === null) {
          // ? A pin the pool can no longer provide is never satisfied by waiting:
@@ -907,9 +1082,11 @@ class Pool
       // ? A pending operation may be assigned through Pool::advance() before
       //   promote() shifts it — forget it so it is never assigned twice
       //   (a second assign() re-prepares and re-sends the wire command).
-      $this->forget($Operation);
+      if ($this->pending !== []) {
+         $this->forget($Operation);
+      }
 
-      $Protocol = $this->create($Connection);
+      $Protocol = $Connection->Protocol ?? $this->create($Connection);
       unset($this->Settled[$Operation]);
 
       $Operation->Connection = $Connection;
@@ -921,12 +1098,12 @@ class Pool
       $Claims = $this->claims[$id] ?? null;
 
       if ($Claims === null) {
-         /** @var WeakMap<Operation,true> $Claims */
+         /** @var WeakMap<Operation,bool> $Claims */
          $Claims = new WeakMap();
          $this->claims[$id] = $Claims;
       }
 
-      $Claims[$Operation] = true;
+      $Claims[$Operation] = $Connection->connected === false && count($Claims) === 0;
 
       if ($Operation->lock) {
          $this->lock($Connection);
@@ -1027,7 +1204,7 @@ class Pool
    /**
     * Acquire an idle connection or reserve capacity for a new one.
     */
-   private function acquire (null|Connection $Pinned = null, bool $pipelineable = true): null|Connection
+   private function acquire (null|Connection $Pinned = null, bool $pipelineable = true, bool $asked = false): null|Connection
    {
       if ($Pinned !== null) {
          $id = spl_object_id($Pinned);
@@ -1043,6 +1220,7 @@ class Pool
       }
 
       $fallback = null;
+      $now = null;
 
       // @@
       foreach ($this->idle as $id => $Connection) {
@@ -1055,10 +1233,40 @@ class Pool
             continue;
          }
 
+         // ? The server may have ended a session that idled — a restart, an idle
+         //   timeout, a kill: nothing was sent on it yet, so another one serves.
+         //   One used a moment ago is lent as it is: under load the look is
+         //   never paid. It goes through the driver, never around it: a claimant
+         //   that has not flushed still points there.
+         $Protocol = $Connection->Protocol;
+
+         if (
+            $Protocol !== null
+            && ($now ??= hrtime(true)) - ($this->parked[$id] ?? 0) > self::GRACE
+         ) {
+            if ($Protocol->probe() === false) {
+               unset($this->idle[$id]);
+
+               // @ Settled here, not through release(), which promotes a parked
+               //   operation. drop() ends every claim, and the slot goes to
+               //   this request.
+               foreach ($Protocol->drain() as $Completed) {
+                  $this->Settled[$Completed] = true;
+               }
+
+               $this->drop($Connection);
+
+               continue;
+            }
+
+            // ! A session passed over below is not looked at again for a while.
+            $this->parked[$id] = $now;
+         }
+
          // ? A session still owing the answers of withdrawn statements serves
          //   only when no clean one is idle: its next caller waits behind
          //   them for as long as the server still runs them.
-         if ($Connection->Protocol?->detached === true) {
+         if ($Protocol?->detached === true) {
             $fallback ??= $id;
 
             continue;
@@ -1075,7 +1283,10 @@ class Pool
       //   is what returns it to service — passed over, its answers wait
       //   unread, and one larger than the socket buffers blocks the server
       //   mid-send for as long as the pool has room to dial around it.
-      if ($fallback !== null) {
+      // ? Not what a listener asks: its await holds the caller it runs for, and
+      //   often the worker, for as long as that withdrawn statement still runs.
+      //   It dials while there is room, and parks when there is none.
+      if ($fallback !== null && ($asked === false || Announcements::check() === false)) {
          $Connection = $this->idle[$fallback];
          unset($this->idle[$fallback]);
          $this->busy[$fallback] = $Connection;
@@ -1171,6 +1382,11 @@ class Pool
       unset($this->claims[$id]);
       unset($this->tainted[$id]);
 
+      // ! One session lost may be the server going: whatever idles now is probed
+      //   before it is lent, however recent, so a restart under load does not
+      //   fail one operation per session.
+      $this->parked = [];
+
       // ? The session goes while withdrawn statements it was draining may
       //   still run on the server: their slot stays counted until the latest
       //   of their deadlines, as if they had been quarantined when withdrawn.
@@ -1185,6 +1401,29 @@ class Pool
 
       if ($this->created > 0) {
          $this->created--;
+      }
+   }
+
+   /**
+    * Tell the application what the outermost assign() finished on its way.
+    *
+    * An awaiter or a listener may never come back — it throws, or its Fiber is
+    * destroyed while suspended. The operation `$Served` by that call then never
+    * reaches its caller, so it is withdrawn.
+    */
+   private function announce (Operation $Served): void
+   {
+      $announced = false;
+
+      try {
+         Announcements::deliver();
+
+         $announced = true;
+      }
+      finally {
+         if ($announced === false) {
+            $this->withdraw($Served);
+         }
       }
    }
 
@@ -1250,13 +1489,18 @@ class Pool
    {
       $FallbackPool = $Operation->FallbackPool;
 
-      if ($FallbackPool === null || $FallbackPool === $this || $Operation->fallback || $Operation->cancelled || $Operation->revoked || $Operation->state !== OperationStates::Failed) {
+      if ($FallbackPool === null || $Operation->state !== OperationStates::Failed || $Operation->retriable === false) {
          return false;
       }
 
       if ($Operation->quarantine) {
          $this->penalize();
       }
+
+      // ! PostgreSQL ends a refused batch before its ReadyForQuery, and keeps it
+      //   in the FIFO to absorb that. The object is about to run elsewhere: the
+      //   driver takes a stand-in for it, or that message would resolve it.
+      $Operation->Protocol?->detach($Operation);
 
       $Operation->fallback = true;
       $Operation->retry();
@@ -1320,12 +1564,16 @@ class Pool
          $Operation = array_shift($this->pending);
 
          if ($Operation->expire()) {
+            if ($Operation->FallbackPool !== null) {
+               $this->fallback($Operation);
+            }
+
             continue;
          }
 
-         $this->assign($Operation);
+         $this->place($Operation);
 
-         // ? Re-parked: assign() queued it again for a later release.
+         // ? Re-parked: place() queued it again for a later release.
          if ($Operation->state === OperationStates::Pending) {
             continue;
          }

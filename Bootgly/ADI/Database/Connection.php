@@ -27,6 +27,7 @@ use const TCP_NODELAY;
 use function extension_loaded;
 use function fclose;
 use function filter_var;
+use function fread;
 use function implode;
 use function is_file;
 use function is_int;
@@ -41,6 +42,7 @@ use function socket_set_option;
 use function str_contains;
 use function str_starts_with;
 use function stream_context_create;
+use function stream_get_meta_data;
 use function stream_set_blocking;
 use function stream_set_read_buffer;
 use function stream_socket_client;
@@ -448,6 +450,32 @@ class Connection
       $this->Protocol = $Protocol;
 
       return $this;
+   }
+
+   /**
+    * Listen to an idle session: read, without waiting, what the server sent unasked.
+    *
+    * Returns `''` while the stream is open and silent, the bytes when there are
+    * any, and `null` once the peer closed it. A TLS stream is read through
+    * OpenSSL, so a session ticket is consumed and reads as silence.
+    */
+   public function listen (): null|string
+   {
+      $socket = $this->socket;
+      // ?
+      if (is_resource($socket) === false) {
+         return null;
+      }
+
+      $bytes = @fread($socket, 8192);
+      // ?: Nothing read — open and silent, or closed. The read itself recorded
+      //    which: `feof()` would ask the socket a second time.
+      if ($bytes === '') {
+         return stream_get_meta_data($socket)['eof'] ? null : '';
+      }
+
+      // :
+      return $bytes === false ? null : $bytes;
    }
 
    /**

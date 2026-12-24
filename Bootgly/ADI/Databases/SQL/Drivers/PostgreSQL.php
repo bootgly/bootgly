@@ -59,6 +59,7 @@ use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\Events\Emitter;
 use Bootgly\ACI\Events\Readiness;
 use Bootgly\ACI\Events\Scheduler;
+use Bootgly\ADI\Database\Announcements;
 use Bootgly\ADI\Database\Connection;
 use Bootgly\ADI\Database\Connection\ConnectionStates;
 use Bootgly\ADI\Database\Operation as DatabaseOperation;
@@ -223,8 +224,8 @@ class PostgreSQL extends Driver
    /** @var array<int,true> */
    private array $abandoned = [];
    // @ Messages read past every queued entry while a batch was still being
-   //   flushed behind stand-ins: they answer that batch, which joins the FIFO
-   //   only once whole on the wire. They are delivered first, as soon as it
+   //   flushed: they answer that batch, which joins the FIFO only once whole
+   //   on the wire. They are delivered first, as soon as it
    //   does — nothing more may arrive to announce them.
    /** @var array<int,Message> */
    private array $Backlog = [];
@@ -553,6 +554,12 @@ class PostgreSQL extends Driver
       if ($Operation->state === OperationStates::Authenticating) {
          $state = $this->read($Operation);
 
+         // ? Its deadline passed while a listener of `Connected` waited: nothing of
+         //   it was sent, so the session it opened serves the next caller.
+         if ($state === OperationStates::Querying && $Operation->expire()) {
+            return $Operation;
+         }
+
          if ($state !== OperationStates::Authenticating) {
             return $this->advance($Operation);
          }
@@ -630,13 +637,22 @@ class PostgreSQL extends Driver
                }
 
                $Stand = new Operation(null, $Holder->SQL);
-               $Stand->state = OperationStates::Reading;
+               $Stand->state = OperationStates::Failed;
                $Stand->statement = $Holder->statement;
                $Stand->portal = $Holder->portal;
                $Stand->prepared = $Holder->prepared;
 
                $this->Pipeline[] = $Stand;
                $this->abandoned[spl_object_id($Stand)] = true;
+
+               // ! What came early answers this batch, not the one written behind
+               //   it: the stand-in takes it now, alone in the FIFO.
+               if ($this->Backlog !== []) {
+                  $Backlog = $this->Backlog;
+                  $this->Backlog = [];
+
+                  $this->deliver($Operation, $Backlog);
+               }
 
                // ! The work ran with an outcome its caller never sees —
                //   `revoked` keeps fallback() from running it a second time.
@@ -1048,9 +1064,11 @@ class PostgreSQL extends Driver
 
       /** @var Operation $Operation */
 
-      // @ Detach the operation from the pipeline slot it still owns.
+      // @ Detach the operation from the pipeline slot it still owns. A stand-in
+      //   is failed from the start: nobody waits for it, so its end is not
+      //   announced (see `Operation::fail()`).
       $Stand = new Operation(null, $Operation->SQL);
-      $Stand->state = OperationStates::Reading;
+      $Stand->state = OperationStates::Failed;
       $Stand->statement = $Operation->statement;
       $Stand->portal = $Operation->portal;
       $Stand->prepared = $Operation->prepared;
@@ -1104,7 +1122,7 @@ class PostgreSQL extends Driver
       }
 
       $Stand = new Operation(null, self::RESET);
-      $Stand->state = OperationStates::Reading;
+      $Stand->state = OperationStates::Failed;
 
       $this->Pipeline[] = $Stand;
       $this->abandoned[spl_object_id($Stand)] = true;
@@ -1157,6 +1175,69 @@ class PostgreSQL extends Driver
             return true;
          }
       }
+
+      // :
+      return false;
+   }
+
+   /**
+    * Probe an idle session before the pool lends it (see `Driver::probe()`).
+    * NOTIFY, NOTICE and ParameterStatus reach idle sessions: they are recorded, and an ErrorResponse ends it.
+    */
+   public function probe (): bool
+   {
+      // ?: Answers are still owed here — the next reader takes them; only a
+      //    hang-up with nothing left to read ends the session now. A batch
+      //    half written is not in the pipeline yet and may be answered already
+      $socket = $this->Connection->socket;
+      $owed = $this->Pipeline !== [] || $this->Writing !== null;
+
+      if ($owed && is_resource($socket) && feof($socket) === false) {
+         return true;
+      }
+
+      $Idle = null;
+
+      // @@
+      for ($reads = 0; $owed === false; $reads++) {
+         // ?: It has said this much, so it is alive — read() takes the rest,
+         //    within the deadline of the operation handed this connection
+         if ($reads === self::DRAIN) {
+            return true;
+         }
+
+         $bytes = $this->Connection->listen();
+
+         // ?
+         if ($bytes === null) {
+            break;
+         }
+
+         // ?:
+         if ($bytes === '') {
+            return true;
+         }
+
+         $Idle ??= new Operation(null, '');
+
+         try {
+            foreach ($this->Decoder->decode($bytes) as $Message) {
+               if ($Message->type !== 'A' && $Message->type !== 'N' && $Message->type !== 'S') {
+                  break 2;
+               }
+
+               $this->apply($Idle, $Message);
+            }
+         }
+         catch (Throwable) {
+            break;
+         }
+      }
+
+      // @ Nobody asked for this: its end is not announced
+      $Idle ??= new Operation(null, '');
+      $Idle->state = OperationStates::Failed;
+      $this->abort($Idle, 'PostgreSQL socket closed.');
 
       // :
       return false;
@@ -1747,6 +1828,17 @@ class PostgreSQL extends Driver
             while (true) {
                $Active = $this->Pipeline[0] ?? ($Operation->finished ? null : $Operation);
 
+               // ? Past every queued entry, what comes answers the batch a sibling
+               //   is still writing — refused before it was whole, for one. It
+               //   waits in the backlog: dropped, that batch reads as a success.
+               if ($Active === null && $this->Writing !== null) {
+                  foreach ($Decoder->decode('') as $Message) {
+                     $this->Backlog[] = $Message;
+                  }
+
+                  break;
+               }
+
                if (
                   $Active === null
                   || ($this->abandoned !== [] && isSet($this->abandoned[spl_object_id($Active)]))
@@ -1997,14 +2089,12 @@ class PostgreSQL extends Driver
          //   with it and no query event is emitted on its behalf.
          if ($this->abandoned !== [] && isset($this->abandoned[spl_object_id($Operation)])) {
             $this->discard($Operation);
-            $this->Connection->transition();
 
             return $Operation->fail('PostgreSQL abandoned batch answer was drained.');
          }
 
          if ($Operation->state === OperationStates::Failed) {
             $this->discard($Operation);
-            $this->Connection->transition();
 
             return $Operation;
          }
@@ -2014,6 +2104,27 @@ class PostgreSQL extends Driver
                return $Operation->fail('PostgreSQL authentication completed without AuthenticationOk.');
             }
 
+            // @ Events — SQL connection ready (guarded: zero-alloc when no listeners).
+            //   Not at AuthenticationOk: this ReadyForQuery would then answer the
+            //   statement a listener sends, and the listener's row the caller's.
+            //   Told before the pool may share the session: a listener that waits
+            //   for something has not prepared it yet.
+            $socket = $this->Connection->socket;
+            $Emitter = Emitter::$Instance;
+            $Emitter->check(Events::Connected) && Announcements::interject(Events::Connected, $this->Connection);
+
+            // ? The session was lost, or the operation given up, while a listener waited:
+            //   the connection may carry somebody else's handshake by now.
+            if ($this->Connection->socket !== $socket) {
+               if ($Operation->finished) {
+                  return $Operation;
+               }
+
+               $Operation->quarantine = true;
+
+               return $Operation->fail('PostgreSQL connection was torn down before the query was sent.');
+            }
+
             $this->Connection->transition();
             $Operation->state = OperationStates::Querying;
 
@@ -2021,7 +2132,6 @@ class PostgreSQL extends Driver
          }
 
          $this->discard($Operation);
-         $this->Connection->transition();
 
          return $Operation->resolve(new Result(
             $Operation->status,
@@ -2171,10 +2281,6 @@ class PostgreSQL extends Driver
 
          if ($code === 0) {
             $this->Authentication->authenticated = true;
-
-            // @ Events — SQL connection authenticated (guarded: zero-alloc when no listeners)
-            $Emitter = Emitter::$Instance;
-            $Emitter->check(Events::Connected) && $Emitter->emit(Events::Connected, $this->Connection);
 
             return $Operation;
          }
