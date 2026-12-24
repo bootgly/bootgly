@@ -21,6 +21,7 @@ use function count;
 use function explode;
 use function file_get_contents;
 use function function_exists;
+use function is_dir;
 use function is_file;
 use function json_encode;
 use function microtime;
@@ -28,6 +29,7 @@ use function posix_kill;
 use function proc_get_status;
 use function str_contains;
 use function str_ends_with;
+use function strlen;
 use function substr;
 use function trim;
 use function unlink;
@@ -85,17 +87,25 @@ return new Test(
          $capable = $alone['exit'] === 0 && $run(['6'], ['Isolated' => ['crash']], settings: $JIT)['document'] !== null;
 
          // # 1. A process the first attempt left would hold its port
-         foreach ([
-            '--retry=1' => ['Two', 'orphan', []],
-            '--retry=1 --parallel=3' => ['Two', 'orphan', []],
-            '2 --retry=1' => ['Two', 'orphan', []],
-            '--retry=1 --shard=1/1' => ['Two', 'crash-orphan', []],
-            '6 --retry=1' => ['Isolated', 'orphan', $JIT],
-            '--retry=1 --parallel=2' => ['Isolated', 'crash-orphan', $JIT],
+         $Legs = [
+            ['--retry=1', 'Two', 'orphan', []],
+            ['--retry=1 --parallel=3', 'Two', 'orphan', []],
+            ['2 --retry=1', 'Two', 'orphan', []],
+            ['--retry=1 --shard=1/1', 'Two', 'crash-orphan', []],
+            ['6 --retry=1', 'Isolated', 'orphan', $JIT],
+            ['--retry=1 --parallel=2', 'Isolated', 'crash-orphan', $JIT],
             // ? The worker that ran the isolated process died: only the pool is left to end it.
             //   With the JIT off the suite runs in the worker, and its parent is the run itself
-            '6 --parallel=1 --retry=1' => ['Isolated', 'crash-parent', $JIT],
-         ] as $arguments => [$suite, $action, $settings]) {
+            ['6 --parallel=1 --retry=1', 'Isolated', 'crash-parent', $JIT],
+            // ? In a session of its own it is in no group that the run ends: only Linux tells whose it is
+            ...(is_dir('/proc/self/fd') ? [
+               ['--retry=1 --parallel=3', 'Two', 'detach', []],
+               ['2 --retry=1', 'Two', 'crash-detach', []],
+               ['6 --retry=1', 'Isolated', 'detach', $JIT],
+               ['6 --retry=1', 'Isolated', 'crash-detach', $JIT],
+            ] : []),
+         ];
+         foreach ($Legs as [$arguments, $suite, $action, $settings]) {
             if ($action === 'crash-parent' && $capable === false) {
                yield (new Assertion(description: 'the pool ends an isolated process whose worker died: the JIT cannot be turned on here'))->skip();
 
@@ -128,6 +138,46 @@ return new Test(
             description: "--parallel=2 (orphan in Two, which declares a retry): the port is free for it: {$report($flaky)}"
          );
          $orphan = 0;
+
+         // ? And when its suite ran in the process of the run itself, which ends nothing by a group
+         if (is_dir('/proc/self/fd')) {
+            foreach (['orphan', 'detach'] as $action) {
+               $flaky = $run([], ['Two' => [$action, 'bind']], environment: ['RETRY' => '{"Two":1}']);
+               $orphan = is_file("{$state}/orphan") ? (int) file_get_contents("{$state}/orphan") : 0;
+               yield assert(
+                  assertion: $flaky['exit'] === 0 && $orphan > 0 && ($flaky['document']['suites']['flaky'] ?? null) === 1,
+                  description: "a serial run ({$action} in Two, which declares a retry): the port is free for it: {$report($flaky)}"
+               );
+               $orphan = 0;
+            }
+            // ? Whatever a suite did to the handling of errors: the search for it is made of suppressed ones
+            $flaky = $run([], ['Two' => ['detach', 'bind'], 'Two/3' => ['leave-thrower']], environment: ['RETRY' => '{"Two":1}']);
+            $orphan = is_file("{$state}/orphan") ? (int) file_get_contents("{$state}/orphan") : 0;
+            yield assert(
+               assertion: $flaky['exit'] === 0 && $orphan > 0 && ($flaky['document']['suites']['flaky'] ?? null) === 1,
+               description: "a serial run with an error handler that throws, left by a suite: {$report($flaky)}"
+            );
+            $orphan = 0;
+            // ? Nor does it outlive a run that retries nothing
+            foreach ([
+               'a worker' => [['--parallel=2'], ['Two' => ['detach']], []],
+               'an isolated suite' => [['6'], ['Isolated' => ['detach']], $JIT],
+            ] as $where => [$arguments, $plan, $settings]) {
+               if ($settings !== [] && $capable === false) {
+                  continue;
+               }
+               $left = $run($arguments, $plan, settings: $settings);
+               $orphan = is_file("{$state}/orphan") ? (int) file_get_contents("{$state}/orphan") : 0;
+               yield assert(
+                  assertion: $left['exit'] === 1 && $orphan > 0 && posix_kill($orphan, 0) === false,
+                  description: "{$where} leaves no process, whatever its session is: {$report($left)}"
+               );
+               $orphan = 0;
+            }
+         }
+         else {
+            yield (new Assertion(description: 'a process that started a session of its own: no /proc here to find it'))->skip();
+         }
 
          // ? A killed process that nobody reaped yet keeps the group from being gone
          if (function_exists('pcntl_fork')) {
@@ -252,6 +302,81 @@ return new Test(
             );
          }
 
+         // ? A run that needs no worker dies itself, after everything it reports: it says so instead of `passed`
+         //   And its code is its own: one that exits gives another, which may be 0
+         foreach ([
+            'late' => [1, 'it exited'],
+            'late-zero' => [1, 'it exited'],
+            'late-handled' => [1, 'it exited'],
+            'late-throw' => [255, 'RuntimeException: Two left this'],
+            'late-fatal' => [255, 'Class Twice cannot implement previously implemented interface Once'],
+         ] as $action => [$code, $reason]) {
+            $late = $run([], ['Two' => [$action]]);
+            $human = $run([], ['Two' => [$action]], agent: false);
+            yield assert(
+               assertion: $late['exit'] === $code && $late['document']['result'] === 'failed' && $late['document']['suites']['failed'] === 0
+                  && array_column($late['document']['failures'], 'suite') === ['(runner)']
+                  && str_contains($late['document']['failures'][0]['message'], "in what the suites left behind: {$reason}")
+                  && $human['exit'] === $late['exit'] && str_contains($human['stderr'], "in what the suites left behind: {$reason}")
+                  && str_contains($human['stderr'], '[test] FAILED — 6 suites: 0 failed, 0 skipped, 6 passed, the runner died')
+                  && str_contains($human['stderr'], 'PASSED') === false,
+               description: "a serial run that dies after its last suite is not a pass ({$action}): {$report($late)} {$human['stderr']}"
+            );
+         }
+         // ? One that did not pass until then keeps its verdict, and never ends with the 0 of an `exit(0)`
+         foreach ([
+            'a run that failed, exit(0)' => [['Two' => ['fail'], 'Three' => ['late-zero']], 1, 'FAILED — 6 suites: 1 failed, 0 skipped, 5 passed'],
+            'a run that failed, a Throwable' => [['Two' => ['fail'], 'Three' => ['late-throw']], 255, 'FAILED — 6 suites: 1 failed, 0 skipped, 5 passed'],
+            'a run that a case ended, exit(0)' => [['Three' => ['late-zero'], 'Four' => ['exit']], 1, 'INCOMPLETE — '],
+         ] as $what => [$plan, $code, $line]) {
+            $late = $run([], $plan);
+            $human = $run([], $plan, agent: false);
+            yield assert(
+               assertion: $late['exit'] === $code && $human['exit'] === $code
+                  // ? An agent has no document of a run that never got to its end
+                  && ($late['document']['result'] ?? null) === ($line === 'INCOMPLETE — ' ? null : 'failed')
+                  && str_contains($human['stderr'], "[test] {$line}") && str_contains($human['stderr'], 'the runner died') === false,
+               description: "{$what} in what the suites left: the status is not the one of a pass: {$report($late)} {$human['exit']} {$human['stderr']}"
+            );
+         }
+         // ? And it is told before that end too, which may skip everything
+         $human = $run([], ['Two' => ['fail'], 'Three' => ['late-kill']], agent: false);
+         yield assert(
+            assertion: $human['exit'] > 0 && str_contains($human['stderr'], '[test] Ending (FAILED) — 6 suites: 1 failed, 0 skipped, 5 passed'),
+            description: "a run that failed says it whatever ends its process: {$human['exit']} {$human['stderr']}"
+         );
+
+         // ? Nothing ended badly: a line that was not finished does not hide the document
+         foreach ([
+            'passed' => [['Two' => ['late-echo']], 0],
+            'failed' => [['Two' => ['fail'], 'Five' => ['echo']], 1],
+         ] as $result => [$plan, $code]) {
+            $echoed = $run([], $plan);
+            yield assert(
+               assertion: $echoed['exit'] === $code && ($echoed['document']['result'] ?? null) === $result,
+               description: "a line with no line feed goes before the document of a run that {$result}: {$report($echoed)}"
+            );
+         }
+         // ? Nor does what a suite did to the output cut or lose the document, nor a limit that it left
+         foreach ([
+            'its output is non-blocking' => 'wide-output',
+            'it closed its output' => 'late-closed',
+            'the memory limit is what the process already has' => 'late-full',
+            'the time limit is over soon' => 'late-burn',
+         ] as $what => $action) {
+            $whole = $run([], ['Two' => [$action]]);
+            yield assert(
+               assertion: $whole['exit'] === 0 && ($whole['document']['result'] ?? null) === 'passed',
+               description: "{$what}: the whole document of a run that passed: {$whole['exit']}, " . strlen($whole['stdout']) . ' bytes, ' . substr($whole['stderr'], 0, 600)
+            );
+         }
+         $killed = [$run([], ['Two' => ['late-kill']]), $run([], ['Two' => ['late-kill']], agent: false)];
+         yield assert(
+            assertion: $killed[0]['exit'] > 0 && $killed[0]['document'] === null
+               && $killed[1]['exit'] > 0 && str_contains($killed[1]['stderr'], 'PASSED') === false,
+            description: "nor one that a SIGKILL ends there: {$report($killed[0])} {$killed[1]['stderr']}"
+         );
+
          // ? The end the pool itself gives a worker is not a death: it stops the others at the first failure
          $stopped = $run(['--fail-fast', '--parallel=3'], ['One' => ['late'], 'Two' => ['fail'], 'Three' => ['slow'], 'Four' => ['slow'], 'Five' => ['slow']]);
          yield assert(
@@ -267,18 +392,19 @@ return new Test(
          );
 
          // # 3. An interrupted run starts no retry
+         $interrupt = static function ($Process, string $state): void {
+            $deadline = microtime(true) + 60.0;
+            while (is_file("{$state}/waiting") === false && proc_get_status($Process)['running'] && microtime(true) < $deadline) {
+               usleep(10_000);
+            }
+            posix_kill(proc_get_status($Process)['pid'], SIGTERM);
+         };
          foreach ([
             'the plan' => [['--retry=2'], '', ['One' => ['fail', 'pass'], 'Two' => ['wait']], 1, 1],
             'a retry' => [['--retry=2'], '', ['One' => ['fail', 'wait'], 'Two' => ['fail', 'pass']], 2, 1],
             'the retry of a case' => [[], '{"One":2,"Two":2}', ['One' => ['fail', 'wait'], 'Two' => ['fail', 'pass']], 2, 1],
          ] as $moment => [$arguments, $declared, $plan, $first, $second]) {
-            $interrupted = $run($arguments, $plan, agent: false, environment: ['RETRY' => $declared], While: static function ($Process, string $state): void {
-               $deadline = microtime(true) + 60.0;
-               while (is_file("{$state}/waiting") === false && proc_get_status($Process)['running'] && microtime(true) < $deadline) {
-                  usleep(10_000);
-               }
-               posix_kill(proc_get_status($Process)['pid'], SIGTERM);
-            });
+            $interrupted = $run($arguments, $plan, agent: false, environment: ['RETRY' => $declared], While: $interrupt);
             $begun = static fn (string $suite): int => count(array_filter(
                $interrupted['acts'],
                static fn (array $act): bool => $act['suite'] === $suite
@@ -292,6 +418,13 @@ return new Test(
                description: "a SIGTERM during {$moment} starts no other attempt and the failure stays: {$report($interrupted)}"
             );
          }
+
+         // ? Nor does what a suite left change its status
+         $interrupted = $run([], ['One' => ['fail', 'wait'], 'Two' => ['late-zero']], agent: false, environment: ['RETRY' => '{"One":1}'], While: $interrupt);
+         yield assert(
+            assertion: $interrupted['exit'] === 128 + SIGTERM && str_contains($interrupted['stderr'], '[test] INTERRUPTED'),
+            description: "an exit(0) of what a suite left, after a SIGTERM: {$report($interrupted)}"
+         );
 
          // ? Nor does it end as one that passed when the signal comes after the last suite, while the coverage is merged
          $merging = $run(

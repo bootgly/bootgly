@@ -6,6 +6,7 @@ use Bootgly\ACI\Tests\Coverage;
 use Bootgly\ACI\Tests\Coverage\Drivers\Native;
 use Bootgly\ACI\Tests\Coverage\Drivers\Native\Universe;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\tests\fixtures\NativeAutoboot;
 
 
 return new Test(
@@ -17,32 +18,20 @@ return new Test(
          return;
       }
 
-      $name = 'NativeAutobootFixture' . str_replace('.', '', uniqid('', true));
-   $class = "Bootgly\\ACI\\Tests\\tests\\{$name}";
-   $file = __DIR__ . "/{$name}.php";
-      $source = <<<PHP
-<?php
-
-namespace Bootgly\\ACI\\Tests\\tests;
-
-final class {$name}
-{
-   public static int \$value = 0;
-}
-
-{$name}::\$value = 2;
-PHP;
-
-      $written = file_put_contents($file, $source);
-      if ($written === false) {
-         throw new RuntimeException('Could not write Native autoboot fixture.');
-      }
-
+      // ! Tracked and only read: the driver refuses every path with `/tmp/` in it
+      $class = NativeAutoboot::class;
+      $file = __DIR__ . '/fixtures/NativeAutoboot.php';
       $file = str_replace('\\', '/', realpath($file) ?: $file);
       $active = Native::$active;
       $mode = Native::$mode;
       $stack = Native::$stack;
       $isolated = $active === false;
+
+      // ? Loaded before, the class would not go through the hook again
+      yield (new Assertion(description: 'the fixture class was not loaded before'))
+         ->expect(class_exists($class, false))
+         ->to->be(false)
+         ->assert();
 
       try {
          $covered = false;
@@ -66,7 +55,7 @@ PHP;
             $covered = isset(Universe::$lines[$file]);
          }
 
-         yield (new Assertion(description: 'autoload finds the dynamic fixture class'))
+         yield (new Assertion(description: 'autoload finds the fixture class'))
             ->expect($loaded)
             ->to->be(true)
             ->assert();
@@ -89,10 +78,6 @@ PHP;
          if ($isolated) {
             Coverage::reset();
             Universe::reset();
-         }
-
-         if (is_file($file)) {
-            unlink($file);
          }
       }
    })

@@ -31,6 +31,7 @@ use SensitiveParameter;
 
 use function Bootgly\ABI\remove_recursively;
 use Bootgly\ACI\Tests\Assertion;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
 
@@ -54,7 +55,7 @@ return new Test(
       );
 
       try {
-         ['reserve' => $reserve, 'run' => $kit] = (require __DIR__ . '/fixtures/retry_kit.php')($directory);
+         ['run' => $kit] = (require __DIR__ . '/fixtures/retry_kit.php')($directory);
          // ! `$declared` is what each planned case declares: `Two`, or `Two/3` for the third
          $run = static fn (array $arguments, array $plan, array $declared, mixed ...$more): array => $kit(
             $arguments,
@@ -319,7 +320,7 @@ return new Test(
             return;
          }
          foreach ([['fail', 'pass'], ['fail']] as $plan) {
-            $live = $run([], ['Server' => $plan], ['Server' => 1], environment: ['PORT' => (string) $reserve()], project: 'Site');
+            $live = $run([], ['Server' => $plan], ['Server' => 1], environment: ['PORT' => (string) Ports::reserve()], project: 'Site');
             $green = count($plan) === 2;
             yield assert(
                assertion: $live['exit'] === ($green ? 0 : 1)

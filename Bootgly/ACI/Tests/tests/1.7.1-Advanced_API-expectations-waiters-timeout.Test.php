@@ -18,13 +18,10 @@ return new Test(
             usleep(10000);
          })
          ->to->call()
-         // ! Microseconds, and the budget is now enforced (TESTS-WAIT), so it
-         //   has to clear the 10 ms callable PLUS the fork + reap around it —
-         //   the same wall-clock the subassertion below measures at ~8 ms here
-         //   and ~22 ms on a shared CI runner. 200 ms leaves an order of
-         //   magnitude of headroom over that; the over-budget direction is
-         //   covered by `1.7.3` rather than by tightening this one.
-         ->to->wait(200000)
+         // ! Microseconds, over the fork + reap around the callable too. Ten
+         //   seconds: no scheduling delay reaches it. What a wait over its
+         //   budget does is `1.7.3`.
+         ->to->wait(10_000_000)
          ->assert();
 
       // Closure with Subassertion
@@ -37,14 +34,16 @@ return new Test(
          ->expect($callable)
          ->to->call()
          ->to->wait(function (float $duration): Assertion {
-            $this::$description .= " [{$duration} ms]";
+            $this::$description .= " [{$duration} µs]";
 
             // implicit ->expect($duration)
-            // ! The waiter reports wall-clock microseconds around fork + reap,
-            //   not the callable alone, so the ceiling only has to stay above
-            //   scheduling noise: ~8ms here against ~22ms on a shared CI runner.
+            // ! The waiter reports the wall clock around fork + reap, not the
+            //   callable alone: a machine that schedules the child late makes it
+            //   as long as it likes with nothing wrong here, so only the floor
+            //   (the callable ran) says something. What a wait over its budget
+            //   does is `1.7.3`.
             return $this
-               ->to->delimit(1000, 200000);
+               ->to->delimit(1000, INF);
             // implicit ->assert()
          })
          ->assert();

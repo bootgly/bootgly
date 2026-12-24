@@ -84,6 +84,7 @@ use Throwable;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
+use Bootgly\ACI\Process\Descendants;
 use Bootgly\ACI\Tests\Coverage\Snapshot;
 
 
@@ -112,6 +113,7 @@ use Bootgly\ACI\Tests\Coverage\Snapshot;
  *    Process: resource,
  *    PID: int,
  *    group: bool,
+ *    Descendants: Descendants,
  *    socket: null|string,
  *    pending: null|string,
  *    pipes: array<int, resource>,
@@ -146,6 +148,11 @@ final class Workers
     * The largest process ID a system call takes (`pid_t` is a signed 32-bit integer).
     */
    private const int LARGEST_PID = 0x7FFFFFFF;
+   /**
+    * Descriptor that marks a worker and every process it starts. One that
+    * nothing else is likely to ask for by number, nor the runner's own launcher.
+    */
+   private const int MARK = 8;
 
    // * Config
    /**
@@ -784,6 +791,10 @@ final class Workers
          ];
       }
 
+      // ! A process that leaves the group of its worker keeps this open
+      $Descendants = new Descendants("{$directory}/mark");
+      $descriptors[self::MARK] = $Descendants->descriptor;
+
       $Process = proc_open($this->command, $descriptors, $pipes, $this->working, $environment);
       if (is_resource($Process) === false) {
          throw new RuntimeException("Could not spawn parallel test worker slot {$slot}.");
@@ -815,6 +826,7 @@ final class Workers
          'Process' => $Process,
          'PID' => $PID,
          'group' => $group,
+         'Descendants' => $Descendants,
          'socket' => $socketPath,
          'pending' => null,
          'pipes' => $pipes,
@@ -1327,8 +1339,8 @@ final class Workers
    }
 
    /**
-    * Kill what is left of a worker: its process group and, when it died while
-    * it ran a `JIT: false` suite, the group of that suite's own process.
+    * Kill what is left of a worker: its process group, the group of a `JIT: false`
+    * suite's own process when it died while it ran one, and what left both.
     *
     * @param WorkerSlot $worker
     */
@@ -1344,13 +1356,15 @@ final class Workers
       // ? A leader is a PID above 1: `kill(-1)` reaches every process of the
       //   user. A number no PID can be was not written by the runner
       $isolated = trim((string) @file_get_contents("{$worker['directory']}/" . self::ISOLATED));
-      if (ctype_digit($isolated) === false || (int) $isolated <= 1 || (int) $isolated > self::LARGEST_PID) {
-         return;
+      if (ctype_digit($isolated) && (int) $isolated > 1 && (int) $isolated <= self::LARGEST_PID) {
+         self::signal((int) $isolated, $sigkill, group: true, alive: false);
+         if ($this->groups !== null) {
+            $this->groups[] = (int) $isolated;
+         }
       }
-      self::signal((int) $isolated, $sigkill, group: true, alive: false);
-      if ($this->groups !== null) {
-         $this->groups[] = (int) $isolated;
-      }
+
+      // @ What is in no group of the two: a process that started a session of its own
+      $worker['Descendants']->kill();
    }
 
    /**

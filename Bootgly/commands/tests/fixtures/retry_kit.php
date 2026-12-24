@@ -9,7 +9,8 @@
  * once and passes when it runs again, and the last action of a list repeats. A
  * suite the plan does not name passes. `Two/3` plans its third case. `RETRY`
  * has what such a case declares: `{"Two": 1, "Two/3": 2}`. With `RETEST` set
- * the second case also has a `retest`, which passes.
+ * the second case also has a `retest`, which passes; with `exit` or `crash`
+ * there, the process ends that way in the first one.
  *
  *    fail | throw | exit | crash (SIGKILL) | fatal (out of memory)
  *    skip      the case skips its assertion
@@ -18,6 +19,14 @@
  *    orphan    leaves a process that listens on a port, then fails
  *    crash-orphan, crash-parent
  *              the same, then a SIGKILL ends the suite's process, or its parent
+ *    detach, crash-detach
+ *              the same as `orphan` and `crash-orphan`, but the process starts a session of its own
+ *    leave-wait
+ *              leaves the two of `leave` that take 300 ms to end, then never ends
+ *    leave-deaf-wait
+ *              leaves the one that ignores what asks it to end, then never ends
+ *    deaf      ignores the signals that end a run, then never ends
+ *    heed      notes the one that comes and ends, as a server that cleans up does
  *    leak      listens on a port itself, in a socket it never closes, then fails
  *    bind      passes when that port is free
  *    pollute   changes the environment and the working directory, then fails
@@ -25,10 +34,47 @@
  *    destruct, destruct-one
  *              passes, and leaves an object in a cycle whose destructor ends
  *              the process with code 7, or 1
+ *    late-throw
+ *              passes, and leaves an object that throws when the process ends
+ *    late-zero, late-handled
+ *              passes, and leaves an object that ends the process with code 0, or
+ *              that reports an exception it handled and does the same
+ *    late-echo passes, and prints a line with no line feed when the process ends
+ *    late-fatal
+ *              passes, and leaves a shutdown function with a fatal error
+ *    late-full passes, with 2 MB to report, and leaves an object that sets the memory limit
+ *              to what the process has when it ends
+ *    late-burn passes, and leaves a process that ignores what asks it to end, and an object that
+ *              uses up nearly all of the time limit when the process ends
+ *    late-closed
+ *              passes, and closes the output when the process ends
+ *    echo      passes, and prints a line with no line feed
+ *    noise, noise-document
+ *              passes, and prints 24 MB in lines and 24 MB with no line feed, and then a line
+ *              that looks like a results document
+ *    page      passes, with more to report than one read gives and less than a pipe holds
+ *    wide-output, wide-errors
+ *              passes, with 2 MB to report, and leaves its output, or its errors, non-blocking
  *    late, late-kill, late-signal
  *              passes, and leaves an object that does it when the process ends,
  *              or that ends it with a SIGKILL, or with the signal that also
  *              interrupts the run
+ *    leave     passes, and leaves four processes (`left`): a fork, a child, one in the
+ *              group of its process and one in a session of its own that take 300 ms to
+ *              end by themselves (`ended`)
+ *    leave-deaf
+ *              the same, with one that ignores what asks it to end
+ *    leave-thrower
+ *              the same as `leave`, and an error handler that throws whatever it gets, with the
+ *              directory of the mark of its run removed (`Process\Descendants`)
+ *    leave-hidden
+ *              passes, and leaves one that nothing ties to the run, with its output
+ *    mine      passes, and ends the server it left itself, in a shutdown function; an
+ *              object it leaves throws when the child it uses is gone (`mine`)
+ *    master    passes, and leaves a worker that its process starts again when it ends
+ *    nest-run  leaves a process, then passes when it is still there after a whole run
+ *              inside its own process, and after a fork of it that ended
+ *    bulk      passes, with more to report than a pipe holds
  *    linger    leaves in its process group a process that is reaped 400 ms
  *              after it was killed (`gone` in the events), then fails
  *    misname   writes to the pool a number no PID can be, then a SIGKILL
@@ -52,14 +98,15 @@
  * `SIGNAL` names a signal the runner sends itself, and `LOSE` one a worker does,
  * when it first needs a coverage snapshot: to merge them, and to write its own.
  *
- * Returns a closure: `(string $directory) => array{...}` with the paths,
- * `reserve`, which finds a free port no process gets by chance, and `run`, which runs `bootgly test` there with a clean environment and answers
+ * Returns a closure: `(string $directory) => array{...}` with the paths
+ * and `run`, which runs `bootgly test` there with a clean environment and answers
  * the exit code, the results document, both outputs and, in order, the events
  * (`begin` and `end` of every suite, `boot` of every server) and the acts: each
  * time a planned case ran, with its attempt, its process and how many suites
  * had ended by then.
  */
 
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\API\Environment\Agent;
 
 
@@ -132,7 +179,14 @@ return static function (string $directory): array {
       return $attempt;
    };
    $declare = static fn (string $suite): null|int => json_decode((string) getenv('RETRY'), true)[$suite] ?? null;
-   $retest = getenv('RETEST') === false ? null : static function (): Generator {
+   $retest = getenv('RETEST') === false ? null : static function () use ($log): Generator {
+      if ($log('retest', 'any', 'retests') === 0) {
+         match (getenv('RETEST')) {
+            'exit' => exit(0),
+            'crash' => posix_kill(getmypid(), SIGKILL),
+            default => null
+         };
+      }
       yield assert(assertion: true, description: 'retest');
    };
 
@@ -165,7 +219,43 @@ return static function (string $directory): array {
       }
    };
 
-   $act = static function (string $suite) use ($log, $leave): Generator {
+   // ! Starts the processes that a case leaves, and waits for them
+   $start = static function (array $kinds): void {
+      $state = getenv('STATE');
+      $null = ['file', '/dev/null', 'r+'];
+      foreach ($kinds as $kind) {
+         $GLOBALS['Left'][$kind] = proc_open([PHP_BINARY, __DIR__ . '/left.php', $state, $kind], [$null, $null, $null], $pipes);
+         file_put_contents("{$state}/left", "{$kind} " . proc_get_status($GLOBALS['Left'][$kind])['pid'] . "\n", FILE_APPEND);
+         while (is_file("{$state}/ready-{$kind}") === false) {
+            usleep(2_000);
+            clearstatcache();
+         }
+      }
+   };
+   // ! Has the suite end its server by itself, in a shutdown function: `mine` says whether it still could
+   $stop = static function (): void {
+      $state = getenv('STATE');
+      register_shutdown_function(static function () use ($state): void {
+         // ! Not by a signal: one that ended and was not reaped yet would get it too
+         ['running' => $alive, 'pid' => $PID] = proc_get_status($GLOBALS['Left']['server']);
+         if ($alive) {
+            posix_kill($PID, SIGTERM);
+            proc_close($GLOBALS['Left']['server']);
+         }
+         file_put_contents("{$state}/mine", $alive && is_file("{$state}/ended-server") ? 'in order' : 'too late');
+      });
+   };
+   $left = static function (): array {
+      $PIDs = [];
+      foreach ((array) file(getenv('STATE') . '/left', FILE_IGNORE_NEW_LINES) as $line) {
+         [$kind, $PID] = explode(' ', (string) $line);
+         $PIDs[$kind] = (int) $PID;
+      }
+
+      return $PIDs;
+   };
+
+   $act = static function (string $suite) use ($log, $leave, $start, $stop, $left): Generator {
       $state = getenv('STATE');
       $actions = json_decode((string) getenv('PLAN'), true)[$suite] ?? ['pass'];
       $attempt = $log('act', $suite, 'acts');
@@ -197,6 +287,34 @@ return static function (string $directory): array {
          case 'slow':
             usleep(700_000);
             break;
+         case 'leave-wait':
+         case 'leave-deaf-wait':
+            $start($action === 'leave-wait' ? ['heed', 'server'] : ['deaf']);
+         case 'deaf':
+            if ($action !== 'deaf') {
+               touch("{$state}/waiting");
+               while (true) {
+                  usleep(20_000);
+               }
+            }
+            pcntl_async_signals(true);
+            pcntl_signal(SIGINT, SIG_IGN);
+            pcntl_signal(SIGTERM, SIG_IGN);
+         case 'heed':
+            if ($action === 'heed') {
+               $heed = static function (int $signal) use ($state): never {
+                  // ! It takes its time, as what cleans up does
+                  $deadline = microtime(true) + 0.2;
+                  while (microtime(true) < $deadline) {
+                     usleep(20_000);
+                  }
+                  file_put_contents("{$state}/heard", (string) $signal);
+                  exit(1);
+               };
+               pcntl_async_signals(true);
+               pcntl_signal(SIGINT, $heed);
+               pcntl_signal(SIGTERM, $heed);
+            }
          case 'wait':
             touch("{$state}/waiting");
             while (true) {
@@ -211,6 +329,211 @@ return static function (string $directory): array {
          case 'late-kill':
          case 'late-signal':
             $GLOBALS['Late'] = $leave(['late' => 7, 'late-kill' => -SIGKILL, 'late-signal' => 0][$action]);
+            break;
+         case 'late-zero':
+         case 'late-handled':
+            $GLOBALS['Late'] = new class (getmypid(), $action === 'late-handled') {
+               private int $owner;
+               private bool $handled;
+               public function __construct (int $owner, bool $handled) {
+                  $this->owner = $owner;
+                  $this->handled = $handled;
+               }
+               public function __destruct () {
+                  if (getmypid() !== $this->owner) {
+                     return;
+                  }
+                  if ($this->handled) {
+                     Bootgly\ABI\Debugging\Data\Throwables::notify(new RuntimeException('Two handled this'), ['origin' => 'kit']);
+                  }
+                  exit(0);
+               }
+            };
+            break;
+         case 'late-echo':
+            register_shutdown_function(static function (): void {
+               echo 'no line feed';
+            });
+            break;
+         case 'late-fatal':
+            register_shutdown_function(static function (): void {
+               eval('interface Once {} class Twice implements Once, Once {}');
+            });
+            break;
+         case 'late-closed':
+            register_shutdown_function(static function (): void {
+               fclose(STDOUT);
+            });
+            break;
+         case 'echo':
+            echo 'no line feed';
+            break;
+         case 'noise':
+         case 'noise-document':
+            for ($index = 0; $index < 6_000; $index++) {
+               fwrite(STDOUT, str_repeat('n', 4_095) . "\n");
+            }
+            for ($index = 0; $index < 6_000; $index++) {
+               fwrite(STDOUT, str_repeat('m', 4_096));
+            }
+            fwrite(STDOUT, $action === 'noise-document' ? "\n{\"result\":\"noise\"}\n" : "\n");
+            break;
+         case 'page':
+            yield (new Assertion(description: str_repeat('s', 40_000)))->skip();
+            break;
+         case 'late-full':
+         case 'wide-output':
+         case 'wide-errors':
+            if ($action === 'late-full') {
+               $GLOBALS['Late'] = new class (getmypid()) {
+                  private int $owner;
+                  public function __construct (int $owner) {
+                     $this->owner = $owner;
+                  }
+                  public function __destruct () {
+                     getmypid() === $this->owner && ini_set('memory_limit', (string) memory_get_usage(true));
+                  }
+               };
+            }
+            else {
+               stream_set_blocking($action === 'wide-output' ? STDOUT : STDERR, false);
+            }
+            yield (new Assertion(description: str_repeat('s', 2_200_000)))->skip();
+            break;
+         case 'late-burn':
+            $start(['deaf']);
+            $GLOBALS['Late'] = new class (getmypid()) {
+               private int $owner;
+               public function __construct (int $owner) {
+                  $this->owner = $owner;
+               }
+               public function __destruct () {
+                  if (getmypid() !== $this->owner) {
+                     return;
+                  }
+                  // ! The limit is of processor time: so is the wait
+                  $spent = static function (): float {
+                     $usage = getrusage();
+
+                     return $usage['ru_utime.tv_sec'] + $usage['ru_stime.tv_sec'] + ($usage['ru_utime.tv_usec'] + $usage['ru_stime.tv_usec']) / 1e6;
+                  };
+                  set_time_limit(1);
+                  $end = $spent() + 0.92;
+                  while ($spent() < $end);
+               }
+            };
+            break;
+         case 'leave':
+         case 'leave-deaf':
+         case 'leave-thrower':
+         case 'mine':
+            $start(['child', 'heed', 'server', ...($action === 'leave-deaf' ? ['deaf'] : [])]);
+            if ($action === 'mine') {
+               $stop();
+               $GLOBALS['Needs'] = new class ($GLOBALS['Left']['child'], getmypid()) {
+                  private mixed $Child;
+                  private int $owner;
+                  public function __construct (mixed $Child, int $owner) {
+                     $this->Child = $Child;
+                     $this->owner = $owner;
+                  }
+                  public function __destruct () {
+                     if (getmypid() === $this->owner && proc_get_status($this->Child)['running'] === false) {
+                        throw new RuntimeException('the child was ended before the object that uses it');
+                     }
+                  }
+               };
+               break;
+            }
+            $PID = pcntl_fork();
+            if ($PID === 0) {
+               while (true) {
+                  sleep(1);
+               }
+            }
+            file_put_contents("{$state}/left", "fork {$PID}\n", FILE_APPEND);
+            if ($action === 'leave-thrower') {
+               foreach (glob(sys_get_temp_dir() . '/bootgly-tests-*/*-serial-*') ?: [] as $marked) {
+                  // ! Only the one of this run: the numbers of its process begin the name
+                  if (str_starts_with(basename($marked), getmypid() . '-')) {
+                     unlink("{$marked}/mark");
+                     rmdir($marked);
+                  }
+               }
+               set_error_handler(static function (int $level, string $message, string $file, int $line): never {
+                  throw new ErrorException($message, 0, $level, $file, $line);
+               });
+            }
+            break;
+         case 'leave-hidden':
+            // ! Every descriptor that could mark it is another file there
+            $null = ['file', '/dev/null', 'r'];
+            $GLOBALS['Hidden'] = proc_open(
+               [PHP_BINARY, __DIR__ . '/left.php', $state, 'hidden'],
+               [0 => $null, 1 => STDOUT, 2 => ['file', '/dev/null', 'w']] + array_fill(3, 40, $null),
+               $pipes
+            );
+            file_put_contents("{$state}/left", 'hidden ' . proc_get_status($GLOBALS['Hidden'])['pid'] . "\n", FILE_APPEND);
+            while (is_file("{$state}/ready-hidden") === false) {
+               usleep(2_000);
+               clearstatcache();
+            }
+            break;
+         case 'master':
+            $work = static function () use ($state): void {
+               if (pcntl_fork() === 0) {
+                  pcntl_signal(SIGCHLD, SIG_DFL);
+                  file_put_contents("{$state}/left", 'worker ' . getmypid() . "\n", FILE_APPEND | LOCK_EX);
+                  while (true) {
+                     sleep(1);
+                  }
+               }
+            };
+            pcntl_async_signals(true);
+            pcntl_signal(SIGCHLD, static function () use ($work): void {
+               while (pcntl_waitpid(-1, $status, WNOHANG) > 0) {
+                  $work();
+               }
+            });
+            $work();
+            while (is_file("{$state}/left") === false) {
+               usleep(2_000);
+               clearstatcache();
+            }
+            break;
+         case 'nest-run':
+            $start(['child']);
+            ['child' => $PID] = $left();
+            $fork = pcntl_fork();
+            if ($fork === 0) {
+               exit(0);
+            }
+            pcntl_waitpid($fork, $status);
+            $forked = posix_kill($PID, 0);
+            new Bootgly\commands\TestCommand()->run(['3']);
+            // ? Started after that run, and still of the suite around it when the shutdown functions run
+            $start(['server']);
+            $stop();
+            yield assert(assertion: $forked && posix_kill($PID, 0), description: 'the process is still there');
+
+            return;
+         case 'bulk':
+            for ($index = 0; $index < 400; $index++) {
+               yield (new Assertion(description: str_repeat('s', 400)))->skip();
+            }
+            break;
+         case 'late-throw':
+            $GLOBALS['Late'] = new class (getmypid()) {
+               private int $owner;
+               public function __construct (int $owner) {
+                  $this->owner = $owner;
+               }
+               public function __destruct () {
+                  if (getmypid() === $this->owner) {
+                     throw new RuntimeException('Two left this');
+                  }
+               }
+            };
             break;
          case 'nest':
             new Bootgly\commands\TestCommand()->test('projects/App/Nested/tests', null);
@@ -249,8 +572,12 @@ return static function (string $directory): array {
             return;
          case 'linger':
             $null = ['file', '/dev/null', 'r+'];
+            // ! Without the marks of the run (`Process\Descendants`): it is the init that is slow to
+            //   reap, not a process of the suite, which the run would end with the others
             $GLOBALS['Orphan'] = proc_open(
-               [PHP_BINARY, __DIR__ . '/linger.php', (string) posix_getpgid(0), $suite, $state], [$null, $null, $null], $pipes
+               [PHP_BINARY, __DIR__ . '/linger.php', (string) posix_getpgid(0), $suite, $state],
+               [$null, $null, $null, 7 => $null, 8 => $null, 9 => $null],
+               $pipes
             );
             while (is_file("{$state}/lingering") === false) {
                usleep(2_000);
@@ -262,8 +589,10 @@ return static function (string $directory): array {
          case 'orphan':
          case 'crash-orphan':
          case 'crash-parent':
+         case 'detach':
+         case 'crash-detach':
             // ! The retry asks for the same port
-            $code = '$S = stream_socket_server("tcp://127.0.0.1:{$argv[2]}"); file_put_contents("{$argv[1]}.new", ":{$argv[2]}");'
+            $code = (str_ends_with($action, 'detach') ? 'posix_setsid(); ' : '') . '$S = stream_socket_server("tcp://127.0.0.1:{$argv[2]}"); file_put_contents("{$argv[1]}.new", ":{$argv[2]}");'
                . ' rename("{$argv[1]}.new", $argv[1]); while (true) sleep(1);';
             $null = ['file', '/dev/null', 'r+'];
             $GLOBALS['Orphan'] = proc_open([PHP_BINARY, '-r', $code, '--', "{$state}/port", (string) getenv('PORT')], [$null, $null, $null], $pipes);
@@ -272,8 +601,8 @@ return static function (string $directory): array {
                usleep(2_000);
                clearstatcache();
             }
-            if ($action !== 'orphan') {
-               posix_kill($action === 'crash-orphan' ? getmypid() : posix_getppid(), SIGKILL);
+            if (str_starts_with($action, 'crash')) {
+               posix_kill($action === 'crash-parent' ? posix_getppid() : getmypid(), SIGKILL);
             }
             yield assert(assertion: false, description: 'left a process that holds the port');
 
@@ -333,6 +662,40 @@ return static function (string $directory): array {
    file_put_contents("{$state}/events", "gone {$suite} 0 {$PID} 0\n", FILE_APPEND | LOCK_EX);
    pcntl_waitpid($PID, $status);
    LINGER);
+
+   // ! What `leave` and its like leave. Each says when it is ready, and ends by itself after a while
+   file_put_contents("{$directory}/left.php", <<<'LEFT'
+   <?php
+   [, $state, $kind] = $argv;
+   pcntl_async_signals(true);
+   if (in_array($kind, ['server', 'deaf', 'hidden'], true)) {
+      posix_setsid();
+   }
+   if (in_array($kind, ['heed', 'server'], true)) {
+      foreach ([SIGHUP, SIGINT, SIGQUIT, SIGTERM] as $signal) {
+         pcntl_signal($signal, static function (int $signal) use ($state, $kind): never {
+            // ! Asked twice, it would end at once, as many programs do
+            foreach ([SIGHUP, SIGINT, SIGQUIT, SIGTERM] as $again) {
+               pcntl_signal($again, SIG_DFL);
+            }
+            $deadline = microtime(true) + 0.3;
+            while (microtime(true) < $deadline) {
+               usleep(20_000);
+            }
+            file_put_contents("{$state}/ended-{$kind}", (string) $signal);
+            exit(0);
+         });
+      }
+   }
+   if ($kind === 'deaf') {
+      pcntl_signal(SIGTERM, SIG_IGN);
+   }
+   touch("{$state}/ready-{$kind}");
+   $deadline = microtime(true) + 300.0;
+   while (microtime(true) < $deadline) {
+      usleep(100_000);
+   }
+   LEFT);
 
    // # Suites
    $plant = static function (string $path, string $suite, string $JIT = 'true') use ($directory): void {
@@ -527,18 +890,6 @@ return static function (string $directory): array {
    }
    $clean['STATE'] = $state;
 
-   // ! Below the ephemeral range: no socket bound to port 0, and no connection,
-   //   takes it between this check and the bind of who asked for it
-   $reserve = static function (): int {
-      do {
-         $port = random_int(20_000, 32_000);
-         $Socket = @stream_socket_server("tcp://127.0.0.1:{$port}");
-      } while ($Socket === false);
-      fclose($Socket);
-
-      return $port;
-   };
-
    $run = static function (
       array $arguments,
       array $plan = [],
@@ -547,8 +898,10 @@ return static function (string $directory): array {
       array $settings = [],
       null|Closure $While = null,
       string $project = 'App',
-      bool $relative = false
-   ) use ($directory, $state, $clean, $reserve): array {
+      bool $relative = false,
+      mixed $output = null,
+      bool $joined = false
+   ) use ($directory, $state, $clean): array {
       foreach (glob("{$state}/*") ?: [] as $file) {
          unlink($file);
       }
@@ -567,21 +920,21 @@ return static function (string $directory): array {
       $Process = proc_open(
          [PHP_BINARY, ...$options, $relative ? '../../bootgly' : "{$directory}/bootgly", 'test', ...$arguments],
          // ! Files, not pipes: a process an attempt left behind would keep a pipe open
-         [['file', '/dev/null', 'r'], ['file', $outputs[0], 'w'], ['file', $outputs[1], 'w']],
+         [['file', '/dev/null', 'r'], $output ?? ['file', $outputs[0], 'w'], $joined ? ['redirect', 1] : ['file', $outputs[1], 'w']],
          $pipes,
          "{$directory}/projects/{$project}",
          $environment + ($agent ? ['AI_AGENT' => '1'] : [])
-            + ['PLAN' => (string) json_encode($plan), 'PORT' => (string) $reserve()] + $clean
+            + ['PLAN' => (string) json_encode($plan), 'PORT' => (string) Ports::reserve()] + $clean
       );
       if (is_resource($Process) === false) {
          throw new RuntimeException('Could not run the retry kit.');
       }
       if ($While !== null) {
-         $While($Process, $state);
+         $While($Process, $state, $pipes);
       }
       $code = proc_close($Process);
 
-      [$stdout, $stderr] = array_map(static fn (string $file): string => (string) file_get_contents($file), $outputs);
+      [$stdout, $stderr] = array_map(static fn (string $file): string => (string) @file_get_contents($file), $outputs);
       // ! Where a coverage extension keeps the JIT off, every PHP process says so as it starts
       $stderr = (string) preg_replace('/^\n?(?:PHP )?Warning: +JIT is incompatible with third party extensions .*\n/m', '', $stderr);
       $document = json_decode($stdout, true);
@@ -604,5 +957,5 @@ return static function (string $directory): array {
       ];
    };
 
-   return ['app' => $app, 'state' => $state, 'reserve' => $reserve, 'run' => $run];
+   return ['app' => $app, 'state' => $state, 'run' => $run];
 };

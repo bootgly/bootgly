@@ -116,5 +116,9 @@ return new Suite(
       '12.4-test-command-retry',
       '12.5-test-command-retry-processes',
       '12.6-test-command-retry-declared',
+      // # 1.6.0: test: a signal to the launcher of an agent's run ends the whole run
+      '12.7-test-command-launcher',
+      // # 1.6.0: test: a serial run ends what its suites left
+      '12.8-test-command-leftovers',
    ]
 );

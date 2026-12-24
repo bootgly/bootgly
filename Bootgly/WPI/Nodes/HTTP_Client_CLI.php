@@ -12,6 +12,7 @@ namespace Bootgly\WPI\Nodes;
 
 
 use const BOOTGLY_ROOT_DIR;
+use const PHP_EOL;
 use const PHP_INT_MAX;
 use const SIGTERM;
 use const STREAM_CRYPTO_METHOD_TLSv1_2_SERVER;
@@ -31,6 +32,7 @@ use function ctype_digit;
 use function fclose;
 use function fread;
 use function fwrite;
+use function getmypid;
 use function hrtime;
 use function in_array;
 use function is_resource;
@@ -42,6 +44,7 @@ use function mt_rand;
 use function pcntl_fork;
 use function pcntl_waitpid;
 use function posix_kill;
+use function register_shutdown_function;
 use function spl_object_id;
 use function str_replace;
 use function stream_context_create;
@@ -270,6 +273,14 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    private bool $starved = false;
    /** Whether the pool minimum was already warmed up. */
    private bool $warmed = false;
+   // # Tests
+   /**
+    * How many cases in a row may fail before the harness of the tests stops: a
+    * client that lost its answers waits its whole timeout in every one of them.
+    */
+   private const int FAILURES = 3;
+   /** The mock server that `test()` forked last, `0` when none runs. */
+   private static int $mock = 0;
    // # Retry
    /** Retry re-dispatches scheduled on the event loop. */
    protected int $retrying = 0;
@@ -3245,189 +3256,221 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * @param int $port Mock server port; `0` takes a free port, which the client dials.
    * @param array<string,mixed>|null $secure Secure SSL/TLS context for mock server (local_cert, local_pk, etc.)
     *
-    * @throws RuntimeException When the mock server cannot listen on the port.
+    * @throws RuntimeException When the mock server cannot listen on the port, or cannot be forked.
     *
     * @return bool True if tests completed.
     */
    public static function test (int $port = 9999, #[SensitiveParameter] null|array $secure = null): bool
    {
-      // ! The listener, bound before the fork: connections queue on it from now on
-      $serverContext = $secure !== null
-         ? stream_context_create(['ssl' => $secure])
-         : stream_context_create();
-      $server = @stream_socket_server(
-         "tcp://127.0.0.1:{$port}",
-         $errno,
-         $errstr,
-         STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
-         $serverContext
-      );
-      // ? A mock server that cannot listen fails the run loudly
-      if ($server === false) {
-         throw new RuntimeException("The HTTP client E2E mock server cannot listen on 127.0.0.1:{$port}: {$errstr} ({$errno}).");
-      }
-      // ! The port bound (a free one when `0` was asked) is the one the client dials
-      $address = (string) stream_socket_get_name($server, false);
-      $port = (int) substr($address, (int) strrpos($address, ':') + 1);
-
       Display::show(Display::NONE);
 
-      // @ Start mock TCP server in background (fork)
-      $process_id = pcntl_fork();
-      if ($process_id === -1) {
-         fclose($server);
+      $Stop = static function (): void {
+         if (self::$mock > 0) {
+            posix_kill(self::$mock, SIGTERM);
+            pcntl_waitpid(self::$mock, $status);
+            self::$mock = 0;
+         }
+      };
+      // ! A fail-fast run ends the process inside a case: no `finally` runs there.
+      //   A fork that a case makes ends with the same hook, and owns no mock
+      $owner = getmypid();
+      register_shutdown_function(static function () use ($owner, $Stop): void {
+         if (getmypid() === $owner) {
+            $Stop();
+         }
+      });
+      // ! Start a mock server at one spec, in place of the one before it
+      $Start = static function (int $specIndex) use ($port, $secure, $Stop): int {
+         $Stop();
 
-         return false;
-      }
+         // ! The listener, bound before the fork: connections queue on it from now on
+         $serverContext = $secure !== null
+            ? stream_context_create(['ssl' => $secure])
+            : stream_context_create();
+         $server = @stream_socket_server(
+            "tcp://127.0.0.1:{$port}",
+            $errno,
+            $errstr,
+            STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
+            $serverContext
+         );
+         // ? A mock server that cannot listen fails the run loudly
+         if ($server === false) {
+            throw new RuntimeException("The HTTP client E2E mock server cannot listen on 127.0.0.1:{$port}: {$errstr} ({$errno}).");
+         }
+         // ! The port bound (a free one when `0` was asked) is the one the client dials
+         $address = (string) stream_socket_get_name($server, false);
 
-      // # Server
-      if ($process_id === 0) {
-         // @ Child process: run mock TCP server on the inherited listener (blocking, synchronous)
-         $specIndex = 0;
-         $requestIndex = 0;
-
-         // @@ Accept one connection at a time (blocking)
-         while ($client = @stream_socket_accept($server, 10)) {
-            // @@ Enable TLS on accepted client if SSL configured
-            if ($secure !== null) {
-               $crypto = @stream_socket_enable_crypto(
-                  $client,
-                  true,
-                  STREAM_CRYPTO_METHOD_TLSv1_2_SERVER | STREAM_CRYPTO_METHOD_TLSv1_3_SERVER
-               );
-               if ($crypto !== true) {
-                  @fclose($client);
-                  continue;
-               }
-            }
-
-            // @@ Serve requests on this connection (keep-alive specs reuse it)
-            $serve = true;
-            while ($serve) {
-               // @@ Read request headers (blocking)
-               $input = '';
-               while (true) {
-                  $chunk = @fread($client, 65536);
-                  if ($chunk === false || $chunk === '') {
-                     break;
-                  }
-                  $input .= $chunk;
-                  // @ Check if we have complete HTTP request headers (\r\n\r\n)
-                  if (strpos($input, "\r\n\r\n") !== false) {
-                     break;
-                  }
-               }
-
-               // ? Peer closed between keep-alive requests
-               if ($input === '') {
-                  break;
-               }
-
-               // @ Handle Expect: 100-continue — two-phase response
-               $has100Continue = stripos($input, 'Expect: 100-continue') !== false;
-               if ($has100Continue) {
-                  // @ Send interim 100 Continue
-                  @fwrite($client, "HTTP/1.1 100 Continue\r\n\r\n");
-
-                  // @ Read body (sent after client receives 100)
-                  $body = '';
-                  $bodyChunk = @fread($client, 65536);
-                  if ($bodyChunk !== false && $bodyChunk !== '') {
-                     $body = $bodyChunk;
-                  }
-                  $input .= $body;
-               }
-
-               // @ Get response for this request
-               /** @var E2ETest|null $spec */
-               $spec = CAPI::$Tests[self::class][$specIndex] ?? null;
-               // ? A declared-skipped spec sends no request — step over it, as
-               //   the client cursor does
-               while ($spec instanceof E2ETest && $spec->skip === true) {
-                  $specIndex++;
-                  /** @var E2ETest|null $spec */
-                  $spec = CAPI::$Tests[self::class][$specIndex] ?? null;
-               }
-
-               if ($spec === null) {
-                  $response = "HTTP/1.1 500 Internal Server Error\r\n\r\n";
-               } else if ($spec->responses !== []) {
-                  // Multi-request test
-                  $responseFactory = $spec->responses[$requestIndex] ?? null;
-                  $requestIndex++;
-                  if ($requestIndex >= count($spec->responses)) {
-                     $requestIndex = 0;
-                     $specIndex++;
-                  }
-
-                  if ($responseFactory instanceof Closure === false) {
-                     $response = "HTTP/1.1 500 Internal Server Error\r\n\r\n";
-                  } else {
-                     $response = $responseFactory($input);
-                  }
-               } else {
-                  // Single-request test
-                  $responseFactory = $spec->response;
-                  $specIndex++;
-                  $response = $responseFactory($input);
-               }
-
-               // @ Send response (string or Generator for chunked/multi-phase sends)
-               if ($response instanceof Generator) {
-                  foreach ($response as $chunk) {
-                     @fwrite($client, (string) $chunk); // @phpstan-ignore cast.string
-                     usleep(10000); // 10ms between chunks
-                  }
-               } else {
-                  @fwrite($client, $response);
-               }
-
-               // ?: Keep the connection open while a keep-alive spec still has
-               //    responses queued for it
-               $serve = $spec instanceof E2ETest
-                  && $spec->keepAlive
-                  && $requestIndex > 0;
-            }
-
-            // @ Allow client to read before we close
-            usleep(10000); // 10ms
-            @fclose($client);
+         // @ Start mock TCP server in background (fork)
+         $process_id = pcntl_fork();
+         // ? The child: the mock server, on the inherited listener (blocking, synchronous)
+         if ($process_id === 0) {
+            self::serving($server, $specIndex, $secure !== null);
+            exit(0);
          }
 
-         @fclose($server);
-         exit(0);
-      }
+         // ! The listener is the mock server's alone: its connections queue there
+         //   until it accepts them, so the client dials at once
+         fclose($server);
+         if ($process_id === -1) {
+            throw new RuntimeException('The HTTP client E2E mock server cannot be forked.');
+         }
+         self::$mock = $process_id;
 
-      // # Client (parent process)
-      // ! The listener is the mock server's alone: its connections queue there
-      //   until it accepts them, so the client dials at once
-      fclose($server);
+         // :
+         return (int) substr($address, (int) strrpos($address, ':') + 1);
+      };
 
       // @ Run tests as client
-      self::testing($port, $secure !== null ? [
-         'verify_peer'       => false,
-         'verify_peer_name'  => false,
-         'allow_self_signed' => true,
-      ] : null);
-
-      // @ Cleanup
-      posix_kill($process_id, SIGTERM);
-      pcntl_waitpid($process_id, $status);
+      try {
+         self::testing($Start, $secure !== null ? [
+            'verify_peer'       => false,
+            'verify_peer_name'  => false,
+            'allow_self_signed' => true,
+         ] : null);
+      }
+      finally {
+         // @ Cleanup
+         $Stop();
+      }
 
       return true;
+   }
+   /**
+    * Serve the mock answers, one connection at a time, until no client comes.
+    *
+    * @param resource $server The listener.
+    * @param int $specIndex The spec whose answer comes first.
+    * @param bool $secure Whether the connections are TLS.
+    */
+   private static function serving ($server, int $specIndex, bool $secure): void
+   {
+      $requestIndex = 0;
+
+      // @@ Accept one connection at a time (blocking)
+      while ($client = @stream_socket_accept($server, 10)) {
+         // @@ Enable TLS on accepted client if SSL configured
+         if ($secure) {
+            $crypto = @stream_socket_enable_crypto(
+               $client,
+               true,
+               STREAM_CRYPTO_METHOD_TLSv1_2_SERVER | STREAM_CRYPTO_METHOD_TLSv1_3_SERVER
+            );
+            if ($crypto !== true) {
+               @fclose($client);
+               continue;
+            }
+         }
+
+         // @@ Serve requests on this connection (keep-alive specs reuse it)
+         $serve = true;
+         while ($serve) {
+            // @@ Read request headers (blocking)
+            $input = '';
+            while (true) {
+               $chunk = @fread($client, 65536);
+               if ($chunk === false || $chunk === '') {
+                  break;
+               }
+               $input .= $chunk;
+               // @ Check if we have complete HTTP request headers (\r\n\r\n)
+               if (strpos($input, "\r\n\r\n") !== false) {
+                  break;
+               }
+            }
+
+            // ? Peer closed between keep-alive requests
+            if ($input === '') {
+               break;
+            }
+
+            // @ Handle Expect: 100-continue — two-phase response
+            $has100Continue = stripos($input, 'Expect: 100-continue') !== false;
+            if ($has100Continue) {
+               // @ Send interim 100 Continue
+               @fwrite($client, "HTTP/1.1 100 Continue\r\n\r\n");
+
+               // @ Read body (sent after client receives 100)
+               $body = '';
+               $bodyChunk = @fread($client, 65536);
+               if ($bodyChunk !== false && $bodyChunk !== '') {
+                  $body = $bodyChunk;
+               }
+               $input .= $body;
+            }
+
+            // @ Get response for this request
+            /** @var E2ETest|null $spec */
+            $spec = CAPI::$Tests[self::class][$specIndex] ?? null;
+            // ? A declared-skipped spec sends no request — step over it, as
+            //   the client cursor does
+            while ($spec instanceof E2ETest && $spec->skip === true) {
+               $specIndex++;
+               /** @var E2ETest|null $spec */
+               $spec = CAPI::$Tests[self::class][$specIndex] ?? null;
+            }
+
+            if ($spec === null) {
+               $response = "HTTP/1.1 500 Internal Server Error\r\n\r\n";
+            } else if ($spec->responses !== []) {
+               // Multi-request test
+               $responseFactory = $spec->responses[$requestIndex] ?? null;
+               $requestIndex++;
+               if ($requestIndex >= count($spec->responses)) {
+                  $requestIndex = 0;
+                  $specIndex++;
+               }
+
+               if ($responseFactory instanceof Closure === false) {
+                  $response = "HTTP/1.1 500 Internal Server Error\r\n\r\n";
+               } else {
+                  $response = $responseFactory($input);
+               }
+            } else {
+               // Single-request test
+               $responseFactory = $spec->response;
+               $specIndex++;
+               $response = $responseFactory($input);
+            }
+
+            // @ Send response (string or Generator for chunked/multi-phase sends)
+            if ($response instanceof Generator) {
+               foreach ($response as $chunk) {
+                  @fwrite($client, (string) $chunk); // @phpstan-ignore cast.string
+                  usleep(10000); // 10ms between chunks
+               }
+            } else {
+               @fwrite($client, $response);
+            }
+
+            // ?: Keep the connection open while a keep-alive spec still has
+            //    responses queued for it
+            $serve = $spec instanceof E2ETest
+               && $spec->keepAlive
+               && $requestIndex > 0;
+         }
+
+         // @ Allow client to read before we close
+         usleep(10000); // 10ms
+         @fclose($client);
+      }
+
+      @fclose($server);
    }
    /**
     * Run client tests against the mock server (sequential sync mode).
     *
     * Each request completes before the next starts, keeping
-    * client and mock server in lock-step order.
+    * client and mock server in lock-step order. After a failed case both start
+    * again at the case that follows it. After `FAILURES` of them in a row the
+    * others are not reached.
     *
-    * @param int $port Mock server port.
+    * @param Closure(int): int $Start Starts the mock server at a spec and answers its port.
    * @param array<string,mixed>|null $secure Secure SSL/TLS context options for the client.
     *
     * @return void
     */
-   protected static function testing (int $port, #[SensitiveParameter] null|array $secure = null): void
+   protected static function testing (Closure $Start, #[SensitiveParameter] null|array $secure = null): void
    {
       Display::show(Display::MESSAGE);
 
@@ -3448,18 +3491,34 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          );
       }
 
-      // @ Create a single reusable HTTP client instance (lightweight test mode)
-      $HTTP_Client_CLI = new self(self::MODE_TEST);
-      $HTTP_Client_CLI->configure(
-         new Configs(host: '127.0.0.1', port: $port, secure: $secure)
-      );
+      // ! One HTTP client for every case (lightweight test mode), and its mock server
+      $Connect = static function (int $specIndex) use ($Start, $secure): self {
+         $HTTP_Client_CLI = new self(self::MODE_TEST);
+         $HTTP_Client_CLI->configure(
+            new Configs(host: '127.0.0.1', port: $Start($specIndex), secure: $secure)
+         );
+
+         return $HTTP_Client_CLI;
+      };
+      $HTTP_Client_CLI = $Connect($specIndex);
 
       // # Run each test synchronously (sequential mode)
       // Each request completes before the next starts, keeping
       // client and mock server in lock-step order.
       // ! Lock-step also means a failed spec may leave the mock cursor off by
-      //   the requests it did or did not send, so the run stops at the first
-      //   failure; `summarize()` settles the specs after it as not reached.
+      //   the requests it did or did not send, and the client with what it was
+      //   answered: both start again at the next spec. A fail-fast run stops
+      //   there, and any other one when that keeps happening: it says so in the
+      //   last failure. `summarize()` settles the specs after it as not reached.
+      $failures = 0;
+      $Stop = static function () use (&$failures, &$specIndex, $specs): string {
+         $failures++;
+         $left = $specs - $specIndex;
+
+         return $failures === self::FAILURES && $left > 0
+            ? "The harness of the HTTP client stops here: {$failures} cases failed in a row. Not reached: {$left}."
+            : '';
+      };
       foreach ($testFiles as $index => $value) {
          /** @var E2ETest|null $spec */
          $spec = CAPI::$Tests[self::class][$specIndex] ?? null;
@@ -3510,8 +3569,16 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             $specIndex++;
 
             $origin = $Throwable::class;
-            $Test->fail("request: {$origin}: {$Throwable->getMessage()} in {$Throwable->getFile()}:{$Throwable->getLine()}");
-            break;
+            $stop = $Stop();
+            $Test->fail(
+               "request: {$origin}: {$Throwable->getMessage()} in {$Throwable->getFile()}:{$Throwable->getLine()}"
+               . ($stop !== '' ? PHP_EOL . $stop : '')
+            );
+            if (Suite::$exitOnFailure || $stop !== '') {
+               break;
+            }
+            $HTTP_Client_CLI = $Connect($specIndex);
+            continue;
          }
 
          $specIndex++;
@@ -3525,11 +3592,16 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          }
 
          if ($Test->passed) {
+            $failures = 0;
             $Test->pass();
          }
          else {
-            $Test->fail();
-            break;
+            $stop = $Stop();
+            $Test->fail($stop !== '' ? $Test->AssertionError?->getMessage() . PHP_EOL . $stop : null);
+            if (Suite::$exitOnFailure || $stop !== '') {
+               break;
+            }
+            $HTTP_Client_CLI = $Connect($specIndex);
          }
       }
 

@@ -103,7 +103,8 @@ class Tester
    private float $finished;
    private string $elapsed;
    // @ Reporting
-   private null|AssertionError $AssertionError;
+   /** What failed the last run of the case, `null` when nothing did or the case only says so */
+   public private(set) null|AssertionError $AssertionError;
    // @ Retesting
    private null|bool $retested = null;
 
@@ -411,7 +412,7 @@ class Tester
          $this->postest();
 
          // ---
-         $this->Suite->reached[$this->filename] = $this->results;
+         $this->Suite->reach($this->Test->case ?? 0, $this->filename, $this->results);
          if ($this->Suite->autoReport) {
             $this->pass();
          }
@@ -484,6 +485,7 @@ class Tester
             $this->Test->test = $retest;
             $this->Test->retest = null;
             $this->retested = true;
+            $this->Suite->resume($this->Test->case ?? 0, $this->filename);
 
             $passed = $this->__get('passed');
             $arguments = [$test, $passed, ...$arguments];

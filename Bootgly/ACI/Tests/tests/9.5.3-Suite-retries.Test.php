@@ -298,5 +298,81 @@ return new Test(
          assertion: $unrecorded === [0, 1],
          description: '`unrecorded` counts the failures no record tells of: ' . json_encode($unrecorded)
       );
+
+      // # A case is under way again until its `retest` ends, whatever its first pass recorded
+      $running = [];
+      $moves = [];
+      $reached = [];
+      try {
+         Suite::$exitOnFailure = false;
+         Suite::$quiet = true;
+         Results::$enabled = false;
+
+         foreach (['recorded' => true, 'not recorded' => false] as $how => $report) {
+            $Suite = new Suite(tests: ['1.1-a'], autoReport: $report, exitOnFailure: false, suiteName: 'retest probe');
+            Suite::$Tracer = static function (Suite $Moved) use (&$moves, $how): void {
+               $moves[$how][] = $Moved->running;
+            };
+            $Test = new Test(
+               test: static fn (): bool => true,
+               retest: static function () use ($Suite, &$running, &$reached, $how): bool {
+                  $running[$how][] = $Suite->running;
+                  $reached[$how][] = $Suite->reached;
+
+                  return true;
+               }
+            );
+            $Test->index(case: 1, file: '1.1-a');
+            $Suite->test($Test)?->test();
+            $running[$how][] = $Suite->running;
+            $reached[$how][] = $Suite->reached;
+            Suite::$Tracer = $Tracer;
+         }
+
+         // # The same file twice, by a runner that records none: the worst of the two counts
+         $twice = [];
+         $ends = [
+            'passes' => static fn (): bool => true,
+            'fails' => static fn (): bool => false,
+            'skips' => static function (): Generator {
+               yield new Assertion(description: 'not here')->skip();
+            },
+         ];
+         foreach ([['passes', 'passes'], ['passes', 'fails'], ['fails', 'passes'], ['skips', 'passes'], ['passes', 'skips']] as $pair) {
+            $Suite = new Suite(tests: ['1.1-a', '1.1-a'], exitOnFailure: false, suiteName: 'twice probe');
+            foreach ($pair as $index => $end) {
+               $Test = new Test(test: $ends[$end]);
+               $Test->index(case: $index + 1, file: '1.1-a');
+               $Suite->test($Test)?->test();
+            }
+            $twice["{$pair[0]}, {$pair[1]}"] = $Suite->reached['1.1-a'];
+         }
+      }
+      finally {
+         Suite::$Tracer = $Tracer;
+         Suite::$exitOnFailure = $exitOnFailure;
+         Suite::$quiet = $quiet;
+         Assertions::$count = $assertions;
+         Results::$enabled = $enabled;
+      }
+      yield assert(
+         assertion: $running === ['recorded' => [$first, null], 'not recorded' => [$first, null]]
+            && $moves === ['recorded' => [$first, $first], 'not recorded' => [$first, $first]]
+            && $reached === [
+               'recorded' => [['1.1-a' => false], ['1.1-a' => [true, true]]],
+               'not recorded' => [['1.1-a' => false], ['1.1-a' => [true, true]]],
+            ],
+         description: 'a `retest` is under way, and told to the Tracer, until it ends: ' . json_encode([$running, $moves, $reached])
+      );
+      yield assert(
+         assertion: $twice === [
+            'passes, passes' => [true],
+            'passes, fails' => false,
+            'fails, passes' => false,
+            'skips, passes' => [null],
+            'passes, skips' => [null],
+         ],
+         description: '`reached` has the worst of two cases of one file: ' . json_encode($twice)
+      );
    }
 );

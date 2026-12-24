@@ -143,10 +143,13 @@ use function readdir;
 use function realpath;
 use function register_shutdown_function;
 use function rename;
+use function restore_error_handler;
 use function rmdir;
 use function round;
 use function rtrim;
 use function scandir;
+use function set_error_handler;
+use function set_time_limit;
 use function sort;
 use function sprintf;
 use function stat;
@@ -188,8 +191,11 @@ use const Bootgly\ABI\BOOTSTRAP_FILENAME;
 use const Bootgly\CLI;
 use Bootgly\ABI\Code\__String;
 use Bootgly\ABI\Code\__String\Escapeable\Text\Formattable;
+use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Logs\Logger;
+use Bootgly\ACI\Process\Descendants;
+use Bootgly\ACI\Process\Ending;
 use Bootgly\ACI\Tests;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertions;
@@ -291,6 +297,11 @@ class TestCommand extends Command
     * for every case, with all that failed before.
     */
    private const int EXCERPT = 1_000;
+   /**
+    * Descriptor that marks an isolated child and every process it starts, apart
+    * from the one of the worker it may run in (`Workers`).
+    */
+   private const int MARK = 9;
 
    // * Config
    public int $group = 1;
@@ -357,6 +368,8 @@ class TestCommand extends Command
    private int $interrupted = 0;
    /** Set once the sweep reached its own end — an abrupt end leaves it false */
    private bool $completed = false;
+   /** Whether the results document says `passed` and was not written yet: the process has still to end */
+   private bool $document = false;
    /** True when this process runs as an internal parallel worker subprocess */
    public private(set) bool $worker = false;
    /** True when this process runs as an isolated `JIT: false` child subprocess */
@@ -442,6 +455,10 @@ class TestCommand extends Command
    private float $painted = 0.0;
    /** PID that owns the runner and the live card — forked children must stay silent */
    private int $owner = 0;
+   /** The first run of this process: one that a suite of it makes here ends nothing of it */
+   private static null|self $Runner = null;
+   /** What finds every process the suites of this run started, when they run in this very process */
+   private null|Descendants $Descendants = null;
 
 
    public function run (array $arguments = [], array $options = []): bool
@@ -651,6 +668,7 @@ class TestCommand extends Command
       // run()'s own return IS a failure. Registered after the `benchmark`
       // subcommand branch, so a measurement run is never touched.
       $owner = getmypid();
+      self::$Runner ??= $this;
       register_shutdown_function(function () use ($owner): void {
          // ? Forked children (E2E server workers), parallel workers, and
          //   isolated `JIT: false` children never emit the top-level verdict —
@@ -688,21 +706,21 @@ class TestCommand extends Command
          // ? Interrupted by SIGINT/SIGTERM during parallel pool execution:
          //   report signal termination honestly and preserve exit(128 + signal)
          if ($this->interrupted !== 0) {
-            if (Results::$enabled === false) {
-               $tally = $Suites === null
-                  ? 'no suite ran'
-                  : "{$Suites->total} suites: {$failed} failed,"
-                     . " {$Suites->skipped} skipped, {$Suites->passed} passed";
-               fwrite(STDERR, "[test] INTERRUPTED — {$tally} (signal {$this->interrupted})" . PHP_EOL);
-            }
+            $tally = $Suites === null
+               ? 'no suite ran'
+               : "{$Suites->total} suites: {$failed} failed,"
+                  . " {$Suites->skipped} skipped, {$Suites->passed} passed";
+            $this->watch('INTERRUPTED', "{$tally} (signal {$this->interrupted})");
 
             return;
          }
 
          // ! A verdict on STDERR — immune to stdout draining, to Display
-         //   muting and to a stdout buffer the process never got to flush, so
-         //   a redirected run is never silent. Agents read the JSON document
-         //   instead, so their pure-stdout contract stays intact.
+         //   muting and to a stdout buffer the process never got to flush. It
+         //   waits for the end of the process, so one that did not pass is told
+         //   here too (`watch()`): whatever ends the process, a run that failed
+         //   is never silent. Agents read the JSON document instead, so their
+         //   pure-stdout contract stays intact.
          if (Results::$enabled === false) {
             if ($this->merged) {
                $verdict = $this->gated && $this->completed ? 'PASSED' : 'FAILED';
@@ -731,9 +749,13 @@ class TestCommand extends Command
                   default => 'PASSED',
                };
             }
-
-            fwrite(STDERR, "[test] {$verdict} — {$tally}" . PHP_EOL);
          }
+         else {
+            $verdict = $this->document && Results::compile()['result'] === 'passed' ? 'PASSED' : '';
+            $tally = '';
+         }
+
+         $this->watch($verdict, $tally);
 
          // ?: run() returned — Commands::route() already maps its verdict
          if ($this->completed === true) {
@@ -1752,6 +1774,7 @@ class TestCommand extends Command
          // ! A suite may change it, and a retry begins the way this run did
          /** @var array<string, string> $environment */
          $environment = getenv();
+         $this->mark();
 
          try {
             $Suites->iterate(
@@ -1791,8 +1814,12 @@ class TestCommand extends Command
                // ! Counted as failed until here: their retries count them anew
                $Suites->failed -= count($Retries->held);
                // ! The suites ran in this process: a socket one of them left
-               //   open is still open here, and would be in the retry too
+               //   open is still open here, and would be in the retry too — and
+               //   so would a process one of them left be, with its ports. And a
+               //   handler of errors would get the ones that are suppressed here
+               set_error_handler(null);
                $this->release();
+               $this->evict();
                [$RetriedSnapshot, $retriedCoverageErrors] = $this->dispatch(
                   Suites: $Suites,
                   plan: [],
@@ -1810,6 +1837,7 @@ class TestCommand extends Command
                   $this->completed = true;
                   exit(128 + $this->interrupted);
                }
+               restore_error_handler();
                if ($RetriedSnapshot !== null) {
                   $this->IsolatedSnapshots[] = $RetriedSnapshot;
                }
@@ -1975,13 +2003,182 @@ class TestCommand extends Command
       // last valid JSON document from the captured stdout, so a plain echo
       // is sufficient.
       if (Results::$enabled) {
-         echo Results::encode();
+         // ? One that says `passed` waits for the end of the process (`settle()`)
+         $this->document = Results::compile()['result'] === 'passed';
+         if ($this->document === false) {
+            // ! On a line of its own, as the one of `settle()`
+            echo PHP_EOL . Results::encode();
+         }
       }
 
       $this->completed = true;
 
       // :
       return $Suites->failed === 0 && $this->failures === 0 && $this->deaths === 0 && $gated && $this->persisted;
+   }
+
+   /**
+    * Watch the end of this process, for the verdict to come after it: what the
+    * suites left alive is destroyed later than any shutdown function, and may
+    * still end the process badly.
+    *
+    * @param string $verdict The verdict until here, `''` for an agent whose run
+    *        did not pass: its results document, when it has one, is written already.
+    * @param string $tally The counters of the last line, `''` for an agent.
+    */
+   private function watch (string $verdict, string $tally): void
+   {
+      // ! A copy of the output: a suite may close the original meanwhile
+      $Stream = fopen(Results::$enabled ? 'php://stdout' : 'php://stderr', 'w');
+
+      // ?: The process does not end with this run: its verdict waits for nothing
+      if (self::$Runner !== $this) {
+         $this->settle(true, $verdict, $tally, '', $Stream);
+
+         return;
+      }
+
+      // ? The last line may never come: a signal, or the memory limit, skips all that waits
+      if ($verdict !== 'PASSED' && Results::$enabled === false) {
+         $this->write($Stream, "[test] Ending ({$verdict}) — {$tally}" . PHP_EOL);
+      }
+
+      // ! The handler of an uncaught Throwable exits: only here it has a name. One
+      //   of another origin was handled, and ended nothing
+      $Uncaught = null;
+      Throwables::$reporters[] = static function (Throwable $Throwable, array $context) use (&$Uncaught): void {
+         if (($context['origin'] ?? null) === 'exception') {
+            $Uncaught = $Throwable;
+         }
+      };
+      // ! What ended the run itself is not what ends the process now
+      $earlier = error_get_last();
+      Ending::observe(function (bool $clean) use ($verdict, $tally, $earlier, &$Uncaught, $Stream): void {
+         // ! Read first: what follows leaves its own warnings, suppressed ones too
+         $fatal = error_get_last();
+         $cause = match (true) {
+            $clean => '',
+            $Uncaught !== null => $Uncaught::class . ": {$Uncaught->getMessage()} in {$Uncaught->getFile()}:{$Uncaught->getLine()}",
+            // ? Any other error is a warning that ended nothing. One line of it
+            $fatal !== null && $fatal !== $earlier && ($fatal['type'] & (E_ERROR | E_COMPILE_ERROR)) !== 0 => explode("\n", $fatal['message'], 2)[0],
+            default => ''
+         };
+
+         $this->settle($clean, $verdict, $tally, $cause, $Stream);
+      });
+   }
+
+   /**
+    * Settle a run, once nothing of it is left to run in this process: end the
+    * processes that its suites left, then give the verdict — the results document
+    * of an agent, or the last line of the others — and the status that goes with it.
+    *
+    * @param bool $clean Whether the process got to its end: nothing the suites
+    *        left behind threw or exited on the way.
+    * @param string $verdict The verdict until here (`watch()`).
+    * @param string $tally The counters of the last line, `''` for an agent.
+    * @param string $cause What was thrown or was fatal on the way, `''` when nothing
+    *        was: something exited, or the process got to its end.
+    * @param false|resource $Stream Where the verdict goes.
+    */
+   private function settle (bool $clean, string $verdict, string $tally, string $cause, mixed $Stream): void
+   {
+      if (self::$Runner === $this) {
+         // ! The limits that the suites left were for what they ran, and so was a handler of
+         //   errors: it gets the ones that are suppressed too, which a search is made of
+         set_time_limit(0);
+         ini_set('memory_limit', '-1');
+         set_error_handler(null);
+      }
+
+      // @ End what the suites left. No handler of theirs may run meanwhile: a
+      //   server whose master is this process would start each worker again
+      $Descendants = $this->Descendants;
+      if ($Descendants !== null) {
+         if (function_exists('pcntl_async_signals')) {
+            pcntl_async_signals(false);
+         }
+         // ! From here on, only what they left has the mark
+         $Descendants->close();
+         $this->evict();
+         self::reclaim(dirname($Descendants->mark));
+      }
+
+      // ? What did not pass stays as it is, however the process ended
+      if ($verdict !== 'PASSED') {
+         if (Results::$enabled === false) {
+            $this->write($Stream, "[test] {$verdict} — {$tally}" . PHP_EOL);
+         }
+      }
+      else {
+         $message = '';
+         if ($clean === false) {
+            $message = 'The run ended badly after its last suite, in what the suites left behind: '
+               . ($cause !== '' ? $cause : 'it exited.');
+            Results::record(suite: '(runner)', case: 0, file: '', status: 'failed', message: $message);
+         }
+
+         // ! What the suites printed last may have no line feed, and the document is
+         //   looked for by line
+         $this->write($Stream, match (true) {
+            Results::$enabled => PHP_EOL . Results::encode(),
+            $clean => "[test] PASSED — {$tally}" . PHP_EOL,
+            default => "[test] {$this->clean($message)}" . PHP_EOL . "[test] FAILED — {$tally}, the runner died" . PHP_EOL
+         });
+      }
+
+      // ! The code that PHP is about to use cannot be read, and it may be 0: an
+      //   exit() gives its own, over the one of a run that failed and after what
+      //   nobody caught
+      if ($clean === false) {
+         exit(match (true) {
+            $this->interrupted !== 0 => 128 + $this->interrupted,
+            $cause !== '' => 255,
+            default => 1
+         });
+      }
+   }
+
+   /**
+    * End every process that the suites of this run left, whatever its session is.
+    */
+   private function evict (): void
+   {
+      try {
+         $this->Descendants?->end();
+      }
+      catch (Throwable) {
+         // ... What was left is no result: it changes no verdict
+      }
+   }
+
+   /**
+    * Write the whole of a text, however slow its reader is.
+    *
+    * @param false|resource $Stream
+    */
+   private function write (mixed $Stream, string $text): void
+   {
+      // ?
+      if (is_resource($Stream) === false) {
+         return;
+      }
+
+      // ! Whoever shares the output may have left it non-blocking: only a part of
+      //   the text would fit in a pipe
+      @stream_set_blocking($Stream, true);
+      // @@
+      while ($text !== '') {
+         $written = @fwrite($Stream, $text);
+         // ? Nobody reads it any more
+         if ($written === false) {
+            return;
+         }
+         if ($written === 0) {
+            usleep(1_000);
+         }
+         $text = substr($text, $written);
+      }
    }
 
    /**
@@ -2394,6 +2591,29 @@ class TestCommand extends Command
       // ? A trace that is not there says that nobody knows; an old one would lie
       if (is_string($encoded) === false || $this->persist($this->trace, $encoded) === false) {
          @unlink($this->trace);
+      }
+   }
+
+   /**
+    * Mark every process that the suites of this run start from now on, when they
+    * run in this very process: nothing that one leaves may be in the way of a
+    * retry, nor outlive the run (`settle()`).
+    */
+   private function mark (): void
+   {
+      // ? What a run inside a suite starts belongs to the run of that suite
+      if (self::$Runner !== $this) {
+         return;
+      }
+
+      try {
+         $Descendants = new Descendants(Temporaries::reserve('serial') . '/mark');
+         if ($Descendants->open()) {
+            $this->Descendants = $Descendants;
+         }
+      }
+      catch (Throwable) {
+         // ? A run that needs no temporary directory must not fail for want of one
       }
    }
 
@@ -2943,6 +3163,7 @@ class TestCommand extends Command
       /** @var array<int, int|callable> $previousHandlers */
       $previousHandlers = [];
       $Process = null;
+      $Descendants = null;
       /** @var array<int, resource> $pipes */
       $pipes = [];
       $PID = 0;
@@ -3052,10 +3273,13 @@ class TestCommand extends Command
          }
 
          $passthrough = $this->view === 'list' && Results::$enabled === false && $quiet === false;
+         // ! A process that leaves the group of the child keeps the mark open
+         $Descendants = new Descendants("{$workspace}/mark");
          $descriptors = [
             0 => ['file', '/dev/null', 'r'],
             1 => ['pipe', 'w'],
             2 => ['pipe', 'w'],
+            self::MARK => $Descendants->descriptor,
          ];
 
          // ! Trap SIGINT/SIGTERM while the isolated child runs so Ctrl+C, CI
@@ -3338,6 +3562,8 @@ class TestCommand extends Command
             }
             pcntl_async_signals($previousAsync);
          }
+         // @ What is not in the group of the child: it started a session of its own
+         $Descendants?->kill();
          if ($this->slot !== '') {
             @unlink("{$this->slot}/" . Workers::ISOLATED);
          }
@@ -4533,6 +4759,7 @@ class TestCommand extends Command
       // ! A probe Suite that a case builds is not the one this run traces, and
       //   a case may run a suite by a runner of its own, in this process
       $Tracer = Suite::$Tracer;
+      $Observer = Suite::$Observer;
       if ($this->trace !== '') {
          Suite::$Tracer = function (Suite $Moved): void {
             if ($Moved === $this->Suite) {
@@ -4803,7 +5030,7 @@ class TestCommand extends Command
          Suite::$exitOnFailure = $exitOnFailure;
          Suite::$quiet = $quiet;
          Suite::$output = $output;
-         Suite::$Observer = null;
+         Suite::$Observer = $Observer;
          Suite::$Tracer = $Tracer;
          if ($suite !== null) {
             Suites::$count = $previousCount;

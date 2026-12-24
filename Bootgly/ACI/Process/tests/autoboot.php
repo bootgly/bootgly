@@ -54,5 +54,8 @@ return new Suite(
       '1.30-waiter',
       // # 1.5.6: the options PHP was started with, for a process that runs itself again
       '1.31-interpreter',
+      // # 1.6.0: the processes a start left, out of any group, and the end of this one
+      '1.32-descendants',
+      '1.33-ending',
    ]
 );

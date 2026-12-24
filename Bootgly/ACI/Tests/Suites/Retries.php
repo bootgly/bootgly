@@ -22,7 +22,6 @@ use function count;
 use function is_array;
 use function is_int;
 use function is_string;
-use function max;
 use function mb_scrub;
 use function mb_strlen;
 use function mb_substr;
@@ -711,34 +710,12 @@ final class Retries
       foreach ($runs as $file => $outcomes) {
          $worst = array_shift($outcomes);
          foreach ($outcomes as $results) {
-            $worst = $worst === false || $results === false ? false : self::merge($worst, $results);
+            $worst = Suite::merge($worst, $results);
          }
          $cases[$file] = $worst;
       }
 
       return $cases;
-   }
-
-   /**
-    * Merge the results of two cases of the same file: an assertion one of them
-    * skipped, or did not have, is a skipped one.
-    *
-    * @param array<int, null|bool> $results
-    * @param array<int, null|bool> $others
-    *
-    * @return list<null|bool>
-    */
-   private static function merge (array $results, array $others): array
-   {
-      $merged = [];
-      $count = max(count($results), count($others));
-      for ($assertion = 0; $assertion < $count; $assertion++) {
-         $result = $results[$assertion] ?? null;
-         $other = $others[$assertion] ?? null;
-         $merged[] = $result === null || $other === null ? null : $result && $other;
-      }
-
-      return $merged;
    }
 
    /**

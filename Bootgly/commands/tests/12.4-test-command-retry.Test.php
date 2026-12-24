@@ -219,6 +219,18 @@ return new Test(
                description: "a retry without {$what} is not a pass: {$report($skipped)}"
             );
          }
+         // ? A case is under way until its `retest` ends: the process that died there did not die between two cases
+         foreach (['exit', 'crash'] as $end) {
+            foreach (['2' => [[], 'App', 'Two'], '6' => [$JIT, 'App', 'Isolated']] as $index => [$settings, $project, $suite]) {
+               $skipped = $run([(string) $index, '--retry=1'], [$suite => ['pass', 'skip']], environment: ['RETEST' => $end], settings: $settings, project: $project);
+               $flaky = $run([(string) $index, '--retry=1'], [$suite => ['pass']], environment: ['RETEST' => $end], settings: $settings, project: $project);
+               yield assert(
+                  assertion: $skipped['exit'] === 1 && isset($skipped['document']['flaky']) === false
+                     && $flaky['exit'] === 0 && ($flaky['document']['suites']['flaky'] ?? null) === 1,
+                  description: "{$end} in the retest of a case of {$suite}: only a retry that runs the case again is a pass: {$report($skipped)} {$report($flaky)}"
+               );
+            }
+         }
          // ? What it always skips is not what had failed, and what ran without a record did run
          foreach ([
             'exit' => ['2', ['Constant' => ['exit', 'pass']], 'exited abruptly', []],

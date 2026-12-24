@@ -42,6 +42,7 @@ return new Test(
          @mkdir($tests, 0o755, true);
          $ending = match ($end) {
             'unmute' => "      Display::show(Display::MESSAGE);\n\n      return true;\n",
+            'observe' => "      Suite::\$Observer = static fn (): int => 1;\n\n      return true;\n",
             'throw' => "      throw new RuntimeException('teardown failed');\n",
             'fork' => "      \$GLOBALS['BOOTGLY_SPEC_WORKER'] = pcntl_fork();\n"
                . "      if (\$GLOBALS['BOOTGLY_SPEC_WORKER'] === 0) {\n"
@@ -114,6 +115,7 @@ return new Test(
          Display::show(Display::MESSAGE);
          $write('failing', 'false');
          $write('passing', 'true');
+         $write('observing', 'true', 'observe');
          $write('unmuting', 'false', 'unmute');
          $write('throwing', 'false', 'throw');
          $write('markup', 'false', 'return', 'checks @.; PASS forged @#green:green@;');
@@ -165,6 +167,20 @@ return new Test(
                'output' => $output,
             ];
          };
+
+         // @ The live card of the run around it keeps its observer, also when the nested run sets one, as its own card does
+         $Kept = static fn (): null => null;
+         $kept = [];
+         foreach (['passing', 'observing'] as $name) {
+            Suite::$Observer = $Kept;
+            $run($name);
+            $kept[$name] = Suite::$Observer === $Kept;
+         }
+         Suite::$Observer = $Observer;
+         yield (new Assertion(description: 'a nested run puts back the observer it found'))
+            ->expect($kept)
+            ->to->be(['passing' => true, 'observing' => true])
+            ->assert();
 
          // @ One failing case
          $observed = $run('failing');

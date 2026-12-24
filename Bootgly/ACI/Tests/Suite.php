@@ -20,6 +20,7 @@ use function is_array;
 use function is_callable;
 use function is_file;
 use function key;
+use function max;
 use function method_exists;
 use function microtime;
 use function next;
@@ -118,10 +119,16 @@ class Suite
    /**
     * Files of the cases handed to a Tester — a case that ran, even when its
     * runner does not record it (a Suite without `autoReport`) — each with the
-    * results of its assertions, or `false` when it did not run to its end.
+    * results of its assertions, or `false` when it did not run to its end. A
+    * file listed twice has the worst of its two cases (`merge()`).
     * @var array<string,false|array<int,bool|null>>
     */
    public array $reached = [];
+   /**
+    * The same, apart for each case of a file: `file => case => results`.
+    * @var array<string,array<int,false|array<int,bool|null>>>
+    */
+   private array $outcomes = [];
    /**
     * Files of the cases handed to a Tester that declare `Test->retry`, with
     * the number each one declares.
@@ -260,6 +267,7 @@ class Suite
       set {
          $this->case = $value;
          $this->handed = null;
+         $this->settled = 0;
 
          if (self::$Tracer !== null) {
             (self::$Tracer)($this);
@@ -272,6 +280,11 @@ class Suite
     * @var null|array{case:int,file:string}
     */
    private null|array $handed = null;
+   /**
+    * How many records there were when the case under way started: one of them may
+    * be its own, from before its `retest`.
+    */
+   private int $settled = 0;
    /**
     * The case under way: the one the run is at, when it neither ran to its end
     * nor has a record — `null` between two cases, `file` empty when this Suite
@@ -292,12 +305,12 @@ class Suite
          if ($file === '') {
             return $running;
          }
-         if (($this->reached[$file] ?? false) !== false) {
+         if (($this->outcomes[$file][$case] ?? false) !== false) {
             return null;
          }
          // ? A Suite may list one file twice: only its own record ends a case
-         foreach ($this->records as $record) {
-            if ($record['file'] === $file && $record['case'] === $case) {
+         foreach ($this->records as $index => $record) {
+            if ($index >= $this->settled && $record['file'] === $file && $record['case'] === $case) {
                return null;
             }
          }
@@ -610,8 +623,9 @@ class Suite
       $this->Tester = new Tester($this, $Test);
       // ! Reached — never settled as "not reached", recorded or not
       $file = $Test->file ?? (current($this->tests) ?: '');
-      $this->reached[$file] = false;
+      $this->reach($Test->case ?? 0, $file, false);
       $this->handed = ['case' => $Test->case ?? 0, 'file' => $file];
+      $this->settled = 0;
       if ($Test->retry !== null) {
          $this->declared[$file] = $Test->retry;
       }
@@ -625,6 +639,68 @@ class Suite
       }
 
       return $this->Tester;
+   }
+   /**
+    * Resume a case that already ended, for its `retest`: it is under way again,
+    * and a process that dies from here on died in it, not between two cases.
+    *
+    * @param int $case The case index.
+    * @param string $file The case file.
+    */
+   public function resume (int $case, string $file): void
+   {
+      $this->reach($case, $file, false);
+      $this->handed = ['case' => $case, 'file' => $file];
+      $this->settled = count($this->records);
+
+      if (self::$Tracer !== null) {
+         (self::$Tracer)($this);
+      }
+   }
+   /**
+    * Tell how far a case handed to a Tester got.
+    *
+    * @param int $case The case index.
+    * @param string $file The case file.
+    * @param false|array<int,bool|null> $results The results of its assertions once
+    *        it ran to its end, `false` until then.
+    */
+   public function reach (int $case, string $file, false|array $results): void
+   {
+      $this->outcomes[$file][$case] = $results;
+
+      foreach ($this->outcomes[$file] as $other => $outcome) {
+         if ($other !== $case) {
+            $results = self::merge($results, $outcome);
+         }
+      }
+      $this->reached[$file] = $results;
+   }
+   /**
+    * Merge what two cases of one file did into the worst of both: `false` when one
+    * of them did not run to its end, and an assertion that one of them skipped, or
+    * did not have, is a skipped one.
+    *
+    * @param false|array<int,bool|null> $results
+    * @param false|array<int,bool|null> $others
+    *
+    * @return false|list<bool|null>
+    */
+   public static function merge (false|array $results, false|array $others): false|array
+   {
+      if ($results === false || $others === false) {
+         return false;
+      }
+
+      $merged = [];
+      $count = max(count($results), count($others));
+      for ($assertion = 0; $assertion < $count; $assertion++) {
+         $result = $results[$assertion] ?? null;
+         $other = $others[$assertion] ?? null;
+         $merged[] = $result === null || $other === null ? null : $result && $other;
+      }
+
+      return $merged;
    }
    /**
     * Skip a Test Case.

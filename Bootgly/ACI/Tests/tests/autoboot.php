@@ -146,5 +146,7 @@ return new Suite(
       // # 1.6.0: a failed suite, or a failed case that asks for it, runs again
       '9.8.3-Suites-Retries',
       '9.5.3-Suite-retries',
+      // # 1.6.0: a port for the servers that cases launch
+      '8.2.1-Ports-reserve',
    ]
 );
