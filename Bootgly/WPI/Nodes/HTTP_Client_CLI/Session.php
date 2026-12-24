@@ -999,8 +999,9 @@ final class Session
       $this->expected = 0;
       $this->fragments = '';
 
-      // @ Fail every in-flight stream — a stream the server never started
-      //   answering is safe to retry on another connection
+      // @ Fail every in-flight stream — one the server never started answering may
+      //   be sent again on another connection if its method allows it: the server
+      //   may have processed it, and the caller decides
       foreach ($this->Streams as $id => $Stream) {
          $this->done[$id] = [
             'stream' => $id,

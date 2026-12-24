@@ -12,6 +12,7 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders;
 
 
 use const PHP_MAXPATHLEN;
+use const SEEK_END;
 use const UPLOAD_ERR_CANT_WRITE;
 use const UPLOAD_ERR_FORM_SIZE;
 use const UPLOAD_ERR_NO_FILE;
@@ -24,7 +25,9 @@ use function disk_free_space;
 use function explode;
 use function fclose;
 use function fopen;
+use function fseek;
 use function fstat;
+use function ftell;
 use function fwrite;
 use function ini_get;
 use function intdiv;
@@ -75,7 +78,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
    // * Config
    //   Absolute multipart body decode deadline in seconds (H-HSC-19):
    //   anchored to `$decoded` (set once in `init()`), never refreshed per packet.
-   private const int BODY_DEADLINE = 60;
+   public const int BODY_DEADLINE = 60;
 
    /**
     * Conservative allowance, in bytes, for ONE node of a map `parse_str()`
@@ -141,6 +144,9 @@ class Decoder_Downloading extends Decoders implements Disconnecting
    //   body continuations must never resolve the worker-global Request —
    //   another connection may replace or claim it between transport reads.
    public Request $Request;
+   //   Status of the refusal, for an owner that answers it itself: an HTTP/2
+   //   stream, whose package takes no HTTP/1.1 bytes. `0` while not refused.
+   public protected(set) int $refused = 0;
    private string $tailBuffer = '';
    //   Whether tail byte zero is still a proved multipart line start. It is
    //   true at absolute body offset zero and for a candidate already found
@@ -166,6 +172,9 @@ class Decoder_Downloading extends Decoders implements Disconnecting
    private $fileHandler = null;
 
    // * Metadata
+   //   Whether suspend() closed the file of the current part: decode() opens
+   //   it again before it reads anything.
+   private bool $suspended = false;
    //   Share of the worker-wide unfinished-body budget held by this decoder.
    //   File parts stream to disk under `Downloads`, but TEXT parts are kept in
    //   memory (`$fieldBuffer` plus the completed values in `$fields`), so they
@@ -277,6 +286,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
       $this->fieldsCount = 0;
       $this->filesCount = 0;
       $this->bytesSinceDiskCheck = 0;
+      $this->suspended = false;
       $this->parsed = false;
       $this->finished = false;
       $this->aborted = false;
@@ -864,6 +874,49 @@ class Decoder_Downloading extends Decoders implements Disconnecting
    }
 
    /**
+    * Close the file of an unfinished part until the next bytes come, for an
+    * owner that keeps many forms open at once (the streams of one HTTP/2
+    * connection): none of them holds a descriptor while it waits.
+    */
+   public function suspend (): void
+   {
+      if ($this->fileHandler === null) {
+         return;
+      }
+
+      try {
+         fclose($this->fileHandler);
+      }
+      catch (Throwable) {}
+
+      $this->fileHandler = null;
+      $this->suspended = true;
+   }
+
+   /**
+    * Open the suspended file again, at its end. One that is gone, or that no
+    * longer holds the bytes written, marks the part as not written.
+    */
+   private function resume (): void
+   {
+      $this->suspended = false;
+      $file = &$this->files[count($this->files) - 1];
+
+      try {
+         $handler = @fopen((string) $file['tmp_name'], 'r+b');
+         if ($handler !== false) {
+            $this->fileHandler = $handler;
+            if (fseek($handler, 0, SEEK_END) === 0 && ftell($handler) === $this->currentFileSize) {
+               return;
+            }
+         }
+      }
+      catch (Throwable) {}
+
+      $file['error'] = UPLOAD_ERR_CANT_WRITE;
+   }
+
+   /**
     * Has the absolute multipart body decode deadline been reached? (H-HSC-19)
     *
     * Anchored to `$decoded` (`BODY_DEADLINE` = 60 s, set once in `init()`), so
@@ -879,6 +932,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
       }
 
       if ($Package !== null) {
+         $this->refused = 408;
          $this->abort();
 
          if (isSet($this->Request)) {
@@ -955,6 +1009,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
 
       // ! Reject helper: centralize cleanup and rejection logic
       $reject = function (string $raw) use ($Package, $Request): void {
+         $this->refused = (int) substr($raw, 9, 3);
          $this->abort();
 
          if ($Package->rejected) {
@@ -1020,6 +1075,10 @@ class Decoder_Downloading extends Decoders implements Disconnecting
       // ?: Valid HTTP Client Body Timeout
       if ($this->expire($Package)) {
          return States::Rejected;
+      }
+
+      if ($this->suspended) {
+         $this->resume();
       }
 
       // @ Consume only bytes that belong to this Content-Length body. Initial
@@ -2319,6 +2378,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
       }
 
       if ($this->Bodies->reserve($projected, $projected) === false) {
+         $this->refused = 503;
          $this->Request->Body->waiting = false;
          $this->abort();
 
@@ -2460,6 +2520,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
                //   prevents any created tempfile from disappearing outside
                //   both decoder and Request cleanup ownership.
                if (! $valid || count($seen) !== count($filesData) - count($unselected)) {
+                  $this->refused = 400;
                   $Request->Body->waiting = false;
                   $this->abort();
 
@@ -2485,6 +2546,7 @@ class Decoder_Downloading extends Decoders implements Disconnecting
          //   handler still needs; Request::clean() owns their final reclamation.
       }
       catch (Throwable) {
+         $this->refused = 503;
          $Request->Body->waiting = false;
          $this->abort();
 

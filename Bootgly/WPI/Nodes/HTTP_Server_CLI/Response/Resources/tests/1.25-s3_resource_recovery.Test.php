@@ -314,10 +314,31 @@ return new Test(
          yield assert(
             assertion: $Job->result === [true, '']
                && $Fake->fetch('lost/done.bin') === $streamed
+               && (array_count_values($after)['CompleteMultipartUpload'] ?? 0) === 1
+               && array_search('ListParts', $after, true) !== false
                && array_search('HeadObject', $after, true) !== false
                && array_search('AbortMultipartUpload', $after, true) === false
                && $faults() === [],
-            description: 'A completion handled but unanswered is a success when the object at the key is the one the parts make — a replay answered NoSuchUpload included, found: ' . var_export([$Job->result, $after], true)
+            description: 'A completion handled but unanswered is sent once, and is a success when the object at the key is the one the parts make, found: ' . var_export([$Job->result, $after], true)
+         );
+
+         // # A completion answered `NoSuchUpload` because the store had handled it before (repeated by
+         //   whoever stands between, or by the application): judged by the object as well
+         $Job = launch(static function () use ($S3, $Writer, $Fake): array {
+            $id = (string) $S3->Uploads->create('lost/twice.bin');
+            $parts = [1 => ['etag' => $S3->Uploads->put('lost/twice.bin', $id, 1, 'twice')]];
+            $first = (new ReflectionMethod(S3::class, 'conclude'))->invoke($S3, '/test-bucket/lost/twice.bin', $id, $Writer->join($parts), $parts, 5, []);
+            $skip = count($Fake->log());
+            $second = (new ReflectionMethod(S3::class, 'conclude'))->invoke($S3, '/test-bucket/lost/twice.bin', $id, $Writer->join($parts), $parts, 5, []);
+
+            return [$first, $second, array_column(array_slice($Fake->log(), $skip), 'operation')];
+         });
+         spin($Rig, [$Job], 20.0);
+         yield assert(
+            assertion: $Job->result === [true, true, ['CompleteMultipartUpload', 'HeadObject']]
+               && $Fake->fetch('lost/twice.bin') === 'twice'
+               && $faults() === [],
+            description: 'A completion repeated after the store handled it is answered NoSuchUpload, and is a success when the object is the one the parts make, found: ' . var_export($Job->result, true)
          );
 
          // # A completion handled, its answer lost, and the object not shown (HEAD fails): unknown, never true
@@ -348,9 +369,9 @@ return new Test(
             description: 'A lost completion that cannot be judged fails, by write() and by Uploads->complete(), found: ' . var_export([$written, $Job->result], true)
          );
 
-         // # A completion never handled: the upload still listed is aborted, the write fails (two
-         //   drops: the client replays a request its reused connection dropped unanswered)
-         $Fake->inject('CompleteMultipartUpload', 0, times: 2);
+         // # A completion never handled: the upload still listed is aborted, the write fails (one
+         //   drop: the client never repeats a POST the store may have read)
+         $Fake->inject('CompleteMultipartUpload', 0);
          $skip = count($Fake->log());
          $Job = launch(static fn (): array => [$S3->write('lost/open.bin', str_repeat('o', 10 * $MiB - 1)), $S3->error]);
          spin($Rig, [$Job], 20.0);
@@ -371,7 +392,7 @@ return new Test(
          $Job = launch(static fn (): bool => $S3->write('lost/same.bin', $same, ['type' => 'text/old']));
          spin($Rig, [$Job], 20.0);
          $first = $Job->result;
-         $Fake->inject('CompleteMultipartUpload', 0, times: 2);
+         $Fake->inject('CompleteMultipartUpload', 0);
          $skip = count($Fake->log());
          $Job = launch(static fn (): array => [$S3->write('lost/same.bin', $same, ['type' => 'text/new']), $S3->error]);
          spin($Rig, [$Job], 20.0);
@@ -402,7 +423,7 @@ return new Test(
                $Pump->invokeArgs($S3, [$key, $id, [1 => substr($same, 0, 5 * $MiB), 2 => substr($same, 5 * $MiB)], &$ETags]);
                $completion = $Writer->join($ETags);
                $Terminate->invoke($S3, [$key, $id]);
-               $Fake->inject('CompleteMultipartUpload', 0, times: 2);
+               $Fake->inject('CompleteMultipartUpload', 0);
                $judged[$type] = $Conclude->invoke($S3, $key, $id, $completion, $ETags, strlen($same), $extra);
             }
 
@@ -411,9 +432,8 @@ return new Test(
          spin($Rig, [$Job], 20.0);
          $headed = $Job->result;
          file_put_contents("{$base}/faults.json", '[]');
-         // ! The store refuses to list the parts and to show the object (write-only credentials);
-         //   two drops, so the client's replay is lost too and the upload's state is asked
-         $Fake->inject('CompleteMultipartUpload', -1, times: 2);
+         // ! The store refuses to list the parts and to show the object (write-only credentials)
+         $Fake->inject('CompleteMultipartUpload', -1);
          $Fake->inject('ListParts', 403, 'AccessDenied', 'Access Denied');
          $Fake->inject('HeadObject', 403, 'AccessDenied', 'Access Denied');
          $skip = count($Fake->log());
@@ -428,7 +448,8 @@ return new Test(
                && $Job->result[0] === false
                && str_contains((string) $Job->result[1], "the completion's outcome is unknown")
                && $Fake->fetch('lost/blind.bin') === $same
-               && (array_search('ListParts', $after, true) === false || ($after[count($after) - 1] ?? '') === 'AbortMultipartUpload')
+               && array_search('ListParts', $after, true) !== false
+               && ($after[count($after) - 1] ?? '') === 'AbortMultipartUpload'
                && $Fake->list() === [],
             description: 'An object whose headers are not the written ones, or a store that shows neither the upload nor the object, is an unknown outcome; an upload it will not show is aborted (harmless to the completed object), one the store says is gone is not, found: ' . var_export([$headed, $Job->result, $after], true)
          );
@@ -444,13 +465,13 @@ return new Test(
             // ! Someone else aborts the upload; an older object of the same size sits at the key
             $Terminate->invoke($S3, [$key, $id]);
             $Fake->seed('lost/old.bin', 'OLD');
-            $Fake->inject('CompleteMultipartUpload', 0, times: 2);
+            $Fake->inject('CompleteMultipartUpload', 0);
             $old = [$Conclude->invoke($S3, $key, $id, $completion, $ETags, 3, []), $S3->error];
 
             // ! An object whose ETag is the parts' fold: a success only at the written size
             $sized = [];
             foreach ([3, 4] as $length) {
-               $Fake->inject('CompleteMultipartUpload', 0, times: 2);
+               $Fake->inject('CompleteMultipartUpload', 0);
                $Fake->inject('HeadObject', 200, raw: "HTTP/1.1 200 OK\r\nETag: " . Reader::fold($ETags) . "\r\nContent-Length: {$length}\r\nConnection: close\r\n\r\n");
                $sized[$length] = $Conclude->invoke($S3, $key, $id, $completion, $ETags, 3, []);
             }
@@ -525,11 +546,11 @@ return new Test(
             $old = $S3->Uploads->complete('handle/same.bin', (string) $id, [1 => ['etag' => $ETag]]);
 
             // @ The same bytes as `text/new`: the upload is aborted elsewhere, then its completion's
-            //   answer is lost (the replay too)
+            //   answer is lost
             $id = (string) $S3->Uploads->create('handle/same.bin', ['type' => 'text/new']);
             $ETag = $S3->Uploads->put('handle/same.bin', $id, 1, 'same');
             (new ReflectionMethod(S3::class, 'terminate'))->invoke($S3, [$Writer->locate('handle/same.bin'), $id]);
-            $Fake->inject('CompleteMultipartUpload', 0, times: 2);
+            $Fake->inject('CompleteMultipartUpload', 0);
             $new = $S3->Uploads->complete('handle/same.bin', $id, [1 => ['etag' => $ETag]]);
 
             return [$old, $new, $S3->error];
@@ -554,7 +575,7 @@ return new Test(
             $id = (string) $Elsewhere->Uploads->create('handle/same.bin', ['type' => 'text/new']);
             $ETag = $S3->Uploads->put('handle/same.bin', $id, 1, 'same');
             (new ReflectionMethod(S3::class, 'terminate'))->invoke($S3, [$Writer->locate('handle/same.bin'), $id]);
-            $Fake->inject('CompleteMultipartUpload', 0, times: 2);
+            $Fake->inject('CompleteMultipartUpload', 0);
             $raced = [$S3->Uploads->complete('handle/same.bin', $id, [1 => ['etag' => $ETag]]), $S3->error];
 
             // @ A completion the store took, its answer lost: unknown as well, never a false success

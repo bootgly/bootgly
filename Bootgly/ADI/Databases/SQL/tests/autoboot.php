@@ -23,5 +23,6 @@ return new Suite(
       '2.5-transaction-begin_in_flight',
       '2.6-transact-postgresql_live',
       '2.7-transact-mysql_live',
+      '2.8-transaction-abort_in_flight',
    ]
 );

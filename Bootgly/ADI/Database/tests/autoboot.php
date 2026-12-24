@@ -196,5 +196,11 @@ return new Suite(
       '11.3-redaction_wire_traces',
       // # 1.5.0: binary temporal values build without a string round-trip
       '10.28-mysql_binary_temporal',
+      // # 1.5.7: a session the server ended while it idled is replaced before it is lent
+      '4.22-pool-idle_probe',
+      // # 1.5.7: a listener that queries the pool never moves an answer to another caller
+      '4.23-pool-listener_queries',
+      // # 1.5.7: awaiters and listeners run when the pool call that finished their operation ends
+      '4.24-announcements',
    ]
 );

@@ -41,6 +41,8 @@ return new Test(
       $Client->react($Host->Event);
       $Client->configure(new HTTP_Client_CLI\Configs(host: '127.0.0.1', port: 1));
       $Client->connectTimeout = 1;
+      // ! No response window: with one, the guard has nothing to judge
+      $Client->timeout = 0;
 
       // ? Capacity is RELEASED during the very wait that expires: the abort
       //   must be judged only after the next promote() pass

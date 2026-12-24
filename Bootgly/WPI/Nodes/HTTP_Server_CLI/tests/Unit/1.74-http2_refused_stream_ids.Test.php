@@ -41,10 +41,11 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
  * driven over a real connection on a socket pair:
  *
  * - A HEADERS past the concurrency cap is refused (`REFUSED_STREAM`); the
- *   DATA that follows on that stream is a stream error (`STREAM_CLOSED`),
- *   not the connection error an idle stream draws.
+ *   DATA that was on its way behind it is discarded, not the connection
+ *   error an idle stream draws; an empty one is a stream error
+ *   (`STREAM_CLOSED`).
  * - A HEADERS that depends on itself is reset (`PROTOCOL_ERROR`); the DATA
- *   that follows on it is a stream error too.
+ *   that follows on it is taken the same way.
  * - After `retire()` — a recycling worker's graceful GOAWAY — a PRIORITY
  *   that depends on itself on a new stream is reset, and a connection error
  *   after it sends a GOAWAY naming the Last-Stream-ID `retire()` announced,
@@ -155,9 +156,11 @@ return new Test(
             . Frame::pack(HTTP2::FRAME_SETTINGS, 0, 0, '')
             . Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, 1, $Head('/open'))
             . Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, 3, $Head('/capped'))
-            . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, 3, 'x')
+            . Frame::pack(HTTP2::FRAME_DATA, 0, 3, 'x')
+            . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, 3, '')
             . Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_PRIORITY, 5, pack('NC', 5, 16) . $Head('/circular'))
-            . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, 5, 'x'));
+            . Frame::pack(HTTP2::FRAME_DATA, 0, 5, 'x')
+            . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, 5, ''));
          $Connection->reading($Server);
          $Used = $Frames();
          $Decoder = $Connection->decoded;
@@ -176,7 +179,7 @@ return new Test(
          }
          $After = $Frames();
 
-         yield new Assertion(description: 'a refused or reset stream id is used, never idle: its DATA draws a stream error, no GOAWAY')
+         yield new Assertion(description: 'a refused or reset stream id is used, never idle: its DATA is discarded, an empty one draws a stream error, no GOAWAY')
             ->expect(['frames' => $Used, 'peak' => $peak], Op::Identical, [
                'frames' => [
                   ['RST_STREAM', 3, Errors::RefusedStream->value],

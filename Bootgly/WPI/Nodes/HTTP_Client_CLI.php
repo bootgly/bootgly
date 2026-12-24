@@ -17,10 +17,12 @@ use const SIGTERM;
 use const STREAM_CRYPTO_METHOD_TLSv1_2_SERVER;
 use const STREAM_CRYPTO_METHOD_TLSv1_3_SERVER;
 use const STREAM_IPPROTO_IP;
+use const STREAM_PEEK;
 use const STREAM_PF_UNIX;
 use const STREAM_SERVER_BIND;
 use const STREAM_SERVER_LISTEN;
 use const STREAM_SOCK_STREAM;
+use function array_any;
 use function array_shift;
 use function array_unshift;
 use function basename;
@@ -49,6 +51,7 @@ use function stream_socket_accept;
 use function stream_socket_enable_crypto;
 use function stream_socket_get_name;
 use function stream_socket_pair;
+use function stream_socket_recvfrom;
 use function stream_socket_server;
 use function stripos;
 use function strlen;
@@ -231,6 +234,13 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    public array $retryOn = [];
    /** Retry-After header clamp in seconds. */
    public const int MAX_RETRY_AFTER = 300;
+   /**
+    * Methods that may reach the origin twice with the effect of once (RFC 9110 §9.2.2): a
+    * request the origin may have processed goes out again only with one of these.
+    *
+    * @var array<int,string>
+    */
+   private const array IDEMPOTENT = ['DELETE', 'GET', 'HEAD', 'OPTIONS', 'PUT', 'TRACE'];
    // | HTTP/2
    /**
     * null (default): offer h2 via TLS-ALPN when `secure` is set; cleartext stays HTTP/1.1.
@@ -256,11 +266,15 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    public protected(set) Pool $Pool;
    /** @var array<int,Request> Requests queued beyond the pool capacity (batch overflow) */
    protected array $Queue = [];
+   /** Whether the queue waits with nothing in flight that could free capacity: its response windows are open. */
+   private bool $starved = false;
    /** Whether the pool minimum was already warmed up. */
    private bool $warmed = false;
    // # Retry
    /** Retry re-dispatches scheduled on the event loop. */
    protected int $retrying = 0;
+   /** Re-dispatches in progress: requests changing connection, in none of the pending maps. */
+   protected int $placing = 0;
    /** @var array<int,array{Request:Request,timer:int}> Armed backoff campaigns, keyed by Request object id. */
    protected array $Retries = [];
    // # HTTP/2 multiplexing
@@ -341,6 +355,13 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * Every concern arrives as its own Configs value object, in any order:
     * `configure(new HTTP_Client_CLI\Configs(host: '127.0.0.1', port: 8080))`.
     *
+    * Another host, port or TLS options end every request not answered yet (code 0): it was
+    * made for the previous origin and does not go to the new one. `drain()` first to keep them.
+    * Three cases are not covered: an event-driven client keeps the connection it is using, and
+    * sends the next request on it; on an adopted reactor, a connection still opening in a Fiber
+    * stays in use for the new origin; and a call made by the loop while a synchronous
+    * `request()` waits is undone when that request returns.
+    *
     * @param Configuring ...$Configs One Configs per concern.
     *
     * @return self The HTTP Client instance, for chaining.
@@ -387,6 +408,15 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $secure['alpn_protocols'] ??= 'h2,http/1.1';
       }
 
+      // ? Another origin, or other TLS options: what is pending or queued was made for
+      //   the previous one, credentials included. It fails here, before the host changes
+      if (
+         $this->eventDriven === false
+         && ($this->host !== $Config->host || $this->port !== $Config->port || $this->secure !== $secure)
+      ) {
+         $this->scrap();
+      }
+
       parent::adopt($Config);
 
       // ! The resolved context (peer name, ALPN offer) replaces the raw one the
@@ -396,15 +426,19 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       // ---
       // ! The pool is per-origin by construction: reconfiguring retires every
       //   pooled connection from the previous origin.
-      foreach ($this->Pool->busy + $this->Pool->idle as $Connection) {
-         $Connection->close();
-      }
+      $Retired = $this->Pool->busy + $this->Pool->idle;
 
       // ? Keep the previous pool bounds when none are given (redirect reconfigure)
       $pool ??= ['min' => $this->Pool->min, 'max' => $this->Pool->max];
 
+      // ! Replaced before the connections close: the disconnect hook sends an unsent
+      //   request of the same origin again, and its new connection belongs to this pool
       $this->Pool = new Pool($pool);
       $this->warmed = false;
+
+      foreach ($Retired as $Connection) {
+         $Connection->close();
+      }
    }
 
    /**
@@ -1040,11 +1074,17 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                && $Request->reused
                && $Request->replayed === false
                && $Request->bytesReceived === 0
+               && (
+                  in_array(strtoupper($Request->method), self::IDEMPOTENT, true)
+                  || $HTTP_Client_CLI->compare($Request, $Connection)
+               )
             ) {
                // ! Stale-reuse replay (keep-alive race): a request dispatched on
                //   a REUSED pooled connection that died before ANY response byte
-               //   was provably never processed — transparently re-dispatch it
-               //   once. Method-agnostic; does not consume maxRetries.
+               //   is re-dispatched once, without consuming maxRetries. The
+               //   origin may have read it before it closed: only an idempotent
+               //   method goes out again — or any method, while the connection
+               //   still holds every byte of the request (none was sent)
                $Request->replayed = true;
                $Request->reused = false;
                unset($HTTP_Client_CLI->pendingRequests[$Connection->id]);
@@ -1055,26 +1095,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                $Request->connectionState = 'waiting';
                $Request->completed = false;
 
-               $Replacement = $HTTP_Client_CLI->Pool->acquire();
-               $redispatched = $Replacement !== null
-                  && $HTTP_Client_CLI->dispatch($Request, $Replacement);
-
-               if ($redispatched === false
-                  && $HTTP_Client_CLI->Pool->created < $HTTP_Client_CLI->Pool->max
-               ) {
-                  $redispatched = $HTTP_Client_CLI->dial($Request);
-               }
-               else if (
-                  $redispatched === false
-                  && $HTTP_Client_CLI->Pool->created >= $HTTP_Client_CLI->Pool->max
-               ) {
-                  // ? Pool momentarily full — queue for the next promotion
-                  $HTTP_Client_CLI->Queue[] = $Request;
-                  $HTTP_Client_CLI->watch($Request, queued: true);
-                  $redispatched = true;
-               }
-
-               if ($redispatched === false) {
+               if ($HTTP_Client_CLI->replay($Request) === false) {
                   // ? Replay dial failed — surface the transport failure
                   $Response->code = 0;
                   $Response->status = 'Connection Closed';
@@ -1447,6 +1468,40 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    }
 
    /**
+    * Compare what a connection still has to write with the whole encoded request: equal, no
+    * byte of the request was sent (`Packages::writing()` keeps exactly the bytes the socket
+    * did not take).
+    *
+    * Encoded again here, on a lost connection, so that no dispatch pays for it.
+    *
+    * @param Request $Request The HTTP/1.1 request dispatched on the connection.
+    * @param Connection $Connection The connection that was lost.
+    *
+    * @return bool
+    */
+   private function compare (Request $Request, Connection $Connection): bool
+   {
+      // ! With `Expect: 100-continue` only the head was given to the connection
+      $body = $Request->connectionState === 'waiting-100-continue' ? '' : $Request->Body->raw;
+
+      // ? Shorter than head and body: a part was sent, and a large body is not copied to see it
+      if (strlen($Connection->output) <= strlen($body)) {
+         return false;
+      }
+
+      // :
+      return $Connection->output === $this->Encoder::encode(
+         $Request->method,
+         $Request->URI,
+         $Request->protocol,
+         $Request->Header->build(),
+         $body,
+         $this->host ?? '127.0.0.1',
+         $this->port ?? 80
+      );
+   }
+
+   /**
     * Arm the response deadline for a dispatched request.
     *
     * Every dispatch (initial send, retry, replay, redirect leg, queue
@@ -1563,6 +1618,10 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                }
             }
          }
+
+         // @ Feed queued requests into the stream just given back: no other event may come
+         $this->promote();
+         $this->limit();
 
          // ? Stop the loop when no pending work remains
          $this->halt();
@@ -1831,31 +1890,25 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       if ($record['error'] !== null) {
          $this->Pool->release($Connection);
 
-         // ! A retryable stream (REFUSED_STREAM / past a GOAWAY point) was
-         //   provably never processed — transparently re-dispatch it once,
-         //   any method, without consuming maxRetries (same contract as the
-         //   h1 stale-reuse replay).
-         if ($record['retryable'] && $Request->replayed === false) {
+         // ! A stream the server refused (REFUSED_STREAM / past a GOAWAY point)
+         //   was provably never processed — transparently re-dispatch it once,
+         //   any method, without consuming maxRetries.
+         // ? A connection error found HERE proves nothing about what the server
+         //   did with the request: only an idempotent method goes out again
+         if (
+            $record['retryable']
+            && $Request->replayed === false
+            && (
+               $record['error'] === Errors::RefusedStream
+               || in_array(strtoupper($Request->method), self::IDEMPOTENT, true)
+            )
+         ) {
             $Request->replayed = true;
             $Request->Response->reset();
             $Request->connectionState = 'waiting';
             $Request->completed = false;
 
-            $Replacement = $this->Pool->acquire();
-            if ($Replacement !== null && $this->dispatch($Request, $Replacement)) {
-               return;
-            }
-
-            if ($this->Pool->created < $this->Pool->max) {
-               if ($this->dial($Request)) {
-                  return;
-               }
-            }
-            else {
-               // ? Pool momentarily full — queue for the next promotion
-               $this->Queue[] = $Request;
-               $this->watch($Request, queued: true);
-
+            if ($this->replay($Request)) {
                return;
             }
          }
@@ -1959,27 +2012,60 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          return;
       }
 
-      // @@
-      $attempts = 0;
-      while ($this->Queue !== []) {
-         $Connection = $this->Pool->acquire();
-         if ($Connection !== null) {
+      // ? Nothing queued: the case of almost every response
+      if ($this->Queue === []) {
+         return;
+      }
+
+      // ! Held: a request taken off the queue is in no pending map until it is placed
+      $this->placing++;
+
+      try {
+         // @@
+         $attempts = 0;
+         do {
+            $Connection = $this->Pool->acquire();
+            // ? No capacity — wait for the next release
+            if ($Connection === null && $this->Pool->created >= $this->Pool->max) {
+               break;
+            }
+
+            $starved = $this->starved;
             $Request = array_shift($this->Queue);
-            if ($this->dispatch($Request, $Connection) === false) {
+            // ? Served meanwhile: closing a dead connection, acquire() ran the
+            //   disconnect hook, which promotes too
+            if ($Request === null) { // @phpstan-ignore identical.alwaysFalse (re-entrant close() hooks empty the queue)
+               if ($Connection !== null) {
+                  $this->Pool->release($Connection);
+               }
+
+               break;
+            }
+
+            if ($Connection !== null) {
+               if ($this->dispatch($Request, $Connection)) {
+                  continue;
+               }
+
                // ? Retired connection / capacity race — put it back; retry
                //   within a bounded number of passes (retired connections
                //   leave the pool, so each pass makes progress)
-               array_unshift($this->Queue, $Request);
-               if (++$attempts > $this->Pool->max) {
-                  break;
+               $spent = ++$attempts > $this->Pool->max;
+               if ($spent === false || $this->Pool->created >= $this->Pool->max) {
+                  array_unshift($this->Queue, $Request);
+                  // ? Closing the retired connection, dispatch() ran a nested promotion:
+                  //   its limit() did not see this request
+                  if ($this->starved !== $starved) {
+                     $this->watch($Request, queued: $this->starved === false);
+                  }
+                  if ($spent) {
+                     break;
+                  }
+
+                  continue;
                }
+               // : No connection takes it, and the pool has room: dialed below, as request() does
             }
-
-            continue;
-         }
-
-         if ($this->Pool->created < $this->Pool->max) {
-            $Request = array_shift($this->Queue);
 
             if ($this->dial($Request) === false) {
                // ? Dial failed — surface the failure and try the next queued
@@ -1987,14 +2073,107 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                $Request->Response->status = 'Connection Failed';
                $Request->completed = true;
                $this->unwatch($Request);
-
             }
+         }
+         while ($this->Queue !== []);
 
-            continue;
+         // ? Asked here too: with a request in flight, a promotion does not pay for the call
+         if ($this->starved || ($this->pendingRequests === [] && $this->pendingStreams === [])) {
+            $this->limit();
+         }
+      }
+      finally {
+         $this->placing--;
+      }
+   }
+
+   /**
+    * Bound the wait of the queued requests.
+    *
+    * A queued request waits for a request in flight, which has a response window of its
+    * own. With nothing in flight, dialing or retrying (an HTTP/2 server that allows no
+    * stream), nothing else ends that wait: the queued requests get their response window
+    * here, and give it back when something is in flight again.
+    *
+    * Called after every change of the queue.
+    *
+    * @return void
+    */
+   private function limit (): void
+   {
+      $starved = $this->Queue !== []
+         && $this->pendingRequests === []
+         && $this->pendingStreams === []
+         && $this->retrying === 0
+         && $this->dialing === 0;
+
+      // ? Only a change arms: a server that keeps sending frames must not renew the windows
+      if ($starved === $this->starved) {
+         return;
+      }
+      $this->starved = $starved;
+
+      // @@
+      foreach ($this->Queue as $Request) {
+         $this->watch($Request, queued: $starved === false);
+      }
+
+      // ? In flight again: the dispatch arms the socket it needs
+      if ($starved === false) {
+         return;
+      }
+
+      // @@ Listen to the idle HTTP/2 connections, which a loop stopped by `halt()` forgot:
+      //    only their server can allow a stream again, or close
+      foreach ($this->Sessions as $id => $Session) {
+         $Connection = $this->Connections->Connections[$id] ?? null;
+         if ($Connection !== null) {
+            $this->Event->add($Connection->Socket, $this->Event::EVENT_READ, $Connection);
+         }
+      }
+   }
+
+   /**
+    * Re-dispatch a request on another connection: a pooled one, a fresh dial, or
+    * the queue when the pool is full.
+    *
+    * `acquire()` and `dispatch()` close the dead and retired connections they meet,
+    * and each close runs the disconnect hook, which halts the loop when nothing is
+    * pending. The request is in no pending map until it is placed, so it is held here.
+    *
+    * @param Request $Request The request, already reset for the new attempt.
+    *
+    * @return bool False when no connection could be dialed — the caller fails it.
+    */
+   private function replay (Request $Request): bool
+   {
+      $this->placing++;
+
+      try {
+         $Connection = $this->Pool->acquire();
+         if ($Connection !== null && $this->dispatch($Request, $Connection)) {
+            return true;
          }
 
-         // ? No capacity — wait for the next release
-         break;
+         if ($this->Pool->created < $this->Pool->max) {
+            return $this->dial($Request);
+         }
+
+         // ? Pool momentarily full — queue for the next promotion (the owner
+         //   Fiber makes it on an adopted reactor)
+         $this->Queue[] = $Request;
+         $this->watch($Request, queued: $this->starved === false);
+         $this->limit();
+         $this->wake();
+
+         // :
+         return true;
+      }
+      finally {
+         $this->placing--;
+         // ! The halts held back above are settled here: when the request was
+         //   not placed, no later event would stop the loop
+         $this->halt();
       }
    }
 
@@ -2020,6 +2199,11 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       //   quiescence is signalled to the parked drain episode instead
       if ($this->owned === false) {
          $this->wake();
+         return;
+      }
+
+      // ? A request is changing connection: whoever holds it halts afterwards
+      if ($this->placing > 0) {
          return;
       }
 
@@ -2154,6 +2338,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       $this->pendingStreams = [];
       $Retrying = $this->Retries;
       $this->Retries = [];
+      $this->starved = false;
 
       // @ Queued — never dispatched
       foreach ($Queued as $Request) {
@@ -2186,6 +2371,13 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          }
          $Connection = $this->Connections->Connections[$socketID] ?? null;
          $Connection?->close();
+      }
+
+      // ? A retry waits with no connection open: no disconnect hook halts the loop, and the call
+      //   that waits for that retry would never return. A client with nothing to tear down keeps
+      //   its loop, and the timers of the caller in it
+      if ($Retrying !== []) {
+         $this->halt();
       }
    }
 
@@ -2383,7 +2575,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       // ? Network-failure retries: only idempotent methods (or never-sent requests)
       if ($HTTP === false) {
          $method = strtoupper($Request->method);
-         $idempotent = in_array($method, ['GET', 'HEAD', 'PUT', 'DELETE', 'OPTIONS'], true);
+         $idempotent = in_array($method, self::IDEMPOTENT, true);
 
          if (!$idempotent && $Request->sentAt > 0) {
             return false;
@@ -2430,23 +2622,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             return;
          }
 
-         $Connection = $this->Pool->acquire();
-         if ($Connection !== null && $this->dispatch($Request, $Connection)) {
-            return;
-         }
-
-         if ($this->Pool->created < $this->Pool->max) {
-            if ($this->dial($Request)) {
-               return;
-            }
-         }
-         else {
-            // ? Pool momentarily full — queue for the next promotion and let
-            //   the owner Fiber pair it with the idle capacity
-            $this->Queue[] = $Request;
-            $this->watch($Request, queued: true);
-            $this->wake();
-
+         if ($this->replay($Request)) {
             return;
          }
 
@@ -2519,6 +2695,11 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    public function drain (): void
    {
       try {
+         // ? A batch may have waited since its requests were dispatched
+         if ($this->batching && $this->pendingRequests !== []) {
+            $this->probe();
+         }
+
          // ? Nothing to drain
          if (
             $this->pendingRequests === []
@@ -2547,6 +2728,41 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          //   and a throw (a deferral `Timeout` delivered into the parked Fiber)
          //   that cuts the wait
          $this->batching = false;
+      }
+   }
+   /**
+    * Move the unsent requests of a batch off the reused connections their origin closed
+    * since the dispatch.
+    *
+    * `acquire()` proved each connection when the request was dispatched, and the first
+    * write comes only with `drain()`. A closed connection still takes the bytes, so the
+    * loss would show when the request can no longer be told from one the origin read.
+    *
+    * One byte is peeked at, without waiting, on each connection with nothing written yet. A
+    * single synchronous request drains right after its dispatch and never comes here.
+    *
+    * @return void
+    */
+   private function probe (): void
+   {
+      // @@
+      foreach ($this->pendingRequests as $id => $Request) {
+         // ! Read on every pass: a close() below runs the disconnect hook, which moves requests
+         $Connection = $this->Connections->Connections[$id] ?? null;
+
+         // ? Nothing to read (`false`) is what a live connection answers. Anything else is its
+         //   end, or bytes nobody asked for — unless a part of the request was sent: then it
+         //   may be an early answer
+         if (
+            $Request->reused
+            && $Connection !== null
+            && $Connection->output !== ''
+            && @stream_socket_recvfrom($Connection->Socket, 1, STREAM_PEEK) !== false
+            && $this->compare($Request, $Connection)
+         ) {
+            // @ close() fires the disconnect hook, which sends the request again
+            $Connection->close();
+         }
       }
    }
    /**
@@ -2669,14 +2885,16 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
             // ? Capacity starvation: a whole silent deadline elapsed and even
             //   a fresh promote() pass could not pair the queue with capacity
-            //   while nothing is in flight or armed — fail the queue loud
+            //   while nothing is in flight or armed — fail the queue loud.
+            //   Only a request without a timer needs it: limit() gave the others
+            //   their response window, which ends the wait by its own name
             if (
                $starving
-               && $this->Queue !== []
                && $this->pendingRequests === []
                && $this->pendingStreams === []
                && $this->retrying === 0
                && $this->dialing === 0
+               && array_any($this->Queue, static fn (Request $Request): bool => $Request->timers === [])
             ) {
                $this->Logger->log(
                   warning: 'Parked drain aborted: queued requests starved for capacity.@\\;'
@@ -2864,12 +3082,22 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $this->nextRequest = null;
          $this->Queue[] = $Request;
          // ! Queued requests are not dispatched yet: only the caller's absolute
-         //   deadlines bound their wait for capacity
-         $this->watch($Request, queued: true);
+         //   deadlines bound their wait for capacity, unless nothing is in flight
+         $this->watch($Request, queued: $this->starved === false);
+         // ? Asked here too: with a request in flight, a batch does not pay for the call
+         if ($this->starved || ($this->pendingRequests === [] && $this->pendingStreams === [])) {
+            $this->limit();
+         }
       }
 
       // @ Batch mode: return Response reference (filled later by drain())
       if ($this->batching) {
+         // ? Requests of an earlier batch wait with their windows open, and this one is in
+         //   flight now. Without a batch, the drain below does it
+         if ($this->starved) {
+            $this->limit();
+         }
+
          return $Request->Response;
       }
 
