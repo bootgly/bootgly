@@ -46,5 +46,7 @@ return new Suite(
       // # 1.5.9: a TLS session that waits for the opposite of what the socket is ready for spins no loop
       '3.4-tls_crossed_waits',
       '3.5-tls_small_send_buffer',
+      // # 1.5.9: a dial belongs to the origin it started for: another one configured meanwhile ends it
+      '5.10-dial_configured',
    ]
 );

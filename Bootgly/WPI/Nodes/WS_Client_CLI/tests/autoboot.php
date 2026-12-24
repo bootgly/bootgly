@@ -39,6 +39,12 @@ return new Suite(
       '5.8-session_timer_owner',
       // # 1.4.x: the upgrade credentials never reach a debug dump nor a stack trace
       '7.1-redaction_dumps',
-      '7.2-redaction_traces'
+      '7.2-redaction_traces',
+      // # 1.5.9: the same origin configured again does not end a dial that waits
+      '8.1-configure_origin',
+      // # 1.5.9: the headers of one origin never reconnect to another
+      '8.2-reconnect_origin',
+      // # 1.5.9: a dial that fails in the TLS handshake schedules one reconnection
+      '8.3-reconnect_once'
    ]
 );

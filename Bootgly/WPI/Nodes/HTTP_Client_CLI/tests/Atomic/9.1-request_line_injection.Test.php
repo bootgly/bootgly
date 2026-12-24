@@ -340,7 +340,7 @@ return new Test(
       $Reflection = new ReflectionClass($MemoClient);
       $Remember = $Reflection->getMethod('remember');
       $Recall = $Reflection->getMethod('recall');
-      $Remember->invoke($MemoClient, $MemoRequest, $canonical);
+      $Remember->invoke($MemoClient, $MemoRequest, $canonical, 'example.test', 80);
       $initial = $Recall->invoke($MemoClient, $MemoRequest);
 
       $MemoRequest->encoded = "GET /safe HTTP/1.1\r\n\r\nDELETE /admin HTTP/1.1\r\n\r\n";

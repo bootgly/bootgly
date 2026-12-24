@@ -62,6 +62,7 @@ use Closure;
 use Fiber;
 use InvalidArgumentException;
 use LogicException;
+use SensitiveParameter;
 use Throwable;
 
 use Bootgly\ABI\Configs as Configuring;
@@ -98,6 +99,8 @@ class TCP_Client_CLI implements Clients
    protected const string TRANSPORT = Configs::class;
    /** @var array<int,class-string<Configuring>> Every Configs this node applies. */
    protected const array CONFIGS = [Configs::class];
+   /** What the log says of a dial that ended because nobody asks for it any more. */
+   private const string ABANDONED = 'Unable to connect: the dial was abandoned, or another origin was configured.@\\;';
 
    // * Config
    /** Establishment budget in seconds — the name's lookup (with `$Resolution`), the TCP connect and the TLS handshake (0 = unbounded). */
@@ -151,7 +154,7 @@ class TCP_Client_CLI implements Clients
    protected int $workers;
    /** @var array<string,mixed>|null Secure SSL/TLS Stream Context */
    #[Secret(['passphrase'])]
-   protected null|array $secure = null;
+   public protected(set) null|array $secure = null;
    // # Mode
    protected int $mode;
    public const int MODE_DEFAULT = 1;
@@ -190,6 +193,12 @@ class TCP_Client_CLI implements Clients
    // * Metadata
    /** @var resource */
    public $Socket;
+   /**
+    * Number of the origin configured: another host, port or TLS options change it, and so does
+    * a client that abandons its work. A dial, a connection or a request that holds an earlier
+    * one belongs to a previous origin, or to nobody.
+    */
+   public protected(set) int $origin = 0;
 
    // ! Process
    protected Process $Process;
@@ -296,8 +305,6 @@ class TCP_Client_CLI implements Clients
             return $this->host;
          case 'port':
             return $this->port;
-         case 'secure':
-            return $this->secure;
       }
 
       return null;
@@ -353,11 +360,7 @@ class TCP_Client_CLI implements Clients
             );
          }
 
-         $this->host = $Config->host;
-         $this->port = $Config->port;
-         $this->workers = $Config->workers;
-
-         $this->secure = $Config->secure;
+         $this->point($Config, $Config->secure);
 
          return;
       }
@@ -368,6 +371,33 @@ class TCP_Client_CLI implements Clients
       throw new InvalidArgumentException(
          "{$node}->configure() does not accept {$received}."
       );
+   }
+   /**
+    * Point this client at the origin of a Configs.
+    *
+    * @param Configs $Config The Configs carrying the socket.
+    * @param array<string,mixed>|null $secure Its TLS options, as resolved by the node.
+    *
+    * @return bool Whether the client leaves another origin.
+    */
+   protected function point (Configs $Config, #[SensitiveParameter] null|array $secure): bool
+   {
+      $configured = $this->host !== null;
+      $moved = $this->host !== $Config->host
+         || $this->port !== $Config->port
+         || $this->secure !== $secure;
+
+      $this->host = $Config->host;
+      $this->port = $Config->port;
+      $this->workers = $Config->workers;
+      $this->secure = $secure;
+
+      if ($moved) {
+         $this->origin++;
+      }
+
+      // :
+      return $configured && $moved;
    }
    /**
     * Register an event handler for the TCP Client.
@@ -606,10 +636,31 @@ class TCP_Client_CLI implements Clients
     * whole dial; each address's TCP stage gets the time left divided by the
     * addresses left, at least 2 seconds, and the TLS handshake the remainder.
     *
+    * A dial belongs to the origin it started for: when `configure()` points the
+    * client at another one while it waits, it fails and its socket is closed.
+    *
     * @return resource|false
     */
    public function connect ()
    {
+      return $this->launch();
+   }
+   /**
+    * Dial the origin configured, for something (see `connect()`).
+    *
+    * Every dial of a client goes through here: the ones of `connect()`, and the ones a node makes
+    * for a request of its own, which do not call `connect()`. A client that refuses, counts or
+    * logs dials overrides this one.
+    *
+    * @param null|object $Cargo What the connection is for: its connect hook finds it in
+    *    `Connection->Cargo`, whatever other dials do meanwhile.
+    *
+    * @return resource|false
+    */
+   protected function launch (null|object $Cargo = null)
+   {
+      // ! First: whatever is read, looked up or opened from here on is for this origin, or for nobody
+      $origin = $this->origin;
       $Resolution = $this->Resolution;
       $host = (string) $this->host;
 
@@ -657,8 +708,12 @@ class TCP_Client_CLI implements Clients
             return $Socket;
          }
 
-         if ($this->Connections->connect() === false) {
-            $this->Logger->log(warning: 'Unable to establish the TCP/TLS connection before its deadline.@\\;');
+         // ! With the origin read before PHP looked the name up, blocking: a signal handler that
+         //   configures another one runs only when the lookup returns
+         if ($this->Connections->connect(origin: $origin, Cargo: $Cargo) === false) {
+            $this->Logger->log(warning: $this->origin === $origin
+               ? 'Unable to establish the TCP/TLS connection before its deadline.@\\;'
+               : self::ABANDONED);
             return false;
          }
 
@@ -695,6 +750,15 @@ class TCP_Client_CLI implements Clients
          ? $this->Wait
          : null;
       $resolved = $Resolution($host, $Wait, $limit, $this->Event);
+
+      // ? Another origin was configured meanwhile, whose port and TLS options are not for this
+      //   name, or the client abandoned the dial
+      if ($this->origin !== $origin) {
+         $this->Connections->errors['connection']++;
+         $this->Logger->log(warning: self::ABANDONED);
+
+         return false;
+      }
 
       // ! Only IP literals are dialed, each once: anything else in the answer is dropped
       $addresses = [];
@@ -772,7 +836,7 @@ class TCP_Client_CLI implements Clients
          }
 
          // ?: Connected
-         if ($this->Connections->connect($deadline, $monotonicDeadline, $dialDeadline, $dialMonotonicDeadline)) {
+         if ($this->Connections->connect($deadline, $monotonicDeadline, $dialDeadline, $dialMonotonicDeadline, $origin, $Cargo)) {
             Suspects::clear($address, $port);
 
             return $Socket;
@@ -790,7 +854,9 @@ class TCP_Client_CLI implements Clients
          break;
       }
 
-      $this->Logger->log(warning: "Unable to establish the TCP/TLS connection to {$host}.@\\;");
+      $this->Logger->log(warning: $this->origin === $origin
+         ? "Unable to establish the TCP/TLS connection to {$host}.@\\;"
+         : self::ABANDONED);
 
       return false;
    }

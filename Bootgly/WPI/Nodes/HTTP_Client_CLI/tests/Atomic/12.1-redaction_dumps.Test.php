@@ -109,7 +109,7 @@ return new Test(
       ]);
       $wire = Request\Encoders\Encoder_::encode('GET', $path, 'HTTP/1.1', $Request->Header->build(), '', '127.0.0.1', 1);
       Closure::bind(static function (HTTP_Client_CLI $Client, Request $Request, string $wire): void {
-         $Client->remember($Request, $wire);
+         $Client->remember($Request, $wire, $Client->host, $Client->port);
       }, null, HTTP_Client_CLI::class)($Client, $Request, $wire);
       // ! The first read of its response: a head cut short, still pending decode
       $head = "HTTP/1.1 200 OK\r\nSet-Cookie: sid={$pending}; HttpOnly\r\nContent-Ty";

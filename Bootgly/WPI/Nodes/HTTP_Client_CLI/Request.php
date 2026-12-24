@@ -132,6 +132,9 @@ class Request
     * @var array<int,int>
     */
    public array $timers;
+   // | Origin
+   /** The origin of the client it was made for (`HTTP_Client_CLI->origin`), or the one a redirect hop took it to. */
+   public int $origin;
    // | Pool
    /** Whether this request was dispatched on a reused (pooled) connection. */
    public bool $reused;
@@ -178,6 +181,8 @@ class Request
       // | Timeout
       $this->sentAt = 0.0;
       $this->timers = [];
+      // | Origin
+      $this->origin = 0;
       // | Pool
       $this->reused = false;
       $this->replayed = false;
@@ -318,6 +323,8 @@ class Request
       // | Timeout
       $this->sentAt = 0.0;
       $this->timers = [];
+      // | Origin
+      $this->origin = 0;
       // | Pool
       $this->reused = false;
       $this->replayed = false;

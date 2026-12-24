@@ -26,6 +26,7 @@ use function stream_socket_get_name;
 use function strlen;
 use function substr;
 use Throwable;
+use TypeError;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
@@ -87,6 +88,10 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
     * to `Connection`'s scope.
     */
    protected bool $unbuffered = false;
+   /**
+    * Whether a write is running: the socket may have taken bytes that `$output` still shows.
+    */
+   public private(set) bool $sending = false;
    /**
     * What the TLS session waits for instead of what was tried, which the socket
     * was ready for: `TLS::WRITE` after a read, `TLS::READ` after a write,
@@ -218,6 +223,7 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
       }
 
       // @
+      $this->sending = true;
       try {
          while ($written < $target) {
             $chunk = substr($buffer, $written, $target - $written);
@@ -277,6 +283,7 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
                // ! Preserve any prefix accepted by earlier writes in this
                //   call before close() exposes the remainder to accounting.
                $this->output = substr($buffer, $written);
+               $this->sending = false;
                return $this->fail($Socket, 'write', $written);
             }
             // ? Zero progress — the kernel buffer is full. Yield back to the
@@ -296,6 +303,7 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
                   // ! Reconcile a prefix accepted before this zero-progress
                   //   deadline just like false/exception terminal writes.
                   $this->output = substr($buffer, $written);
+                  $this->sending = false;
                   return $this->fail($Socket, 'write', $written);
                }
                break;
@@ -322,6 +330,8 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
       catch (Throwable) {
          // ! A stream exception after partial progress must not resurrect
          //   bytes already accepted by the kernel.
+         // ! Thrown by a signal handler right after a write, it hides what that write
+         //   took: `$sending` stays set, and nobody takes the output for unsent
          unset($chunk);
          $this->output = substr($buffer, $written);
          return $this->fail($Socket, 'write', $written);
@@ -330,6 +340,7 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
       // @ Consume exactly the accepted bytes — the suffix stays queued for
       //   the next write-ready event
       $this->output = substr($buffer, $written);
+      $this->sending = false;
 
       // @ Set Stats
       $Client = $this->Connection->Client;
@@ -401,7 +412,7 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
 
          $input = $buffer === false ? '' : $buffer;
          $received = $buffer === false ? 0 : strlen($buffer);
-         if ($buffer === '' && @feof($Socket) === false) {
+         if ($buffer === '' && $this->check($Socket) === false) {
             $this->expired = true;
          }
          if ($buffer !== false && $this->unbuffered && $received < 65535) {
@@ -422,7 +433,7 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
       if ($buffer === '') {
          // ? Crossed: the session lives, and `feof()` could take its next
          //   record out of the kernel queue, where no event reports it
-         if ($this->crossed !== TLS::WRITE && @feof($Socket)) {
+         if ($this->crossed !== TLS::WRITE && $this->check($Socket)) {
             $this->Connection->peerEOF = true;
             $this->Connection->close();
          }
@@ -452,6 +463,23 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
       }
 
       return true;
+   }
+   /**
+    * Check whether the server ended the stream, after a read that returned nothing.
+    *
+    * @param resource $Socket
+    *
+    * @return bool `false` too when a signal handler closed the connection since that read: it was
+    *         ended here, and `feof()` takes no closed stream.
+    */
+   private function check ($Socket): bool
+   {
+      try {
+         return @feof($Socket);
+      }
+      catch (TypeError) {
+         return false;
+      }
    }
    /**
     * Receive through the sized, timed or encrypted compatibility path.

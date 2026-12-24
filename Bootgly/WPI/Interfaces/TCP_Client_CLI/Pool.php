@@ -19,6 +19,7 @@ use function microtime;
 use function min;
 use function mt_rand;
 use function stream_socket_recvfrom;
+use TypeError;
 
 use Bootgly\ABI\Events\Selector;
 use Bootgly\WPI\Events\Select;
@@ -60,7 +61,9 @@ class Pool
    /** @var array<int,float> socketId => parked-at timestamp */
    protected array $parked = [];
    /** Live pooled connections (attached - dropped). */
-   public private(set) int $created = 0;
+   public int $created {
+      get => count($this->idle) + count($this->busy);
+   }
    public private(set) int $failures = 0;
    public private(set) float $retry = 0.0;
    /** Round-robin cursor over busy-with-spare-capacity connections. */
@@ -115,8 +118,6 @@ class Pool
          $this->parked[$id] = microtime(true);
       }
 
-      $this->created++;
-
       // :
       return $this;
    }
@@ -152,9 +153,11 @@ class Pool
          }
 
          // @ Promote idle → busy
+         // ! Placed last: a signal handler that closes it in between drops it with its bookkeeping,
+         //   and whoever takes it sees that it is closed
+         $this->streams[$id] = 1;
          unset($this->idle[$id], $this->parked[$id]);
          $this->busy[$id] = $Connection;
-         $this->streams[$id]++;
 
          return $Connection;
       }
@@ -162,19 +165,20 @@ class Pool
       // @@ Busy-with-spare: co-locate on a multiplexing connection (h2)
       $eligible = [];
       foreach ($this->busy as $id => $Connection) {
-         if ($this->streams[$id] < $this->capacities[$id]) {
-            $eligible[] = $id;
+         // ? Dropped by a signal handler since the walk began: no capacity left
+         if (($this->streams[$id] ?? 0) < ($this->capacities[$id] ?? 0)) {
+            $eligible[] = $Connection;
          }
       }
 
       if ($eligible !== []) {
          // @ Round-robin over the eligible connections
-         $id = $eligible[$this->cursor % count($eligible)];
+         $Connection = $eligible[$this->cursor % count($eligible)];
          $this->cursor++;
 
-         $this->streams[$id]++;
+         $this->streams[$Connection->id] = ($this->streams[$Connection->id] ?? 0) + 1;
 
-         return $this->busy[$id];
+         return $Connection;
       }
 
       // : Exhausted — the caller dials when `created < max`, or queues
@@ -250,10 +254,6 @@ class Pool
          $this->parked[$id]
       );
 
-      if ($this->created > 0) {
-         $this->created--;
-      }
-
       // :
       return $this;
    }
@@ -294,7 +294,13 @@ class Pool
       }
 
       // @ Readable while parked — PEEK never consumes, so TLS framing stays intact
-      $peeked = @stream_socket_recvfrom($Socket, 1, STREAM_PEEK);
+      try {
+         $peeked = @stream_socket_recvfrom($Socket, 1, STREAM_PEEK);
+      }
+      // ? Closed by a signal handler since the checks above
+      catch (TypeError) {
+         return false;
+      }
 
       // ? EOF/RST — the peer ended the stream
       if ($peeked === false || $peeked === '') {
