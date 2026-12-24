@@ -2,7 +2,7 @@
 # ============================================================================
 # Bootgly PHP Framework — multi-stage image
 #
-#   base      → PHP 8.5 + required/recommended extensions + opcache tuning (JIT off)
+#   base      → PHP 8.6 + required/recommended extensions + opcache and JIT tuning
 #   framework → base + the framework source.
 #
 # This is the FRAMEWORK image: the ingredient, not the product. It is what the
@@ -18,9 +18,14 @@
 #   docker build \
 #     $(php @/__docker__/provenance.php . ../bootgly_benchmarks --docker-build-args) \
 #     -f Dockerfile --target framework -t bootgly:framework .
+#
+# The way back to PHP 8.5: `--build-arg PHP_IMAGE=php:8.5-cli-bookworm`. From
+# PHP 8.6 on, take an `nts` tag: `php:8.6-cli-*` is a thread-safe (ZTS) build,
+# which `API\RPC\MCP\Skills` refuses. An image of your own that adds extensions
+# builds them for the PHP of this one.
 # ============================================================================
 
-ARG PHP_IMAGE=php:8.5-cli-bookworm
+ARG PHP_IMAGE=php:8.6-nts-bookworm
 ARG BOOTGLY_VERSION=1.5.8
 ARG BOOTGLY_FRAMEWORK_SHA=unknown
 ARG BOOTGLY_FRAMEWORK_DIRTY=unknown
@@ -45,6 +50,14 @@ RUN set -eux; \
 
 # ! opcache tuning, JIT off (wins over defaults via conf.d/zz-*)
 COPY @/__php__/zz-bootgly.ini /usr/local/etc/php/conf.d/zz-bootgly.ini
+# ! The JIT on where it is safe: PHP 8.6 and later (that file says why). An ini
+#   file cannot ask for the version; this one is read after it, and wins
+RUN set -eu; \
+    VERSION="$(php -r 'echo PHP_VERSION_ID;')"; \
+    case "$VERSION" in ''|*[!0-9]*) echo "Not a PHP version: $VERSION" >&2; exit 1;; esac; \
+    if [ "$VERSION" -ge 80600 ]; then \
+      echo 'opcache.jit=1054' > /usr/local/etc/php/conf.d/zz-bootgly.jit.ini; \
+    fi
 
 WORKDIR /bootgly
 

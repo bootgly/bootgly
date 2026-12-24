@@ -54,5 +54,6 @@ return new Suite(
       '1.28-mcp-skills-memory',
       '1.29-mcp-skills-anchored-walk',
       '1.30-mcp-skills-working-directory',
+      '1.31-mcp-skills-thread-safe',
    ]
 );
