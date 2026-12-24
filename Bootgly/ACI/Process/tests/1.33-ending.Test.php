@@ -57,7 +57,9 @@ return new Test(
                         @ob_end_clean();
                      }
                   })(),
-                  'time' => set_time_limit(1) && (static function (): never {
+                  // ! What `set_time_limit()` answers is not looked at: with Xdebug it is always `false`
+                  'time' => (static function (): never {
+                     set_time_limit(1);
                      while (true);
                   })(),
                   'throw' => throw new Exception('late'),
