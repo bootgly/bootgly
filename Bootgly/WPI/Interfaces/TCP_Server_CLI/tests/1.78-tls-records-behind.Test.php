@@ -43,7 +43,10 @@ use Io\Poll\Context;
  * - a record that has not ended, the end of the stream and the FIN stay in the
  *   queue, for the read that finds them first;
  * - a record that fails ends the connection, and is noticed with no event;
- * - on both loops, a look that found nothing spares the next six;
+ * - on both loops, a look that found nothing spares the next six of the worker,
+ *   whatever their connection;
+ * - `Poll` spares the re-arm of a socket proved drained, and still reads what
+ *   arrives later;
  * - behind a record of 2,304 bytes or more no look is taken.
  *
  * The client's bytes pass through a relay, which decides how much of them has
@@ -397,8 +400,46 @@ return new Test(
             foreach ($Decoder->reads as $bytes) {
                $Paused[$loop]['messages'][] = intdiv($bytes, 40);
             }
+            // # The pause is of the worker: one connection looks, another is spared
+            $Neighbour = $Protocol(true, 40);
+            [$Other, $Beside, $Peer, $Close, $Away] = $Connect($Neighbour);
+            $Shed(0);
+            $Deliver($Far, $Socket, $Records($Client, $Near, 1, 40));
+            $Connection->reading($Socket);
+            $Deliver($Away, $Beside, $Records($Peer, $Close, 3, 40));
+            $Other->reading($Beside);
+            $Paused[$loop]['another connection'] = [$Connection->drained, $Neighbour->reads, $Other->drained];
+            $Other->close();
             $Connection->close();
             TCP_Server_CLI::$Event->destroy();
+         }
+
+         // @ `Poll` spares the re-arm of a drained socket, and a later record is an event of its own
+         $Spared = null;
+         if ($polling) {
+            $Loop = $Open(true);
+            TCP_Server_CLI::$Event = $Loop;
+            $Decoder = $Protocol(true, 40);
+            [$Connection, $Socket, $Client, $Near, $Far] = $Connect($Decoder);
+            $Shed(0);
+            $Deliver($Far, $Socket, $Records($Client, $Near, 1, 40));
+            $Loop->add($Socket, $Loop::EVENT_READ, $Connection);
+            $started = microtime(true);
+            $sent = false;
+            $Loop->repeat(0.005, static function () use ($Loop, $Decoder, $Shed, $Records, $Client, $Near, $Far, $started, &$sent): void {
+               if ($sent === false && count($Decoder->reads) === 1) {
+                  $sent = true;
+                  $Shed(0);
+                  fwrite($Far, $Records($Client, $Near, 1, 40));
+               }
+               if (count($Decoder->reads) === 2 || microtime(true) - $started > 2.0) {
+                  $Loop->loop = false;
+               }
+            });
+            $Loop->loop();
+            $Spared = ['reads' => $Decoder->reads, 'exemptions' => $Loop->exemptions, 'rearms' => $Loop->rearms];
+            $Connection->close();
+            $Loop->destroy();
          }
 
          // @@ Dispatched by the loop, with a client that sends nothing more
@@ -513,9 +554,14 @@ return new Test(
       $paused = [
          'messages' => [1, 1, 1, 1, 1, 1, 1, 14, 3],
          'drained' => [true, false, false, false, false, false, false, false, false],
+         'another connection' => [true, [40], false],
       ];
-      yield new Assertion(description: 'an empty look spares the next six reads one, on both loops, and they prove nothing; a look that finds records spares none')
+      yield new Assertion(description: 'an empty look spares the next six reads of the worker one, on both loops, and they prove nothing; a look that finds records spares none')
          ->expect($Paused, Op::Identical, $polling ? ['Poll' => $paused, 'Select' => $paused] : ['Select' => $paused])
+         ->assert();
+
+      yield new Assertion(description: 'Poll spares the re-arm of a multiplexed protocol whose socket proved drained, and still reads the record that comes later')
+         ->expect($Spared, Op::Identical, $polling ? ['reads' => [40, 40], 'exemptions' => 2, 'rearms' => 0] : null)
          ->assert();
 
       $looped = [
