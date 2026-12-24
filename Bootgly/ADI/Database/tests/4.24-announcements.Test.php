@@ -19,7 +19,6 @@ use const STREAM_SOCK_STREAM;
 use function assert;
 use function escapeshellarg;
 use function fclose;
-use function gc_collect_cycles;
 use function json_encode;
 use function shell_exec;
 use function str_contains;
@@ -135,7 +134,8 @@ return new Test(
             description: 'What an awaiter that throws held back is told by the next delivery: ' . json_encode([$thrown, $kept, $told])
          );
 
-         // # A listener whose Fiber is destroyed while suspended; more came meanwhile
+         // # A listener whose Fiber is destroyed while suspended; more came meanwhile. Here and below the
+         //   Fiber is gone once nobody holds it, with no garbage collection
          $told = [];
          $Do = static fn (string $name) => $name === 'event 1' ? Fiber::suspend() : null;
          Announcements::$held++;
@@ -148,7 +148,6 @@ return new Test(
          $emit('event 3');
          Announcements::$held--;
          unset($Fiber);
-         gc_collect_cycles();
          $kept = $told === ['event 1'] && Announcements::$waiting;
          Announcements::deliver();
          $Do = null;
@@ -180,7 +179,6 @@ return new Test(
          });
          $Fiber->start();
          unset($Fiber);
-         gc_collect_cycles();
          $kept = $told === ['event 1', 'awaiter'] && Announcements::$waiting;
          Announcements::deliver();
          $Do = null;
@@ -329,7 +327,6 @@ return new Test(
             }
             finally {
                unset($Fiber);
-               gc_collect_cycles();
                Emitter::$Instance->forget(Events::Connected, $Handler);
             }
             $after = [Announcements::$held, Announcements::$waiting];
@@ -426,7 +423,6 @@ return new Test(
             $Fiber->start();
             Announcements::$held++;
             unset($Fiber);
-            gc_collect_cycles();
             $inside = Announcements::$held;
             Announcements::$held--;
             $Do = null;
