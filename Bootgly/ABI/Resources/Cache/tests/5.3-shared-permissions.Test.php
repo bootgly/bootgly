@@ -7,7 +7,7 @@ use Bootgly\ACI\Tests\Suite\Test;
 
 return new Test(
    description: 'Cache(Shared): rejects pre-existing SysV objects with unexpected permissions',
-   skip: extension_loaded('sysvshm') === false
+   skip: extension_loaded('shmop') === false
       || extension_loaded('sysvsem') === false
       || is_file('/proc/sysvipc/shm') === false
       || is_file('/proc/sysvipc/sem') === false,
@@ -44,7 +44,7 @@ return new Test(
 
       try {
          // # First key: shared memory itself is world-writable.
-         $Segments[0] = shm_attach($Keys[0], 262_144, 0666);
+         $Segments[0] = shmop_open($Keys[0], 'c', 0666, 262_144);
          $Semaphores[0] = sem_get($Keys[0], 1, 0600, true);
 
          try {
@@ -61,7 +61,7 @@ return new Test(
          }
 
          // # Second key: shared memory is private, but its semaphore is not.
-         $Segments[1] = shm_attach($Keys[1], 262_144, 0600);
+         $Segments[1] = shmop_open($Keys[1], 'c', 0600, 262_144);
          $Semaphores[1] = sem_get($Keys[1], 1, 0666, true);
 
          try {
@@ -79,7 +79,7 @@ return new Test(
       }
       finally {
          foreach ($Segments as $Segment) {
-            shm_remove($Segment);
+            shmop_delete($Segment);
          }
          foreach ($Semaphores as $Semaphore) {
             sem_remove($Semaphore);

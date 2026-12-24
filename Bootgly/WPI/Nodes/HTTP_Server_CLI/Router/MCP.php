@@ -126,7 +126,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\SSE;
  * `GET` and `DELETE` serve session clients only.
  *
  * Sessions live in an ABI `Cache` — a 1 MiB shared-memory segment of their
- * own by default (about 3,500 sessions) — so a session opened on one worker is resumed on any other. A
+ * own by default (about 5,000 sessions) — so a session opened on one worker is resumed on any other. A
  * session no request has resumed yet expires within a minute, so unused
  * `initialize` calls cannot hold the store for the whole TTL. Each call reaches
  * the application's closures with the request (`Request`) as their
@@ -342,8 +342,7 @@ final class MCP
       if ($Cache === null) {
          // ! A segment of its own: a store filled by sessions never fills
          //   the default segment other caches (RateLimit…) share. Small on
-         //   purpose: sweeping a full segment holds its lock for a time that
-         //   grows with the square of its size (about 0.1 s at 1 MiB).
+         //   purpose: a full segment is visited whole before a store is refused.
          $segment = crc32("bootgly.mcp.sessions\0{$scope}\0{$EUID}") & 0x7fffffff;
          $Cache = new Cache([
             'driver' => 'shared',
@@ -1149,7 +1148,7 @@ final class MCP
 
    /**
     * Sweep the expired sessions out of a full store — by one worker at most
-    * once every SWEEP seconds, since a sweep holds the store's lock.
+    * once every SWEEP seconds, since a sweep visits every session.
     *
     * @return bool Whether any session was swept (room to try again).
     */

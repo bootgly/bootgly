@@ -19,6 +19,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\MCP;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Client;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Segments;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
 
 
@@ -47,7 +48,7 @@ $initialize = [
 ];
 $initialized = ['jsonrpc' => '2.0', 'method' => 'notifications/initialized'];
 $list = ['jsonrpc' => '2.0', 'id' => 2, 'method' => 'tools/list'];
-$segment = 0x4d435055;
+$segment = Segments::derive(Segments::STREAMS);
 $Store = new Cache(['driver' => 'shared', 'segment' => $segment, 'size' => 32768, 'prefix' => 'mcp-spec-1.12:']);
 $Transport = new MCP($Server, Cache: $Store, TTL: 60, streams: 1);
 // ! A session TTL shorter than the wait: only the open stream keeps the session
@@ -207,7 +208,7 @@ return new Test(
 
          // @ A sweep stamp that cannot be kept throttles the worker alone
          $Local = new MCP($Server, Cache: $Store);
-         $Refusing = new Cache(['driver' => 'shared', 'segment' => 0x4d435056, 'size' => 8192, 'prefix' => 'mcp-spec-1.12t:']);
+         $Refusing = new Cache(['driver' => 'shared', 'segment' => Segments::derive(Segments::REFUSAL), 'size' => 8192, 'prefix' => 'mcp-spec-1.12t:']);
          // @@ Until the stamp segment refuses every key
          for ($refused = 0; $refused < 300;) {
             try {

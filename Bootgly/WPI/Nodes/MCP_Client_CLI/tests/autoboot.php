@@ -21,6 +21,7 @@ use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Tests\Suite;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Segments;
 
 
 /**
@@ -69,7 +70,7 @@ return new Suite(
       $HTTP_Server_CLI->Process->State->clean();
 
       // @ The session stores of the routes: their segment removed
-      $Store = new Cache(['driver' => 'shared', 'segment' => 0x4d43505a, 'size' => 1_048_576]);
+      $Store = new Cache(['driver' => 'shared', 'segment' => Segments::derive(Segments::CLIENT), 'size' => 1_048_576]);
       // ! Attach (a cheap read) — destroy() removes an attached segment only
       $Store->check('teardown');
       $Driver = $Store->Driver;

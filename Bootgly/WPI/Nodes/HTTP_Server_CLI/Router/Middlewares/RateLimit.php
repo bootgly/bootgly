@@ -130,6 +130,8 @@ class RateLimit implements Middleware, Sealing
    // * Metadata
    /** Shared cache key for the optional global aggregate counter. */
    private const string GLOBAL_KEY = '__global__';
+   /** First 12 bytes of an IPv4-mapped IPv6 address, `::ffff:0:0/96`. */
+   private const string MAPPED = "\0\0\0\0\0\0\0\0\0\0\xff\xff";
    /**
     * Default `shared` instances constructed under uid 0 whose SysV attach was
     * deferred until after privilege drop (or root-staying startup) so a root
@@ -163,7 +165,7 @@ class RateLimit implements Middleware, Sealing
     *    `Vary: Accept`) and `'Too Many Requests'` otherwise.
     *
     * @throws InvalidArgumentException When `$window` is below 1 or above half of `Cache::HORIZON`.
-    * @throws RuntimeException When the default `shared` store cannot attach or lacks ext-sysvshm/ext-sysvsem.
+    * @throws RuntimeException When the default `shared` store cannot attach or lacks ext-shmop/ext-sysvsem.
     */
    public function __construct (
       int $limit = 60,
@@ -264,8 +266,8 @@ class RateLimit implements Middleware, Sealing
             $this->probe();
          }
          else {
-            if (extension_loaded('sysvshm') === false || extension_loaded('sysvsem') === false) {
-               throw new RuntimeException('The Shared-memory cache driver requires ext-sysvshm and ext-sysvsem.');
+            if (extension_loaded('shmop') === false || extension_loaded('sysvsem') === false) {
+               throw new RuntimeException('The Shared-memory cache driver requires ext-shmop and ext-sysvsem.');
             }
             if (self::$Deferred === null) {
                /** @var WeakMap<self,true> $Deferred */
@@ -529,7 +531,9 @@ class RateLimit implements Middleware, Sealing
 
    /**
     * Aggregate an IPv6 address to its `/$prefix` network (audit F-4); pass any
-    * non-IPv6 value (IPv4, a non-IP custom key) through unchanged.
+    * non-IPv6 value (IPv4, a non-IP custom key) through unchanged. An
+    * IPv4-mapped address (`::ffff:192.0.2.1`), what a dual-stack listener sees
+    * for an IPv4 client, answers as the IPv4 address it is.
     */
    protected static function mask (string $ip, int $prefix): string
    {
@@ -537,6 +541,13 @@ class RateLimit implements Middleware, Sealing
       // Not an IPv6 address (IPv4 packs to 4 bytes; invalid → false).
       if ($packed === false || strlen($packed) !== 16) {
          return $ip;
+      }
+      // ? IPv4-mapped (RFC 4291 §2.5.5.2): aggregated as IPv6, every IPv4
+      //   client of a dual-stack listener would share the one `::/64` counter
+      if (str_starts_with($packed, self::MAPPED)) {
+         $mapped = inet_ntop(substr($packed, 12));
+
+         return $mapped === false ? $ip : $mapped;
       }
 
       if ($prefix < 0) {

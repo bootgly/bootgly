@@ -89,7 +89,8 @@ return new Test(
             ->assert();
 
          $Reflection = new ReflectionClass(RateLimit::class);
-         $Reflected = $Reflection->newInstance();
+         // ! A store given: the default one is a shared segment that would stay
+         $Reflected = $Reflection->newInstance(Cache: $Cache);
          yield new Assertion(
             description: 'Reflective or DI construction finds the first usable external callsite',
          )

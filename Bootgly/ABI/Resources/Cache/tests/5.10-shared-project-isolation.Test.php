@@ -12,6 +12,7 @@
 use Bootgly\ABI\Context;
 use Bootgly\ABI\Resources\Cache;
 use Bootgly\ABI\Resources\Cache\Drivers\Shared;
+use Bootgly\ABI\Resources\Cache\Drivers\Shared\Segment;
 use Bootgly\ACI\Tests\Doubles\Fake\Clock;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
@@ -24,9 +25,10 @@ use Bootgly\ACI\Tests\Temporaries;
  */
 return new Test(
    description: 'Shared isolates SysV keys per project/storage and supports eager probe() preflight',
-   skip: extension_loaded('sysvshm') === false || extension_loaded('sysvsem') === false,
+   skip: extension_loaded('shmop') === false || extension_loaded('sysvsem') === false,
    test: function () {
       $derive = static fn (Shared $Driver): int => (fn (): int => $this->derive())->call($Driver);
+      $count = static fn (object $Driver): int => (fn (): int => $this->Segment->free)->call($Driver);
 
       $DriverA = null;
       $DriverB = null;
@@ -53,7 +55,7 @@ return new Test(
          Context::bind('Alpha~Shared');
          $alphaRaw = crc32(
             "bootgly.shared\0" . Context::identify() . "\0" . posix_geteuid() . "\0"
-            . (new ReflectionClass(Shared::class))->getFileName()
+            . (new ReflectionClass(Shared::class))->getFileName() . "\0" . Segment::FORMAT
          ) & 0x7fffffff;
          $expectedKeyA = $alphaRaw > 0 ? $alphaRaw : 1;
          $alphaAfterBetaClear = $CacheA->fetch('quota');
@@ -151,7 +153,7 @@ return new Test(
             while ($badKey === $probeKey || $badKey === $keyA || $badKey === $keyB) {
                $badKey = random_int(0x20000000, 0x6fffffff);
             }
-            $BadShm = shm_attach($badKey, 262_144, 0666);
+            $BadShm = shmop_open($badKey, 'c', 0666, 262_144);
             $BadSem = sem_get($badKey, 1, 0600, true);
             $probeError = '';
             try {
@@ -171,7 +173,7 @@ return new Test(
             }
             finally {
                if ($BadShm !== false) {
-                  shm_remove($BadShm);
+                  shmop_delete($BadShm);
                }
                if ($BadSem !== false) {
                   sem_remove($BadSem);
@@ -184,7 +186,7 @@ return new Test(
             );
          }
 
-         // # 6. probe() cleans up PROBE_BAND (including stale entries) on healthy segments
+         // # 6. probe() creates no record and gives back every block it proved writable
          $healthyKey = random_int(0x20000000, 0x6fffffff);
          while ($healthyKey === $probeKey || $healthyKey === $keyA || $healthyKey === $keyB) {
             $healthyKey = random_int(0x20000000, 0x6fffffff);
@@ -196,24 +198,17 @@ return new Test(
             'permissions' => 0600,
          ]);
          $HealthyDriver = $HealthyCache->Driver;
-         $probeBand = 17179869184;
          try {
+            $HealthyCache->store('kept', 'value');
+            $freeBefore = $count($HealthyDriver);
             if ($HealthyDriver instanceof Shared) {
                $HealthyDriver->probe();
-               $Segment = (fn (): SysvSharedMemory => $this->Segment)->call($HealthyDriver);
-               $cleanAfterProbe = shm_has_var($Segment, $probeBand) === false;
-               // @ Plant a stale probe var and confirm the next probe() removes it
-               shm_put_var($Segment, $probeBand, 'stale');
-               $HealthyDriver->probe();
-               $cleanAfterStale = shm_has_var($Segment, $probeBand) === false;
-            }
-            else {
-               $cleanAfterProbe = false;
-               $cleanAfterStale = false;
             }
             yield assert(
-               assertion: $cleanAfterProbe === true && $cleanAfterStale === true,
-               description: 'Shared::probe() writes and removes PROBE_BAND cleanly and clears stale probe markers'
+               assertion: $freeBefore > 0
+                  && $count($HealthyDriver) === $freeBefore
+                  && $HealthyCache->fetch('kept') === 'value',
+               description: "Shared::probe() leaves the free blocks and the records as they were ({$freeBefore} free)"
             );
          }
          finally {
@@ -257,14 +252,13 @@ return new Test(
                $capacityCode = $Exception->getCode();
                $capacityMessage = $Exception->getMessage();
             }
-            $probeLeftover = $FullDriver instanceof Shared
-               && shm_has_var((fn (): SysvSharedMemory => $this->Segment)->call($FullDriver), $probeBand);
+            $probeLeftover = $count($FullDriver) !== 0;
             yield assert(
                assertion: $capacityCode === 1
                   && str_contains($capacityMessage, 'Shared-memory capacity exhausted during probe')
                   && $probeLeftover === false
                   && $FullCache->fetch('sentinel') === 'alive',
-               description: "Shared::probe() throws CAPACITY_ERROR on a full live segment without leaving PROBE_BAND or disturbing live data ({$capacityCode}: {$capacityMessage})"
+               description: "Shared::probe() throws CAPACITY_ERROR on a full live segment without taking a block or disturbing live data ({$capacityCode}: {$capacityMessage})"
             );
          }
          finally {
@@ -311,11 +305,10 @@ return new Test(
             catch (RuntimeException $Exception) {
                $recoverError = $Exception->getMessage();
             }
-            $probeLeftover = $ExpiredDriver instanceof Shared
-               && shm_has_var((fn (): SysvSharedMemory => $this->Segment)->call($ExpiredDriver), $probeBand);
+            $free = $count($ExpiredDriver);
             yield assert(
                assertion: $recovered === true
-                  && $probeLeftover === false
+                  && $free > 0
                   && $ExpiredCache->fetch('keep') === 'permanent'
                   && $ExpiredCache->purge() === 0,
                description: "Shared::probe() reclaims expired entries on capacity pressure and succeeds cleanly ({$recoverError})"

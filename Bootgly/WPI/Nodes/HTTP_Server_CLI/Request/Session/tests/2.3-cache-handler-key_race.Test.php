@@ -9,7 +9,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handlers\Cache;
 
 return new Test(
    description: 'Session Cache workers atomically converge on one owner-only key',
-   skip: extension_loaded('sysvshm') === false
+   skip: extension_loaded('shmop') === false
       || extension_loaded('sysvsem') === false
       || function_exists('pcntl_fork') === false,
 
@@ -163,9 +163,9 @@ return new Test(
             $Driver->destroy();
          }
          else {
-            $Segment = @shm_attach($segment, 262_144, 0600);
+            $Segment = @shmop_open($segment, 'c', 0600, 262_144);
             if (is_object($Segment)) {
-               @shm_remove($Segment);
+               @shmop_delete($Segment);
             }
             $Semaphore = @sem_get($segment, 1, 0600, true);
             if (is_object($Semaphore)) {

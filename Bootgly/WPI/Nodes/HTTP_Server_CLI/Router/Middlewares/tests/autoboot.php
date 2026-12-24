@@ -63,5 +63,7 @@ return new Suite(
       '2.8-rate_limit_problem_refusal',
       // # 1.5.0: RateLimit isolates per-project segments/prefixes and fails fast on SysV errors
       '2.9-rate_limit_project_isolation_and_preflight',
+      // # 1.6.0: an IPv4 client of a dual-stack listener has a counter of its own
+      '2.10-rate_limit_mapped_ipv4',
    ]
 );

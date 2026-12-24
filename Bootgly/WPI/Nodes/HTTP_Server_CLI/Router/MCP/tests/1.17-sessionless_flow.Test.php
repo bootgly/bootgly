@@ -19,6 +19,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\MCP;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Client;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Segments;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
 
 
@@ -44,8 +45,8 @@ $build = static fn (bool $stateless): RPC\MCP => new RPC\MCP(
    ],
    stateless: $stateless
 );
-$On = new MCP($build(true), Cache: new Cache(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => 'mcp-spec-1.17:']));
-$Off = new MCP($build(false), Cache: new Cache(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => 'mcp-spec-1.17-off:']));
+$On = new MCP($build(true), Cache: new Cache(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.17:']));
+$Off = new MCP($build(false), Cache: new Cache(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.17-off:']));
 $meta = ['io.modelcontextprotocol/protocolVersion' => '2026-07-28', 'io.modelcontextprotocol/clientCapabilities' => new stdClass];
 $initialize = [
    'jsonrpc' => '2.0', 'id' => 1, 'method' => 'initialize',

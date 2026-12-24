@@ -38,9 +38,9 @@ class Cache
     *
     * A larger TTL saturates here, the largest every driver keeps as a deadline: APCu
     * truncates a TTL to 32 signed bits (`2^31` expires at once, `2^32 + 5` lives 5 s), the
-    * Shared driver's `now + TTL` overflows past `PHP_INT_MAX - now` to a float it stores as
-    * "no expiry", the File driver throws a `TypeError` there, and Redis refuses an `EX`
-    * whose milliseconds overflow its clock.
+    * `now + TTL` of the File and Shared drivers overflows past `PHP_INT_MAX - now` to a
+    * float, a `TypeError` there, and Redis refuses an `EX` whose milliseconds overflow its
+    * clock.
     */
    public const int HORIZON = 2_147_483_647;
 

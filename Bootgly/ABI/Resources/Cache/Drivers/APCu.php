@@ -51,8 +51,9 @@ use Bootgly\ABI\Resources\Cache\Driver;
  * driver's own writes carry no object graph, and reads are decoded under
  * `Config::$classes`. `apcu_fetch()` still reconstructs whatever the store
  * holds before that check runs, so a process able to write the store can fire a
- * planted `__wakeup`/`__destruct`. APCu memory is shared across the SAPI: the
- * boundary is who can execute in that pool.
+ * planted `__wakeup`/`__destruct`. ext-apcu has no read that answers bytes, so
+ * no driver can refuse it. APCu memory belongs to one SAPI: only code already
+ * running in that pool can write it, and that is the boundary.
  *
  * **Clock caveat.** APCu expires entries on its own (real) clock, so the
  * `clock` option does not move this driver's TTLs: `remain()` measures on real

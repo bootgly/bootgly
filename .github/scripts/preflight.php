@@ -20,7 +20,7 @@
 // ! Baseline: what the framework and its suite call (ext-* checked by name)
 $extensions = [
    'ctype', 'fileinfo', 'iconv', 'mbstring', 'openssl', 'pcntl', 'posix', 'readline',
-   'session', 'simplexml', 'sockets', 'sqlite3', 'sysvsem', 'sysvshm', 'tokenizer', 'zlib',
+   'session', 'shmop', 'simplexml', 'sockets', 'sqlite3', 'sysvsem', 'sysvshm', 'tokenizer', 'zlib',
 ];
 $failures = [];
 // ! Darwin has no procfs and no /etc/os-release: the same checks read `ps`

@@ -8,7 +8,7 @@ use Bootgly\ACI\Tests\Suite\Test;
 
 return new Test(
    description: 'Cache(Shared): CRC32 collisions preserve full-key isolation',
-   skip: extension_loaded('sysvshm') === false || extension_loaded('sysvsem') === false,
+   skip: extension_loaded('shmop') === false || extension_loaded('sysvsem') === false,
    test: function () {
       $Clock = new Clock(12_345);
       $Cache = new Cache([

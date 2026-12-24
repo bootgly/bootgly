@@ -58,6 +58,7 @@ return new Suite(
    suiteName: __NAMESPACE__,
    // * Data
    tests: [
-      '1.1-ipv4_mapped_peer_trust'
+      '1.1-ipv4_mapped_peer_trust',
+      '1.2-ipv4_clients_rate_limit'
    ]
 );

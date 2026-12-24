@@ -335,7 +335,7 @@ jobs:
           # ! The baseline .github/scripts/preflight.php asserts, all built in
           #   or installed by default. setup-php installs what the image
           #   lacks but does not fail on a miss: preflight fails the cell.
-          extensions: mbstring, pcntl, posix, sockets, readline, session, sqlite3, fileinfo, ctype, iconv, tokenizer, zlib, sysvsem, sysvshm, simplexml, openssl${{ runner.os == 'Linux' && ', apcu' || '' }}
+          extensions: mbstring, pcntl, posix, sockets, readline, session, sqlite3, fileinfo, ctype, iconv, tokenizer, zlib, shmop, sysvsem, sysvshm, simplexml, openssl${{ runner.os == 'Linux' && ', apcu' || '' }}
           # ! Xdebug is set per cell, not left to the image (setup-php's PHP
           #   loads it in coverage mode unless told `none`).
           coverage: ${{ matrix.coverage }}
@@ -639,7 +639,7 @@ jobs:
           #   (it would measure nothing). The directory is the checkout, so
           #   every source under Bootgly/ is instrumented.
           ini-values: disable_functions="", pcov.enabled=1, pcov.directory=${{ github.workspace }}
-          extensions: mbstring, pcntl, posix, sockets, readline, session, sqlite3, fileinfo, ctype, iconv, tokenizer, zlib, sysvsem, sysvshm, simplexml, openssl
+          extensions: mbstring, pcntl, posix, sockets, readline, session, sqlite3, fileinfo, ctype, iconv, tokenizer, zlib, shmop, sysvsem, sysvshm, simplexml, openssl
           coverage: pcov
       -
         name: Cache suite durations

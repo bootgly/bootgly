@@ -676,7 +676,7 @@ return new Suite(
       // authenticated master state or deliver a cross-project control signal.
       '102.06-project_state_namespace_collision',
       // # Official Docker Session runtime dependencies (audit 2026-08-20 L1)
-      // The default Shared handler requires sysvshm and sysvsem in the image.
+      // The default Shared handler requires shmop and sysvsem in the image.
       '102.05-docker_default_session_extensions',
       // # HTTP/2 SSE connection-timer ownership (audit 2026-08-20 M3)
       // A completed SSE stream must remove its dead supervisor ID from the

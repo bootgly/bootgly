@@ -8,8 +8,8 @@ use Bootgly\ACI\Tests\Suite\Test;
 
 
 return new Test(
-   description: 'Cache(Shared): contract over a System V segment (requires ext-sysvshm + ext-sysvsem)',
-   skip: extension_loaded('sysvshm') === false || extension_loaded('sysvsem') === false,
+   description: 'Cache(Shared): contract over a System V segment (requires ext-shmop + ext-sysvsem)',
+   skip: extension_loaded('shmop') === false || extension_loaded('sysvsem') === false,
    test: function () {
       $Clock = new Clock(3_000_000);
       $Cache = new Cache([

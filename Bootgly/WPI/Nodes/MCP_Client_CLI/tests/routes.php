@@ -29,6 +29,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\MCP;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authenticating;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authentication;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authentication\Bearer;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Segments;
 use Bootgly\WPI\Nodes\MCP_Client_CLI;
 
 
@@ -61,9 +62,9 @@ $Build = static fn (bool $stateless): RPC\MCP => new RPC\MCP(
    ],
    stateless: $stateless
 );
-$Off = new MCP($Build(false), Cache: new Cache(['driver' => 'shared', 'segment' => 0x4d43505a, 'size' => 1_048_576, 'prefix' => 'mcp-client-off:']));
-$On = new MCP($Build(true), Cache: new Cache(['driver' => 'shared', 'segment' => 0x4d43505a, 'size' => 1_048_576, 'prefix' => 'mcp-client-on:']));
-$Auth = new MCP($Build(false), Cache: new Cache(['driver' => 'shared', 'segment' => 0x4d43505a, 'size' => 1_048_576, 'prefix' => 'mcp-client-auth:']));
+$Off = new MCP($Build(false), Cache: new Cache(['driver' => 'shared', 'segment' => Segments::derive(Segments::CLIENT), 'size' => 1_048_576, 'prefix' => 'mcp-client-off:']));
+$On = new MCP($Build(true), Cache: new Cache(['driver' => 'shared', 'segment' => Segments::derive(Segments::CLIENT), 'size' => 1_048_576, 'prefix' => 'mcp-client-on:']));
+$Auth = new MCP($Build(false), Cache: new Cache(['driver' => 'shared', 'segment' => Segments::derive(Segments::CLIENT), 'size' => 1_048_576, 'prefix' => 'mcp-client-auth:']));
 $Authentication = new Authentication(new Authenticating(new Bearer(
    Resolver: static fn (string $token, Request $Request): mixed => $token === 'tok-good' ? 'alice' : null,
    metadata: 'https://rs.example/.well-known/oauth-protected-resource'

@@ -19,6 +19,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\MCP;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Client;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Segments;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
 
 
@@ -34,7 +35,7 @@ $Server = new RPC\MCP(
    Lister: static fn (mixed $context): array => [],
    Caller: static fn (string $name, array $arguments, mixed $context): array => ['content' => [], 'isError' => false]
 );
-$Transport = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => 0x4d435331, 'prefix' => 'mcp-spec-1.31:']));
+$Transport = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.31:']));
 $Probe = new class {
    /** @var array<string,int> */
    public array $answers = [];

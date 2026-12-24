@@ -20,6 +20,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\MCP;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Client;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Segments;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
 
 
@@ -50,7 +51,7 @@ $initialize = [
    'jsonrpc' => '2.0', 'id' => 1, 'method' => 'initialize',
    'params' => ['protocolVersion' => '2025-06-18', 'capabilities' => new stdClass, 'clientInfo' => ['name' => 'spec', 'version' => '1']]
 ];
-$segment = 0x4d435054;
+$segment = Segments::derive(Segments::CAPACITY);
 $Transport = new MCP(
    $Server,
    Cache: new Cache(['driver' => 'shared', 'segment' => $segment, 'size' => 32768, 'prefix' => 'mcp-spec-1.11:']),

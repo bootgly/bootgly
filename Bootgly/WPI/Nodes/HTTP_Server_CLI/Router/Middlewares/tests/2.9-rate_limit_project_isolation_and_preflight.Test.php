@@ -11,6 +11,7 @@
 use Bootgly\ABI\Context;
 use Bootgly\ABI\Resources\Cache;
 use Bootgly\ABI\Resources\Cache\Drivers\Shared;
+use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Doubles\Fake\Clock;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit;
@@ -24,7 +25,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit\Algorithms;
  */
 return new Test(
    description: 'RateLimit isolates per-project quotas/segments and fails fast on SysV attach errors',
-   skip: extension_loaded('sysvshm') === false || extension_loaded('sysvsem') === false,
+   skip: extension_loaded('shmop') === false || extension_loaded('sysvsem') === false,
 
    test: function () {
       $CreateMocks = require __DIR__ . '/0.mock.php';
@@ -41,8 +42,8 @@ return new Test(
          => (fn (): int => $this->derive())->call($Driver);
       $IsAttached = static fn (Shared $Driver): bool
          => (fn (): bool => isset($this->Segment))->call($Driver);
-      $HasProbeVar = static fn (Shared $Driver): bool
-         => (fn (): bool => isset($this->Segment) && shm_has_var($this->Segment, self::PROBE_BAND))->call($Driver);
+      $CountFree = static fn (Shared $Driver): int
+         => (fn (): int => $this->Segment->free)->call($Driver);
       $Send = static function (RateLimit $RateLimit, string $peer) use ($CreateMocks, $Passthrough): int {
          [$Request, $Response] = $CreateMocks(requestProps: ['peer' => $peer]);
          $Result = $RateLimit->process($Request, $Response, $Passthrough);
@@ -164,7 +165,7 @@ return new Test(
             while ($badKey === $keyA || $badKey === $keyB) {
                $badKey = random_int(0x20000000, 0x6fffffff);
             }
-            $BadSHM = shm_attach($badKey, 262_144, 0666);
+            $BadSHM = shmop_open($badKey, 'c', 0666, 262_144);
             $BadSEM = sem_get($badKey, 1, 0600, true);
             $probeError = '';
             try {
@@ -186,7 +187,7 @@ return new Test(
             }
             finally {
                if ($BadSHM !== false) {
-                  shm_remove($BadSHM);
+                  shmop_delete($BadSHM);
                }
                if ($BadSEM !== false) {
                   sem_remove($BadSEM);
@@ -206,7 +207,7 @@ return new Test(
                $PreviewDriver = $PreviewCache->Driver;
                $derivedFailKey = $PreviewDriver instanceof Shared ? $DeriveKey($PreviewDriver) : 0;
 
-               $CollidingSHM = $derivedFailKey > 0 ? shm_attach($derivedFailKey, 262_144, 0666) : false;
+               $CollidingSHM = $derivedFailKey > 0 ? shmop_open($derivedFailKey, 'c', 0666, 262_144) : false;
                $CollidingSEM = $derivedFailKey > 0 ? sem_get($derivedFailKey, 1, 0600, true) : false;
                $constructError = '';
                try {
@@ -217,7 +218,7 @@ return new Test(
                }
                finally {
                   if ($CollidingSHM !== false) {
-                     shm_remove($CollidingSHM);
+                     shmop_delete($CollidingSHM);
                   }
                   if ($CollidingSEM !== false) {
                      sem_remove($CollidingSEM);
@@ -232,29 +233,61 @@ return new Test(
             }
          }
 
-         // # 4. Missing-extension fail-fast (PHP_INI_SCAN_DIR= with -n disables ext-sysvshm/sysvsem)
+         // # 4. Missing-extension fail-fast, as any user and as root (which defers the
+         //   attach, not this). `-n` loads none, and each leg adds back what it names:
+         //   a host that comes from 1.5 has the SysV ones and lacks ext-shmop alone
          if (function_exists('shell_exec')) {
-            $noExtScript = 'spl_autoload_register(static function (string $c) use ($argv): void {'
-               . ' $f = $argv[1] . str_replace("\\\\", "/", $c) . ".php";'
-               . ' if (is_file($f)) { require $f; }'
-               . '});'
-               . '$loaded = extension_loaded("sysvshm") || extension_loaded("sysvsem");'
-               . '$err = "";'
-               . 'try { new Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit(limit: 5, window: 60, scope: "no-ext"); }'
-               . 'catch (RuntimeException $E) { $err = $E->getMessage(); }'
-               . 'echo json_encode(["loaded" => $loaded, "error" => $err]);';
-            $noExtOut = trim((string) shell_exec(
-               'PHP_INI_SCAN_DIR= ' . escapeshellarg(PHP_BINARY) . ' -n -r ' . escapeshellarg($noExtScript)
-               . ' ' . escapeshellarg(BOOTGLY_ROOT_DIR)
-               . ' 2>&1'
-            ));
-            $noExt = json_decode($noExtOut, true);
-            if (is_array($noExt) && ($noExt['loaded'] ?? true) === false) {
-               yield assert(
-                  assertion: str_contains((string) ($noExt['error'] ?? ''), 'ext-sysvshm')
-                     && str_contains((string) ($noExt['error'] ?? ''), 'ext-sysvsem'),
-                  description: "RateLimit fails fast at construction when ext-sysvshm/ext-sysvsem are absent ({$noExtOut})"
-               );
+            $noExtScript = <<<'PHP'
+            spl_autoload_register(static function (string $class) use ($argv): void {
+               $file = $argv[1] . str_replace('\\', '/', $class) . '.php';
+               if (is_file($file)) {
+                  require $file;
+               }
+            });
+            $error = '';
+            try {
+               new Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit(limit: 5, window: 60, scope: 'no-ext');
+            }
+            catch (RuntimeException $Exception) {
+               $error = $Exception->getMessage();
+            }
+            echo "\n", json_encode([
+               'shmop' => extension_loaded('shmop'),
+               'sysvsem' => extension_loaded('sysvsem'),
+               'error' => $error,
+            ]);
+            PHP;
+            $users = ['any user' => ''];
+            if (trim((string) shell_exec('unshare --user --map-root-user true >/dev/null 2>&1 && echo yes')) === 'yes') {
+               $users['root'] = 'unshare --user --map-root-user ';
+            }
+            $legs = ['both' => [], 'ext-shmop' => ['sysvsem', 'sysvshm'], 'ext-sysvsem' => ['shmop', 'sysvshm']];
+            foreach ($users as $user => $prefix) {
+               foreach ($legs as $missing => $extensions) {
+                  $load = '-d extension=posix';
+                  foreach ($extensions as $extension) {
+                     $load .= " -d extension={$extension}";
+                  }
+                  $noExtOut = trim((string) shell_exec(
+                     "PHP_INI_SCAN_DIR= {$prefix}" . escapeshellarg(PHP_BINARY) . " -n {$load} -d display_startup_errors=0 -r "
+                     . escapeshellarg($noExtScript) . ' ' . escapeshellarg(BOOTGLY_ROOT_DIR) . ' 2>&1'
+                  ));
+                  // ! No answer is a failure: a fatal error prints none
+                  $lines = explode("\n", $noExtOut);
+                  $noExt = json_decode((string) end($lines), true);
+                  // ? Compiled into this PHP: nothing can take them away
+                  if (is_array($noExt) && $noExt['shmop'] === true && $noExt['sysvsem'] === true) {
+                     yield (new Assertion(description: "Without {$missing}: built into this PHP"))->skip();
+                     continue;
+                  }
+
+                  yield assert(
+                     assertion: is_array($noExt)
+                        && str_contains((string) $noExt['error'], 'ext-shmop')
+                        && str_contains((string) $noExt['error'], 'ext-sysvsem'),
+                     description: "RateLimit fails fast at construction without {$missing}, as {$user} ({$noExtOut})"
+                  );
+               }
             }
          }
 
@@ -306,7 +339,7 @@ return new Test(
                while ($badVerifyKey === $verifyKey || $badVerifyKey === $keyA || $badVerifyKey === $keyB) {
                   $badVerifyKey = random_int(0x20000000, 0x6fffffff);
                }
-               $BadDeferredSHM = shm_attach($badVerifyKey, 262_144, 0666);
+               $BadDeferredSHM = shmop_open($badVerifyKey, 'c', 0666, 262_144);
                $BadDeferredSEM = sem_get($badVerifyKey, 1, 0600, true);
                $BadDeferredLimit = new RateLimit(
                   limit: 5,
@@ -345,7 +378,7 @@ return new Test(
                $DeferredDriver->destroy();
             }
             if ($BadDeferredSHM !== false) {
-               shm_remove($BadDeferredSHM);
+               shmop_delete($BadDeferredSHM);
             }
             if ($BadDeferredSEM !== false) {
                sem_remove($BadDeferredSEM);
@@ -395,7 +428,7 @@ return new Test(
                Context::bind("Uid0Bad~{$suffix}");
                $Preview = (new Cache(["driver" => "shared"]))->Driver;
                $badKey = $Preview instanceof Shared ? $DeriveKey($Preview) : 0;
-               $BadSHM = $badKey > 0 ? shm_attach($badKey, 262_144, 0666) : false;
+               $BadSHM = $badKey > 0 ? shmop_open($badKey, 'c', 0666, 262_144) : false;
                $BadSEM = $badKey > 0 ? sem_get($badKey, 1, 0600, true) : false;
 
                $BadLimit = new RateLimit(limit: 5, window: 60, scope: "uid0-defer");
@@ -430,7 +463,7 @@ return new Test(
                   $DriverOk->destroy();
                }
                if ($BadSHM !== false) {
-                  shm_remove($BadSHM);
+                  shmop_delete($BadSHM);
                }
                if ($BadSEM !== false) {
                   sem_remove($BadSEM);
@@ -505,7 +538,7 @@ return new Test(
                $fullCode = $Exception->getCode();
                $fullMessage = $Exception->getMessage();
             }
-            $probeAbsentBeforeExpiry = $CapDriver instanceof Shared && $HasProbeVar($CapDriver) === false;
+            $fullBeforeExpiry = $CapDriver instanceof Shared && $CountFree($CapDriver) === 0;
 
             // @ Same-second repeat probe must throttle reclaim even when an entry is already expired at t=20_000
             $PastCache = new Cache([
@@ -527,10 +560,10 @@ return new Test(
                $repeatCode = $Exception->getCode();
                $repeatMessage = $Exception->getMessage();
             }
-            $probeAbsentAfterRepeat = $CapDriver instanceof Shared && $HasProbeVar($CapDriver) === false;
+            $fullAfterRepeat = $CapDriver instanceof Shared && $CountFree($CapDriver) === 0;
 
             // @ Advance fake clock by 1s (20_001, before remaining entries expire at 20_010)
-            //   and verify probe() now reclaims the expired entry and cleans PROBE_BAND
+            //   and verify probe() now reclaims the expired entry
             $CapClock->advance(1);
             $recovered = true;
             $recoverError = '';
@@ -542,22 +575,22 @@ return new Test(
                $recoverError = $Exception->getMessage();
             }
             $sentinelAfterRecovery = $CapCache->fetch('rl-sentinel');
-            $probeAbsentAfterRecovery = $CapDriver instanceof Shared && $HasProbeVar($CapDriver) === false;
+            $roomAfterRecovery = $CapDriver instanceof Shared && $CountFree($CapDriver) > 0;
 
             yield assert(
                assertion: $sentinelStored === true
                   && $fullCode === 1
                   && str_contains($fullMessage, 'Shared-memory capacity exhausted')
-                  && $probeAbsentBeforeExpiry === true
+                  && $fullBeforeExpiry === true
                   && $expiredRenewed === true
                   && $expiredVisible === null
                   && $repeatCode === 1
                   && str_contains($repeatMessage, 'Shared-memory capacity exhausted')
-                  && $probeAbsentAfterRepeat === true
+                  && $fullAfterRepeat === true
                   && $recovered === true
                   && $sentinelAfterRecovery === 'alive'
-                  && $probeAbsentAfterRecovery === true,
-               description: "RateLimit::probe() surfaces CAPACITY_ERROR before expiry, throttles same-second repeat reclaim even with an expired entry, recovers on the next second, keeps permanent sentinel intact, and removes PROBE_BAND ({$fullCode}: {$fullMessage}; repeat={$repeatCode}: {$repeatMessage}; renewed=" . ($expiredRenewed ? '1' : '0') . "; recover={$recoverError})"
+                  && $roomAfterRecovery === true,
+               description: "RateLimit::probe() surfaces CAPACITY_ERROR before expiry, throttles same-second repeat reclaim even with an expired entry, recovers on the next second, keeps permanent sentinel intact, and takes no block for itself ({$fullCode}: {$fullMessage}; repeat={$repeatCode}: {$repeatMessage}; renewed=" . ($expiredRenewed ? '1' : '0') . "; recover={$recoverError})"
             );
          }
          finally {

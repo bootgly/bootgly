@@ -27,7 +27,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
 return new Test(
    description: 'Shared Cache sessions must reject stale auth writes and touches',
    Separator: new Separator(line: true),
-   skip: extension_loaded('sysvshm') === false
+   skip: extension_loaded('shmop') === false
       || extension_loaded('sysvsem') === false,
 
    request: static function (): string {
@@ -85,8 +85,8 @@ return new Test(
 
          try {
             // ! `shared` is requested explicitly: the production default is
-            // `file` on purpose (Session/Handlers/Cache.php — ext-sysvshm
-            // deserializes a record before any allow-list can refuse it), and
+            // `file` on purpose (Session/Handlers/Cache.php — the segment has a
+            // fixed size, and a full one refuses new sessions), and
             // this regression pins the Shared backend. The explicit segment
             // and secret keep it isolated from the worker's normal sessions.
             $Handler = new Cache([

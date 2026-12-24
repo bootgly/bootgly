@@ -299,5 +299,8 @@ return new Suites(
       // # 1.5.0: ABI/Context — process-scoped project isolation seam
       //   (appended last to keep every suite index above stable)
       'Bootgly/ABI/Context/',
+      // # 1.6.0: ABI/Data/Serialized — the enums a payload names, read before it is decoded
+      //   (appended last to keep every suite index above stable)
+      'Bootgly/ABI/Data/Serialized/',
    ]
 );

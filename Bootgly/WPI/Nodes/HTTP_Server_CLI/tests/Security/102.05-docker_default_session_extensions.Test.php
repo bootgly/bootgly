@@ -80,7 +80,7 @@ return new Test(
             . "Host: localhost\r\nConnection: close\r\n\r\n";
       }
 
-      $Probe->sharedMemoryExtension = extension_loaded('sysvshm');
+      $Probe->sharedMemoryExtension = extension_loaded('shmop');
       $Probe->semaphoreExtension = extension_loaded('sysvsem');
 
       $Read = static function ($Socket, float $timeout = 2.0): string {
@@ -277,7 +277,7 @@ return new Test(
             'harness' => $harness,
          ]));
 
-         return 'CONFIRMED L1: the audited official Docker runtime lacks sysvshm/sysvsem required by the '
+         return 'CONFIRMED L1: the audited official Docker runtime lacks shmop/sysvsem required by the '
             . 'default Shared Session handler; the Session route failed while same-worker '
             . 'health and harness controls succeeded. Evidence: ' . json_encode($Probe);
       }

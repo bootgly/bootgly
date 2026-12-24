@@ -904,7 +904,7 @@ return new Test(
             $canMapAuto = trim((string) shell_exec('unshare --user --map-root-user --map-auto --ipc true >/dev/null 2>&1 && echo yes')) === 'yes';
             if (
                $canMapAuto
-               && extension_loaded('sysvshm')
+               && extension_loaded('shmop')
                && extension_loaded('sysvsem')
                && is_file('/proc/sysvipc/shm')
                && is_file('/proc/sysvipc/sem')
@@ -1014,6 +1014,7 @@ return new Test(
                $bootFailCode = "define('BOOTGLY_TEST_TAP_FILE', " . var_export($bootFailLog, true) . ");\n" . <<<'PHP'
                use Bootgly\ABI\Context;
                use Bootgly\ABI\Resources\Cache\Drivers\Shared;
+               use Bootgly\ABI\Resources\Cache\Drivers\Shared\Segment;
                use Bootgly\ACI\Logs\Data\Display;
                use Bootgly\ACI\Logs\Data\Record;
                use Bootgly\ACI\Logs\Handler;
@@ -1077,10 +1078,11 @@ return new Test(
                Context::bind('BootFail');
                // Pre-create a colliding 0666 SysV segment for the exact key the demoted child derives
                $sharedFile = (string) (new ReflectionClass(Shared::class))->getFileName();
+               $format = Segment::FORMAT;
                $scope = Context::identify();
-               $key = crc32("bootgly.shared\0{$scope}\0{$runtimeUID}\0{$sharedFile}") & 0x7fffffff;
+               $key = crc32("bootgly.shared\0{$scope}\0{$runtimeUID}\0{$sharedFile}\0{$format}") & 0x7fffffff;
                $key = $key > 0 ? $key : 1;
-               shm_attach($key, 262_144, 0666);
+               shmop_open($key, 'c', 0666, 262_144);
                sem_get($key, 1, 0666, true);
 
                $Server = new HTTP_Server_CLI(Modes::Daemon);
@@ -1119,6 +1121,7 @@ return new Test(
                $daemonFailCode = "define('BOOTGLY_TEST_READY_FILE', " . var_export($daemonReadyFile, true) . ");\n" . <<<'PHP'
                use Bootgly\ABI\Context;
                use Bootgly\ABI\Resources\Cache\Drivers\Shared;
+               use Bootgly\ABI\Resources\Cache\Drivers\Shared\Segment;
                use Bootgly\ACI\Logs\Data\Display;
                use Bootgly\API\Endpoints\Server\Modes;
                use Bootgly\WPI\Interfaces\TCP_Server_CLI;
@@ -1153,10 +1156,11 @@ return new Test(
 
                Context::bind('DaemonClosedStderr');
                $sharedFile = (string) (new ReflectionClass(Shared::class))->getFileName();
+               $format = Segment::FORMAT;
                $scope = Context::identify();
-               $key = crc32("bootgly.shared\0{$scope}\0{$runtimeUID}\0{$sharedFile}") & 0x7fffffff;
+               $key = crc32("bootgly.shared\0{$scope}\0{$runtimeUID}\0{$sharedFile}\0{$format}") & 0x7fffffff;
                $key = $key > 0 ? $key : 1;
-               shm_attach($key, 262_144, 0666);
+               shmop_open($key, 'c', 0666, 262_144);
                sem_get($key, 1, 0666, true);
 
                $Server = new HTTP_Server_CLI(Modes::Daemon);

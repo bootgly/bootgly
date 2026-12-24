@@ -2,14 +2,14 @@
 
 
 use Bootgly\ABI\Resources\Cache;
+use Bootgly\ABI\Resources\Cache\Drivers\Shared\Segment;
 use Bootgly\ACI\Tests\Suite\Test;
 
 
 /**
  * Stand-in for the in-tree gadget chain. The static counter is the assertion
- * that matters: `shm_get_var()` and `apcu_fetch()` reconstruct whatever the
- * store holds before any driver code runs, so a record REJECTED after the fact
- * is not a defence — the question is whether the class was built at all.
+ * that matters: a record REJECTED after it was built is not a defence — the
+ * question is whether the class was built at all.
  */
 class CacheGadget_7_4
 {
@@ -29,7 +29,7 @@ class CacheGadget_7_4
 }
 
 
-$shared = extension_loaded('sysvshm') && extension_loaded('sysvsem');
+$shared = extension_loaded('shmop') && extension_loaded('sysvsem');
 $apcu = function_exists('apcu_enabled') && apcu_enabled();
 
 return new Test(
@@ -101,37 +101,55 @@ return new Test(
             description: 'Shared still round-trips declared objects, counters and scalars'
          );
 
-         // @ The shape the driver genuinely CANNOT defend against: a raw
-         //   live-value plant into an already-marked segment. shm_get_var()
-         //   rebuilds it before any code here runs, so the canary DOES die —
-         //   what the allow-list still buys is that the object never reaches
-         //   the caller. Pinning the real limit here keeps a future reader from
-         //   believing the stronger claim.
+         // @ The attacker writes the segment itself: a well-formed record of the
+         //   format, by a handle of its own. A harmless value planted the same
+         //   way has to read back first — else a refusal below would only prove
+         //   that the plant was malformed.
+         $Raw = new Segment(shmop_open($segment, 'w', 0, 0));
+         $prefix = $Shared->Config->prefix;
+         $plant = static function (string $key, string $bytes) use ($Raw, $prefix): bool {
+            return $Raw->open()
+               && $Raw->write("{$prefix}{$key}", strlen($prefix), '', $bytes, 0, $Raw->find("{$prefix}{$key}"));
+         };
+
+         $planted = $plant('raw', serialize(['harmless' => 'planted']));
+         yield assert(
+            assertion: $planted && $Shared->fetch('raw') === ['harmless' => 'planted'],
+            description: 'Control: a harmless record planted through shmop_write() reads back'
+         );
+
          $victim = sys_get_temp_dir() . '/bootgly-ext-raw-' . uniqid('', true) . '.probe';
          file_put_contents($victim, 'SECRET');
          $Planted = new CacheGadget_7_4;
          $Planted->target = $victim;
-         $Segment = shm_attach($segment, 2 * 1024 * 1024, 0600);
-         shm_put_var($Segment, crc32("{$Shared->Config->prefix}raw"), [
-            'k' => "{$Shared->Config->prefix}raw",
-            'e' => 0,
-            'v' => $Planted,
-         ]);
+         $bytes = serialize($Planted);
+         $nested = serialize(['deep' => ['er' => $Planted]]);
          $Planted->target = '';
          unset($Planted);
          CacheGadget_7_4::$fired = 0;
 
-         $handed = $Shared->fetch('raw');
+         foreach (['bare' => $bytes, 'nested' => $nested] as $shape => $payload) {
+            $planted = $plant('raw', $payload);
+            $answers = [
+               $Shared->fetch('raw'),
+               $Shared->check('raw'),
+               $Shared->remain('raw'),
+               $Shared->swap('raw', 'x', 'y'),
+               $Shared->evict('raw', 'x'),
+            ];
+            gc_collect_cycles();
 
-         yield assert(
-            assertion: $handed === null,
-            description: 'A raw live-value plant is never handed to the caller, '
-               . 'though shm_get_var() has already built it: constructed='
-               . CacheGadget_7_4::$fired
-         );
+            yield assert(
+               assertion: $planted
+                  && $answers === [null, false, -2, false, false]
+                  && CacheGadget_7_4::$fired === 0
+                  && file_get_contents($victim) === 'SECRET',
+               description: "A planted gadget ({$shape}) is a miss, was never built, and the victim file is intact: "
+                  . json_encode([$planted, $answers, CacheGadget_7_4::$fired])
+            );
+         }
 
          @unlink($victim);
-         shm_detach($Segment);
 
          $Shared->clear();
          $Open->clear();

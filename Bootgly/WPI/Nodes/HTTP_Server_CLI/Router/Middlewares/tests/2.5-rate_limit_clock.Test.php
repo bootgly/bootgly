@@ -2,7 +2,9 @@
 
 
 use Bootgly\ABI\Clock as SystemClock;
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Resources\Cache;
+use Bootgly\ABI\Resources\Cache\Drivers\Shared;
 use Bootgly\ACI\Tests\Doubles\Fake\Clock;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
@@ -26,34 +28,47 @@ return new Test(
             : throw new RuntimeException('RateLimit holds no Cache.');
       };
 
-      // # What each `clock` argument becomes
-      $Fake = new Clock(100);
-      $RateLimit = new RateLimit(clock: $Fake, scope: 'clock-instance');
-      yield assert(
-         assertion: $RateLimit->Clock === $Fake && $RateLimit->clock === null,
-         description: 'a Clock instance is the RateLimit Clock'
-      );
-      yield assert(
-         assertion: $read($RateLimit)->Config->Clock === $Fake,
-         description: 'the default counter Cache reads the same Clock'
-      );
+      // ! A project of its own: the default store is a shared segment, removed here
+      $suffix = bin2hex(random_bytes(8));
+      Context::bind("Clock~RateLimit_{$suffix}");
 
-      $Closure = static fn (): float => $Fake->now;
-      $RateLimit = new RateLimit(clock: $Closure, scope: 'clock-closure');
-      yield assert(
-         assertion: ($RateLimit->Clock instanceof SystemClock && $RateLimit->Clock::class !== SystemClock::class)
-            && $RateLimit->clock === $Closure
-            && $read($RateLimit)->Config->Clock === $RateLimit->Clock,
-         description: 'a closure (deprecated) is wrapped into one adapted Clock, shared with the default Cache'
-      );
+      try {
+         // # What each `clock` argument becomes
+         $Fake = new Clock(100);
+         $RateLimit = new RateLimit(clock: $Fake, scope: 'clock-instance');
+         yield assert(
+            assertion: $RateLimit->Clock === $Fake && $RateLimit->clock === null,
+            description: 'a Clock instance is the RateLimit Clock'
+         );
+         yield assert(
+            assertion: $read($RateLimit)->Config->Clock === $Fake,
+            description: 'the default counter Cache reads the same Clock'
+         );
 
-      $RateLimit = new RateLimit(scope: 'clock-system');
-      yield assert(
-         assertion: $RateLimit->Clock::class === SystemClock::class
-            && $RateLimit->clock === null
-            && $read($RateLimit)->Config->Clock === $RateLimit->Clock,
-         description: 'no clock reads the system Clock'
-      );
+         $Closure = static fn (): float => $Fake->now;
+         $RateLimit = new RateLimit(clock: $Closure, scope: 'clock-closure');
+         yield assert(
+            assertion: ($RateLimit->Clock instanceof SystemClock && $RateLimit->Clock::class !== SystemClock::class)
+               && $RateLimit->clock === $Closure
+               && $read($RateLimit)->Config->Clock === $RateLimit->Clock,
+            description: 'a closure (deprecated) is wrapped into one adapted Clock, shared with the default Cache'
+         );
+
+         $RateLimit = new RateLimit(scope: 'clock-system');
+         yield assert(
+            assertion: $RateLimit->Clock::class === SystemClock::class
+               && $RateLimit->clock === null
+               && $read($RateLimit)->Config->Clock === $RateLimit->Clock,
+            description: 'no clock reads the system Clock'
+         );
+      }
+      finally {
+         Context::reset();
+         $Driver = isset($RateLimit) ? $read($RateLimit)->Driver : null;
+         if ($Driver instanceof Shared) {
+            $Driver->destroy();
+         }
+      }
 
       // # One scenario, driven by a Clock and by a closure
       // ! Removes a reserved temporary tree (the counter files under it)
