@@ -253,7 +253,7 @@ class Decompression implements Middleware
          return $next($Request, $Response);
       }
 
-      // ? HTTP/1.1 multipart/form-data streams straight to Decoder_Downloading before
+      // ? multipart/form-data streams straight to Decoder_Downloading before
       //   middlewares run — fail closed rather than forwarding undecoded bytes
       if ($Body->streaming) {
          return $this->refuse($Response, 415);

@@ -18,12 +18,16 @@ use function defined;
 use function fclose;
 use function fopen;
 use function ftruncate;
+use function glob;
+use function is_array;
 use function is_file;
 use function json_encode;
 use function min;
+use function sha1_file;
 use function sprintf;
 use function str_repeat;
 use function str_starts_with;
+use function strlen;
 use function strtok;
 use function substr;
 use function unlink;
@@ -33,6 +37,7 @@ use InvalidArgumentException;
 use RuntimeException;
 
 use const Bootgly\WPI;
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Events\Emission;
 use Bootgly\ABI\Events\Emitter;
 use Bootgly\ACI\Logs\Data\Display;
@@ -56,6 +61,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authenticating;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authentication;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authentication\Bearer;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\BodyParser;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Decompression;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Deferred\Routes;
 
@@ -322,6 +328,32 @@ return new Suite(
                }
 
                return $Response->send('restored');
+            }
+
+            // @ Forms with files (8.11): what the handler got, and how many
+            //   upload files this worker holds on disk
+            if ($Request->URI === '/form') {
+               $file = $Request->files['file'] ?? null;
+
+               return $Response->send((string) json_encode([
+                  'fields' => $Request->fields,
+                  'file' => is_array($file) ? [$file['name'], $file['size'], sha1_file($file['tmp_name'])] : null,
+                  'input' => strlen($Request->input),
+                  'length' => $Request->Body->length,
+               ]));
+            }
+            if ($Request->URI === '/form/limited') {
+               return (new BodyParser(maxSize: 10_000))->process(
+                  $Request, $Response, static fn (): Response => $Response->send('handled')
+               );
+            }
+            if ($Request->URI === '/form/temporaries') {
+               $held = 0;
+               foreach (glob(Context::upload() . '*') ?: [] as $path) {
+                  $held += is_file($path) ? 1 : 0;
+               }
+
+               return $Response->send((string) $held);
             }
 
             if ($Request->URI === '/h2-s4-large') {
@@ -714,5 +746,7 @@ return new Suite(
       '8.9-deferred_sleep_multiplex',
       // # 1.5.0 (OL-POLL-1): HTTP/2 DATA upload bursts > 64 KiB under edge-triggered Poll
       '8.10-edge_upload_burst',
+      // # 1.5.7: a form with files over HTTP/2 is parsed as over HTTP/1.1
+      '8.11-multipart_form',
    ]
 );

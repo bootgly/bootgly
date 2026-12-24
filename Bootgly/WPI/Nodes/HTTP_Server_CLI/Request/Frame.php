@@ -889,30 +889,12 @@ final class Frame
             && stripos($contentType, 'multipart/form-data') === 0;
 
          if ($isMultipart) {
-            if ( preg_match('/boundary="?(\S+)"?/', $contentType, $bMatch) ) {
-               $b = $bMatch[1];
-               $bl = strlen($b);
-               // Strip a trailing `"` left by the greedy `\S+` capture
-               // when the value was quoted (`boundary="foo"`).
-               if ($b[$bl - 1] === '"') {
-                  $b = substr($b, 0, -1);
-                  $bl--;
-               }
-               // RFC 7578 §4.1 / RFC 2046 §5.1.1: bchars + length 1..70.
-               static $boundaryChars =
-                  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-                  . "0123456789'()+_,-./:=?";
-               if ($bl < 1 || $bl > 70 || strspn($b, $boundaryChars) !== $bl) {
-                  $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
-                  return null;
-               }
-               $multipartBoundary = "--$b";
-            }
-            else {
-               // multipart/form-data without a boundary is malformed.
+            $boundary = self::delimit($contentType);
+            if ($boundary === '') {
                $Package->reject("HTTP/1.1 400 Bad Request\r\n\r\n");
                return null;
             }
+            $multipartBoundary = $boundary;
          }
 
          $maxSize = $isMultipart
@@ -956,5 +938,38 @@ final class Frame
       }
 
       return $Frame;
+   }
+
+   /**
+    * The dash-boundary of a `multipart/form-data` media type, for HTTP/1.1 and HTTP/2 alike.
+    *
+    * @param string $type The whole `Content-Type` value.
+    *
+    * @return string `''` when the boundary is missing or malformed: the request is a `400`.
+    */
+   public static function delimit (string $type): string
+   {
+      if (preg_match('/boundary="?(\S+)"?/', $type, $matches) !== 1) {
+         return '';
+      }
+
+      $boundary = $matches[1];
+      $length = strlen($boundary);
+      // ! Strip a trailing `"` left by the greedy `\S+` capture when the value
+      //   was quoted (`boundary="foo"`).
+      if ($boundary[$length - 1] === '"') {
+         $boundary = substr($boundary, 0, -1);
+         $length--;
+      }
+      // ? RFC 7578 §4.1 / RFC 2046 §5.1.1: bchars + length 1..70.
+      static $characters =
+         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+         . "0123456789'()+_,-./:=?";
+      if ($length < 1 || $length > 70 || strspn($boundary, $characters) !== $length) {
+         return '';
+      }
+
+      // :
+      return "--{$boundary}";
    }
 }

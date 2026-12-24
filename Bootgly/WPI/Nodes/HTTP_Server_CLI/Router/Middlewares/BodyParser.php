@@ -11,6 +11,7 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares;
 
 
+use function max;
 use function strlen;
 use Closure;
 
@@ -60,9 +61,10 @@ class BodyParser implements Middleware
          return $Response(code: 413, body: 'Payload Too Large'); // @phpstan-ignore-line
       }
 
-      // ? Validate actual body size
+      // ? Validate actual body size. A multipart body never lands in `input`:
+      //   it is measured by the octets received, declared or not
       $body = $Request->input; // @phpstan-ignore-line
-      if (strlen($body) > $this->maxSize) {
+      if (max(strlen($body), (int) ($Request->Body->length ?? 0)) > $this->maxSize) { // @phpstan-ignore-line
          return $Response(code: 413, body: 'Payload Too Large'); // @phpstan-ignore-line
       }
 
