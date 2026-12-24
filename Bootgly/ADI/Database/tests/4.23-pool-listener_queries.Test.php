@@ -26,6 +26,7 @@ use function fread;
 use function fwrite;
 use function gc_collect_cycles;
 use function in_array;
+use function is_resource;
 use function json_encode;
 use function microtime;
 use function pack;
@@ -185,6 +186,17 @@ return new Test(
          ?? $Operation->Result->rows[0]['v']
          ?? $Operation->response
          ?? null;
+      // @ The server's end of what an operation dialled: a dial another case gave up may arrive late
+      $Accept = static function (Operation $Operation) use ($Listener) {
+         $socket = $Operation->Connection?->socket;
+         $name = is_resource($socket) ? stream_socket_get_name($socket, false) : false;
+         do {
+            $peer = stream_socket_accept($Listener, 5.0);
+         }
+         while ($peer !== false && stream_socket_get_name($peer, true) !== $name);
+
+         return $peer;
+      };
       // @ Whatever the client sent and nobody answered
       $Drain = static function ($peer): string {
          $bytes = '';
@@ -762,10 +774,10 @@ return new Test(
       $New = null;
       $wire = '';
       $audit = null;
-      $Handler = static function () use ($Database, $Listener, $Finish, $Read, &$New, &$audit): void {
+      $Handler = static function () use ($Database, $Accept, $Finish, $Read, &$New, &$audit): void {
          $Audit = $Database->query("SELECT 'audit' AS v");
          $Database->advance($Audit);
-         $New = stream_socket_accept($Listener, 5.0);
+         $New = $Accept($Audit);
          if ($New === false) {
             throw new RuntimeException('The listener\'s query opened no session.');
          }
@@ -1039,7 +1051,7 @@ return new Test(
          try {
             $First = $Database->query("SELECT 'first' AS v");
             $Database->advance($First);
-            $peer = stream_socket_accept($Listener, 5.0);
+            $peer = $Accept($First);
             if ($peer === false) {
                throw new RuntimeException('The pool opened no session.');
             }
@@ -1145,7 +1157,7 @@ return new Test(
             try {
                $First = $Database->query("SELECT 'first' AS v");
                $Database->advance($First);
-               $peer = stream_socket_accept($Listener, 5.0);
+               $peer = $Accept($First);
                if ($peer === false) {
                   throw new RuntimeException('The pool opened no session.');
                }
@@ -1213,7 +1225,7 @@ return new Test(
             $First = $Database->query("SELECT 'first' AS v");
             $Database->advance($First);
             if ($stage === 'authenticated') {
-               $peer = stream_socket_accept($Listener, 5.0);
+               $peer = $Accept($First);
                if ($peer === false) {
                   throw new RuntimeException('The pool opened no session.');
                }
@@ -1243,30 +1255,124 @@ return new Test(
          }
       }
 
-      // # Another operation pinned to a connection still being dialled does not open it: given up, the
-      //   first one ends the session, whatever becomes of the second
+      // # Another operation pinned to a session still being opened writes nothing into its handshake,
+      //   whose last answer it would take for its own. It waits: then both read their own rows. Given
+      //   up, the first one ends the session and the second one with it, which never runs inside the
+      //   transaction the next caller opens on that connection. Dropped by its caller, the first one
+      //   opens nothing any more: the second one opens the session anew, a listener that waits through
+      //   the pool included
       foreach (['pgsql', 'mysql'] as $driver) {
-         [$Database, $peer] = $Open($driver);
-         $Database->Connection->disconnect();
-         fclose($peer);
-         $First = $Database->query("SELECT 'first' AS v");
-         $Database->advance($First);
-         $connected = $Database->Connection->connected;
-         $Pinned = new SQL\Operation($Database->Connection, "SELECT 'pinned' AS v", timeout: 60.0);
-         $Database->Pool->assign($Pinned);
-         $Database->Pool->withdraw($First);
-         $Pool = $Database->Pool;
-         $books = [$Pool->created, count($Pool->idle), count($Pool->busy)];
-         $Database->advance($Pinned);
-         $state = json_encode([$connected, $books, $Read($Pinned)]);
-         yield assert(
-            assertion: $connected === false
-               && $books === [0, 0, 0]
-               && str_contains((string) $Pinned->error, 'connection was torn down before the query was sent.'),
-            description: "{$driver}: only the operation a session is opened for keeps it: {$state}"
-         );
-         while (($Dial = @stream_socket_accept($Listener, 0.0)) !== false) {
-            fclose($Dial);
+         foreach (['dialled', 'authenticated'] as $stage) {
+            foreach (['goes on', 'is given up', 'is dropped', 'is dropped, a BEGIN', 'is dropped, with a listener'] as $how) {
+               [$Database, $peer] = $Open($driver);
+               $Database->Connection->disconnect();
+               fclose($peer);
+               $Pool = $Database->Pool;
+               $begins = str_ends_with($how, 'BEGIN');
+               $First = new SQL\Operation(null, $begins ? 'BEGIN' : "SELECT 'first' AS v", timeout: 60.0);
+               $First->lock = $begins;
+               $Pool->assign($First);
+               $Database->advance($First);
+               $peer = $Accept($First);
+               if ($peer === false) {
+                  throw new RuntimeException('The pool opened no session.');
+               }
+               stream_set_blocking($peer, false);
+               $driver === 'mysql' && $Greet($peer);
+               for ($turn = 0; $turn < 5_000 && $stage === 'authenticated' && $First->state !== OperationStates::Authenticating; $turn++) {
+                  $Database->advance($First);
+                  usleep(200);
+               }
+               $at = $First->state;
+               $Pinned = new SQL\Operation($Database->Connection, "SELECT 'pinned' AS v", timeout: 60.0);
+               $Pool->assign($Pinned);
+               $Database->advance($Pinned);
+               $Other = new SQL\Operation($Database->Connection, "SELECT 'other' AS v", timeout: 60.0);
+               $Pool->assign($Other);
+               $waited = $Pinned->state === OperationStates::Pending && $Pinned->Connection?->Protocol !== null
+                  && count($Pool->pending) === 2;
+               $first = $how === 'goes on' ? 'first' : null;
+               $books = [];
+               $Next = null;
+               if ($how === 'is given up') {
+                  $Pool->withdraw($First);
+                  $books = [$Pool->created, count($Pool->idle), count($Pool->busy), count($Pool->pending)];
+                  $Next = new SQL\Operation(null, 'BEGIN', timeout: 60.0);
+                  $Next->lock = true;
+                  $Pool->assign($Next);
+                  $Database->advance($Pinned);
+               }
+               else if ($how !== 'goes on') {
+                  $First = null;
+                  gc_collect_cycles();
+                  // ! Placed, then dialled
+                  $Database->advance($Pinned);
+                  $Database->advance($Pinned);
+                  fclose($peer);
+                  $peer = $Accept($Pinned);
+                  if ($peer === false) {
+                     throw new RuntimeException('The pinned operation opened no session.');
+                  }
+                  stream_set_blocking($peer, false);
+                  $driver === 'mysql' && $Greet($peer);
+               }
+               $setup = null;
+               $Handler = static function ($Emission) use ($driver, $Database, $Serve, $Read, &$peer, &$setup): void {
+                  $Asked = $Emission->payload[0]->Protocol->query("SELECT 'setup' AS v");
+                  $Emission->payload[0]->Protocol->advance($Asked);
+                  for ($turn = 0; $turn < 500 && $Serve($driver, $peer) === ''; $turn++) {
+                     usleep(200);
+                  }
+                  $Database->await($Asked);
+                  $setup = $Read($Asked);
+               };
+               $listened = $how === 'is dropped, with a listener';
+               $listened && Emitter::$Instance->listen(Events::Connected, $Handler);
+               try {
+                  $shaken = $driver === 'pgsql';
+                  for ($turn = 0; $turn < 5_000 && ($Pinned->finished && $Other->finished && $First?->finished !== false) === false; $turn++) {
+                     $bytes = $Serve($driver, $peer);
+                     if ($shaken === false && $bytes !== '') {
+                        $shaken = true;
+                        fwrite($peer, "\x07\0\0\x02\0\0\0\x02\0\0\0");
+                     }
+                     $bytes === '' && usleep(200);
+                     $Database->advance($Pinned);
+                     $Database->advance($Other);
+                     $First === null || $Database->advance($First);
+                  }
+               }
+               finally {
+                  $listened && Emitter::$Instance->forget(Events::Connected, $Handler);
+               }
+               if ($Next === null) {
+                  $Last = $Database->query("SELECT 'last' AS v");
+                  $Finish($driver, $Database, $peer, $Last);
+                  $last = $Read($Last);
+                  $books = [$Pool->created, count($Pool->idle), count($Pool->busy), count($Pool->pending)];
+               }
+               else {
+                  $last = $Next->Connection === $Database->Connection ? 'last' : null;
+               }
+               $lost = 'Database operation lost the connection it was pinned to.';
+               $state = json_encode([$at->name, $waited, $Read($First), $Read($Pinned), $Read($Other), $setup, $last, $books]);
+               yield assert(
+                  assertion: $at === ($stage === 'dialled' ? OperationStates::Connecting : OperationStates::Authenticating)
+                     && $waited
+                     && ($first === null || $Read($First) === $first)
+                     && $Read($Pinned) === ($Next === null ? 'pinned' : $lost)
+                     && $Read($Other) === ($Next === null ? 'other' : $lost)
+                     && $setup === ($listened ? 'setup' : null)
+                     && $last === 'last'
+                     && $books === ($Next === null ? [1, 1, 0, 0] : [0, 0, 0, 0]),
+                  description: "{$driver}: an operation pinned to a session being {$stage} when the first one {$how}: {$state}"
+               );
+               $Database->Connection->disconnect();
+               fclose($peer);
+               while (($Dial = @stream_socket_accept($Listener, 0.0)) !== false) {
+                  fclose($Dial);
+               }
+            }
          }
       }
 
@@ -1276,9 +1382,10 @@ return new Test(
       //   is not ready before it returns. A statement it still waits for ends with that session, and
       //   never reads the next one. The server still runs that statement: whether the listener waits
       //   for it by itself or gives it up as its client leaves, and whatever the session was opened
-      //   for, the slot is held once, for a second at most, and then serves the next caller. Lost with
+      //   for, the slot is held once, for one second, and then serves the next caller. Lost with
       //   nobody behind it, the operation fails, and counts against a replica. An answer read through
-      //   the pool lends the session to nobody
+      //   the pool lends the session to nobody. Operations pinned to it from the start, which wait
+      //   for it, end with it: they never wait for the next one
       $cases = [
          'given up', 'given up after an answer', 'given up after an answer through the pool',
          'given up before an answer', 'given up before a pinned answer', 'left before an answer',
@@ -1332,7 +1439,11 @@ return new Test(
                $First->lock = $begins;
                $Database->Pool->assign($First);
                $Database->advance($First);
-               $peer = stream_socket_accept($Listener, 5.0);
+               $Waiting = new SQL\Operation($Database->Connection, "SELECT 'waiting' AS v", timeout: 60.0);
+               $Database->Pool->assign($Waiting);
+               $Another = new SQL\Operation($Database->Connection, "SELECT 'another' AS v", timeout: 60.0);
+               $Database->Pool->assign($Another);
+               $peer = $Accept($First);
                if ($peer === false) {
                   throw new RuntimeException('The pool opened no session.');
                }
@@ -1372,6 +1483,7 @@ return new Test(
             $Next = null;
             $slots = [];
             $parked = false;
+            $since = 0.0;
             $now = 0.0;
             if ($how === 'lost') {
                $Database->Connection->disconnect();
@@ -1381,6 +1493,7 @@ return new Test(
                   $Fiber = null;
                   gc_collect_cycles();
                }
+               $since = microtime(true);
                $Database->Pool->withdraw($First);
                $now = microtime(true);
                $slots = $Quarantine->getValue($Database->Pool);
@@ -1399,6 +1512,9 @@ return new Test(
                $Fiber->resume();
             }
             $after = $Database->Connection->state;
+            $waiting = in_array($Waiting, $Database->Pool->pending, true) || in_array($Another, $Database->Pool->pending, true)
+               ? 'still parked'
+               : $Read($Waiting);
             $asked = match ($how) {
                'given up', 'lost' => null,
                'given up after an answer', 'given up after an answer through the pool' => 'setup',
@@ -1408,8 +1524,8 @@ return new Test(
             };
             // ! A statement of the listener was still unanswered
             $running = str_contains($how, 'before');
-            $held = count($slots) === 1 && $parked && end($slots) > $now && end($slots) <= $now + 1.0;
-            $state = json_encode([$told, $lent, count($slots), $parked, $before->name, $after->name, $First->state->name, $First->error, $Read($Asked), $First->quarantine]);
+            $held = count($slots) === 1 && $parked && end($slots) >= $since + 1.0 && end($slots) <= $now + 1.0;
+            $state = json_encode([$told, $lent, count($slots), $parked, $before->name, $after->name, $First->state->name, $First->error, $Read($Asked), $First->quarantine, $waiting]);
             yield assert(
                assertion: $told === 'listener'
                   && $lent === false
@@ -1420,12 +1536,239 @@ return new Test(
                   && $First->state === OperationStates::Failed
                   && $First->quarantine === ($how === 'lost')
                   && $Read($Asked) === $asked
+                  && $waiting === 'Database operation lost the connection it was pinned to.'
                   && preg_match(
                      $how === 'lost' ? '/^\w+ connection was torn down before the query was sent\.$/' : '/was withdrawn/',
                      (string) $First->error
                   ) === 1,
                description: "{$driver}: a session {$how} while a listener prepared it is not taken for the next one: {$state}"
             );
+            $Database->Connection->disconnect();
+            fclose($peer);
+            while (($Dial = @stream_socket_accept($Listener, 0.0)) !== false) {
+               fclose($Dial);
+            }
+         }
+      }
+
+      // # What a waiting pin is owed. A BEGIN that parked first is not lent the session before it, or
+      //   the pinned statement would run inside that transaction. Withdrawn while the first one's
+      //   statement runs, it leaves that session busy: the next caller opens its own. With a fallback
+      //   pool, it runs there when the opening is given up
+      foreach (['pgsql', 'mysql'] as $driver) {
+         foreach (['a BEGIN parked first', 'withdrawn', 'a fallback'] as $what) {
+            [$Database, $peer] = $Open($driver, $what === 'withdrawn' ? 2 : 1);
+            [$Fallback, $answerer] = $Open($driver);
+            $Database->Connection->disconnect();
+            fclose($peer);
+            $Pool = $Database->Pool;
+            $First = $Database->query("SELECT 'first' AS v");
+            $Database->advance($First);
+            $peer = $Accept($First);
+            if ($peer === false) {
+               throw new RuntimeException('The pool opened no session.');
+            }
+            stream_set_blocking($peer, false);
+            $driver === 'mysql' && $Greet($peer);
+            $Begin = new SQL\Operation(null, 'BEGIN', timeout: 60.0);
+            $Begin->lock = true;
+            $what === 'a BEGIN parked first' && $Pool->assign($Begin);
+            $Pinned = new SQL\Operation($Database->Connection, "SELECT 'pinned' AS v", timeout: 60.0);
+            $Pinned->FallbackPool = $what === 'a fallback' ? $Fallback->Pool : null;
+            $Pool->assign($Pinned);
+            // @ Only the first one goes on
+            $shaken = false;
+            for ($turn = 0; $turn < 5_000 && $what !== 'a fallback' && $First->finished === false; $turn++) {
+               $bytes = '';
+               if ($shaken === false || $what !== 'withdrawn') {
+                  $bytes = $Serve($driver, $peer);
+               }
+               if ($shaken === false && $bytes !== '') {
+                  $shaken = true;
+                  $driver === 'mysql' && fwrite($peer, "\x07\0\0\x02\0\0\0\x02\0\0\0");
+               }
+               $Database->advance($First);
+               if ($what === 'withdrawn' && $First->state === OperationStates::Reading && $Database->Connection->state === ConnectionStates::Ready) {
+                  break;
+               }
+               $bytes === '' && usleep(200);
+            }
+            $right = false;
+            if ($what === 'a BEGIN parked first') {
+               $right = $Read($First) === 'first' && $Pinned->Protocol !== null && $Begin->Connection === null;
+               $Finish($driver, $Database, $peer, $Pinned);
+               $right = $right && $Read($Pinned) === 'pinned' && $Begin->Connection === $Database->Connection;
+            }
+            else if ($what === 'withdrawn') {
+               $waited = $Pinned->state === OperationStates::Pending;
+               $Pool->withdraw($Pinned);
+               $Next = $Database->query("SELECT 'next' AS v");
+               $right = $waited && $First->finished === false && count($Pool->busy) === 2 && $Next->Connection !== $First->Connection;
+            }
+            else {
+               $Pool->withdraw($First);
+               $Finish($driver, $Database, $answerer, $Pinned);
+               $right = $Pinned->fallback && $Read($Pinned) === 'pinned';
+            }
+            $state = json_encode([
+               $Read($First), $Read($Pinned), $Pinned->state->name, $Begin->state->name,
+               $Pool->created, count($Pool->idle), count($Pool->busy)
+            ]);
+            yield assert(
+               assertion: $right,
+               description: "{$driver}: what an operation waiting for a session is owed, {$what}: {$state}"
+            );
+            $Database->Connection->disconnect();
+            fclose($peer);
+            fclose($answerer);
+            while (($Dial = @stream_socket_accept($Listener, 0.0)) !== false) {
+               fclose($Dial);
+            }
+         }
+      }
+
+      // # Pinned before the first one dials, there is nothing to wait for yet: refused at once, and the
+      //   first one keeps its slot
+      [$Database, $peer] = $Open('pgsql');
+      $Database->Connection->disconnect();
+      fclose($peer);
+      $First = $Database->query("SELECT 'first' AS v");
+      $Pinned = new SQL\Operation($Database->Connection, "SELECT 'pinned' AS v", timeout: 60.0);
+      $Database->Pool->assign($Pinned);
+      yield assert(
+         assertion: $First->state === OperationStates::Queued
+            && $Pinned->error === 'Database operation lost the connection it was pinned to.'
+            && $Database->Pool->pending === []
+            && $Database->Pool->created === 1
+            && in_array($First->Connection, $Database->Pool->busy, true),
+         description: "An operation pinned to a connection nobody dialled yet is refused: {$Pinned->error}"
+      );
+
+      // # What a listener leaves on the session it prepares. The hold ends with the deadline of the
+      //   operation the session was opened for, when that comes first, and lasts its second when there
+      //   is none. A slow statement the listener gave up still counts when its caller times out behind
+      //   it, until its own deadline: in the pool that counts the session, never in the primary's when
+      //   that is a replica. A BEGIN it sent and gave up takes the session down: nobody runs
+      //   inside that transaction. Left by everybody without a word, the session ends with the operation
+      //   pinned to it, which opens no other one
+      $Lingering = new ReflectionProperty(Pool::class, 'lingering');
+      $Marks = new ReflectionProperty(Operation::class, 'deadline');
+      foreach (['pgsql', 'mysql'] as $driver) {
+         $cases = [
+            'a short deadline', 'no deadline', 'a slow statement given up',
+            'a slow statement given up on a replica', 'a BEGIN given up', 'nobody'
+         ];
+         foreach ($cases as $what) {
+            $replica = str_ends_with($what, 'on a replica');
+            [$Database, $peer] = $Open($driver, replica: $replica);
+            $Database->Connection->disconnect();
+            fclose($peer);
+            $Pool = $Database->Pool;
+            $Asked = null;
+            $goes = str_contains($what, 'given up');
+            $begins = $what === 'a BEGIN given up';
+            $Handler = static function ($Emission) use ($what, $goes, $begins, $Database, &$Asked): void {
+               $Protocol = $Emission->payload[0]->Protocol;
+               $Asked = $Protocol->query(match ($what) {
+                  'nobody' => "SELECT 'setup' AS v",
+                  'a BEGIN given up' => 'BEGIN',
+                  default => "SELECT 'unanswered'"
+               });
+               $Asked->lock = $begins;
+               // ! Written whole
+               for ($turn = 0; $turn < 5 && $Asked->state !== OperationStates::Reading; $turn++) {
+                  $Protocol->advance($Asked);
+               }
+               if ($goes) {
+                  $Database->withdraw($Asked);
+
+                  return;
+               }
+               Fiber::suspend('listener');
+            };
+            Emitter::$Instance->listen(Events::Connected, $Handler, once: true);
+            try {
+               $First = $Database->query("SELECT 'first' AS v");
+               $Database->advance($First);
+               $Waiting = new SQL\Operation($Database->Connection, "SELECT 'waiting' AS v", timeout: 60.0);
+               $what === 'nobody' && $Pool->assign($Waiting);
+               $peer = $Accept($First);
+               if ($peer === false) {
+                  throw new RuntimeException('The pool opened no session.');
+               }
+               stream_set_blocking($peer, false);
+               $driver === 'mysql' && $Greet($peer);
+               $Fiber = new Fiber(static function () use ($Database, $First): void {
+                  while ($First->finished === false) {
+                     $Database->advance($First);
+                     $First->finished || Fiber::suspend();
+                  }
+               });
+               $told = $Fiber->start();
+               $shaken = $driver === 'pgsql';
+               for ($turn = 0; $turn < 5_000 && $told !== 'listener' && ($goes === false || $Asked === null); $turn++) {
+                  $bytes = $Serve($driver, $peer);
+                  if ($shaken === false && $bytes !== '') {
+                     $shaken = true;
+                     fwrite($peer, "\x07\0\0\x02\0\0\0\x02\0\0\0");
+                  }
+                  $bytes === '' && usleep(200);
+                  $told = $Fiber->resume();
+               }
+            }
+            finally {
+               Emitter::$Instance->forget(Events::Connected, $Handler);
+            }
+            $deadline = 0.0;
+            $since = microtime(true);
+            if ($what === 'nobody') {
+               $First = null;
+               $Fiber = null;
+               gc_collect_cycles();
+               for ($turn = 0; $turn < 5_000 && $Waiting->finished === false; $turn++) {
+                  $Database->advance($Waiting);
+                  $Serve($driver, $peer) === '' && usleep(200);
+               }
+            }
+            else if ($replica) {
+               $Pool->withdraw($First);
+            }
+            else if ($goes) {
+               $begins || $deadline = $Marks->getValue($Asked);
+               $begins || $Expire($First);
+               for ($turn = 0; $turn < 50 && $First->finished === false; $turn++) {
+                  $Fiber->isTerminated() ? $Database->advance($First) : $Fiber->resume();
+               }
+            }
+            else {
+               $deadline = $what === 'no deadline' ? 0.0 : $since + 0.4;
+               $Marks->setValue($First, $deadline);
+               $Pool->withdraw($First);
+            }
+            $now = microtime(true);
+            $slots = $Quarantine->getValue($Pool);
+            $books = [$Pool->created, count($Pool->idle), count($Pool->busy), count($slots)];
+            $foreign = $replica ? $Lingering->getValue($Pool) : [];
+            // ? Answered or not, by how the packets arrive: its slot may be held
+            $held = $what === 'nobody' ? count($slots) : (int) ($begins === false && $replica === false);
+            $dialled = @stream_socket_accept($Listener, 0.0) !== false;
+            $until = (float) end($slots);
+            $second = $until >= $since + 1.0 && $until <= $now + 1.0;
+            $state = json_encode([$books, $until - $now, $Read($First), $Read($Asked), $Read($Waiting), $dialled]);
+            yield assert(
+               assertion: $books === [0, 0, 0, $held]
+                  && $dialled === false
+                  && $foreign === []
+                  && match ($what) {
+                     'a short deadline', 'a slow statement given up' => $until === $deadline,
+                     'no deadline' => $second,
+                     'a slow statement given up on a replica' => $First->Pool !== $Pool && $Asked?->state === OperationStates::Failed,
+                     'a BEGIN given up' => str_contains((string) $First->error, 'torn down before the query was sent.'),
+                     'nobody' => $Waiting->finished
+                  },
+               description: "{$driver}: what is left on a session a listener prepares, {$what}: {$state}"
+            );
+            $Fiber = null;
             $Database->Connection->disconnect();
             fclose($peer);
             while (($Dial = @stream_socket_accept($Listener, 0.0)) !== false) {

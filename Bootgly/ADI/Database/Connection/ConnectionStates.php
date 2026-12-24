@@ -19,6 +19,7 @@ namespace Bootgly\ADI\Database\Connection;
  */
 enum ConnectionStates: string
 {
+   case Authenticated = 'connection.authenticated';
    case Idle = 'connection.idle';
    case Connecting = 'connection.connecting';
    case Encrypted = 'connection.encrypted';

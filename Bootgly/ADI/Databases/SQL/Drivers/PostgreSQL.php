@@ -2109,6 +2109,7 @@ class PostgreSQL extends Driver
             //   statement a listener sends, and the listener's row the caller's.
             //   Told before the pool may share the session: a listener that waits
             //   for something has not prepared it yet.
+            $this->Connection->transition(ConnectionStates::Authenticated);
             $socket = $this->Connection->socket;
             $Emitter = Emitter::$Instance;
             $Emitter->check(Events::Connected) && Announcements::interject(Events::Connected, $this->Connection);

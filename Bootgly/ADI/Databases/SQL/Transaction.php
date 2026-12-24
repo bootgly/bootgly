@@ -176,6 +176,17 @@ class Transaction implements Awaiting, Querying
       $Emitter = Emitter::$Instance;
       $Emitter->check(Events::Commit) && $Emitter->emit(Events::Commit, $this);
 
+      // ? A listener may have lost the session, and the next caller's transaction
+      //   may be on the same Connection by now: this COMMIT would end that one.
+      //   Nothing is left to commit: closed, the object can begin again.
+      if ($this->verify() === false) {
+         $this->depth = 0;
+         $this->savepoints = [];
+         $this->Connection = null;
+
+         return $this->fail('COMMIT', [], 'SQL transaction is not active.');
+      }
+
       if ($this->depth > 1) {
          return $this->release();
       }
@@ -212,6 +223,11 @@ class Transaction implements Awaiting, Querying
       $Emitter->check(Events::Rollback) && $Emitter->emit(Events::Rollback, $this);
 
       if ($savepointing) {
+         // ? As in commit(): abort() looks for itself.
+         if ($this->verify() === false) {
+            return $this->fail('ROLLBACK', [], 'SQL transaction is not active.');
+         }
+
          $index = $this->locate($name);
 
          // ? Either the stack is empty, or an earlier teardown already destroyed
@@ -245,6 +261,10 @@ class Transaction implements Awaiting, Querying
     * and compose the top-level `ROLLBACK`, which ends every savepoint with it
     * and gives the pool reservation back.
     *
+    * When the session goes with that statement, the server rolls back by itself:
+    * no `ROLLBACK` is sent, the transaction closes, and the operation returned is
+    * the refusal of an inactive one.
+    *
     * Emits no transaction event — it is the teardown a caller that can no
     * longer wait uses (a deferred response whose Fiber is being destroyed),
     * where a listener cannot suspend.
@@ -256,6 +276,17 @@ class Transaction implements Awaiting, Querying
       }
 
       $this->discard();
+
+      // ? The session may have gone with that statement, and the pool may already
+      //   have opened another caller's on the same Connection: a ROLLBACK sent
+      //   there ends that caller's transaction, whose COMMIT then reports success.
+      if ($this->verify() === false) {
+         $this->depth = 0;
+         $this->savepoints = [];
+         $this->Connection = null;
+
+         return $this->fail('ROLLBACK', [], 'SQL transaction is not active.');
+      }
 
       $Operation = $this->create('ROLLBACK', unlock: true);
       $this->depth = 0;
@@ -369,6 +400,8 @@ class Transaction implements Awaiting, Querying
 
    /**
     * Check whether the transaction is ready to accept SQL operations.
+    *
+    * @phpstan-impure
     */
    private function verify (): bool
    {

@@ -1680,6 +1680,8 @@ class MySQL extends Driver
       if ($first === 0x00) {
          $this->Authentication->authenticated = true;
 
+         $this->Connection->transition(ConnectionStates::Authenticated);
+
          // @ Events — SQL connection authenticated (guarded: zero-alloc when no listeners)
          $socket = $this->Connection->socket;
          $Emitter = Emitter::$Instance;

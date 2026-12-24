@@ -18,6 +18,7 @@ use function hrtime;
 use function is_resource;
 use function max;
 use function microtime;
+use function min;
 use function mt_rand;
 use function spl_object_id;
 use RuntimeException;
@@ -51,8 +52,9 @@ class Pool
    private const int GRACE = 500_000_000;
    /**
     * Seconds the slot of a session given up while it was being opened stays
-    * counted when a listener of `Connected` had a statement running there. It
-    * bounds how fast clients that leave open sessions the server has not ended.
+    * counted when a listener of `Connected` had a statement running there, unless
+    * the deadline of the operation it was opened for comes first. It bounds how
+    * fast clients that leave open sessions the server has not ended.
     */
    private const float HOLD = 1.0;
 
@@ -97,9 +99,10 @@ class Pool
    //   still draining them (see `lingering`) — but the server finishes what
    //   it was asked before it notices. Each counts against `max` until the
    //   statement's own deadline, or for HOLD when the session was still being
-   //   opened. Keyed by append order, never by the
-   //   operation: an object id is recycled once the withdrawn operation is
-   //   freed, and a recycled key would overwrite or erase a live entry.
+   //   opened, and never past its opener's deadline. Keyed by append order,
+   //   never by the operation: an object id is recycled once the withdrawn
+   //   operation is freed, and a recycled key would overwrite or erase a live
+   //   entry.
    /** @var array<int,float> */
    private array $quarantine = [];
    // @ Deadlines of withdrawn statements whose answers a surviving session
@@ -561,22 +564,17 @@ class Pool
       //   those statements run within it. Registered before retire(), whose
       //   release may already promote into the freed slot. Not on a session
       //   still being opened, where only a listener of `Connected` sends:
-      //   release() holds that slot as it ends the session, for HOLD at most,
-      //   whether or not the listener withdraws its statement.
+      //   release() holds that slot if it ends the session there, for HOLD at
+      //   most, whether or not the listener withdraws its statement.
       $reading = $Operation->state === OperationStates::Reading;
       $running = $reading || $Operation->state === OperationStates::Querying;
       $Connection = $Operation->Connection;
       $Protocol = $Operation->Protocol;
       $ready = $Connection?->state === ConnectionStates::Ready;
+      $lingers = $running && $Operation->deadline > 0.0 && $Protocol !== null && $Protocol::LINGERING;
       $key = null;
 
-      if (
-         $running
-         && $Operation->deadline > 0.0
-         && $Protocol !== null
-         && $Protocol::LINGERING
-         && $ready
-      ) {
+      if ($lingers && $ready) {
          $this->quarantine[] = $Operation->deadline;
          $key = array_key_last($this->quarantine);
       }
@@ -616,8 +614,10 @@ class Pool
 
       // ? The session survived — detached, or a sibling still reads on it: the
       //   connection itself still counts, so the slot is not held twice.
-      if ($key !== null && $Connection->Protocol === $Protocol) {
-         unset($this->quarantine[$key]);
+      if ($lingers && $Connection !== null && $Connection->Protocol === $Protocol) {
+         if ($key !== null) {
+            unset($this->quarantine[$key]);
+         }
 
          // ? Its answer is owed to a stand-in the session kept: the statement
          //   reached the server whole (Reading) and is still being answered. It
@@ -625,9 +625,11 @@ class Pool
          //   session goes before that answer is drained. A statement that never
          //   reached the wire — a sibling spliced out of the queue, a batch
          //   parked behind another writer — runs nowhere and is owed nothing.
-         //   (`$key` is only set when there is a Protocol)
-         if ($reading && $Protocol->detached) {
-            $id = spl_object_id($Connection);
+         //   Nor is one of a session another pool counts: a listener may give
+         //   up through this one what it asked a replica.
+         $id = spl_object_id($Connection);
+
+         if ($reading && $Protocol->detached && isset($this->counted[$id])) {
             $this->lingering[$id] = max($this->lingering[$id] ?? 0.0, $Operation->deadline);
          }
       }
@@ -726,16 +728,20 @@ class Pool
       //   reservation back — a failed lock operation does — and lend that open
       //   transaction to the next caller, whose statements would then run, and
       //   vanish, inside it. Nothing proves the BEGIN did not run, so the
-      //   session goes: the server rolls back whatever it opened. On a session
-      //   still being opened it was never sent, and release() ends that one.
+      //   session goes: the server rolls back whatever it opened. The one a
+      //   session is still being opened for was never sent, and release() ends
+      //   that session; a listener of `Connected` may have sent its own there.
       if (
          $sent
          && $Operation->lock
          && $Protocol !== null
          && $Connection !== null
          && $Connection->Protocol === $Protocol
-         && $Connection->state === ConnectionStates::Ready
          && $Protocol->detached
+         && (
+            $Connection->state === ConnectionStates::Ready
+            || ($this->claims[spl_object_id($Connection)][$Operation] ?? false) === false
+         )
       ) {
          $Protocol->sever($Operation, 'Database transaction start was abandoned after reaching the server.');
 
@@ -827,6 +833,12 @@ class Pool
          return $this;
       }
 
+      // ? It was never handed that connection — a pin refused, or given up while
+      //   it waited — and somebody else holds it: there is no claim to settle.
+      if ($Protocol === null && $this->hold($Connection)) {
+         return $this;
+      }
+
       // ? The driver this operation was assigned to is no longer the one on the
       //   connection: its session was torn down and the pool has since rebuilt
       //   on the same Connection object. The claim died with that session, and
@@ -903,10 +915,16 @@ class Pool
          if ($alive && $Session !== null) {
             // ? The server goes on with a statement the listener sent, waited
             //   for or withdrawn: with its slot free at once, clients that keep
-            //   leaving would open sessions there without bound.
+            //   leaving would open sessions there without bound. Never past the
+            //   deadline of the operation it was opened for: a pool with a short
+            //   timeout would refuse every caller meanwhile.
             if ($Session::LINGERING && ($Session->check() || $Session->detached)) {
-               $this->quarantine[] = microtime(true) + self::HOLD;
+               $until = microtime(true) + self::HOLD;
+               $this->quarantine[] = $Operation->deadline > 0.0 ? min($until, $Operation->deadline) : $until;
             }
+
+            // ! drop() would hold it once more.
+            unset($this->lingering[$id]);
 
             $Session->sever($Operation, 'Database connection was closed before it was ready.');
 
@@ -1061,8 +1079,11 @@ class Pool
          //   max, so no capacity, no release and no promote() can change the
          //   answer. Parking it would queue an operation nothing can assign —
          //   and promote() would keep reconsidering it for as long as the pool
-         //   has room.
-         if ($Operation->Connection !== null) {
+         //   has room. Only a session somebody is still opening is worth the
+         //   wait: nobody else writes there until its handshake ends.
+         $Pinned = $Operation->Connection;
+
+         if ($Pinned !== null && (is_resource($Pinned->socket) === false || $this->hold($Pinned) === false)) {
             $this->forget($Operation);
             $Operation->fail('Database operation lost the connection it was pinned to.');
             $this->release($Operation);
@@ -1103,7 +1124,7 @@ class Pool
          $this->claims[$id] = $Claims;
       }
 
-      $Claims[$Operation] = $Connection->connected === false && count($Claims) === 0;
+      $Claims[$Operation] = $Connection->connected === false;
 
       if ($Operation->lock) {
          $this->lock($Connection);
@@ -1213,6 +1234,26 @@ class Pool
             return null;
          }
 
+         // ? What a pin writes into a handshake takes its last answer for its
+         //   own: an empty success. It waits for whoever opens the session, and
+         //   until the listeners of `Connected` have prepared it: only what is
+         //   asked meanwhile, as they do, goes at once.
+         if ($Pinned->state !== ConnectionStates::Ready) {
+            $told = $Pinned->state === ConnectionStates::Authenticated;
+
+            if ($this->hold($Pinned)) {
+               if ($told === false || $asked === false) {
+                  return null;
+               }
+            }
+            // @ Dropped by its caller, nobody goes on with that handshake: the
+            //   pin opens the session anew, on the slot it already counts for.
+            else if ($told === false) {
+               $Pinned->disconnect();
+               unset($this->locked[$id]);
+            }
+         }
+
          unset($this->idle[$id]);
          $this->busy[$id] = $Pinned;
 
@@ -1229,8 +1270,17 @@ class Pool
          //   its BEGIN, inside its transaction. release() idles such a
          //   connection anyway — the claimant's caller may be gone — so the
          //   claim is weighed here, when it is still live or already settled.
-         if ($pipelineable === false && $this->hold($Connection)) {
-            continue;
+         if ($pipelineable === false) {
+            if ($this->hold($Connection)) {
+               continue;
+            }
+
+            // @@ Nor one a pin waited for: it has no claim yet, and its turn comes.
+            foreach ($this->pending as $Pending) {
+               if ($Pending->Connection === $Connection) {
+                  continue 2;
+               }
+            }
          }
 
          // ? The server may have ended a session that idled — a restart, an idle
@@ -1401,6 +1451,19 @@ class Pool
 
       if ($this->created > 0) {
          $this->created--;
+      }
+
+      // @@ Pins that waited for this session to open end with it: the next one
+      //    on this same Connection is somebody else's, maybe a transaction's.
+      foreach ($this->pending as $Pending) {
+         if ($Pending->Connection === $Connection) {
+            $this->forget($Pending);
+            $Pending->fail('Database operation lost the connection it was pinned to.');
+
+            if ($Pending->FallbackPool !== null) {
+               $this->fallback($Pending);
+            }
+         }
       }
    }
 
