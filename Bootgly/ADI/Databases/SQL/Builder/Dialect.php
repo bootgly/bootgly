@@ -15,6 +15,9 @@ use function count;
 use function explode;
 use function implode;
 use function in_array;
+use function ini_get;
+use function ini_set;
+use function max;
 use function preg_replace_callback;
 use function str_replace;
 use function str_starts_with;
@@ -48,6 +51,11 @@ abstract class Dialect
    | --[^\n]*+
    | /\* [^*]*+ (?: \*+(?!/) [^*]*+ )*+ (?: \*/ | \z )
    REGEX;
+   // @ The steps of PCRE one byte of text may take: four at most in the
+   //   dialects here, `/` repeated in a PostgreSQL comment.
+   private const int STEPS = 8;
+   // @ The longest text that needs no more steps than PHP gives by default.
+   private const int LENGTH = 100_000;
 
    // * Config
    // ...
@@ -253,11 +261,29 @@ abstract class Dialect
    protected function scan (string $SQL, string $mark, Closure $Replace): string
    {
       $opaque = static::OPAQUE;
-      $scanned = preg_replace_callback(
-         self::$patterns[static::class][$mark] ??= "~(?: {$opaque} )(*SKIP)(*FAIL) | {$mark}~sx",
-         static fn (array $matches): string => $Replace($matches[0]),
-         $SQL
-      );
+      $limit = null;
+
+      // ! PHP limits the steps of an expression, and without the JIT of PCRE
+      //   (off by default on Fedora and RHEL) a long text needs more. They
+      //   are given before the scan: one that runs again binds values twice.
+      if (strlen($SQL) > self::LENGTH) {
+         $limit = (int) ini_get('pcre.backtrack_limit');
+
+         ini_set('pcre.backtrack_limit', (string) max($limit, strlen($SQL) * self::STEPS));
+      }
+
+      try {
+         $scanned = preg_replace_callback(
+            self::$patterns[static::class][$mark] ??= "~(?: {$opaque} )(*SKIP)(*FAIL) | {$mark}~sx",
+            static fn (array $matches): string => $Replace($matches[0]),
+            $SQL
+         );
+      }
+      finally {
+         if ($limit !== null) {
+            ini_set('pcre.backtrack_limit', (string) $limit);
+         }
+      }
 
       // ?
       if ($scanned === null) {

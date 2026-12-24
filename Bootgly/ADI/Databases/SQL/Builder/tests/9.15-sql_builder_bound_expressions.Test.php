@@ -248,7 +248,42 @@ return new Test(
       );
 
       // @ In a process of its own: an expression compiled earlier in this one
-      //   keeps its JIT, which counts no backtracks.
+      //   keeps its JIT, which counts fewer steps. Fedora and RHEL have it off.
+      $code = <<<'PHP'
+      require $argv[1];
+      $results = [];
+      foreach ([
+         ['PostgreSQL', '$x$', 'a$ ', '$x$'],
+         ['PostgreSQL', '/*', '/ ', '*/'],
+         ['PostgreSQL', "E'", 'x\\\'', "'"],
+         ['MySQL', "'", 'x\\\'', "'"],
+         ['MySQL', "'", "x''", "'"],
+         ['SQLite', '/*', 'a*', '*/'],
+      ] as [$dialect, $open, $unit, $close]) {
+         $Dialect = new ("Bootgly\\ADI\\Databases\\SQL\\Builder\\Dialects\\{$dialect}");
+         $text = $open . str_repeat($unit, 1_000_000) . $close;
+         $parameters = [];
+         $results[] = $Dialect->express("? {$text} ?", [1, 2], $parameters)
+               === $Dialect->mark(1) . " {$text} " . $Dialect->mark(2)
+            && $parameters === [1, 2];
+      }
+      $results[] = ini_get('pcre.backtrack_limit') === '1000000';
+      echo json_encode($results);
+      PHP;
+
+      foreach (['0', '1'] as $jit) {
+         $output = [];
+         exec(implode(' ', [
+            escapeshellarg(PHP_BINARY), "-d pcre.jit={$jit} -d pcre.backtrack_limit=1000000 -d memory_limit=512M -r",
+            escapeshellarg($code), escapeshellarg(BOOTGLY_ROOT_DIR . 'autoboot.php')
+         ]), $output);
+
+         yield assert(
+            assertion: $output === ['[true,true,true,true,true,true,true]'],
+            description: "Text of megabytes is skipped whole, its marks bound once and the limit put back, with pcre.jit={$jit}: " . json_encode($output)
+         );
+      }
+
       $code = <<<'PHP'
       require $argv[1];
       $text = "'" . str_repeat("\\'", 1000) . "' = ?";
