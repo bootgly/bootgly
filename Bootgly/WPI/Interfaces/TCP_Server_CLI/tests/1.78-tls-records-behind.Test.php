@@ -37,19 +37,20 @@ use Io\Poll\Context;
  * for in the kernel queue (`Packages::pull()`), and what is found there decides:
  *
  * - a multiplexed protocol (`Resuming`: HTTP/2) takes the whole ones, 32 of
- *   them and 2,304 bytes in a read at most; any other keeps one per read;
- * - an empty queue proves the socket drained, for every protocol;
+ *   them and 2,304 bytes in a read at most;
+ * - any other keeps one per read and takes no look: nothing proves it drained;
+ * - an empty queue proves the socket drained;
  * - a record that has not ended, the end of the stream and the FIN stay in the
  *   queue, for the read that finds them first;
  * - a record that fails ends the connection, and is noticed with no event;
- * - on a level-triggered loop, a look that found nothing spares the next six;
- * - behind a full record no look is taken.
+ * - on both loops, a look that found nothing spares the next six;
+ * - behind a record of 2,304 bytes or more no look is taken.
  *
  * The client's bytes pass through a relay, which decides how much of them has
  * arrived when the server reads. Reads are dispatched by hand, then by a loop.
  */
 return new Test(
-   description: 'TLS: a multiplexed protocol takes the whole records that wait behind the one read, and an empty queue proves the socket drained',
+   description: 'TLS: a multiplexed protocol takes the whole records that wait behind the one read, and an empty queue proves its socket drained',
    skip: extension_loaded('openssl') === false,
    test: new Assertions(Case: function (): Generator {
       // ? BOOTGLY_REQUIRE_IO_POLL=1 must never fall back to Select silently
@@ -264,8 +265,8 @@ return new Test(
                // # What the first record brought counts: 50 messages in it, and room for 7 more
                'multiplexed, 1 record of 2,000 and 9 of 40' => [true, 9, 40, 3, 50],
                'one by one, 5 records of 40' => [false, 5, 40, 6, 0],
-               // # An upload: another one nearly always follows, so nothing is looked for
-               'one by one, 1 full record' => [false, 1, 16_384, 2, 0],
+               // # An upload: no room for another, so nothing is looked for
+               'multiplexed, 1 full record' => [true, 1, 16_384, 2, 0],
             ] as $case => [$multiplexed, $count, $size, $reads, $first]
          ) {
             $Decoder = $Protocol($multiplexed, $size);
@@ -374,33 +375,31 @@ return new Test(
          $Connection->close();
          TCP_Server_CLI::$Event->destroy();
 
-         // @ The pause of a level-triggered loop: one empty look, six reads without one, and the next look
-         TCP_Server_CLI::$Event = $Open(false);
-         $Decoder = $Protocol(true, 40);
-         [$Connection, $Socket, $Client, $Near, $Far] = $Connect($Decoder);
-         $Shed(0);
-         $Deliver($Far, $Socket, $Records($Client, $Near, 1, 40));
-         $Connection->reading($Socket);
-         $Deliver($Far, $Socket, $Records($Client, $Near, 20, 40));
-         for ($read = 0; $read < 7; $read++) {
-            $Connection->reading($Socket);
-         }
-         $Deliver($Far, $Socket, $Records($Client, $Near, 3, 40));
-         $Connection->reading($Socket);
+         // @@ The pause: one empty look, six reads without one, and the next look
          $Paused = [];
-         foreach ($Decoder->reads as $bytes) {
-            $Paused[] = intdiv($bytes, 40);
+         foreach ($polling ? ['Poll' => true, 'Select' => false] : ['Select' => false] as $loop => $poll) {
+            TCP_Server_CLI::$Event = $Open($poll);
+            $Decoder = $Protocol(true, 40);
+            [$Connection, $Socket, $Client, $Near, $Far] = $Connect($Decoder);
+            $Shed(0);
+            $Deliver($Far, $Socket, $Records($Client, $Near, 1, 40));
+            $Connection->reading($Socket);
+            $drained = [$Connection->drained];
+            $Deliver($Far, $Socket, $Records($Client, $Near, 20, 40));
+            for ($read = 0; $read < 7; $read++) {
+               $Connection->reading($Socket);
+               $drained[] = $Connection->drained;
+            }
+            $Deliver($Far, $Socket, $Records($Client, $Near, 3, 40));
+            $Connection->reading($Socket);
+            $drained[] = $Connection->drained;
+            $Paused[$loop] = ['messages' => [], 'drained' => $drained];
+            foreach ($Decoder->reads as $bytes) {
+               $Paused[$loop]['messages'][] = intdiv($bytes, 40);
+            }
+            $Connection->close();
+            TCP_Server_CLI::$Event->destroy();
          }
-         $Connection->close();
-         // # Any other protocol takes no look there
-         $Decoder = $Protocol(false, 40);
-         [$Connection, $Socket, $Client, $Near, $Far] = $Connect($Decoder);
-         $Shed(0);
-         $Deliver($Far, $Socket, $Records($Client, $Near, 1, 40));
-         $Connection->reading($Socket);
-         $Level = $Connection->drained;
-         $Connection->close();
-         TCP_Server_CLI::$Event->destroy();
 
          // @@ Dispatched by the loop, with a client that sends nothing more
          $Looped = [];
@@ -467,17 +466,14 @@ return new Test(
          Display::show($segments);
       }
 
-      yield new Assertion(description: 'a read of a multiplexed protocol takes 32 more records and holds 2,304 bytes at most, any other takes one, and only the read that leaves nothing proves it')
+      yield new Assertion(description: 'a read of a multiplexed protocol takes 32 more records and holds 2,304 bytes at most, any other takes one and proves nothing')
          ->expect($Results, Op::Identical, [
             'multiplexed, 40 records of 40' => ['messages' => [33, 7], 'drained' => [false, false, false]],
             'multiplexed, 40 records of 100' => ['messages' => [21, 19], 'drained' => [false, false, false]],
-            'multiplexed, 3 records of 4,000' => ['messages' => [1, 1, 1], 'drained' => [false, false, $polling, false]],
+            'multiplexed, 3 records of 4,000' => ['messages' => [1, 1, 1], 'drained' => [false, false, false, false]],
             'multiplexed, 1 record of 2,000 and 9 of 40' => ['messages' => [57, 2], 'drained' => [false, false, false]],
-            'one by one, 5 records of 40' => ['messages' => [1, 1, 1, 1, 1], 'drained' => $polling
-               ? [false, false, false, false, true, false]
-               : [false, false, false, false, false, false],
-            ],
-            'one by one, 1 full record' => ['messages' => [1], 'drained' => [false, false]],
+            'one by one, 5 records of 40' => ['messages' => [1, 1, 1, 1, 1], 'drained' => [false, false, false, false, false, false]],
+            'multiplexed, 1 full record' => ['messages' => [1], 'drained' => [false, false]],
          ])
          ->assert();
 
@@ -500,7 +496,7 @@ return new Test(
                'the FIN' => $found(false),
             ],
             'one by one' => [
-               'nothing' => ['messages' => 1, 'warnings' => 0, 'drained' => $polling, 'left in the queue' => false, 'open after the next read' => true],
+               'nothing' => ['messages' => 1, 'warnings' => 0, 'drained' => false, 'left in the queue' => false, 'open after the next read' => true],
                'part of a header' => $part,
                'part of a record' => $part,
                'the end of the stream' => $found(false),
@@ -514,8 +510,12 @@ return new Test(
          ->expect($Buffered, Op::Identical, [[40, 40], false])
          ->assert();
 
-      yield new Assertion(description: 'on a level-triggered loop an empty look spares the next six reads one, a look that finds records spares none, and other protocols take none')
-         ->expect([$Paused, $Level], Op::Identical, [[1, 1, 1, 1, 1, 1, 1, 14, 3], false])
+      $paused = [
+         'messages' => [1, 1, 1, 1, 1, 1, 1, 14, 3],
+         'drained' => [true, false, false, false, false, false, false, false, false],
+      ];
+      yield new Assertion(description: 'an empty look spares the next six reads one, on both loops, and they prove nothing; a look that finds records spares none')
+         ->expect($Paused, Op::Identical, $polling ? ['Poll' => $paused, 'Select' => $paused] : ['Select' => $paused])
          ->assert();
 
       $looped = [

@@ -77,7 +77,6 @@ use Bootgly\WPI\Endpoints\Servers\Feeding;
 use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Endpoints\Servers\Packages as Server_Packages;
 use Bootgly\WPI\Endpoints\Servers\Resuming;
-use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI as Server;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
@@ -110,10 +109,10 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    private const int RECORD = 16_384;
    /**
     * Wakeups of the worker that take one record without a look at the kernel
-    * queue, after a look that found none to take: a level-triggered loop gains
-    * nothing from the look alone. With the look they make 7: a period of 8 falls
-    * in step with a client that keeps 4 or 8 requests open, and may always look
-    * behind the last of them.
+    * queue, after a look that found none to take: the look alone costs more than
+    * it brings, even the re-arm of an edge-triggered loop that an empty queue
+    * spares. With the look they make 7: a period of 8 falls in step with a client
+    * that keeps 4 or 8 requests open, and may always look behind the last of them.
     */
    private const int PULL_LULL = 6;
    /**
@@ -883,8 +882,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    /**
     * Whether `Connections::accept()` proved PHP's stream read buffer is `0` on
     * this socket. Only unbuffered accepted connections may claim `$drained =
-    * true`: plain TCP on a short read, TLS on an empty queue (`pull()`). Adopted
-    * or direct test connections stay `false` and re-arm. Stamped by
+    * true`: plain TCP on a short read, TLS when `pull()` finds the queue empty.
+    * Adopted or direct test connections stay `false` and re-arm. Stamped by
     * `Connections::admit()` through a closure bound to `Connection`'s scope.
     */
    protected bool $unbuffered {
@@ -1212,14 +1211,14 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                      $this->expired = false;
                      unset(self::$Torn[$this]);
                   }
-                  // ? One read, one record: the others may be here already. A
-                  //   multiplexed protocol takes them now, and an edge-triggered
-                  //   loop is spared a re-arm when there are none. Behind a full
-                  //   record there is nearly always another (an upload)
+                  // ? One read, one record: the others may be here already, and
+                  //   a multiplexed protocol takes them now. Any other takes one
+                  //   per wakeup, so it does not pay for the look: it costs more
+                  //   than the re-arm that an empty queue spares
                   if (
-                     $received < self::RECORD
+                     $received < self::PULL_BYTES
                      && ($this->flags & 256) !== 0
-                     && ($this->Decoder instanceof Resuming || Server::$Event instanceof Poll)
+                     && $this->Decoder instanceof Resuming
                   ) {
                      $received += $this->pull($Connection, $Socket, $input);
                   }
@@ -1605,8 +1604,10 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       return $this->settle($input, $inputLength, $Decoder, $state);
    }
    /**
-    * Look at the kernel queue behind the TLS record just read, and take the
-    * records of a multiplexed protocol (`Resuming`: HTTP/2) that wait there.
+    * Look at the kernel queue behind the TLS record just read from a peer of a
+    * multiplexed protocol (`Resuming`: HTTP/2), and take the records that wait
+    * there. Every other protocol keeps one record per wakeup, with no look:
+    * their limits count what one read brings.
     *
     * OpenSSL hands over one record per read, and a peer that gets one answer
     * at a time sends its next requests one record each: read one per wakeup,
@@ -1619,8 +1620,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     * - only whole records that can carry data are taken. One that has not
     *   ended, an alert and a key update stay in the queue, and the next wakeup
     *   finds them first, as it would without this;
-    * - every other protocol keeps one record per wakeup: their limits count
-    *   what one read brings.
+    * - a look that takes none is followed by `PULL_LULL` wakeups without one.
     *
     * @param Connection $Connection
     * @param resource $Socket
@@ -1630,37 +1630,25 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
     */
    private function pull (Connection $Connection, &$Socket, string &$input): int
    {
-      // ! What the read may still take
-      $room = $this->Decoder instanceof Resuming
-         ? self::PULL_BYTES - strlen($input)
-         : 0;
-      $edge = Server::$Event instanceof Poll && Server::$Event->edge;
-      // ?
-      if ($edge === false) {
-         if ($room <= 0) {
-            return 0;
-         }
-         if (self::$lull > 0) {
-            self::$lull--;
+      // ? A look that found nothing just before
+      if (self::$lull > 0) {
+         self::$lull--;
 
-            return 0;
-         }
+         return 0;
       }
 
       // @ `false`: nothing waits (`EAGAIN`). `''`: the FIN does.
-      $queue = @stream_socket_recvfrom($Socket, $room > 0 ? self::PULL_PEEK : 1, STREAM_PEEK);
+      $queue = @stream_socket_recvfrom($Socket, self::PULL_PEEK, STREAM_PEEK);
       if ($queue === false) {
          $this->drained = true;
          self::$lull = self::PULL_LULL;
 
          return 0;
       }
-      if ($room <= 0) {
-         return 0;
-      }
 
       // @@ Record by record: type (23 = application data), version, length
       $length = strlen($queue);
+      $room = self::PULL_BYTES - strlen($input);
       $offset = 0;
       $pulled = 0;
       $records = 0;
