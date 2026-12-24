@@ -94,10 +94,10 @@ jobs:
     if: github.event_name != 'release'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
-    # ! On PHP 8.5, the Ubuntu runner cells, Debian, Fedora and the published
-    #   image block; on PHP 8.6, ubuntu-24.04, Debian and Fedora. The other
-    #   cells are experimental: they report but never block, and a red one
-    #   leaves the run green — read its own job. Promote a cell
+    # ! The Ubuntu runner cells, Debian, Fedora and the published image block,
+    #   on PHP 8.5 and on PHP 8.6. The other cells are experimental: they
+    #   report but never block, and a red one leaves the run green — read its
+    #   own job. Promote a cell
     #   (`experimental: false`) once the failures noted on its row are fixed
     #   and it is green in three runs in a row; its job name then loses
     #   `, experimental`.
@@ -126,14 +126,10 @@ jobs:
           - docker-image
           # - macos-15
         php: ['8.5', '8.6']
-        # ! ./Dockerfile pins PHP 8.5 (`ARG PHP_IMAGE=php:8.5-cli-bookworm`):
-        #   no published Bootgly image ships PHP 8.6 yet.
-        exclude:
-          - os: docker-image
-            php: '8.6'
-          # ! Keep excluded if alpine-3.24 is unpaused before Alpine ships php86:
-          # - os: alpine-3.24
-          #   php: '8.6'
+        # ! Needed if alpine-3.24 is unpaused before Alpine ships php86:
+        # exclude:
+        #   - os: alpine-3.24
+        #     php: '8.6'
         include:
           # # Runner cells (coverage: the Xdebug state; preflight asserts it)
           # ! 1200s on every cell. Four suites at a time, a full run takes
@@ -219,8 +215,10 @@ jobs:
           # ! The published image's runtime: ./Dockerfile `base` stage. It is
           #   the only cell on GNU readline (the php images build ext-readline
           #   against it) and on `opcache.enable_cli=1` via `zz-bootgly.ini`.
-          #   `BOOTGLY_CI_JIT=0`: the suite runs on that file as shipped, with
-          #   the JIT off (preflight verifies it).
+          #   `BOOTGLY_CI_JIT=0`: the suite runs on the php.ini as shipped, with
+          #   the JIT off on PHP 8.5 and at `1054` on 8.6 (preflight verifies it).
+          #   8.6 is what the Dockerfile builds by default; 8.5 is its way back,
+          #   `--build-arg PHP_IMAGE=php:8.5-cli-bookworm`.
           - os: docker-image
             kind: container
             runner: ubuntu-24.04
@@ -228,28 +226,31 @@ jobs:
             budget: 1200
             jit: '0'
             experimental: false
-          # ! NOT what the image ships: the same image with the JIT turned on by
-          #   hand (`BOOTGLY_CI_JIT=1`: `-d opcache.jit=1054`, what
-          #   `BOOTGLY_JIT=1` does in the global command). PHP 8.5's tracing
-          #   JIT is known to crash up to 8.5.14 (php/php-src#26048), so this
-          #   cell never blocks: it shows when a PHP update cures it. The
-          #   suites that declare `JIT: false` run without the JIT here too.
+          # ! NOT what the image ships: the same image with the tracing JIT whole
+          #   (`BOOTGLY_CI_JIT=1`: `-d opcache.jit=tracing`), register allocation
+          #   included: the mode to go back to once PHP gets it right. PHP 8.6.1
+          #   still loses a local variable in it when an internal function throws
+          #   (php/php-src#24445), so this cell never blocks: it shows the suite
+          #   and the `Io\Poll` loop under that mode, and when a PHP update cures
+          #   it. The suites that declare `JIT: false` run without the JIT here too.
           - os: docker-image-jit
-            php: '8.5'
+            php: '8.6'
             kind: container
             runner: ubuntu-24.04
             image: bootgly-matrix-base
             budget: 1200
             jit: '1'
             experimental: true
-          # # PHP 8.6 cells: each stays experimental until it is green in three
-          #   runs in a row (the rule above). To promote one, delete its entry
-          #   here: the row of its OS, which blocks, then applies.
-          - os: ubuntu-24.04-arm
+          # ! The published image on its other platform, on the php.ini as shipped:
+          #   the JIT generates its code for arm64 apart, and no other cell runs
+          #   it there. `-arm` also keeps its cached image apart from x86-64's.
+          - os: docker-image-arm
             php: '8.6'
-            experimental: true
-          - os: ubuntu-26.04
-            php: '8.6'
+            kind: container
+            runner: ubuntu-24.04-arm
+            image: bootgly-matrix-base
+            budget: 1200
+            jit: '0'
             experimental: true
 
     steps:
@@ -476,11 +477,24 @@ jobs:
             "$@"
           }
           CELL_DISTRO="${CELL_OS%-jit}"
+          CELL_DISTRO="${CELL_DISTRO%-arm}"
           if [ "$CELL_DISTRO" = docker-image ]; then
-            # The PHP runtime bootgly/bootgly ships, built as the release does.
-            PHP_IMAGE=$(fetch "public.ecr.aws/docker/library/php:${CELL_PHP}-cli-bookworm")
-            retry docker build --target base \
-              --build-arg PHP_IMAGE="$PHP_IMAGE" \
+            # ! The PHP runtime bootgly/bootgly ships, built as the release does:
+            #   with no PHP_IMAGE, so the default of the Dockerfile is what this
+            #   tests. The cell of another minor builds the way back. The base is
+            #   pulled first and given the name the build asks for.
+            PHP_IMAGE=$(sed -n 's/^ARG PHP_IMAGE=//p' Dockerfile)
+            ARGUMENTS=()
+            case "$PHP_IMAGE" in
+              "php:${CELL_PHP}-"* | "php:${CELL_PHP}."*) ;;
+              *)
+                PHP_IMAGE="php:${CELL_PHP}-cli-bookworm"
+                ARGUMENTS=(--build-arg "PHP_IMAGE=$PHP_IMAGE")
+                ;;
+            esac
+            BASE=$(fetch "public.ecr.aws/docker/library/$PHP_IMAGE")
+            docker tag "$BASE" "$PHP_IMAGE"
+            retry docker build --target base "${ARGUMENTS[@]}" \
               --tag bootgly-matrix-base .
           else
             BASE=$(fetch "$CELL_BASE")

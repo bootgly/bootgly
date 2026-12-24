@@ -90,17 +90,22 @@ if (ini_get('memory_limit') !== '-1') {
    $failures[] = 'memory_limit is not -1';
 }
 
-// ? The published image: both cells that run on it verify that its shipped
-//   zz-bootgly.ini turns OPcache on for the CLI and the JIT off (that file says
-//   why). BOOTGLY_CI_JIT=0 (blocking docker-image) then runs `bootgly test` on
-//   that php.ini as it is; BOOTGLY_CI_JIT=1 (the canary docker-image-jit) turns
-//   the JIT on by hand, with `-d opcache.jit=1054`: that must work here too, or
-//   the canary would test nothing.
+// ? The published image: every cell that runs on it verifies what it ships. A
+//   non-thread-safe PHP (the Skills of an MCP server refuse a ZTS one, and
+//   `php:8.6-cli-*` is ZTS), OPcache on for the CLI, and the JIT that this PHP
+//   gets right: off on 8.5, `1054` from 8.6 (zz-bootgly.ini says why).
+//   BOOTGLY_CI_JIT=0 (docker-image, docker-image-arm) then runs `bootgly test` on that
+//   php.ini as it is; BOOTGLY_CI_JIT=1 (the canary docker-image-jit) runs it
+//   with `-d opcache.jit=tracing`: that must work here too, or the canary would
+//   test nothing.
 $CIJIT = (string) getenv('BOOTGLY_CI_JIT');
 if (in_array($CIJIT, ['', '0', '1'], true) === false) {
    $failures[] = "BOOTGLY_CI_JIT is '{$CIJIT}', not 0 or 1";
 }
 else if ($CIJIT === '0' || $CIJIT === '1') {
+   if ((bool) PHP_ZTS) {
+      $failures[] = "PHP is thread-safe (ZTS): the image must ship a non-thread-safe build (BOOTGLY_CI_JIT={$CIJIT})";
+   }
    if (filter_var(ini_get('opcache.enable'), FILTER_VALIDATE_BOOL) === false) {
       $failures[] = "opcache.enable is not enabled in shipped php.ini (BOOTGLY_CI_JIT={$CIJIT})";
    }
@@ -112,13 +117,15 @@ else if ($CIJIT === '0' || $CIJIT === '1') {
       ? $opcacheStatus['jit']
       : null;
    $mode = (string) ini_get('opcache.jit');
-   if ($mode !== 'disable' || $jitStatus === null || ($jitStatus['on'] ?? false) !== false) {
-      $failures[] = "opcache.jit is '{$mode}' in shipped php.ini: the image must ship the JIT disabled (BOOTGLY_CI_JIT={$CIJIT})";
+   $shipped = PHP_VERSION_ID < 80600 ? 'disable' : '1054';
+   if ($mode !== $shipped || $jitStatus === null || ($jitStatus['on'] ?? false) !== ($shipped !== 'disable')) {
+      $on = ($jitStatus['on'] ?? false) === true ? 'on' : 'off';
+      $failures[] = "opcache.jit is '{$mode}' in shipped php.ini and the JIT is {$on}: on PHP {$running} the image must ship '{$shipped}' (BOOTGLY_CI_JIT={$CIJIT})";
    }
    if ($CIJIT === '1') {
-      exec(escapeshellarg(PHP_BINARY) . " -d opcache.jit=1054 -r 'exit((opcache_get_status(false)[\"jit\"][\"on\"] ?? false) === true ? 0 : 1);'", $answer, $code);
+      exec(escapeshellarg(PHP_BINARY) . " -d opcache.jit=tracing -r 'exit((opcache_get_status(false)[\"jit\"][\"on\"] ?? false) === true ? 0 : 1);'", $answer, $code);
       if ($code !== 0) {
-         $failures[] = '`-d opcache.jit=1054` does not turn the JIT on (BOOTGLY_CI_JIT=1)';
+         $failures[] = '`-d opcache.jit=tracing` does not turn the JIT on (BOOTGLY_CI_JIT=1)';
       }
    }
 }
@@ -187,6 +194,8 @@ else {
 $kernel = php_uname('r');
 $machine = php_uname('m');
 $version = PHP_VERSION;
+$build = (bool) PHP_ZTS ? 'ZTS' : 'NTS';
+$loop = class_exists('Io\\Poll\\Context') ? 'Io\\Poll' : 'stream_select()';
 $user = posix_getpwuid(posix_geteuid());
 $account = is_array($user) ? $user['name'] : 'NO PASSWD ENTRY';
 $UID = posix_geteuid();
@@ -196,7 +205,7 @@ $INI = php_ini_loaded_file() ?: '(none)';
 $scanned = str_replace(["\n", ' '], '', (string) php_ini_scanned_files());
 $CLI = ini_get('opcache.enable_cli') ?: '0';
 $JIT = ini_get('opcache.jit') ?: 'unset';
-$JITNote = $CIJIT === '1' ? ' (test run: opcache.jit=1054)' : '';
+$JITNote = $CIJIT === '1' ? ' (test run: opcache.jit=tracing)' : '';
 $enabled = implode(',', $modes) ?: 'off';
 $xdebug = extension_loaded('xdebug') ? $enabled : 'absent';
 $readline = defined('READLINE_LIB') ? READLINE_LIB : 'unknown';
@@ -204,7 +213,7 @@ $iconv = defined('ICONV_IMPL') ? ICONV_IMPL : 'unknown';
 
 echo <<<REPORT
 preflight: {$system} · {$libc} · kernel {$kernel} · {$machine}
-preflight: PHP {$version} · user {$account} ({$UID}) · PID 1 {$init} · nofile {$files}
+preflight: PHP {$version} {$build} · loop {$loop} · user {$account} ({$UID}) · PID 1 {$init} · nofile {$files}
 preflight: php.ini {$INI} · scanned {$scanned}
 preflight: opcache.enable_cli={$CLI} opcache.jit={$JIT}{$JITNote} · xdebug {$xdebug} · readline {$readline} · iconv {$iconv}
 
