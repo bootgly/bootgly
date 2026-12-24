@@ -55,6 +55,7 @@ use Generator;
 use ReflectionClass;
 use ReflectionProperty;
 use RuntimeException;
+use Throwable;
 
 use const Bootgly\WPI;
 use Bootgly\ACI\Tests\Assertion;
@@ -100,10 +101,14 @@ return new Test(
       TCP_Server_CLI::$connectionIdleTimeout = 0;
 
       $directory = sys_get_temp_dir() . '/bootgly-1.161-' . getmypid();
+      // ! The retained-byte ledger is worker-wide, shared with every later suite of this process
+      $entered = TCP_Server_CLI::$pendingBytes;
       $Sockets = [];
+      /** @var array<int,Connection> $Connections */
+      $Connections = [];
       $port = 55900;
       /** @return array{0: Decoder_HTTP2, 1: Connection} */
-      $Connect = static function () use (&$Sockets, &$port): array {
+      $Connect = static function () use (&$Sockets, &$Connections, &$port): array {
          $Pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
          if ($Pair === false) {
             throw new RuntimeException('stream_socket_pair failed');
@@ -111,7 +116,7 @@ return new Test(
          stream_set_blocking($Pair[0], false);
          stream_set_blocking($Pair[1], false);
          $Sockets[] = $Pair[1];
-         $Connection = new Connection($Pair[0], '127.0.0.1', ++$port);
+         $Connections[] = $Connection = new Connection($Pair[0], '127.0.0.1', ++$port);
          $Decoder = new Decoder_HTTP2;
          $wire = HTTP2::PREFACE . Frame::pack(HTTP2::FRAME_SETTINGS, 0, 0);
          $Decoder->decode($Connection, $wire, strlen($wire));
@@ -707,8 +712,29 @@ return new Test(
             ->expect([$deadlines, $answers])
             ->to->be([[Decoder_Downloading::BODY_DEADLINE, 10, 300], [['408 RST 0', false], ['408 RST 0', false], ['RST 11', false]]])
             ->assert();
+
+         // # Nothing of all this stays charged once the connections close: what a peer never read included
+         foreach ($Connections as $Connection) {
+            $Connection->close();
+         }
+         $left = TCP_Server_CLI::$pendingBytes - $entered;
+         yield new Assertion(
+            description: 'The worker ledger is back where it was',
+            fallback: "It is {$left} bytes above"
+         )
+            ->expect($left)
+            ->to->be(0)
+            ->assert();
       }
       finally {
+         foreach ($Connections as $Connection) {
+            try {
+               $Connection->close();
+            }
+            catch (Throwable) {
+               // Teardown only.
+            }
+         }
          if ($OldServer !== null) {
             $WPI->Server = $OldServer;
          }
