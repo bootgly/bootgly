@@ -38,7 +38,7 @@ function clean (string $path): void
 return new Test(
    description: 'Database: SQL seeders discover create and load seeder objects',
    test: function () {
-      $path = BOOTGLY_STORAGE_DIR . 'tests/seeders-files-' . uniqid();
+      $path = BOOTGLY_STORAGE_DIR . 'tests/seeders-files-' . uniqid('', true);
       $Seeders = new Seeders($path);
 
       $file = $Seeders->create('Demo Users');

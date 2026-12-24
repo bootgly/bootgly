@@ -29,6 +29,14 @@ use Bootgly\API\Projects;
 return new Test(
    description: 'It should refuse invalid metadata and store quoted metadata safely, end to end',
    test: function () {
+      // ? It writes in `projects/` and in its registry: never in the checkout that runs it
+      $Own = (require __DIR__ . '/fixtures/own_checkout.php')(__FILE__);
+      if ($Own !== null) {
+         yield from $Own;
+
+         return;
+      }
+
       $Command = new ProjectsCommand;
 
       // ! The real registry is mutated by the success section — snapshot it,

@@ -14,7 +14,7 @@ return new Test(
    test: new Assertions(function () {
       // !
       $storage = Config::locate() . '/templates/';
-      $file = sys_get_temp_dir() . '/bootgly-' . uniqid() . '.template.php';
+      $file = sys_get_temp_dir() . '/bootgly-' . uniqid('', true) . '.template.php';
       // The cache entry is identified by observation, not by rebuilding the key: it also
       // carries the compiler identity (see BUGS TPL-15), which this spec does not pin.
       $before = array_flip(glob($storage . '*.php') ?: []);
@@ -70,8 +70,8 @@ return new Test(
       $protection = (int) ini_get('opcache.file_update_protection');
       if ($protection > 0) {
          $originalRequestTime = $_SERVER['REQUEST_TIME'] ?? null;
-         $fileBackdate = sys_get_temp_dir() . '/bootgly-' . uniqid() . '.template.php';
-         $fileFresh = sys_get_temp_dir() . '/bootgly-' . uniqid() . '.template.php';
+         $fileBackdate = sys_get_temp_dir() . '/bootgly-' . uniqid('', true) . '.template.php';
+         $fileFresh = sys_get_temp_dir() . '/bootgly-' . uniqid('', true) . '.template.php';
          try {
             $requestTime = time() + 100;
             $_SERVER['REQUEST_TIME'] = $requestTime;

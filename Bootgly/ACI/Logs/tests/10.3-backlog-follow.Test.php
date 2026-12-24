@@ -2,13 +2,13 @@
 
 use Bootgly\ACI\Logs\Backlog;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 
 
 return new Test(
    description: 'Backlog::following() yields only appended NDJSON, surviving rotation and new files',
    test: function () {
-      $dir = sys_get_temp_dir() . '/bootgly-backlog-follow-' . uniqid();
-      mkdir($dir, 0o775, true);
+      $dir = Temporaries::reserve('backlog-follow');
       file_put_contents("$dir/App.log", "{\"message\":\"old\"}\n");
 
       $Backlog = new Backlog($dir);

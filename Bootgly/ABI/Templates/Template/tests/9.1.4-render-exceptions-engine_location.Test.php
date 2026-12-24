@@ -13,7 +13,7 @@ return new Test(
    test: new Assertions(function () {
       // !
       $path = Template::$path;
-      $file = sys_get_temp_dir() . '/bootgly-' . uniqid() . '.template.php';
+      $file = sys_get_temp_dir() . '/bootgly-' . uniqid('', true) . '.template.php';
 
       try {
          // @ Invalid

@@ -8,7 +8,7 @@ use Bootgly\ACI\Tests\Suite\Test;
 return new Test(
    description: 'Cache(File): store/fetch round-trips for scalars, arrays and objects',
    test: function () {
-      $dir = sys_get_temp_dir() . '/bootgly-cache-test-' . uniqid();
+      $dir = sys_get_temp_dir() . '/bootgly-cache-test-' . uniqid('', true);
       // ! Objects are opt-in: the driver reconstructs only the classes the
       //   application declared, so a tampered store cannot revive a gadget
       $Cache = new Cache([

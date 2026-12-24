@@ -12,6 +12,7 @@
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 
 
@@ -80,14 +81,7 @@ $Server->on(Events::DatagramReceive, static fn (string $input): string => (strin
 $Server->start();
 PHP;
 
-      // @ Find a free loopback port below the ephemeral range: no socket bound
-      //   to port 0, here or in another process, takes it before the server does
-      do {
-         $port = random_int(20_000, 32_000);
-         $Socket = socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
-         $free = @socket_bind($Socket, '127.0.0.1', $port);
-         socket_close($Socket);
-      } while ($free === false);
+      $port = Ports::reserve('udp');
       $limit = BOOTGLY_STORAGE_DIR . "revive-refusal-{$port}.limit";
       @unlink($limit);
       @unlink("{$limit}.applied");

@@ -12,6 +12,7 @@
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
 
@@ -77,12 +78,7 @@ $Server->on(Events::DatagramReceive, static fn (string $input): string => (strin
 $Server->start();
 PHP;
 
-      $Reservation = stream_socket_server('udp://127.0.0.1:0', $code, $message, STREAM_SERVER_BIND);
-      $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-      $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-      if (is_resource($Reservation)) {
-         fclose($Reservation);
-      }
+      $port = Ports::reserve('udp');
       $flag = BOOTGLY_STORAGE_DIR . "udp-revive-state-refusal-{$port}.flag";
       @unlink($flag);
 
@@ -266,12 +262,7 @@ $Server->on(Events::DatagramReceive, static fn (string $input): string => (strin
 $Server->start();
 PHP;
 
-         $Reservation2 = stream_socket_server('udp://127.0.0.1:0', $code, $message, STREAM_SERVER_BIND);
-         $name2 = is_resource($Reservation2) ? (string) stream_socket_get_name($Reservation2, false) : '';
-         $port2 = (int) substr($name2, (int) strrpos($name2, ':') + 1);
-         if (is_resource($Reservation2)) {
-            fclose($Reservation2);
-         }
+         $port2 = Ports::reserve('udp');
 
          $storage = (string) realpath(Temporaries::reserve('udp-pause-resume-refusal'));
          chmod($storage, 0755);

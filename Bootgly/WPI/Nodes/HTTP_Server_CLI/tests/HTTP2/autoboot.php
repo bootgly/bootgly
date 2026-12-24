@@ -73,11 +73,12 @@ return new Suite(
 
       // @ A project context is required for the process state lock.
       if ( ! defined('BOOTGLY_PROJECT') ) {
-         $projectFile = BOOTGLY_ROOT_DIR . 'projects/Demo/HTTP_Server_CLI/HTTP_Server_CLI.Project.php';
+         // ! A copy: the suites of one process share it, and some cases write in it
+         $projectFile = BOOTGLY_ROOT_DIR . 'Bootgly/WPI/Nodes/HTTP_Server_CLI/tests/fixtures/demo_project.php';
          $TestProject = require $projectFile;
          define('BOOTGLY_PROJECT', $TestProject);
       }
-      $largeFile = BOOTGLY_ROOT_DIR . 'projects/Demo/HTTP_Server_CLI/statics/h2-s4-large.bin';
+      $largeFile = BOOTGLY_PROJECT->path . 'statics/h2-s4-large.bin';
       if (is_file($largeFile) === false) {
          $Handler = fopen($largeFile, 'wb');
          if ($Handler !== false) {

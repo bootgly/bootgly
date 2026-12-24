@@ -12,6 +12,7 @@
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\WPI\Interfaces\UDP_Server_CLI;
@@ -140,21 +141,9 @@ return new Test(
       /** @var array<int,array{0:mixed,1:int}> $sessions every launched [process, session leader] not yet torn down, by leader */
       $sessions = [];
 
-      /** A port free on both loopback families. */
+      /** A port free on both families, and remembered. */
       $Reserve = static function () use (&$ports): int {
-         $Context = stream_context_create(['socket' => ['ipv6_v6only' => false]]);
-         $Reservation = @stream_socket_server('udp://[::]:0', $code, $message, STREAM_SERVER_BIND, $Context);
-         if ($Reservation === false) {
-            $Reservation = stream_socket_server('udp://0.0.0.0:0', $code, $message, STREAM_SERVER_BIND);
-         }
-         $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-         if (is_resource($Reservation)) {
-            fclose($Reservation);
-         }
-         $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-         $ports[] = $port;
-
-         return $port;
+         return $ports[] = Ports::reserve('udp');
       };
       /** Launch the embedded fixture: [process, session leader PID, log file]. */
       $Launch = static function (

@@ -30,13 +30,12 @@ use function rmdir;
 use function shell_exec;
 use function str_contains;
 use function str_starts_with;
-use function sys_get_temp_dir;
 use function trim;
-use function uniqid;
 use function unlink;
 use function usleep;
 
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 
 
 /**
@@ -51,9 +50,7 @@ return new Test(
    description: '`project stop`: a master that ignores SIGTERM has its retirees ended with its workers',
    test: function () {
       // ! Scratch working base: registry + one project + its pids directory
-      $temporary = sys_get_temp_dir();
-      $unique = uniqid();
-      $base = "{$temporary}/bootgly-stopretirees-{$unique}";
+      $base = Temporaries::reserve('stopretirees');
       mkdir("$base/projects/Scratch", 0o775, true);
       mkdir("$base/storage/pids", 0o755, true);
       file_put_contents(

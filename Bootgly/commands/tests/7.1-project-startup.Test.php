@@ -34,8 +34,6 @@ use function scandir;
 use function str_contains;
 use function stream_get_contents;
 use function symlink;
-use function sys_get_temp_dir;
-use function uniqid;
 use function unlink;
 use ReflectionMethod;
 use ReflectionProperty;
@@ -391,8 +389,7 @@ PHP;
             @unlink($staged);
             @unlink("{$staging}/bootgly-Demo-HTTP_Server_CLI.queue.service");
             @rmdir($staging);
-            $elsewhere = sys_get_temp_dir() . '/bootgly-staging-' . uniqid();
-            mkdir($elsewhere, 0700);
+            $elsewhere = Temporaries::reserve('staging');
             symlink($elsewhere, $staging);
             [$linkResult, $linkOutput] = $stageProbe(['startup', $project]);
             $planted = is_file("{$elsewhere}/{$unit}");
@@ -419,8 +416,7 @@ PHP;
             );
 
             // # Units at this project's path that are not its own: named, never touched
-            $scratch = sys_get_temp_dir() . '/bootgly-units-' . uniqid() . '/';
-            mkdir($scratch, 0700);
+            $scratch = Temporaries::reserve('units') . '/';
             $directory = Service::$directory;
             Service::$directory = $scratch;
             try {

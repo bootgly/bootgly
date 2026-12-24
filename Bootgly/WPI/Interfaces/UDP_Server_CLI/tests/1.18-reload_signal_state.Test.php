@@ -13,6 +13,7 @@ use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\API\Endpoints\Server\Modes;
@@ -133,21 +134,6 @@ return new Test(
       || function_exists('proc_open') === false
       || is_readable('/proc/self/status') === false,
    test: new Assertions(Case: function (): Generator {
-      /**
-       * A free loopback UDP port below the ephemeral range: no socket bound to
-       * port 0, here or in another process, takes it before the server does.
-       */
-      $Reserve = static function (): int {
-         do {
-            $port = random_int(20_000, 32_000);
-            $Socket = socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
-            $free = @socket_bind($Socket, '127.0.0.1', $port);
-            socket_close($Socket);
-         } while ($free === false);
-
-         return $port;
-      };
-
       $Client = stream_socket_server('udp://127.0.0.1:0', $code, $message, STREAM_SERVER_BIND);
       stream_set_blocking($Client, false);
       /** Ask the worker on $port until $Accept takes a reply, within a hard deadline. */
@@ -239,8 +225,8 @@ return new Test(
        * Hand one serving probe to $Act and leave nothing of it behind: [what
        * $Act observed, whether the session group is gone].
        */
-      $Run = static function (string $moment, Closure $Act) use ($Reserve, $Launch, $Poll, $Teardown): array {
-         $port = $Reserve();
+      $Run = static function (string $moment, Closure $Act) use ($Launch, $Poll, $Teardown): array {
+         $port = Ports::reserve('udp');
          [$Process, $master] = $Launch($port, $moment);
          try {
             $Served = $Poll($port, static fn (array $Data): bool => true, 10.0);

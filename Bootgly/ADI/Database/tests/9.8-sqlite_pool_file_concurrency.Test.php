@@ -10,7 +10,7 @@ return new Test(
    skip: extension_loaded('sqlite3') === false,
    test: function () {
       $directory = sys_get_temp_dir();
-      $file = $directory . '/bootgly-sqlite-' . uniqid() . '.db';
+      $file = $directory . '/bootgly-sqlite-' . uniqid('', true) . '.db';
 
       try {
          $Database = new SQL([

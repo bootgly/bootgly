@@ -12,7 +12,7 @@ return new Test(
       $saved = Record::$provenance;
 
       // # {project}/{channel} routes by provenance, sanitized (no path traversal)
-      $dir = sys_get_temp_dir() . '/bootgly-logtest-proj-' . uniqid();
+      $dir = sys_get_temp_dir() . '/bootgly-logtest-proj-' . uniqid('', true);
       $Routed = new File("$dir/{project}/{channel}.log");
 
       Record::$provenance = 'Alpha App';
@@ -41,7 +41,7 @@ return new Test(
       );
 
       // # {channel}-only paths are untouched by provenance
-      $chanDir = sys_get_temp_dir() . '/bootgly-logtest-proj-chan-' . uniqid();
+      $chanDir = sys_get_temp_dir() . '/bootgly-logtest-proj-chan-' . uniqid('', true);
       $Plain = new File("$chanDir/{channel}.log");
       Record::$provenance = 'Alpha App';
       $Plain->handle(new Record(Levels::Info, 'Web', 'plain-msg'));

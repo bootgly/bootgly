@@ -53,7 +53,7 @@ return new Test(
       // @ Invalid
       // Security: PHP open tags inside a verbatim block render as literal text
       //   and never execute (raw PHP is `@:` … `@;`, not verbatim).
-      $witness = sys_get_temp_dir() . '/bootgly-verbatim-' . uniqid();
+      $witness = sys_get_temp_dir() . '/bootgly-verbatim-' . uniqid('', true);
       @unlink($witness);
 
       $Template4 = new Template(

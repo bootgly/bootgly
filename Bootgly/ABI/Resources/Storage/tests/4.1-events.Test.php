@@ -30,7 +30,7 @@ return new Test(
          $deletes[] = $Emission->payload;
       });
 
-      $root = sys_get_temp_dir() . '/bootgly-storage-events-' . uniqid();
+      $root = sys_get_temp_dir() . '/bootgly-storage-events-' . uniqid('', true);
       $Storage = new Storage(['disks' => ['local' => ['driver' => 'local', 'root' => $root]]]);
 
       // @ Written

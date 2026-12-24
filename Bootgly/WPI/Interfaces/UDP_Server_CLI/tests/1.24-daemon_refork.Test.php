@@ -12,6 +12,7 @@
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 
 
@@ -63,12 +64,7 @@ $Server->start();
 PHP;
 
       // @ Reserve a free loopback port.
-      $Reservation = stream_socket_server('udp://127.0.0.1:0', $code, $message, STREAM_SERVER_BIND);
-      $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-      $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-      if (is_resource($Reservation)) {
-         fclose($Reservation);
-      }
+      $port = Ports::reserve('udp');
 
       $Environment = (array) getenv();
       $Environment['UDP_DAEMON_AUTOBOOT'] = BOOTGLY_ROOT_DIR . 'autoboot.php';

@@ -125,7 +125,7 @@ class RecordingSQL extends SQL
 return new Test(
    description: 'Database: SQL seed runner follows each INSERT with its identity resync',
    test: function () {
-      $path = BOOTGLY_STORAGE_DIR . 'tests/seeders-resync-runner-' . uniqid();
+      $path = BOOTGLY_STORAGE_DIR . 'tests/seeders-resync-runner-' . uniqid('', true);
       // ! The Cookbook polls seeder, without any hand-written setval()
       $polls = <<<'PHP'
 <?php

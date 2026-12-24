@@ -3112,19 +3112,22 @@ return new Test(
             });
             $Loop->loop();
          };
-         $armGcFork = static function (int $parentPid, int &$childRc, int $delta): void {
+         $armGcFork = static function (int $parentPid, int &$childRc, int $delta, null|Poll $Stopped = null): void {
             gc_collect_cycles();
-            $A = new class($parentPid, $childRc) {
+            $A = new class($parentPid, $childRc, $Stopped) {
                public mixed $other = null;
                private int $parentPid;
                private int $childRc;
-               public function __construct (int $parentPid, int &$childRc) { $this->parentPid = $parentPid; $this->childRc = &$childRc; }
+               // ! The loop of the parent, when it ends with the child
+               private null|Poll $Stopped;
+               public function __construct (int $parentPid, int &$childRc, null|Poll $Stopped) { $this->parentPid = $parentPid; $this->childRc = &$childRc; $this->Stopped = $Stopped; }
                public function __destruct ()
                {
                   if (getmypid() !== $this->parentPid) { return; }
                   $p = pcntl_fork();
                   if ($p === 0) { return; }
                   if ($p > 0) { pcntl_waitpid($p, $st); $this->childRc = pcntl_wifexited($st) ? pcntl_wexitstatus($st) : -1; }
+                  if ($this->Stopped !== null) { $this->Stopped->loop = false; }
                }
             };
             $B = new stdClass;
@@ -3328,7 +3331,8 @@ return new Test(
          $results['r23_h1_pkg_loop'] = [$h1aReadWriteOk, $h1bReadWriteOk];
 
          // 9b) R23-H2 / R24-H13 / R24-H3: Kernel::flush() GC fork, $flushed bypass mutant-killer, and intra-flush stream_close() guard
-         $h2Ok = true;
+         // ! Each fork that went wrong, by name: its exit code and what the parent read after it
+         $h2Fails = [];
          foreach ([7, 8, 9, 10] as $delta) {
             $Loop = new Poll($Connections);
             $Pair = $pair();
@@ -3368,12 +3372,12 @@ return new Test(
             fwrite($Pair[1], 'mom');
             $serve($Loop, $Counter, 3);
             if ($childRcH2 !== 0 || $Counter->bytes !== 3) {
-               $h2Ok = false;
+               $h2Fails[] = "flush {$delta}: exit {$childRcH2}, {$Counter->bytes} bytes";
             }
             $Loop->destroy();
             fclose($Pair[0]); fclose($Pair[1]); fclose($Dirty[0]); fclose($Dirty[1]);
          }
-         // 9b2) R24-H13: kill $flushed bypass on Poll.php:915 — child MUST enter await()->renew() immediately (<100ms), NOT block 300ms in parent epoll wait()
+         // 9b2) R24-H13: kill $flushed bypass on Poll.php:915 — child MUST enter await()->renew() at once, NOT block in the parent's epoll wait() until its timer
          $schemeH2b = 'r24h2bwrap' . getmypid();
          $WrapH2b = new class {
             /** @var null|resource */
@@ -3401,7 +3405,6 @@ return new Test(
          };
          stream_wrapper_register($schemeH2b, $WrapH2b::class);
          try {
-            $h2BypassOk = true;
             foreach ([8, 9, 10] as $deltaB) {
                $Loop = new Poll($Connections);
                $Pair = $pair();
@@ -3418,38 +3421,45 @@ return new Test(
                $Loop->add($Dirty[0], Poll::EVENT_WRITE, null);
                $parentPid = getmypid();
                $childRcB = -1;
-               $renewedInChild = false;
-               $t0 = 0.0;
-               $WrapH2b::$OnCast = static function () use ($Loop, $Pair, $parentPid, &$renewedInChild): mixed {
+               // ! What came first in the child, not how long it took: a machine
+               //   that runs the child late is no defect of `Poll`, and a child
+               //   blocked in the parent's epoll leaves it by the timer, which is
+               //   there for that alone: the parent stops when its child has left
+               $first = 'nothing';
+               $WrapH2b::$OnCast = static function () use ($Loop, $Pair, $parentPid, &$first): mixed {
                   if (getmypid() !== $parentPid) {
-                     $renewedInChild = true;
+                     $first = $first === 'nothing' ? 'renewal' : $first;
                      $Loop->loop = false;
                   }
 
                   return $Pair[0];
                };
-               $Loop->defer(microtime(true) - 1.0, static function () use ($Loop, $Dirty, $armGcFork, $parentPid, &$childRcB, &$t0, $deltaB): void {
+               $Loop->defer(microtime(true) - 1.0, static function () use ($Loop, $Dirty, $armGcFork, $parentPid, &$childRcB, $deltaB): void {
                   $Loop->del($Dirty[0], Poll::EVENT_WRITE);
-                  $t0 = microtime(true);
-                  $armGcFork($parentPid, $childRcB, $deltaB);
+                  $armGcFork($parentPid, $childRcB, $deltaB, $Loop);
                });
-               $Loop->defer(microtime(true) + 0.30, static function () use ($Loop): void { $Loop->loop = false; });
+               $Loop->defer(microtime(true) + 5.0, static function () use ($Loop, &$first): void {
+                  $first = $first === 'nothing' ? 'timer' : $first;
+                  $Loop->loop = false;
+               });
                $Loop->loop();
                if (getmypid() !== $parentPid) {
-                  $elapsedMs = (microtime(true) - $t0) * 1000.0;
-                  exit($renewedInChild && $elapsedMs < 150.0 ? 0 : 1);
+                  exit(match ($first) { 'renewal' => 0, 'timer' => 2, default => 3 });
                }
                if ($childRcB !== 0) {
-                  $h2BypassOk = false;
+                  $h2Fails[] = "bypass {$deltaB}: exit {$childRcB} (2: its timer came before the renewal, 3: it left with neither)";
                }
                $Loop->destroy();
                fclose($WCast);
                fclose($Pair[0]); fclose($Pair[1]); fclose($Dirty[0]); fclose($Dirty[1]);
+               // ? One hung child is enough: each one costs its whole timer
+               if ($childRcB !== 0) {
+                  break;
+               }
             }
 
             // 9b3) R24-H3 / R24-H13 / R25-H8: 2-dirty-watcher flush() deleting $Dirty2[0] (modifyEvents) BEFORE $WDel (mask===0)
             // at delta=[7,8,9] kills reverting R24-H3 / Kernel::flush() gc_disable()
-            $h3FlushOk = true;
             foreach ([7, 8, 9] as $deltaF) {
                $Loop = new Poll($Connections);
                $Pair = $pair();
@@ -3492,13 +3502,10 @@ return new Test(
                fwrite($Pair[1], 'mom');
                $serve($Loop, $Counter, 3);
                if ($childRcF !== 0 || $Counter->bytes !== 3) {
-                  $h3FlushOk = false;
+                  $h2Fails[] = "close {$deltaF}: exit {$childRcF}, {$Counter->bytes} bytes";
                }
                $Loop->destroy();
                fclose($Pair[0]); fclose($Pair[1]); fclose($WInner[0]); fclose($WInner[1]); fclose($Dirty2[0]); fclose($Dirty2[1]);
-            }
-            if ($h2BypassOk === false || $h3FlushOk === false) {
-               $h2Ok = false;
             }
          }
          finally {
@@ -3507,7 +3514,7 @@ return new Test(
             $WrapH2b::$OnClose = null;
             @stream_wrapper_unregister($schemeH2b);
          }
-         $results['r23_h2_flush_gc'] = $h2Ok;
+         $results['r23_h2_flush_gc'] = $h2Fails === [] ? true : $h2Fails;
 
          // 9c) R23-H5 / R24-H14: rebind inside $FH5 (not $Leave) + sweep delta [3, 4] so GC fires at $Enter = null, killing R23-H5 revert
          $h5Ok = true;

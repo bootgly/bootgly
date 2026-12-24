@@ -9,7 +9,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handlers\Cache;
 return new Test(
    description: 'Session Cache handler: write/read/destroy round-trip + session ID hygiene',
    test: function () {
-      $dir = sys_get_temp_dir() . '/bootgly-session-test-' . uniqid();
+      $dir = sys_get_temp_dir() . '/bootgly-session-test-' . uniqid('', true);
       $Handler = new Cache(new CacheResource([
          'driver' => 'file',
          'path' => $dir,

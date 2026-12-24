@@ -15,7 +15,7 @@ return new Test(
       //   must see the directives it expects
       $storage = Config::locate() . '/templates/';
       $beforeCaches = array_flip(glob($storage . '*.php') ?: []);
-      $file = sys_get_temp_dir() . '/bootgly-' . uniqid() . '.template.php';
+      $file = sys_get_temp_dir() . '/bootgly-' . uniqid('', true) . '.template.php';
       try {
          // ! A token no shipped directive matches
          $source = '@probe; and text';

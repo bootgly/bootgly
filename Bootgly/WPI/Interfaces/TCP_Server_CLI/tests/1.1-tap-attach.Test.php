@@ -8,25 +8,22 @@ use function assert;
 use function fclose;
 use function file_exists;
 use function fread;
-use function mkdir;
 use function rmdir;
 use function stream_set_blocking;
 use function stream_socket_client;
 use function strlen;
-use function sys_get_temp_dir;
-use function uniqid;
 use function unlink;
 use function usleep;
 
 use Bootgly\ABI\IO\IPC\Pipe as IPCPipe;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 
 
 return new Test(
    description: 'Tap hub: attach arms once, every session receives every frame, last detach disarms once',
    test: function () {
-      $dir = sys_get_temp_dir() . '/bootgly-tap-' . uniqid();
-      mkdir($dir, 0o700, true);
+      $dir = Temporaries::reserve('tap');
       $path = "$dir/probe.logs.sock";
 
       $Pipe = new IPCPipe(STREAM_SOCK_DGRAM);

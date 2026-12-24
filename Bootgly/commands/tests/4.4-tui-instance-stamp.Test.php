@@ -12,19 +12,18 @@ use function mkdir;
 use function rmdir;
 use function shell_exec;
 use function str_contains;
-use function sys_get_temp_dir;
 use function trim;
-use function uniqid;
 use function unlink;
 
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 
 
 return new Test(
    description: 'A bare TUI stamps its master PID as the record instance before forking the Client (no launcher involved)',
    test: function () {
       // ! Scratch working base: no project registry at all — Input::reading() owns the claim
-      $base = sys_get_temp_dir() . '/bootgly-tuistamp-' . uniqid();
+      $base = Temporaries::reserve('tuistamp');
       mkdir("$base/storage", 0o755, true);
 
       $environment = 'BOOTGLY_TUI_STAMP_ROOT=' . escapeshellarg(BOOTGLY_ROOT_BASE)

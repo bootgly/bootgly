@@ -8,7 +8,7 @@ use Bootgly\ACI\Tests\Suite\Test;
 return new Test(
    description: 'Cache(File): resolve computes on miss, reuses on hit, treats stored null as miss',
    test: function () {
-      $dir = sys_get_temp_dir() . '/bootgly-cache-test-' . uniqid();
+      $dir = sys_get_temp_dir() . '/bootgly-cache-test-' . uniqid('', true);
       $Cache = new Cache(['driver' => 'file', 'path' => $dir, 'prefix' => 't:']);
 
       // @ Miss: computes and stores

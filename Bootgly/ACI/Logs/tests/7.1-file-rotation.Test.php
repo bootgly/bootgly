@@ -17,7 +17,7 @@ return new Test(
       Display::show(Display::MESSAGE);
 
       // # Size-based rotation, keep 3
-      $sizeDir = sys_get_temp_dir() . '/bootgly-logtest-size-' . uniqid();
+      $sizeDir = sys_get_temp_dir() . '/bootgly-logtest-size-' . uniqid('', true);
       $sizePath = "$sizeDir/app.log";
 
       $Logger = new Logger('f');
@@ -45,7 +45,7 @@ return new Test(
       );
 
       // # Daily rotation (size disabled)
-      $dayDir = sys_get_temp_dir() . '/bootgly-logtest-day-' . uniqid();
+      $dayDir = sys_get_temp_dir() . '/bootgly-logtest-day-' . uniqid('', true);
       $dayPath = "$dayDir/d.log";
 
       $Daily = new Logger('f');
@@ -70,7 +70,7 @@ return new Test(
       );
 
       // # {channel} placeholder routes records to one file per channel
-      $chanDir = sys_get_temp_dir() . '/bootgly-logtest-chan-' . uniqid();
+      $chanDir = sys_get_temp_dir() . '/bootgly-logtest-chan-' . uniqid('', true);
       $Routed = new File("$chanDir/{channel}.log");
       $Routed->handle(new Record(Levels::Info, 'Alpha', 'a-msg'));
       $Routed->handle(new Record(Levels::Info, 'Beta', 'b-msg'));

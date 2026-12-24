@@ -18,7 +18,7 @@ return new Test(
    description: 'scripts/observability-ship.php ships the merged snapshot as OTLP/HTTP JSON and exits 0 on a 2xx',
    test: function () {
       // ! One fresh worker snapshot for the script to merge
-      $dir = sys_get_temp_dir() . '/bootgly-obs-ship-' . uniqid();
+      $dir = sys_get_temp_dir() . '/bootgly-obs-ship-' . uniqid('', true);
       $Observability = new Observability(collectors: false);
       $Counter = new Counter(name: 'http_requests_total', labels: ['method' => 'GET']);
       $Counter->increment(by: 7);

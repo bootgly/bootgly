@@ -1,5 +1,6 @@
 <?php
 
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\API\Environment\Agent;
@@ -19,29 +20,9 @@ return new Test(
          return;
       }
 
-      // ! Free loopback ports: the child's live servers, and one that nothing
-      //   listens on (the harness must fail loudly when it never connects).
-      //   Every listener stays open until all four are bound: one closed
-      //   early hands its port back, and the kernel may give it out again
-      $Listeners = [];
-      $ports = [];
-      for ($i = 0; $i < 4; $i++) {
-         $Listener = stream_socket_server('tcp://127.0.0.1:0');
-         if ($Listener === false) {
-            break;
-         }
-         $Listeners[] = $Listener;
-         $name = (string) stream_socket_get_name($Listener, false);
-         $ports[] = (int) substr($name, strrpos($name, ':') + 1);
-      }
-      foreach ($Listeners as $Listener) {
-         fclose($Listener);
-      }
-      [$port, $dead, $hung, $still] = $ports + [0, 0, 0, 0];
-      if (in_array(0, [$port, $dead, $hung, $still], true) || count(array_unique([$port, $dead, $hung, $still])) !== 4) {
-         yield assert(assertion: false, description: 'No free loopback ports');
-         return;
-      }
+      // ! Free ports: the child's live servers, and one that nothing listens on
+      //   (the harness must fail loudly when it never connects)
+      [$port, $dead, $hung, $still] = [Ports::reserve(), Ports::reserve(), Ports::reserve(), Ports::reserve()];
 
       // ! Agent environment — the child prints the JSON report
       $environment = getenv();

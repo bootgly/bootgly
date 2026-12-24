@@ -1,6 +1,7 @@
 <?php
 
 use Bootgly\ACI\Logs\Data\Display;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\CertificateSnapshot;
@@ -197,17 +198,6 @@ return new Test(
          'stopped' => false,
       ];
 
-      $Reserve = static function (): int {
-         $Listener = @stream_socket_server('tcp://127.0.0.1:0', $code, $message);
-         if ($Listener === false) {
-            return 0;
-         }
-         $address = stream_socket_get_name($Listener, false);
-         fclose($Listener);
-         $separator = is_string($address) ? strrpos($address, ':') : false;
-
-         return $separator === false ? 0 : (int) substr($address, $separator + 1);
-      };
       $Wait = static function (Closure $Condition, float $seconds = 8.0): bool {
          $deadline = microtime(true) + $seconds;
          do {
@@ -422,9 +412,9 @@ return new Test(
             throw new RuntimeException('could not create isolated storage');
          }
 
-         $mainPort = $Reserve();
+         $mainPort = Ports::reserve();
          do {
-            $gatePort = $Reserve();
+            $gatePort = Ports::reserve();
          } while ($gatePort === $mainPort && $gatePort !== 0);
          if ($mainPort < 1024 || $gatePort < 1024) {
             throw new RuntimeException('could not reserve two unprivileged loopback ports');

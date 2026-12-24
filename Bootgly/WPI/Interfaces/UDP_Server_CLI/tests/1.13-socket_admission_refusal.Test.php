@@ -12,6 +12,7 @@
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 
 
@@ -103,15 +104,7 @@ PHP;
        * @return array{exit:null|int,served:bool,output:string,clean:bool}
        */
       $Run = static function (int $pad, int $padw, Closure $Done) use ($Script): array {
-         // @ Find a free loopback port below the ephemeral range: no socket
-         //   bound to port 0 — the client below, another process — takes it
-         //   before the server does
-         do {
-            $port = random_int(20_000, 32_000);
-            $Socket = socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
-            $free = @socket_bind($Socket, '127.0.0.1', $port);
-            socket_close($Socket);
-         } while ($free === false);
+         $port = Ports::reserve('udp');
 
          $Environment = (array) getenv();
          $Environment['UDP_REFUSAL_AUTOBOOT'] = BOOTGLY_ROOT_DIR . 'autoboot.php';

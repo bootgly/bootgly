@@ -45,7 +45,7 @@ return new Test(
          $File22 = new File('');
          $File22->open(File::CREATE_EXCLUSIVE_READ_WRITE_MODE);
          yield assert(
-            assertion: is_resource($File21->handler) === false,
+            assertion: is_resource($File22->handler) === false,
             description: 'Invalid File #2.2 handler in empty File!'
          );
          $File22->close();

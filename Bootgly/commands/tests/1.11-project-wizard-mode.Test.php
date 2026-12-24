@@ -13,6 +13,7 @@ namespace Bootgly\commands;
 
 use const BOOTGLY_ROOT_DIR;
 use const GLOB_ONLYDIR;
+use const PHP_BINARY;
 use function array_diff;
 use function assert;
 use function escapeshellarg;
@@ -48,6 +49,14 @@ use Bootgly\API\Projects;
 return new Test(
    description: 'The wizard opens on the imported projects and creating nothing is the first mode',
    test: function () {
+      // ? It writes in `projects/` and in its registry: never in the checkout that runs it
+      $Own = (require __DIR__ . '/fixtures/own_checkout.php')(__FILE__);
+      if ($Own !== null) {
+         yield from $Own;
+
+         return;
+      }
+
       // ! Platforms stopped being a question: a prepared kit carries every
       //   shipped project, so the wizard's Mode step leads with "use what is
       //   already here". Driven through the real binary with a forced TTY —
@@ -105,7 +114,7 @@ return new Test(
       //   step would look for a substring the stream never carries.
       $run = static function (array $arguments = [], string $input = "\n") use (&$output): int {
          $Process = proc_open(
-            ['php', BOOTGLY_ROOT_DIR . 'bootgly', 'projects', 'create', ...$arguments],
+            [PHP_BINARY, BOOTGLY_ROOT_DIR . 'bootgly', 'projects', 'create', ...$arguments],
             [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $pipes,
             BOOTGLY_ROOT_DIR,

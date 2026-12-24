@@ -75,7 +75,7 @@ return new Test(
          'secure' => ['mode' => 'disable'],
          'pool' => ['min' => 0, 'max' => 1],
       ];
-      $path = BOOTGLY_STORAGE_DIR . 'tests/schema-mysql-lock-' . uniqid() . '/';
+      $path = BOOTGLY_STORAGE_DIR . 'tests/schema-mysql-lock-' . uniqid('', true) . '/';
       if (is_dir($path) === false) {
          mkdir($path, 0775, true);
       }

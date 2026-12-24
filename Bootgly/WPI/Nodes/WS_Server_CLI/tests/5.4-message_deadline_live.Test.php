@@ -13,6 +13,7 @@ use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\WPI\Nodes\WS_Server_CLI;
@@ -78,12 +79,7 @@ return new Test(
       || function_exists('proc_open') === false,
    test: new Assertions(Case: function (): Generator {
       // @ Reserve a free loopback port.
-      $Reservation = stream_socket_server('tcp://127.0.0.1:0', $code, $message);
-      $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-      $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-      if (is_resource($Reservation)) {
-         fclose($Reservation);
-      }
+      $port = Ports::reserve('tcp');
 
       /** A masked client frame: header and payload. */
       $Frame = static function (int $opcode, bool $fin, string $payload, null|int $announce = null): string {
@@ -246,12 +242,7 @@ return new Test(
          ->assert();
 
       // @ Heartbeat off, idle timeout of an hour: the tick follows the wall time
-      $Reservation = stream_socket_server('tcp://127.0.0.1:0', $code, $message);
-      $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-      $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-      if (is_resource($Reservation)) {
-         fclose($Reservation);
-      }
+      $port = Ports::reserve('tcp');
       $Process = proc_open(
          [PHP_BINARY, __FILE__, '--ws-message-deadline-probe', BOOTGLY_ROOT_BASE, (string) $port, 'idle'],
          [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],

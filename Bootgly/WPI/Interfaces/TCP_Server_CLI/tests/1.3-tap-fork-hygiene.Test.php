@@ -10,20 +10,18 @@ use function fclose;
 use function file_exists;
 use function fread;
 use function function_exists;
-use function mkdir;
 use function pcntl_fork;
 use function pcntl_waitpid;
 use function rmdir;
 use function stream_set_blocking;
 use function stream_socket_client;
 use function strlen;
-use function sys_get_temp_dir;
-use function uniqid;
 use function unlink;
 use function usleep;
 
 use Bootgly\ABI\IO\IPC\Pipe as IPCPipe;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 
 
 return new Test(
@@ -37,8 +35,7 @@ return new Test(
          return;
       }
 
-      $dir = sys_get_temp_dir() . '/bootgly-tapfork-' . uniqid();
-      mkdir($dir, 0o700, true);
+      $dir = Temporaries::reserve('tapfork');
       $path = "$dir/probe.logs.sock";
 
       $Pipe = new IPCPipe(STREAM_SOCK_DGRAM);

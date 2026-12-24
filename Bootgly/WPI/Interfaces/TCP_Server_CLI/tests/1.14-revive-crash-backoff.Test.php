@@ -12,6 +12,7 @@
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 
 
@@ -96,12 +97,14 @@ final class BackoffProbe extends TCP_Server_CLI
       $now = (int) hrtime(true);
       file_put_contents("{$log}.saves", "{$now}\n", FILE_APPEND);
 
-      // @ One line per refork, in ms: the turns since the death was seen, how
-      //   long the slot waited, and the age of the last turn that passed it by
+      // @ One line per refork: when the death was seen (ns) and, in ms, the
+      //   turns since then, how long the slot waited, and the age of the last
+      //   turn that passed it by
       if ($this->turns !== [] && $this->Process->Children->PIDs !== []) {
          $seen = $this->turns[0];
          $passed = $this->turns[count($this->turns) - 2] ?? $seen;
          $line = json_encode([
+            'seen' => $seen,
             'turns' => array_map(static fn (int $began): int => intdiv($began - $seen, 1_000_000), $this->turns),
             'waited' => intdiv($now - $seen, 1_000_000),
             'passed' => intdiv($passed - $this->queued, 1_000_000),
@@ -122,6 +125,8 @@ $Server->configure(new Configs(
 ));
 $Server->on(Events::DataReceive, static function ($input): string {
    if ($input === 'crash') {
+      // ! When this worker died, for how long the master took to see it
+      file_put_contents(getenv('TCP_BACKOFF_LOG') . '.crashes', hrtime(true) . "\n", FILE_APPEND);
       exit(3);
    }
 
@@ -131,14 +136,9 @@ $Server->start();
 PHP;
 
       // @ Reserve a free loopback port.
-      $Reservation = stream_socket_server('tcp://127.0.0.1:0', $code, $message);
-      $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-      $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-      if (is_resource($Reservation)) {
-         fclose($Reservation);
-      }
+      $port = Ports::reserve('tcp');
       $log = BOOTGLY_STORAGE_DIR . "tcp-revive-backoff-{$port}";
-      foreach (['boots', 'saves', 'reforks', 'arm'] as $suffix) {
+      foreach (['boots', 'saves', 'reforks', 'crashes', 'arm'] as $suffix) {
          @unlink("{$log}.{$suffix}");
       }
       /** hrtime stamps written to "{$log}.{$suffix}" at or after $since. */
@@ -298,16 +298,25 @@ PHP;
          //   reforked at once — a crash-on-request stream never backs a slot off
          $logged = substr_count($output, 'times in a row');
          $immediate = 0;
+         $Lags = [];
          for ($kill = 0; $kill < 5 && $serving > 0; $kill++) {
             $Crash();
             [$serving, $Refork] = $Replace($serving, $armed);
             $immediate += (int) $Due($Refork, 0);
+            $Crashes = @file("{$log}.crashes", FILE_IGNORE_NEW_LINES) ?: [];
+            if (isset($Crashes[$kill], $Refork['seen'])) {
+               $Lags[] = intdiv($Refork['seen'] - (int) $Crashes[$kill], 1_000_000);
+            }
          }
          $Observed['served workers killed 5 times in a row reforked at once'] = $serving > 0 && $immediate === 5;
+         // ! The fastest of the five: a slow host delays some of them, a master
+         //   that a death does not wake sees each one when its rest ends
+         $Observed['a death wakes the master (the fastest seen under 250 ms)'] = count($Lags) === 5 && min($Lags) < 250;
          $Observed['no backoff for served workers'] = substr_count($output, 'times in a row') === $logged;
          $Observed['master alive'] = $Alive();
          $evidence = json_encode([
             'reforks' => $Reforks(),
+            'deaths seen after (ms)' => $Lags,
             'boots in 3 s' => $Count('boots', $armed, $window),
             'saves in 3 s' => $Count('saves', $armed, $window),
             'output' => substr($output, -400),
@@ -329,7 +338,7 @@ PHP;
             usleep(10_000);
          }
          $Observed['group clean'] = $master > 0 && posix_kill(-$master, 0) === false;
-         foreach (['boots', 'saves', 'reforks', 'arm'] as $suffix) {
+         foreach (['boots', 'saves', 'reforks', 'crashes', 'arm'] as $suffix) {
             @unlink("{$log}.{$suffix}");
          }
          foreach ((array) @scandir(BOOTGLY_STORAGE_DIR . 'pids') as $file) {
@@ -357,6 +366,7 @@ PHP;
             'slot serves again once its boot succeeds' => true,
             'served worker reforked at once' => true,
             'served workers killed 5 times in a row reforked at once' => true,
+            'a death wakes the master (the fastest seen under 250 ms)' => true,
             'no backoff for served workers' => true,
             'master alive' => true,
             'group clean' => true,

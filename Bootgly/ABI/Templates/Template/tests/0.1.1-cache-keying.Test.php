@@ -25,8 +25,8 @@ return new Test(
          return array_keys(array_diff_key($snapshot(), $before));
       };
 
-      $first = sys_get_temp_dir() . '/bootgly-' . uniqid() . '.template.php';
-      $second = sys_get_temp_dir() . '/bootgly-' . uniqid() . '.template.php';
+      $first = sys_get_temp_dir() . '/bootgly-' . uniqid('', true) . '.template.php';
+      $second = sys_get_temp_dir() . '/bootgly-' . uniqid('', true) . '.template.php';
       $caches = [];
 
       // @ Valid

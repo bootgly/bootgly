@@ -12,6 +12,7 @@
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 
 
@@ -83,19 +84,17 @@ $Server->start();
 PHP;
 
       // @ Reserve a free loopback port.
-      $Reservation = stream_socket_server('udp://127.0.0.1:0', $code, $message, STREAM_SERVER_BIND);
-      $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-      $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-      if (is_resource($Reservation)) {
-         fclose($Reservation);
-      }
+      $port = Ports::reserve('udp');
 
       /** @var array<int,resource> $Clients */
       $Clients = [];
       /** Send one datagram from a named, stable source and read one reply. */
       $Ask = static function (string $source, string $payload, int $milliseconds = 200) use (&$Clients, $port): null|array {
          if (isSet($Clients[$source]) === false) {
-            $Client = stream_socket_server('udp://127.0.0.1:0', $code, $message, STREAM_SERVER_BIND);
+            // ! A port of its own: PHP binds UDP with SO_REUSEADDR, so two binds of port 0 may
+            //   share one, and the server would take two peers for the same
+            $own = Ports::reserve('udp');
+            $Client = stream_socket_server("udp://127.0.0.1:{$own}", $code, $message, STREAM_SERVER_BIND);
             if (is_resource($Client) === false) {
                return null;
             }

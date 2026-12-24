@@ -3,6 +3,7 @@
 
 use Bootgly\ABI\Resources\Storage;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 
 require_once __DIR__ . '/disk.php';
 
@@ -11,10 +12,8 @@ return new Test(
    description: 'Storage(Local): copy() replaces a symlinked target instead of writing through it',
    skip: DIRECTORY_SEPARATOR === '\\',   // symlinks are unreliable on Windows
    test: function () {
-      $root = sys_get_temp_dir() . '/bootgly-storage-copy-' . uniqid();
-      $outside = sys_get_temp_dir() . '/bootgly-outside-copy-' . uniqid();
-      mkdir($root, 0775, true);
-      mkdir($outside, 0775, true);
+      $root = Temporaries::reserve('storage-copy');
+      $outside = Temporaries::reserve('outside-copy');
 
       $victim = $outside . '/victim.txt';
       file_put_contents($victim, 'ORIGINAL');

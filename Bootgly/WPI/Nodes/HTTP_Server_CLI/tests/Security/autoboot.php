@@ -3,7 +3,6 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\tests\Security;
 
 
-use const BOOTGLY_ROOT_DIR;
 use function define;
 use function defined;
 use function sleep;
@@ -22,9 +21,8 @@ return new Suite(
    autoBoot: function (Suite|null $Suite = null): true {
 
       if ( !defined('BOOTGLY_PROJECT') ) {
-         $projectFile = BOOTGLY_ROOT_DIR . 'projects/Demo/HTTP_Server_CLI/HTTP_Server_CLI.Project.php';
-         $TestProject = require $projectFile;
-         define('BOOTGLY_PROJECT', $TestProject);
+         // ! A copy: cases of this suite write in the project
+         define('BOOTGLY_PROJECT', require __DIR__ . '/../fixtures/demo_project.php');
       }
 
       sleep(3); // @ Ensure the previous suite's worker processes have terminated and released state locks.

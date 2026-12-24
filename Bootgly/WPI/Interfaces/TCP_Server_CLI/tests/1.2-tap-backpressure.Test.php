@@ -8,7 +8,6 @@ use function assert;
 use function fclose;
 use function fread;
 use function microtime;
-use function mkdir;
 use function rmdir;
 use function round;
 use function str_repeat;
@@ -16,19 +15,17 @@ use function stream_set_blocking;
 use function stream_socket_client;
 use function strlen;
 use function substr_count;
-use function sys_get_temp_dir;
-use function uniqid;
 use function unlink;
 
 use Bootgly\ABI\IO\IPC\Pipe as IPCPipe;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 
 
 return new Test(
    description: 'Tap hub: a stalled session drops frames alone — the pump never blocks, healthy sessions stay complete',
    test: function () {
-      $dir = sys_get_temp_dir() . '/bootgly-tapbp-' . uniqid();
-      mkdir($dir, 0o700, true);
+      $dir = Temporaries::reserve('tapbp');
       $path = "$dir/probe.logs.sock";
 
       $Pipe = new IPCPipe(STREAM_SOCK_DGRAM);

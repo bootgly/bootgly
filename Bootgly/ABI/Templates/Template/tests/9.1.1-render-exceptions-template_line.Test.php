@@ -12,7 +12,7 @@ return new Test(
    description: 'It should throw TemplateException pointing at the template line',
    test: new Assertions(function () {
       // !
-      $file = sys_get_temp_dir() . '/bootgly-' . uniqid() . '.template.php';
+      $file = sys_get_temp_dir() . '/bootgly-' . uniqid('', true) . '.template.php';
 
       // @ Invalid
       // Runtime error after merged PHP blocks (line parity across blank lines)

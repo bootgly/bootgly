@@ -19,7 +19,7 @@ return new Test(
        * @return Closure(int=):SQL
        */
       $open = static function (string $mode = 'delete') use ($directory, &$files): Closure {
-         $file = "{$directory}/bootgly-sqlite-refused-" . uniqid() . '.db';
+         $file = "{$directory}/bootgly-sqlite-refused-" . uniqid('', true) . '.db';
          $files[] = $file;
 
          $factory = static fn (int $statements = 256): SQL => new SQL([

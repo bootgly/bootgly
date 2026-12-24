@@ -10,7 +10,7 @@ require_once __DIR__ . '/disk.php';
 return new Test(
    description: 'Storage(Local): write/read/check/delete round-trip; missing read is false',
    test: function () {
-      $root = sys_get_temp_dir() . '/bootgly-storage-' . uniqid();
+      $root = sys_get_temp_dir() . '/bootgly-storage-' . uniqid('', true);
       $Storage = new Storage([
          'disks' => [
             'local' => [

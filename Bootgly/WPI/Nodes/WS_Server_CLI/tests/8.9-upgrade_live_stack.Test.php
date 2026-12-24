@@ -12,6 +12,7 @@
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
 
@@ -152,12 +153,7 @@ PHP;
       $errors = "{$Storage}/server.err";
 
       // @ Reserve a free loopback port.
-      $Reservation = stream_socket_server('tcp://127.0.0.1:0', $code, $message);
-      $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-      $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-      if (is_resource($Reservation)) {
-         fclose($Reservation);
-      }
+      $port = Ports::reserve('tcp');
       $origin = "http://127.0.0.1:{$port}";
 
       /** A connected client, or false. */
@@ -348,17 +344,7 @@ PHP;
          );
          $master = is_resource($Process) ? (int) proc_get_status($Process)['pid'] : 0;
 
-         // @ Wait until it accepts
-         $listening = false;
-         $deadline = hrtime(true) + 10_000_000_000;
-         while ($master > 0 && $listening === false && hrtime(true) < $deadline) {
-            usleep(50_000);
-            $Probe = @stream_socket_client("tcp://127.0.0.1:{$port}", $code, $message, 0.5);
-            if ($Probe !== false) {
-               fclose($Probe);
-               $listening = true;
-            }
-         }
+         $listening = $master > 0 && Ports::await($port);
          $Observed['the server listens'] = $listening;
 
          if ($listening) {

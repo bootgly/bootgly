@@ -51,12 +51,8 @@ use function stream_context_get_params;
 use function stream_set_blocking;
 use function stream_set_timeout;
 use function stream_socket_client;
-use function stream_socket_get_name;
-use function stream_socket_server;
 use function strlen;
 use function strpos;
-use function strrpos;
-use function substr;
 use function sys_get_temp_dir;
 use function unlink;
 use function usleep;
@@ -64,10 +60,10 @@ use FilesystemIterator;
 use Generator;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
-use RuntimeException;
 
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\AutoTLS;
 
@@ -78,16 +74,6 @@ return new Test(
       || function_exists('posix_setsid') === false
       || function_exists('proc_open') === false,
    test: new Assertions(Case: function (): Generator {
-      $Reserve = static function (): int {
-         $Sock = stream_socket_server('tcp://127.0.0.1:0');
-         if ($Sock === false) {
-            throw new RuntimeException('Could not reserve loopback port.');
-         }
-         $name = (string) stream_socket_get_name($Sock, false);
-         fclose($Sock);
-
-         return (int) substr($name, (int) strrpos($name, ':') + 1);
-      };
 
       $Fetch = static function (int $port, string $path, bool $TLS = false): array {
          $scheme = $TLS ? 'ssl' : 'tcp';
@@ -148,10 +134,10 @@ return new Test(
       try {
          mkdir($storage, 0700, true);
 
-         $plainPort = $Reserve();
-         $tlsPort1 = $Reserve();
-         $tlsPort2 = $Reserve();
-         $gatePort = $Reserve();
+         $plainPort = Ports::reserve();
+         $tlsPort1 = Ports::reserve();
+         $tlsPort2 = Ports::reserve();
+         $gatePort = Ports::reserve();
 
          $Script = <<<'PHP'
 <?php

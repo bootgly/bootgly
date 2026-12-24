@@ -36,7 +36,7 @@ return new Test(
       $Clock = new Clock(100);
 
       $makeCache = function () use ($Clock): Cache {
-         $dir = sys_get_temp_dir() . '/bootgly-ratelimit-f3-' . uniqid();
+         $dir = sys_get_temp_dir() . '/bootgly-ratelimit-f3-' . uniqid('', true);
          $Cache = new Cache([
             'driver' => 'file',
             'path' => $dir,

@@ -10,7 +10,7 @@ return new Test(
    skip: extension_loaded('sqlite3') === false,
    test: function () {
       $directory = sys_get_temp_dir();
-      $file = $directory . '/bootgly-pool5-' . uniqid() . '.db';
+      $file = $directory . '/bootgly-pool5-' . uniqid('', true) . '.db';
 
       /**
        * Opens a pool over a FRESH file database. The file matters: `:memory:`

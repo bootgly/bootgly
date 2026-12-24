@@ -12,6 +12,7 @@
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 
 
@@ -127,12 +128,7 @@ PHP;
        */
       $Run = static function (int $turn, bool $hold) use ($Script): array {
          // @ Reserve a free loopback port.
-         $Reservation = stream_socket_server('tcp://127.0.0.1:0', $code, $message);
-         $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-         $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-         if (is_resource($Reservation)) {
-            fclose($Reservation);
-         }
+         $port = Ports::reserve('tcp');
          $report = BOOTGLY_STORAGE_DIR . "recycle-barrier-{$port}.report";
          @unlink($report);
          @unlink("{$report}.open");

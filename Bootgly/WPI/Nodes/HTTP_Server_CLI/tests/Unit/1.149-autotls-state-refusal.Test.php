@@ -15,6 +15,7 @@ use Bootgly\ACI\Process\State;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\API\Endpoints\Server\Modes;
@@ -84,34 +85,12 @@ return new Test(
          $pids = "{$root}/pids";
          mkdir($pids, 0755, true);
 
-         $ReservePair = static function (): array {
-            $First = stream_socket_server('tcp://127.0.0.1:0', $code, $message);
-            $Second = stream_socket_server('tcp://127.0.0.1:0', $code, $message);
-            try {
-               $firstName = is_resource($First) ? (string) stream_socket_get_name($First, false) : '';
-               $secondName = is_resource($Second) ? (string) stream_socket_get_name($Second, false) : '';
-            }
-            finally {
-               if (is_resource($Second)) {
-                  fclose($Second);
-               }
-               if (is_resource($First)) {
-                  fclose($First);
-               }
-            }
-
-            return [
-               (int) substr($firstName, (int) strrpos($firstName, ':') + 1),
-               (int) substr($secondName, (int) strrpos($secondName, ':') + 1),
-            ];
-         };
-
          $StateRef = new ReflectionClass(State::class)->getProperty('pidsDir');
          $HttpRef = new ReflectionClass(HTTP_Server_CLI::class);
          $TcpRef = new ReflectionClass(TCP_Server_CLI::class);
 
-         $Build = static function (string $label) use ($root, $pids, $ReservePair, $StateRef, $TcpRef, &$AutoTLSInstances, &$Servers): array {
-            [$validationPort, $serverPort] = $ReservePair();
+         $Build = static function (string $label) use ($root, $pids, $StateRef, $TcpRef, &$AutoTLSInstances, &$Servers): array {
+            [$validationPort, $serverPort] = [Ports::reserve(), Ports::reserve()];
             $AutoTLS = new AutoTLS(
                domains: ['localhost'],
                email: 'srv11@bootgly.com',

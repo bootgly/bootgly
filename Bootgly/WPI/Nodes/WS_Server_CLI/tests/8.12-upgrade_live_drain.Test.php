@@ -12,6 +12,7 @@
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\API\Endpoints\Server\Modes;
@@ -150,17 +151,6 @@ return new Test(
       // ! Storage of this spec alone: state, PID and handoff files, the server logs
       $Storage = Temporaries::reserve('upgrade-live-drain');
 
-      /** A free loopback port. */
-      $Reserve = static function (): int {
-         $Reservation = stream_socket_server('tcp://127.0.0.1:0', $code, $message);
-         $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-         if (is_resource($Reservation)) {
-            fclose($Reservation);
-         }
-
-         // :
-         return (int) substr($name, (int) strrpos($name, ':') + 1);
-      };
       /**
        * A connection to `$port`, retried until `$wait` seconds pass.
        *
@@ -359,8 +349,8 @@ return new Test(
        *
        * @return array<string,mixed>
        */
-      $Run = static function (string $node, int $maxRequests, Closure $Drive) use ($Storage, $Reserve, $Dial): array {
-         $port = $Reserve();
+      $Run = static function (string $node, int $maxRequests, Closure $Drive) use ($Storage, $Dial): array {
+         $port = Ports::reserve('tcp');
          $log = "{$Storage}/{$node}-{$port}.log";
 
          $Environment = (array) getenv();
@@ -382,13 +372,9 @@ return new Test(
             );
             $master = is_resource($Process) ? (int) proc_get_status($Process)['pid'] : 0;
 
-            // @ Wait until it accepts — a bare connection is no request
-            $Probe = $master > 0 ? $Dial($port, 10.0) : false;
-            if ($Probe !== false) {
-               fclose($Probe);
-            }
-            $Observed['server up'] = $Probe !== false;
-            if ($Probe !== false) {
+            // ! A bare connection is no request
+            $Observed['server up'] = $master > 0 && Ports::await($port);
+            if ($Observed['server up']) {
                $Observed += $Drive($port, $master, $Process);
             }
          }

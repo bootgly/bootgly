@@ -12,6 +12,7 @@
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\WPI\Interfaces\UDP_Server_CLI;
@@ -154,16 +155,6 @@ return new Test(
       //   (glibc: 'Address already in use'; musl: 'Address in use')
       $inUse = socket_strerror(SOCKET_EADDRINUSE);
 
-      /** A free loopback UDP port. */
-      $Reserve = static function (): int {
-         $Reservation = stream_socket_server('udp://127.0.0.1:0', $code, $message, STREAM_SERVER_BIND);
-         $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-         if (is_resource($Reservation)) {
-            fclose($Reservation);
-         }
-
-         return (int) substr($name, (int) strrpos($name, ':') + 1);
-      };
       /** Remove the state inodes of $port, so no earlier run's leftovers are read as this run's. */
       $Purge = static function (int $port): void {
          foreach (['log', 'ready', 'released', 'refused'] as $suffix) {
@@ -327,7 +318,7 @@ return new Test(
       // @ Freeze the master, kill its only worker, take the empty port with a
       //   plain PHP bind (SO_REUSEADDR), thaw the master: the refork is refused
       $refork = [];
-      $port = $Reserve();
+      $port = Ports::reserve('udp');
       [$Process, $master] = $Launch($port, 'serve');
       $Squatter = false;
       try {
@@ -384,7 +375,7 @@ return new Test(
       //   the master warns, survives, and serves once the squatter leaves
       $reload = [];
       $marked = [];
-      $port = $Reserve();
+      $port = Ports::reserve('udp');
       [$Process, $master] = $Launch($port, 'reload');
       try {
          $original = $Serve($port, 6.0);
@@ -435,7 +426,7 @@ return new Test(
       // @ A fresh launch that carries a marker naming another PID is no
       //   reload: it still refuses the port a squatter holds
       $forged = [];
-      $port = $Reserve();
+      $port = Ports::reserve('udp');
       $Purge($port);
       $Squatter = @stream_socket_server("udp://127.0.0.1:{$port}", $code, $message, STREAM_SERVER_BIND);
       $forged['squatter bound first'] = is_resource($Squatter);
@@ -478,7 +469,7 @@ return new Test(
       $denied = ['privileged port refused to this account' => $refused];
       $expected = ['privileged port refused to this account' => $privileged];
       if ($refused) {
-         $port = $Reserve();
+         $port = Ports::reserve('udp');
          [$Process, $master] = $Launch($port, 'deny', '', $low);
          try {
             $original = $Serve($port, 6.0);

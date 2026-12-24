@@ -10,7 +10,7 @@ require_once __DIR__ . '/disk.php';
 return new Test(
    description: 'Storage(Local): copy/move/measure/inspect behave and report missing paths',
    test: function () {
-      $root = sys_get_temp_dir() . '/bootgly-storage-' . uniqid();
+      $root = sys_get_temp_dir() . '/bootgly-storage-' . uniqid('', true);
       $Storage = new Storage(['disks' => ['local' => ['driver' => 'local', 'root' => $root]]]);
 
       $Storage->write('src.txt', source('12345'));
