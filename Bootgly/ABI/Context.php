@@ -790,6 +790,57 @@ class Context
    }
 
    /**
+    * Create a folder the accounts of one group may share, without opening the
+    * storage it belongs to.
+    *
+    * The storage root — the active project's, or the kit's for a path under
+    * it — and every folder above it are created `0755`: a umask of `0002` must
+    * not leave them group-writable, or `prepare()` refuses them from then on.
+    * What is below the root is created `0775` and follows the umask. For a path
+    * outside both, only the last folder may be shared. A folder that exists
+    * keeps its mode.
+    *
+    * The other accounts reach the folder only if they can enter the storage:
+    * one that `prepare()` created first, for a server or a session of a
+    * non-root account, is `0700`. Without the project mounted, its folder under
+    * `storage/projects/` is not known as a storage.
+    *
+    * @param string $directory Path of the folder to create.
+    *
+    * @return bool Whether the folder exists on return.
+    */
+   public static function share (string $directory): bool
+   {
+      // ?:
+      if (is_dir($directory) === true) {
+         return true;
+      }
+
+      // ! The deepest folder that has to stay closed to the group
+      $directory = rtrim($directory, '/');
+      $closed = dirname($directory);
+      foreach ([self::locate(), defined('BOOTGLY_STORAGE_DIR') === true ? BOOTGLY_STORAGE_DIR : ''] as $root) {
+         $root = rtrim($root, '/');
+         if ($root !== '' && str_starts_with("{$directory}/", "{$root}/") === true) {
+            $closed = $root;
+
+            break;
+         }
+      }
+
+      // @
+      if (is_dir($closed) === false) {
+         mkdir($closed, 0755, true);
+      }
+      if (is_dir($directory) === false) {
+         mkdir($directory, 0775, true);
+      }
+
+      // :
+      return is_dir($directory);
+   }
+
+   /**
     * Validate all existing ancestors up to `/` and create/validate a
     * project-local storage root (`0755` root / `0700` non-root, never
     * group/world-writable, never a symlink).
@@ -805,6 +856,9 @@ class Context
 
       // @ Walk from `$localRoot` upward to find missing tail and verify every existing ancestor up to `/`
       $missing = [];
+      // ! Every folder of the chain somebody else may write to: named together,
+      //   so one correction is enough
+      $loose = [];
       $cursor = $localRoot;
       while (true) {
          if (is_link($cursor) === true) {
@@ -865,18 +919,14 @@ class Context
 
          if ($isLocal === true) {
             if (($mode & 0022) !== 0) {
-               self::$reason = self::describe('directory', $cursor, $mode, stickyGroup: false);
-
-               return false;
+               $loose[] = self::describe('directory', $cursor, $mode, stickyGroup: false);
             }
          }
          elseif (
             (($mode & 0002) !== 0 && $isStickyTemp === false)
             || (($mode & 0020) !== 0 && ($mode & 01000) === 0)
          ) {
-            self::$reason = self::describe('ancestor', $cursor, $mode);
-
-            return false;
+            $loose[] = self::describe('ancestor', $cursor, $mode);
          }
 
          if ($cursor === '/') {
@@ -889,6 +939,12 @@ class Context
          $cursor = $parent;
       }
 
+      // ?
+      if ($loose !== []) {
+         self::$reason = implode('; ', $loose);
+
+         return false;
+      }
       if ($missing === []) {
          return true;
       }
@@ -964,27 +1020,59 @@ class Context
    }
 
    /**
-    * Format an actionable permission refusal reason distinguishing
-    * non-sticky group-writable ancestors from world-writable ones.
+    * Quote a path for a command printed to an operator, when it holds anything
+    * a shell would split or read; a plain path is returned as it is. A
+    * relative path that would be read as an option or as a home folder gets a
+    * leading `./`.
+    *
+    * @param string $path The path the command acts on.
     */
-   private static function describe (string $label, string $dir, int $mode, bool $stickyGroup = true): string
+   public static function quote (string $path): string
+   {
+      // !
+      if (str_starts_with($path, '-') === true || str_starts_with($path, '~') === true) {
+         $path = "./{$path}";
+      }
+
+      // ?:
+      if (preg_match('#^[A-Za-z0-9_./%+:@,=~-]+$#D', $path) === 1) {
+         return $path;
+      }
+
+      // : By hand: escapeshellarg() drops the bytes that are not UTF-8
+      return "'" . str_replace("'", "'\\''", $path) . "'";
+   }
+
+   /**
+    * Format an actionable permission refusal reason distinguishing
+    * non-sticky group-writable ancestors from world-writable ones. Each command
+    * named is enough on its own, and can be pasted into a shell.
+    *
+    * @param string $label What the folder is to the refusal (`directory` or `ancestor`).
+    * @param string $dir The folder refused.
+    * @param int $mode Its mode, as `lstat()` gives it.
+    * @param bool $stickyGroup Whether the sticky bit makes group-write acceptable there (never on a project's own storage root).
+    */
+   public static function describe (string $label, string $dir, int $mode, bool $stickyGroup = true): string
    {
       $octal = decoct($mode & 07777);
       $world = ($mode & 0002) !== 0;
       $group = ($mode & 0020) !== 0;
       $sticky = ($mode & 01000) !== 0;
+      $path = self::quote($dir);
 
+      // :
       return match (true) {
          $world && $group && $sticky === false && $stickyGroup =>
-            "{$label} {$dir} is group-writable without the sticky bit and world-writable (0{$octal}); run `chmod +t {$dir}` (1775) or `chmod g-w {$dir}` and `chmod o-w {$dir}`",
+            "{$label} {$dir} is group-writable without the sticky bit and world-writable (0{$octal}); run `chmod o-w,+t {$path}` (1775) or `chmod go-w {$path}`",
          $world && $group && $stickyGroup === false =>
-            "{$label} {$dir} is group/world-writable (0{$octal}); run `chmod go-w {$dir}`",
+            "{$label} {$dir} is group/world-writable (0{$octal}); run `chmod go-w {$path}`",
          $world =>
-            "{$label} {$dir} is world-writable (0{$octal}); run `chmod o-w {$dir}`",
+            "{$label} {$dir} is world-writable (0{$octal}); run `chmod o-w {$path}`",
          $group && $sticky === false && $stickyGroup =>
-            "{$label} {$dir} is group-writable without the sticky bit (0{$octal}); run `chmod +t {$dir}` (1775) or `chmod g-w {$dir}`",
+            "{$label} {$dir} is group-writable without the sticky bit (0{$octal}); run `chmod +t {$path}` (1775) or `chmod g-w {$path}`",
          default =>
-            "{$label} {$dir} is group-writable (0{$octal}); run `chmod g-w {$dir}`",
+            "{$label} {$dir} is group-writable (0{$octal}); run `chmod g-w {$path}`",
       };
    }
 

@@ -570,8 +570,9 @@ class AutoTLS
    public function forge (): void
    {
       if (Context::prepare($this->path, create: false) === false) {
+         $reason = Context::$reason;
          throw new RuntimeException(
-            "Auto-TLS storage directory `{$this->path}` could not be prepared safely."
+            "Auto-TLS storage directory `{$this->path}` could not be prepared safely: {$reason}"
          );
       }
 
@@ -604,8 +605,9 @@ class AutoTLS
          );
       }
       if (Context::prepare($this->path) === false) {
+         $reason = Context::$reason;
          throw new RuntimeException(
-            "AutoTLS storage directory `{$this->path}` could not be prepared safely."
+            "AutoTLS storage directory `{$this->path}` could not be prepared safely: {$reason}"
          );
       }
       if (is_dir($this->path) === false) {

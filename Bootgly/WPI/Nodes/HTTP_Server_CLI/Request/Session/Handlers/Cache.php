@@ -500,14 +500,16 @@ class Cache implements Committing
          throw new RuntimeException('Session Cache key directory must not be a symbolic link.');
       }
       if (Context::prepare($directory, create: false) === false) {
-         throw new RuntimeException('Failed to prepare the Session Cache key directory.');
+         $reason = Context::$reason;
+         throw new RuntimeException("Failed to prepare the Session Cache key directory: {$reason}");
       }
       // ? Refuse symlinked, non-directory or replaceable existing ancestors
       //   BEFORE creating any project or key directories so unsafe ancestors
       //   above kit storage or custom parents fail closed without mutating disk.
       $directory = self::inspect($directory, ancestors: true);
       if (Context::prepare($directory) === false) {
-         throw new RuntimeException('Failed to prepare the Session Cache key directory.');
+         $reason = Context::$reason;
+         throw new RuntimeException("Failed to prepare the Session Cache key directory: {$reason}");
       }
       $created = false;
       if (is_dir($directory) === false) {
@@ -546,7 +548,8 @@ class Cache implements Committing
       $records = "{$directory}/cache";
       foreach ([$directory => true, $records => false] as $path => $rooted) {
          if (Context::prepare($path) === false) {
-            throw new RuntimeException("Session Cache store directory `{$path}` could not be prepared safely.");
+            $reason = Context::$reason;
+            throw new RuntimeException("Session Cache store directory `{$path}` could not be prepared safely: {$reason}");
          }
          // ? Refuse symlinked or non-directory kit-storage ancestors BEFORE
          //   mkdir() so an unmounted symlinked BOOTGLY_STORAGE_DIR fails closed
@@ -927,7 +930,8 @@ class Cache implements Committing
          throw new RuntimeException('Session Cache key path must not be a symbolic link.');
       }
       if (Context::prepare(dirname($path), create: false) === false) {
-         throw new RuntimeException('Session Cache key path ancestor is unsafe.');
+         $reason = Context::$reason;
+         throw new RuntimeException("Session Cache key path ancestor is unsafe: {$reason}");
       }
       self::inspect(dirname($path), existing: true, ancestors: true);
       self::secure(dirname($path));

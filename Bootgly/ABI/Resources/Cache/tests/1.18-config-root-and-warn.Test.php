@@ -141,7 +141,7 @@ require $code;
          mkdir($openParentA, 0o755, true);
          mkdir($openParentB, 0o755, true);
          chmod($openParentA, 0o775);
-         chmod($openParentB, 0o775);
+         chmod($openParentB, 0o777);
 
          $fallbackCode = <<<CODE
          Context::bind('SameSlug', '{$openParentA}/storage/');
@@ -163,7 +163,8 @@ require $code;
                && is_dir("{$openParentA}/storage") === false
                && str_contains($fbStderr, "chmod +t {$openParentA}")
                && str_contains($fbStderr, '1775')
-               && str_contains($fbStderr, "chmod g-w {$openParentA}"),
+               && str_contains($fbStderr, "chmod g-w {$openParentA}")
+               && str_contains($fbStderr, "`chmod o-w,+t {$openParentB}` (1775) or `chmod go-w {$openParentB}`"),
             description: 'non-sticky 0775 project dir falls back to distinct per-root temporary caches and recommends chmod +t (1775) or chmod g-w (' . var_export([$fbData, $fbStderr], true) . ')'
          );
          foreach (['fbA', 'fbB'] as $slot) {
@@ -261,7 +262,7 @@ require $code;
          );
 
          // # 6. Pre-existing 0775 local storage/ falls back to temp with chmod g-w guidance
-         $gwLocalParent = "{$lab}/gw-local-parent";
+         $gwLocalParent = "{$lab}/gw local parent";
          mkdir("{$gwLocalParent}/storage", 0o755, true);
          chmod($gwLocalParent, 0o755);
          chmod("{$gwLocalParent}/storage", 0o775);
@@ -277,7 +278,7 @@ require $code;
             assertion: is_string($gwLocalData['located'] ?? null)
                && str_contains($gwLocalData['located'], "/bootgly-{$EUID}/")
                && is_dir("{$gwLocalParent}/storage/cache") === false
-               && str_contains($gwLocalStderr, "chmod g-w {$gwLocalParent}/storage"),
+               && str_contains($gwLocalStderr, "`chmod g-w '{$gwLocalParent}/storage'`"),
             description: 'pre-existing 0775 local storage/ falls back to private temp cache with chmod g-w guidance (' . var_export([$gwLocalData, $gwLocalStderr], true) . ')'
          );
          if (is_string($gwLocalData['located'] ?? null) && str_starts_with($gwLocalData['located'], "{$lab}/") === false) {

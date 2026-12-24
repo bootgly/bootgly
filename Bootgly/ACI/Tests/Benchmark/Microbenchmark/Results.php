@@ -24,7 +24,6 @@ use function gettype;
 use function glob;
 use function implode;
 use function is_array;
-use function is_dir;
 use function is_scalar;
 use function is_string;
 use function json_decode;
@@ -32,12 +31,13 @@ use function json_encode;
 use function ksort;
 use function max;
 use function min;
-use function mkdir;
 use function number_format;
 use function reset;
 use function round;
 use function sort;
 use function sprintf;
+
+use Bootgly\ABI\Context;
 
 
 /**
@@ -82,9 +82,7 @@ class Results
     */
    public static function save (string $directory, array $Payload): string
    {
-      if ( is_dir($directory) === false ) {
-         mkdir($directory, 0o775, true);
-      }
+      Context::share($directory);
 
       $file = "{$directory}/{$Payload['case']}.php-{$Payload['runtime']['php']}.json";
 

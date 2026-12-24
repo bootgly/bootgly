@@ -185,7 +185,8 @@ return new Test(
          }
          catch (RuntimeException $Exception) {
             $replaceableRejected = $Exception->getMessage()
-               === 'File session save path ancestor is replaceable.';
+               === "File session save path ancestor is replaceable: ancestor {$replaceablePath} is group-writable without the sticky bit"
+                  . " and world-writable (0777); run `chmod o-w,+t {$replaceablePath}` (1775) or `chmod go-w {$replaceablePath}`";
          }
          $replaceableUnchanged = $Mode($replaceablePath) === 0777
             && $Mode($replaceableFinal) === 0700;

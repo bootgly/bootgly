@@ -136,5 +136,7 @@ return new Suite(
       '1.75-reload-units',
       // # 1.5.6: over TLS, a request head inside a record that has not ended keeps its slot for 2 s, and no longer
       '1.76-reclaim-torn-records',
+      // # 1.5.8: a launch over a storage it refuses says so
+      '1.79-refused-storage-notice',
    ]
 );

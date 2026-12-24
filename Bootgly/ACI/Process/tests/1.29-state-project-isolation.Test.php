@@ -1067,7 +1067,7 @@ return new Test(
             yield assert(
                assertion: str_contains($global0775, "group-writable without sticky bit (0775; chmod +t {$base}/global-0775 (1775) or chmod g-w {$base}/global-0775)")
                   && is_dir("{$base}/global-0775/pids") === false
-                  && str_contains($global0777, "world-writable (0777; chmod o-w {$base}/global-0777)")
+                  && str_contains($global0777, "world-writable (0777; chmod go-w {$base}/global-0777)")
                   && is_dir("{$base}/global-0777/pids") === false
                   && str_contains($global1777, "world-writable (01777; chmod o-w {$base}/global-1777)")
                   && is_dir("{$base}/global-1777/pids") === false,
