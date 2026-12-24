@@ -18,12 +18,14 @@ enum Types
 {
    case BigInteger;
    case Boolean;
+   case Char;
    case Date;
    case Decimal;
    case Float;
    case Integer;
    case Json;
    case JsonB;
+   case SmallInteger;
    case String;
    case Text;
    case Time;

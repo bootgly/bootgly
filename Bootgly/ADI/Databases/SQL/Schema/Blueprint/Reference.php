@@ -11,7 +11,11 @@
 namespace Bootgly\ADI\Databases\SQL\Schema\Blueprint;
 
 
-use function str_replace;
+use function array_values;
+use function count;
+use function is_array;
+use function trim;
+use InvalidArgumentException;
 
 use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\References;
 
@@ -24,8 +28,12 @@ class Reference
    // * Config
    public private(set) string $origin;
    public private(set) string $source;
+   /** @var array<int,string> */
+   public private(set) array $sources = [];
    public private(set) string $table;
    public private(set) string $column;
+   /** @var array<int,string> */
+   public private(set) array $columns = [];
    public private(set) string $name;
 
    // * Data
@@ -33,23 +41,63 @@ class Reference
    public private(set) null|References $Update = null;
 
    // * Metadata
-   // ...
+   public private(set) bool $named = false;
 
 
+   /**
+    * @param string|array<int,string> $source
+    * @param string|array<int,string> $column
+    */
    public function __construct (
       string $origin,
-      string $source,
+      string|array $source,
       string $table,
-      string $column = 'id',
+      string|array $column = 'id',
       null|string $name = null
    )
    {
+      $sources = is_array($source) ? array_values($source) : [$source];
+      $columns = is_array($column) ? array_values($column) : [$column];
+
+      if ($sources === [] || $columns === []) {
+         throw new InvalidArgumentException('Foreign key requires at least one column.');
+      }
+
+      if (count($sources) !== count($columns)) {
+         throw new InvalidArgumentException('Foreign key source and reference column counts must match.');
+      }
+
+      if (trim($table) === '') {
+         throw new InvalidArgumentException('Foreign key target table cannot be empty.');
+      }
+
+      foreach ($sources as $item) {
+         if (trim($item) === '') {
+            throw new InvalidArgumentException('Foreign key column name cannot be empty.');
+         }
+      }
+
+      foreach ($columns as $item) {
+         if (trim($item) === '') {
+            throw new InvalidArgumentException('Foreign key column name cannot be empty.');
+         }
+      }
+
+      if ($name !== null && trim($name) === '') {
+         throw new InvalidArgumentException('Constraint name cannot be empty.');
+      }
+
       // * Config
       $this->origin = $origin;
-      $this->source = $source;
+      $this->source = $sources[0];
+      $this->sources = $sources;
       $this->table = $table;
-      $this->column = $column;
-      $this->name = $name ?? $this->build($origin, $source, $table);
+      $this->column = $columns[0];
+      $this->columns = $columns;
+      $this->name = $name ?? $this->build($origin, $sources, $table);
+
+      // * Metadata
+      $this->named = $name !== null;
    }
 
    /**
@@ -74,13 +122,11 @@ class Reference
 
    /**
     * Build the conventional foreign key constraint name.
+    *
+    * @param array<int,string> $sources
     */
-   private function build (string $origin, string $source, string $table): string
+   private function build (string $origin, array $sources, string $table): string
    {
-      $origin = str_replace('.', '_', $origin);
-      $source = str_replace('.', '_', $source);
-      $table = str_replace('.', '_', $table);
-
-      return Identifier::limit("{$origin}_{$source}_{$table}_fk");
+      return Identifier::compose([$origin, ...$sources, $table, 'fk']);
    }
 }

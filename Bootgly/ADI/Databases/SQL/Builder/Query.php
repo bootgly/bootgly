@@ -26,6 +26,15 @@ class Query implements Stringable
    public private(set) string $SQL;
    /** @var array<int,mixed> */
    public private(set) array $parameters;
+   /**
+    * Follow-up statements compiled together with this query (e.g. indexes
+    * declared inside `Schema::create()` on dialects that emit `CREATE INDEX`
+    * separately). Executed in order by the migration and seed runners;
+    * refused by `query()`.
+    *
+    * @var array<int,self>
+    */
+   public private(set) array $Followers = [];
 
    // * Data
    // ...
@@ -58,6 +67,7 @@ class Query implements Stringable
     * @param null|int $offset Position in `$parameters` of the bound offset.
     * @param null|int $place Position in `$sql` of a row count written as text.
     * @param array<int,string> $raws Texts in `$sql` that decide with `$reading`.
+    * @param array<int,self> $Followers Follow-up statements to run in order after this one.
     */
    public function __construct (
       string $sql,
@@ -66,7 +76,8 @@ class Query implements Stringable
       null|int $limit = null,
       null|int $offset = null,
       null|int $place = null,
-      array $raws = []
+      array $raws = [],
+      array $Followers = []
    )
    {
       // * Config
@@ -76,7 +87,14 @@ class Query implements Stringable
       // * Metadata
       $this->read = $reading;
 
-      if ($reading && $raws !== []) {
+      if ($Followers !== []) {
+         // @@ Flatten nested followers so every entry is a single runnable statement.
+         foreach ($Followers as $Follower) {
+            $this->adopt($Follower);
+         }
+      }
+
+      if ($this->read && $raws !== []) {
          $this->raws = $raws;
       }
 
@@ -106,6 +124,10 @@ class Query implements Stringable
    public function slice (null|int $count = null, null|int $offset = null): static
    {
       // ?
+      if ($this->Followers !== []) {
+         throw new InvalidArgumentException('SQL query with followers cannot be sliced.');
+      }
+
       if (($count !== null && $count < 0) || ($offset !== null && $offset < 0)) {
          throw new InvalidArgumentException('SQL limit and offset must be non-negative integers.');
       }
@@ -142,6 +164,39 @@ class Query implements Stringable
    }
 
    /**
+    * Split this query and its followers into single-statement queries, in order.
+    *
+    * @return array<int,self>
+    */
+   public function split (): array
+   {
+      // ?: Single statement — already runnable on its own.
+      if ($this->Followers === []) {
+         return [$this];
+      }
+
+      $Head = clone $this;
+      $Head->Followers = [];
+
+      // :
+      return [$Head, ...$this->Followers];
+   }
+
+   /**
+    * Adopt one follow-up query, flattening any followers it carries.
+    */
+   private function adopt (self $Follower): void
+   {
+      foreach ($Follower->split() as $Statement) {
+         if ($this->read && $Statement->reading === false) {
+            $this->read = false;
+         }
+
+         $this->Followers[] = $Statement;
+      }
+   }
+
+   /**
     * Classify the texts the query embeds, once.
     */
    private function classify (): bool
@@ -158,6 +213,12 @@ class Query implements Stringable
     */
    public function __toString (): string
    {
+      if ($this->Followers !== []) {
+         throw new InvalidArgumentException(
+            'SQL query with followers cannot be cast to string: iterate $Query->split() in order.'
+         );
+      }
+
       return $this->SQL;
    }
 }

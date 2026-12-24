@@ -59,6 +59,13 @@ class Normalized
       }
 
       if ($query instanceof Query) {
+         // ? One operation executes one statement: never drop follow-up statements.
+         if ($query->Followers !== []) {
+            throw new InvalidArgumentException(
+               'SQL query() runs one statement at a time: iterate $Query->split() in order, or return the Query from a migration or seeder.'
+            );
+         }
+
          // * Data
          $this->Query = $query;
 

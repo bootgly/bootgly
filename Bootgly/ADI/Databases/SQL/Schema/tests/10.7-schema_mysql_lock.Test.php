@@ -15,6 +15,7 @@ use function mkdir;
 use function rmdir;
 use function uniqid;
 use function unlink;
+use RuntimeException;
 
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ADI\Databases\SQL;
@@ -111,7 +112,12 @@ return new Test(
          'username' => getenv('DB_USER') !== false ? (string) getenv('DB_USER') : 'root',
          'password' => getenv('DB_PASS') !== false ? (string) getenv('DB_PASS') : '',
          'timeout' => 5.0,
-         'secure' => ['mode' => 'disable'],
+         'secure' => [
+            'mode' => getenv('DB_SSLMODE') !== false ? (string) getenv('DB_SSLMODE') : 'disable',
+            'key' => getenv('DB_SERVER_PUBLIC_KEY') !== false ? (string) getenv('DB_SERVER_PUBLIC_KEY') : '',
+            'verify' => false,
+            'peer' => false,
+         ],
          'pool' => ['min' => 0, 'max' => 1],
       ];
       $path = BOOTGLY_STORAGE_DIR . 'tests/schema-mysql-lock-' . uniqid('', true) . '/';
@@ -131,7 +137,7 @@ return new Test(
          try {
             $SecondGuard->lock();
          }
-         catch (\RuntimeException) {
+         catch (RuntimeException) {
             $blocked = true;
          }
 

@@ -25,6 +25,11 @@ use function is_numeric;
 use function is_object;
 use function is_string;
 use function serialize;
+use function str_contains;
+use function str_starts_with;
+use function strlen;
+use function substr;
+use function trim;
 use BackedEnum;
 use Closure;
 use InvalidArgumentException;
@@ -409,6 +414,11 @@ class Repository
          }
 
          $Builder->filter(new Identifier($column), Operators::In, $keys);
+
+         if ($Relation->order !== []) {
+            $this->sort($Builder, $Target, $Relation);
+         }
+
          $operations[$name] = $this->Querying->query($Builder, Scope: $Scope ?? $this->Scope);
       }
 
@@ -1114,7 +1124,62 @@ class Repository
          ->select(new Identifier("{$pivot}.{$Relation->pivotLocal}"))
          ->alias(new Identifier("{$pivot}.{$Relation->pivotLocal}"), new Identifier(self::PIVOT_LOCAL));
 
+      if ($Relation->order !== []) {
+         $this->sort($Builder, $Target, $Relation, joined: true);
+      }
+
       return $this->Querying->query($Builder, Scope: $Scope ?? $this->Scope);
+   }
+
+   /**
+    * Apply declared relation ordering to a relation batch query.
+    */
+   private function sort (Builder $Builder, Model $Target, Relation $Relation, bool $joined = false): void
+   {
+      $target = $Target->table;
+      $prefix = "{$target}.";
+      $pivot = $joined && $Relation->table !== null ? "{$Relation->table}." : null;
+
+      foreach ($Relation->order as $column => $Order) {
+         if (str_contains($column, '.') === false) {
+            if (
+               isset($Target->properties[$column]) === false
+               && isset($Target->columns[$column]) === false
+            ) {
+               throw new InvalidArgumentException("ORM property is not mapped: {$column}");
+            }
+
+            $resolved = $Target->identify($column);
+            $Identifier = new Identifier($joined ? "{$target}.{$resolved}" : $resolved);
+         }
+         else if (str_starts_with($column, $prefix)) {
+            $suffix = substr($column, strlen($prefix));
+
+            if (
+               isset($Target->properties[$suffix]) === false
+               && isset($Target->columns[$suffix]) === false
+            ) {
+               throw new InvalidArgumentException("ORM property is not mapped: {$column}");
+            }
+
+            $resolved = $Target->identify($suffix);
+            $Identifier = new Identifier("{$target}.{$resolved}");
+         }
+         else if ($pivot !== null && str_starts_with($column, $pivot)) {
+            $suffix = substr($column, strlen($pivot));
+
+            if (trim($suffix) === '' || $suffix === '*' || str_contains($suffix, '.')) {
+               throw new InvalidArgumentException("ORM property is not mapped: {$column}");
+            }
+
+            $Identifier = new Identifier($column);
+         }
+         else {
+            throw new InvalidArgumentException("ORM property is not mapped: {$column}");
+         }
+
+         $Builder->order($Order['order'], $Identifier, $Order['nulls']);
+      }
    }
 
    /**

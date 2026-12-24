@@ -1548,6 +1548,10 @@ class Builder
          }
       }
       else {
+         if ($Embedded->Followers !== []) {
+            throw new InvalidArgumentException('SQL subquery cannot carry follow-up statements.');
+         }
+
          $Query = $Embedded;
          $this->embedded[] = $Query->SQL;
       }

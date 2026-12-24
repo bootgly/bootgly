@@ -151,7 +151,21 @@ class Guard
          return [];
       }
 
-      if ($queries instanceof Builder || $queries instanceof SQLQuery || is_string($queries)) {
+      if ($queries instanceof SQLQuery) {
+         if ($queries->Followers === []) {
+            return [new Normalized($queries)];
+         }
+
+         $normalized = [];
+
+         foreach ($queries->split() as $Statement) {
+            $normalized[] = new Normalized($Statement);
+         }
+
+         return $normalized;
+      }
+
+      if ($queries instanceof Builder || is_string($queries)) {
          return [new Normalized($queries)];
       }
 

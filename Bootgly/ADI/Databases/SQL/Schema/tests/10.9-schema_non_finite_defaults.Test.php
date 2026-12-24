@@ -139,6 +139,10 @@ return new Test(
                   return $Schema->create($table, static function (Blueprint $Table) use ($Type, $value): void {
                      $Column = $Table->add('c', $Type);
 
+                     if ($Type === Types::Char) {
+                        $Column->limit(4);
+                     }
+
                      if ($Type === Types::Decimal) {
                         $Column->size(10, 2);
                      }
@@ -152,6 +156,10 @@ return new Test(
                $outcome = $Capture(static function () use ($Schema, $Type, $table, $value) {
                   return $Schema->alter($table, static function (Blueprint $Table) use ($Type, $value): void {
                      $Column = $Table->add('c', $Type);
+
+                     if ($Type === Types::Char) {
+                        $Column->limit(4);
+                     }
 
                      if ($Type === Types::Decimal) {
                         $Column->size(10, 2);

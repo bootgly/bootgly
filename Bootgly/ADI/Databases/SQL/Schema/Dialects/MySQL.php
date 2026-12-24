@@ -21,12 +21,12 @@ use Bootgly\ADI\Databases\SQL\Builder\Expression;
 use Bootgly\ADI\Databases\SQL\Builder\Query;
 use Bootgly\ADI\Databases\SQL\Config;
 use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\Capabilities;
+use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\Keys;
 use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\Types;
 use Bootgly\ADI\Databases\SQL\Schema\Blueprint;
 use Bootgly\ADI\Databases\SQL\Schema\Blueprint\Change;
 use Bootgly\ADI\Databases\SQL\Schema\Blueprint\Column;
 use Bootgly\ADI\Databases\SQL\Schema\Blueprint\Index;
-use Bootgly\ADI\Databases\SQL\Schema\Blueprint\Reference;
 use Bootgly\ADI\Databases\SQL\Schema\Dialect;
 
 
@@ -35,6 +35,8 @@ use Bootgly\ADI\Databases\SQL\Schema\Dialect;
  */
 class MySQL extends Dialect
 {
+   use Compilable;
+
    // * Config
    /**
     * Compile portable `Types::Timestamp` columns as `DATETIME` instead of
@@ -67,8 +69,17 @@ class MySQL extends Dialect
    {
       return match ($Capability) {
          Capabilities::AlterColumnNullability,
-         Capabilities::AlterColumnUsing => false,
-         default => true,
+         Capabilities::AlterColumnUsing,
+         Capabilities::GeneratedAlways,
+         Capabilities::PartialIndex => false,
+         Capabilities::AddConstraint,
+         Capabilities::AlterColumnDefault,
+         Capabilities::AlterColumnType,
+         Capabilities::DropColumn,
+         Capabilities::DropConstraint,
+         Capabilities::GeneratedColumn,
+         Capabilities::MultiActionAlter,
+         Capabilities::RenameColumn => true,
       };
    }
 
@@ -77,11 +88,10 @@ class MySQL extends Dialect
     */
    public function create (Blueprint $Blueprint, bool $exists = false): Query
    {
-      if ($Blueprint->columns === [] && $Blueprint->references === []) {
-         throw new InvalidArgumentException('CREATE TABLE requires at least one column or constraint.');
-      }
+      $this->verify($Blueprint, creating: true, insensitive: true);
 
       $definitions = [];
+      $inlineReferences = [];
       $constraints = [];
 
       foreach ($Blueprint->columns as $Column) {
@@ -91,12 +101,34 @@ class MySQL extends Dialect
          //   error and no warning: only the table-level constraint creates a
          //   foreign key. An inline reference is compiled as one.
          if ($Column->Reference !== null && $this->cover($Blueprint, $Column->Reference) === false) {
-            $constraints[] = $this->reference($Column->Reference);
+            $inlineReferences[] = $this->reference($Column->Reference);
          }
+      }
+
+      foreach ($Blueprint->Keys as $Key) {
+         if ($Key->Type === Keys::Primary && $Key->name !== null) {
+            throw new InvalidArgumentException(
+               "MySQL ignores primary key constraint names (every primary key is named \"PRIMARY\"): omit name: and drop it in alter() with \$Table->unconstrain('PRIMARY')."
+            );
+         }
+
+         $constraints[] = $this->constrain($Key);
+      }
+
+      foreach ($Blueprint->Checks as $Check) {
+         $constraints[] = $this->enforce($Check);
+      }
+
+      foreach ($inlineReferences as $reference) {
+         $constraints[] = $reference;
       }
 
       foreach ($Blueprint->references as $Reference) {
          $constraints[] = $this->reference($Reference);
+      }
+
+      foreach ($Blueprint->Indexes as $Index) {
+         $constraints[] = $this->compile($Index);
       }
 
       $definitions = [...$definitions, ...$constraints];
@@ -113,6 +145,8 @@ class MySQL extends Dialect
     */
    public function alter (Blueprint $Blueprint): Query
    {
+      $this->verify($Blueprint, insensitive: true);
+
       $actions = [];
 
       foreach ($Blueprint->columns as $Column) {
@@ -129,6 +163,10 @@ class MySQL extends Dialect
       }
 
       foreach ($Blueprint->changes as $Change) {
+         if ($Change->always) {
+            $this->guard(Capabilities::GeneratedAlways);
+         }
+
          if ($Change->expression !== null) {
             $this->guard(Capabilities::AlterColumnUsing);
          }
@@ -212,6 +250,7 @@ class MySQL extends Dialect
                $Change->generated
                && $Change->Type !== Types::Integer
                && $Change->Type !== Types::BigInteger
+               && $Change->Type !== Types::SmallInteger
                && $Change->Type !== Types::Boolean
             ) {
                throw new InvalidArgumentException(
@@ -272,16 +311,47 @@ class MySQL extends Dialect
          $actions[] = "RENAME COLUMN {$from} TO {$to}";
       }
 
+      // @ Constraint drops precede column drops and constraint adds so dropping
+      //   and replacing a CHECK, UNIQUE or PRIMARY KEY of the same name works
+      //   in one alter() on MySQL 8.0.19+ (same-name FK replacement requires
+      //   two statements on MySQL: Schema::unconstrain() then alter()).
+      foreach ($Blueprint->unconstrains as $name) {
+         $this->guard(Capabilities::DropConstraint);
+         $constraint = $this->quote($name);
+         $actions[] = "DROP CONSTRAINT {$constraint}";
+      }
+
       foreach ($Blueprint->drops as $drop) {
          $this->guard(Capabilities::DropColumn);
          $column = $this->quote($drop);
          $actions[] = "DROP COLUMN {$column}";
       }
 
+      foreach ($Blueprint->Keys as $Key) {
+         $this->guard(Capabilities::AddConstraint);
+
+         if ($Key->Type === Keys::Primary && $Key->name !== null) {
+            throw new InvalidArgumentException(
+               "MySQL ignores primary key constraint names (every primary key is named \"PRIMARY\"): omit name: and drop it in alter() with \$Table->unconstrain('PRIMARY')."
+            );
+         }
+
+         $actions[] = "ADD {$this->constrain($Key)}";
+      }
+
+      foreach ($Blueprint->Checks as $Check) {
+         $this->guard(Capabilities::AddConstraint);
+         $actions[] = "ADD {$this->enforce($Check)}";
+      }
+
       foreach ($Blueprint->references as $Reference) {
          $this->guard(Capabilities::AddConstraint);
          $reference = $this->reference($Reference);
          $actions[] = "ADD {$reference}";
+      }
+
+      foreach ($Blueprint->Indexes as $Index) {
+         $actions[] = "ADD {$this->compile($Index)}";
       }
 
       if ($actions === []) {
@@ -321,6 +391,10 @@ class MySQL extends Dialect
     */
    public function index (Index $Index): Query
    {
+      if ($Index->where !== null) {
+         $this->guard(Capabilities::PartialIndex);
+      }
+
       $unique = $Index->unique ? 'UNIQUE ' : '';
       $name = $this->quote($Index->name);
       $table = $this->quote($Index->table);
@@ -373,7 +447,12 @@ class MySQL extends Dialect
    }
 
    /**
-    * Compile DROP CONSTRAINT.
+    * Compile DROP FOREIGN KEY.
+    *
+    * Keeps MySQL 5.7 and 8.0.0–8.0.18 compatibility and avoids MySQL 3939 when
+    * a foreign key shares its name with a UNIQUE index. Use
+    * `$Table->unconstrain()` inside `alter()` for MySQL 8.0.19+ `DROP CONSTRAINT`
+    * (CHECK, UNIQUE, PRIMARY, or FOREIGN KEY).
     */
    public function unconstrain (
       BackedEnum|Stringable|string $Table,
@@ -390,10 +469,36 @@ class MySQL extends Dialect
    }
 
    /**
+    * Compile one inline table index clause for CREATE/ALTER TABLE.
+    */
+   private function compile (Index $Index): string
+   {
+      if ($Index->where !== null) {
+         $this->guard(Capabilities::PartialIndex);
+      }
+
+      $unique = $Index->unique ? 'UNIQUE ' : '';
+      $name = $this->quote($Index->name);
+      $columns = [];
+
+      foreach ($Index->columns as $column) {
+         $columns[] = $this->quote($column);
+      }
+
+      $columns = implode(', ', $columns);
+
+      return "{$unique}INDEX {$name} ({$columns})";
+   }
+
+   /**
     * Compile one column definition.
     */
    private function define (Column $Column): string
    {
+      if ($Column->always) {
+         $this->guard(Capabilities::GeneratedAlways);
+      }
+
       $segments = [
          $this->quote($Column->name),
          $this->cast($Column),
@@ -429,38 +534,16 @@ class MySQL extends Dialect
    }
 
    /**
-    * Check whether a table-level reference already declares an inline one.
-    *
-    * Both forms name a foreign key `<table>_<column>_<target>_fk`, and MySQL
-    * keeps one namespace of foreign key names per database: compiling both
-    * would fail the statement with 1826. Only a reference to the same target
-    * under the same name, whose rules the inline one does not contradict or
-    * add to, is covered — any other clash stays the server's refusal, never a
-    * foreign key or a rule dropped in silence.
-    */
-   private function cover (Blueprint $Blueprint, Reference $Inline): bool
-   {
-      foreach ($Blueprint->references as $Reference) {
-         if (
-            $Reference->name === $Inline->name
-            && $Reference->source === $Inline->source
-            && $Reference->table === $Inline->table
-            && $Reference->column === $Inline->column
-            && ($Inline->Delete === null || $Inline->Delete === $Reference->Delete)
-            && ($Inline->Update === null || $Inline->Update === $Reference->Update)
-         ) {
-            return true;
-         }
-      }
-
-      return false;
-   }
-
-   /**
     * Compile one column type.
     */
    private function cast (Column|Change $Column): string
    {
+      if ($Column->Type === Types::Char) {
+         $length = $this->measure($Column);
+
+         return "CHAR({$length})";
+      }
+
       if ($Column->Type === Types::Decimal) {
          // ? Bare DECIMAL in MySQL defaults to DECIMAL(10, 0), silently rounding
          //   fractional values to integers on CREATE and MODIFY COLUMN.
@@ -488,6 +571,7 @@ class MySQL extends Dialect
          Types::Integer => 'INT',
          Types::Json => 'JSON',
          Types::JsonB => 'JSON',
+         Types::SmallInteger => 'SMALLINT',
          Types::String => "VARCHAR({$Column->length})",
          Types::Text => 'LONGTEXT',
          Types::Time => 'TIME',
@@ -495,37 +579,5 @@ class MySQL extends Dialect
          Types::Timestamptz => 'TIMESTAMP',
          Types::Uuid => 'CHAR(36)',
       };
-   }
-
-   /**
-    * Compile one foreign key reference as a table-level constraint — the only
-    * form MySQL enforces.
-    */
-   private function reference (Reference $Reference): string
-   {
-      $column = $this->quote($Reference->column);
-
-      $segments = [
-         'REFERENCES',
-         $this->quote($Reference->table),
-         "({$column})",
-      ];
-
-      if ($Reference->Delete !== null) {
-         $action = $this->refer($Reference->Delete);
-         $segments[] = "ON DELETE {$action}";
-      }
-
-      if ($Reference->Update !== null) {
-         $action = $this->refer($Reference->Update);
-         $segments[] = "ON UPDATE {$action}";
-      }
-
-      $target = implode(' ', $segments);
-      $constraint = $this->quote($Reference->name);
-      $name = "CONSTRAINT {$constraint} ";
-      $source = $this->quote($Reference->source);
-
-      return "{$name}FOREIGN KEY ({$source}) {$target}";
    }
 }

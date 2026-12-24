@@ -31,5 +31,9 @@ return new Suite(
       '10.13-schema_mysql_datetime',
       '10.14-schema_mysql_datetime_live',
       '10.15-schema_decimal_size',
+      '10.16-schema_blueprint_constraints',
+      '10.17-schema_blueprint_sqlite',
+      '10.18-schema_blueprint_postgresql_live',
+      '10.19-schema_blueprint_mysql_live',
    ]
 );

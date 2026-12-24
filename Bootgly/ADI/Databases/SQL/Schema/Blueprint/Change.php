@@ -47,6 +47,7 @@ class Change
    public private(set) bool $defaulted = false;
    public private(set) bool $dropped = false;
    public private(set) bool $generated = false;
+   public private(set) bool $always = false;
    public private(set) bool $typed = true;
    public null|bool|float|int|string|Stringable|Defaults $default {
       get => $this->Default;
@@ -86,6 +87,7 @@ class Change
       }
    }
    public private(set) int $length = 255;
+   public private(set) bool $limited = false;
    public private(set) int $precision = 0;
    public private(set) int $scale = 0;
 
@@ -108,6 +110,7 @@ class Change
    public function limit (int $length): self
    {
       $this->length = $length;
+      $this->limited = true;
       $this->configured = true;
       $this->typed = true;
 
@@ -136,9 +139,10 @@ class Change
     * is also stating that this is a type change, so no shaper is needed to say
     * so.
     */
-   public function generate (): self
+   public function generate (bool $always = false): self
    {
       $this->generated = true;
+      $this->always = $always;
       $this->configured = true;
       $this->typed = true;
 

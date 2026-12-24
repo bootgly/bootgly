@@ -17,6 +17,7 @@ use Stringable;
 
 use Bootgly\ADI\Databases\SQL\Builder\Dialect as QueryDialect;
 use Bootgly\ADI\Databases\SQL\Builder\Dialects\PostgreSQL as SQLPostgreSQL;
+use Bootgly\ADI\Databases\SQL\Builder\Expression;
 use Bootgly\ADI\Databases\SQL\Builder\Query;
 use Bootgly\ADI\Databases\SQL\Config;
 use Bootgly\ADI\Databases\SQL\Schema\Blueprint;
@@ -103,17 +104,21 @@ class Schema implements Migrating
    /**
     * Compile one CREATE INDEX statement.
     *
+    * `$where` is trusted raw SQL written into the DDL verbatim (like `check()`);
+    * never build it from user input, and bound `Expression` objects are refused.
+    *
     * @param BackedEnum|Stringable|string|array<int,BackedEnum|Stringable|string> $Columns
     */
    public function index (
       BackedEnum|Stringable|string $Table,
       BackedEnum|Stringable|string|array $Columns,
       null|string $name = null,
-      bool $unique = false
+      bool $unique = false,
+      null|string|Expression $where = null
    ): Query
    {
       $Blueprint = new Blueprint($Table);
-      $Index = $Blueprint->index($Columns, $name, $unique);
+      $Index = $Blueprint->index($Columns, $name, $unique, $where);
 
       return $this->Dialect->index($Index);
    }
