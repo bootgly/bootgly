@@ -69,9 +69,10 @@ use Bootgly\WPI\Connections;
 use Bootgly\WPI\Connections\Acceptor;
 use Bootgly\WPI\Events;
 use Bootgly\WPI\Events\Capacity;
+use Bootgly\WPI\Events\Interests;
 
 
-class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signalling, Capacity
+class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signalling, Capacity, Interests
 {
    /**
     * Entries each descriptor table admits (reads, writes) — shared by client
@@ -389,6 +390,27 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       }
 
       return false;
+   }
+
+   /**
+    * Tell whether a socket is registered for a flag.
+    *
+    * @param resource $Socket
+    * @param int $flag `EVENT_CONNECT`, `EVENT_READ` or `EVENT_WRITE`.
+    *
+    * @return bool Whether `add()` registered it and no `del()` removed it since.
+    *    False for any other flag. A Fiber that awaits the socket does not count.
+    */
+   public function find ($Socket, int $flag): bool
+   {
+      $id = (int) $Socket;
+
+      return match ($flag) {
+         self::EVENT_CONNECT => isSet($this->connecting[$id]),
+         self::EVENT_READ => isSet($this->reading[$id]),
+         self::EVENT_WRITE => isSet($this->writing[$id]),
+         default => false,
+      };
    }
 
    /**

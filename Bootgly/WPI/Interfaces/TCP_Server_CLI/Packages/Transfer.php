@@ -15,6 +15,7 @@ use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ACI\Events\Scheduler;
 use Bootgly\ACI\Logs\Logger;
+use Bootgly\WPI\Connections\TLS;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
 
 
@@ -43,6 +44,8 @@ final class Transfer
    public int $writeTimer = 0;
    public null|Scheduler $WriteEvent = null;
    public null|object $WriteToken = null;
+   /** Set with the first write of a TLS session that moved nothing. */
+   public null|TLS $TLS = null;
    // # File streaming & queued pipeline responses
    /** @var array<int, array<string, mixed>> */
    public array $downloading = [];

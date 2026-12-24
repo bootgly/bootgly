@@ -55,7 +55,7 @@ class Connection extends Packages
    // # Owner (the TCP/WS client that opened this connection — dispatch back-ref).
    public null|Client $Client = null;
    /** Reactor this connection registered in — deregistration must target it. */
-   private null|(Events&Loops&Scheduler) $Event = null;
+   public private(set) null|(Events&Loops&Scheduler) $Event = null;
    // # Remote
    public string $address;
    public int $port;

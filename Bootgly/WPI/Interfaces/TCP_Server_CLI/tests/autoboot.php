@@ -144,7 +144,11 @@ return new Suite(
       '1.79-refused-storage-notice',
       // # 1.5.8: a TLS record without data, and a session that a fatal alert ended
       '1.80-tls-records-without-data',
+      // # 1.5.9: over TLS, a client that leaves the session waiting for it spins no worker
+      '1.81-tls-read-waits-to-write',
       // # 1.5.9: what a reload decides about each listener, piece by piece
       '1.82-reload-listener-parts',
+      // # 1.5.9: over TLS, a client that ended its half gets the whole download
+      '1.83-tls-half-closed-small-send-buffer',
    ]
 );

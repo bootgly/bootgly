@@ -14,6 +14,7 @@ return new Suite(
    suiteName: __NAMESPACE__,
    // * Data
    tests: [
-      '1.1-peer_parse'
+      '1.1-peer_parse',
+      '1.2-tls_crossed_waits',
    ]
 );

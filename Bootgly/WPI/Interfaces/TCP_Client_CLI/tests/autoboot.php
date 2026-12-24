@@ -43,5 +43,8 @@ return new Suite(
       '3.2-dead_tls_write',
       // # 1.5.0: timed reading() exits on peer EOF, honors float timeouts, rejects non-finite timeouts
       '3.3-reading_timeout_and_eof',
+      // # 1.5.9: a TLS session that waits for the opposite of what the socket is ready for spins no loop
+      '3.4-tls_crossed_waits',
+      '3.5-tls_small_send_buffer',
    ]
 );
