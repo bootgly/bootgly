@@ -190,6 +190,8 @@ return new Suite(
       // # 1.6.0: the Fiber of a client that left is never lent to the next deferral
       '14.3-destroyed_fiber_is_not_lent_again',
       // # 1.6.0: work that retries inside a transaction whose client left ends, and commits nothing
-      '14.4-abandoned_transaction_ends'
+      '14.4-abandoned_transaction_ends',
+      // # 1.6.0: SecureHeaders seals deferred responses with a custom permissionsPolicy
+      '14.5-deferred_custom_permissions_policy'
    ]
 );

@@ -11,7 +11,9 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares;
 
 
+use function preg_match;
 use Closure;
+use InvalidArgumentException;
 
 use Bootgly\API\Workables\Server\Middleware;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
@@ -25,6 +27,8 @@ class SecureHeaders implements Middleware, Sealing
    public private(set) string $contentSecurityPolicy;
    public private(set) bool $hsts;
    public private(set) int $hstsMaxAge;
+   /** Configured `Permissions-Policy` header value. */
+   public private(set) string $permissionsPolicy;
 
    // * Data
    // ...
@@ -37,17 +41,29 @@ class SecureHeaders implements Middleware, Sealing
     * @param string $contentSecurityPolicy CSP header value.
     * @param bool $hsts Whether to enable HSTS.
     * @param int $hstsMaxAge HSTS max-age in seconds (default: 1 year).
+    * @param string $permissionsPolicy Permissions-Policy header value (visible ASCII with optional internal SP/HTAB).
+    *
+    * @throws InvalidArgumentException When `$permissionsPolicy` is empty, has leading/trailing whitespace, or contains non-ASCII or disallowed control characters.
     */
    public function __construct (
       string $contentSecurityPolicy = "default-src 'self'",
       bool $hsts = true,
-      int $hstsMaxAge = 31536000
+      int $hstsMaxAge = 31536000,
+      string $permissionsPolicy = 'camera=(), microphone=(), geolocation=()'
    )
    {
+      // ? Require visible ASCII with optional internal SP/HTAB and no leading/trailing whitespace
+      if (preg_match('/^[\x21-\x7E](?:[\x20\x09\x21-\x7E]*[\x21-\x7E])?$/D', $permissionsPolicy) !== 1) {
+         throw new InvalidArgumentException(
+            'SecureHeaders permissionsPolicy must be a non-empty single-line ASCII header value without leading or trailing whitespace.'
+         );
+      }
+
       // * Config
       $this->contentSecurityPolicy = $contentSecurityPolicy;
       $this->hsts = $hsts;
       $this->hstsMaxAge = $hstsMaxAge;
+      $this->permissionsPolicy = $permissionsPolicy;
    }
 
    public function process (object $Request, object $Response, Closure $next): object
@@ -91,7 +107,7 @@ class SecureHeaders implements Middleware, Sealing
       $Response->Header->set('X-XSS-Protection', '1; mode=block'); // @phpstan-ignore-line
       $Response->Header->set('Referrer-Policy', 'strict-origin-when-cross-origin'); // @phpstan-ignore-line
       $Response->Header->set('Content-Security-Policy', $this->contentSecurityPolicy); // @phpstan-ignore-line
-      $Response->Header->set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()'); // @phpstan-ignore-line
+      $Response->Header->set('Permissions-Policy', $this->permissionsPolicy); // @phpstan-ignore-line
 
       if ($this->hsts) {
          $Response->Header->set( // @phpstan-ignore-line
