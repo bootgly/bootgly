@@ -1152,7 +1152,10 @@ class Repository
             $resolved = $Target->identify($column);
             $Identifier = new Identifier($joined ? "{$target}.{$resolved}" : $resolved);
          }
-         else if (str_starts_with($column, $prefix)) {
+         else if (
+            str_starts_with($column, $prefix)
+            && str_contains(substr($column, strlen($prefix)), '.') === false
+         ) {
             $suffix = substr($column, strlen($prefix));
 
             if (

@@ -129,6 +129,7 @@ class SQLite extends Dialect
       $Followers = [];
 
       foreach ($Blueprint->Indexes as $Index) {
+         $this->scope($Index, blueprint: true);
          $Followers[] = $this->follow($Index, $exists);
       }
 
@@ -201,6 +202,7 @@ class SQLite extends Dialect
       $Indexes = [];
 
       foreach ($Blueprint->Indexes as $Index) {
+         $this->scope($Index, blueprint: true);
          $Indexes[] = $this->follow($Index);
       }
 
@@ -221,7 +223,6 @@ class SQLite extends Dialect
                $Head->SQL,
                $Head->parameters,
                $Head->reading,
-               raws: $Head->raws,
                Followers: [...$Head->Followers, ...$Indexes]
             );
       }
@@ -258,6 +259,8 @@ class SQLite extends Dialect
     */
    public function index (Index $Index): Query
    {
+      $this->scope($Index);
+
       // ? SQLite places schema qualification on the index name, never on the ON table.
       if (str_contains($Index->table, '.')) {
          $name = $this->qualify($Index->table, $Index->name);
@@ -297,6 +300,46 @@ class SQLite extends Dialect
    ): Query
    {
       $this->fail(Capabilities::DropConstraint);
+   }
+
+   /**
+    * Refuse an explicit index schema prefix that differs from its table's schema.
+    *
+    * Standalone `Schema::index('items', ..., name: 'aux.u')` with an unqualified
+    * table stays allowed for v1.5 compatibility (where SQLite had no other way
+    * to index an attached table); blueprint indexes (`create()`/`alter()`) and
+    * any schema-qualified table enforce exact ASCII case-insensitive matching.
+    */
+   private function scope (Index $Index, bool $blueprint = false): void
+   {
+      if (str_contains($Index->name, '.') === false) {
+         return;
+      }
+
+      $qualified = str_contains($Index->table, '.');
+
+      if ($qualified === false && $blueprint === false) {
+         return;
+      }
+
+      if ($qualified) {
+         $tableParts = explode('.', $Index->table);
+         array_pop($tableParts);
+         $tableSchema = implode('.', $tableParts);
+      }
+      else {
+         $tableSchema = 'main';
+      }
+
+      $nameParts = explode('.', $Index->name);
+      array_pop($nameParts);
+      $nameSchema = implode('.', $nameParts);
+
+      if (strtolower($nameSchema) !== strtolower($tableSchema)) {
+         throw new InvalidArgumentException(
+            "SQLite index cannot target a schema different from its table (\"{$Index->table}\" -> \"{$Index->name}\")."
+         );
+      }
    }
 
    /**

@@ -19,17 +19,23 @@ use function glob;
 use function is_dir;
 use function mkdir;
 use function rmdir;
+use function rtrim;
+use function serialize;
+use function sprintf;
 use function str_contains;
 use function str_repeat;
 use function str_replace;
 use function strlen;
 use function uniqid;
 use function unlink;
+use function unserialize;
 use BackedEnum;
 use Closure;
 use InvalidArgumentException;
+use ReflectionProperty;
 use Stringable;
 use TypeError;
+use UnexpectedValueException;
 
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ADI\Databases\SQL;
@@ -225,6 +231,16 @@ return new Test(
          $Table->add('id', Types::Integer);
          $Table->constrain(Keys::Primary, ['tenant', 'id']);
       };
+      $nullableCaseReversePK = static function (Blueprint $Table): void {
+         $Table->add('tenant', Types::Integer)->nullable = true;
+         $Table->add('id', Types::Integer);
+         $Table->constrain(Keys::Primary, ['TENANT', 'id']);
+      };
+      $pgCaseSensitivePK = static function (Blueprint $Table): void {
+         $Table->add('tenant', Types::Integer);
+         $Table->add('Tenant', Types::Integer)->nullable = true;
+         $Table->constrain(Keys::Primary, ['tenant']);
+      };
       $nullableSingleTablePK = static function (Blueprint $Table): void {
          $Table->add('id', Types::Integer)->nullable = true;
          $Table->constrain(Keys::Primary, 'id');
@@ -274,13 +290,23 @@ return new Test(
          );
       }
 
-      // @ S3 / C6: SQLite & MySQL reject case-differing nullable columns in table-level PK
+      // @ S3 / C6 / SCH-39: SQLite & MySQL match table-level PK nullability case-insensitively on both sides (create & alter); PostgreSQL stays case-sensitive
       yield assert(
          assertion: $refuse(static fn () => $SQLite->create('t', $nullableCasePK))
                === 'Primary key column "tenant" cannot be nullable.'
             && $refuse(static fn () => $MySQL->create('t', $nullableCasePK))
-               === 'Primary key column "tenant" cannot be nullable.',
-         description: 'S3/C6: SQLite and MySQL match table-level primary key nullability ASCII case-insensitively'
+               === 'Primary key column "tenant" cannot be nullable.'
+            && $refuse(static fn () => $SQLite->create('t', $nullableCaseReversePK))
+               === 'Primary key column "TENANT" cannot be nullable.'
+            && $refuse(static fn () => $SQLite->alter('t', $nullableCaseReversePK))
+               === 'Primary key column "TENANT" cannot be nullable.'
+            && $refuse(static fn () => $MySQL->create('t', $nullableCaseReversePK))
+               === 'Primary key column "TENANT" cannot be nullable.'
+            && $refuse(static fn () => $MySQL->alter('t', $nullableCaseReversePK))
+               === 'Primary key column "TENANT" cannot be nullable.'
+            && $PostgreSQL->create('t', $pgCaseSensitivePK)->SQL
+               === 'CREATE TABLE "t" ("tenant" INTEGER NOT NULL, "Tenant" INTEGER, PRIMARY KEY ("tenant"))',
+         description: 'S3/C6/SCH-39: SQLite and MySQL match table-level primary key nullability case-insensitively on both sides (create & alter), while PostgreSQL stays case-sensitive'
       );
 
       // @ v1.5 compatibility: inline nullable PKs (with or without generate()) keep exact parent SQL
@@ -396,6 +422,122 @@ return new Test(
          $Table->add('b', Types::Integer);
          $Table->index('b', unique: true, name: str_repeat('p', 58) . '_pkey');
       };
+      // @ SCH-39: 3-byte UTF-8 clash, distinct 63-byte UTF-8, >63-byte table name, no-PK _pkey, counter loop (_key1), multibyte label() truncation
+      $pgUtf8ThreeByteClash = static function (Blueprint $Table): void {
+         $prefix = str_repeat('a', 61);
+         $Table->add('a', Types::Integer);
+         $Table->add('b', Types::Integer);
+         $Table->index('a', unique: true, name: "{$prefix}€");
+         $Table->index('b', unique: true, name: "{$prefix}中");
+      };
+      $pgUtf8Distinct63 = static function (Blueprint $Table): void {
+         $prefix = str_repeat('a', 61);
+         $Table->add('a', Types::Integer);
+         $Table->add('b', Types::Integer);
+         $Table->index('a', unique: true, name: "{$prefix}éé");
+         $Table->index('b', unique: true, name: "{$prefix}łł");
+      };
+      $pgOver63TableClash = static function (Blueprint $Table): void {
+         $Table->add('a', Types::Integer);
+         $Table->index('a', unique: true, name: str_repeat('z', 63));
+      };
+      $pgNoPkPkeyIndex = static function (Blueprint $Table): void {
+         $Table->add('a', Types::Integer);
+         $Table->index('a', unique: true, name: 'nopk_pkey');
+      };
+      $pgTwoCollidingUnique = static function (Blueprint $Table): void {
+         $Table->add(str_repeat('c', 35) . '1', Types::Integer)->constrain(Keys::Unique);
+         $Table->add(str_repeat('c', 35) . '2', Types::Integer)->constrain(Keys::Unique);
+         $Table->add('v', Types::Integer);
+         $Table->index('v', unique: true, name: str_repeat('t', 29) . '_' . str_repeat('c', 28) . '_key1');
+      };
+      $pgUtf8LabelFirst = static function (Blueprint $Table): void {
+         $Table->add(str_repeat('b', 35), Types::Integer)->constrain(Keys::Unique);
+         $Table->add('v', Types::Integer);
+         $Table->index('v', unique: true, name: str_repeat('a', 28) . '_' . str_repeat('b', 29) . '_key');
+      };
+      $pgUtf8LabelSecond = static function (Blueprint $Table): void {
+         $Table->add(str_repeat('b', 28) . 'ézzzz', Types::Integer)->constrain(Keys::Unique);
+         $Table->add('v', Types::Integer);
+         $Table->index('v', unique: true, name: str_repeat('a', 29) . '_' . str_repeat('b', 28) . '_key');
+      };
+      // @ SCH-36: redundant inline UNIQUE (covered by inline PK, single-col table PK/UNIQUE) does not reserve _key
+      $pgRedundantInlinePkUnique = static function (Blueprint $Table): void {
+         $Table->add('id', Types::Integer)->constrain(Keys::Primary)->constrain(Keys::Unique);
+         $Table->add('v', Types::Integer);
+         $Table->index('v', unique: true, name: 'rt_id_key');
+      };
+      $pgRedundantInlineUniqueTablePk = static function (Blueprint $Table): void {
+         $Table->add('id', Types::Integer)->constrain(Keys::Unique);
+         $Table->add('v', Types::Integer);
+         $Table->constrain(Keys::Primary, ['id']);
+         $Table->index('v', unique: true, name: 'rt_id_key');
+      };
+      $pgRedundantInlineUniqueNamedTablePk = static function (Blueprint $Table): void {
+         $Table->add('id', Types::Integer)->constrain(Keys::Unique);
+         $Table->add('v', Types::Integer);
+         $Table->constrain(Keys::Primary, ['id'], name: 'my_pk');
+         $Table->index('v', unique: true, name: 'rt_id_key');
+      };
+      $pgRedundantInlineUniqueTableUnique = static function (Blueprint $Table): void {
+         $Table->add('a', Types::Integer)->constrain(Keys::Unique);
+         $Table->add('v', Types::Integer);
+         $Table->constrain(Keys::Unique, ['a']);
+         $Table->index('v', unique: true, name: 'rt_a_key');
+      };
+      $pgRedundantPkUniqueWithSecondUnique = static function (Blueprint $Table): void {
+         $Table->add(str_repeat('c', 35) . '1', Types::Integer)->constrain(Keys::Primary)->constrain(Keys::Unique);
+         $Table->add(str_repeat('c', 35) . '2', Types::Integer)->constrain(Keys::Unique);
+         $Table->add('v', Types::Integer);
+         $Table->index('v', unique: true, name: str_repeat('t', 29) . '_' . str_repeat('c', 28) . '_key1');
+      };
+      $pgInlinePkNamedTableUnique = static function (Blueprint $Table): void {
+         $Table->add('id', Types::Integer)->constrain(Keys::Primary);
+         $Table->add('v', Types::Integer);
+         $Table->constrain(Keys::Unique, ['id']);
+         $Table->index('v', unique: true, name: 'rt_pkey');
+      };
+      $pgInlineUniqueCompositePkClash = static function (Blueprint $Table): void {
+         $Table->add('id', Types::Integer)->constrain(Keys::Unique);
+         $Table->add('v', Types::Integer);
+         $Table->constrain(Keys::Primary, ['id', 'v']);
+         $Table->index('v', unique: true, name: 'rt_id_key');
+      };
+      $pgTableUniqueBeforeNamedPk = static function (Blueprint $Table): void {
+         $Table->add('id', Types::Integer);
+         $Table->add('v', Types::Integer);
+         $Table->constrain(Keys::Unique, ['id']);
+         $Table->constrain(Keys::Primary, ['id'], name: 'sch36_pk_wins');
+         $Table->index('v', unique: true, name: 'sch36_pk_wins');
+      };
+      $pgTableUniqueBeforeNamedPkFreeUnique = static function (Blueprint $Table): void {
+         $Table->add('id', Types::Integer);
+         $Table->add('v', Types::Integer);
+         $Table->constrain(Keys::Unique, ['id']);
+         $Table->constrain(Keys::Primary, ['id'], name: 'sch36_pk_wins');
+         $Table->index('v', unique: true, name: 'rt_id_unique');
+      };
+      $pgNamedUniqueBeforeUnnamedPk = static function (Blueprint $Table): void {
+         $Table->add('id', Types::Integer);
+         $Table->add('v', Types::Integer);
+         $Table->constrain(Keys::Unique, ['id'], name: 'u_wins');
+         $Table->constrain(Keys::Primary, ['id']);
+         $Table->index('v', unique: true, name: 'u_wins');
+      };
+      $pgTwoNamedUniquesClashFirst = static function (Blueprint $Table): void {
+         $Table->add('id', Types::Integer);
+         $Table->add('v', Types::Integer);
+         $Table->constrain(Keys::Unique, ['id'], name: 'u_first');
+         $Table->constrain(Keys::Unique, ['id'], name: 'u_second');
+         $Table->index('v', unique: true, name: 'u_first');
+      };
+      $pgTwoNamedUniquesAllowSecond = static function (Blueprint $Table): void {
+         $Table->add('id', Types::Integer);
+         $Table->add('v', Types::Integer);
+         $Table->constrain(Keys::Unique, ['id'], name: 'u_first');
+         $Table->constrain(Keys::Unique, ['id'], name: 'u_second');
+         $Table->index('v', unique: true, name: 'u_second');
+      };
 
       // @ PostgreSQL create(exists: true) refuses every collision that IF NOT EXISTS would skip silently
       yield assert(
@@ -412,8 +554,28 @@ return new Test(
             && str_contains((string) $refuse(static fn () => $PostgreSQL->create('items', $pgInlineUniqueClash, exists: true)), 'pass a distinct name:')
             && str_contains((string) $refuse(static fn () => $PostgreSQL->create('items', $pgSeqClash, exists: true)), 'pass a distinct name:')
             && str_contains((string) $refuse(static fn () => $PostgreSQL->create($pgLongTable, $pgLongSeqClash, exists: true)), 'pass a distinct name:')
-            && str_contains((string) $refuse(static fn () => $PostgreSQL->create($pgLong60Table, $pgLong60PkeyClash, exists: true)), 'pass a distinct name:'),
-         description: 'S1/C3: PostgreSQL create(exists: true) refuses duplicate indexes, UTF-8 63-byte collisions, key/index clashes, and same-table pg_class names (table, pkey, unique, seq)'
+            && str_contains((string) $refuse(static fn () => $PostgreSQL->create($pgLong60Table, $pgLong60PkeyClash, exists: true)), 'pass a distinct name:')
+            && str_contains((string) $refuse(static fn () => $PostgreSQL->create('t', $pgUtf8ThreeByteClash, exists: true)), 'pass a distinct name:')
+            && str_contains((string) $refuse(static fn () => $PostgreSQL->create(str_repeat('z', 64), $pgOver63TableClash, exists: true)), 'pass a distinct name:')
+            && str_contains((string) $refuse(static fn () => $PostgreSQL->create(str_repeat('t', 30), $pgTwoCollidingUnique, exists: true)), 'pass a distinct name:')
+            && str_contains((string) $refuse(static fn () => $PostgreSQL->create(str_repeat('a', 28) . 'ézzzz', $pgUtf8LabelFirst, exists: true)), 'pass a distinct name:')
+            && str_contains((string) $refuse(static fn () => $PostgreSQL->create(str_repeat('a', 35), $pgUtf8LabelSecond, exists: true)), 'pass a distinct name:')
+            && str_contains((string) $refuse(static fn () => $PostgreSQL->create('rt', $pgInlineUniqueCompositePkClash, exists: true)), 'pass a distinct name:')
+            && str_contains((string) $refuse(static fn () => $PostgreSQL->create('rt', $pgTableUniqueBeforeNamedPk, exists: true)), 'pass a distinct name:')
+            && str_contains((string) $refuse(static fn () => $PostgreSQL->create('rt', $pgNamedUniqueBeforeUnnamedPk, exists: true)), 'pass a distinct name:')
+            && str_contains((string) $refuse(static fn () => $PostgreSQL->create('rt', $pgTwoNamedUniquesClashFirst, exists: true)), 'pass a distinct name:')
+            && count($PostgreSQL->create('rt', $pgTableUniqueBeforeNamedPkFreeUnique, exists: true)->Followers) === 1
+            && count($PostgreSQL->create('rt', $pgTwoNamedUniquesAllowSecond, exists: true)->Followers) === 1
+            && count($PostgreSQL->create('t', $pgUtf8Distinct63, exists: true)->Followers) === 2
+            && count($PostgreSQL->create('nopk', $pgNoPkPkeyIndex, exists: true)->Followers) === 1
+            && count($PostgreSQL->create('rt', $pgRedundantInlinePkUnique, exists: true)->Followers) === 1
+            && count($PostgreSQL->create('rt', $pgRedundantInlineUniqueTablePk, exists: true)->Followers) === 1
+            && count($PostgreSQL->create('rt', $pgRedundantInlineUniqueNamedTablePk, exists: true)->Followers) === 1
+            && count($PostgreSQL->create('rt', $pgRedundantInlineUniqueTableUnique, exists: true)->Followers) === 1
+            && count($PostgreSQL->create(str_repeat('t', 30), $pgRedundantPkUniqueWithSecondUnique, exists: true)->Followers) === 1
+            && count($PostgreSQL->create('rt', $pgInlinePkNamedTableUnique, exists: true)->Followers) === 1
+            && count($PostgreSQL->create('accounts', $twoPartialsSameCol, exists: false)->Followers) === 2,
+         description: 'S1/C3/SCH-36/SCH-39: PostgreSQL deduplicate() matches PG 16 naming, UTF-8 truncation, counter loop, redundant inline UNIQUE omission, and skips exists: false'
       );
 
       // @ SQLite create(exists: true) refuses ASCII case-insensitive & schema-resolved index collisions
@@ -450,8 +612,9 @@ return new Test(
             && str_contains((string) $refuse(static fn () => $SQLite->create('t', $sqliteCaseGen, exists: true)), 'pass a distinct name:')
             && str_contains((string) $refuse(static fn () => $SQLite->create('t', $sqliteCaseExp, exists: true)), 'pass a distinct name:')
             && str_contains((string) $refuse(static fn () => $SQLite->create('t', $sqliteMainQual, exists: true)), 'pass a distinct name:')
-            && str_contains((string) $refuse(static fn () => $SQLite->create('aux.items', $sqliteAuxQual, exists: true)), 'pass a distinct name:'),
-         description: 'S1/C3: SQLite create(exists: true) refuses duplicate, ASCII case-insensitive, and schema-resolved index name collisions'
+            && str_contains((string) $refuse(static fn () => $SQLite->create('aux.items', $sqliteAuxQual, exists: true)), 'pass a distinct name:')
+            && count($SQLite->create('accounts', $twoPartialsSameCol, exists: false)->Followers) === 2,
+         description: 'S1/C3/SCH-39: SQLite create(exists: true) refuses duplicate, ASCII case-insensitive, and schema-resolved index name collisions, and skips exists: false'
       );
 
       // @ C2: MySQL and SQLite accept valid 64-byte explicit index names sharing first 63 bytes (no false PG cut)
@@ -525,6 +688,128 @@ return new Test(
          description: 'Reference validates inputs, reindexes keyed arrays, replaces dots in columns and exposes source/column/named'
       );
 
+      // @ SCH-35 / R3-13: unserializing v1.5 Reference payloads backfills $sources/$columns and compiles valid SQL on all 3 dialects
+      $refClass = Reference::class;
+      $v15InlinePayload = sprintf(
+         'O:%d:"%s":7:{s:6:"origin";s:5:"posts";s:6:"source";s:9:"author_id";s:5:"table";s:5:"users";s:6:"column";s:2:"id";s:4:"name";s:24:"posts_author_id_users_fk";s:6:"Delete";N;s:6:"Update";N;}',
+         strlen($refClass),
+         $refClass
+      );
+      $v15TablePayload = sprintf(
+         'O:%d:"%s":7:{s:6:"origin";s:5:"posts";s:6:"source";s:6:"org_id";s:5:"table";s:4:"orgs";s:6:"column";s:2:"id";s:4:"name";s:20:"posts_org_id_orgs_fk";s:6:"Delete";%s;s:6:"Update";%s;}',
+         strlen($refClass),
+         $refClass,
+         rtrim(serialize(References::Cascade), ';'),
+         rtrim(serialize(References::SetNull), ';')
+      );
+      $v15PartialPayload = sprintf(
+         'O:%d:"%s":1:{s:6:"source";s:3:"pid";}',
+         strlen($refClass),
+         $refClass
+      );
+      $keyedSourcesPayload = sprintf(
+         'O:%d:"%s":2:{s:7:"sources";a:2:{i:2;s:1:"a";i:5;s:1:"b";}s:7:"columns";a:2:{i:3;s:1:"x";i:7;s:1:"y";}}',
+         strlen($refClass),
+         $refClass
+      );
+      $badSourcesPayload = sprintf(
+         'O:%d:"%s":2:{s:7:"sources";a:1:{i:0;i:123;}s:7:"columns";a:1:{i:0;s:2:"id";}}',
+         strlen($refClass),
+         $refClass
+      );
+      $blankSourcesPayload = sprintf(
+         'O:%d:"%s":2:{s:7:"sources";a:1:{i:0;s:1:" ";}s:7:"columns";a:1:{i:0;s:2:"id";}}',
+         strlen($refClass),
+         $refClass
+      );
+      $badColumnsPayload = sprintf(
+         'O:%d:"%s":2:{s:7:"sources";a:1:{i:0;s:3:"pid";}s:7:"columns";a:1:{i:0;s:1:" ";}}',
+         strlen($refClass),
+         $refClass
+      );
+      $nonStringColumnsPayload = sprintf(
+         'O:%d:"%s":2:{s:7:"sources";a:1:{i:0;s:3:"pid";}s:7:"columns";a:1:{i:0;i:123;}}',
+         strlen($refClass),
+         $refClass
+      );
+      /** @var Reference $V15InlineRef */
+      $V15InlineRef = unserialize($v15InlinePayload);
+      /** @var Reference $V15TableRef */
+      $V15TableRef = unserialize($v15TablePayload);
+      /** @var Reference $V15PartialRef */
+      $V15PartialRef = unserialize($v15PartialPayload);
+      /** @var Reference $KeyedUnserializedRef */
+      $KeyedUnserializedRef = unserialize($keyedSourcesPayload);
+      /** @var Reference $V16RoundTrip */
+      $V16RoundTrip = unserialize(serialize($KeyedRef));
+      /** @var Reference $V16ExplicitRoundTrip */
+      $V16ExplicitRoundTrip = unserialize(serialize($ExplicitRef));
+      $badSourcesRefused = true;
+      foreach ([$badSourcesPayload, $blankSourcesPayload] as $badRefPayload) {
+         $threw = false;
+         try {
+            unserialize($badRefPayload);
+         }
+         catch (UnexpectedValueException) {
+            $threw = true;
+         }
+         if ($threw === false) {
+            $badSourcesRefused = false;
+         }
+      }
+      $badColumnsRefused = true;
+      foreach ([$badColumnsPayload, $nonStringColumnsPayload] as $badRefPayload) {
+         $threw = false;
+         try {
+            unserialize($badRefPayload);
+         }
+         catch (UnexpectedValueException) {
+            $threw = true;
+         }
+         if ($threw === false) {
+            $badColumnsRefused = false;
+         }
+      }
+      $V15Blueprint = new Blueprint('posts');
+      $V15Blueprint->add('id', Types::Integer)->constrain(Keys::Primary);
+      $V15Author = $V15Blueprint->add('author_id', Types::Integer);
+      $V15Blueprint->add('org_id', Types::Integer);
+      // @ Attach the unserialized v1.5 references directly to compile through all 3 dialects
+      $ColRefProp = new ReflectionProperty($V15Author, 'Reference');
+      $ColRefProp->setValue($V15Author, $V15InlineRef);
+      $BpRefsProp = new ReflectionProperty($V15Blueprint, 'references');
+      $BpRefsProp->setValue($V15Blueprint, [$V15TableRef]);
+
+      yield assert(
+         assertion: $V15InlineRef->origin === 'posts'
+            && $V15InlineRef->source === 'author_id'
+            && $V15InlineRef->sources === ['author_id']
+            && $V15InlineRef->column === 'id'
+            && $V15InlineRef->columns === ['id']
+            && $V15InlineRef->named === false
+            && $V15TableRef->sources === ['org_id']
+            && $V15TableRef->columns === ['id']
+            && $V15TableRef->Delete === References::Cascade
+            && $V15TableRef->Update === References::SetNull
+            && $V15PartialRef->source === 'pid'
+            && $V15PartialRef->sources === ['pid']
+            && $V15PartialRef->columns === []
+            && $KeyedUnserializedRef->sources === ['a', 'b']
+            && $KeyedUnserializedRef->columns === ['x', 'y']
+            && $badSourcesRefused
+            && $badColumnsRefused
+            && $V16RoundTrip->sources === ['a.b', 'c']
+            && $V16RoundTrip->columns === ['x', 'y']
+            && $V16ExplicitRoundTrip->named === true
+            && $PostgreSQL->Dialect->create($V15Blueprint)->SQL
+               === 'CREATE TABLE "posts" ("id" INTEGER NOT NULL PRIMARY KEY, "author_id" INTEGER NOT NULL REFERENCES "users" ("id"), "org_id" INTEGER NOT NULL, CONSTRAINT "posts_org_id_orgs_fk" FOREIGN KEY ("org_id") REFERENCES "orgs" ("id") ON DELETE CASCADE ON UPDATE SET NULL)'
+            && $MySQL->Dialect->create($V15Blueprint)->SQL
+               === 'CREATE TABLE `posts` (`id` INT NOT NULL PRIMARY KEY, `author_id` INT NOT NULL, `org_id` INT NOT NULL, CONSTRAINT `posts_author_id_users_fk` FOREIGN KEY (`author_id`) REFERENCES `users` (`id`), CONSTRAINT `posts_org_id_orgs_fk` FOREIGN KEY (`org_id`) REFERENCES `orgs` (`id`) ON DELETE CASCADE ON UPDATE SET NULL)'
+            && $SQLite->Dialect->create($V15Blueprint)->SQL
+               === 'CREATE TABLE "posts" ("id" INTEGER NOT NULL PRIMARY KEY, "author_id" INTEGER NOT NULL REFERENCES "users" ("id"), "org_id" INTEGER NOT NULL, CONSTRAINT "posts_org_id_orgs_fk" FOREIGN KEY ("org_id") REFERENCES "orgs" ("id") ON DELETE CASCADE ON UPDATE SET NULL)',
+         description: 'SCH-35: v1.5 serialized Reference payloads (full and partial) backfill $sources/$columns, validate element types, preserve origin/Update/named and compile valid foreign keys on all three dialects'
+      );
+
       // @ SQLite alter() refuses table-level reference() alone and beside add()
       yield assert(
          assertion: $refuse(static fn () => $SQLite->alter('orders', static fn (Blueprint $Table) => $Table->reference('parent_id', 'parents')))
@@ -565,6 +850,10 @@ return new Test(
          $Table->add('parent_id', Types::Integer)->reference('main.parents');
          $Table->reference('parent_id', 'parents', name: 'children_norm_fk')->delete(References::Cascade);
       };
+      $sqliteSchemaNormalizedCoverReverse = static function (Blueprint $Table): void {
+         $Table->add('parent_id', Types::Integer)->reference('parents');
+         $Table->reference('parent_id', 'main.parents', name: 'children_norm_rev_fk')->delete(References::Cascade);
+      };
 
       yield assert(
          assertion: $PostgreSQL->create('children', $dualRef)->SQL
@@ -585,6 +874,8 @@ return new Test(
                === 'CREATE TABLE "children" ("parent_id" BIGINT NOT NULL REFERENCES "parents" ("id") ON DELETE RESTRICT, CONSTRAINT "children_parent_id_parents_fk" FOREIGN KEY ("parent_id") REFERENCES "parents" ("id") ON DELETE CASCADE)'
             && $SQLite->create('children', $sqliteSchemaNormalizedCover)->SQL
                === 'CREATE TABLE "children" ("parent_id" INTEGER NOT NULL, CONSTRAINT "children_norm_fk" FOREIGN KEY ("parent_id") REFERENCES "parents" ("id") ON DELETE CASCADE)'
+            && $SQLite->create('children', $sqliteSchemaNormalizedCoverReverse)->SQL
+               === 'CREATE TABLE "children" ("parent_id" INTEGER NOT NULL, CONSTRAINT "children_norm_rev_fk" FOREIGN KEY ("parent_id") REFERENCES "parents" ("id") ON DELETE CASCADE)'
             && $PostgreSQL->create('members', $unnamedInlineRef)->SQL
                === 'CREATE TABLE "members" ("team_id" BIGINT NOT NULL REFERENCES "teams" ("id"))'
             && $SQLite->create('members', $unnamedInlineRef)->SQL
@@ -603,6 +894,9 @@ return new Test(
          $Table->add('other_id', Types::Integer);
          $Table->reference('other_id', 'AUX.parents', name: 'aux_other_fk');
       };
+      $sqliteSameSchemaReverse = static function (Blueprint $Table): void {
+         $Table->add('parent_id', Types::Integer)->reference('aux.parents');
+      };
       $sqliteMainSchema = static function (Blueprint $Table): void {
          $Table->add('parent_id', Types::Integer)->reference('MAIN.parents');
       };
@@ -613,13 +907,15 @@ return new Test(
       yield assert(
          assertion: $SQLite->create('aux.children', $sqliteSameSchema)->SQL
                === 'CREATE TABLE "aux"."children" ("id" INTEGER NOT NULL PRIMARY KEY, "parent_id" INTEGER NOT NULL REFERENCES "parents" ("id"), "other_id" INTEGER NOT NULL, CONSTRAINT "aux_other_fk" FOREIGN KEY ("other_id") REFERENCES "parents" ("id"))'
+            && $SQLite->create('AUX.children', $sqliteSameSchemaReverse)->SQL
+               === 'CREATE TABLE "AUX"."children" ("parent_id" INTEGER NOT NULL REFERENCES "parents" ("id"))'
             && $SQLite->create('children', $sqliteMainSchema)->SQL
                === 'CREATE TABLE "children" ("parent_id" INTEGER NOT NULL REFERENCES "parents" ("id"))'
             && $refuse(static fn () => $SQLite->create('aux.children', $sqliteCrossSchema))
                === 'SQLite foreign keys cannot reference a table in another schema ("aux.children" -> "other.parents").'
             && $refuse(static fn () => $SQLite->create('children', $sqliteCrossSchema))
                === 'SQLite foreign keys cannot reference a table in another schema ("children" -> "other.parents").',
-         description: 'SCH-33 & C6: SQLite strips matching schema (case-insensitive) on REFERENCES and refuses cross-schema foreign keys by name'
+         description: 'SCH-33, C6 & SCH-39: SQLite strips matching schema (case-insensitive on both origin and target) on REFERENCES and refuses cross-schema foreign keys by name'
       );
 
       // # 4. Named and unnamed table-level CHECK constraints & MySQL unconstrain()
@@ -969,6 +1265,10 @@ PHP);
          $Table->add('ID', Types::BigInteger)->generate();
          $Table->constrain(Keys::Primary, 'id');
       };
+      $singleTablePKGeneratedCaseReverse = static function (Blueprint $Table): void {
+         $Table->add('id', Types::BigInteger)->generate();
+         $Table->constrain(Keys::Primary, 'ID');
+      };
       $singleNamedTablePKGenerated = static function (Blueprint $Table): void {
          $Table->add('id', Types::BigInteger)->generate();
          $Table->constrain(Keys::Primary, 'id', name: 'items_pk');
@@ -1000,6 +1300,8 @@ PHP);
                === 'CREATE TABLE "items" ("id" INTEGER PRIMARY KEY AUTOINCREMENT)'
             && $SQLite->create('items', $singleTablePKGeneratedCase)->SQL
                === 'CREATE TABLE "items" ("ID" INTEGER PRIMARY KEY AUTOINCREMENT)'
+            && $SQLite->create('items', $singleTablePKGeneratedCaseReverse)->SQL
+               === 'CREATE TABLE "items" ("id" INTEGER PRIMARY KEY AUTOINCREMENT)'
             && $SQLite->create('items', $singleNamedTablePKGenerated)->SQL
                === 'CREATE TABLE "items" ("id" INTEGER CONSTRAINT "items_pk" PRIMARY KEY AUTOINCREMENT)',
          description: 'SCH-5, T1 & C6: SQLite refuses non-primary/composite/table-unique/second generated columns, keeps non-generated table PK, and promotes single-column generated table PK (case-insensitive)'
@@ -1093,6 +1395,50 @@ PHP);
             && $PostgreSQL->unindex('cat.audit.users', 'custom_idx')->SQL
                === 'DROP INDEX IF EXISTS "cat"."audit"."custom_idx"',
          description: 'SCH-21: generated index names replace table dots, SQLite qualifies schema on index name, and qualify() preserves dotted names and multi-segment schemas'
+      );
+
+      // @ SCH-37: SQLite refuses cross-schema explicit index names on qualified tables and blueprints,
+      //   accepts matching schema (case-insensitive), and preserves v1.5 standalone index('items', ..., name: 'aux.u')
+      yield assert(
+         assertion: $refuse(static fn () => $SQLite->create('aux.items', static function (Blueprint $Table): void {
+               $Table->add('b', Types::Integer);
+               $Table->index('b', unique: true, name: 'main.u');
+            })) === 'SQLite index cannot target a schema different from its table ("aux.items" -> "main.u").'
+            && $refuse(static fn () => $SQLite->alter('aux.items', static fn (Blueprint $Table) => $Table->index('b', name: 'main.u')))
+               === 'SQLite index cannot target a schema different from its table ("aux.items" -> "main.u").'
+            && $refuse(static fn () => $SQLite->index('aux.items', 'b', unique: true, name: 'main.u'))
+               === 'SQLite index cannot target a schema different from its table ("aux.items" -> "main.u").'
+            && $refuse(static fn () => $SQLite->create('items', static function (Blueprint $Table): void {
+               $Table->add('b', Types::Integer);
+               $Table->index('b', unique: true, name: 'aux.u');
+            })) === 'SQLite index cannot target a schema different from its table ("items" -> "aux.u").'
+            && $refuse(static fn () => $SQLite->alter('items', static fn (Blueprint $Table) => $Table->index('b', name: 'aux.u')))
+               === 'SQLite index cannot target a schema different from its table ("items" -> "aux.u").'
+            && $SQLite->create('aux.items', static function (Blueprint $Table): void {
+               $Table->add('b', Types::Integer);
+               $Table->index('b', unique: true, name: 'AUX.u');
+            })->Followers[0]->SQL === 'CREATE UNIQUE INDEX "AUX"."u" ON "items" ("b")'
+            && $SQLite->create('AUX.items', static function (Blueprint $Table): void {
+               $Table->add('b', Types::Integer);
+               $Table->index('b', unique: true, name: 'aux.u');
+            })->Followers[0]->SQL === 'CREATE UNIQUE INDEX "aux"."u" ON "items" ("b")'
+            && $SQLite->create('a.b.items', static function (Blueprint $Table): void {
+               $Table->add('b', Types::Integer);
+               $Table->index('b', unique: true, name: 'a.b.u');
+            })->Followers[0]->SQL === 'CREATE UNIQUE INDEX "a"."b"."u" ON "items" ("b")'
+            && $refuse(static fn () => $SQLite->create('a.b.items', static function (Blueprint $Table): void {
+               $Table->add('b', Types::Integer);
+               $Table->index('b', unique: true, name: 'a.c.u');
+            })) === 'SQLite index cannot target a schema different from its table ("a.b.items" -> "a.c.u").'
+            && $SQLite->create('items', static function (Blueprint $Table): void {
+               $Table->add('b', Types::Integer);
+               $Table->index('b', unique: true, name: 'MAIN.u');
+            })->Followers[0]->SQL === 'CREATE UNIQUE INDEX "MAIN"."u" ON "items" ("b")'
+            && $SQLite->index('aux.items', 'b', unique: true, name: 'AUX.u')->SQL
+               === 'CREATE UNIQUE INDEX "AUX"."u" ON "items" ("b")'
+            && $SQLite->index('items', 'b', unique: true, name: 'aux.u')->SQL
+               === 'CREATE UNIQUE INDEX "aux"."u" ON "items" ("b")',
+         description: 'SCH-37: SQLite refuses cross-schema index names in blueprints and qualified index(), accepts matching schema case-insensitively, and preserves v1.5 standalone index()'
       );
 
       // # 9. Types::SmallInteger and Types::Char (create & change)
@@ -1209,7 +1555,17 @@ PHP);
             $Query = parent::index($Index);
             $SQL = match ($Index->name) {
                'items_a_index' => '  create  index "items_a_index" ON "items" ("a")',
-               default => "CREATE\nINDEX \"items_b_index\" ON \"items\" (\"b\")",
+               'items_b_index' => "CREATE\nINDEX \"items_b_index\" ON \"items\" (\"b\")",
+               'items_c_unique' => "CREATE UNIQUE  INDEX  CONCURRENTLY  IF  NOT  EXISTS \"items_c_unique\" ON \"items\" (\"c\") WHERE note = 'CREATE INDEX foo'",
+               'items_d_unique' => 'CREATE UNIQUE  INDEX  CONCURRENTLY  "items_d_unique" ON "items" ("d")',
+               'items_e_index' => '/* hint */ CREATE INDEX "items_e_index" ON "items" ("e")',
+               'items_f_index' => "-- note\nCREATE INDEX \"items_f_index\" ON \"items\" (\"f\")",
+               'items_g_index' => 'CREATE INDEX /* c */ IF NOT EXISTS "items_g_index" ON "items" ("g")',
+               'items_h_index' => 'CREATE INDEX /* outer /* inner */ */ IF NOT EXISTS "items_h_index" ON "items" ("h")',
+               'items_i_index' => "CREATE INDEX\n-- c\nIF NOT EXISTS \"items_i_index\" ON \"items\" (\"i\")",
+               'items_j_index' => 'CREATE INDEX/* c */"items_j_index" ON "items" ("j")',
+               'items_k_index' => 'CREATE INDEX /* a/b * c */ "items_k_index" ON "items" ("k")',
+               default => "-- crlf\r\nCREATE INDEX \"items_l_index\" ON \"items\" (\"l\")",
             };
 
             return new Query($SQL, $Query->parameters);
@@ -1222,9 +1578,31 @@ PHP);
 
             return new Query(
                "{$Query->SQL} /* custom */",
-               $Query->parameters,
+               ['sq1'],
                Followers: [new Query('SELECT 1')]
             );
+         }
+      });
+      $CustomPGReading = new Schema(new class (new QueryPostgreSQL) extends SchemaPostgreSQL {
+         public function index (Index $Index): Query
+         {
+            $Query = parent::index($Index);
+
+            return match ($Index->name) {
+               'items_a_index' => new Query($Query->SQL, [], reading: true, raws: ['"col" = 1']),
+               'items_b_index' => new Query($Query->SQL, [], reading: true, raws: ["nextval('seq')"]),
+               default => new Query($Query->SQL, [], reading: true),
+            };
+         }
+      });
+      $CustomSQLiteReading = new Schema(new class (new QuerySQLite) extends SchemaSQLite {
+         public function index (Index $Index): Query
+         {
+            $Query = parent::index($Index);
+
+            return $Index->name === 'items_a_index'
+               ? new Query($Query->SQL, [], reading: false)
+               : new Query($Query->SQL, [], reading: true);
          }
       });
       $CustomPGCreate = $CustomPG->create('items', static function (Blueprint $Table): void {
@@ -1242,11 +1620,36 @@ PHP);
          $Table->index('b', unique: true);
       }, exists: true);
       $CustomPGSpacingCreate = $CustomPGSpacing->create('items', static function (Blueprint $Table): void {
+         foreach (['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l'] as $col) {
+            $Table->add($col, Types::Integer);
+         }
+         $Table->index('a');
+         $Table->index('b');
+         $Table->index('c', unique: true);
+         $Table->index('d', unique: true);
+         $Table->index('e');
+         $Table->index('f');
+         $Table->index('g');
+         $Table->index('h');
+         $Table->index('i');
+         $Table->index('j');
+         $Table->index('k');
+         $Table->index('l');
+      }, exists: true);
+      $CustomPGReadingCreate = $CustomPGReading->create('items', static function (Blueprint $Table): void {
          $Table->add('a', Types::Integer);
          $Table->add('b', Types::Integer);
          $Table->index('a');
          $Table->index('b');
       }, exists: true);
+      $CustomPGReadingAlter = $CustomPGReading->alter('items', static function (Blueprint $Table): void {
+         $Table->index('b');
+         $Table->index('c');
+      });
+      $CustomSQLiteReadingAlter = $CustomSQLiteReading->alter('items', static function (Blueprint $Table): void {
+         $Table->index('a');
+         $Table->index('b');
+      });
       $CustomSQLiteCreate = $CustomSQLite->create('items', static function (Blueprint $Table): void {
          $Table->add('a', Types::Integer);
          $Table->index('a');
@@ -1265,20 +1668,38 @@ PHP);
             && $CustomPGCreate->Followers[1]->SQL === "COMMENT ON INDEX \"items_a_index\" IS 'custom'"
             && count($CustomPGAlter->split()) === 4
             && $CustomPGAlter->SQL === 'CREATE INDEX CONCURRENTLY "items_a_index" ON "items" ("a")'
+            && $CustomPGAlter->parameters === ['p1']
+            && $CustomPGAlter->reading === false
             && $CustomPGAlter->Followers[0]->SQL === "COMMENT ON INDEX \"items_a_index\" IS 'custom'"
             && $CustomPGAlter->Followers[1]->SQL === 'CREATE INDEX CONCURRENTLY "items_b_index" ON "items" ("b")'
             && $CustomPGIneCreate->Followers[0]->SQL === 'CREATE INDEX CONCURRENTLY IF NOT EXISTS "items_a_index" ON "items" ("a")'
             && $CustomPGIneCreate->Followers[1]->SQL === 'CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "items_b_unique" ON "items" ("b")'
             && $CustomPGSpacingCreate->Followers[0]->SQL === '  create  index IF NOT EXISTS "items_a_index" ON "items" ("a")'
             && $CustomPGSpacingCreate->Followers[1]->SQL === "CREATE\nINDEX IF NOT EXISTS \"items_b_index\" ON \"items\" (\"b\")"
+            && $CustomPGSpacingCreate->Followers[2]->SQL === "CREATE UNIQUE  INDEX  CONCURRENTLY  IF  NOT  EXISTS \"items_c_unique\" ON \"items\" (\"c\") WHERE note = 'CREATE INDEX foo'"
+            && $CustomPGSpacingCreate->Followers[3]->SQL === 'CREATE UNIQUE  INDEX  CONCURRENTLY  IF NOT EXISTS "items_d_unique" ON "items" ("d")'
+            && $CustomPGSpacingCreate->Followers[4]->SQL === '/* hint */ CREATE INDEX IF NOT EXISTS "items_e_index" ON "items" ("e")'
+            && $CustomPGSpacingCreate->Followers[5]->SQL === "-- note\nCREATE INDEX IF NOT EXISTS \"items_f_index\" ON \"items\" (\"f\")"
+            && $CustomPGSpacingCreate->Followers[6]->SQL === 'CREATE INDEX /* c */ IF NOT EXISTS "items_g_index" ON "items" ("g")'
+            && $CustomPGSpacingCreate->Followers[7]->SQL === 'CREATE INDEX /* outer /* inner */ */ IF NOT EXISTS "items_h_index" ON "items" ("h")'
+            && $CustomPGSpacingCreate->Followers[8]->SQL === "CREATE INDEX\n-- c\nIF NOT EXISTS \"items_i_index\" ON \"items\" (\"i\")"
+            && $CustomPGSpacingCreate->Followers[9]->SQL === 'CREATE INDEX/* c */IF NOT EXISTS "items_j_index" ON "items" ("j")'
+            && $CustomPGSpacingCreate->Followers[10]->SQL === 'CREATE INDEX /* a/b * c */ IF NOT EXISTS "items_k_index" ON "items" ("k")'
+            && $CustomPGSpacingCreate->Followers[11]->SQL === "-- crlf\r\nCREATE INDEX IF NOT EXISTS \"items_l_index\" ON \"items\" (\"l\")"
+            && $CustomPGReadingCreate->Followers[0]->reading === true
+            && $CustomPGReadingCreate->Followers[1]->reading === false
+            && $CustomPGReadingAlter->reading === false
+            && $CustomSQLiteReadingAlter->reading === false
             && $CustomSQLiteCreate->Followers[0]->SQL === 'CREATE INDEX IF NOT EXISTS "items_a_index" ON "items" ("a") /* custom */'
             && count($CustomSQLiteCreate->Followers) === 2
             && $CustomSQLiteCreate->Followers[1]->SQL === 'SELECT 1'
             && count($CustomSQLiteAlter->split()) === 4
             && $CustomSQLiteAlter->SQL === 'CREATE INDEX "items_a_index" ON "items" ("a") /* custom */'
+            && $CustomSQLiteAlter->parameters === ['sq1']
+            && $CustomSQLiteAlter->reading === false
             && $CustomSQLiteAlter->Followers[0]->SQL === 'SELECT 1'
             && $CustomSQLiteAlter->Followers[1]->SQL === 'CREATE INDEX "items_b_index" ON "items" ("b") /* custom */',
-         description: 'S2/C7/T6: Custom Dialect subclasses load cleanly; index() overrides apply in create()/alter(), handle CONCURRENTLY IF NOT EXISTS & arbitrary whitespace, and preserve followers, parameters and reading'
+         description: 'S2/C7/T6/SCH-38/SCH-39/I-44: Custom Dialect subclasses load cleanly; index() overrides handle comments, whitespace, WHERE literals, CONCURRENTLY IF NOT EXISTS, followers, parameters and reading'
       );
    }
 );

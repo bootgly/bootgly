@@ -211,6 +211,37 @@ class Group
    public string $label = '';
 }
 
+#[Table('r3ov')]
+class OverlapTarget
+{
+   #[Key]
+   public null|int $id = null;
+   #[Column]
+   public string $name = '';
+}
+
+#[Table('r3ov_owner')]
+class OverlapOwner
+{
+   #[Key]
+   public null|int $id = null;
+   /** @var array<int,OverlapTarget> */
+   #[Relation(
+      Relations::BelongsToMany,
+      OverlapTarget::class,
+      'id',
+      'id',
+      table: 'r3ov.links',
+      pivotLocal: 'owner_id',
+      pivotForeign: 'target_id',
+      order: [
+         'r3ov.links.pos' => Orders::Asc,
+         'r3ov.name' => Orders::Desc,
+      ]
+   )]
+   public array $Targets = [];
+}
+
 class RecordingSQL extends SQL
 {
    /** @var array<int,string> */
@@ -394,8 +425,52 @@ return new Test(
          );
       }
 
+      // @ REPO-21: pivot schema matching target table name resolves pivot column instead of failing on target prefix
+      $Owner = new OverlapOwner;
+      $Owner->id = 1;
+      $PgOverlap = new RecordingSQL('pgsql');
+      $PgOverlap->map(OverlapOwner::class)->load([$Owner], ['Targets']);
+      $MyOverlap = new RecordingSQL('mysql');
+      $MyOverlap->map(OverlapOwner::class)->load([$Owner], ['Targets']);
+      $SqOverlap = new RecordingSQL('sqlite');
+      $SqOverlap->map(OverlapOwner::class)->load([$Owner], ['Targets']);
+
+      yield assert(
+         assertion: ($PgOverlap->queries[0] ?? null)
+               === 'SELECT "r3ov"."id", "r3ov"."name", "r3ov"."links"."owner_id" AS "__orm_local" FROM "r3ov" JOIN "r3ov"."links" ON "r3ov"."id" = "r3ov"."links"."target_id" WHERE "r3ov"."links"."owner_id" IN ($1) ORDER BY "r3ov"."links"."pos" ASC, "r3ov"."name" DESC'
+            && ($MyOverlap->queries[0] ?? null)
+               === 'SELECT `r3ov`.`id`, `r3ov`.`name`, `r3ov`.`links`.`owner_id` AS `__orm_local` FROM `r3ov` JOIN `r3ov`.`links` ON `r3ov`.`id` = `r3ov`.`links`.`target_id` WHERE `r3ov`.`links`.`owner_id` IN (?) ORDER BY `r3ov`.`links`.`pos` ASC, `r3ov`.`name` DESC'
+            && ($SqOverlap->queries[0] ?? null)
+               === 'SELECT "r3ov"."id", "r3ov"."name", "r3ov"."links"."owner_id" AS "__orm_local" FROM "r3ov" JOIN "r3ov"."links" ON "r3ov"."id" = "r3ov"."links"."target_id" WHERE "r3ov"."links"."owner_id" IN (?1) ORDER BY "r3ov"."links"."pos" ASC, "r3ov"."name" DESC',
+         description: 'REPO-21: BelongsToMany pivot column whose schema matches the target table name compiles ORDER BY on every dialect'
+      );
+
       // # 3. End-to-end live SQLite
       if (extension_loaded('sqlite3')) {
+         // @ REPO-21 live SQLite with attached schema `r3ov` matching target table `main.r3ov`
+         $OverlapDB = new SQL(['driver' => 'sqlite', 'database' => ':memory:']);
+         $OverlapDB->await($OverlapDB->query("ATTACH DATABASE ':memory:' AS r3ov"));
+         $OverlapDB->await($OverlapDB->query('CREATE TABLE r3ov_owner (id INTEGER PRIMARY KEY)'));
+         $OverlapDB->await($OverlapDB->query('CREATE TABLE r3ov (id INTEGER PRIMARY KEY, name TEXT NOT NULL)'));
+         $OverlapDB->await($OverlapDB->query('CREATE TABLE r3ov.links (owner_id INTEGER, target_id INTEGER, pos INTEGER)'));
+         $OverlapDB->await($OverlapDB->query('INSERT INTO r3ov_owner (id) VALUES (1)'));
+         $OverlapDB->await($OverlapDB->query("INSERT INTO r3ov (id, name) VALUES (10, 'Alpha'), (20, 'Beta'), (30, 'Gamma')"));
+         $OverlapDB->await($OverlapDB->query('INSERT INTO r3ov.links (owner_id, target_id, pos) VALUES (1, 10, 2), (1, 20, 1), (1, 30, 2)'));
+         $LiveOwner = new OverlapOwner;
+         $LiveOwner->id = 1;
+         $OverlapRepo = $OverlapDB->map(OverlapOwner::class);
+         $Ops = $OverlapRepo->load([$LiveOwner], ['Targets']);
+         $Op = $OverlapDB->await($Ops['Targets']);
+         $OverlapRepo->attach([$LiveOwner], 'Targets', $Op);
+
+         yield assert(
+            assertion: count($LiveOwner->Targets) === 3
+               && $LiveOwner->Targets[0]->id === 20
+               && $LiveOwner->Targets[1]->id === 30
+               && $LiveOwner->Targets[2]->id === 10,
+            description: 'REPO-21 live SQLite: BelongsToMany with pivot schema matching target table name orders by pivot then target column'
+         );
+
          require_once __DIR__ . '/0.ordered.php';
          yield from OrderedScenario::run(
             new SQL(['driver' => 'sqlite', 'database' => ':memory:']),

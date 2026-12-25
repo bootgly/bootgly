@@ -470,21 +470,37 @@ PHP);
          $run($Schema->drop($myPrimary));
       }
 
-      // # SQLite live: single-column table-level PRIMARY KEY over generated column auto-numbers
+      // # SQLite live: single-column table-level PRIMARY KEY over generated column auto-numbers (case-insensitive)
+      //   and schema-normalized cover() folds main.parents into one CASCADE key
       if ($driver === 'sqlite') {
          $run($Schema->create($singleGen, static function (Blueprint $Table): void {
-            $Table->add('id', Types::BigInteger)->generate();
+            $Table->add('ID', Types::BigInteger)->generate();
             $Table->add('label', Types::String)->limit(40);
             $Table->constrain(Keys::Primary, 'id');
          }));
          $run("INSERT INTO {$singleGen} (label) VALUES ('a'), ('b')");
-         $genRows = $run("SELECT id FROM {$singleGen} ORDER BY id ASC");
+         $genRows = $run("SELECT ID FROM {$singleGen} ORDER BY ID ASC");
+
+         $sqNormCover = "v160_8a_sqcov_{$suffix}";
+         try {
+            $run($Schema->create($sqNormCover, static function (Blueprint $Table) use ($parents, $sqNormCover): void {
+               $Table->add('id', Types::Integer)->constrain(Keys::Primary);
+               $Table->add('parent_id', Types::BigInteger)->reference("main.{$parents}");
+               $Table->reference('parent_id', $parents, name: "{$sqNormCover}_fk")->delete(References::Cascade);
+            }));
+            $fkList = $run("PRAGMA foreign_key_list('{$sqNormCover}')");
+         }
+         finally {
+            $run($Schema->drop($sqNormCover));
+         }
 
          yield assert(
             assertion: count($genRows) === 2
-               && (int) ($genRows[0]['id'] ?? 0) === 1
-               && (int) ($genRows[1]['id'] ?? 0) === 2,
-            description: 'sqlite: single-column table-level PRIMARY KEY over generated column auto-numbers rows'
+               && (int) ($genRows[0]['ID'] ?? 0) === 1
+               && (int) ($genRows[1]['ID'] ?? 0) === 2
+               && count($fkList) === 1
+               && ($fkList[0]['on_delete'] ?? null) === 'CASCADE',
+            description: 'sqlite: case-insensitive table PK over generated column auto-numbers rows and schema-normalized cover() emits one CASCADE foreign key'
          );
       }
 
@@ -578,9 +594,76 @@ PHP);
          $tableAbsent = $fails("SELECT id FROM {$refusedTable}");
 
          yield assert(
-            assertion: $queryRefused && $tableAbsent,
-            description: "{$driver}: Database::query() refuses a create() with followers and creates nothing"
+            assertion: $queryRefused && $tableAbsent
+               && $refuses(static fn () => $Schema->create($refusedTable, static function (Blueprint $Table): void {
+                  $Table->add('a', Types::Integer);
+                  $Table->add('b', Types::Integer);
+                  $Table->index('a', unique: true, where: 'b = 1');
+                  $Table->index('a', unique: true, where: 'b = 2');
+               }, exists: true)),
+            description: "{$driver}: Database::query() refuses a create() with followers and create(exists: true) refuses duplicate index names"
          );
+      }
+
+      // # SCH-36 live (PostgreSQL): redundant inline UNIQUE and table UNIQUE before named PRIMARY KEY match PG 16
+      if ($driver === 'pgsql') {
+         $pgRedundant = "v160_8a_red_{$suffix}";
+         $pgPkWins = "v160_8a_pkw_{$suffix}";
+         try {
+            $RedQuery = $Schema->create($pgRedundant, static function (Blueprint $Table) use ($pgRedundant): void {
+               $Table->add('id', Types::Integer)->constrain(Keys::Primary)->constrain(Keys::Unique);
+               $Table->add('code', Types::String)->limit(40);
+               $Table->index('code', unique: true, name: "{$pgRedundant}_id_key");
+            }, exists: true);
+            foreach ($RedQuery->split() as $Statement) {
+               $run($Statement);
+            }
+            $run("INSERT INTO {$pgRedundant} (id, code) VALUES (1, 'ok')");
+            $redDup = $fails("INSERT INTO {$pgRedundant} (id, code) VALUES (2, 'ok')");
+
+            // @ Table UNIQUE before named PRIMARY KEY: PG 16 gives PRIMARY KEY precedence,
+            //   so colliding with the PK name is refused while the dropped UNIQUE name is free
+            $pkNameRefused = $refuses(static fn () => $Schema->create($pgPkWins, static function (Blueprint $Table) use ($pgPkWins): void {
+               $Table->add('id', Types::Integer);
+               $Table->add('code', Types::String)->limit(40);
+               $Table->constrain(Keys::Unique, ['id']);
+               $Table->constrain(Keys::Primary, ['id'], name: "{$pgPkWins}_pk");
+               $Table->index('code', unique: true, name: "{$pgPkWins}_pk");
+            }, exists: true));
+
+            $PkWinsQuery = $Schema->create($pgPkWins, static function (Blueprint $Table) use ($pgPkWins): void {
+               $Table->add('id', Types::Integer);
+               $Table->add('code', Types::String)->limit(40);
+               $Table->constrain(Keys::Unique, ['id']);
+               $Table->constrain(Keys::Primary, ['id'], name: "{$pgPkWins}_pk");
+               $Table->index('code', unique: true, name: "{$pgPkWins}_id_unique");
+            }, exists: true);
+            foreach ($PkWinsQuery->split() as $Statement) {
+               $run($Statement);
+            }
+            $run("INSERT INTO {$pgPkWins} (id, code) VALUES (1, 'ok')");
+            $pkWinsDup = $fails("INSERT INTO {$pgPkWins} (id, code) VALUES (2, 'ok')");
+
+            yield assert(
+               assertion: $redDup
+                  && $indexExists($pgRedundant, "{$pgRedundant}_id_key")
+                  && $pkNameRefused
+                  && $pkWinsDup
+                  && $indexExists($pgPkWins, "{$pgPkWins}_pk")
+                  && $indexExists($pgPkWins, "{$pgPkWins}_id_unique"),
+               description: 'pgsql: SCH-36 redundant inline UNIQUE and table UNIQUE before named PRIMARY KEY match PG 16 naming and enforce live'
+            );
+         }
+         finally {
+            foreach ([$pgPkWins, $pgRedundant] as $table) {
+               try {
+                  $run($Schema->drop($table));
+               }
+               catch (RuntimeException) {
+                  // @ Ignore cleanup errors.
+               }
+            }
+         }
       }
 
       // # SCH-21 & SCH-33 live: qualified table index + unindex verified behaviorally (dup rejected before, accepted after)
@@ -644,9 +727,16 @@ PHP);
          $auxTableOrphan = $fails("INSERT INTO {$aux}.logs (id, item_id) VALUES (1, 999)");
          $run("INSERT INTO {$aux}.logs (id, item_id) VALUES (1, 1)");
 
+         // @ SCH-37 live: attached-schema table refuses explicit index name targeting another schema
+         $crossIdxRefused = $refuses(static fn () => $Schema->create("{$aux}.cross_items", static function (Blueprint $Table): void {
+            $Table->add('a', Types::Integer);
+            $Table->add('b', Types::Integer);
+            $Table->index('b', unique: true, name: 'main.u_cross');
+         }));
+
          yield assert(
-            assertion: $dupBefore && $afterCount === 2 && $auxOrphan && $auxTableOrphan,
-            description: 'sqlite: SCH-21 qualified index/unindex enforces then releases uniqueness, and SCH-33 inline and table-level same-schema attached FKs enforce'
+            assertion: $dupBefore && $afterCount === 2 && $auxOrphan && $auxTableOrphan && $crossIdxRefused,
+            description: 'sqlite: SCH-21 qualified index/unindex enforces then releases uniqueness, SCH-33 attached FKs enforce, and SCH-37 cross-schema index name is refused'
          );
       }
       else {

@@ -245,7 +245,6 @@ class PostgreSQL extends Dialect
                $Head->SQL,
                $Head->parameters,
                $Head->reading,
-               raws: $Head->raws,
                Followers: [...$Head->Followers, ...$Indexes]
             );
       }
@@ -431,33 +430,73 @@ class PostgreSQL extends Dialect
       $seen = [
          $this->truncate($base) => true,
       ];
-      $primary = false;
+      $constraints = [];
 
-      foreach ($Blueprint->Keys as $Key) {
-         if ($Key->name !== null) {
-            $seen[$this->truncate($Key->name)] = true;
-         }
-         elseif ($Key->Type === Keys::Primary) {
-            $primary = true;
-         }
-      }
-
+      // @ Collect inline constraints and generated sequences in SQL order, matching
+      //   PostgreSQL's transformIndexConstraints() deduplication by ordered columns.
       foreach ($Blueprint->columns as $Column) {
-         if ($Column->primary) {
-            $primary = true;
-         }
-
-         if ($Column->unique) {
-            $this->reserve($seen, $base, $Column->name, 'key');
-         }
-
          if ($Column->generated) {
             $this->reserve($seen, $base, $Column->name, 'seq');
          }
+
+         if ($Column->primary) {
+            $constraints[$Column->name] = [
+               'primary' => true,
+               'name' => null,
+               'column' => $Column->name,
+            ];
+         }
+
+         if ($Column->unique && isset($constraints[$Column->name]) === false) {
+            $constraints[$Column->name] = [
+               'primary' => false,
+               'name' => null,
+               'column' => $Column->name,
+            ];
+         }
       }
 
-      if ($primary) {
-         $this->reserve($seen, $base, null, 'pkey');
+      foreach ($Blueprint->Keys as $Key) {
+         $signature = implode("\0", $Key->columns);
+
+         if (isset($constraints[$signature])) {
+            if ($Key->Type === Keys::Primary) {
+               $constraints[$signature]['primary'] = true;
+               if ($Key->name !== null) {
+                  $constraints[$signature]['name'] = $Key->name;
+               }
+            }
+            else if ($constraints[$signature]['name'] === null && $Key->name !== null) {
+               $constraints[$signature]['name'] = $Key->name;
+            }
+         }
+         else {
+            $constraints[$signature] = [
+               'primary' => $Key->Type === Keys::Primary,
+               'name' => $Key->name,
+               'column' => $Key->columns[0],
+            ];
+         }
+      }
+
+      // @ Reserve explicit constraint names before unnamed implicit names.
+      foreach ($constraints as $constraint) {
+         if ($constraint['name'] !== null) {
+            $seen[$this->truncate($constraint['name'])] = true;
+         }
+      }
+
+      foreach ($constraints as $constraint) {
+         if ($constraint['name'] !== null) {
+            continue;
+         }
+
+         if ($constraint['primary']) {
+            $this->reserve($seen, $base, null, 'pkey');
+         }
+         else {
+            $this->reserve($seen, $base, $constraint['column'], 'key');
+         }
       }
 
       foreach ($Blueprint->Indexes as $Index) {

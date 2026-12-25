@@ -315,8 +315,9 @@ trait Compilable
          return $Query;
       }
 
+      $gap = '(?:\s++|--[^\r\n]*+(?:\r\n|\r|\n)|(?&comment))';
       $SQL = (string) preg_replace(
-         '/^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?+(?!IF\s+NOT\s+EXISTS\b)/i',
+         "/(?(DEFINE)(?<comment>\/\*(?:[^\/\*]++|\/(?!\*)|\*(?!\/)|(?&comment))*+\*\/))^{$gap}*+CREATE{$gap}++(?:UNIQUE{$gap}++)?+INDEX{$gap}++(?:CONCURRENTLY{$gap}++)?+(?!IF{$gap}++NOT{$gap}++EXISTS\\b)/i",
          '$0IF NOT EXISTS ',
          $Query->SQL,
          1
@@ -328,7 +329,6 @@ trait Compilable
             $SQL,
             $Query->parameters,
             $Query->reading,
-            raws: $Query->raws,
             Followers: $Query->Followers
          );
    }

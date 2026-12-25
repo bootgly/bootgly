@@ -11,11 +11,15 @@
 namespace Bootgly\ADI\Databases\SQL\Schema\Blueprint;
 
 
+use function array_key_exists;
 use function array_values;
 use function count;
 use function is_array;
+use function is_bool;
+use function is_string;
 use function trim;
 use InvalidArgumentException;
+use UnexpectedValueException;
 
 use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\References;
 
@@ -118,6 +122,84 @@ class Reference
       $this->Update = $Reference;
 
       return $this;
+   }
+
+   /**
+    * Restore a serialized foreign key reference, backfilling composite lists
+    * from v1.5 single-column payloads.
+    *
+    * @param array<string,mixed> $data
+    */
+   public function __unserialize (array $data): void
+   {
+      if (isset($data['origin']) && is_string($data['origin'])) {
+         $this->origin = $data['origin'];
+      }
+
+      if (isset($data['source']) && is_string($data['source'])) {
+         $this->source = $data['source'];
+      }
+
+      if (isset($data['sources']) && is_array($data['sources'])) {
+         $sources = [];
+         foreach ($data['sources'] as $item) {
+            if (is_string($item) === false || trim($item) === '') {
+               throw new UnexpectedValueException('Foreign key column name must be a non-empty string.');
+            }
+            $sources[] = $item;
+         }
+         $this->sources = $sources;
+      }
+
+      if (isset($data['table']) && is_string($data['table'])) {
+         $this->table = $data['table'];
+      }
+
+      if (isset($data['column']) && is_string($data['column'])) {
+         $this->column = $data['column'];
+      }
+
+      if (isset($data['columns']) && is_array($data['columns'])) {
+         $columns = [];
+         foreach ($data['columns'] as $item) {
+            if (is_string($item) === false || trim($item) === '') {
+               throw new UnexpectedValueException('Foreign key column name must be a non-empty string.');
+            }
+            $columns[] = $item;
+         }
+         $this->columns = $columns;
+      }
+
+      if (isset($data['name']) && is_string($data['name'])) {
+         $this->name = $data['name'];
+      }
+
+      if (
+         array_key_exists('Delete', $data)
+         && ($data['Delete'] === null || $data['Delete'] instanceof References)
+      ) {
+         $this->Delete = $data['Delete'];
+      }
+
+      if (
+         array_key_exists('Update', $data)
+         && ($data['Update'] === null || $data['Update'] instanceof References)
+      ) {
+         $this->Update = $data['Update'];
+      }
+
+      if (isset($data['named']) && is_bool($data['named'])) {
+         $this->named = $data['named'];
+      }
+
+      // @ Backfill v1.5 single-column payloads whose composite lists are absent or empty.
+      if ($this->sources === [] && isset($this->source)) {
+         $this->sources = [$this->source];
+      }
+
+      if ($this->columns === [] && isset($this->column)) {
+         $this->columns = [$this->column];
+      }
    }
 
    /**
