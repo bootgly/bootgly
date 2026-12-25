@@ -12,26 +12,30 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 
 
 use function array_key_exists;
-use function array_pop;
-use function array_values;
 use function bin2hex;
+use function ctype_digit;
 use function hash;
 use function ini_get;
 use function is_array;
-use function is_object;
 use function is_scalar;
 use function is_string;
 use function random_bytes;
 use function random_int;
 use function serialize;
 use function session_get_cookie_params;
+use function strlen;
+use function strpos;
 use function substr;
 use function unserialize;
+use ErrorException;
+use InvalidArgumentException;
 use ReflectionClass;
+use ReflectionReference;
 use RuntimeException;
 use SensitiveParameter;
 
 use Bootgly\ABI\Context;
+use Bootgly\ABI\Data\Serialized;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\Events\Emitter;
@@ -75,10 +79,13 @@ class Session
    // * Data
    // ...
 
+   private const int MAX_DEPTH = 64;
+   private const int MAX_NODES = 10_000;
+
    // * Metadata
    private static bool $initialized = false;
 
-   /** @var array<string,mixed> */
+   /** @var array<array-key,mixed> */
    protected array $data = [];
    protected bool $needSave = false;
    /** Whether this object loaded or successfully created its current ID. */
@@ -206,7 +213,7 @@ class Session
    /**
     * Store data in the session (bulk).
     *
-    * @param array<string, mixed>|string $key
+    * @param array<array-key, mixed>|string $key
     * @param mixed $value
     */
    public function put (array|string $key, mixed $value = null): void
@@ -229,7 +236,7 @@ class Session
    /**
     * Remove data from the session (bulk).
     *
-    * @param array<int, string>|string $name
+    * @param array<int, array-key>|string $name
     */
    public function forget (array|string $name): void
    {
@@ -251,7 +258,7 @@ class Session
    /**
     * List all the data in the session.
     *
-    * @return array<string, mixed>
+    * @return array<array-key, mixed>
     */
    public function list (): array
    {
@@ -472,6 +479,12 @@ class Session
             $Emitter->check(Events::Destroy) && $Emitter->emit(Events::Destroy, $this->id);
          }
          else {
+            if (self::verify($this->data) === false) {
+               throw new InvalidArgumentException(
+                  'Session data must contain only scalars, null, and arrays within depth and size limits.'
+               );
+            }
+
             $Handler = Handler::$instance;
             $payload = serialize($this->data);
 
@@ -609,60 +622,183 @@ class Session
 
    /**
     * Decode scalar/array-only session state without instantiating PHP classes.
-    * Cyclic or excessively large graphs fail closed during the bounded scan.
     *
-    * @return null|array<string,mixed>
+    * Rejects `E:` enum tokens (before `unserialize()` can invoke PHP's
+    * autoloader), `O:`/`C:` objects, `S:` escaped strings, and `R:`/`r:`
+    * reference tokens prior to decoding while preserving benign string values
+    * containing literal marker substrings. Accepts integer root keys coerced
+    * from numeric-string session keys.
+    *
+    * @return null|array<array-key,mixed>
     */
    private static function decode (#[SensitiveParameter] string $payload): null|array
    {
-      $data = @unserialize($payload, [
-         'allowed_classes' => false,
-         'max_depth' => 64,
-      ]);
-      if (is_array($data) === false) {
+      // ? Session state is always a serialized PHP array
+      if ($payload === '' || $payload[0] !== 'a') {
          return null;
       }
 
-      $safe = [];
-      foreach ($data as $key => $value) {
-         if (is_string($key) === false) {
+      // @ Fast pre-unserialize scan via ABI\Data\Serialized — only falls back
+      //   to exact token stepping when marker substrings appear in the bytes
+      $hasObject = strpos($payload, 'O:') !== false || strpos($payload, 'C:') !== false;
+      $hasEnum = strpos($payload, 'E:') !== false;
+      $hasEscaped = strpos($payload, 'S:') !== false;
+      $hasReference = strpos($payload, 'R:') !== false || strpos($payload, 'r:') !== false;
+
+      if ($hasObject || $hasEnum || $hasEscaped || $hasReference) {
+         $names = Serialized::enumerate($payload);
+         if (
+            $names === null
+            || $names[Serialized::OBJECTS] !== []
+            || $names[Serialized::ENUMS] !== []
+            || ($hasReference && self::refer($payload))
+         ) {
             return null;
          }
-         $safe[$key] = $value;
       }
 
-      /** @var array<int,mixed> $pending */
-      $pending = array_values($safe);
-      $count = 0;
-      while ($pending !== []) {
-         if (++$count > 10_000) {
-            return null;
+      try {
+         $data = @unserialize($payload, [
+            'allowed_classes' => false,
+            'max_depth' => self::MAX_DEPTH,
+         ]);
+      }
+      // @phpstan-ignore catch.neverThrown (an application error handler may promote warnings to ErrorException)
+      catch (ErrorException) {
+         return null;
+      }
+
+      if (is_array($data) === false || self::verify($data) === false) {
+         return null;
+      }
+
+      // :
+      return $data;
+   }
+
+   /**
+    * Verify that session state contains only scalars, null, and non-cyclic
+    * arrays within depth (`MAX_DEPTH`) and element (`MAX_NODES`) bounds.
+    *
+    * @param array<array-key,mixed> $data
+    * @param array<string,true> $seen
+    */
+   private static function verify (
+      #[SensitiveParameter] array $data,
+      int $depth = 1,
+      int &$nodes = 0,
+      array &$seen = [],
+   ): bool
+   {
+      if ($depth > self::MAX_DEPTH) {
+         return false;
+      }
+
+      foreach ($data as $key => $value) {
+         if (++$nodes > self::MAX_NODES) {
+            return false;
          }
 
-         $value = array_pop($pending);
-         if (is_object($value)) {
-            return null;
+         $Reference = ReflectionReference::fromArrayElement($data, $key);
+         if ($Reference !== null) {
+            $id = $Reference->getId();
+            if (isset($seen[$id])) {
+               return false;
+            }
+            $seen[$id] = true;
          }
-         if (is_array($value) === false) {
+
+         if ($value === null || is_scalar($value)) {
             continue;
          }
 
-         foreach ($value as $item) {
-            if (is_object($item)) {
-               return null;
-            }
-            if (is_array($item)) {
-               $pending[] = $item;
-            }
+         if (is_array($value) === false) {
+            return false;
+         }
+
+         if (self::verify($value, $depth + 1, $nodes, $seen) === false) {
+            return false;
          }
       }
 
-      return $safe;
+      // :
+      return true;
+   }
+
+   /**
+    * Detect real PHP reference tokens (`R:` or `r:`) outside string literals
+    * by stepping over each `s:<len>:"..."` string by its exact declared length.
+    */
+   private static function refer (#[SensitiveParameter] string $bytes): bool
+   {
+      $size = strlen($bytes);
+      $offset = 0;
+
+      // @@ Step token-by-token over string lengths
+      while ($offset < $size) {
+         $type = $bytes[$offset];
+
+         if ($type === 'R' || $type === 'r') {
+            return true;
+         }
+
+         if ($type !== 's' && $type !== 'O' && $type !== 'E' && $type !== 'C') {
+            $close = match ($type) {
+               'i', 'N', 'b', 'd' => ';',
+               'a' => '{',
+               '}' => '}',
+               default => null,
+            };
+            $end = $close === null ? false : strpos($bytes, $close, $offset);
+            if ($end === false) {
+               return true;
+            }
+            $offset = $end + 1;
+
+            continue;
+         }
+
+         $start = $offset + 2 > $size ? false : strpos($bytes, ':"', $offset + 2);
+         if ($start === false || $start === $offset + 2) {
+            return true;
+         }
+         $digits = substr($bytes, $offset + 2, $start - $offset - 2);
+         if (ctype_digit($digits) === false) {
+            return true;
+         }
+         $length = (int) $digits;
+         $start += 2;
+         if ($length < 0 || $length > $size - $start) {
+            return true;
+         }
+
+         if ($type === 's' || $type === 'E') {
+            if (
+               $start + $length + 2 > $size
+               || $bytes[$start + $length] !== '"'
+               || $bytes[$start + $length + 1] !== ';'
+            ) {
+               return true;
+            }
+            $offset = $start + $length + 2;
+
+            continue;
+         }
+
+         $offset = strpos($bytes, '{', $start + $length);
+         if ($offset === false) {
+            return true;
+         }
+         $offset++;
+      }
+
+      // :
+      return false;
    }
 
    // ---
 
-   /** @param array<string,mixed> $data */
+   /** @param array<array-key,mixed> $data */
    public function __unserialize (array $data): void
    {
       $this->isSafe = false;

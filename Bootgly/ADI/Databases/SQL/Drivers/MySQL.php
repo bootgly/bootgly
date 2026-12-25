@@ -92,6 +92,7 @@ class MySQL extends Driver
       1053 => true, // Server shutdown in progress
       1153 => false, // Got a packet bigger than 'max_allowed_packet' bytes
       1156 => false, // Got packets out of order
+      1158 => true, // Got an error reading communication packets
       1927 => true, // Connection was killed (MariaDB)
       // # MySQL only: from 4000 on, MariaDB has errors of its own (see fail())
       4031 => true, // Disconnected because of inactivity (MySQL)
@@ -1499,6 +1500,7 @@ class MySQL extends Driver
          unset($this->pending[$Operation->statement]);
 
          if ($first === 0xFF) {
+            unset($this->Bound[$Operation]);
             $this->forget($Operation->SQL, $Operation->statement);
 
             return $this->fail($Operation, $payload);
@@ -1687,6 +1689,7 @@ class MySQL extends Driver
       // ? The pool took this command away — execute nothing on its behalf and
       //   close the statement the abandoned prepare left on the server.
       if ($this->abandoned) {
+         unset($this->Bound[$Operation]);
          $Operation->prepared = true;
          $this->discard($Operation);
 
@@ -1696,6 +1699,8 @@ class MySQL extends Driver
       // ? Never re-arm an operation the pool already finished from the
       //   outside: its retry may be running on another connection by now.
       if ($Operation->finished) {
+         unset($this->Bound[$Operation]);
+
          return $Operation;
       }
 
@@ -1703,6 +1708,8 @@ class MySQL extends Driver
 
       // ?
       if ($entry === null) {
+         unset($this->Bound[$Operation]);
+
          return $Operation->fail('MySQL prepared statement metadata is missing.');
       }
 
@@ -1713,6 +1720,7 @@ class MySQL extends Driver
       if ($count !== $entry['parameters']) {
          // ! Without a cache nothing else ever closes the statement the
          //   prepare-OK just created — and the server caps them per instance.
+         unset($this->Bound[$Operation]);
          $Operation->prepared = true;
          $this->discard($Operation);
 
@@ -1734,6 +1742,7 @@ class MySQL extends Driver
       }
       catch (Throwable $Throwable) {
          // ! Same as a count refusal: without a cache, close what was prepared.
+         unset($this->Bound[$Operation]);
          $Operation->prepared = true;
          $this->discard($Operation);
 
@@ -2149,6 +2158,7 @@ class MySQL extends Driver
    {
       // ! Sync point — an ERR packet terminates the command.
       $this->synced = true;
+      unset($this->Bound[$Operation]);
 
       $fields = $this->Decoder->read($payload, 'error');
       $code = $fields['code'] ?? 0;

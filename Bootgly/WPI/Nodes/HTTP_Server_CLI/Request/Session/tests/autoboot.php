@@ -41,5 +41,9 @@ return new Suite(
       '8.1-project_isolation',
       // # 1.5.8: a session refused for the mode of a folder says which chmod to run
       '8.2-refusal_remedy',
+      // # 1.6.0: database-backed session handler (F2), H-SESS-4 and SESS-2
+      '9.1-database-handler',
+      '9.2-decode-hardening-and-numeric-keys',
+      '9.3-database-handler-live',
    ]
 );

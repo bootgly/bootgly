@@ -104,5 +104,31 @@ return new Test(
 
       fclose($server);
       $Connection->disconnect();
+
+      // # ERR 1158 (MySQL::ENDINGS — broken socket / TLS close_notify) drops connection & quarantines
+      [$c1158, $s1158] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+      stream_set_blocking($c1158, false);
+      stream_set_blocking($s1158, false);
+
+      $Conn1158 = new Connection($Config);
+      $Conn1158->attach($c1158);
+      $MySQL1158 = new MySQL($Config, $Conn1158);
+      $MySQL1158->Authentication->authenticated = true;
+
+      $Op1158 = $MySQL1158->query('SELECT 1');
+      $MySQL1158->advance($Op1158);
+      fread($s1158, 8192);
+      fwrite($s1158, $MySQL1158->Encoder->frame("\xFF" . pack('v', 1158) . '#08S01' . 'Got an error reading communication packets', 1));
+      $MySQL1158->advance($Op1158);
+
+      yield assert(
+         assertion: $Op1158->finished
+            && $Op1158->code === '1158'
+            && $Op1158->quarantine === true
+            && $Conn1158->connected === false,
+         description: 'ERR 1158 (Got an error reading communication packets) disconnects the broken session and sets quarantine'
+      );
+
+      fclose($s1158);
    }
 );

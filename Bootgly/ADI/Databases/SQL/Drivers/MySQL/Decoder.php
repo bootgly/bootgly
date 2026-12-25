@@ -152,8 +152,12 @@ class Decoder
          $Messages[] = new Message($sequence, $payload);
       }
 
-      // @ Compact the buffer only when the consumed prefix grows large.
-      if ($offset >= self::COMPACT_THRESHOLD) {
+      // @ Reclaim the buffer once fully drained or when the consumed prefix grows large.
+      if ($offset >= $size) {
+         $this->buffer = '';
+         $this->offset = 0;
+      }
+      elseif ($offset >= self::COMPACT_THRESHOLD) {
          $this->buffer = substr($buffer, $offset);
          $this->offset = 0;
       }

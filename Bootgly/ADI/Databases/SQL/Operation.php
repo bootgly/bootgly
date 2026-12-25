@@ -59,6 +59,12 @@ class Operation extends DatabaseOperation
    /** @var array<int,int> */
    public array $parameterTypes = [];
    public int $affected = 0;
+   /**
+    * When true, `resolve()` and `fail()` clear `parameters` and omit rows from
+    * `Events::Executed` / `Events::Slow` / `Events::Failed` payloads and traces
+    * so sensitive payloads (such as database-backed sessions) never leak.
+    */
+   public bool $sensitive = false;
 
    // * Metadata
    /** Slow-query threshold in seconds; `0.0` disables detection (zero overhead — no `microtime()`). */
@@ -90,17 +96,49 @@ class Operation extends DatabaseOperation
    public function resolve (Result $Result): self
    {
       $this->write = '';
+      if ($this->sensitive) {
+         $this->parameters = [];
+         $this->rows = [];
+      }
       parent::resolve($Result);
 
-      // @ Events — query executed (guarded: zero-alloc when no listeners)
+      // @ Events — query executed / slow query (guarded: zero-alloc when no listeners)
       $Emitter = Emitter::$Instance;
-      $Emitter->check(Events::Executed) && Announcements::emit(Events::Executed, $this);
-
-      // ?: Slow query — only when detection is enabled (no microtime() otherwise)
+      $executed = $Emitter->check(Events::Executed);
+      $slow = false;
+      $elapsed = 0.0;
       if (self::$slow > 0.0) {
          $elapsed = microtime(true) - $this->started;
          if ($elapsed >= self::$slow) {
-            $Emitter->check(Events::Slow) && Announcements::emit(Events::Slow, $this, $elapsed);
+            $slow = $Emitter->check(Events::Slow);
+         }
+      }
+
+      if ($executed || $slow) {
+         if ($this->sensitive) {
+            $Public = clone $this;
+            $Public->Connection = null;
+            $Public->Pool = null;
+            $Public->FallbackPool = null;
+            $Public->Protocol = null;
+            $Public->rows = [];
+            $Public->Result = new Result(
+               $Result->status,
+               [],
+               $Result->columns,
+               $Result->affected,
+               $Result->inserted
+            );
+         }
+         else {
+            $Public = $this;
+         }
+
+         if ($executed) {
+            Announcements::emit(Events::Executed, $Public);
+         }
+         if ($slow) {
+            Announcements::emit(Events::Slow, $Public, $elapsed);
          }
       }
 
@@ -119,6 +157,13 @@ class Operation extends DatabaseOperation
 
       $this->write = '';
       $this->code = $code;
+      if ($this->sensitive) {
+         $this->parameters = [];
+         $this->rows = [];
+         if ($this->Result !== null) {
+            $this->Result->rows = [];
+         }
+      }
 
       parent::fail($error);
 
@@ -130,10 +175,18 @@ class Operation extends DatabaseOperation
          if ($Emitter->check(Events::Failed)) {
             $Attempt = $this;
 
+            if ($this->sensitive) {
+               $Attempt = clone $this;
+               $Attempt->Connection = null;
+               $Attempt->Pool = null;
+               $Attempt->FallbackPool = null;
+               $Attempt->Protocol = null;
+               $Attempt->Result = null;
+            }
             // ? Another pool may run the operation again before this is heard, in
             //   the same pool call or while an earlier listener waits: what is
             //   announced is a copy of the failed attempt, of which no driver knows.
-            if ($this->retriable && Announcements::$held > 0) {
+            elseif ($this->retriable && Announcements::$held > 0) {
                $Attempt = clone $this;
                $Attempt->Protocol = null;
             }

@@ -75,7 +75,7 @@ class Encrypter
     * @throws \Random\RandomException When the randomness source fails.
     * @throws \RuntimeException When the OpenSSL encryption fails.
     */
-   public function encrypt (#[SensitiveParameter] string $plaintext, string $AAD = ''): string
+   public function encrypt (#[SensitiveParameter] string $plaintext, #[SensitiveParameter] string $AAD = ''): string
    {
       // ! Primary key and authenticated envelope prefix.
       $Key = $this->Keyring->Primary;
@@ -92,7 +92,7 @@ class Encrypter
    /**
     * Decrypt an envelope. Returns null on any failure — no reason is disclosed.
     */
-   public function decrypt (string $ciphertext, string $AAD = ''): null|string
+   public function decrypt (string $ciphertext, #[SensitiveParameter] string $AAD = ''): null|string
    {
       // ? Envelope must have exactly 3 segments and a supported version
       $segments = explode('.', $ciphertext);

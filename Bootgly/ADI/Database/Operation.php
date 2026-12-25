@@ -44,7 +44,7 @@ class Operation
    public null|Driver $Protocol = null;
    public OperationStates $state = OperationStates::Pending;
    public private(set) null|Readiness $Readiness = null;
-   public private(set) null|Result $Result = null;
+   public protected(set) null|Result $Result = null;
    public private(set) null|string $error = null;
    public private(set) bool $finished = false;
    /** Keep the assigned pool connection reserved after this operation completes. */

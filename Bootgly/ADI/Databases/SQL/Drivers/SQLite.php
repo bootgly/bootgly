@@ -17,6 +17,7 @@ use const SQLITE3_INTEGER;
 use const SQLITE3_NULL;
 use const SQLITE3_TEXT;
 use function array_key_first;
+use function ceil;
 use function count;
 use function extension_loaded;
 use function fopen;
@@ -24,6 +25,7 @@ use function is_bool;
 use function is_float;
 use function is_int;
 use function is_scalar;
+use function max;
 use function preg_match;
 use function preg_replace;
 use function str_starts_with;
@@ -67,6 +69,7 @@ class SQLite extends Driver
 
    // * Metadata
    private null|SQLite3 $Handle = null;
+   private int $busyTimeout = 0;
 
 
    /**
@@ -167,7 +170,9 @@ class SQLite extends Driver
          // ! Database handle — file path or `:memory:`
          $Handle = new SQLite3($this->Config->database);
          $Handle->enableExceptions(true);
-         $Handle->busyTimeout((int) ($this->Config->timeout * 1000));
+         $busy = max(0, (int) ($this->Config->timeout * 1000));
+         $Handle->busyTimeout($busy);
+         $this->busyTimeout = $busy;
          // SQLite ships with foreign keys off per connection — enforce them
          // for parity with PostgreSQL/MySQL referential integrity.
          $Handle->exec('PRAGMA foreign_keys = ON;');
@@ -203,6 +208,15 @@ class SQLite extends Driver
          $Operation->fail('SQLite database handle is not open.');
 
          return;
+      }
+
+      // ! Keep busy_timeout aligned with each operation's remaining timeout budget
+      $busy = $Operation->timeout > 0.0
+         ? max(1, (int) ceil($Operation->timeout * 1000.0))
+         : max(0, (int) ($this->Config->timeout * 1000));
+      if ($busy !== $this->busyTimeout) {
+         $Handle->busyTimeout($busy);
+         $this->busyTimeout = $busy;
       }
 
       // ? The sqlite3 extension steps RETURNING statements twice (internal
