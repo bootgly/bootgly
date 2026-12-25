@@ -43,7 +43,10 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
  *   was reforked. Now each admitted body pays its chunk plus its parsed head
  *   (`Request\Frame::weigh()`), as many as fit L/2 are admitted, the rest
  *   get 503.
- * - S2: the same bodies as h2c streams (7 connections x 9 streams).
+ * - S2: the same bodies as h2c streams (8 connections x 8 streams, keeping
+ *   every connection within Decoder_HTTP2's undispatched consecutive-abort
+ *   cap of 8 so the memory budget's 413 refusals are isolated from H-HSC-20
+ *   abort-churn GOAWAY).
  * - S3: 61 distinct ~1 MiB route-cache wires, sent and closed unread.
  * - S4: 58 slow readers (SO_RCVBUF 4096) each leaving a ~1.09 MB unsent
  *   suffix — one 2 MiB chunk apiece, charged ~half of that before; one
@@ -987,7 +990,7 @@ $Flood = static function (array $server, int $connections = 64) use ($Measure, $
 };
 
 /**
- * S2 — h2c prior knowledge: 7 connections x 9 streams, each POST stream
+ * S2 — h2c prior knowledge: 8 connections x 8 streams, each POST stream
  * sending `$body` DATA bytes without END_STREAM, honoring flow control.
  *
  * @param array<string,mixed> $server
@@ -1108,8 +1111,9 @@ $Stream = static function (array $server) use ($Measure, $Settle, $body): array 
    $released = [];
 
    try {
-      // @@ Connections in sequence, streams in sequence
-      for ($index = 0; $index < 7; $index++) {
+      // @@ Connections in sequence, streams in sequence (8 per connection stays
+      //    at Decoder_HTTP2's undispatched consecutive-abort cap)
+      for ($index = 0; $index < 8; $index++) {
          $Socket = @stream_socket_client("tcp://127.0.0.1:{$port}", $code, $message, 3);
          if ($Socket === false) {
             throw new RuntimeException("H-HSC-3 h2c connection {$index} failed: {$message}");
@@ -1132,7 +1136,7 @@ $Stream = static function (array $server) use ($Measure, $Settle, $body): array 
          }
          $Pump($connection, 0.3);
 
-         for ($ordinal = 0; $ordinal < 9 && $connection['closed'] === false; $ordinal++) {
+         for ($ordinal = 0; $ordinal < 8 && $connection['closed'] === false; $ordinal++) {
             $stream = 1 + 2 * $ordinal;
             if ($Send($Socket, $Frame(1, 4, $stream, $block)) === false) {
                $connection['closed'] = true;
@@ -1250,7 +1254,11 @@ $Prime = static function (array $server) use ($Fetch, $Measure, $Settle): array 
    $requests = 61;
    $failures = 0;
 
-   // @@
+   // @@ Pace in waves of 8 unread closes so Transport backpressure never
+   //    trips Connections::$memoryPressured (which legitimately suppresses
+   //    cache storage alongside adaptive `Connection: close`), isolating
+   //    Resident-share eviction from Transport pressure.
+   $residentCap = intdiv((int) ($server['metrics']['budget'] ?? 67_108_864), 4);
    for ($index = 0; $index < $requests; $index++) {
       $Socket = @stream_socket_client("tcp://127.0.0.1:{$port}", $code, $message, 3);
       if ($Socket === false) {
@@ -1259,6 +1267,22 @@ $Prime = static function (array $server) use ($Fetch, $Measure, $Settle): array 
       }
       @fwrite($Socket, "GET /c?k={$index} HTTP/1.1\r\nHost: localhost\r\n\r\n");
       fclose($Socket);
+
+      if (($index + 1) % 8 === 0) {
+         $deadline = microtime(true) + 3.0;
+         do {
+            $sample = $Measure($port, 1.0);
+            if (
+               $sample !== null
+               && (int) ($sample['runs'] ?? 0) >= $index + 1
+               && (int) ($sample['pending'] ?? PHP_INT_MAX) <= $residentCap
+            ) {
+               break;
+            }
+            usleep(20_000);
+         }
+         while (microtime(true) < $deadline);
+      }
    }
 
    // @ At rest
@@ -1669,10 +1693,10 @@ return new Test(
             return [
                '/m answered 200 throughout' => $Liveness($evidence),
                'exactly L/2 of footprint holds stream bodies' => $evidence['holding'] === $admits,
-               'every other stream refused with 413' => $evidence['refused'] === 63 - $admits
+               'every other stream refused with 413' => $evidence['refused'] === 64 - $admits
                   && $evidence['denied'] === $evidence['refused']
                   && $evidence['other'] === 0
-                  && $evidence['open'] === 7,
+                  && $evidence['open'] === 8,
                'ledgers hold the admitted streams exactly' => $evidence['held']['streams'] === $admits * $body
                   && $evidence['held']['bodies'] === $admits * $body
                   && $pending >= $admits * $footprint
@@ -1754,7 +1778,7 @@ return new Test(
          'L2' => 'L2 legit: 8 cached ~1 MiB pages are stored and hit byte-correct',
          'L3' => 'L3 legit: 16 slow readers holding a 2 MiB suffix each drain fully',
          'S1' => 'S1: 64 unfinished 1 MiB HTTP/1 bodies — what fits L/2 with its parsed head admitted, the rest 503, no refork',
-         'S2' => 'S2: 7x9 unfinished h2c stream bodies — L/2 held, the rest 413, no refork',
+         'S2' => 'S2: 8x8 unfinished h2c stream bodies — L/2 held, the rest 413, no refork',
          'S3' => 'S3: 61 distinct ~1 MiB cache wires — L/4 kept, newest hit byte-correct, no refork',
          'S4' => 'S4: 58 slow readers with 2 MiB suffixes, each within the per-connection cap — L held, the rest aborted, no refork',
          'S6' => 'S6: memory_limit 64M lowers L to 32 MiB with a warning; S1 admits what fits L/2, no refork',

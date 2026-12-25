@@ -154,5 +154,9 @@ return new Suite(
       '1.83-tls-half-closed-small-send-buffer',
       // # 1.6.0: a download takes a body in parts, and always returns
       '1.90-download-parts',
+      // # 1.6.0: stops around and across reload, second SIGUSR2 during boot, failed state save and unwritable/long TMPDIR
+      '1.91-reload-signals-and-resilience',
+      // # 1.6.0: SIGTERM gracefully drains in-flight requests up to stopTimeout before fast teardown
+      '1.92-graceful-stop-sigterm',
    ]
 );

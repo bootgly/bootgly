@@ -201,7 +201,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    //   bits 0..15 = `emptyCount`, bits 16..47 = `retiredFrames`,
    //   bit 48 = `FLAG_EXACT`, bit 49 = `FLAG_WATCH_DIRTY`, bit 50 = `FLAG_HAS_MORE`,
    //   bit 51 = `FLAG_READ_MORE`, bit 52 = `FLAG_PUMPING`, bit 53 = `FLAG_MORE_DATA`,
-   //   bit 54 = `FLAG_DRAIN_FAILED`.
+   //   bit 54 = `FLAG_DRAIN_FAILED`, bit 55 = `FLAG_PARTIAL_HEAD`, bit 56 = `FLAG_PARTIAL_MARKED`.
    private const int EMPTY_MASK          = 0xFFFF;
    private const int RETIRED_SHIFT       = 16;
    private const int RETIRED_MASK        = 0xFFFF_FFFF;
@@ -212,6 +212,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    private const int FLAG_PUMPING        = 1 << 52;
    private const int FLAG_MORE_DATA      = 1 << 53;
    private const int FLAG_DRAIN_FAILED   = 1 << 54;
+   private const int FLAG_PARTIAL_HEAD   = 1 << 55;
+   private const int FLAG_PARTIAL_MARKED = 1 << 56;
 
    // * Config
    /** @var int Advertised + enforced SETTINGS_MAX_CONCURRENT_STREAMS */
@@ -1589,38 +1591,75 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          }
       }
       if ($this->settled === false || $this->opened === 0) {
-         $idle = $this->settled && $this->dispatched && $this->stalledSince === 0 && $this->expected === 0;
-         $healthyIdle = $idle
+         $settledIdle = $this->settled && $this->dispatched && $this->stalledSince === 0;
+         $healthy = $settledIdle
             && $this->window >= 16_384
             && $this->Remote->window >= 16_384
             && $this->uncompletedAborts === 0
             && $this->incompleteAborts === 0
             && $this->guardExpired === false
             && ($this->abortedAt === 0 || (time() - $this->abortedAt) >= 10);
-         if (
-            $this->reclaimable === false
-            || (
-               $this->reclaimIdle
-               && (
-                  $this->expected !== 0
-                  || $this->Remote->window < 16_384
-                  || $this->guardExpired
-                  || ($this->abortedAt > 0 && (time() - $this->abortedAt) < 10)
-               )
-            )
-            || ($healthyIdle && $this->reclaimIdle === false)
-         ) {
-            $anchor = $this->stalledSince > 0
-               ? $this->stalledSince
-               : (
-                  $this->dispatched && $this->streamAtSec > 0
-                     ? $this->streamAtSec
-                     : ($this->connectedAt > 0 ? $this->connectedAt : time())
-               );
-            $this->mark($Package, $anchor, idle: $healthyIdle);
+         // ? A healthy, non-retired idle HTTP/2 connection whose next `HEADERS`
+         //   frame (or its `CONTINUATION` block) has begun arriving gets at
+         //   most ONE 2 s grace window per dispatched stream (`FLAG_PARTIAL_HEAD`
+         //   is cleared only when a real stream opens/dispatches in `unmark()`)
+         //   — matching HTTP/1.1 partial heads while blocking unhealthy/retired
+         //   shielding, slow-drip refresh, and zero-dispatch RST_STREAM
+         //   oscillation (`TCP-116`, HTTP unit `1.137`).
+         $partialHead = $healthy
+            && $this->retired === false
+            && (
+               $this->expected !== 0
+               || (strlen($this->buffer) >= 4 && ord($this->buffer[3]) === self::FRAME_HEADERS)
+            );
+         if ($partialHead) {
+            if (($this->counters & self::FLAG_PARTIAL_HEAD) === 0) {
+               $now = time();
+               $this->counters |= self::FLAG_PARTIAL_HEAD | self::FLAG_PARTIAL_MARKED;
+               $this->mark($Package, $now, idle: false, now: $now);
+            }
+            else if (($this->counters & self::FLAG_PARTIAL_MARKED) === 0) {
+               $anchor = $this->streamAtSec > 0
+                  ? $this->streamAtSec
+                  : ($this->connectedAt > 0 ? $this->connectedAt : time());
+               $this->mark($Package, $anchor, idle: false);
+            }
+            else {
+               $this->sync($Package);
+            }
          }
          else {
-            $this->sync($Package);
+            $wasMarked = ($this->counters & self::FLAG_PARTIAL_MARKED) !== 0;
+            if ($wasMarked) {
+               $this->counters &= ~self::FLAG_PARTIAL_MARKED;
+            }
+            $healthyIdle = $healthy && $this->expected === 0;
+            if (
+               $this->reclaimable === false
+               || $wasMarked
+               || (
+                  $this->reclaimIdle
+                  && (
+                     $this->expected !== 0
+                     || $this->Remote->window < 16_384
+                     || $this->guardExpired
+                     || ($this->abortedAt > 0 && (time() - $this->abortedAt) < 10)
+                  )
+               )
+               || ($healthyIdle && $this->reclaimIdle === false)
+            ) {
+               $anchor = $this->stalledSince > 0
+                  ? $this->stalledSince
+                  : (
+                     $this->dispatched && $this->streamAtSec > 0
+                        ? $this->streamAtSec
+                        : ($this->connectedAt > 0 ? $this->connectedAt : time())
+                  );
+               $this->mark($Package, $anchor, idle: $healthyIdle);
+            }
+            else {
+               $this->sync($Package);
+            }
          }
          if ($this->handshakeDeadline > 0 || $this->idleDeadline > 0 || $this->timer > 0) {
             $this->watch();
@@ -5732,11 +5771,20 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    {
       $this->reclaimable = false;
       $this->reclaimIdle = false;
+      if (($this->counters & (self::FLAG_PARTIAL_HEAD | self::FLAG_PARTIAL_MARKED)) !== 0) {
+         $this->counters &= ~(self::FLAG_PARTIAL_HEAD | self::FLAG_PARTIAL_MARKED);
+      }
       self::$ClearReclaim ??= Closure::bind(
          static function (TCP_Packages $Package, Decoder_HTTP2 $Decoder): void {
             if ($Package->ReclaimableDecoder === $Decoder) {
                $Package->ReclaimableDecoder = null;
                $Package->flags &= ~1;
+            }
+            if (TCP_Packages::$Torn !== null && isSet(TCP_Packages::$Torn[$Package])) {
+               unset(TCP_Packages::$Torn[$Package]);
+               if (count(TCP_Packages::$Torn) === 0) {
+                  TCP_Packages::$Torn = null;
+               }
             }
          },
          null,

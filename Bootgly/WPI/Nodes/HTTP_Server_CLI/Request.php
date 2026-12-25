@@ -108,11 +108,12 @@ class Request
    private const int SNAPSHOT = 2_048;
    /**
     * What `Response::defer()` builds around a parked snapshot — the Response
-    * and Route clones, the Fiber and its VM stack, the Cancellation, the
-    * Exchange alias and observers, the reactor binding and the deadline
-    * timer. Measured on a parked long-poll, rounded up.
+    * clone, the Fiber and its VM stack, the Cancellation, the Exchange alias
+    * and observers, the reactor binding and the deadline timer. Measured on a
+    * parked long-poll (PHP 8.5 & 8.6, static and non-static closures), rounded
+    * up.
     */
-   private const int GENERATION = 36_864;
+   private const int GENERATION = 27_648;
    /** What decoded Basic credentials cost beyond their strings (`Basic`). */
    private const int CREDENTIALS = 128;
    /**

@@ -19,6 +19,7 @@ use const LOCK_UN;
 use const MSG_CTRUNC;
 use const MSG_TRUNC;
 use const P_PID;
+use const PCNTL_EINTR;
 use const PCNTL_EPERM;
 use const PHP_BINARY;
 use const PHP_SAPI;
@@ -37,6 +38,7 @@ use const SIGIOT;
 use const SIGKILL;
 use const SIGPIPE;
 use const SIGQUIT;
+use const SIGSTOP;
 use const SIGTERM;
 use const SIGTSTP;
 use const SIGURG;
@@ -82,6 +84,7 @@ use function array_merge;
 use function array_pad;
 use function array_search;
 use function array_slice;
+use function array_unique;
 use function array_values;
 use function basename;
 use function bin2hex;
@@ -91,6 +94,7 @@ use function class_exists;
 use function constant;
 use function count;
 use function defined;
+use function dirname;
 use function explode;
 use function fclose;
 use function feof;
@@ -142,6 +146,7 @@ use function pcntl_get_last_error;
 use function pcntl_signal;
 use function pcntl_signal_dispatch;
 use function pcntl_sigprocmask;
+use function pcntl_sigtimedwait;
 use function pcntl_strerror;
 use function pcntl_waitid;
 use function pcntl_waitpid;
@@ -312,11 +317,21 @@ class TCP_Server_CLI implements Servers
    private const string RELOAD_HANDOFF_PATH = 'BOOTGLY_RELOAD_HANDOFF_PATH';
    private const string RELOAD_HANDOFF_TOKEN = 'BOOTGLY_RELOAD_HANDOFF_TOKEN';
    private const string RELOAD_HANDOFF_PID = 'BOOTGLY_RELOAD_HANDOFF_PID';
+   // Maximum AF_UNIX socket pathname length safe across POSIX kernels
+   // (104 - 1 on BSD/macOS, safely under Linux's 108 - 1) so stream_socket_server()
+   // never silently truncates the handoff path.
+   private const int RELOAD_HANDOFF_MAX_PATH = 103;
    // Linux caps one SCM_RIGHTS control message at 253 descriptors. Transfer
    // descriptors in stop-and-wait batches under that ceiling so high-core
    // multi-listener servers (L × W > 253) reload cleanly, bounded overall.
    private const int RELOAD_HANDOFF_BATCH_SIZE = 200;
    private const int RELOAD_HANDOFF_MAX_RESOURCES = 4096;
+   // Stop signals drained before execve during reload().
+   private const array RELOAD_STOPS = [SIGHUP, SIGINT, SIGQUIT, SIGTERM];
+   // Signals kept blocked across execve until the fresh master installs its
+   // handlers: stops (including on PID 1) and a second SIGUSR2 stay pending in
+   // the kernel instead of hitting SIG_DFL or being discarded by PID 1.
+   private const array RELOAD_HOLD = [SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR2];
    // Bound each Monitor turn so continuous logging cannot starve signals,
    // worker supervision, input handling or redraws.
    private const int LOG_DRAIN_FRAMES = 16;
@@ -508,6 +523,14 @@ class TCP_Server_CLI implements Servers
    // # Reload — graceful drain budget (seconds) each worker gets to finish its
    //   in-flight connections before the master force-kills it during a reload.
    public static int $drainTimeout = 30;
+   // # Stop — graceful drain budget (seconds) on SIGTERM: each worker stops
+   //   accepting, closes idle connections and finishes its in-flight requests
+   //   (reusing the reload drain) for at most this many seconds, after which
+   //   stragglers receive a fast stop (SIGINT, then SIGKILL 2 s later). Default
+   //   5 s keeps worst-case teardown (7 s) below `docker stop`'s 10 s SIGKILL.
+   //   A second SIGTERM or SIGINT during the drain cuts it short immediately;
+   //   0 disables the stop drain (immediate fast shutdown).
+   public static int $stopTimeout = 5;
    // # Recycling — set by the transport Configs (`maxRequests`, `jitter`,
    //   `maxMemory`). A worker past its dispatch limit (drawn once per worker
    //   within ±jitter of maxRequests) or past maxMemory bytes tells the
@@ -602,6 +625,32 @@ class TCP_Server_CLI implements Servers
    private int $refusals = 0;
    /** Whether the persisted process state lags behind: a supervision save failed (`publish()`), and each turn retries it. */
    private bool $stale = false;
+   /** Whether the initial process state was published at least once: lets a start on a full disk retry until space frees up without resurrecting a tombstone after `clean()`. */
+   private bool $published = false;
+   /** @var array<int> The launcher's signal mask, carried across `reload()` so the fresh master restores it once handlers are installed. */
+   private static array $mask = [];
+   /** Whether a SIGUSR2 asked for a reload that `revive()` has yet to run. */
+   private bool $reloadPending = false;
+   /** Pending master stop recorded by `handle()` and executed from plain loop context (`0` = none, `1` = graceful SIGTERM, `2` = immediate fast stop). */
+   private int $stopPending = 0;
+   /** Whether a second SIGTERM or SIGINT interrupted an active `finish()` drain. */
+   private bool $interrupted = false;
+   /** Whether the next `stop()` on this master drains in-flight work before exiting (armed by SIGTERM). */
+   private bool $graceful = false;
+   /** Worker-side drain budget override (seconds; 0 = `$drainTimeout`). */
+   private int $drainBudget = 0;
+   /** Worker-side monotonic drain deadline (ns) read by the drain ticker. */
+   private int $drainDeadline = 0;
+   /** @var null|Closure(): void Worker-side drain tick callback, retained so re-entry can upgrade a 1 s recycle timer to `DRAIN_INTERVAL`. */
+   private null|Closure $DrainPass = null;
+   /** Worker-side drain repeat timer id (0 when none), cancelled when upgrading from recycle (1 s) to reload/stop (`DRAIN_INTERVAL`). */
+   private int $drainTimer = 0;
+   /** Last timer id registered by `repeat()` on a `Repeating` loop (0 when none). */
+   private int $lastTimer = 0;
+   /** PID of the active reload handoff relay child while `reload()` drains workers (0 when none). */
+   private int $relayPID = 0;
+   /** Socket pathname of the active reload handoff relay while `reload()` drains workers. */
+   private string $relayPath = '';
 
    public static Events & Loops & Scheduler $Event;
 
@@ -1092,21 +1141,62 @@ class TCP_Server_CLI implements Servers
             break;
 
          // ! Server
-         // @ stop() — fast shutdown (in-flight connections dropped immediately)
+         // @ stop() — fast shutdown (in-flight connections dropped immediately).
+         //   On the master, deferred out of `pcntl_signal_dispatch()` so any
+         //   signals queued behind SIGTERM in `PCNTL_G` drain first and
+         //   `finish()` never runs inside `pcntl_signal_dispatch()`'s hidden
+         //   all-signal block mask.
          case SIGHUP:  // 1
          case SIGINT:  // 2 (CTRL + C)
-         case SIGTERM: // 15
-            $this->stop();
+            if ($this->Process->level === 'master') {
+               if ($this->Process->stopping) {
+                  $this->interrupted = true;
+               }
+               else {
+                  $this->stopPending = 2;
+               }
+            }
+            else {
+               $this->stop();
+            }
             break;
-         // @ drain() — graceful worker shutdown: stop accepting, finish in-flight
-         //   connections, then exit. The master has no in-flight work of its own,
-         //   so it falls back to a fast stop(); reload() drives workers here.
-         case SIGQUIT: // 3
-            if ($this->Process->level === 'child') {
+         // @ stop() — graceful shutdown on SIGTERM (drains in-flight work up to
+         //   `stopTimeout` seconds, below `docker stop`'s 10 s ceiling). On a
+         //   master, a first SIGTERM arms graceful stop (`stopPending = 1`) and
+         //   a second SIGTERM upgrades it to immediate fast stop (`2`, or sets
+         //   `$interrupted` if `stop()` is already running). On a worker,
+         //   SIGTERM enters or tightens the bounded drain idempotently so both
+         //   process-group SIGTERM (`kill -TERM -<pgid>`, systemd
+         //   `KillMode=control-group`) and the master's `finish()` SIGTERM
+         //   converge on one drain without sending SIGQUIT into PHP shutdown.
+         case SIGTERM: // 15
+            if ($this->Process->level === 'master') {
+               if ($this->Process->stopping) {
+                  $this->interrupted = true;
+               }
+               else {
+                  $this->stopPending = $this->stopPending > 0 ? 2 : 1;
+               }
+            }
+            else if ($this->Mode !== Modes::Test && self::$stopTimeout > 0) {
+               $this->drainBudget = self::$stopTimeout;
                $this->drain();
             }
             else {
                $this->stop();
+            }
+            break;
+         // @ drain() — graceful worker shutdown (self-recycle via `count()` or
+         //   external SIGQUIT). On the master, falls back to immediate stop.
+         case SIGQUIT: // 3
+            if ($this->Process->level === 'child') {
+               $this->drain();
+            }
+            else if ($this->Process->stopping) {
+               $this->interrupted = true;
+            }
+            else {
+               $this->stopPending = 2;
             }
             break;
          // @ pause()
@@ -1121,13 +1211,20 @@ class TCP_Server_CLI implements Servers
          case SIGCONT: // 18
             $this->resume();
             break;
-         // @ reload() — master-only: graceful re-exec (drain workers, then replace
-         //   the master image with a fresh one so ALL code reloads, same PID). A
-         //   worker that somehow receives it does nothing; the master drives the
-         //   worker drain via SIGQUIT from inside reload().
+         // @ reload() — on the master, defers graceful re-exec out of signal
+         //   dispatch; on a worker, enters graceful drain (`reload()` signals
+         //   workers with SIGUSR2 instead of SIGQUIT so exiting workers never
+         //   core-dump during `zend_signal_deactivate()`).
          case SIGUSR2: // 12
             if ($this->Process->level === 'master') {
-               $this->reload();
+               // ! Never re-exec inside this dispatch: pcntl holds the signals
+               //   queued behind this one until it returns, and the exec
+               //   discards them — a stop among them would be lost. The
+               //   master loops reload from plain loop context via revive().
+               $this->reloadPending = true;
+            }
+            else {
+               $this->drain();
             }
             break;
 
@@ -1202,6 +1299,14 @@ class TCP_Server_CLI implements Servers
          array_slice($argv, 1)
       );
       self::$directory = getcwd() ?: '';
+      // ! Snapshot the launcher's signal mask before receive() — a reload
+      //   replaces this with the original mask carried in the relay envelope.
+      //   SIG_BLOCK rejects an empty list in PHP, so probe with SIGWINCH and
+      //   restore the exact prior mask immediately.
+      $Mask = [];
+      pcntl_sigprocmask(SIG_BLOCK, [SIGWINCH], $Mask);
+      pcntl_sigprocmask(SIG_SETMASK, $Mask);
+      self::$mask = $Mask;
 
       // @ Stamp the instance on every record from here on — the qualifier the
       //   registry keys this server by (the port is final since configure());
@@ -1309,7 +1414,7 @@ class TCP_Server_CLI implements Servers
                   "tcp://{$address}",
                   $probeCode,
                   $probeMessage,
-                  STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
+                  STREAM_SERVER_BIND,
                   $probeContext
                );
             }
@@ -1390,6 +1495,21 @@ class TCP_Server_CLI implements Servers
       $this->Process->Signals->install(self::SIGNALS);
       pcntl_signal(SIGPIPE, SIG_IGN, false);
 
+      // ? A reload kept SIGUSR2 and the stop signals blocked across execve:
+      //   now that the fresh master owns its handlers, restore the launcher's
+      //   mask and dispatch anything held — a pending stop (PID 1 included)
+      //   ends the server before any worker is forked, and a second SIGUSR2
+      //   is queued for the first loop turn.
+      if ($handoff === true) {
+         if (@pcntl_sigprocmask(SIG_SETMASK, self::$mask) === false) {
+            @pcntl_sigprocmask(SIG_SETMASK, []);
+         }
+         pcntl_signal_dispatch();
+         if ($this->halt() || $this->Process->stopping) {
+            return false;
+         }
+      }
+
       // @ Pre-fork setup hook (e.g. HTTP upload counter, WS broadcast bus).
       $this->booting();
 
@@ -1459,8 +1579,10 @@ class TCP_Server_CLI implements Servers
 
       // @ Save full process state (master + workers + host + port). In Daemon
       //   mode detach() already installed the final master PID before workers
-      //   were created, so every listed PID is its actual child.
-      $this->Process->State->save($this->describe());
+      //   were created, so every listed PID is its actual child. Routed through
+      //   publish() so a full storage disk never ends a reload or blocks a start;
+      //   heed() retries every turn until the save lands.
+      $this->publish();
 
       // @ Drop privileges on master post-fork + post-save. Each worker already
       //   inherited one listener that the privileged master pre-bound, then
@@ -1713,6 +1835,13 @@ class TCP_Server_CLI implements Servers
       //   pcntl_fork(); a serving worker must field its own SIGQUIT/SIGTERM
       //   lifecycle signals.
       pcntl_sigprocmask(SIG_SETMASK, []);
+      $this->stopPending = 0;
+      $this->interrupted = false;
+      $this->drainBudget = 0;
+      $this->drainDeadline = 0;
+      $this->DrainPass = null;
+      $this->drainTimer = 0;
+      $this->lastTimer = 0;
 
       // ! A worker forked while the server is paused — a recycle's
       //   replacement, a crash's refork — boots paused: the master's status
@@ -2886,8 +3015,20 @@ class TCP_Server_CLI implements Servers
     */
    protected function revive (): void
    {
+      // ? A stop always takes precedence over a queued reload or refork
+      if ($this->halt() || $this->Process->stopping) {
+         return;
+      }
+
+      // ? A reload replaces every worker, and this image with them: it is back
+      //   here only when it was aborted, or gave way to a stop
+      if ($this->reloadPending) {
+         $this->reloadPending = false;
+         $this->reload();
+      }
+
       // ? A stop owns the workers: nothing is reforked behind it
-      if ($this->Process->stopping) {
+      if ($this->halt() || $this->Process->stopping) {
          return;
       }
 
@@ -3029,6 +3170,7 @@ class TCP_Server_CLI implements Servers
       }
 
       // ? Saved again after a turn that could not
+      $this->published = true;
       if ($this->stale) {
          $this->stale = false;
          $this->Logger->log(notice: 'The process state is saved again.@.;');
@@ -3058,8 +3200,17 @@ class TCP_Server_CLI implements Servers
          $left = $this->expire() || $left;
          // @ The retirees that left, out of the persisted state — once per
          //   turn — and a save an earlier turn could not make (`publish()`).
-         //   `check()` keeps a stop race from resurrecting a tombstone.
-         if (($left || $this->stale) && $this->Process->State->check()) {
+         //   `check()` keeps a stop race from resurrecting a tombstone; before
+         //   the first save ever landed (a start on a full disk), holding the
+         //   instance lock lets `publish()` retry until space frees up.
+         if (
+            ($left && $this->Process->State->check())
+            || (
+               $this->stale
+               && $this->Process->stopping === false
+               && ($this->Process->State->check() || ($this->published === false && $this->Process->State->held))
+            )
+         ) {
             $this->publish();
          }
 
@@ -3741,9 +3892,22 @@ class TCP_Server_CLI implements Servers
       //   waitpid here, which could steal a worker exit and lose its refork.
       while ($this->Status !== Status::Stopping) { // @phpstan-ignore notIdentical.alwaysTrue
          pcntl_signal_dispatch();
+         if ($this->halt()) {
+            break;
+         }
 
          // @ Master supervision tick (node overrides)
          $this->tick();
+
+         // @ A signal that landed during tick() — a reload, a stop — is
+         //   handled now, not one wait later
+         pcntl_signal_dispatch();
+         if ($this->halt()) {
+            break;
+         }
+         if ($this->reloadPending || $this->Status === Status::Stopping) {
+            continue;
+         }
 
          $this->rest(500_000); // 0.5s at most
       }
@@ -3762,9 +3926,22 @@ class TCP_Server_CLI implements Servers
       //   waitpid here, which could steal a worker exit and lose its refork.
       while ($this->Status !== Status::Stopping) { // @phpstan-ignore notIdentical.alwaysTrue
          pcntl_signal_dispatch();
+         if ($this->halt()) {
+            break;
+         }
 
          // @ Master supervision tick (node overrides)
          $this->tick();
+
+         // @ A signal that landed during tick() — a reload, a stop — is
+         //   handled now, not one wait later
+         pcntl_signal_dispatch();
+         if ($this->halt()) {
+            break;
+         }
+         if ($this->reloadPending || $this->Status === Status::Stopping) {
+            continue;
+         }
 
          $this->rest(500_000); // 0.5s at most
       }
@@ -3805,16 +3982,26 @@ class TCP_Server_CLI implements Servers
       //   drop their accept registration in `pause()`.
       $Supervise = function (): int|false {
          pcntl_signal_dispatch();
+         if ($this->halt()) {
+            return false;
+         }
          $PIDs = $this->Process->Children->PIDs;
          $this->tick();
 
          // @ A signal that landed during tick() — a SIGCHLD, a stop — is
          //   handled now, not one wait later
          pcntl_signal_dispatch();
+         if ($this->halt()) {
+            return false;
+         }
 
          // ?: Monitor, or stopping
          if ($this->Mode !== Modes::Interactive || $this->Status === Status::Stopping) {
             return false;
+         }
+         // ?: A SIGUSR2 taken by the turn's last dispatch: its reload is next
+         if ($this->reloadPending) {
+            return 0;
          }
 
          // : Wait 0.5 s at most, never past the next queued refork (0 polls
@@ -4038,9 +4225,16 @@ class TCP_Server_CLI implements Servers
       while ($this->Mode === Modes::Monitor && $this->Status !== Status::Stopping) {
          // @ Dispatch pending signals (reforks, reload, shutdown, resize)
          pcntl_signal_dispatch();
+         if ($this->halt()) {
+            break;
+         }
 
          // @ Master supervision tick (node overrides)
          $this->tick();
+         pcntl_signal_dispatch();
+         if ($this->halt()) {
+            break;
+         }
 
          // @ Drain worker + master logs from the pipe
          $this->flush($Viewer);
@@ -4056,6 +4250,9 @@ class TCP_Server_CLI implements Servers
 
          // @ Redraw + throttle (~30 fps)
          $Viewer->render();
+         if ($this->reloadPending) {
+            continue;
+         }
          usleep(30000);
       }
 
@@ -5073,8 +5270,31 @@ class TCP_Server_CLI implements Servers
 
       return true;
    }
+   /**
+    * Execute a deferred master stop recorded by `handle()` from plain loop
+    * context — outside `pcntl_signal_dispatch()`'s all-signal mask, after any
+    * queued SIGINT or second SIGTERM in `PCNTL_G` has already been drained.
+    */
+   private function halt (): bool
+   {
+      if ($this->stopPending === 0) {
+         return false;
+      }
+
+      $pending = $this->stopPending;
+      $this->stopPending = 0;
+      $this->graceful = $pending === 1;
+      $this->stop();
+
+      return true;
+   }
+
    public function stop (): void
    {
+      $graceful = $this->graceful;
+      $this->graceful = false;
+      $this->stopPending = 0;
+
       // # Hook — the server is stopping (master only, before teardown). Set by
       //   the node `on(Events::ServerStopped, ...)`.
       if ($this->onServerStopped !== null && $this->Process->level === 'master') {
@@ -5103,9 +5323,32 @@ class TCP_Server_CLI implements Servers
             $children = (string) count($this->Process->Children->PIDs);
             $retirees = count($this->Process->Children->retirees);
             $retiring = $retirees > 0 ? " and {$retirees} retiring" : '';
-            $this->Logger->log(critical: "Stopping {$children} worker(s){$retiring}...@\\;");
+            $budget = ($graceful && $this->Mode !== Modes::Test) ? max(0, self::$stopTimeout) : 0;
+            $draining = $budget > 0 && ($this->Process->Children->PIDs !== [] || $this->Process->Children->retirees !== []);
+            $this->Logger->log(
+               critical: $draining
+                  ? "Stopping {$children} worker(s){$retiring} (draining up to {$budget}s)...@\\;"
+                  : "Stopping {$children} worker(s){$retiring}...@\\;"
+            );
 
-            $this->Process->Children->terminate();
+            // @ Close the master's listening sockets BEFORE draining workers so
+            //   no new connection is accepted into an orphaned backlog queue
+            //   while workers finish their in-flight requests (each worker
+            //   closes its own listener upon receiving SIGTERM).
+            if ($draining) {
+               foreach ($this->Listeners as $Listener) {
+                  fclose($Listener);
+               }
+               $this->Listeners = [];
+               $this->pool = [];
+
+               $this->finish($budget);
+            }
+            else {
+               // @ Fast stop: SIGINT ends workers immediately without entering
+               //   their first-SIGTERM graceful drain.
+               $this->Process->Children->terminate(signal: SIGINT);
+            }
 
             // @ The supervision state of the stopped workers (a Test-mode
             //   master lives on)
@@ -5170,6 +5413,113 @@ class TCP_Server_CLI implements Servers
             // : A recycle tells the master it retired on purpose
             exit(self::$recycling ? self::RECYCLE : 0);
       }
+   }
+
+   /**
+    * Gracefully drain every worker (serving and retiring) on SIGTERM for up to
+    * `$timeout` seconds by sending SIGTERM, reaping workers as they finish, and
+    * cutting the wait short immediately when a second SIGTERM, SIGINT, SIGHUP,
+    * or SIGQUIT arrives. Stragglers past the budget (or after an interruption)
+    * receive a fast SIGINT followed by SIGKILL 2 s later.
+    */
+   private function finish (int $timeout): void
+   {
+      $this->interrupted = false;
+
+      /** @var array<int,int> $PIDs PID => PID */
+      $PIDs = [];
+      foreach ($this->Process->Children->PIDs as $PID) {
+         $PIDs[$PID] = $PID;
+      }
+      foreach ($this->Process->Children->retirees as $PID => $_) {
+         $PIDs[$PID] = $PID;
+      }
+      if ($PIDs === []) {
+         return;
+      }
+
+      // @ Reap any worker that already left (e.g. idle worker stopped by a
+      //   process-group SIGTERM) before sending SIGTERM to the survivors
+      foreach ($PIDs as $PID) {
+         $result = pcntl_waitpid($PID, $status, WNOHANG);
+         if ($result > 0 || ($result === -1 && posix_kill($PID, 0) === false)) {
+            unset($PIDs[$PID]);
+            $this->Process->Children->remove($PID);
+         }
+      }
+      if ($PIDs === []) {
+         return;
+      }
+
+      // @ Ask every surviving worker to drain via SIGTERM (never SIGQUIT:
+      //   during PHP shutdown `zend_signal_deactivate()` unblocks SIGQUIT and
+      //   re-raises it under `SIG_DFL`, producing a core dump whenever an idle
+      //   worker already entered `exit()` from a process-group SIGTERM; SIGTERM
+      //   never dumps core and on a live worker enters the bounded drain
+      //   idempotently).
+      foreach ($PIDs as $PID) {
+         @posix_kill($PID, SIGTERM);
+      }
+
+      $deadline = (int) hrtime(true) + $timeout * 1_000_000_000;
+      $hasWait = function_exists('pcntl_sigtimedwait');
+      $Signals = [...self::RELOAD_STOPS, SIGCHLD];
+      $PreviousMask = [];
+      if ($hasWait) {
+         pcntl_sigprocmask(SIG_BLOCK, $Signals, $PreviousMask);
+         // ! Drain any stop signal that PHP's C handler moved into `PCNTL_G`
+         //   right before `SIG_BLOCK` (e.g. during `onServerStopped`)
+         pcntl_signal_dispatch();
+      }
+
+      try {
+         // @@ Reap workers as they leave; a second SIGTERM or SIGINT/SIGHUP/SIGQUIT escalates immediately
+         while (true) {
+            foreach ($PIDs as $PID) {
+               $result = pcntl_waitpid($PID, $status, WNOHANG);
+               if ($result > 0 || ($result === -1 && posix_kill($PID, 0) === false)) {
+                  unset($PIDs[$PID]);
+                  $this->Process->Children->remove($PID);
+               }
+            }
+            if ($PIDs === []) {
+               return;
+            }
+            if ($this->interrupted) { // @phpstan-ignore if.alwaysFalse (handle() sets $interrupted during pcntl_signal_dispatch())
+               $this->Logger->log(warning: 'Graceful stop interrupted; stopping remaining worker(s) immediately...@\;');
+               break;
+            }
+
+            $remaining = $deadline - (int) hrtime(true);
+            if ($remaining <= 0) {
+               break;
+            }
+
+            $slice = min(50_000_000, $remaining);
+            if ($hasWait) {
+               $Info = [];
+               $caught = @pcntl_sigtimedwait($Signals, $Info, 0, $slice);
+               if (in_array($caught, self::RELOAD_STOPS, true)) {
+                  $this->Logger->log(warning: 'Graceful stop interrupted; stopping remaining worker(s) immediately...@\;');
+                  break;
+               }
+            }
+            else {
+               usleep(max(1, intdiv($slice, 1_000)));
+               pcntl_signal_dispatch();
+            }
+         }
+      }
+      finally {
+         if ($hasWait) {
+            pcntl_sigprocmask(SIG_SETMASK, $PreviousMask);
+         }
+      }
+
+      // @ Remaining workers (budget expired or interrupted): fast SIGINT
+      //   (always stops immediately), then SIGKILL 2 s later so worst-case
+      //   teardown stays under docker stop's 10 s.
+      $this->Process->Children->terminate(timeout: 2, signal: SIGINT);
    }
 
    /**
@@ -5322,16 +5672,53 @@ class TCP_Server_CLI implements Servers
       if ($this->Process->level !== 'child') {
          return;
       }
-      // ? Already draining — a reload that finds a recycle running waits for
-      //   this worker as well: its next tick hands back what a reload does
+      $limit = $this->drainBudget > 0 ? $this->drainBudget : self::$drainTimeout;
+      $this->drainBudget = 0;
+      $deadline = (int) hrtime(true) + $limit * 1_000_000_000;
+
+      // ? Already draining — a reload or group SIGTERM that finds a drain
+      //   running switches it to eager idle-shedding, tightens its deadline if
+      //   the new budget is shorter, and upgrades a 1 s recycle timer to
+      //   `DRAIN_INTERVAL` (250 ms) with an immediate deferred pass.
       if ($this->Status === Status::Stopping) {
+         $upgraded = $this->reloading === false;
          $this->reloading = true;
+         if ($this->drainDeadline === 0 || $deadline < $this->drainDeadline) {
+            $this->drainDeadline = $deadline;
+         }
+         if (isSet(self::$Event)) {
+            if (count(Connections::$Connections) === 0 || hrtime(true) >= $this->drainDeadline) {
+               $this->DrainPass = null;
+               self::$Event->loop = false; // @phpstan-ignore-line (property on the loop implementations)
+
+               return;
+            }
+            if ($upgraded && $this->DrainPass !== null) {
+               $Loop = self::$Event;
+               if ($this->drainTimer > 0) {
+                  $Loop->cancel($this->drainTimer);
+                  $this->drainTimer = 0;
+               }
+               $Loop->defer((int) hrtime(true), $this->DrainPass);
+               if ($Loop instanceof Repeating) {
+                  $this->drainTimer = $Loop->repeat(self::DRAIN_INTERVAL, $this->DrainPass);
+               }
+            }
+         }
+
+         return;
+      }
+
+      // ? Not yet in the event loop (signal arrived before work() set `$Event`)
+      if (isSet(self::$Event) === false) {
+         $this->stop();
 
          return;
       }
 
       $this->Status = Status::Stopping;
       $this->reloading = self::$recycling === false;
+      $this->drainDeadline = $deadline;
       self::$draining = true;
 
       // @ A recycle (`count()` raised it) says why, once, and tells the master
@@ -5392,8 +5779,7 @@ class TCP_Server_CLI implements Servers
       // @@ Otherwise poll (on the worker's timer owner): break the loop once the
       //    in-flight connections have drained or the budget expires. Breaking
       //    the loop returns from work() → stop() → the forked child exits.
-      $deadline = (int) hrtime(true) + self::$drainTimeout * 1_000_000_000;
-      $Pass = function () use ($deadline): void {
+      $Pass = function (): void {
          try {
             // @ A resident session established since leaves too
             $this->dismiss();
@@ -5405,23 +5791,27 @@ class TCP_Server_CLI implements Servers
             Throwables::notify($Throwable, ['origin' => 'worker.drain', 'phase' => 'tick']);
          }
 
-         if (count(Connections::$Connections) === 0 || hrtime(true) >= $deadline) {
+         if (count(Connections::$Connections) === 0 || hrtime(true) >= $this->drainDeadline) {
+            $this->DrainPass = null;
             self::$Event->loop = false; // @phpstan-ignore-line (property on the loop implementations)
          }
       };
 
       // ? A reload: on the loop's next turn, then every `DRAIN_INTERVAL`
+      $this->DrainPass = $Pass;
       $Loop = self::$Event;
       if ($this->reloading) {
          $Loop->defer((int) hrtime(true), $Pass);
          if ($Loop instanceof Repeating) {
-            $Loop->repeat(self::DRAIN_INTERVAL, $Pass);
+            $this->drainTimer = $Loop->repeat(self::DRAIN_INTERVAL, $Pass);
 
             return;
          }
       }
 
+      $this->lastTimer = 0;
       $this->repeat(1, $Pass);
+      $this->drainTimer = $this->lastTimer;
    }
    /**
     * Tell every resident protocol unit on this worker's connections (a
@@ -5463,7 +5853,7 @@ class TCP_Server_CLI implements Servers
    {
       $Loop = self::$Event;
       if ($Loop instanceof Repeating) {
-         $Loop->repeat((float) $interval, $Task);
+         $this->lastTimer = $Loop->repeat((float) $interval, $Task);
 
          return;
       }
@@ -5710,16 +6100,25 @@ class TCP_Server_CLI implements Servers
          return false;
       }
       $master = posix_getpid();
-      $prefix = substr($token, 0, 16);
-      $directory = sys_get_temp_dir() . "/bootgly-reload-{$master}-{$prefix}";
-      if (mkdir($directory, 0700) === false) {
+      $prefix = substr($token, 0, 8);
+      $base = rtrim(sys_get_temp_dir(), '/');
+      $directory = "{$base}/bootgly-reload-{$master}-{$prefix}";
+      $path = "{$directory}/s";
+      if (strlen($path) > self::RELOAD_HANDOFF_MAX_PATH) {
+         $maxPath = self::RELOAD_HANDOFF_MAX_PATH;
+         $this->Logger->log(
+            error: "@\\;The listener handoff socket path in '{$base}' exceeds the {$maxPath}-byte UNIX socket limit; set a shorter TMPDIR.@\\;"
+         );
+
          return false;
       }
-      if (chmod($directory, 0700) === false) {
+      if (@mkdir($directory, 0700) === false) {
+         return false;
+      }
+      if (@chmod($directory, 0700) === false) {
          @rmdir($directory);
          return false;
       }
-      $path = "{$directory}/handoff.sock";
       $code = 0;
       $message = '';
       $Relay = @stream_socket_server(
@@ -5728,7 +6127,7 @@ class TCP_Server_CLI implements Servers
          $message,
          STREAM_SERVER_BIND | STREAM_SERVER_LISTEN
       );
-      if ($Relay === false || chmod($path, 0600) === false) {
+      if ($Relay === false || @chmod($path, 0600) === false) {
          is_resource($Relay) && fclose($Relay);
          @unlink($path);
          @rmdir($directory);
@@ -5748,6 +6147,8 @@ class TCP_Server_CLI implements Servers
       }
       if ($PID > 0) {
          fclose($Relay);
+         $this->relayPID = $PID;
+         $this->relayPath = $path;
          putenv(self::RELOAD_HANDOFF_PATH . '=' . $path);
          putenv(self::RELOAD_HANDOFF_TOKEN . '=' . $token);
          putenv(self::RELOAD_HANDOFF_PID . '=' . $PID);
@@ -5887,6 +6288,7 @@ class TCP_Server_CLI implements Servers
             $envelope['contract'] = $contract;
             // ! Beside the contract, where an image up to 1.5.7 ignores them
             $envelope['demoted'] = $this->demoted;
+            $envelope['mask'] = self::$mask;
             $primary = $this->recall();
             $encoded = json_encode($primary);
             // ? Only what arrives as it left: an option holding an object does not
@@ -6000,7 +6402,7 @@ class TCP_Server_CLI implements Servers
          return null;
       }
       if (
-         is_string($path) === false || $path === ''
+         is_string($path) === false || $path === '' || strlen($path) > self::RELOAD_HANDOFF_MAX_PATH
          || is_string($token) === false || preg_match('/^[a-f0-9]{64}$/D', $token) !== 1
          || is_string($relayPID) === false
          || preg_match('/^[1-9][0-9]*$/D', $relayPID) !== 1
@@ -6181,6 +6583,24 @@ class TCP_Server_CLI implements Servers
             // ? An image up to 1.5.7 does not tell: a `user` on a process that is not root
             $demoted = is_array($decoded) ? ($decoded['demoted'] ?? isset($contract['user'])) : false;
             $this->demoted = $demoted === true && posix_getuid() !== 0;
+            // ? Launcher's original signal mask handed over from reload()
+            if (is_array($decoded) && isSet($decoded['mask']) && is_array($decoded['mask'])) {
+               $rtMin = defined('SIGRTMIN') ? (int) constant('SIGRTMIN') : 0;
+               $rtMax = defined('SIGRTMAX') ? (int) constant('SIGRTMAX') : 0;
+               $Restored = [];
+               foreach ($decoded['mask'] as $signal) {
+                  if (
+                     is_int($signal)
+                     && (
+                        ($signal >= 1 && $signal <= 31 && $signal !== SIGKILL && $signal !== SIGSTOP)
+                        || ($rtMin > 0 && $rtMax >= $rtMin && $signal >= $rtMin && $signal <= $rtMax)
+                     )
+                  ) {
+                     $Restored[$signal] = $signal;
+                  }
+               }
+               self::$mask = array_values($Restored);
+            }
             $served = is_array($decoded) ? ($decoded['primary'] ?? null) : null;
             if (
                is_array($served)
@@ -6516,6 +6936,67 @@ class TCP_Server_CLI implements Servers
    }
 
    /**
+    * Block every catchable process signal across a reload transaction.
+    *
+    * @return array<int> Previous process signal mask.
+    */
+   private static function mask (): array
+   {
+      $Signals = array_values(array_diff(range(1, 31), [SIGKILL, SIGSTOP]));
+      if (defined('SIGRTMIN') && defined('SIGRTMAX')) {
+         /** @var int $RTMin */
+         $RTMin = constant('SIGRTMIN');
+         /** @var int $RTMax */
+         $RTMax = constant('SIGRTMAX');
+         $Signals = array_merge($Signals, range($RTMin, $RTMax));
+      }
+      $PreviousSignals = [];
+      pcntl_sigprocmask(SIG_BLOCK, $Signals, $PreviousSignals);
+
+      return $PreviousSignals;
+   }
+
+   /**
+    * Restore a signal mask captured by `mask()`.
+    *
+    * @param array<int> $Signals Previous process signal mask.
+    */
+   private static function unmask (array $Signals): void
+   {
+      pcntl_sigprocmask(SIG_SETMASK, $Signals);
+   }
+
+   /**
+    * Tear down an established reload relay when a pending stop cancels the
+    * reload before `pcntl_exec()`.
+    */
+   private function cancel (): void
+   {
+      foreach ([
+         self::RELOAD_HANDOFF_PATH,
+         self::RELOAD_HANDOFF_TOKEN,
+         self::RELOAD_HANDOFF_PID
+      ] as $name) {
+         putenv($name);
+      }
+
+      if ($this->relayPID >= 2) {
+         @posix_kill($this->relayPID, SIGKILL);
+         $hasErrno = function_exists('pcntl_get_last_error') && defined('PCNTL_EINTR');
+         do {
+            $reaped = pcntl_waitpid($this->relayPID, $status);
+         } while ($reaped === -1 && $hasErrno && pcntl_get_last_error() === PCNTL_EINTR);
+         $this->relayPID = 0;
+      }
+
+      if ($this->relayPath !== '') {
+         @unlink($this->relayPath);
+         @rmdir(dirname($this->relayPath));
+         $this->relayPath = '';
+      }
+   }
+
+   /**
     * Graceful hot-reload (master-only): drain every worker, then re-exec this
     * master into a fresh PHP image so the whole application — closures AND
     * autoloaded classes — is reloaded from disk. The master PID is preserved.
@@ -6530,6 +7011,14 @@ class TCP_Server_CLI implements Servers
     * cannot do for already-defined classes/closures. The fresh image is given
     * the options PHP was started with (`-d`, `-c`, `-n`) and reads `php.ini`
     * again.
+    *
+    * A stop is not lost around the reload: one queued with SIGUSR2 or arriving
+    * during the worker drain ends this master via `stop()` instead of
+    * re-executing; one arriving after that look stays blocked across `execve`
+    * (including on PID 1) until the fresh image installs its handlers, where
+    * `start()` honours it before forking workers. A second SIGUSR2 in that
+    * window stays pending too and triggers another reload once the fresh image
+    * is ready. Call it from plain loop context only (`revive()`).
     */
    protected function reload (): void
    {
@@ -6546,12 +7035,26 @@ class TCP_Server_CLI implements Servers
          return;
       }
 
+      // ! Hold every signal until the exec: from here a stop stays pending in
+      //   the kernel, where it is looked for below. One pcntl caught earlier
+      //   waits in its queue, which the exec discards: dispatched now.
+      $Signals = self::mask();
+      pcntl_signal_dispatch();
+      if ($this->stopPending > 0 || $this->Process->stopping) {
+         self::unmask($Signals);
+         $this->halt();
+
+         return;
+      }
+
       $this->Logger->log(notice: '@\;Reloading (graceful re-exec)...@.;');
 
       // ! Establish the authenticated descriptor relay BEFORE draining a
       //   single worker. Failure leaves the current service fully intact.
       if ($this->relay() === false) {
          $this->Logger->log(error: '@\;Reload aborted: could not establish the listener handoff relay.@\;');
+         self::unmask($Signals);
+
          return;
       }
 
@@ -6574,9 +7077,108 @@ class TCP_Server_CLI implements Servers
          CLI->Terminal->Output->write("\e[?1049l");
       }
 
-      // @ Drain every worker gracefully (SIGQUIT → worker drain()), then reap.
-      //   Stragglers past the budget are force-killed by terminate()'s SIGKILL.
-      $this->Process->Children->terminate(timeout: self::$drainTimeout + 5, signal: SIGQUIT);
+      // @ Drain every worker gracefully via SIGUSR2 (never SIGQUIT, which
+      //   core-dumps exiting workers during `zend_signal_deactivate()`), while
+      //   polling pending stop signals so SIGINT ends the reload immediately
+      //   and SIGTERM bounds remaining drain to `$stopTimeout`.
+      $Stops = array_values(array_diff(self::RELOAD_STOPS, self::$mask));
+      /** @var array<int,int> $PIDs PID => PID */
+      $PIDs = [];
+      foreach ($this->Process->Children->PIDs as $PID) {
+         $PIDs[$PID] = $PID;
+      }
+      foreach ($this->Process->Children->retirees as $PID => $_) {
+         $PIDs[$PID] = $PID;
+      }
+      foreach ($PIDs as $PID) {
+         $result = pcntl_waitpid($PID, $status, WNOHANG);
+         if ($result > 0 || ($result === -1 && posix_kill($PID, 0) === false)) {
+            unset($PIDs[$PID]);
+            $this->Process->Children->remove($PID);
+         }
+      }
+      foreach ($PIDs as $PID) {
+         @posix_kill($PID, SIGUSR2);
+      }
+
+      $deadline = (int) hrtime(true) + (self::$drainTimeout + 5) * 1_000_000_000;
+      $hasWait = function_exists('pcntl_sigtimedwait');
+      $Wait = array_values(array_unique([...$Stops, SIGCHLD]));
+      $stopped = false;
+      while ($PIDs !== []) {
+         foreach ($PIDs as $PID) {
+            $result = pcntl_waitpid($PID, $status, WNOHANG);
+            if ($result > 0 || ($result === -1 && posix_kill($PID, 0) === false)) {
+               unset($PIDs[$PID]);
+               $this->Process->Children->remove($PID);
+            }
+         }
+         if ($PIDs === []) {
+            break;
+         }
+
+         $remaining = $deadline - (int) hrtime(true);
+         if ($remaining <= 0) {
+            break;
+         }
+
+         $slice = min(50_000_000, $remaining);
+         if ($hasWait) {
+            $Info = [];
+            $caught = @pcntl_sigtimedwait($Wait, $Info, 0, $slice);
+            if ($caught === SIGTERM && $stopped === false && $this->Mode !== Modes::Test && self::$stopTimeout > 0) {
+               $stopped = true;
+               $this->cancel();
+               foreach ($this->Listeners as $Listener) {
+                  fclose($Listener);
+               }
+               $this->Listeners = [];
+               $this->pool = [];
+               foreach ($PIDs as $PID) {
+                  @posix_kill($PID, SIGTERM);
+               }
+               $deadline = min($deadline, (int) hrtime(true) + self::$stopTimeout * 1_000_000_000);
+               $this->Logger->log(warning: 'Reload interrupted by SIGTERM; draining remaining worker(s) within stop timeout...@\;');
+            }
+            else if (is_int($caught) && $caught > 0 && in_array($caught, $Stops, true)) {
+               $stopped = true;
+               $this->cancel();
+               break;
+            }
+         }
+         else {
+            usleep(max(1, intdiv($slice, 1_000)));
+         }
+      }
+
+      if ($stopped) {
+         if ($PIDs !== []) {
+            $this->Process->Children->terminate(timeout: 2, signal: SIGINT);
+         }
+         $this->stop();
+         self::unmask($Signals);
+
+         return;
+      }
+
+      if ($PIDs !== []) {
+         $this->Process->Children->terminate(timeout: 2, signal: SIGINT);
+      }
+
+      // ? A stop that arrived right as the last worker left is still pending:
+      //   cancel the relay and stop cleanly while this master still holds the
+      //   instance lock and listeners.
+      $Info = [];
+      $pending = $Stops !== [] && $hasWait
+         ? @pcntl_sigtimedwait($Stops, $Info, 0, 1)
+         : false;
+      if (is_int($pending) && $pending > 0) {
+         $this->cancel();
+         $this->stop();
+         self::unmask($Signals);
+
+         return;
+      }
 
       // The relay is now the sole bridge across exec. Close the old master's
       // copies so no inaccessible descriptor leaks into the fresh PHP image.
@@ -6624,10 +7226,22 @@ class TCP_Server_CLI implements Servers
       if (self::$directory !== '') {
          @chdir(self::$directory);
       }
-      // ! reload() runs inside the SIGUSR2 dispatch, whose full block mask
-      //   SURVIVES execve — without a reset the fresh master would be born
-      //   deaf to every lifecycle signal (SIGTERM/SIGCHLD/SIGUSR2).
-      pcntl_sigprocmask(SIG_SETMASK, []);
+      // @ A SIGUSR2 that arrived before execve is already satisfied by the
+      //   fresh image about to load from disk; one arriving after stays
+      //   pending in the kernel until the fresh master installs its handlers.
+      if (function_exists('pcntl_sigtimedwait')) {
+         $Info = [];
+         @pcntl_sigtimedwait([SIGUSR2], $Info, 0, 1);
+      }
+      // ! Keep SIGUSR2 and the stop signals blocked across execve, on top of
+      //   the launcher's own mask: until the fresh master installs its handlers
+      //   in start(), SIGUSR2 would otherwise kill the process by SIG_DFL and a
+      //   stop sent to a PID 1 master would be discarded by the kernel. Only
+      //   these signals stay held so anything booted before start() does not
+      //   inherit an all-blocked mask; the launcher's mask travels in the relay
+      //   envelope and is restored once handlers are installed.
+      $hold = array_values(array_unique([...self::$mask, ...self::RELOAD_HOLD]));
+      pcntl_sigprocmask(SIG_SETMASK, $hold);
       // ! The exec is a handoff — the fresh image re-runs boot() and
       //   re-announces `Project.Boot`; no Shutdown belongs here (and the
       //   failure exit below must not announce one either)

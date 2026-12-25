@@ -974,10 +974,11 @@ class ProjectCommand extends Command
             return false;
          }
 
-         // @ Wait for graceful shutdown
+         // @ Wait for graceful shutdown (covers default 5 s `$stopTimeout` + 2 s
+         //   worker escalation + 1 s headroom, staying below 10 s)
          $elapsed = 0.0;
          while (
-            $elapsed < 5.0
+            $elapsed < 8.0
             && $this->authenticate($projectName, $instance, $masterPID)
          ) {
             usleep(100000); // 100ms

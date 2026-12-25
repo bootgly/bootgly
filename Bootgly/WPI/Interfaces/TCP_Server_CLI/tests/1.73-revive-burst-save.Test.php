@@ -217,11 +217,15 @@ PHP;
       try {
          $up = $Until(static fn (): bool => str_contains($Read(), 'Running in Foreground mode') && $Renewed([]));
          $Initial = $up ? $Listed() : [];
+         // ! start() routes its initial state save through publish() (`TCP-117`),
+         //   so snapshot the baseline save count once the initial state is live.
+         $baseline = $up ? count($Saves()) : 0;
 
          // @ Four deaths in one turn
+         $Burst['initial start publish recorded'] = $baseline === 1;
          $Burst['four workers up, killed while the master is stopped'] = $up && $Kill($Initial);
          $Burst['the four slots are reforked'] = $up && $Until(static fn (): bool => $Renewed($Initial));
-         $First = $Saves();
+         $First = array_slice($Saves(), $baseline);
          $Second = $Listed();
          $Burst['one save, and it names the four replacements'] = $First === [$Second];
 
@@ -233,8 +237,8 @@ PHP;
             $Refused['the second refork is refused'] = $Until(
                static fn (): bool => str_contains($Read(), 'could not be reforked')
             );
-            $Until(static fn (): bool => count($Saves()) > count($First));
-            $Partial = $Saves()[count($First)] ?? [];
+            $Until(static fn (): bool => count($Saves()) > $baseline + count($First));
+            $Partial = $Saves()[$baseline + count($First)] ?? [];
             $Refused['the first one is saved in that turn'] = count($Partial) === 3
                && array_intersect($Partial, $Victims) === []
                && array_diff(array_slice($Second, 2), $Partial) === [];
@@ -284,6 +288,7 @@ PHP;
          fallback: "Failed — {$evidence}"
       )
          ->expect($Burst, Op::Identical, [
+            'initial start publish recorded' => true,
             'four workers up, killed while the master is stopped' => true,
             'the four slots are reforked' => true,
             'one save, and it names the four replacements' => true,

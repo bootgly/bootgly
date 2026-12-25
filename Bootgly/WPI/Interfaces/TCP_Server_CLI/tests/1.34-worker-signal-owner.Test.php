@@ -334,7 +334,9 @@ PHP;
             && ($Mastered[0]['owners'] ?? null) === [Signals::class];
 
          // @ Signals that mean nothing to a worker reach it and change nothing
-         foreach ([SIGUSR2, SIGCHLD, SIGURG] as $signal) {
+         //   (SIGCHLD is master-only; SIGURG is node-only without Auto-TLS;
+         //   SIGUSR2 is omitted here because reload() uses it to drain workers)
+         foreach ([SIGCHLD, SIGURG] as $signal) {
             posix_kill($worker, $signal);
             $Await(static fn (array $Records): bool => $Of($Records, $worker, $signal) !== [], 3.0);
          }
@@ -344,8 +346,8 @@ PHP;
                static fn (array $Record): array => [$Record['level'], $Record['relay']],
                $Of($Records, $worker, $signal)
             ),
-            [SIGUSR2, SIGCHLD, SIGURG]
-         ) === [[['child', true]], [['child', true]], [['child', true]]];
+            [SIGCHLD, SIGURG]
+         ) === [[['child', true]], [['child', true]]];
          usleep(200_000);
          $Observed['the worker lives on, never reforked'] = posix_kill($worker, 0) && $Boots($Notes()) === [$worker];
 

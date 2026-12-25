@@ -22,9 +22,9 @@ use const LOCK_UN;
 use const PHP_BINARY;
 use const PHP_SAPI;
 use const SIG_BLOCK;
-use const SIG_DFL;
 use const SIG_IGN;
 use const SIG_SETMASK;
+use const SIG_UNBLOCK;
 use const SIGALRM;
 use const SIGCHLD;
 use const SIGCONT;
@@ -57,6 +57,7 @@ use function array_diff;
 use function array_merge;
 use function array_search;
 use function array_slice;
+use function array_unique;
 use function array_values;
 use function chdir;
 use function constant;
@@ -74,11 +75,13 @@ use function get_included_files;
 use function getcwd;
 use function getenv;
 use function hrtime;
+use function implode;
 use function in_array;
 use function intdiv;
 use function is_file;
 use function is_int;
 use function is_resource;
+use function is_string;
 use function max;
 use function method_exists;
 use function microtime;
@@ -103,6 +106,7 @@ use function posix_kill;
 use function posix_setgid;
 use function posix_setsid;
 use function posix_setuid;
+use function preg_match;
 use function putenv;
 use function range;
 use function register_shutdown_function;
@@ -199,9 +203,15 @@ class UDP_Server_CLI implements Servers
    private const int REVIVE_BURST = 3;
    private const int REVIVE_DELAY = 500_000_000;
    private const int REVIVE_CAP = 5_000_000_000;
-   // The marker a reload hands the fresh image: the master PID, which
-   // `pcntl_exec()` keeps — a fresh launch never carries it.
+   // The marker a reload hands the fresh image: `<master PID>:<launcher mask>`,
+   // which `pcntl_exec()` preserves — a fresh launch never carries it.
    private const string RELOAD = 'BOOTGLY_UDP_RELOAD';
+   // Stop signals drained before execve and checked before forking on reload.
+   private const array RELOAD_STOPS = [SIGHUP, SIGINT, SIGQUIT, SIGTERM];
+   // Signals kept blocked across execve until the fresh master installs its
+   // handlers: stops (including on PID 1) and a second SIGUSR2 stay pending in
+   // the kernel instead of hitting SIG_DFL or being discarded by PID 1.
+   private const array RELOAD_HOLD = [SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR2];
 
    // * Config
    // # Mode
@@ -272,6 +282,8 @@ class UDP_Server_CLI implements Servers
    private int $refusals = 0;
    /** Whether the persisted process state lags behind: a supervision save failed (`publish()`), and each turn retries it. */
    private bool $stale = false;
+   /** Whether the initial process state was published at least once: lets a start on a full disk retry until space frees up without resurrecting a tombstone after `clean()`. */
+   private bool $published = false;
    // # Reload — launch command captured at start(), replayed by reload() via
    //   pcntl_exec so the master re-execs into a fresh image (same PID). UDP is
    //   connectionless, so reload has no in-flight connections to drain.
@@ -488,6 +500,36 @@ class UDP_Server_CLI implements Servers
       if (pcntl_sigprocmask(SIG_SETMASK, $Signals) === false) {
          throw new RuntimeException('Could not restore signals after UDP lifecycle transaction.');
       }
+   }
+
+   /**
+    * Parse a comma-separated signal mask handed across `reload()`.
+    *
+    * @return array<int>
+    */
+   private static function parse (string $encoded): array
+   {
+      if ($encoded === '') {
+         return [];
+      }
+
+      $rtMin = defined('SIGRTMIN') ? (int) constant('SIGRTMIN') : 0;
+      $rtMax = defined('SIGRTMAX') ? (int) constant('SIGRTMAX') : 0;
+      $Signals = [];
+      foreach (explode(',', $encoded) as $part) {
+         if (preg_match('/^[1-9][0-9]*$/D', $part) !== 1) {
+            continue;
+         }
+         $signal = (int) $part;
+         if (
+            ($signal >= 1 && $signal <= 31 && $signal !== SIGKILL && $signal !== SIGSTOP)
+            || ($rtMin > 0 && $rtMax >= $rtMin && $signal >= $rtMin && $signal <= $rtMax)
+         ) {
+            $Signals[$signal] = $signal;
+         }
+      }
+
+      return array_values($Signals);
    }
    /**
     * Configure the UDP Server.
@@ -1225,6 +1267,25 @@ class UDP_Server_CLI implements Servers
          [$Included[0] ?? ($argv[0] ?? '')],
          array_slice($argv, 1)
       );
+      // ! A reload hands the fresh image its PID and the launcher's own signal
+      //   mask (`<pid>:<sig>,<sig>,...`): cleared at once, so no worker and no
+      //   later image ever inherits it.
+      $marker = getenv(self::RELOAD);
+      putenv(self::RELOAD);
+      $reloaded = false;
+      if (is_string($marker) && $marker !== '') {
+         $parts = explode(':', $marker, 2);
+         if (
+            preg_match('/^[1-9][0-9]*$/D', $parts[0]) === 1
+            && (int) $parts[0] === posix_getpid()
+         ) {
+            $reloaded = true;
+            if (isSet($parts[1])) {
+               $PreviousSignals = self::parse($parts[1]);
+            }
+         }
+      }
+
       self::$directory = getcwd() ?: '';
       self::$mask = $PreviousSignals;
       Record::$qualifier = (string) ($this->port ?? 0);
@@ -1234,12 +1295,6 @@ class UDP_Server_CLI implements Servers
       //   acquires its kernel-authenticated instance lock.
       $State = $this->Process->State;
       $State->qualify((string) ($this->port ?? 0));
-
-      // ! A reload hands the fresh image its PID; cleared at once, so no
-      //   worker and no later image ever inherits it
-      $marker = getenv(self::RELOAD);
-      putenv(self::RELOAD);
-      $reloaded = $marker !== false && (int) $marker === posix_getpid();
 
       // ? Pre-flight: the port must be free before forking workers. PHP binds
       //   every UDP stream with SO_REUSEADDR, and Linux lets two such sockets
@@ -1339,6 +1394,39 @@ class UDP_Server_CLI implements Servers
          return false;
       }
 
+      // ? A stop signal held across a reload's execve (including when this
+      //   master is PID 1) stays pending in the kernel: honour it now, before
+      //   forking any worker, so no fresh worker ever serves after a stop.
+      if ($reloaded) {
+         $Stops = array_values(array_diff(self::RELOAD_STOPS, $PreviousSignals));
+         if ($Stops !== []) {
+            // ! On `--enable-zend-signals` PHP builds, `Signals->install()` can
+            //   move a blocked pending stop from kernel `SigPnd` into `PCNTL_G`:
+            //   dispatch first, then inspect any still-blocked kernel pending stop.
+            pcntl_signal_dispatch();
+            if ($this->Process->stopping) {
+               return false;
+            }
+            if (function_exists('pcntl_sigtimedwait')) {
+               $Info = [];
+               $pending = @pcntl_sigtimedwait($Stops, $Info, 0, 1);
+               if (is_int($pending) && $pending > 0) {
+                  $this->stop();
+
+                  return false;
+               }
+            }
+            else {
+               pcntl_sigprocmask(SIG_UNBLOCK, $Stops);
+               pcntl_signal_dispatch();
+               if ($this->Process->stopping) { // @phpstan-ignore if.alwaysFalse (signal handler sets $stopping via pcntl_signal_dispatch())
+                  return false;
+               }
+               self::mask();
+            }
+         }
+      }
+
       // ? Every worker binds its own socket from this descriptor table, right
       //   after the fork: prove the event backend retains one bound here
       //   (FD_SETSIZE), or refuse loudly now instead of reforking workers
@@ -1417,8 +1505,10 @@ class UDP_Server_CLI implements Servers
       // @ Set master process title
       $this->Process->title = 'Bootgly_UDP_Server_CLI: master process';
 
-      // @ Save full process state (master + workers + host + port + status)
-      $this->Process->State->save($this->describe());
+      // @ Save full process state (master + workers + host + port + status).
+      //   Through publish() so a full storage disk never kills a reload or
+      //   prevents a start; the master loop retries until the save lands.
+      $this->publish();
 
       // @ Report daemon success only after the final master owns the lock,
       //   workers exist, and their topology has been published.
@@ -1431,6 +1521,12 @@ class UDP_Server_CLI implements Servers
       $Claimed = false;
       self::unmask($PreviousSignals);
       $Masked = false;
+      // @ Dispatch any signal held across a reload (a second SIGUSR2, a stop
+      //   arriving during fork) before entering a mode loop
+      pcntl_signal_dispatch();
+      if ($this->Process->stopping) {
+         return false;
+      }
 
       // ... Continue to master process:
       switch ($this->Mode) {
@@ -2040,6 +2136,7 @@ class UDP_Server_CLI implements Servers
       }
 
       // ? Saved again after a turn that could not
+      $this->published = true;
       if ($this->stale) {
          $this->stale = false;
          $this->Logger->log(notice: 'The process state is saved again.@.;');
@@ -2264,7 +2361,11 @@ class UDP_Server_CLI implements Servers
          //   stale state save (`check()` keeps a stop race from resurrecting a
          //   tombstone), then refork the workers found dead
          $this->reap();
-         if ($this->stale && $this->Process->State->check()) {
+         if (
+            $this->stale
+            && $this->Process->stopping === false
+            && ($this->Process->State->check() || ($this->published === false && $this->Process->State->held))
+         ) {
             $this->publish();
          }
          $PIDs = $this->Process->Children->PIDs;
@@ -2296,7 +2397,11 @@ class UDP_Server_CLI implements Servers
          //   stale state save (`check()` keeps a stop race from resurrecting a
          //   tombstone), then refork the workers found dead
          $this->reap();
-         if ($this->stale && $this->Process->State->check()) {
+         if (
+            $this->stale
+            && $this->Process->stopping === false
+            && ($this->Process->State->check() || ($this->published === false && $this->Process->State->held))
+         ) {
             $this->publish();
          }
          $PIDs = $this->Process->Children->PIDs;
@@ -2336,7 +2441,11 @@ class UDP_Server_CLI implements Servers
          //   stale state save (`check()` keeps a stop race from resurrecting a
          //   tombstone), then refork the workers found dead
          $this->reap();
-         if ($this->stale && $this->Process->State->check()) {
+         if (
+            $this->stale
+            && $this->Process->stopping === false
+            && ($this->Process->State->check() || ($this->published === false && $this->Process->State->held))
+         ) {
             $this->publish();
          }
          $PIDs = $this->Process->Children->PIDs;
@@ -2404,7 +2513,11 @@ class UDP_Server_CLI implements Servers
          //   stale state save (`check()` keeps a stop race from resurrecting a
          //   tombstone), then refork the workers found dead
          $this->reap();
-         if ($this->stale && $this->Process->State->check()) {
+         if (
+            $this->stale
+            && $this->Process->stopping === false
+            && ($this->Process->State->check() || ($this->published === false && $this->Process->State->held))
+         ) {
             $this->publish();
          }
          $this->revive();
@@ -2662,11 +2775,13 @@ class UDP_Server_CLI implements Servers
     * `-c`, `-n`) and reads `php.ini` again.
     *
     * A stop is not lost to the exec: one that arrives before the workers are
-    * gone ends this master as a stop does; a later one ends the PID by its
-    * default action (which the kernel does not apply to PID 1 of a container:
-    * there it must be sent again). Call it from plain loop context only
-    * (`revive()`): inside a signal dispatch the stops queued behind it are out
-    * of reach.
+    * gone ends this master as a stop does; one arriving after stays blocked
+    * across `execve` via `RELOAD_HOLD` (including on PID 1 of a container)
+    * until the fresh image installs its handlers, where `start()` honours it
+    * before forking workers. A second SIGUSR2 in that window stays pending too
+    * and triggers another reload once the fresh image is ready. Call it from
+    * plain loop context only (`revive()`): inside a signal dispatch the stops
+    * queued behind it are out of reach.
     */
    protected function reload (): void
    {
@@ -2722,9 +2837,9 @@ class UDP_Server_CLI implements Servers
       }
       // ? A stop that arrived while every signal was held is still pending:
       //   honour it instead of re-executing.
-      $Stops = [SIGHUP, SIGINT, SIGQUIT, SIGTERM];
+      $Stops = array_values(array_diff(self::RELOAD_STOPS, self::$mask));
       $Info = [];
-      $pending = function_exists('pcntl_sigtimedwait')
+      $pending = $Stops !== [] && function_exists('pcntl_sigtimedwait')
          ? @pcntl_sigtimedwait($Stops, $Info, 0, 1)
          : false;
       if (is_int($pending) && $pending > 0) {
@@ -2733,20 +2848,26 @@ class UDP_Server_CLI implements Servers
 
          return;
       }
-      // ! One that arrives after that look (or before it on Darwin, which has
-      //   no sigtimedwait) would be caught once unblocked, and discarded by
-      //   the exec: by its default action it ends this PID instead.
-      foreach ($Stops as $signal) {
-         pcntl_signal($signal, SIG_DFL);
+      // @ A SIGUSR2 that arrived before execve is already satisfied by the
+      //   fresh image about to load from disk; one arriving after stays
+      //   pending in the kernel until the fresh master installs its handlers.
+      if (function_exists('pcntl_sigtimedwait')) {
+         $Info = [];
+         @pcntl_sigtimedwait([SIGUSR2], $Info, 0, 1);
       }
-      // ! The block mask SURVIVES execve — without a reset the fresh master
-      //   (and every worker it forks) would be born deaf to its lifecycle
-      //   signals. Restored to the launcher's mask, raw: nothing may throw
-      //   here.
-      pcntl_sigprocmask(SIG_SETMASK, self::$mask);
-      // @ The fresh image knows it is this reload by the PID exec keeps
+      // ! Keep SIGUSR2 and the stop signals blocked across execve, on top of
+      //   the launcher's own mask: until the fresh image installs its handlers
+      //   in start(), SIGUSR2 would otherwise end the process by SIG_DFL and a
+      //   stop sent to a PID 1 master would be discarded by the kernel. Only
+      //   these signals stay held so anything booted before start() does not
+      //   inherit an all-blocked mask; the launcher's mask travels in RELOAD
+      //   and is restored once handlers are installed.
+      $hold = array_values(array_unique([...self::$mask, ...self::RELOAD_HOLD]));
+      pcntl_sigprocmask(SIG_SETMASK, $hold);
+      // @ The fresh image knows it is this reload by the PID exec keeps, plus
+      //   the launcher's own signal mask
       $environment = getenv();
-      $environment[self::RELOAD] = (string) posix_getpid();
+      $environment[self::RELOAD] = posix_getpid() . ':' . implode(',', self::$mask);
       // ! With the options of the launch in front: only `php.ini` is read again
       pcntl_exec(self::$binary, [...self::$options, ...self::$argv], $environment);
 

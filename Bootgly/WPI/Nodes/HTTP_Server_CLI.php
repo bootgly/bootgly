@@ -411,6 +411,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    private static null|Closure $HasTransfer = null;
    /** @var null|Closure(Connection, int): bool */
    private static null|Closure $Awaits = null;
+   /** @var null|Closure(Connection): void */
+   private static null|Closure $Settle = null;
    /**
     * @var array<int,int> A reload's drain: the `writes` of each connection its
     *      last pass left open, by connection id.
@@ -2210,7 +2212,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
          // # HTTP/2 — no new stream here; closed once its streams are done
          $Decoder = $Connection->Decoder;
+         $retired = false;
          if ($Decoder instanceof Decoder_HTTP2) {
+            $retired = $Decoder->retired;
             // ! A GOAWAY the socket refuses closes the connection
             $Decoder->retire();
 
@@ -2219,6 +2223,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                || $Connection->status !== Connections::STATUS_ESTABLISHED // @phpstan-ignore notIdentical.alwaysFalse (retire() may close it)
             ) {
                continue;
+            }
+            // ? Already told the peer via GOAWAY on a prior pass and no stream
+            //   remains open: a new stream would be refused, so PING answers or
+            //   queued control frames are not work worth another pass (`TCP-114`)
+            if ($retired) {
+               $awaited = false;
             }
          }
          // ? A request body arriving, a stream (SSE), a download
@@ -2243,6 +2253,18 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          }
 
          if (is_resource($Connection->Socket) === false) {
+            continue;
+         }
+
+         if ($retired) {
+            $Settle = self::$Settle ??= Closure::bind(
+               static function (Connection $Target): void {
+                  Connection::settle($Target);
+               },
+               null,
+               Connection::class
+            );
+            ($Settle)($Connection);
             continue;
          }
 
@@ -2433,6 +2455,11 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
       parent::reload();
 
+      // ? A pending stop cancelled the reload: never re-charter Auto-TLS
+      if ($this->Process->stopping) {
+         return;
+      }
+
       // parent::reload() returns only when feasibility/handoff failed before
       // worker drain. Restore HTTP-01 availability on the still-running image.
       if ($this->AutoTLS !== null) {
@@ -2448,9 +2475,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                $this->helperStarted = '';
             }
          }
-         // reload() runs inside SIGUSR2 dispatch. Never fork a helper here:
-         // a child would inherit PHP's active signal-dispatch state. The next
-         // ordinary master tick runs immediately after dispatch and retries.
+         // The next master tick re-evaluates Auto-TLS helper availability.
          $this->watched = 0;
       }
    }

@@ -446,9 +446,9 @@ PHP;
             ->assert();
       }
 
-      // # 3. Token pin: only start() and publish() call State::save(); all 4
-      //   master loops contain the exact check()-guarded stale retry sequence,
-      //   and revive/pause/resume route through publish().
+      // # 3. Token pin: only publish() calls State::save(); start(),
+      //   revive/pause/resume and all 4 master loops route through publish(),
+      //   and all 4 loops contain the exact guarded stale retry sequence.
       $Tokens = token_get_all((string) file_get_contents(BOOTGLY_ROOT_DIR . 'Bootgly/WPI/Interfaces/UDP_Server_CLI.php'));
       $count = count($Tokens);
       $Ignored = [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT];
@@ -527,11 +527,13 @@ PHP;
          return false;
       };
       $RetryGuard = [
-         'if', '(', '$this', '->', 'stale', '&&', '$this', '->', 'Process', '->', 'State', '->', 'check', '(', ')', ')',
+         'if', '(', '$this', '->', 'stale', '&&', '$this', '->', 'Process', '->', 'stopping', '===', 'false', '&&', '(',
+         '$this', '->', 'Process', '->', 'State', '->', 'check', '(', ')', '||', '(', '$this', '->', 'published', '===',
+         'false', '&&', '$this', '->', 'Process', '->', 'State', '->', 'held', ')', ')', ')',
          '{', '$this', '->', 'publish', '(', ')', ';', '}',
       ];
 
-      yield new Assertion(description: 'only start() and publish() call save(); all 4 master loops and revive/pause/resume use publish() with exact check() retry guards')
+      yield new Assertion(description: 'only publish() calls save(); start(), all 4 master loops and revive/pause/resume use publish() with exact guarded retry sequences')
          ->expect(
             [
                'save callers' => $Callers(['save']),
@@ -543,8 +545,8 @@ PHP;
             ],
             Op::Identical,
             [
-               'save callers' => ['start', 'publish'],
-               'publish callers' => ['revive', 'daemonize', 'serve', 'interacting', 'monitoring', 'resume', 'pause'],
+               'save callers' => ['publish'],
+               'publish callers' => ['start', 'revive', 'daemonize', 'serve', 'interacting', 'monitoring', 'resume', 'pause'],
                'loops guard retry with check()' => ['daemonize', 'serve', 'interacting', 'monitoring'],
             ],
          )
