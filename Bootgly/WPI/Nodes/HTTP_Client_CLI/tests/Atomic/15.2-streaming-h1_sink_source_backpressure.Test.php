@@ -94,8 +94,8 @@ return new Test(
       // ! Ephemeral self-signed cert for TLS backpressure legs
       $pemPath = (string) tempnam(sys_get_temp_dir(), 'hcli152');
       $pkey = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
-      $csr = openssl_csr_new(['commonName' => '127.0.0.1'], $pkey);
-      $x509 = openssl_csr_sign($csr, null, $pkey, 1);
+      $csr = openssl_csr_new(['commonName' => '127.0.0.1'], $pkey, ['digest_alg' => 'sha256']);
+      $x509 = openssl_csr_sign($csr, null, $pkey, 1, ['digest_alg' => 'sha256']);
       openssl_x509_export($x509, $certOut);
       openssl_pkey_export($pkey, $keyOut);
       file_put_contents($pemPath, $certOut . $keyOut);
