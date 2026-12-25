@@ -55,5 +55,7 @@ return new Suite(
       '1.26-resource_wait_outside_defer',
       // # 1.6.0: worker reload/stop drains evicted finally awaits without FiberError
       '1.27-eviction_drain_and_stop',
+      // # 1.6.0: HTTP resource streaming $Sink/$Source on deferred Fiber, trailers & cancel()
+      '1.28-http_resource_streaming',
    ]
 );

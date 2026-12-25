@@ -4,6 +4,7 @@ use Bootgly\WPI\Nodes\HTTP_Client_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Tests\Suite\Test;
 
+$originPort = null;
 $dialsBefore = null;
 $dialsAfter = null;
 
@@ -34,7 +35,8 @@ return new Test(
    ],
 
    requests: [
-      function (HTTP_Client_CLI $Client) use (&$dialsBefore, &$dialsAfter): Response {
+      function (HTTP_Client_CLI $Client) use (&$originPort, &$dialsBefore, &$dialsAfter): Response {
+         $originPort = $Client->port;
          $dialsBefore = $Client->Connections->connections;
 
          // ! Configured elsewhere, never dialed (HCLI-2)
@@ -55,7 +57,7 @@ return new Test(
       },
    ],
 
-   test: function (Response $Response1, Response $Response2) use (&$dialsBefore, &$dialsAfter) {
+   test: function (Response $Response1, Response $Response2) use (&$originPort, &$dialsBefore, &$dialsAfter) {
       yield assert(
          assertion: $Response1->code === 200 && $Response1->Body->raw === 'ARRIVED',
          description: "Relative redirect followed: {$Response1->code} "
@@ -63,7 +65,7 @@ return new Test(
       );
 
       yield assert(
-         assertion: $Response1->Header->get('X-Seen-Host') === '127.0.0.1:9999',
+         assertion: $Response1->Header->get('X-Seen-Host') === "127.0.0.1:{$originPort}",
          description: 'Redirect leg resolved against its own origin: '
             . var_export($Response1->Header->get('X-Seen-Host'), true)
       );

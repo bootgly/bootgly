@@ -15,13 +15,16 @@ return new Test(
    test: new Assertions(Case: function (): Generator {
       $Client = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
       $Client->configure(new HTTP_Client_CLI\Configs(host: '127.0.0.1', port: 8087, enableHTTP2: true));
+      // @ Reset server counter before probing
+      $Client->request(method: 'GET', URI: '/large-hits');
+
       $Client->maxResponseBytes = 65536;
       $Client->maxRetries = 1;
       $Client->retryDelay = 1.0;
       $Client->retryJitter = 0;
 
       $started = microtime(true);
-      $Response = $Client->request(method: 'GET', URI: '/large');
+      $Response = $Client->request(method: 'GET', URI: '/large-counted');
       $elapsed = microtime(true) - $started;
 
       yield new Assertion(description: "the stream fails as Response Too Large: {$Response->code} {$Response->status}")
@@ -32,6 +35,14 @@ return new Test(
       yield new Assertion(description: sprintf('no retry backoff was spent (%.2fs < 0.9s)', $elapsed))
          ->expect($elapsed < 0.9)
          ->to->be(true)
+         ->assert();
+
+      // @ Verify explicitly on the server that the capped request was sent once and never retried (HCLI-27)
+      $Client->maxResponseBytes = 16_777_216;
+      $Hits = $Client->request(method: 'GET', URI: '/large-hits');
+      yield new Assertion(description: "server recorded exactly 1 hit for the over-cap request: {$Hits->Body->raw}")
+         ->expect([$Hits->code, $Hits->Body->raw])
+         ->to->be([200, '1'])
          ->assert();
    })
 );

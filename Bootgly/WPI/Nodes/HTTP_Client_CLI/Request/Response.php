@@ -11,12 +11,20 @@
 namespace Bootgly\WPI\Nodes\HTTP_Client_CLI\Request;
 
 
+use SensitiveParameter;
+
+use Bootgly\ABI\Debugging\Data\Vars\Redactable;
+use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
+use Bootgly\WPI\Modules\HTTP;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response\Raw\Body;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response\Raw\Header;
 
 
 class Response
 {
+   use Redactable;
+
+
    // * Config
    // ...
 
@@ -40,6 +48,15 @@ class Response
 
    // * Metadata
    public bool $closeConnection;
+   /**
+    * Response trailer fields (HTTP/1.1 chunked trailer section and HTTP/2 trailing HEADERS),
+    * lowercased keys, matching `$headers` shape (`string` or `array<int,string>`).
+    * Never merged into `$Header` / `$headers`.
+    *
+    * @var array<string,string|array<int,string>>
+    */
+   #[Secret(HTTP::SECRET_HEADERS)]
+   public private(set) array $trailers;
 
 
    public function __construct ()
@@ -57,6 +74,19 @@ class Response
 
       // * Metadata
       $this->closeConnection = false;
+      $this->trailers = [];
+   }
+
+   /**
+    * Attach validated response trailer fields without merging them into `$Header`.
+    *
+    * @param array<string,string|array<int,string>> $trailers
+    *
+    * @return void
+    */
+   public function attach (#[SensitiveParameter] array $trailers): void
+   {
+      $this->trailers = $trailers;
    }
 
    /**
@@ -73,6 +103,7 @@ class Response
       $this->code = 0;
       $this->status = '';
       $this->closeConnection = false;
+      $this->trailers = [];
    }
 
    /**

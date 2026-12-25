@@ -34,6 +34,7 @@ return new Test(
          // ! Hop 2 — a real foreign origin that bounces the request straight
          //   back here, so the client ends this spec on its original target
          //   and the mock above can inspect the replayed headers.
+         $originPort = $Client->port;
          $forked = pcntl_fork();
          if ($forked === 0) {
             $Server = @stream_socket_server('tcp://127.0.0.1:19804', $errno, $errstr);
@@ -54,7 +55,7 @@ return new Test(
 
                @fwrite(
                   $Peer,
-                  "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:9999/final\r\n"
+                  "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{$originPort}/final\r\n"
                   . "Content-Length: 0\r\nConnection: close\r\n\r\n"
                );
                usleep(50000);

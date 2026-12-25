@@ -4,6 +4,7 @@ use Bootgly\WPI\Nodes\HTTP_Client_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Tests\Suite\Test;
 
+$originPort = null;
 $portAfter = null;
 
 return new Test(
@@ -33,7 +34,8 @@ return new Test(
    ],
 
    requests: [
-      function (HTTP_Client_CLI $Client) use (&$portAfter): Response {
+      function (HTTP_Client_CLI $Client) use (&$originPort, &$portAfter): Response {
+         $originPort = $Client->port;
          // ! The foreign origin drops the first connection without answering and
          //   serves the retry. The retry must go back to IT — the Request still
          //   carries `/target`, which means nothing to the caller's origin.
@@ -95,8 +97,8 @@ return new Test(
          $Client->timeout = 30;
 
          // ? Realign if the origin was not restored
-         if ($Client->port !== 9999) {
-            $Client->configure(new HTTP_Client_CLI\Configs(host: '127.0.0.1', port: 9999));
+         if ($Client->port !== $originPort) {
+            $Client->configure(new HTTP_Client_CLI\Configs(host: '127.0.0.1', port: (int) $originPort));
          }
 
          return $Response;
@@ -106,7 +108,7 @@ return new Test(
       },
    ],
 
-   test: function (Response $Response1, Response $Response2) use (&$portAfter) {
+   test: function (Response $Response1, Response $Response2) use (&$originPort, &$portAfter) {
       yield assert(
          assertion: $Response1->code === 200 && $Response1->Body->raw === 'FROMB',
          description: 'Retry of a redirected leg was served by the leg origin: '
@@ -120,7 +122,7 @@ return new Test(
       );
 
       yield assert(
-         assertion: $portAfter === 9999,
+         assertion: $portAfter === $originPort,
          description: 'Client origin restored once the retries finished: '
             . var_export($portAfter, true)
       );

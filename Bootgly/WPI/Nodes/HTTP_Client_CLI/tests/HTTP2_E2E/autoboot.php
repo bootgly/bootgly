@@ -39,9 +39,22 @@ return new Suite(
          port: 8087,
          workers: 1
       ));
+      $largeHits = 0;
       $HTTP_Server_CLI->on(
          Events::RequestReceived,
-         function ($Request, Response $Response): Response {
+         function ($Request, Response $Response) use (&$largeHits): Response {
+            // @ Large-cap hit counter (HCLI-27)
+            if ($Request->URI === '/large-hits') {
+               $hits = (string) $largeHits;
+               $largeHits = 0;
+
+               return $Response->send($hits);
+            }
+            if ($Request->URI === '/large-counted') {
+               $largeHits++;
+
+               return $Response->send(str_repeat('L', 200000));
+            }
             // @ Same-origin redirect target pair
             if ($Request->URI === '/redirect') {
                $Response->code(302);

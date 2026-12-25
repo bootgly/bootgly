@@ -4,6 +4,7 @@ use Bootgly\WPI\Nodes\HTTP_Client_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Tests\Suite\Test;
 
+$originPort = null;
 $portAfter = null;
 $hostAfter = null;
 
@@ -34,7 +35,8 @@ return new Test(
    ],
 
    requests: [
-      function (HTTP_Client_CLI $Client) use (&$portAfter, &$hostAfter): Response {
+      function (HTTP_Client_CLI $Client) use (&$originPort, &$portAfter, &$hostAfter): Response {
+         $originPort = $Client->port;
          // ! Hop 2 — a real foreign origin that ANSWERS instead of bouncing back,
          //   so the chain ends away from home and only an automatic restore can
          //   bring the client back (HCLI-7).
@@ -79,8 +81,8 @@ return new Test(
          $portAfter = $Client->port;
 
          // ? Keep the mock cursor aligned while follow() still hijacks the client
-         if ($Client->port !== 9999) {
-            $Client->configure(new HTTP_Client_CLI\Configs(host: '127.0.0.1', port: 9999));
+         if ($Client->port !== $originPort) {
+            $Client->configure(new HTTP_Client_CLI\Configs(host: '127.0.0.1', port: (int) $originPort));
          }
 
          return $Response;
@@ -90,7 +92,7 @@ return new Test(
       },
    ],
 
-   test: function (Response $Response1, Response $Response2) use (&$portAfter, &$hostAfter) {
+   test: function (Response $Response1, Response $Response2) use (&$originPort, &$portAfter, &$hostAfter) {
       yield assert(
          assertion: $Response1->code === 200 && $Response1->Body->raw === 'FINAL',
          description: "Redirect chain completed on the foreign origin: {$Response1->code} "
@@ -98,13 +100,13 @@ return new Test(
       );
 
       yield assert(
-         assertion: $hostAfter === '127.0.0.1' && $portAfter === 9999,
+         assertion: $hostAfter === '127.0.0.1' && $portAfter === $originPort,
          description: 'Client origin restored after the chain: '
             . var_export($hostAfter, true) . ':' . var_export($portAfter, true)
       );
 
       yield assert(
-         assertion: $Response2->Header->get('X-Seen-Host') === '127.0.0.1:9999',
+         assertion: $Response2->Header->get('X-Seen-Host') === "127.0.0.1:{$originPort}",
          description: 'The next request went home: '
             . var_export($Response2->Header->get('X-Seen-Host'), true)
       );

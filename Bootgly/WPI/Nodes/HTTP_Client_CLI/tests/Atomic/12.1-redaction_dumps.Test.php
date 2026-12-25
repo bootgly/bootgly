@@ -222,7 +222,7 @@ return new Test(
          'HTTP_Client_CLI\Configs' => ['secure'],
          'HTTP_Client_CLI' => ['Encodings', 'secure'],
          'Request' => ['encoded', 'pendingBuffer'],
-         'Request\Raw\Header' => ['fields', 'raw'],
+         'Request\Raw\Header' => ['fields', 'raw', 'snapshot'],
          'Request\Response\Raw\Header' => ['fields', 'raw'],
          'Session' => ['buffer', 'done', 'fragments', 'outbox']
       ];

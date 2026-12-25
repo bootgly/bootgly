@@ -98,5 +98,43 @@ return new Test(
          assertion: $Decoder->drain() === ['body' => 'abcd', 'length' => 100],
          description: 'a truncated sized body drains its bytes and its declared length'
       );
+
+      // # Streaming mode: pull() emits slices incrementally without retaining buffered body, while $received tracks total bytes
+      $StreamSized = new Decoder_Waiting(10, 'ab', streaming: true);
+      $s0 = $StreamSized->pull();
+      $s0Empty = $StreamSized->pull();
+      $sr0 = $StreamSized->received;
+      $sMid = $StreamSized->decode('cde', 3);
+      $s1 = $StreamSized->pull();
+      $sr1 = $StreamSized->received;
+      $sDone = $StreamSized->decode('fghijNEXT', 9);
+      $s2 = $StreamSized->pull();
+      $s2Empty = $StreamSized->pull();
+      $sr2 = $StreamSized->received;
+
+      $StreamClose = new Decoder_Waiting(null, 'xy', streaming: true);
+      $c0 = $StreamClose->pull();
+      $cMid = $StreamClose->decode('zw', 2);
+      $c1 = $StreamClose->pull();
+      $cDrained = $StreamClose->drain();
+
+      yield assert(
+         assertion: $s0 === 'ab'
+            && $s0Empty === ''
+            && $sr0 === 2
+            && $sMid === null
+            && $s1 === 'cde'
+            && $sr1 === 5
+            && $sDone === ['complete' => true, 'body' => '', 'bodyLength' => 10, 'consumed' => 5, 'leftover' => 'NEXT']
+            && $s2 === 'fghij'
+            && $s2Empty === ''
+            && $sr2 === 10
+            && $c0 === 'xy'
+            && $cMid === null
+            && $c1 === 'zw'
+            && $StreamClose->received === 4
+            && $cDrained === ['body' => '', 'length' => null],
+         description: 'streaming mode emits slices via pull(), tracks $received accurately and keeps buffered body empty'
+      );
    }
 );

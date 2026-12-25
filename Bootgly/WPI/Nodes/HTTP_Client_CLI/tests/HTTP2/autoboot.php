@@ -22,6 +22,10 @@ return new Suite(
       '1.6-goaway_rst',
       '1.7-negatives',
       // # Control budget: peer-forced answers are bounded by the quota
-      '1.8-control_budget'
+      '1.8-control_budget',
+      // # 1.6.0: HCLI-26 upload offset/cap, HCLI-27 early CL/head charge, H-HCLI-5 1xx bounds
+      '1.9-upload_pump_and_limits',
+      // # 1.6.0: streaming sink flow control, streaming source writes, response trailers
+      '1.10-streaming_and_trailers'
    ]
 );

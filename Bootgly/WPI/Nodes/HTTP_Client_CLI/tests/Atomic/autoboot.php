@@ -134,5 +134,14 @@ return new Suite(
       '11.6-h2-held_request',
       // # 1.5.9: the same between any two steps of a call, where only a signal handler can come
       '7.10-configure-by_signal',
+      // # 1.6.0 (Phase 3): case-insensitive headers, chunk extensions/trailers, per-call cancel,
+      //   HTTP/1.1 + HTTP/2 streaming, idleTimeout, re-entrancy, HCLI-49 TLS truncation, HCLI-12
+      'Request/Raw/2.8-header-case_insensitive',
+      'Response/Decoders/6.9-decoder_chunked-extensions_trailers',
+      '15.1-streaming-cancel',
+      '15.2-streaming-h1_sink_source_backpressure',
+      '15.3-streaming-h2_flow_pingpong_trailers',
+      '15.4-streaming-errors_idle_reentrancy_replay',
+      '15.5-tls-unclean_eof_and_hcli12',
    ]
 );

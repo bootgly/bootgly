@@ -194,30 +194,50 @@ class HTTP extends Resource implements Scheduling
     * Outside `batch()` the deferred Fiber parks until the response completes.
     * Inside it the returned Response is filled later, by `drain()`.
     *
+    * Passing `$Sink` streams decoded response chunks to `$Sink(string $chunk, Response $Response): mixed`
+    * on the deferred Fiber (`$Response->Body->raw` stays `''`; returning `false` stops the call).
+    * Passing `$Source` streams request body chunks from `$Source(int $budget): null|string`
+    * (`''` = nothing yet, `null` = EOF).
+    * Passing `$idleTimeout` bounds peer silence while paused during `$Sink`/`$Source` execution.
+    *
     * @param string $method HTTP method.
     * @param string $URI Request URI.
     * @param array<string,string> $headers Additional headers.
-    * @param mixed $body Request body.
+    * @param mixed $body Request body (mutually exclusive with `$Source`).
+    * @param null|Closure(string,Response):mixed $Sink Streamed response body consumer.
+    * @param null|Closure $Source Streamed request body producer (`Closure(int=): (null|string)`).
+    * @param null|float $idleTimeout Idle peer timeout in seconds (`null` or `0.0` = disabled).
     *
     * @return Response The upstream response (the client's `Request\Response`).
-    * @throws LogicException When called outside a live deferred context, or while another one owns this resource.
-    * @throws InvalidArgumentException When method or URI cannot form a safe request-line.
+    * @throws LogicException When called outside a live deferred context, re-entered from `$Sink`/`$Source`, or while another context owns this resource.
+    * @throws InvalidArgumentException When method, URI, body/$Source, framing headers or `$idleTimeout` are invalid.
     */
    public function request (
       string $method = 'GET',
       string $URI = '/',
       #[SensitiveParameter] array $headers = [],
-      mixed $body = null
+      mixed $body = null,
+      null|Closure $Sink = null,
+      null|Closure $Source = null,
+      null|float $idleTimeout = null
    ): Response
    {
       $this->own();
 
       try {
-         $Response = $this->Client->request($method, $URI, $headers, $body);
+         $Response = $this->Client->request(
+            $method,
+            $URI,
+            $headers,
+            $body,
+            $Sink,
+            $Source,
+            $idleTimeout
+         );
       }
       catch (Throwable $Throwable) {
          if ($Throwable instanceof Eviction) {
-            $this->Client->abort();
+            $this->Client->dispose();
          }
 
          throw $Throwable;
@@ -230,6 +250,26 @@ class HTTP extends Resource implements Scheduling
       }
 
       return $Response;
+   }
+
+   /**
+    * Cancel one active upstream call without disturbing sibling calls.
+    *
+    * On HTTP/2, sends `RST_STREAM(CANCEL)` keeping the connection and its
+    * connection-level flow-control window whole. On HTTP/1.1, closes only
+    * that call's connection.
+    *
+    * @param Response $Response The Response returned by `request()`.
+    *
+    * @return bool `true` when the call was active and cancelled; `false` if already settled or unknown.
+    * @throws LogicException When called outside a live deferred context, or while another one owns this resource.
+    */
+   public function cancel (Response $Response): bool
+   {
+      $this->own();
+
+      // :
+      return $this->Client->cancel($Response);
    }
 
    /**
@@ -260,7 +300,7 @@ class HTTP extends Resource implements Scheduling
       }
       catch (Throwable $Throwable) {
          if ($Throwable instanceof Eviction) {
-            $this->Client->abort();
+            $this->Client->dispose();
          }
 
          throw $Throwable;
@@ -293,7 +333,7 @@ class HTTP extends Resource implements Scheduling
          catch (Eviction $Eviction) {
             if ($this->Fiber === $Fiber) {
                $this->postponed = false;
-               $this->Client->abort();
+               $this->Client->dispose();
             }
 
             throw $Eviction;
@@ -304,12 +344,12 @@ class HTTP extends Resource implements Scheduling
          }
          else if ($this->postponed && $this->Fiber === $Fiber) {
             $this->postponed = false;
-            $this->Client->abort();
+            $this->Client->dispose();
          }
       }
       else if ($this->postponed && $this->Fiber === $Fiber) {
          $this->postponed = false;
-         $this->Client->abort();
+         $this->Client->dispose();
       }
 
       // ?: Already claimed by this context
@@ -357,13 +397,14 @@ class HTTP extends Resource implements Scheduling
       $this->Fiber = null;
       $this->postponed = false;
 
-      // ! Every generation dials afresh: abort() closes the pooled keep-alive
-      //   connections too, so the next deferral pays one (parked) dial
-      $this->Client->abort();
-
-      // @ The generation has settled and its wait never returns — retire
-      //   the episode notifier it may still be parked on instead of leaving
-      //   two descriptors to the cycle collector
-      $this->Client->unpark();
+      // ! Every generation dials afresh: dispose() tears down pooled keep-alive
+      //   connections even when the deferred Fiber suspended inside `$Sink`/`$Source`,
+      //   and `unpark()` always runs in `finally` to retire the notifier socketpair.
+      try {
+         $this->Client->dispose();
+      }
+      finally {
+         $this->Client->unpark();
+      }
    }
 }

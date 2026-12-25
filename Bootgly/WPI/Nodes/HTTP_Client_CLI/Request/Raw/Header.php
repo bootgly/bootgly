@@ -14,7 +14,9 @@ namespace Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Raw;
 use function implode;
 use function is_array;
 use function is_string;
-use function preg_match;
+use function strcspn;
+use function strlen;
+use function strspn;
 use function strtolower;
 use InvalidArgumentException;
 use SensitiveParameter;
@@ -35,6 +37,23 @@ class Header
    use Redactable;
 
 
+   /**
+    * `tchar` (RFC 9110 §5.6.2) — valid octets for an HTTP field-name token.
+    */
+   private const string TCHAR =
+      "!#$%&'*+-.^_`|~"
+      . '0123456789'
+      . 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+      . 'abcdefghijklmnopqrstuvwxyz';
+   /**
+    * Octets forbidden in an HTTP field-value (C0 controls excluding HTAB, plus DEL).
+    */
+   private const string CTL =
+      "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0A\x0B\x0C\x0D\x0E\x0F"
+      . "\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F"
+      . "\x7F";
+
+
    // * Config
    // ...
 
@@ -47,6 +66,18 @@ class Header
 
    // * Metadata
    protected bool $built;
+   /** @var array<string,string> Canonical lowercase name => stored wire spelling. */
+   private array $keys;
+   /**
+    * Copy-on-Write alias of `$fields` after the latest `Header` operation.
+    * When `$fields` is untouched externally, `$fields !== $snapshot` is a single
+    * O(1) HashTable pointer check (`ht1 == ht2`); any external mutation separates
+    * `$fields` via PHP CoW and triggers a one-pass `reconcile()`.
+    *
+    * @var array<string,string|array<int,string>>
+    */
+   #[Secret(HTTP::SECRET_HEADERS)]
+   private array $snapshot;
 
 
    public function __construct ()
@@ -60,10 +91,12 @@ class Header
 
       // * Metadata
       $this->built = false;
+      $this->keys = [];
+      $this->snapshot = [];
    }
 
    /**
-    * Set a header field (replaces existing value).
+    * Set a header field (replaces any existing value case-insensitively).
     *
     * @param string $name
     * @param string $value
@@ -75,13 +108,28 @@ class Header
    public function set (string $name, #[SensitiveParameter] string $value): void
    {
       $this->validate($name, $value);
+      if ($this->fields !== $this->snapshot) {
+         $this->reconcile();
+      }
+
+      // ! Drop CoW alias before mutating `$fields` so PHP updates `$fields` in-place (refcount=1)
+      $this->snapshot = [];
+
+      $lower = strtolower($name);
+      $existing = $this->keys[$lower] ?? null;
+
+      if ($existing !== null && $existing !== $name) {
+         unset($this->fields[$existing]);
+      }
 
       $this->fields[$name] = $value;
+      $this->keys[$lower] = $name;
+      $this->snapshot = $this->fields;
       $this->built = false;
    }
 
    /**
-    * Get a header field value.
+    * Get a header field value (matched case-insensitively).
     *
     * @param string $name
     *
@@ -89,11 +137,12 @@ class Header
     */
    public function get (string $name): null|string
    {
-      $value = $this->fields[$name] ?? $this->fields[strtolower($name)] ?? null;
-
-      if ($value === null) {
+      $key = $this->locate($name);
+      if ($key === null) {
          return null;
       }
+
+      $value = $this->fields[$key];
 
       if (is_array($value)) {
          return implode(', ', $value);
@@ -103,7 +152,7 @@ class Header
    }
 
    /**
-    * Append a header field value (adds to existing or creates new).
+    * Append a header field value (adds to existing matched case-insensitively or creates new).
     *
     * @param string $name
     * @param string $value
@@ -116,22 +165,27 @@ class Header
    {
       $this->validate($name, $value);
 
-      if (isSet($this->fields[$name])) {
-         if (is_string($this->fields[$name])) {
-            $this->fields[$name] = [$this->fields[$name]];
+      $existing = $this->locate($name);
+      $this->snapshot = [];
+
+      if ($existing !== null) {
+         if (is_string($this->fields[$existing])) {
+            $this->fields[$existing] = [$this->fields[$existing]];
          }
 
-         $this->fields[$name][] = $value;
+         $this->fields[$existing][] = $value;
       }
       else {
          $this->fields[$name] = $value;
+         $this->keys[strtolower($name)] = $name;
       }
 
+      $this->snapshot = $this->fields;
       $this->built = false;
    }
 
    /**
-    * Remove a header field.
+    * Remove a header field (matched case-insensitively).
     *
     * @param string $name
     *
@@ -139,8 +193,68 @@ class Header
     */
    public function remove (string $name): void
    {
-      unset($this->fields[$name]);
+      if ($this->fields !== $this->snapshot) {
+         $this->reconcile();
+      }
+
+      $lower = strtolower($name);
+      $existing = $this->keys[$lower] ?? null;
+
+      if ($existing !== null) {
+         $this->snapshot = [];
+         unset($this->fields[$existing], $this->keys[$lower]);
+         $this->snapshot = $this->fields;
+      }
+
       $this->built = false;
+   }
+
+   /**
+    * Locate the stored wire key matching a field name case-insensitively.
+    *
+    * @param string $name
+    *
+    * @return null|string
+    */
+   private function locate (string $name): null|string
+   {
+      if ($this->fields !== $this->snapshot) {
+         $this->reconcile();
+      }
+
+      if ($this->fields === []) {
+         return null;
+      }
+      if (isSet($this->fields[$name])) {
+         return $name;
+      }
+
+      $lower = strtolower($name);
+
+      return $this->keys[$lower] ?? null;
+   }
+
+   /**
+    * Rebuild `$keys` after any external mutation separated `$fields` from `$snapshot`,
+    * deduplicating any colliding differently-cased keys in `$fields`.
+    *
+    * @return void
+    */
+   private function reconcile (): void
+   {
+      $this->snapshot = [];
+      $keys = [];
+
+      foreach ($this->fields as $key => $_) {
+         $lower = strtolower($key);
+         if (isSet($keys[$lower]) && $keys[$lower] !== $key) {
+            unset($this->fields[$keys[$lower]]);
+         }
+         $keys[$lower] = $key;
+      }
+
+      $this->keys = $keys;
+      $this->snapshot = $this->fields;
    }
 
    /**
@@ -150,6 +264,10 @@ class Header
     */
    public function build (): string
    {
+      if ($this->fields !== $this->snapshot) {
+         $this->reconcile();
+      }
+
       $raw = '';
 
       foreach ($this->fields as $name => $value) {
@@ -182,15 +300,13 @@ class Header
    protected function validate (string $name, #[SensitiveParameter] string $value): void
    {
       // @ RFC 9110: token = 1*tchar
-      // tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
-      //         "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
-      if (preg_match('/^[!#$%&\'*+\-.^_`|~0-9A-Za-z]+$/', $name) !== 1) {
+      if ($name === '' || strspn($name, self::TCHAR) !== strlen($name)) {
          throw new InvalidArgumentException("Invalid header name: {$name}");
       }
 
-      // @ RFC 9110: field-value must not contain CR or LF (CRLF injection)
-      if (preg_match('/[\r\n]/', $value) === 1) {
-         throw new InvalidArgumentException('Invalid header value: contains CR/LF');
+      // @ RFC 9110: field-value must not contain CR, LF, NUL or C0/DEL CTLs (HTAB allowed)
+      if (strcspn($value, self::CTL) !== strlen($value)) {
+         throw new InvalidArgumentException('Invalid header value: contains CR/LF or control character');
       }
    }
 }

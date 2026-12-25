@@ -42,7 +42,7 @@ return new Test(
       $settle($Session);
       $id = $Session->open(
          'POST', 'https', 'example.com', '/x',
-         ['X-Custom' => 'v', 'Connection' => 'keep-alive', 'TE' => 'trailers'],
+         ['X-Custom' => 'v', 'Connection' => 'keep-alive', 'TE' => 'trailers', 'Keep-Alive' => 'timeout=5'],
          'hello'
       );
       $frames = $parse($Session->outbox);
@@ -71,11 +71,12 @@ return new Test(
          ->assert();
 
       // @ The block decodes back through a fresh HPACK context: pseudo-headers
-      //   first, regular fields lowercased, connection-specific ones ABSENT
+      //   first, regular fields lowercased, connection-specific ones ABSENT,
+      //   while `te: trailers` is permitted (RFC 9113 §8.2.2)
       $HPACK = new HPACK;
       $fields = $HPACK->decode($frames[0]['payload'], PHP_INT_MAX);
       yield new Assertion(
-         description: ':method/:scheme/:authority/:path lead; x-custom kept; connection/te stripped',
+         description: ':method/:scheme/:authority/:path lead; x-custom and te: trailers kept; connection/keep-alive stripped',
       )
          ->expect($fields)
          ->to->be([
@@ -83,7 +84,31 @@ return new Test(
             [':scheme', 'https'],
             [':authority', 'example.com'],
             [':path', '/x'],
-            ['x-custom', 'v']
+            ['x-custom', 'v'],
+            ['te', 'trailers']
+         ])
+         ->assert();
+
+      // @ Non-`trailers` TE values are still stripped (RFC 9113 §8.2.2)
+      $Session->outbox = '';
+      $teBadId = $Session->open(
+         'GET', 'https', 'example.com', '/te-bad',
+         ['TE' => 'gzip, trailers']
+      );
+      $teBadFrames = $parse($Session->outbox);
+      $teBadFields = (new HPACK)->decode($teBadFrames[0]['payload'], PHP_INT_MAX);
+      yield new Assertion(
+         description: 'Non-trailers TE value is stripped while valid headers remain',
+      )
+         ->expect([$teBadId, $teBadFields])
+         ->to->be([
+            3,
+            [
+               [':method', 'GET'],
+               [':scheme', 'https'],
+               [':authority', 'example.com'],
+               [':path', '/te-bad'],
+            ]
          ])
          ->assert();
 
@@ -106,7 +131,7 @@ return new Test(
             count($frames),
             $frames[0]['flags'] & (HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM)
          ])
-         ->to->be([3, 1, HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM])
+         ->to->be([5, 1, HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM])
          ->assert();
 
       // @ Header list larger than the peer SETTINGS_MAX_HEADER_LIST_SIZE:
