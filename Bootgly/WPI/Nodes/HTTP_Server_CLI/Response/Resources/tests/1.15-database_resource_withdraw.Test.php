@@ -299,6 +299,35 @@ final class Reactor extends Select
 }
 
 
+/**
+ * A resource the application extended: its `await()` throws once the BEGIN it was
+ * given went well.
+ */
+final class Throwing extends Database
+{
+   public null|Peer $Peer = null;
+
+
+   public function await (Operation $Operation): Operation
+   {
+      if ($Operation->SQL !== 'BEGIN' || $this->Peer === null) {
+         return parent::await($Operation);
+      }
+
+      $deadline = microtime(true) + 2.0;
+
+      // @@
+      while ($Operation->finished === false && microtime(true) < $deadline) {
+         $this->Peer->pump();
+         $this->Database->advance($Operation);
+         usleep(1000);
+      }
+
+      throw new RuntimeException('The BEGIN went well.');
+   }
+}
+
+
 return new Test(
    description: 'Resources: a Database wait that never comes back withdraws its operations, and a transaction left open is adopted, not severed',
    test: function () {
@@ -1397,6 +1426,67 @@ return new Test(
 
          $close($SQL);
 
+         // # (l1) transact(): the work's own unwinding retries until the statement passes
+         //   Refused for ever, that loop would never end: nobody else advances
+         //   the statement in flight. Past a thousand refusals it is looked at,
+         //   and the next one goes on the wire once it is answered. Here the
+         //   bridge throws, as it cannot suspend: that throw is not taken for a
+         //   failed work either, and the new statement is left to the adopter.
+         $Peer = $Peers[] = new Peer('answer');
+         $SQL = $open($Peer);
+         $Resource = new Database($SQL)->schedule($suspend);
+
+         $Captured = null;
+         $refused = 0;
+         $Fiber = new Fiber(static function () use ($Resource, &$Captured, &$refused): void {
+            $Resource->transact(static function (Transaction $Transaction, Database $Database) use (&$Captured, &$refused): void {
+               $Captured = $Transaction;
+
+               try {
+                  $Database->query('SELECT 1');
+               }
+               finally {
+                  // @@ Without end is what this is about: bounded here
+                  while ($refused < 5000) {
+                     try {
+                        $Database->fetch('SELECT 2');
+
+                        break;
+                     }
+                     catch (RuntimeException) {
+                        $refused++;
+                     }
+                  }
+               }
+            });
+         });
+
+         $held = $drive($Fiber, $Fiber->start(), $Peer, static fn (): bool => $Peer->queries === ['BEGIN', 'SELECT 1']);
+         $Statement = $Captured?->Operation;
+         $state = ['held' => $held instanceof Readiness] + $orphan($Fiber, $SQL, $Peer) + [
+            'refused' => $refused,
+            'statement' => [$Statement?->state->name, $Statement?->error, $Statement?->revoked],
+         ];
+
+         yield assert(
+            assertion: $state === [
+               'held' => true,
+               'destroyed' => true,
+               'before' => [1, 1],
+               'kept' => [1, 1, 1],
+               'admitted' => [1, ['BEGIN', 'SELECT 1']],
+               'ran' => 1,
+               'queries' => ['BEGIN', 'SELECT 1', 'SELECT 2', 'ROLLBACK', $reset],
+            ] + $adopted + [
+               'escaped' => 'Cannot suspend in a force-closed fiber',
+               'refused' => 1000,
+               'statement' => ['Finished', null, false],
+            ],
+            description: 'transact(): a work whose finally retries while the Fiber drops ends, and what it sent is left to the adopter, found: ' . json_encode($state)
+         );
+
+         $close($SQL);
+
          // # (l2) transact(): the work's own unwinding rolls the transaction back while the Fiber is destroyed
          //   A `finally` — or a guard's destructor — calls the top-level
          //   rollback() itself while the statement left for the adopter is
@@ -1451,6 +1541,46 @@ return new Test(
          );
 
          $close($SQL);
+
+         // # (l3) transact(): opened by a Fiber already destroyed, and cut right after its BEGIN went well
+         //   Only a BEGIN that failed leaves nothing to adopt: this one opened a
+         //   transaction, whose reservation nobody else would give back.
+         $Silent = $Peers[] = new Peer('silent');
+         $Peer = $Peers[] = new Peer('answer');
+         $Other = $open($Silent);
+         $SQL = $open($Peer);
+         $Resource = new Throwing($SQL)->schedule($suspend);
+
+         $Fiber = new Fiber(static function () use ($Resource, $Other, $Peer): void {
+            try {
+               $Resource->await($Other->query('SELECT 1'));
+            }
+            finally {
+               $Resource->Peer = $Peer;
+               $Resource->transact(static fn (): null => null);
+            }
+         });
+
+         $held = $drive($Fiber, $Fiber->start(), $Silent, $startup($Other));
+         $state = ['held' => $held instanceof Readiness] + $orphan($Fiber, $SQL, $Peer);
+
+         yield assert(
+            assertion: $state === [
+               'held' => true,
+               'destroyed' => true,
+               'before' => [0, 0],
+               'kept' => [1, 1, 1],
+               'admitted' => [1, ['BEGIN']],
+               'ran' => 1,
+               'queries' => ['BEGIN', 'ROLLBACK', $reset],
+            ] + $adopted + [
+               'escaped' => 'The BEGIN went well.',
+            ],
+            description: 'transact(): opened while the Fiber drops, a transaction whose BEGIN went well is adopted whatever threw next, found: ' . json_encode($state)
+         );
+
+         $close($SQL);
+         $close($Other);
 
          // # (m) transact(): the Fiber is destroyed while the rollback of a failed work is in flight
          //   The outermost frame keeps the surface across its rollback, so

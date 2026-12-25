@@ -1184,6 +1184,21 @@ return new Test(
                . json_encode($Census($Pool)) . ', wired=' . json_encode($wired) . ', dialled=' . json_encode($dialled)
          );
 
+         // @ The pool tells when the next of its held slots comes back, one
+         //   deadline after the other, and nothing once none is held.
+         $deadlines = [$First->deadline, $Second->deadline, 0.0];
+         $vacancies = [$Pool->vacancy];
+         $Lapse($Pool, $First);
+         $vacancies[] = $Pool->vacancy;
+         $Lapse($Pool, $Second);
+         $vacancies[] = $Pool->vacancy;
+
+         yield assert(
+            assertion: $vacancies === $deadlines,
+            description: 'vacancy is the earliest deadline still ahead of the slots held: '
+               . json_encode([$vacancies, $deadlines])
+         );
+
          // @ (c) A withdrawn reader whose session survives holds nothing extra:
          //   the connection still counts, so the free slot serves at once.
          //   The sibling is pinned to the same connection, leaving the second

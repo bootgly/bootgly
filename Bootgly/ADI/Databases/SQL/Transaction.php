@@ -14,6 +14,7 @@ namespace Bootgly\ADI\Databases\SQL;
 use function array_search;
 use function array_slice;
 use function count;
+use function usleep;
 use BackedEnum;
 use Stringable;
 
@@ -32,6 +33,13 @@ use Bootgly\ADI\Databases\SQL\Transaction\Events;
  */
 class Transaction implements Awaiting, Querying
 {
+   /**
+    * How many statements an abandoned transaction refuses at once while another is
+    * in flight (see abandon()): more than a cleanup asks for, and what work that
+    * retries without end asks for in milliseconds.
+    */
+   private const int REFUSALS = 1_000;
+
    // * Config
    public SQLDatabase $Database;
    // ! Serial surface: one pending operation at a time.
@@ -49,6 +57,9 @@ class Transaction implements Awaiting, Querying
    /** @var array<int,string> */
    private array $savepoints = [];
    private int $saves = 0;
+   // ! See abandon().
+   private bool $abandoned = false;
+   private int $refusals = 0;
 
 
    /**
@@ -90,6 +101,8 @@ class Transaction implements Awaiting, Querying
          $this->Operation = $this->create('BEGIN', lock: true);
          $this->depth = 1;
          $this->Begin = $this->Operation;
+         $this->abandoned = false;
+         $this->refusals = 0;
 
          return $this->Operation;
       }
@@ -165,6 +178,17 @@ class Transaction implements Awaiting, Querying
     */
    public function commit (): Operation
    {
+      // ? Half done: its caller never came back (see abandon()). A dead
+      //   transaction still reports inactive, while a live one refuses ahead of
+      //   probe() so commit() never advances or sleeps for a statement in flight.
+      if ($this->abandoned && $this->depth === 1) {
+         if ($this->verify() === false) {
+            return $this->fail('COMMIT', [], 'SQL transaction is not active.');
+         }
+
+         return $this->fail('COMMIT', [], 'SQL transaction was abandoned: it can only be rolled back.');
+      }
+
       if ($this->probe() === false) {
          return $this->fail('COMMIT', [], 'SQL transaction operation is still active.');
       }
@@ -302,6 +326,24 @@ class Transaction implements Awaiting, Querying
    }
 
    /**
+    * Abandon the transaction to its rollback: the code that ran it was cut in the
+    * middle and never comes back — a deferred response whose Fiber is being
+    * destroyed. Only its cleanup may still ask for something here.
+    *
+    * A statement of that cleanup is refused at once while the one left in flight
+    * goes on, as any other: sent after it, one that waits for a lock of another
+    * request would hold the process that has to release it. Work that retries what
+    * is refused would never end, though, since nobody else advances the one in
+    * flight meanwhile: past `REFUSALS` of them, each one looks at it and rests for
+    * a millisecond, so that work goes on when it ends. `commit()` is refused from
+    * here on: only a savepoint is released.
+    */
+   public function abandon (): void
+   {
+      $this->abandoned = true;
+   }
+
+   /**
     * Create one nested transaction savepoint.
     */
    public function save (null|string $name = null): Operation
@@ -435,11 +477,33 @@ class Transaction implements Awaiting, Querying
    }
 
    /**
-    * Check whether the previous transaction operation has completed.
+    * Check whether the previous transaction operation has completed, advancing it
+    * for work that retries without end when nobody else will (see abandon()).
     */
    private function probe (): bool
    {
-      return $this->Operation === null || $this->Operation->finished;
+      $Operation = $this->Operation;
+
+      // ?:
+      if ($Operation === null || $Operation->finished) {
+         return true;
+      }
+
+      if ($this->abandoned === false || ++$this->refusals <= self::REFUSALS) {
+         return false;
+      }
+
+      // @
+      $this->Database->advance($Operation);
+
+      if ($Operation->finished) { // @phpstan-ignore if.alwaysFalse (advance() may finish it)
+         return true;
+      }
+
+      usleep(1_000);
+
+      // :
+      return false;
    }
 
    /**

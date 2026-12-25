@@ -237,6 +237,12 @@ class PostgreSQL extends Driver
    public bool $detached {
       get => $this->abandoned !== [];
    }
+   /**
+    * The unfinished operation that holds the write stream, if any.
+    */
+   public null|Operation $Writer {
+      get => $this->Writing?->finished === false ? $this->Writing : null;
+   }
    private null|Readiness $ReadReadiness = null;
    private null|Readiness $WriteReadiness = null;
    /** @var resource|null */

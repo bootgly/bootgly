@@ -206,5 +206,9 @@ return new Suite(
       '4.25-pool-ending_errors',
       // # 1.5.8: … and so does a Redis session
       '8.18-kv_redis_ending_errors',
+      // # 1.6.0: whoever waits behind a half-written command nobody advances finishes it
+      '10.29-mysql_half_written_head',
+      // # 1.6.0: … and so does whoever waits behind a half-written Redis frame
+      '8.19-kv_redis_half_written_frame',
    ]
 );

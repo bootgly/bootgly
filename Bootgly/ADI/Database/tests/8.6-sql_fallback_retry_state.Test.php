@@ -581,6 +581,113 @@ return new Test(
          description: 'Only a read the primary has not run yet, and nobody gave up, is retriable: ' . json_encode($retriable)
       );
 
+      // # refuse() takes a parked operation out of pending, fails it for lack of
+      //   capacity, hands it to its fallback pool without waiting there, and
+      //   leaves non-pending or finished operations untouched
+      $Lock = new SQLOperation(null, 'BEGIN', timeout: 60.0);
+      $Lock->lock = true;
+      $Replica->assign($Lock);
+      $Database->advance($Lock);
+      $drain($replicaServer);
+      fwrite($replicaServer, "{$complete('BEGIN')}{$ready}");
+      $Database->advance($Lock);
+
+      $NoFallback = new SQLOperation(null, 'SELECT 1', timeout: 30.0);
+      $Replica->assign($NoFallback);
+      $heard = [];
+      $Failed = static function ($Emission) use (&$heard): void {
+         $Attempt = $Emission->payload[0];
+         $heard[] = [$Attempt, $Attempt->retriable, $Attempt->error];
+      };
+      Emitter::$Instance->listen(Events::Failed, $Failed);
+      try {
+         // @ Non-pending (locked BEGIN already finished; queued/reading untouched)
+         $Reading = new SQLOperation($Lock->Connection, 'SELECT 0', timeout: 30.0);
+         $Replica->assign($Reading);
+         $Replica->refuse($Reading);
+         $Replica->refuse($Lock);
+         $untouched = $Reading->state === OperationStates::Queued && $Reading->error === null && $Lock->error === null;
+         $Database->advance($Reading);
+         $drain($replicaServer);
+         fwrite($replicaServer, "{$complete('SELECT 0')}{$ready}");
+         $Database->advance($Reading);
+
+         // @ Parked with no fallback: fails locally and leaves pending
+         $Replica->refuse($NoFallback);
+         $noFb = $NoFallback->state === OperationStates::Failed
+            && $NoFallback->error === 'Database pool has no capacity for the operation.'
+            && $Replica->pending === []
+            && count($heard) === 1
+            && $heard[0][0] === $NoFallback
+            && $heard[0][1] === false;
+
+         // @ Parked with fallback, called through the primary pool (delegates to
+         //   the owning replica pool) while primary has no answer written yet:
+         //   retried on primary without blocking, Events::Failed gets a clone
+         $heard = [];
+         $WithFallback = $Database->query($SQL);
+         $parked = $WithFallback->state === OperationStates::Pending && $WithFallback->Pool === $Replica;
+         $Database->Pool->refuse($WithFallback);
+      }
+      finally {
+         Emitter::$Instance->forget(Events::Failed, $Failed);
+      }
+      $fallbackState = $parked
+         && $Replica->pending === []
+         && $WithFallback->fallback
+         && $WithFallback->Pool === $Database->Pool
+         && $WithFallback->finished === false
+         && $WithFallback->error === null
+         && count($heard) === 1
+         && $heard[0][0] !== $WithFallback
+         && $heard[0][1] === true
+         && $heard[0][2] === 'Database pool has no capacity for the operation.';
+      // @ Complete on primary and unlock replica
+      $Database->advance($WithFallback);
+      $drain($primaryServer);
+      fwrite($primaryServer, $full);
+      $Database->advance($WithFallback);
+      $Unlock = new SQLOperation($Lock->Connection, 'ROLLBACK', timeout: 60.0);
+      $Unlock->unlock = true;
+      $Replica->assign($Unlock);
+      $Database->advance($Unlock);
+      $drain($replicaServer);
+      fwrite($replicaServer, "{$complete('ROLLBACK')}{$ready}");
+      $Database->advance($Unlock);
+
+      yield assert(
+         assertion: $untouched && $noFb && $fallbackState
+            && $WithFallback->finished && $WithFallback->error === null && count($WithFallback->rows) === 4
+            && count($Replica->idle) === 1 && count($Database->Pool->idle) === 1,
+         description: 'Pool::refuse() fails parked work, delegates fallback without waiting, and ignores non-pending operations: '
+            . json_encode([$untouched, $noFb, $fallbackState, $WithFallback->error, count($Replica->idle), count($Database->Pool->idle)])
+      );
+
+      // @ One no pool took yet, whose fallback is the pool that refuses it
+      $Raw = new SQLOperation(null, 'SELECT 1', timeout: 30.0);
+      $Raw->FallbackPool = $Replica;
+      $told = [];
+      $Failed = static function ($Emission) use (&$told, $Raw, $Replica): void {
+         $Attempt = $Emission->payload[0];
+         $told[] = [$Attempt === $Raw, $Attempt->Pool === $Replica, $Attempt->retriable];
+      };
+      Emitter::$Instance->listen(Events::Failed, $Failed);
+      try {
+         $Replica->refuse($Raw);
+      }
+      finally {
+         Emitter::$Instance->forget(Events::Failed, $Failed);
+      }
+      $retriable = $Raw->retriable;
+      $Replica->advance($Raw);
+
+      yield assert(
+         assertion: $Raw->state === OperationStates::Failed && $Raw->fallback === false && $Replica->pending === []
+            && $retriable === false && $Raw->error === 'Database pool has no capacity for the operation.'
+            && $told === [[true, true, false]],
+         description: 'Pool::refuse() never takes the operation itself: ' . json_encode([$Raw->state->name, $Raw->fallback, $retriable, $Raw->error, $told])
+      );
+
       // # retry() unit surface — every per-attempt field resets
       $Retry = new SQLOperation(null, 'SELECT 1 AS value');
       $Retry->statement = 'stale';

@@ -24,5 +24,6 @@ return new Suite(
       '2.6-transact-postgresql_live',
       '2.7-transact-mysql_live',
       '2.8-transaction-abort_in_flight',
+      '2.9-transaction-abandoned',
    ]
 );

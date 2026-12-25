@@ -24,6 +24,7 @@ use function fwrite;
 use function is_int;
 use function is_resource;
 use function is_string;
+use function microtime;
 use function ord;
 use function preg_match;
 use function rtrim;
@@ -472,6 +473,27 @@ class MySQL extends Driver
 
             if ($Operation->finished) {
                return $Operation;
+            }
+
+            // ? The head is half written: the server answers nobody before the
+            //   rest of it
+            $Holder = $this->Writing;
+
+            if ($Holder !== null && $Holder !== $Operation && $Holder->deadline > 0.0) {
+               // ?: Inside its own deadline its caller still advances it; past
+               //    it nobody does any more, so this wait looks again by then.
+               if (microtime(true) < $Holder->deadline) {
+                  return $this->await($Operation, Scheduler::SCHEDULE_READ, $Holder->deadline);
+               }
+
+               if ($this->recover($Holder) === false) {
+                  return $this->await($Operation, Scheduler::SCHEDULE_WRITE);
+               }
+
+               // ? The transport failed under it, or its caller had cancelled it
+               if ($this->aborted) {
+                  return $this->advance($Operation);
+               }
             }
 
             // ? The read may have promoted this command and written it already,
@@ -1027,9 +1049,10 @@ class MySQL extends Driver
    }
 
    /**
-    * Attach cached read/write readiness to an operation.
+    * Attach cached read/write readiness to an operation, bounded by its deadline
+    * or by `$wake` when that comes first.
     */
-   private function await (Operation $Operation, int $flag): Operation
+   private function await (Operation $Operation, int $flag, float $wake = 0.0): Operation
    {
       $socket = $this->Connection->socket;
 
@@ -1044,16 +1067,22 @@ class MySQL extends Driver
          $this->WriteReadiness = null;
       }
 
+      $deadline = $Operation->deadline;
+
+      if ($wake > 0.0 && ($deadline <= 0.0 || $wake < $deadline)) {
+         $deadline = $wake;
+      }
+
       if ($flag === Scheduler::SCHEDULE_WRITE) {
          $Readiness = $this->WriteReadiness
-            ?? ($this->WriteReadiness = Readiness::write($socket, $Operation->deadline));
-         $Readiness->renew($Operation->deadline);
+            ?? ($this->WriteReadiness = Readiness::write($socket, $deadline));
       }
       else {
          $Readiness = $this->ReadReadiness
-            ?? ($this->ReadReadiness = Readiness::read($socket, $Operation->deadline));
-         $Readiness->renew($Operation->deadline);
+            ?? ($this->ReadReadiness = Readiness::read($socket, $deadline));
       }
+
+      $Readiness->renew($deadline);
 
       $Operation->await($Readiness);
 
@@ -1105,6 +1134,45 @@ class MySQL extends Driver
          return false;
       }
 
+      return true;
+   }
+
+   /**
+    * Write the rest of a head past its deadline, which nobody advances any more:
+    * the operations queued behind it wait for that packet to end.
+    *
+    * @return bool False while part of it is still to be written.
+    */
+   private function recover (Operation $Holder): bool
+   {
+      // ? Its caller took it back: completing it would run it.
+      if ($Holder->revoked) {
+         $this->abort($Holder, 'MySQL operation was withdrawn while writing its command.');
+
+         return true;
+      }
+
+      // ?: Still partial, or the transport failed under it
+      if ($this->flush($Holder) === false) {
+         return $this->aborted;
+      }
+
+      // ! Whole on the wire, so the server runs it and answers: the same
+      //   bookkeeping its own flush performs, with the answer handed to a
+      //   stand-in. The outcome its caller never sees is not to be run again by
+      //   a fallback.
+      $this->clear();
+      $this->flushed = true;
+      $this->Writing = null;
+      $this->free($Holder);
+      $this->preparing = $Holder->statement !== '' && $Holder->prepared === false;
+      $this->binary = $Holder->prepared;
+      $this->detach($Holder);
+
+      $Holder->revoked = true;
+      $Holder->expire();
+
+      // :
       return true;
    }
 

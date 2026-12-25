@@ -21,6 +21,7 @@ use function microtime;
 use function min;
 use function mt_rand;
 use function spl_object_id;
+use function usleep;
 use RuntimeException;
 use WeakMap;
 
@@ -81,6 +82,28 @@ class Pool
    public bool $healthy {
       get {
          return $this->retry <= 0.0 || microtime(true) >= $this->retry;
+      }
+   }
+   /**
+    * When the next slot held for a withdrawn statement comes back
+    * (`microtime(true)`), or `0.0` when none is held. It is the only capacity
+    * that returns by time alone: every other slot waits for its operation.
+    */
+   public float $vacancy {
+      get {
+         $vacancy = 0.0;
+
+         if ($this->quarantine !== []) {
+            $now = microtime(true);
+
+            foreach ($this->quarantine as $deadline) {
+               if ($deadline > $now && ($vacancy === 0.0 || $deadline < $vacancy)) {
+                  $vacancy = $deadline;
+               }
+            }
+         }
+
+         return $vacancy;
       }
    }
    /** @var array<int,true> */
@@ -242,8 +265,11 @@ class Pool
       //   instead of being lent a session that drains a withdrawn statement.
       if ($Operation->Protocol === null && $Pool !== null && $Operation->state === OperationStates::Pending) {
          if (Announcements::check()) {
-            $this->forget($Operation);
-            $Operation->fail('Database pool has no capacity for the operation.');
+            $Operation = $this->refuse($Operation);
+
+            if ($Operation->Pool !== null && $Operation->Pool !== $this) {
+               return $Operation->Pool->wait($Operation);
+            }
          }
          else {
             // ! Lent a session now, it has no readiness yet: the next advance
@@ -288,8 +314,15 @@ class Pool
                return $Pool->wait($Operation);
             }
 
-            $this->forget($Operation);
-            $Operation->fail('Database pool has no capacity for the operation.');
+            $Operation = $this->refuse($Operation);
+
+            if ($Operation->Pool !== null && $Operation->Pool !== $this) {
+               return $Operation->Pool->wait($Operation);
+            }
+
+            if ($Operation->finished) {
+               break;
+            }
 
             continue;
          }
@@ -336,6 +369,15 @@ class Pool
             }
          }
 
+         // ? Behind the half-written request of an operation nobody advances
+         //   meanwhile: the socket has room, none of it for this one, and
+         //   would end every wait at once
+         if ($write !== [] && ($Writer = $Operation->Protocol?->Writer) !== null && $Writer !== $Operation) {
+            usleep($seconds === 0 ? min($microseconds, 1_000) : 1_000);
+
+            continue;
+         }
+
          $interrupted = false;
          $selected = Selector::poll($read, $write, $seconds, $microseconds, $interrupted);
 
@@ -353,6 +395,47 @@ class Pool
       }
 
       return $Operation;
+   }
+
+   /**
+    * Refuse one parked operation for lack of capacity: take it out of
+    * `pending`, fail it and hand it to its fallback pool when one is set,
+    * without waiting on that pool.
+    *
+    * A finished or non-pending operation is left untouched.
+    */
+   public function refuse (Operation $Operation): Operation
+   {
+      $Pool = $Operation->Pool;
+
+      if ($Pool !== null && $Pool !== $this) {
+         return $Pool->refuse($Operation);
+      }
+
+      if ($Operation->finished || $Operation->state !== OperationStates::Pending) {
+         return $Operation;
+      }
+
+      ++Announcements::$held;
+
+      try {
+         $this->forget($Operation);
+         // ! One no pool took yet belongs to this one now: with it as the fallback too,
+         //   it is not retriable
+         $Operation->Pool = $this;
+         $Operation->fail('Database pool has no capacity for the operation.');
+
+         if ($Operation->FallbackPool !== null) {
+            $this->fallback($Operation);
+         }
+
+         return $Operation;
+      }
+      finally {
+         if (--Announcements::$held === 0 && Announcements::$waiting) {
+            Announcements::deliver();
+         }
+      }
    }
 
    /**

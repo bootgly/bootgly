@@ -30,6 +30,7 @@ use Bootgly\API\Environment\Configs\Config;
 use Bootgly\API\Environment\Configs\KVConfig;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource\Blockable;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource\Scheduling;
 
 
@@ -44,6 +45,9 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource\Scheduling;
  */
 class KV extends Resource implements Scheduling
 {
+   use Blockable;
+
+
    // * Config
    public KVDatabase $KV;
 
@@ -231,6 +235,11 @@ class KV extends Resource implements Scheduling
 
    /**
     * Await one key-value operation through the bound response scheduler.
+    *
+    * Inside the work `defer()` started, the worker answers other requests
+    * meanwhile. Anywhere else — a route that awaits directly, a `finally` once
+    * the client left — the wait is synchronous: the worker sleeps until the
+    * operation ends.
     */
    public function await (Operation $Operation): Operation
    {
@@ -251,7 +260,12 @@ class KV extends Resource implements Scheduling
                throw new RuntimeException('KV response resource is not bound.');
             }
 
-            $Wait($Operation->Readiness);
+            $Waited = $Wait($Operation->Readiness);
+
+            // ? Nothing parked: a synchronous wait
+            if ($Waited instanceof Response && $Waited->parked === false) {
+               $this->block($this->KV, [$Operation]);
+            }
          }
 
          $returned = true;
@@ -274,7 +288,8 @@ class KV extends Resource implements Scheduling
    }
 
    /**
-    * Await a group of key-value operations through the bound scheduler.
+    * Await a group of key-value operations through the bound scheduler, as
+    * `await()` does for one.
     *
     * @param array<int,Operation> $Operations
     * @return array<int,Operation>
@@ -318,7 +333,12 @@ class KV extends Resource implements Scheduling
                throw new RuntimeException('KV response resource is not bound.');
             }
 
-            $Wait($waiting);
+            $Waited = $Wait($waiting);
+
+            // ? Nothing parked: a synchronous wait
+            if ($Waited instanceof Response && $Waited->parked === false) {
+               $this->block($this->KV, $Operations);
+            }
          }
 
          $returned = true;

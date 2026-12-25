@@ -51,6 +51,7 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource\Blockable;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource\Scheduling;
 
 
@@ -70,6 +71,9 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource\Scheduling;
  */
 class Database extends Resource implements Awaiting, Scheduling
 {
+   use Blockable;
+
+
    // * Config
    public SQL $Database;
    /** Default page size when the request omits `limit`. */
@@ -425,6 +429,11 @@ class Database extends Resource implements Awaiting, Scheduling
 
    /**
     * Await one SQL operation through the bound response scheduler.
+    *
+    * Inside the work `defer()` started, the worker answers other requests
+    * meanwhile. Anywhere else — a route that awaits directly, a `finally` once
+    * the client left — the wait is synchronous: the worker sleeps until the
+    * operation ends.
     */
    public function await (Operation $Operation): Operation
    {
@@ -456,7 +465,12 @@ class Database extends Resource implements Awaiting, Scheduling
                $Operation->Waker = $Waker;
             }
 
-            $Wait($Readiness);
+            $Waited = $Wait($Readiness);
+
+            // ? Nothing parked: a synchronous wait
+            if ($Waited instanceof Response && $Waited->parked === false) {
+               $this->block($this->Database, [$Operation]);
+            }
 
             // ! Disarmed before advancing: awake, this context observes its own
             //   completions — a self-wake would only queue a spurious resume.
@@ -487,7 +501,8 @@ class Database extends Resource implements Awaiting, Scheduling
    }
 
    /**
-    * Await a group of SQL operations through the bound response scheduler.
+    * Await a group of SQL operations through the bound response scheduler,
+    * as `await()` does for one.
     *
     * @param array<int,Operation> $Operations
     * @return array<int,Operation>
@@ -546,7 +561,12 @@ class Database extends Resource implements Awaiting, Scheduling
                }
             }
 
-            $Wait($waiting);
+            $Waited = $Wait($waiting);
+
+            // ? Nothing parked: a synchronous wait
+            if ($Waited instanceof Response && $Waited->parked === false) {
+               $this->block($this->Database, $Operations);
+            }
 
             // ! Disarmed before advancing: awake, this context observes its own
             //   completions — a self-wake would only queue a spurious resume.
@@ -591,8 +611,10 @@ class Database extends Resource implements Awaiting, Scheduling
     * the worker reactor, drains what was still in flight on the reserved
     * connection and rolls the transaction back on its own session, and the
     * session is reset — advisory locks, LISTEN — before the connection is
-    * lent again (see adopt()). Without a reactor it is withdrawn instead,
-    * which severs the session so the server rolls it back.
+    * lent again (see adopt()). Destroyed during a wait of this resource, it
+    * refuses its COMMIT too, should the work catch what its own `finally`
+    * throws and go on (`Transaction::abandon()`). Without a reactor it is
+    * withdrawn instead, which severs the session so the server rolls it back.
     *
     * @param callable(Transaction,self):mixed $work
     */
@@ -703,6 +725,10 @@ class Database extends Resource implements Awaiting, Scheduling
          $Current = Fiber::getCurrent();
 
          if ($Current !== null && $this->Destroyed?->get() === $Current) {
+            // ? One that never began left nothing to adopt: code that goes on
+            //   and asks again would only pile up adopters.
+            $settled = $begun === false && $Begin?->state === OperationStates::Failed;
+
             throw $Throwable;
          }
 
@@ -826,11 +852,12 @@ class Database extends Resource implements Awaiting, Scheduling
       //   interrupted wait, a stranger context, or the outermost frame's
       //   rollback path after a failed work still withdraws.
       $Adoptable = null;
+      /** @var null|Fiber<mixed,mixed,mixed,mixed> $Current */
+      $Current = Fiber::getCurrent();
 
-      if ($thrown === false) {
-         /** @var null|Fiber<mixed,mixed,mixed,mixed> $Current */
-         $Current = Fiber::getCurrent();
-
+      // ? One already destroyed is told by that record: what its `finally`
+      //   asked for is left to the adopter as well, whatever its wait threw
+      if ($thrown === false || ($Current !== null && $this->Destroyed?->get() === $Current)) {
          // ! Only a destroyed Fiber's wait comes back with nothing thrown:
          //   recorded, so a throw from the rest of its unwinding is told apart
          //   from a failed work (see transact()).
@@ -840,10 +867,13 @@ class Database extends Resource implements Awaiting, Scheduling
 
          if ($this->Transaction !== null && $this->Fiber?->get() === $Current) {
             $Adoptable = $this->Transaction->Operation;
+            // ! The `finally` blocks the Fiber still runs may ask it for more:
+            //   refused there for ever, work that retries would never end.
+            $this->Transaction->abandon();
          }
-
-         unset($Current);
       }
+
+      unset($Current);
 
       // @ Unfinished ones only, each once. An armed completion edge may fire
       //   as they fail: it only ever wakes this very context, which is running

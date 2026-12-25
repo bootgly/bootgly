@@ -125,8 +125,10 @@ class SQL extends Database implements Awaiting, Querying
       }
 
       $Normalized = new Normalized($query, $parameters);
-      $Scope = $this->resolve($Scope);
-      $Pool = $this->route($Normalized, $Scope);
+      // ! Never kept in this frame: resolved, the scope may be the running Fiber,
+      //   and a listener may suspend it below. A strong local on its own stack
+      //   would keep a destroyed request, and its sessions, until a GC run.
+      $Pool = $this->route($Normalized, $this->resolve($Scope));
       $Operation = new Operation(null, $Normalized->SQL, $Normalized->parameters, $Pool->Config->timeout);
 
       if ($Pool !== $this->Pool && $Normalized->reading) {

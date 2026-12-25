@@ -55,6 +55,7 @@ use function trim;
 use Closure;
 use Error;
 use Fiber;
+use FiberError;
 use InvalidArgumentException;
 use LogicException;
 use ReflectionFunction;
@@ -272,6 +273,11 @@ class Response extends Server\Response
    public bool $sent;
    // # Deferred
    public bool $deferred;
+   /**
+    * Whether the last `wait()` parked the Fiber, which then resumed. False when
+    * nothing was waited for: it ran outside the work `defer()` started.
+    */
+   public private(set) bool $parked = false;
    /** @var null|Fiber<mixed,mixed,mixed,mixed> */
    private null|Fiber $Fiber = null;
    private null|Deadline $Deadline = null;
@@ -849,7 +855,8 @@ class Response extends Server\Response
          //   bridge called once the response is gone (its resource was kept
          //   without it) suspends nothing, as a wait from outside the job
          //   never did, and answers for a fresh detached stand-in on every
-         //   call (see substitute()).
+         //   call (see substitute()). `$parked` tells the resource which of
+         //   the two it got.
          $Reference = WeakReference::create($this);
          $Resource->schedule(static function (mixed $value = null) use ($Reference): self {
             return ($Reference->get() ?? self::substitute())->wait($value);
@@ -2910,20 +2917,31 @@ class Response extends Server\Response
             self::arm();
          }
 
-         /** @var array{
-          *    0:Closure,
-          *    1:self,
-          *    2:Packages,
-          *    3:string,
-          *    4:Cancellation,
-          *    5:null|Exchange,
-          *    6:bool,
-          *    7:int|float,
-          *    8:null|Deadline,
-          *    9:stdClass|string
-          * } $job
-          */
-         $job = Fiber::suspend($parked);
+         try {
+            /** @var array{
+             *    0:Closure,
+             *    1:self,
+             *    2:Packages,
+             *    3:string,
+             *    4:Cancellation,
+             *    5:null|Exchange,
+             *    6:bool,
+             *    7:int|float,
+             *    8:null|Deadline,
+             *    9:stdClass|string
+             * } $job
+             */
+            $job = Fiber::suspend($parked);
+         }
+         catch (FiberError) {
+            // ? PHP is destroying this Fiber — its client left — and what the
+            //   work threw while it unwound brought it here: it cannot park, so
+            //   it is never lent to the next deferral. Nothing ran since it
+            //   entered the pool: it is the last one there
+            array_pop(self::$Pool);
+
+            return;
+         }
       }
    }
 
@@ -3701,7 +3719,11 @@ class Response extends Server\Response
    /**
     * Wait for the deferred work to complete and the response to be sent.
     *
-    * Yields control back to the event loop. The Fiber is resumed based on the value passed:
+    * Yields control back to the event loop. Outside work started by `defer()` —
+    * a route that calls it directly, a job that already handed off, a `finally`
+    * once the client left — it suspends nothing and returns at once (`$parked`
+    * tells): never loop on it there. The Fiber is resumed based on the value
+    * passed:
     * - `null` (default): tick-based — resumes on the next event loop iteration.
     * - `resource` (stream): read I/O-bound — resumes when `stream_select()` detects readability on the stream.
     * - `Readiness`: explicit read/write I/O-bound — resumes when `stream_select()` detects the requested readiness.
@@ -3723,6 +3745,8 @@ class Response extends Server\Response
       // ? Guard: only suspend from a Fiber created by defer()
       $Current = Fiber::getCurrent();
       if ($Current === null || $this->Fiber !== $Current) {
+         $this->parked = false;
+
          return $this;
       }
       // ! A compiled variable lives until its frame exits. Kept across the
@@ -3734,6 +3758,8 @@ class Response extends Server\Response
 
       // @ Suspend current Fiber until resumed by deferred work
       Fiber::suspend($value);
+
+      $this->parked = true;
 
       return $this;
    }

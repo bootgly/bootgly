@@ -51,5 +51,7 @@ return new Suite(
       '1.23-s3_resource_secrets',
       '1.24-s3_resource_signature',
       '1.25-s3_resource_recovery',
+      // # 1.6.0: a wait outside defer() sleeps instead of spinning
+      '1.26-resource_wait_outside_defer',
    ]
 );
