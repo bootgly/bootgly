@@ -66,9 +66,9 @@ class Runner
    /**
     * Create one migration file.
     */
-   public function create (string $name): string
+   public function create (string $name, null|string $template = null): string
    {
-      return $this->Migrations->create($name);
+      return $this->Migrations->create($name, $template);
    }
 
    /**

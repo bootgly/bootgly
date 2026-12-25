@@ -1167,7 +1167,7 @@ $onFailed = static function (Emission $E) use (&$failed): void { $failed[] = $E-
 $Emitter->listen(Events::Processed, $onProcessed);
 $Emitter->listen(Events::Failed, $onFailed);
 
-// 4b. Read-only failed/ bury() failure emits Failed(false) and throws (non-root)
+// 4b. Read-only failed/ bury() returning false emits Failed(false) with cause and lets the worker continue (non-root)
 $nonRoot = function_exists('posix_geteuid') === false || posix_geteuid() !== 0;
 $buryOk = true;
 if ($nonRoot) {
@@ -1189,15 +1189,17 @@ if ($nonRoot) {
    finally {
       chmod($failedDir, 0755);
    }
-   $buryOk = $buryErr instanceof RuntimeException
-      && str_contains($buryErr->getMessage(), 'Failed to bury job')
-      && $buryErr->getPrevious() instanceof Throwable
+   $buryCause = $failed[0][1] ?? null;
+   $buryOk = $buryErr === null
+      && $buryCause instanceof RuntimeException
+      && str_contains($buryCause->getMessage(), 'Failed to bury job')
+      && $buryCause->getPrevious() instanceof Throwable
       && count($processed) === 0
       && count($failed) === 1
       && ($failed[0][2] ?? null) === false;
 }
 
-// 4c. Missing reserved file complete() failure emits Failed(false) and throws (zero Processed)
+// 4c. Missing reserved file complete() returning false (lost lease) emits Failed(false) and lets the worker continue (zero Processed)
 $processed = [];
 $failed = [];
 $CompleteQ = $Queues->fetch('e2e-complete');
@@ -1212,8 +1214,10 @@ try {
 catch (RuntimeException $Exception) {
    $completeErr = $Exception;
 }
-$completeOk = $completeErr instanceof RuntimeException
-   && str_contains($completeErr->getMessage(), 'Failed to acknowledge completed job')
+$completeCause = $failed[0][1] ?? null;
+$completeOk = $completeErr === null
+   && $completeCause instanceof RuntimeException
+   && str_contains($completeCause->getMessage(), 'Failed to acknowledge completed job')
    && count($processed) === 0
    && count($failed) === 1
    && ($failed[0][2] ?? null) === false;
@@ -1236,7 +1240,7 @@ PHP;
                && ($c4['nextGood'] ?? false) === true
                && ($c4['buryOk'] ?? false) === true
                && ($c4['completeOk'] ?? false) === true,
-            description: "Criterion 4: corrupt .job quarantine, read-only failed/ bury() failure, and missing reserved file complete() failure all emit Failed / throw with zero silent drops (out={$c4Out}, err={$c4Err})"
+            description: "Criterion 4: corrupt .job quarantine throws, while bury() and complete() returning false emit Failed and let the worker continue with zero silent drops (out={$c4Out}, err={$c4Err})"
          );
 
          // # Criterion 5 — 1,000 same-second FIFO jobs in Alpha

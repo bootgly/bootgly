@@ -25,5 +25,8 @@ return new Suite(
       '2.7-transact-mysql_live',
       '2.8-transaction-abort_in_flight',
       '2.9-transaction-abandoned',
+      '3.1-locks-database-live',
+      '3.2-queues-database-live',
+      '3.3-sql-pin',
    ]
 );

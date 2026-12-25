@@ -41,6 +41,7 @@ use function chmod;
 use function clearstatcache;
 use function constant;
 use function count;
+use function ctype_digit;
 use function defined;
 use function dirname;
 use function escapeshellarg;
@@ -111,6 +112,7 @@ use function str_starts_with;
 use function stream_select;
 use function stream_set_blocking;
 use function strlen;
+use function strtolower;
 use function substr;
 use function sys_get_temp_dir;
 use function time;
@@ -123,6 +125,7 @@ use Throwable;
 
 use const Bootgly\CLI;
 use Bootgly\ABI\Context;
+use Bootgly\ABI\Data\URI;
 use Bootgly\ACI\Events\Watcher;
 use Bootgly\ACI\Logs\Data\Record;
 use Bootgly\ACI\Process;
@@ -218,15 +221,15 @@ class ProjectCommand extends Command
          'description' => 'Run project database migrations',
          'arguments'   => [
             '<name>'   => 'Project name',
-            '<action>' => 'status, up, down, sync, or create',
-            '[value]'  => 'Migration name for create or step count for down'
+            '[action]' => 'status (default), up, down, sync, or create',
+            '[value]'  => 'Migration name for create, step count for down (required), or the most migrations to apply for up (default: all)'
          ]
       ],
       'seed' => [
          'description' => 'Run project database seeders',
          'arguments'   => [
             '<name>'   => 'Project name',
-            '<action>' => 'list, run, or create',
+            '[action]' => 'list (default), run, or create',
             '[value]'  => 'Seeder name for create or run'
          ]
       ],
@@ -275,6 +278,7 @@ class ProjectCommand extends Command
       'Increase the verbosity of the command' => ['-v', '-vv', '-vvv'],
       'Show help information' => ['--help', '-h'],
       'Server mode — foreground, interactive or monitor; the scaffold maps them (start)' => ['-f', '-i', '-m'],
+      'Generate a built-in table migration: queues or sessions (migrate)' => ['--template=NAME'],
       'Preview the run without executing SQL (seed)' => ['--dry-run'],
       'Keep following new records — unrelated to `start -f` (logs)' => ['-f', '--follow'],
       'Log filters and output shape (logs)' => ['--instance=<id>', '--channel=<channel>', '--level=<level>', '--since=<time>', '--json'],
@@ -1420,39 +1424,104 @@ class ProjectCommand extends Command
       $action = $arguments[1] ?? 'status';
       $migrationsPath = $projectDir . 'database/migrations';
 
-      if ($action === 'create') {
-         $name = $arguments[2] ?? null;
-         if ($name === null || $name === '') {
-            return $this->help(['migrate']);
-         }
-
-         $Migrations = new Migrations($migrationsPath);
-         $file = $Migrations->create($name);
-
-         $Alert = new Alert($Output);
-         $Alert->Type::Success->set();
-         $Alert->message = "Migration created: @#cyan:{$file}@;@.;";
-         $Alert->render();
-
-         return true;
-      }
-
-      $Project = $this->open($projectName);
-      if ($Project === null) {
+      // ? Refuse unexpected options (including dash-led negative counts such as `migrate up -1`)
+      $allowedOptions = $action === 'create' ? ['template'] : [];
+      if ($this->admit($allowedOptions, $options) === false) {
          return false;
       }
 
-      $Database = $this->configure($Project);
-      if ($Database === null) {
-         return false;
-      }
-
-      $encoded = Projects::encode($projectName);
       $previousContext = Context::$project;
       $previousRoot = Context::$root;
-      Context::bind($encoded, rtrim($projectDir, '/') . '/storage/');
+      $bound = false;
 
       try {
+         if ($action === 'create') {
+            $template = null;
+            if (isset($options['template'])) {
+               if (is_bool($options['template']) || trim((string) $options['template']) === '') {
+                  $Alert = new Alert($Output);
+                  $Alert->Type::Failure->set();
+                  $Alert->message = 'Option @#cyan:--template@; requires a template name (queues or sessions).@.;';
+                  $Alert->render();
+
+                  return false;
+               }
+
+               $template = strtolower(trim((string) $options['template']));
+            }
+
+            $name = $arguments[2] ?? null;
+            if (($name === null || $name === '') && $template !== null) {
+               $name = match ($template) {
+                  'queues' => 'create_bootgly_jobs_table',
+                  'sessions' => 'create_bootgly_sessions_table',
+                  default => $template,
+               };
+            }
+
+            if ($name === null || $name === '') {
+               $Alert = new Alert($Output);
+               $Alert->Type::Failure->set();
+               $Alert->message = 'Missing required argument: [value] (the migration name).@.;';
+               $Alert->render();
+
+               return false;
+            }
+
+            $Migrations = new Migrations($migrationsPath);
+            $file = $Migrations->create($name, $template);
+
+            $Alert = new Alert($Output);
+            $Alert->Type::Success->set();
+            $Alert->message = "Migration created: @#cyan:{$file}@;@.;";
+            $Alert->render();
+
+            return true;
+         }
+
+         if (in_array($action, ['status', 'sync', 'up', 'down'], true) === false) {
+            $Alert = new Alert($Output);
+            $Alert->Type::Failure->set();
+            $Alert->message = "Invalid migration action: @#cyan:{$action}@;@.;";
+            $Alert->render();
+
+            return false;
+         }
+
+         if ($action === 'up' && isset($arguments[2])) {
+            if (ctype_digit($arguments[2]) === false || (int) $arguments[2] <= 0) {
+               $Alert = new Alert($Output);
+               $Alert->Type::Failure->set();
+               $Alert->message = 'Migration up limit must be a positive step count.@.;';
+               $Alert->render();
+
+               return false;
+            }
+         }
+
+         if ($action === 'down' && (isset($arguments[2]) === false || is_numeric($arguments[2]) === false)) {
+            $Alert = new Alert($Output);
+            $Alert->Type::Failure->set();
+            $Alert->message = 'Migration down requires a numeric step count.@.;';
+            $Alert->render();
+
+            return false;
+         }
+
+         $Project = $this->open($projectName);
+         if ($Project === null) {
+            return false;
+         }
+
+         $Database = $this->configure($Project);
+         if ($Database === null) {
+            return false;
+         }
+
+         $encoded = Projects::encode($projectName);
+         Context::bind($encoded, rtrim($projectDir, '/') . '/storage/');
+         $bound = true;
+
          $lockFile = Context::locate("locks/migrations/{$encoded}.lock");
          $Runner = new MigrationRunner($Database, $migrationsPath, $lockFile);
 
@@ -1516,7 +1585,7 @@ class ProjectCommand extends Command
                return true;
             }
 
-            if ($this->confirm("Apply migration sync to {$Runner->Repository->table}? [y/N]") === false) {
+            if ($this->confirm("Apply migration sync to {$Runner->Repository->table}?") === false) {
                $Alert = new Alert($Output);
                $Alert->Type::Attention->set();
                $Alert->message = 'Migration sync cancelled.@.;';
@@ -1542,7 +1611,7 @@ class ProjectCommand extends Command
          }
 
          if ($action === 'up') {
-            $limit = isset($arguments[2]) && is_numeric($arguments[2]) ? (int) $arguments[2] : 0;
+            $limit = isset($arguments[2]) ? (int) $arguments[2] : 0;
             $applied = $Runner->up($limit);
 
             $Alert = new Alert($Output);
@@ -1553,29 +1622,18 @@ class ProjectCommand extends Command
             return true;
          }
 
-         if ($action === 'down') {
-            if (isset($arguments[2]) === false || is_numeric($arguments[2]) === false) {
-               $Alert = new Alert($Output);
-               $Alert->Type::Failure->set();
-               $Alert->message = 'Migration down requires a numeric step count.@.;';
-               $Alert->render();
+         $reverted = $Runner->down((int) $arguments[2]);
 
-               return false;
-            }
+         $Alert = new Alert($Output);
+         $Alert->Type::Success->set();
+         $Alert->message = 'Migrations reverted: @#cyan:' . count($reverted) . '@;@.;';
+         $Alert->render();
 
-            $reverted = $Runner->down((int) $arguments[2]);
-
-            $Alert = new Alert($Output);
-            $Alert->Type::Success->set();
-            $Alert->message = 'Migrations reverted: @#cyan:' . count($reverted) . '@;@.;';
-            $Alert->render();
-
-            return true;
-         }
+         return true;
       }
       catch (Throwable $Throwable) {
-         // ! A driver's message may quote what the database holds — shown as text
-         $message = $this->clean($Throwable->getMessage(), breaks: true);
+         // ! A driver's message may quote credentials or database contents — redact URIs then clean
+         $message = $this->clean(URI::redact($Throwable->getMessage()), breaks: true);
          $Alert = new Alert($Output);
          $Alert->Type::Failure->set();
          $Alert->message = "{$message}@.;";
@@ -1584,15 +1642,10 @@ class ProjectCommand extends Command
          return false;
       }
       finally {
-         Context::bind($previousContext, $previousRoot);
+         if ($bound) {
+            Context::bind($previousContext, $previousRoot);
+         }
       }
-
-      $Alert = new Alert($Output);
-      $Alert->Type::Failure->set();
-      $Alert->message = "Invalid migration action: @#cyan:{$action}@;@.;";
-      $Alert->render();
-
-      return false;
    }
 
    /**
@@ -1625,7 +1678,12 @@ class ProjectCommand extends Command
          if ($action === 'create') {
             $name = $arguments[2] ?? null;
             if ($name === null || $name === '') {
-               return $this->help(['seed']);
+               $Alert = new Alert($Output);
+               $Alert->Type::Failure->set();
+               $Alert->message = 'Missing required argument: [value] (the seeder name).@.;';
+               $Alert->render();
+
+               return false;
             }
 
             $file = $Seeders->create($name);
@@ -1733,8 +1791,8 @@ class ProjectCommand extends Command
          }
       }
       catch (Throwable $Throwable) {
-         // ! A driver's message may quote what the database holds — shown as text
-         $message = $this->clean($Throwable->getMessage(), breaks: true);
+         // ! A driver's message may quote credentials or database contents — redact URIs then clean
+         $message = $this->clean(URI::redact($Throwable->getMessage()), breaks: true);
          $Alert = new Alert($Output);
          $Alert->Type::Failure->set();
          $Alert->message = "{$message}@.;";

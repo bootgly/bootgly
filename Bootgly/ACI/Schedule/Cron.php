@@ -13,12 +13,13 @@ namespace Bootgly\ACI\Schedule;
 
 use function array_key_first;
 use function count;
+use function ctype_digit;
 use function date;
 use function explode;
 use function ksort;
-use function max;
 use function preg_split;
 use function str_contains;
+use function strtoupper;
 use function trim;
 use InvalidArgumentException;
 
@@ -26,11 +27,46 @@ use InvalidArgumentException;
 /**
  * Native 5-field (`m h dom mon dow`) or 6-field (`s m h dom mon dow`) cron expression.
  *
- * Supports `*`, lists (`,`), ranges (`a-b`), and steps (`* / n`, `a-b/n`).
+ * Supports `*`, lists (`,`), ranges (`a-b`), steps (`* / n`, `a-b/n`), month
+ * names (`JAN`–`DEC`) and weekday names (`SUN`–`SAT`, case-insensitive).
  * Day-of-week accepts both 0 and 7 for Sunday.
  */
 final class Cron
 {
+   /**
+    * Month name aliases (case-insensitive on parse).
+    *
+    * @var array<string,int>
+    */
+   private const array MONTHS = [
+      'JAN' => 1,
+      'FEB' => 2,
+      'MAR' => 3,
+      'APR' => 4,
+      'MAY' => 5,
+      'JUN' => 6,
+      'JUL' => 7,
+      'AUG' => 8,
+      'SEP' => 9,
+      'OCT' => 10,
+      'NOV' => 11,
+      'DEC' => 12,
+   ];
+
+   /**
+    * Weekday name aliases (case-insensitive on parse).
+    *
+    * @var array<string,int>
+    */
+   private const array WEEKDAYS = [
+      'SUN' => 0,
+      'MON' => 1,
+      'TUE' => 2,
+      'WED' => 3,
+      'THU' => 4,
+      'FRI' => 5,
+      'SAT' => 6,
+   ];
    // * Config
    /**
     * The raw cron expression.
@@ -252,11 +288,11 @@ final class Cron
       }
 
       // @
-      [$this->minutes,]               = $this->expand($minute, 0, 59);
-      [$this->hours,]                 = $this->expand($hour, 0, 23);
-      [$this->days, $this->domWild]   = $this->expand($day, 1, 31);
-      [$this->months,]                = $this->expand($month, 1, 12);
-      [$this->weekdays, $this->dowWild] = $this->expand($weekday, 0, 7);
+      [$this->minutes,]                 = $this->expand($minute, 0, 59);
+      [$this->hours,]                   = $this->expand($hour, 0, 23);
+      [$this->days, $this->domWild]     = $this->expand($day, 1, 31, question: true);
+      [$this->months,]                  = $this->expand($month, 1, 12, self::MONTHS);
+      [$this->weekdays, $this->dowWild] = $this->expand($weekday, 0, 7, self::WEEKDAYS, question: true);
 
       // ! Normalize Sunday (7 → 0)
       if (isSet($this->weekdays[7])) {
@@ -268,45 +304,105 @@ final class Cron
    /**
     * Expand a single cron field into a map of allowed integers.
     *
+    * @param array<string,int> $names Optional uppercase token-name map (months or weekdays).
+    * @param bool $question Whether `?` is allowed as a wildcard (day-of-month and day-of-week only).
+    *
     * @return array{0: array<int,true>, 1: bool} The value map and the wildcard flag.
     */
-   private function expand (string $field, int $min, int $max): array
+   private function expand (string $field, int $min, int $max, array $names = [], bool $question = false): array
    {
-      $wild = ($field === '*' || $field === '?');
+      $wild = ($field === '*' || ($question === true && $field === '?'));
       $values = [];
 
       foreach (explode(',', $field) as $part) {
-         // # Step (*/n or a-b/n)
+         if ($part === '') {
+            throw new InvalidArgumentException("Invalid cron expression: {$this->expression}");
+         }
+
+         // # Step (*/n, ?/n or a-b/n — never on a single value)
          $step = 1;
-         if (str_contains($part, '/')) {
-            [$part, $stepRaw] = explode('/', $part, 2);
-            $step = max(1, (int) $stepRaw);
+         $hasStep = str_contains($part, '/');
+         $stepRaw = '';
+         if ($hasStep === true) {
+            $pieces = explode('/', $part);
+            if (count($pieces) !== 2) {
+               throw new InvalidArgumentException("Invalid cron expression: {$this->expression}");
+            }
+
+            [$part, $stepRaw] = $pieces;
+            if ($part === '' || ctype_digit($stepRaw) === false) {
+               throw new InvalidArgumentException("Invalid cron step \"{$stepRaw}\" in expression: {$this->expression}");
+            }
+
+            $step = (int) $stepRaw;
+            if ($step < 1) {
+               throw new InvalidArgumentException("Invalid cron step \"{$stepRaw}\" in expression: {$this->expression}");
+            }
          }
 
          // # Range bounds
-         if ($part === '*' || $part === '?') {
+         if ($part === '*' || ($question === true && $part === '?')) {
             $start = $min;
             $end = $max;
          }
          else if (str_contains($part, '-')) {
-            [$startRaw, $endRaw] = explode('-', $part, 2);
-            $start = (int) $startRaw;
-            $end = (int) $endRaw;
+            $bounds = explode('-', $part);
+            if (count($bounds) !== 2) {
+               throw new InvalidArgumentException("Invalid cron expression: {$this->expression}");
+            }
+
+            $start = $this->resolve($bounds[0], $names);
+            $end = $this->resolve($bounds[1], $names);
+
+            if ($start < $min || $start > $max || $end < $min || $end > $max) {
+               throw new InvalidArgumentException("Cron range \"{$part}\" out of bounds ({$min}-{$max}) in expression: {$this->expression}");
+            }
+
+            if ($start > $end) {
+               throw new InvalidArgumentException("Invalid inverted cron range \"{$part}\" in expression: {$this->expression}");
+            }
          }
          else {
-            $start = (int) $part;
+            if ($hasStep === true) {
+               throw new InvalidArgumentException("Invalid cron step on single value \"{$part}/{$stepRaw}\" in expression: {$this->expression}");
+            }
+
+            $start = $this->resolve($part, $names);
+            if ($start < $min || $start > $max) {
+               throw new InvalidArgumentException("Cron value \"{$part}\" out of bounds ({$min}-{$max}) in expression: {$this->expression}");
+            }
+
             $end = $start;
          }
 
-         // @ Expand the (stepped) range, clamped to the field bounds
+         // @ Expand the validated (stepped) range within field bounds
          for ($i = $start; $i <= $end; $i += $step) {
-            if ($i >= $min && $i <= $max) {
-               $values[$i] = true;
-            }
+            $values[$i] = true;
          }
       }
 
       // :
       return [$values, $wild];
+   }
+
+   /**
+    * Resolve a single numeric or named cron token.
+    *
+    * @param array<string,int> $names
+    */
+   private function resolve (string $token, array $names): int
+   {
+      if (ctype_digit($token)) {
+         return (int) $token;
+      }
+
+      if ($names !== []) {
+         $upper = strtoupper($token);
+         if (isSet($names[$upper])) {
+            return $names[$upper];
+         }
+      }
+
+      throw new InvalidArgumentException("Invalid cron token \"{$token}\" in expression: {$this->expression}");
    }
 }

@@ -16,6 +16,7 @@ use InvalidArgumentException;
 use Bootgly\ABI\Data\Registry;
 use Bootgly\ACI\Queues\Config;
 use Bootgly\ACI\Queues\Driver;
+use Bootgly\ACI\Queues\Drivers\Database;
 use Bootgly\ACI\Queues\Drivers\File;
 use Bootgly\ACI\Queues\Drivers\Redis;
 use Bootgly\ACI\Queues\Drivers\Sync;
@@ -56,6 +57,7 @@ class Drivers extends Registry
       // * Data
       // ! Built-in drivers
       $this->map = [
+         'database' => Database::class,
          'file' => File::class,
          'redis' => Redis::class,
          'sync' => Sync::class,

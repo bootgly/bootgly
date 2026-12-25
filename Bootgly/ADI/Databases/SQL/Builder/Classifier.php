@@ -41,7 +41,7 @@ class Classifier
 {
    private const string WRITES = '/\b(?:ALTER|CREATE|DELETE|DROP|INSERT|MERGE|TRUNCATE|UPDATE)\b/';
    // @ Functions whose effect or answer lives in the primary.
-   private const string FUNCTIONS = '/\b(?:PG_(?:TRY_)?ADVISORY_\w+|PG_NOTIFY|CURRVAL|LASTVAL|NEXTVAL|SETVAL'
+   private const string FUNCTIONS = '/\b(?:PG_(?:TRY_)?ADVISORY_\w+|PG_BACKEND_PID|PG_NOTIFY|CURRVAL|LASTVAL|NEXTVAL|SETVAL'
       . '|GET_LOCK|IS_FREE_LOCK|IS_USED_LOCK|LAST_INSERT_ID|RELEASE_ALL_LOCKS|RELEASE_LOCK)\b/';
    // @ Bounds of each list of texts, in bytes: the ones with their values
    //   written in them never repeat, and would grow it without end. `ENTRY` is

@@ -302,5 +302,8 @@ return new Suites(
       // # 1.6.0: ABI/Data/Serialized — the enums a payload names, read before it is decoded
       //   (appended last to keep every suite index above stable)
       'Bootgly/ABI/Data/Serialized/',
+      // # 1.6.0: ACI/Locks — named non-blocking locks over files and SQL advisory sessions
+      //   (appended last to keep every suite index above stable)
+      'Bootgly/ACI/Locks/',
    ]
 );

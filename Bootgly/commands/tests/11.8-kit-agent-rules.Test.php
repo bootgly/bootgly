@@ -201,10 +201,10 @@ return new Test(
          $properties = $Declared('Bootgly\\commands\\' . basename((string) $file, '.php'));
          $names[] = (string) ($properties['name'] ?? '');
       }
-      // ! Second-level actions (`project <Name> migrate <action>`), from their help
+      // ! Second-level actions (`project <Name> migrate [action]`), from their help
       $actions = [];
       foreach ($Commands['project']['arguments'] as $verb => $meta) {
-         $described = (string) ($meta['arguments']['<action>'] ?? '');
+         $described = (string) ($meta['arguments']['<action>'] ?? $meta['arguments']['[action]'] ?? '');
          if ($described !== '') {
             // ! Parenthetical notes are not actions: `run (minute-aligned worker loop) or list`
             $described = (string) preg_replace('/\s*\([^)]*\)/', '', $described);

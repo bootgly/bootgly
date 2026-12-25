@@ -26,7 +26,6 @@ use function fwrite;
 use function getcwd;
 use function is_array;
 use function is_bool;
-use function is_dir;
 use function is_file;
 use function is_finite;
 use function is_numeric;
@@ -36,7 +35,6 @@ use function mb_scrub;
 use function memory_get_usage;
 use function pcntl_signal;
 use function pcntl_signal_get_handler;
-use function scandir;
 use InvalidArgumentException;
 use Throwable;
 
@@ -160,8 +158,15 @@ class QueueCommand extends Command
          try {
             $Queues = new Queues($this->boot());
 
-            $path = $Queues->Config->path;
-            $names = is_dir($path) === true ? $this->scan($path) : [];
+            $names = $Queues->list();
+
+            // ? Driver cannot enumerate queues
+            if ($names === null) {
+               $driver = $this->clean($Queues->Config->driver);
+               $Output->render("@.;@#yellow:Queue listing is not supported by the \"{$driver}\" driver.@;@.;" . PHP_EOL);
+
+               return true;
+            }
 
             // ?
             if ($names === []) {
@@ -172,7 +177,8 @@ class QueueCommand extends Command
 
             foreach ($names as $name) {
                $count = $Queues->fetch($name)->count();
-               $Output->render("@#cyan:{$name}@;\t@#Black:ready: {$count}@;" . PHP_EOL);
+               $cleanName = $this->clean($name);
+               $Output->render("@#cyan:{$cleanName}@;\t@#Black:ready: {$count}@;" . PHP_EOL);
             }
          }
          catch (Throwable $Throwable) {
@@ -489,32 +495,5 @@ class QueueCommand extends Command
       $Alert->Type::Failure->set();
       $Alert->message = $message;
       $Alert->render();
-   }
-
-   /**
-    * List queue sub-directory names under the base path.
-    *
-    * @return array<int,string>
-    */
-   private function scan (string $path): array
-   {
-      $entries = scandir($path);
-      // ?
-      if ($entries === false) {
-         return [];
-      }
-
-      $names = [];
-      foreach ($entries as $entry) {
-         if ($entry === '.' || $entry === '..') {
-            continue;
-         }
-         if (is_dir("{$path}/{$entry}") === true) {
-            $names[] = $entry;
-         }
-      }
-
-      // :
-      return $names;
    }
 }

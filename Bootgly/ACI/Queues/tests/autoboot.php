@@ -64,5 +64,9 @@ return new Suite(
       '4.6-redis-lua-and-ext-errors',
       // # 1.5.6: one process enqueues without end under the tracing JIT of PHP 8.5
       '1.18-file-enqueue-jit',
+      // # 1.6.0: Phase 9 — H-QUEUE-1 allow-list decode, Database driver, cooperative renew & Worker::drain()
+      '6.2-security-enum-deserialization',
+      '7.1-database-driver',
+      '3.8-worker-drain-and-renew',
    ]
 );

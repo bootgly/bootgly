@@ -35,10 +35,12 @@ return new Config(scope: 'database')
 
 ## 2. Migrations (commands for §2 and §3)
 ```bash
-bootgly project <Name> migrate create "create notes"   # database/migrations/<YmdHis>_create_notes.php
-bootgly project <Name> migrate status                  # Applied / Local only (pending) / DB only
-bootgly project <Name> migrate up                      # apply every pending one, as one batch
+bootgly project <Name> migrate create "create notes"   # database/migrations/<YmdHis>_create_notes.php (never overwrites)
+bootgly project <Name> migrate create --template=queues # portable bootgly_jobs table (--template=sessions for bootgly_sessions)
+bootgly project <Name> migrate [status]                # default action: Applied / Local only (pending) / DB only
+bootgly project <Name> migrate up [N]                  # apply every pending one (default), or at most N
 bootgly project <Name> migrate down 1                  # revert the last N (the number is required)
+bootgly project <Name> seed [list]                     # default action: list seeders
 bootgly project <Name> seed create "notes"             # database/seeders/notes.php (a slug; never overwrites)
 bootgly project <Name> seed run --dry-run              # print the SQL, execute nothing
 bootgly project <Name> seed run [notes]                # all seeders in file order, or one

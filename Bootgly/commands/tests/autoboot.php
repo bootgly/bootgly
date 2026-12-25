@@ -120,5 +120,7 @@ return new Suite(
       '12.7-test-command-launcher',
       // # 1.6.0: test: a serial run ends what its suites left
       '12.8-test-command-leftovers',
+      // # 1.6.0: Phase 9 — queue list over DB/unsupported drivers, migrate/seed fixes & --template generator
+      '13.3-queue-list-and-migrate-fixes',
    ]
 );

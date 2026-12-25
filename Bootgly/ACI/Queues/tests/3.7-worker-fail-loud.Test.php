@@ -11,6 +11,7 @@
 namespace Bootgly\ACI\Queues;
 
 
+use function array_shift;
 use function chmod;
 use function count;
 use function function_exists;
@@ -51,24 +52,28 @@ final class Q37FailingDriver extends Driver
    public bool $failRelease = false;
    public bool $failBury = false;
    public bool $throwOnComplete = false;
+   public bool $throwOnRelease = false;
+   public bool $throwOnBury = false;
    public int $releaseCalls = 0;
    public int $buryCalls = 0;
-   private null|Job $Next = null;
+   /** @var list<Job> */
+   private array $Queue = [];
 
 
    public function enqueue (string $queue, Job $Job): bool
    {
-      $this->Next = $Job;
+      $this->Queue[] = $Job;
 
       return true;
    }
 
    public function reserve (string $queue): null|Job
    {
-      $Job = $this->Next;
-      $this->Next = null;
+      if ($this->Queue === []) {
+         return null;
+      }
 
-      return $Job;
+      return array_shift($this->Queue);
    }
 
    public function complete (string $queue, Job $Job): bool
@@ -84,12 +89,20 @@ final class Q37FailingDriver extends Driver
    {
       $this->releaseCalls++;
 
+      if ($this->throwOnRelease === true) {
+         throw new RuntimeException('release transport error');
+      }
+
       return $this->failRelease === false;
    }
 
    public function bury (string $queue, Job $Job): bool
    {
       $this->buryCalls++;
+
+      if ($this->throwOnBury === true) {
+         throw new RuntimeException('bury transport error');
+      }
 
       return $this->failBury === false;
    }
@@ -101,12 +114,12 @@ final class Q37FailingDriver extends Driver
 
    public function count (string $queue): int
    {
-      return $this->Next !== null ? 1 : 0;
+      return count($this->Queue);
    }
 
    public function clear (string $queue): bool
    {
-      $this->Next = null;
+      $this->Queue = [];
 
       return true;
    }
@@ -114,7 +127,7 @@ final class Q37FailingDriver extends Driver
 
 
 return new Test(
-   description: 'Queues\\Worker: complete(), release(), and bury() failures emit Failed with cause and throw without emitting Processed',
+   description: 'Queues\\Worker: lost leases (false) emit Failed and let the worker continue; real driver exceptions emit Failed and rethrow',
    test: new Assertions(Case: function (): Generator {
       $Emitter = Emitter::$Instance;
       $processed = [];
@@ -133,7 +146,7 @@ return new Test(
       $nonRoot = function_exists('posix_geteuid') === false || posix_geteuid() !== 0;
 
       try {
-         // # 1. complete() returns false → NO Processed, emits Failed(willRetry: false), throws, does NOT call release/bury
+         // # 1. complete() returns false (lost lease) → NO Processed, emits Failed(willRetry: false), does NOT throw, worker keeps running
          Recorder::$handled = [];
          $processed = [];
          $failed = [];
@@ -143,33 +156,41 @@ return new Test(
          $Queue1 = new Queue('default', $Driver1);
          $Worker1 = new Worker($Queue1, $Config1);
          $Queue1->enqueue(new Job(Recorder::class, ['case' => 'complete-false']));
+         $Queue1->enqueue(new Job(Recorder::class, ['case' => 'after-lost-lease']));
 
          $completeErr = null;
+         $firstTick = false;
+         $secondTick = false;
          try {
-            $Worker1->tick();
+            $firstTick = $Worker1->tick();
+            $Driver1->failComplete = false;
+            $secondTick = $Worker1->tick();
          }
          catch (RuntimeException $Exception) {
             $completeErr = $Exception;
          }
 
-         yield new Assertion(description: 'Worker emits Failed(false) and throws when complete() returns false, without emitting Processed or retrying')
+         yield new Assertion(description: 'Worker emits Failed(false) and continues running when complete() returns false (lost lease), without emitting Processed or retrying')
             ->expect([
-               'handlerRan' => Recorder::$handled === [['case' => 'complete-false']],
+               'firstTick' => $firstTick,
+               'secondTick' => $secondTick,
+               'handlersRan' => Recorder::$handled === [['case' => 'complete-false'], ['case' => 'after-lost-lease']],
                'processedEvents' => count($processed),
                'failedEvents' => count($failed),
                'failedWillRetry' => $failed[0][2] ?? null,
                'failedCause' => isset($failed[0][1]) && $failed[0][1] instanceof RuntimeException
                   && str_contains($failed[0][1]->getMessage(), 'Failed to acknowledge completed job'),
-               'threw' => $completeErr instanceof RuntimeException
-                  && str_contains($completeErr->getMessage(), 'Failed to acknowledge completed job'),
+               'threw' => $completeErr !== null,
                'noReleaseOrBury' => $Driver1->releaseCalls === 0 && $Driver1->buryCalls === 0,
             ], Op::Identical, [
-               'handlerRan' => true,
-               'processedEvents' => 0,
+               'firstTick' => true,
+               'secondTick' => true,
+               'handlersRan' => true,
+               'processedEvents' => 1,
                'failedEvents' => 1,
                'failedWillRetry' => false,
                'failedCause' => true,
-               'threw' => true,
+               'threw' => false,
                'noReleaseOrBury' => true,
             ])
             ->assert();
@@ -203,7 +224,7 @@ return new Test(
             ])
             ->assert();
 
-         // # 3. release() returns false → emits Failed(willRetry: false) wrapping original throwable, and throws
+         // # 3. release() returns false (lost lease) → emits Failed(willRetry: false) wrapping original throwable, does NOT throw; release() throws → rethrows
          $processed = [];
          $failed = [];
          $Config3 = new Config(['attempts' => 3]);
@@ -221,24 +242,97 @@ return new Test(
             $releaseErr = $Exception;
          }
 
-         yield new Assertion(description: 'Worker emits Failed(false) with cause and throws when release() returns false')
+         $failedCause3 = $failed[0][1] ?? null;
+
+         // Real driver error on release() still throws
+         $Driver3->failRelease = false;
+         $Driver3->throwOnRelease = true;
+         $Queue3->enqueue(new Job(Thrower::class));
+         $releaseThrowErr = null;
+         try {
+            $Worker3->tick();
+         }
+         catch (RuntimeException $Exception) {
+            $releaseThrowErr = $Exception;
+         }
+
+         yield new Assertion(description: 'Worker emits Failed(false) and continues when release() returns false, and rethrows when release() throws')
             ->expect([
                'processedEvents' => count($processed),
                'failedEvents' => count($failed),
                'failedWillRetry' => $failed[0][2] ?? null,
-               'threw' => $releaseErr instanceof RuntimeException
-                  && str_contains($releaseErr->getMessage(), 'Failed to release job'),
-               'hasOriginalPrevious' => $releaseErr?->getPrevious() instanceof Throwable,
+               'lostLeaseCause' => $failedCause3 instanceof RuntimeException
+                  && str_contains($failedCause3->getMessage(), 'Failed to release job')
+                  && $failedCause3->getPrevious() instanceof Throwable,
+               'lostLeaseThrew' => $releaseErr !== null,
+               'driverThrowMessage' => $releaseThrowErr instanceof RuntimeException
+                  && str_contains($releaseThrowErr->getMessage(), 'release transport error'),
             ], Op::Identical, [
                'processedEvents' => 0,
-               'failedEvents' => 1,
+               'failedEvents' => 2,
                'failedWillRetry' => false,
-               'threw' => true,
-               'hasOriginalPrevious' => true,
+               'lostLeaseCause' => true,
+               'lostLeaseThrew' => false,
+               'driverThrowMessage' => true,
             ])
             ->assert();
 
-         // # 4. bury() returns false on real File driver with read-only failed/ directory
+         // # 4a. In-memory bury() lost-lease (false) emits Failed(false) and continues; bury() throwing rethrows (runs under all UIDs, including root)
+         $processed = [];
+         $failed = [];
+         $Config4a = new Config(['attempts' => 1]);
+         $Driver4a = new Q37FailingDriver($Config4a);
+         $Driver4a->failBury = true;
+         $Queue4a = new Queue('default', $Driver4a);
+         $Worker4a = new Worker($Queue4a, $Config4a);
+         $Queue4a->enqueue(new Job(Thrower::class));
+
+         $buryFalseErr = null;
+         try {
+            $Worker4a->tick();
+         }
+         catch (RuntimeException $Exception) {
+            $buryFalseErr = $Exception;
+         }
+
+         $failedCause4a = $failed[0][1] ?? null;
+
+         $Config4b = new Config(['attempts' => 1]);
+         $Driver4b = new Q37FailingDriver($Config4b);
+         $Driver4b->throwOnBury = true;
+         $Queue4b = new Queue('default', $Driver4b);
+         $Worker4b = new Worker($Queue4b, $Config4b);
+         $Queue4b->enqueue(new Job(Thrower::class));
+         $buryThrowErr = null;
+         try {
+            $Worker4b->tick();
+         }
+         catch (RuntimeException $Exception) {
+            $buryThrowErr = $Exception;
+         }
+
+         yield new Assertion(description: 'Worker emits Failed(false) with cause and continues when bury() returns false, and rethrows when bury() throws')
+            ->expect([
+               'processedEvents' => count($processed),
+               'failedEvents' => count($failed),
+               'failedWillRetry' => $failed[0][2] ?? null,
+               'lostLeaseCause' => $failedCause4a instanceof RuntimeException
+                  && str_contains($failedCause4a->getMessage(), 'Failed to bury job')
+                  && $failedCause4a->getPrevious() instanceof Throwable,
+               'lostLeaseThrew' => $buryFalseErr !== null,
+               'driverThrowMessage' => $buryThrowErr instanceof RuntimeException
+                  && str_contains($buryThrowErr->getMessage(), 'bury transport error'),
+            ], Op::Identical, [
+               'processedEvents' => 0,
+               'failedEvents' => 2,
+               'failedWillRetry' => false,
+               'lostLeaseCause' => true,
+               'lostLeaseThrew' => false,
+               'driverThrowMessage' => true,
+            ])
+            ->assert();
+
+         // # 4b. Real File driver with read-only failed/ directory (non-root only)
          if ($nonRoot === true) {
             $processed = [];
             $failed = [];
@@ -262,20 +356,23 @@ return new Test(
                chmod("{$roPath}/default/failed", 0755);
             }
 
-            yield new Assertion(description: 'Worker emits Failed(false) with cause and throws when File::bury() fails on read-only failed/')
+            $failedCause4 = $failed[0][1] ?? null;
+
+            yield new Assertion(description: 'File driver bury() returning false on read-only failed/ emits Failed(false) with cause and continues')
                ->expect([
                   'processedEvents' => count($processed),
                   'failedEvents' => count($failed),
                   'failedWillRetry' => $failed[0][2] ?? null,
-                  'threw' => $buryErr instanceof RuntimeException
-                     && str_contains($buryErr->getMessage(), 'Failed to bury job'),
-                  'hasOriginalPrevious' => $buryErr?->getPrevious() instanceof Throwable,
+                  'lostLeaseCause' => $failedCause4 instanceof RuntimeException
+                     && str_contains($failedCause4->getMessage(), 'Failed to bury job')
+                     && $failedCause4->getPrevious() instanceof Throwable,
+                  'lostLeaseThrew' => $buryErr !== null,
                ], Op::Identical, [
                   'processedEvents' => 0,
                   'failedEvents' => 1,
                   'failedWillRetry' => false,
-                  'threw' => true,
-                  'hasOriginalPrevious' => true,
+                  'lostLeaseCause' => true,
+                  'lostLeaseThrew' => false,
                ])
                ->assert();
          }

@@ -43,6 +43,8 @@ class Config
 
 
    public const string DEFAULT_DRIVER = 'file';
+   public const string DEFAULT_DIALECT = 'pgsql';
+   public const string DEFAULT_TABLE = 'bootgly_jobs';
    public const string DEFAULT_PREFIX = '';
    public const int DEFAULT_ATTEMPTS = 3;
    public const int DEFAULT_BASE = 10;
@@ -58,6 +60,14 @@ class Config
 
    // * Config
    public string $driver;
+   /**
+    * SQL dialect used by the Database driver (`pgsql`, `mysql`, `sqlite`).
+    */
+   public string $dialect;
+   /**
+    * Table name used by the Database driver.
+    */
+   public string $table;
    public string $prefix;
    /**
     * Base directory used by the File driver.
@@ -113,6 +123,13 @@ class Config
     */
    public bool $persistent;
    /**
+    * Query runner used by the Database driver:
+    * `Closure(string $SQL, array<int,mixed> $parameters): array{rows: array<int,array<string,mixed>>, affected: int}`.
+    *
+    * @var null|Closure(string,array<int,mixed>):array{rows:array<int,array<string,mixed>>,affected:int}
+    */
+   public null|Closure $Runner;
+   /**
     * The clock job timestamps are read from — the `clock` option (a `Clock`,
     * such as the test double `Bootgly\ACI\Tests\Doubles\Fake\Clock`), or the
     * system Clock. Drivers read its `$time` (whole Unix seconds).
@@ -158,6 +175,8 @@ class Config
    {
       $defaultPrefix = Context::qualify(self::DEFAULT_PREFIX);
       $driver = $config['driver'] ?? self::DEFAULT_DRIVER;
+      $dialect = $config['dialect'] ?? self::DEFAULT_DIALECT;
+      $table = $config['table'] ?? self::DEFAULT_TABLE;
       $prefix = $config['prefix'] ?? $defaultPrefix;
       $path = $config['path'] ?? self::locate();
       $durable = $config['durable'] ?? self::DEFAULT_DURABLE;
@@ -172,10 +191,13 @@ class Config
       $timeout = $config['timeout'] ?? self::DEFAULT_TIMEOUT;
       $secure = $config['secure'] ?? self::DEFAULT_SECURE;
       $persistent = $config['persistent'] ?? self::DEFAULT_PERSISTENT;
+      $Runner = $config['runner'] ?? null;
       $clock = $config['clock'] ?? null;
 
       // * Config
       $this->driver = is_scalar($driver) ? (string) $driver : self::DEFAULT_DRIVER;
+      $this->dialect = is_scalar($dialect) ? (string) $dialect : self::DEFAULT_DIALECT;
+      $this->table = is_scalar($table) ? (string) $table : self::DEFAULT_TABLE;
       $this->prefix = is_scalar($prefix) ? (string) $prefix : $defaultPrefix;
       $this->path = rtrim(is_scalar($path) ? (string) $path : self::locate(), '/');
       $this->durable = is_bool($durable) ? $durable : self::DEFAULT_DURABLE;
@@ -190,6 +212,8 @@ class Config
       $this->timeout = is_scalar($timeout) ? (float) $timeout : self::DEFAULT_TIMEOUT;
       $this->secure = is_bool($secure) ? $secure : self::DEFAULT_SECURE;
       $this->persistent = is_bool($persistent) ? $persistent : self::DEFAULT_PERSISTENT;
+      /** @var null|Closure(string,array<int,mixed>):array{rows:array<int,array<string,mixed>>,affected:int} $Runner */
+      $this->Runner = $Runner instanceof Closure ? $Runner : null;
       // ! The `clock` option: a Clock, or (deprecated since 1.1.0, removed in
       //   2.0.0) a closure returning a Unix timestamp, read through `Clock::adapt()`
       //   as `(int) $clock()` — the reading it always had

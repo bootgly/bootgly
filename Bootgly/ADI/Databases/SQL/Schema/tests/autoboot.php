@@ -35,5 +35,6 @@ return new Suite(
       '10.17-schema_blueprint_sqlite',
       '10.18-schema_blueprint_postgresql_live',
       '10.19-schema_blueprint_mysql_live',
+      '10.20-schema_migration_generator',
    ]
 );

@@ -61,4 +61,15 @@ class Queues
       // :
       return $this->Queues[$name] ??= new Queue($name, $this->Drivers->fetch());
    }
+
+   /**
+    * List known queue names for the active driver, or `null` when unsupported.
+    *
+    * @return null|list<string>
+    */
+   public function list (): null|array
+   {
+      // :
+      return $this->Drivers->fetch()->list();
+   }
 }

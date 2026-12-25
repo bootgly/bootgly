@@ -66,18 +66,17 @@ return new Test(
          description: '6-field leap-year advance() lands on 2028-02-29 00:00:15'
       );
 
-      // @ Impossible 5-field and 6-field expressions exit at or beyond the 4-year horizon
+      // @ Calendar-impossible 5-field and 6-field expressions exit at or beyond the 4-year horizon
       $horizon = 4 * 366 * 86400;
       $impossibleStart = mktime(0, 0, 0, 1, 1, 2026);
       $impossibleExpressions = [
-         '65 * * * * *',
          '0 0 0 31 2 *',
-         '65 * * * *',
-         '0 25 * * *',
-         '0 0 32 * *',
-         '0 0 * 13 *',
-         '0 0 * * 9',
-         '0 0 32 * 9',
+         '0 0 31 2 *',
+         '0 0 30 2 *',
+         '0 0 31 4 *',
+         '0 0 31 6 *',
+         '0 0 31 9 *',
+         '0 0 31 11 *',
       ];
       $allAtHorizon = true;
       foreach ($impossibleExpressions as $expr) {
@@ -89,16 +88,19 @@ return new Test(
 
       yield assert(
          assertion: $allAtHorizon === true,
-         description: 'impossible 5-field and 6-field expressions terminate at or beyond the 4-year horizon'
+         description: 'calendar-impossible 5-field and 6-field expressions terminate at or beyond the 4-year horizon'
       );
 
-      // @ Vixie cron OR semantics: when both dom and dow are restricted, an empty dom still matches dow
-      $Monday = new Cron('0 0 32 * 1');
-      $nextMonday = $Monday->advance(mktime(0, 0, 0, 6, 11, 2026));
+      // @ Vixie cron OR semantics: when both dom and dow are restricted, either matching advances
+      $FebMonday = new Cron('0 0 31 2 1');
+      $nextFebMonday = $FebMonday->advance(mktime(0, 0, 0, 2, 1, 2026));
+      $JuneMonday = new Cron('0 0 31 * 1');
+      $nextJuneMonday = $JuneMonday->advance(mktime(0, 0, 0, 6, 11, 2026));
 
       yield assert(
-         assertion: $nextMonday === mktime(0, 0, 0, 6, 15, 2026),
-         description: 'Vixie OR semantics still advance to the next matching weekday when dom is empty'
+         assertion: $nextFebMonday === mktime(0, 0, 0, 2, 2, 2026)
+            && $nextJuneMonday === mktime(0, 0, 0, 6, 15, 2026),
+         description: 'Vixie OR semantics advance to the next matching weekday when dom cannot match in the month'
       );
 
       // @ Invalid field counts (4 or 7) are rejected

@@ -125,6 +125,17 @@ class Queue
    }
 
    /**
+    * Extend the active reservation lease for a reserved job.
+    *
+    * @param Job $Job Reserved job to renew.
+    */
+   public function renew (Job $Job): bool
+   {
+      // :
+      return $this->Driver->renew($this->name, $Job);
+   }
+
+   /**
     * Release stale reserved claims; returns the count recovered.
     */
    public function recover (): int

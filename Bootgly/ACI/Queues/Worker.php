@@ -18,13 +18,17 @@ use function function_exists;
 use function is_finite;
 use function is_string;
 use function is_subclass_of;
+use function max;
 use function memory_get_usage;
 use function microtime;
+use function min;
 use function pcntl_signal_dispatch;
+use Closure;
 use InvalidArgumentException;
 use RuntimeException;
 use Throwable;
 
+use Bootgly\ABI\Clock;
 use Bootgly\ABI\Code\__String\Bytes;
 use Bootgly\ABI\Events\Emitter;
 use Bootgly\ACI\Events\Watcher;
@@ -47,10 +51,10 @@ use Bootgly\ACI\Queues\Queue;
  *
  * A handler failure never escapes — it is caught and turned into a retry
  * (release + backoff) or a dead-letter (bury) once attempts are exhausted,
- * surfacing as `Processed` / `Failed` events. Driver transition failures
- * (`complete()`, `release()`, `bury()`) emit `Failed` with a concrete
- * `RuntimeException` cause and throw instead of dropping or duplicating jobs
- * silently.
+ * surfacing as `Processed` / `Failed` events. A lost lease (`complete()`,
+ * `release()` or `bury()` returning `false`) emits `Failed` with a concrete
+ * `RuntimeException` cause and lets the worker keep running; a real driver
+ * exception emits `Failed` and rethrows.
  */
 class Worker
 {
@@ -113,6 +117,60 @@ class Worker
 
       // :
       return true;
+   }
+
+   /**
+    * Drain queued jobs in process, in due order, using the real driver's claim path.
+    *
+    * Intended for tests and deterministic local execution. Processes at most
+    * `$max` jobs (`0` = until the queue has no claimable job). When
+    * `$ignoreDelay` is `true`, delayed jobs are claimed in due order as if
+    * their availability timestamps had elapsed (including delayed follow-up
+    * jobs enqueued by earlier handlers). When `$OnFailure` is provided, a
+    * failing job is buried immediately, reported via `Events::Failed`, and
+    * handed to `$OnFailure($Job, $Throwable)` without waiting through retry
+    * backoffs.
+    *
+    * Intended for in-process test execution. When using `$ignoreDelay: true`,
+    * construct `Worker` with the same `Config` instance shared by the backing
+    * queue driver so the temporary claim-step clock override reaches `reserve()`.
+    *
+    * @param int $max Maximum jobs to process (`0` = unlimited until empty).
+    * @param bool $ignoreDelay Claim delayed jobs too, in due order.
+    * @param null|Closure(Job,Throwable):void $OnFailure Immediate failure callback.
+    *
+    * @throws InvalidArgumentException When `$max` is negative.
+    *
+    * @return int Number of jobs processed.
+    */
+   public function drain (
+      int $max = 0,
+      bool $ignoreDelay = false,
+      null|Closure $OnFailure = null
+   ): int
+   {
+      if ($max < 0) {
+         throw new InvalidArgumentException("Worker drain max must be zero or positive, {$max} given.");
+      }
+
+      $this->stopping = false;
+      $this->processed = 0;
+      $drained = 0;
+
+      // @@
+      while ($this->stopping === false && ($max === 0 || $drained < $max)) {
+         $Job = $this->claim($ignoreDelay);
+         if ($Job === null) {
+            break;
+         }
+
+         $this->process($Job, $OnFailure);
+         $drained++;
+         $this->processed++;
+      }
+
+      // :
+      return $drained;
    }
 
    /**
@@ -321,18 +379,54 @@ class Worker
    }
 
    /**
+    * Claim the next job through the real driver, advancing the Config Clock only
+    * for the claim step when `$ignoreDelay` is `true`.
+    */
+   private function claim (bool $ignoreDelay): null|Job
+   {
+      if ($ignoreDelay === false) {
+         return $this->Queue->reserve();
+      }
+
+      $OriginalClosure = $this->Config->clock;
+      $OriginalClock = $this->Config->Clock;
+      $originalNow = $OriginalClock->time;
+      // ! Fits 11-digit File::format() prefixes and BIGINT reserved_until without overflow
+      $ceiling = 99_999_999_999 - max(1, $this->Config->visibility);
+      $future = min($ceiling, max(32_503_680_000, $originalNow + 31_536_000));
+      $FutureClock = Clock::adapt(static fn (): int => $future);
+
+      $this->Config->Clock = $FutureClock;
+      try {
+         return $this->Queue->reserve();
+      }
+      finally {
+         if ($OriginalClosure !== null) {
+            $this->Config->clock = $OriginalClosure;
+         }
+         else {
+            $this->Config->Clock = $OriginalClock;
+         }
+      }
+   }
+
+   /**
     * Run a job's handler under a Throwable guard, then ack / retry / bury.
     *
-    * Driver transition failures (`complete()`, `release()`, `bury()` returning
-    * `false` or throwing) emit `Events::Failed` with a concrete cause and throw
-    * `RuntimeException` — never silently emitting `Processed` or dropping a job.
+    * A lost lease (`complete()`, `release()`, `bury()` returning `false`) emits
+    * `Events::Failed` with a concrete `RuntimeException` cause and lets the
+    * worker keep running; a real driver exception emits `Events::Failed` and
+    * rethrows.
+    *
+    * @param null|Closure(Job,Throwable):void $OnFailure Optional immediate failure handler (used by `drain()`).
     */
-   private function process (Job $Job): void
+   private function process (Job $Job, null|Closure $OnFailure = null): void
    {
       $Emitter = Emitter::$Instance;
       $started = microtime(true);
       $Failed = null;
 
+      $Job->bind(fn (): bool => $this->Queue->renew($Job));
       try {
          $class = $Job->Handler;
 
@@ -350,6 +444,9 @@ class Worker
       }
       catch (Throwable $Throwable) {
          $Failed = $Throwable;
+      }
+      finally {
+         $Job->bind(null);
       }
 
       // ?: Handler succeeded — acknowledge outside the handler try so an ack failure never retries a completed handler
@@ -369,12 +466,45 @@ class Worker
             );
             $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $AckError, false);
 
-            throw $AckError;
+            return;
          }
 
          $duration = (microtime(true) - $started) * 1000;
          // @ Emit Processed outside any retry try so a failing listener never re-executes a completed job
          $Emitter->check(Events::Processed) && $Emitter->emit(Events::Processed, $Job, $duration);
+
+         return;
+      }
+
+      // ?: Immediate failure callback (drain()) — bury right away and invoke caller closure
+      if ($OnFailure !== null) {
+         try {
+            $buried = $this->Queue->bury($Job);
+         }
+         catch (Throwable $DriverError) {
+            $Error = new RuntimeException(
+               "Failed to bury job {$Job->id} on queue {$this->Queue->name}: {$DriverError->getMessage()}",
+               0,
+               $DriverError
+            );
+            $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $Error, false);
+
+            throw $Error;
+         }
+
+         if ($buried === false) {
+            $Error = new RuntimeException(
+               "Failed to bury job {$Job->id} on queue {$this->Queue->name}.",
+               0,
+               $Failed
+            );
+            $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $Error, false);
+         }
+         else {
+            $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $Failed, false);
+         }
+
+         $OnFailure($Job, $Failed);
 
          return;
       }
@@ -405,7 +535,7 @@ class Worker
             );
             $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $Error, false);
 
-            throw $Error;
+            return;
          }
 
          $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $Failed, false);
@@ -436,7 +566,7 @@ class Worker
          );
          $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $Error, false);
 
-         throw $Error;
+         return;
       }
 
       $Emitter->check(Events::Failed) && $Emitter->emit(Events::Failed, $Job, $Failed, true);

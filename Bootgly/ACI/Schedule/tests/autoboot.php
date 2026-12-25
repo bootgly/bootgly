@@ -39,5 +39,6 @@ return new Suite(
       // @ Appended to preserve every existing selected-case index.
       '4.4-lock-inode-identity',
       '4.5-state-isolation-concurrency-corruption',
+      '1.7-cron-names-and-validation',
    ]
 );
