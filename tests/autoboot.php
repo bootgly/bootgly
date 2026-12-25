@@ -305,5 +305,8 @@ return new Suites(
       // # 1.6.0: ACI/Locks — named non-blocking locks over files and SQL advisory sessions
       //   (appended last to keep every suite index above stable)
       'Bootgly/ACI/Locks/',
+      // # 1.6.0: ABI/IO/Archives — safe streaming PKZIP reader (no ext-zip, zero disk writes)
+      //   (appended last to keep every suite index above stable)
+      'Bootgly/ABI/IO/Archives/',
    ]
 );
