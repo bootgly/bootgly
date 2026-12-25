@@ -35,5 +35,7 @@ return new Suite(
       '1.9-json-error-classes',
       // # 1.4.0: a method past its time budget is a timeout, not a crash
       '1.10-json-overrun',
+      // # 1.6.0: an abandoned call unwinds out of a batch without calling the Reporter
+      '1.11-json-abandonment',
    ]
 );

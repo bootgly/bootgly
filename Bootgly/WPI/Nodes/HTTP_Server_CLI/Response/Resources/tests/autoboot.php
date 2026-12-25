@@ -53,5 +53,7 @@ return new Suite(
       '1.25-s3_resource_recovery',
       // # 1.6.0: a wait outside defer() sleeps instead of spinning
       '1.26-resource_wait_outside_defer',
+      // # 1.6.0: worker reload/stop drains evicted finally awaits without FiberError
+      '1.27-eviction_drain_and_stop',
    ]
 );

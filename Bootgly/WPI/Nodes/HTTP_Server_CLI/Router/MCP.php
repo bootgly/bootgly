@@ -121,7 +121,9 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\SSE;
  * notification is `202`. `Mcp-Param-*` headers are never read: tools whose
  * `inputSchema` uses `x-mcp-header` never reach a stateless client. A client
  * that leaves before its call starts never runs it; a running call that awaits
- * I/O is abandoned at that await (only its `finally` blocks run), and one that
+ * I/O is abandoned at that await (only its `finally` blocks run by default, or
+ * a `Response\Eviction` unwinds out of the dispatcher and stops any remaining
+ * batch calls when `Response::$deferredEviction` is enabled), and one that
  * never awaits runs to its end; nothing is written after the client left.
  * `GET` and `DELETE` serve session clients only.
  *

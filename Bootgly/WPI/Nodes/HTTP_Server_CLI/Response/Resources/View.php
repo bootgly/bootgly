@@ -26,6 +26,7 @@ use Bootgly\ABI\Code\__String\Path;
 use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ABI\IO\FS\File;
 use Bootgly\ABI\Templates\Template;
+use Bootgly\ACI\Events\Abandonment;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource\Releasable;
@@ -182,6 +183,15 @@ class View extends Resource
          $content = $Template->render($data);
       }
       catch (Throwable $Throwable) {
+         // ? An Abandonment raised inside a view (directly or wrapped in a
+         //   TemplateException by ABI\Templates\Template) unwinds the deferred
+         //   job instead of producing an empty 200 or notifying Throwables.
+         for ($Cause = $Throwable; $Cause !== null; $Cause = $Cause->getPrevious()) {
+            if ($Cause instanceof Abandonment) {
+               throw $Cause;
+            }
+         }
+
          $content = '';
          Throwables::notify($Throwable, ['origin' => 'view']);
       }

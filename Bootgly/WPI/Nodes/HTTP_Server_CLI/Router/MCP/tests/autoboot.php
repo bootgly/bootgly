@@ -168,5 +168,7 @@ return new Suite(
       '1.37-identity_rows',
       // # 1.5.0: project and EUID isolation for default MCP session/stamp stores
       '1.38-project_isolation',
+      // # 1.6.0: Eviction stops a JSON-RPC/MCP batch without running later calls or calling Reporter
+      '1.39-eviction_batch',
    ]
 );

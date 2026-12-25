@@ -219,6 +219,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_Testing;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Events;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Evictions;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Telemetry;
@@ -584,6 +585,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          // @ Deferred responses — budget before a parked defer() is answered 503
          if ($Config->deferredTimeout !== null) {
             Response::$deferredTimeout = $Config->deferredTimeout;
+         }
+         if ($Config->deferredEviction !== null) {
+            Response::$deferredEviction = $Config->deferredEviction;
          }
          if ($Config->Resources !== null) {
             self::$Response->Resources->load($Config->Resources);
@@ -2421,6 +2425,17 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       self::$Census?->remove();
+   }
+
+   /**
+    * Keep a draining worker open while evicted deferrals are still running
+    * their `finally` blocks during the grace window, still bounded by
+    * `drainDeadline`.
+    */
+   protected function linger (): bool
+   {
+      // :
+      return Evictions::count() > 0;
    }
 
    /**

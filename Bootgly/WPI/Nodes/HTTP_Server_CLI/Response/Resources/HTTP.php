@@ -17,11 +17,14 @@ use InvalidArgumentException;
 use LogicException;
 use RuntimeException;
 use SensitiveParameter;
+use Throwable;
 
 use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Eviction;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Evictions;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource\Scheduling;
 
@@ -90,6 +93,10 @@ class HTTP extends Resource implements Scheduling
    // ! Whether a bridge was refused while a context owned this resource: the
    //   refused context would park on a wait that is not its own
    private bool $stale = false;
+   // ! Whether this resource was used while an Eviction was postponed inside
+   //   an Announcements listener: once that Eviction is delivered (here or by
+   //   another wait), abort any unfinished listener batch before reuse in finally
+   private bool $postponed = false;
 
 
    /**
@@ -205,7 +212,16 @@ class HTTP extends Resource implements Scheduling
    {
       $this->own();
 
-      $Response = $this->Client->request($method, $URI, $headers, $body);
+      try {
+         $Response = $this->Client->request($method, $URI, $headers, $body);
+      }
+      catch (Throwable $Throwable) {
+         if ($Throwable instanceof Eviction) {
+            $this->Client->abort();
+         }
+
+         throw $Throwable;
+      }
 
       // ? Event-driven mode is barred under reactor adoption — request()
       //   always yields the Response here
@@ -238,7 +254,17 @@ class HTTP extends Resource implements Scheduling
    public function drain (): static
    {
       $this->own();
-      $this->Client->drain();
+
+      try {
+         $this->Client->drain();
+      }
+      catch (Throwable $Throwable) {
+         if ($Throwable instanceof Eviction) {
+            $this->Client->abort();
+         }
+
+         throw $Throwable;
+      }
 
       return $this;
    }
@@ -253,6 +279,37 @@ class HTTP extends Resource implements Scheduling
       // ? A parked wait needs a deferred Fiber to park
       if ($Fiber === null) {
          throw new LogicException('HTTP response resource must be used inside a live deferred context — call it from defer(), before handing off to SSE or a nested defer().');
+      }
+
+      // ? Deliver any postponed Eviction before dispatching outbound HTTP I/O;
+      //   if this context opened a batch inside a DB listener while Eviction
+      //   was postponed and that Eviction has now been delivered (here or by
+      //   another resource/wait), abort the unfinished batch so `finally` sees
+      //   a clean client instead of a poisoned batch queue.
+      if (Evictions::$pending > 0) {
+         try {
+            $postponed = Evictions::check($Fiber);
+         }
+         catch (Eviction $Eviction) {
+            if ($this->Fiber === $Fiber) {
+               $this->postponed = false;
+               $this->Client->abort();
+            }
+
+            throw $Eviction;
+         }
+
+         if ($postponed) {
+            $this->postponed = true;
+         }
+         else if ($this->postponed && $this->Fiber === $Fiber) {
+            $this->postponed = false;
+            $this->Client->abort();
+         }
+      }
+      else if ($this->postponed && $this->Fiber === $Fiber) {
+         $this->postponed = false;
+         $this->Client->abort();
       }
 
       // ?: Already claimed by this context
@@ -274,8 +331,8 @@ class HTTP extends Resource implements Scheduling
 
       // ! The generation token proves the Fiber is a live deferred context —
       //   and it is the one lifecycle hook that fires whether the work
-      //   finishes or the peer leaves mid-wait (an evicted Fiber is never
-      //   resumed): either way the client is released, so no keep-alive
+      //   finishes or the peer leaves mid-wait (its wait throws, or its Fiber
+      //   is destroyed): either way the client is released, so no keep-alive
       //   connection outlives the deferral on the worker reactor
       // ? A handoff (SSE head, nested defer) settles the generation while its
       //   Fiber keeps running: settle() unpublishes the alias, so a settled
@@ -298,12 +355,13 @@ class HTTP extends Resource implements Scheduling
    private function release (): void
    {
       $this->Fiber = null;
+      $this->postponed = false;
 
       // ! Every generation dials afresh: abort() closes the pooled keep-alive
       //   connections too, so the next deferral pays one (parked) dial
       $this->Client->abort();
 
-      // @ The generation has settled and its Fiber is never resumed — retire
+      // @ The generation has settled and its wait never returns — retire
       //   the episode notifier it may still be parked on instead of leaving
       //   two descriptors to the cycle collector
       $this->Client->unpark();

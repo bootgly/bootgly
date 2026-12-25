@@ -192,6 +192,27 @@ return new Test(
             description: 'Only awaiters are told in a Fiber being destroyed: ' . json_encode([$kept, $told])
          );
 
+         // # A listener told at once, in the middle of a pool call, counts apart: it prepares a session
+         $checks = [];
+         $Do = static function (string $name) use (&$checks): void {
+            $checks[] = [Announcements::check(), Announcements::check(true)];
+
+            if ($name === 'event') {
+               new Fiber(static fn () => Announcements::interject(Events::Executed, 'in another Fiber'))->start();
+            }
+         };
+         Announcements::interject(Events::Executed, 'at once');
+         Announcements::$held++;
+         $emit('event');
+         Announcements::$held--;
+         Announcements::deliver();
+         $Do = null;
+         $checks[] = [Announcements::check(), Announcements::check(true)];
+         yield assert(
+            assertion: $checks === [[false, true], [true, true], [false, true], [false, false]],
+            description: 'Whether a listener runs, and which: ' . json_encode($checks)
+         );
+
          // # A query that ends where it is placed (SQLite), told inside it: the Fiber its listener
          //   suspends is gone once nobody holds it, with no garbage collection
          if (extension_loaded('sqlite3')) {

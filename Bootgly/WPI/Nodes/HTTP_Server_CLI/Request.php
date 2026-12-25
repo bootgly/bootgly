@@ -3468,38 +3468,45 @@ class Request
    }
 
    /**
-    * Per-request cleanup of uploaded temp files.
+    * Per-request cleanup of uploaded temp files and retained snapshot ledger.
     *
     * Replaces the previous `__destruct`. Called explicitly by the Encoder
     * finally block when `$this->hasFiles` is true. Skipping the destructor
     * removes a per-Request method frame on every shutdown (was 7.94% of CPU
     * on the static-route hot path, where no files exist).
+    *
+    * @param bool $release Whether to also release the retained `Bodies`
+    *    reservation in `Buffers`. Pass `false` when an evicted Fiber still
+    *    retains this snapshot during `Evictions::$grace` so temp upload files
+    *    are unlinked immediately while worker memory remains accounted.
     */
-   public function clean (): void
+   public function clean (bool $release = true): void
    {
       // @ Give back the worker-ledger bytes a deferred snapshot was holding.
       //   Only a Request built by `capture()` ever owns one, so this is a
       //   single null read for every other caller.
-      $Bodies = $this->Bodies;
-      if ($Bodies !== null) {
-         $Bodies->release();
-         $this->Bodies = null;
+      if ($release) {
+         $Bodies = $this->Bodies;
+         if ($Bodies !== null) {
+            $Bodies->release();
+            $this->Bodies = null;
 
-         // ! Every strong edge to the token drops — this Request's, the one
-         //   `capture()` gave the snapshot's head and the one the head gave
-         //   the cookie jar the deferred work built — so the token and its
-         //   `Buffers` are freed by refcount here, outside the cycle
-         //   collector. That jar goes with it: it refers back to the head,
-         //   and the pair would outlive the snapshot as garbage.
-         //   - Only the snapshot's own token is revoked: one the head or its
-         //     jar came to hold in its place is left untouched.
-         //   - Released, the token charges nothing more: a cookie parse after
-         //     this point stays free either way, and the destructors remain
-         //     the safety net of a snapshot dropped without `clean()`, which
-         //     credit nothing twice (`release()` is idempotent).
-         //   - Only a snapshot reaches this branch: a live Request (cleaned
-         //     for its uploads) never builds its jar here.
-         $this->Header->revoke($Bodies);
+            // ! Every strong edge to the token drops — this Request's, the one
+            //   `capture()` gave the snapshot's head and the one the head gave
+            //   the cookie jar the deferred work built — so the token and its
+            //   `Buffers` are freed by refcount here, outside the cycle
+            //   collector. That jar goes with it: it refers back to the head,
+            //   and the pair would outlive the snapshot as garbage.
+            //   - Only the snapshot's own token is revoked: one the head or its
+            //     jar came to hold in its place is left untouched.
+            //   - Released, the token charges nothing more: a cookie parse after
+            //     this point stays free either way, and the destructors remain
+            //     the safety net of a snapshot dropped without `clean()`, which
+            //     credit nothing twice (`release()` is idempotent).
+            //   - Only a snapshot reaches this branch: a live Request (cleaned
+            //     for its uploads) never builds its jar here.
+            $this->Header->revoke($Bodies);
+         }
       }
 
       if ($this->Cancellation !== null && $this->Cancellation->settled) {

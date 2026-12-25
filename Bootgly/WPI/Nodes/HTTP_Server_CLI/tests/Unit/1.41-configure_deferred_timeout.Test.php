@@ -19,6 +19,7 @@ return new Test(
    test: new Assertions(Case: function (): Generator {
       // ! Statics survive the suite: snapshot every one configure() writes
       $oldDeferred = Response::$deferredTimeout;
+      $oldEviction = Response::$deferredEviction;
       $oldIdle = TCP_Server_CLI::$connectionIdleTimeout;
       $OldHTTPProtocols = HTTP_Server_CLI::$protocols;
       $oldHTTP2 = HTTP_Server_CLI::$enableHTTP2;
@@ -71,9 +72,44 @@ return new Test(
             description: 'connectionIdleTimeout seeds the transport static — '
                . var_export(TCP_Server_CLI::$connectionIdleTimeout, true)
          );
+
+         // @@ E) Response\Configs(deferredEviction:) seeds, preserves, and restores Response::$deferredEviction
+         $Server->configure(
+            new HTTP_Server_CLI\Configs(host: '127.0.0.1', port: 0, workers: 1),
+            new HTTP_Server_CLI\Response\Configs(deferredEviction: true)
+         );
+
+         yield assert(
+            assertion: Response::$deferredEviction === true,
+            description: 'deferredEviction: true seeds Response::$deferredEviction — '
+               . var_export(Response::$deferredEviction, true)
+         );
+
+         $Server->configure(
+            new HTTP_Server_CLI\Configs(host: '127.0.0.1', port: 0, workers: 1),
+            new HTTP_Server_CLI\Response\Configs
+         );
+
+         yield assert(
+            assertion: Response::$deferredEviction === true,
+            description: 'omitting deferredEviction preserves Response::$deferredEviction — '
+               . var_export(Response::$deferredEviction, true)
+         );
+
+         $Server->configure(
+            new HTTP_Server_CLI\Configs(host: '127.0.0.1', port: 0, workers: 1),
+            new HTTP_Server_CLI\Response\Configs(deferredEviction: false)
+         );
+
+         yield assert(
+            assertion: Response::$deferredEviction === false,
+            description: 'deferredEviction: false restores Response::$deferredEviction — '
+               . var_export(Response::$deferredEviction, true)
+         );
       }
       finally {
          Response::$deferredTimeout = $oldDeferred;
+         Response::$deferredEviction = $oldEviction;
          TCP_Server_CLI::$connectionIdleTimeout = $oldIdle;
          HTTP_Server_CLI::$protocols = $OldHTTPProtocols;
          HTTP_Server_CLI::$enableHTTP2 = $oldHTTP2;

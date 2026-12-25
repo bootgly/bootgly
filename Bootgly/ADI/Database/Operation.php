@@ -75,6 +75,8 @@ class Operation
 
    // * Metadata
    public private(set) float $deadline;
+   /** Monotonic retry counter incremented by `retry()`. */
+   public private(set) int $attempts = 0;
    /** Another pool may still run it, should it fail. */
    public bool $retriable {
       get => $this->FallbackPool !== null
@@ -175,6 +177,7 @@ class Operation
       $this->quarantine = false;
       $this->state = OperationStates::Pending;
       $this->deadline = $this->timeout > 0.0 ? microtime(true) + $this->timeout : 0.0;
+      $this->attempts++;
 
       return $this;
    }

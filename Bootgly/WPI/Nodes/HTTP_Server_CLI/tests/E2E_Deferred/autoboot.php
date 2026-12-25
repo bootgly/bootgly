@@ -185,7 +185,9 @@ return new Suite(
       '10.7-authentication_mode_bound_ends_with_its_generation',
       // # Response::sleep(): a timer-parked deferral never blocks the worker
       '13.1-sleep_parks_without_blocking',
-      // # 1.6.0: deferrals that wait for the only connection take their turns
+      // # 1.6.0: opt-in Eviction lifecycle, RSRC-24/RSRC-25 and grace/boundary guards
+      '14.1-work_ends_by_itself_after_its_client_left',
+      // # 1.6.0 guard: deferrals that wait for the only connection take their turns
       '14.2-transactions_take_turns_on_one_connection',
       // # 1.6.0: the Fiber of a client that left is never lent to the next deferral
       '14.3-destroyed_fiber_is_not_lent_again',

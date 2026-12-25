@@ -56,6 +56,7 @@ use Bootgly\ABI\Data\URI;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\IO\Resolver;
+use Bootgly\ACI\Events\Abandonment;
 use Bootgly\API\Security\JWT\Remote\Response;
 
 
@@ -652,6 +653,9 @@ class Remote implements KeyResolver
       try {
          $result = $Operation($Cache);
       }
+      catch (Abandonment $Abandonment) {
+         throw $Abandonment;
+      }
       catch (Throwable $Throwable) {
          $class = $Throwable::class;
          $this->bypass = $this->Clock->tick + $this->cooldown * 1_000_000_000;
@@ -682,6 +686,9 @@ class Remote implements KeyResolver
          $Fetched = $this->Fetcher !== null
             ? ($this->Fetcher)($this->URI)
             : $this->pull();
+      }
+      catch (Abandonment $Abandonment) {
+         throw $Abandonment;
       }
       catch (Throwable) {
          return Failures::Network;

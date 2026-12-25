@@ -2625,9 +2625,11 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          }
       }
 
+      $Active = $Fiber;
+      unset($Fiber);
       try {
          $result = $this->Fibers->schedule(
-            $Fiber,
+            $Active,
             $value,
             $flag,
             $this->reads,
@@ -2691,9 +2693,11 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
     */
    public function interrupt (Fiber $Fiber, Throwable $Throwable): bool
    {
+      $Active = $Fiber;
+      unset($Fiber);
       try {
          return $this->Fibers->interrupt(
-            $Fiber,
+            $Active,
             $Throwable,
             $this->reads,
             $this->writes,

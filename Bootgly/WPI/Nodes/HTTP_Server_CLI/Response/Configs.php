@@ -37,18 +37,26 @@ class Configs implements Configuring
    public private(set) null|array $Resources;
    /** Seconds a deferred response may stay parked before it times out (`0` = unbounded). */
    public private(set) null|int|float $deferredTimeout;
+   /**
+    * Whether deferred responses throw `Response\Eviction` when their client
+    * leaves (`false` = destroy the Fiber directly, the 1.x default).
+    */
+   public private(set) null|bool $deferredEviction;
 
 
    /**
     * @param Argument $Named Guard slot — never pass it; it only rejects positional calls.
     * @param null|array<array-key,mixed> $Resources Lazy response resource factories, by name — every value must be a Closure.
+    * @param null|int|float $deferredTimeout Default budget in seconds for deferred responses (`0` = unbounded).
+    * @param null|bool $deferredEviction Whether deferred responses throw `Response\Eviction` when their client leaves.
     *
     * @throws InvalidArgumentException When a factory is not a named Closure.
     */
    public function __construct (
       Argument $Named = Argument::Undefined,
       null|array $Resources = null,
-      null|int|float $deferredTimeout = null
+      null|int|float $deferredTimeout = null,
+      null|bool $deferredEviction = null
    )
    {
       // ? Validate here, not at apply time — a factory rejected halfway through
@@ -72,5 +80,6 @@ class Configs implements Configuring
       /** @var null|array<string,Closure> $Resources — proved by the loop above */
       $this->Resources = $Resources;
       $this->deferredTimeout = $deferredTimeout;
+      $this->deferredEviction = $deferredEviction;
    }
 }

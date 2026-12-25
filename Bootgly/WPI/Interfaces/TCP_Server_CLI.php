@@ -5687,7 +5687,7 @@ class TCP_Server_CLI implements Servers
             $this->drainDeadline = $deadline;
          }
          if (isSet(self::$Event)) {
-            if (count(Connections::$Connections) === 0 || hrtime(true) >= $this->drainDeadline) {
+            if ((count(Connections::$Connections) === 0 && $this->linger() === false) || hrtime(true) >= $this->drainDeadline) {
                $this->DrainPass = null;
                self::$Event->loop = false; // @phpstan-ignore-line (property on the loop implementations)
 
@@ -5771,14 +5771,15 @@ class TCP_Server_CLI implements Servers
       }
 
       // ? Already idle — break the loop at once (the common lightly-loaded case).
-      if (count(Connections::$Connections) === 0) {
+      if (count(Connections::$Connections) === 0 && $this->linger() === false) {
          self::$Event->loop = false; // @phpstan-ignore-line (property on the loop implementations)
          return;
       }
 
       // @@ Otherwise poll (on the worker's timer owner): break the loop once the
-      //    in-flight connections have drained or the budget expires. Breaking
-      //    the loop returns from work() → stop() → the forked child exits.
+      //    in-flight connections and lingering cleanups have drained or the
+      //    budget expires. Breaking the loop returns from work() → stop() → the
+      //    forked child exits.
       $Pass = function (): void {
          try {
             // @ A resident session established since leaves too
@@ -5791,7 +5792,7 @@ class TCP_Server_CLI implements Servers
             Throwables::notify($Throwable, ['origin' => 'worker.drain', 'phase' => 'tick']);
          }
 
-         if (count(Connections::$Connections) === 0 || hrtime(true) >= $this->drainDeadline) {
+         if ((count(Connections::$Connections) === 0 && $this->linger() === false) || hrtime(true) >= $this->drainDeadline) {
             $this->DrainPass = null;
             self::$Event->loop = false; // @phpstan-ignore-line (property on the loop implementations)
          }
@@ -5872,6 +5873,16 @@ class TCP_Server_CLI implements Servers
    protected function shed (): void
    {
       // ...
+   }
+   /**
+    * Check whether this worker still has detached work ending after its
+    * connections closed (e.g. evicted deferrals finishing their `finally`
+    * blocks during the grace window). A drain waits while this returns true,
+    * still bounded by `drainDeadline`.
+    */
+   protected function linger (): bool
+   {
+      return false;
    }
    /**
     * Close, on a reload, the connections that never said a word: nothing was

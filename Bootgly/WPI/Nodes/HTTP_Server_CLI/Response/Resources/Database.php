@@ -28,6 +28,7 @@ use InvalidArgumentException;
 use RuntimeException;
 use Stringable;
 use Throwable;
+use WeakMap;
 use WeakReference;
 
 use const Bootgly\WPI;
@@ -46,34 +47,34 @@ use Bootgly\ADI\Databases\SQL\Transaction;
 use Bootgly\API\Environment\Configs;
 use Bootgly\API\Environment\Configs\Config;
 use Bootgly\API\Environment\Configs\DatabaseConfig;
+use Bootgly\WPI\Endpoints\Servers\Disconnecting;
 use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Eviction;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Evictions;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource;
-use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource\Blockable;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource\Scheduling;
 
 
 /**
  * HTTP response resource for awaiting async SQL database operations.
  *
- * A wait that never comes back — refused by the reactor, interrupted, or a
- * request Fiber destroyed on client disconnect or eviction — withdraws what it
- * left in flight, so the pool takes the slot back at once. A refused or
- * interrupted wait does so inside a transaction too: its error reaches the
- * work, and withdrawing a statement on the reserved connection severs that
- * session. The one exception is the transaction a destroyed Fiber had open
- * inside `transact()` — in its work, its commit, or the rollback of a failed
- * work: it is not withdrawn, but adopted by a detached Fiber on the worker
- * reactor that drains it and rolls it back on its own session, which is
- * reset — advisory locks, LISTEN — before the next caller gets it.
+ * A wait that never comes back — refused by the reactor, interrupted, ended
+ * because the client left, or cut with a request Fiber that is destroyed —
+ * withdraws what it left in flight, so the pool takes the slot back at once. A
+ * refused or interrupted wait does so inside a transaction too: its error
+ * reaches the work, and withdrawing a statement on the reserved connection
+ * severs that session. The one exception is the transaction a client that left,
+ * or a destroyed Fiber, had open inside `transact()` — in its work, its commit,
+ * or the rollback of a failed work: it is not withdrawn, but adopted by a
+ * detached Fiber on the worker reactor that drains it and rolls it back on its
+ * own session, which is reset — advisory locks, LISTEN — before the next caller
+ * gets it.
  */
-class Database extends Resource implements Awaiting, Scheduling
+class Database extends Resource implements Awaiting, Disconnecting, Scheduling
 {
-   use Blockable;
-
-
    // * Config
    public SQL $Database;
    /** Default page size when the request omits `limit`. */
@@ -119,6 +120,22 @@ class Database extends Resource implements Awaiting, Scheduling
    //   cycle only the collector could break. paginate() reads it from here.
    /** @var null|WeakReference<Response> */
    private null|WeakReference $Reference = null;
+   // ! Owning Cancellation generation of `$this->Transaction` so `disconnect()`
+   //   never abandons another request's live transaction on a shared Database.
+   private null|Cancellation $TransactionGeneration = null;
+   /**
+    * Overflow active transactions keyed by object id, used only when multiple
+    * Fibers concurrently enter `transact()` on one shared `Database` instance.
+    *
+    * @var array<int,array{0:Transaction,1:Cancellation}>
+    */
+   private array $Transactions = [];
+   // ! Fast 1-slot cache of the last Cancellation generation relayed to
+   //   `$this->disconnect()`, plus a lazy WeakMap for concurrent shared-Database
+   //   generations so alternating Fibers never push duplicate relay entries.
+   private null|Cancellation $Relayed = null;
+   /** @var null|WeakMap<Cancellation,true> */
+   private null|WeakMap $ExtraRelayed = null;
 
 
    public function __construct (SQL $Database)
@@ -247,6 +264,9 @@ class Database extends Resource implements Awaiting, Scheduling
     */
    public function clean (): void
    {
+      if ($this->Relayed !== null && $this->Relayed->settled) {
+         $this->Relayed = null;
+      }
       $Response = $this->Response;
 
       // ? Unbound, or already released
@@ -256,6 +276,36 @@ class Database extends Resource implements Awaiting, Scheduling
 
       $this->Reference = WeakReference::create($Response);
       $this->Response = null;
+   }
+
+   /**
+    * Abandon only active `transact()` transactions whose owning generation
+    * cancelled (zero-allocation `Cancellation::relay()` target; safe when one
+    * `Database` instance is shared across concurrent requests).
+    *
+    * @internal
+    */
+   public function disconnect (): void
+   {
+      if ($this->Relayed !== null && $this->Relayed->settled) {
+         $this->Relayed = null;
+      }
+
+      if ($this->Transaction !== null && $this->TransactionGeneration?->cancelled === true) {
+         $this->Transaction->abandon();
+      }
+
+      if ($this->Transactions !== []) {
+         foreach ($this->Transactions as $id => [$Transaction, $Generation]) {
+            if ($Generation->cancelled) {
+               $Transaction->abandon();
+               unset($this->Transactions[$id]);
+            }
+            else if ($Generation->settled) {
+               unset($this->Transactions[$id]);
+            }
+         }
+      }
    }
 
    /**
@@ -395,6 +445,12 @@ class Database extends Resource implements Awaiting, Scheduling
     */
    public function query (string|Builder|Query $query, array $parameters = [], null|object $Scope = null): Operation
    {
+      // ? Deliver any postponed Eviction before creating or preparing an
+      //   operation (stops synchronous drivers like SQLite ahead of await()).
+      if (Evictions::$pending > 0) {
+         Evictions::check();
+      }
+
       // ? The transaction is this context's only while the context that opened it
       //   is the one asking. Anyone else falls through to the pool, which is
       //   what they would have got before a transaction was ever open.
@@ -432,17 +488,26 @@ class Database extends Resource implements Awaiting, Scheduling
     *
     * Inside the work `defer()` started, the worker answers other requests
     * meanwhile. Anywhere else — a route that awaits directly, a `finally` once
-    * the client left — the wait is synchronous: the worker sleeps until the
-    * operation ends.
+    * the client left (without eviction) — the wait is synchronous: the worker
+    * sleeps until the operation ends.
+    *
+    * When eviction is enabled and the client leaves meanwhile, an `Eviction`
+    * is thrown from here and the operation is withdrawn. A statement of an open
+    * transaction is waited for first: the transaction takes one at a time, and
+    * a `finally` of the work may still use it.
     */
    public function await (Operation $Operation): Operation
    {
       // ! Hoisted out of the loop — the binding cannot change mid-await
       $Wait = null;
       $returned = false;
-      $thrown = false;
+      $Thrown = null;
 
       try {
+         if (Evictions::$pending > 0) {
+            Evictions::check();
+         }
+
          while ($Operation->finished === false) {
             $Operation = $this->Database->advance($Operation);
 
@@ -469,7 +534,7 @@ class Database extends Resource implements Awaiting, Scheduling
 
             // ? Nothing parked: a synchronous wait
             if ($Waited instanceof Response && $Waited->parked === false) {
-               $this->block($this->Database, [$Operation]);
+               $this->Database->block([$Operation]);
             }
 
             // ! Disarmed before advancing: awake, this context observes its own
@@ -484,18 +549,22 @@ class Database extends Resource implements Awaiting, Scheduling
          return $Operation;
       }
       catch (Throwable $Throwable) {
-         $thrown = true;
+         $Thrown = $Throwable;
+
+         if ($Throwable instanceof Eviction) {
+            $this->finish([$Operation]);
+         }
 
          throw $Throwable;
       }
       finally {
-         // ? The wait never came back: refused, interrupted, or the Fiber is
-         //   being destroyed (only this block runs then) — nobody will advance
-         //   the operation again, so its connection is taken back here. A
-         //   destroyed Fiber leaves its open transaction's operation to the
-         //   transact() frame that adopts it (see withdraw()).
+         // ? The wait never came back: refused, interrupted, evicted, or the
+         //   Fiber is being destroyed (only this block runs then) — nobody
+         //   will advance the operation again, so its connection is taken back
+         //   here. An evicted or destroyed Fiber leaves its open transaction's
+         //   operation to the transact() frame that adopts it (see withdraw()).
          if ($returned === false) {
-            $this->withdraw([$Operation], $thrown);
+            $this->withdraw([$Operation], $Thrown);
          }
       }
    }
@@ -512,9 +581,13 @@ class Database extends Resource implements Awaiting, Scheduling
       // ! Hoisted out of the loop — the binding cannot change mid-drain
       $Wait = null;
       $returned = false;
-      $thrown = false;
+      $Thrown = null;
 
       try {
+         if (Evictions::$pending > 0) {
+            Evictions::check();
+         }
+
          while (true) {
             foreach ($Operations as $id => $Operation) {
                if ($Operation->finished) {
@@ -565,7 +638,7 @@ class Database extends Resource implements Awaiting, Scheduling
 
             // ? Nothing parked: a synchronous wait
             if ($Waited instanceof Response && $Waited->parked === false) {
-               $this->block($this->Database, $Operations);
+               $this->Database->block($Operations);
             }
 
             // ! Disarmed before advancing: awake, this context observes its own
@@ -584,15 +657,19 @@ class Database extends Resource implements Awaiting, Scheduling
          return $Operations;
       }
       catch (Throwable $Throwable) {
-         $thrown = true;
+         $Thrown = $Throwable;
+
+         if ($Throwable instanceof Eviction) {
+            $this->finish($Operations);
+         }
 
          throw $Throwable;
       }
       finally {
          // ? Same as await(): whatever the group still has in flight is
-         //   withdrawn — but for a destroyed Fiber's open transaction.
+         //   withdrawn — but for an evicted or destroyed Fiber's open transaction.
          if ($returned === false) {
-            $this->withdraw($Operations, $thrown);
+            $this->withdraw($Operations, $Thrown);
          }
       }
    }
@@ -628,11 +705,21 @@ class Database extends Resource implements Awaiting, Scheduling
       //   unwind below gives back exactly the levels this call opened.
       /** @var null|Fiber<mixed,mixed,mixed,mixed> $Current */
       $Current = Fiber::getCurrent();
+
+      // ? Deliver any postponed Eviction before starting a transaction (even
+      //   on synchronous drivers like SQLite that never call `$Wait()`).
+      if (Evictions::$pending > 0) {
+         Evictions::check($Current);
+      }
+
       $Transaction = $this->Fiber?->get() === $Current ? $this->Transaction : null;
       // ! Only a weak handle crosses into the work: a strong local kept on the
       //   Fiber's own stack made it unreachable only through a GC run, and a
       //   destroyed request left its transaction open until then.
       $Context = $Current === null ? null : WeakReference::create($Current);
+      // ! The request this unit of work begins for: cancelled at its end, its
+      //   client left meanwhile
+      $Generation = $Current === null ? null : Cancellation::fetch($Current);
       unset($Current);
 
       if ($Transaction === null) {
@@ -643,6 +730,32 @@ class Database extends Resource implements Awaiting, Scheduling
       else {
          $entry = $Transaction->depth;
          $Begin = $Transaction->begin();
+      }
+
+      // ! Abandon the transaction the moment `$Generation` cancels — even when
+      //   the callback was parked in `$Response->sleep()` rather than a DB
+      //   query (where `withdraw()` never runs) — via deduplicated `relay()` so
+      //   normal commits pay zero closure allocation or callback overhead and
+      //   shared `Database` instances never accumulate duplicate relay entries.
+      if ($Generation !== null) {
+         if ($this->Relayed === $Generation) {
+            // Already relayed on primary slot
+         }
+         else if ($this->ExtraRelayed !== null && isset($this->ExtraRelayed[$Generation])) {
+            // Already relayed on overflow map; promote if primary slot settled
+            if ($this->Relayed === null || $this->Relayed->settled) {
+               $this->Relayed = $Generation;
+            }
+         }
+         else if ($this->Relayed === null || $this->Relayed->settled) {
+            $this->Relayed = $Generation;
+            $Generation->relay($this);
+         }
+         else {
+            $this->ExtraRelayed ??= new WeakMap;
+            $this->ExtraRelayed[$Generation] = true;
+            $Generation->relay($this);
+         }
       }
 
       // ! For the length of the unit of work — its BEGIN, the callback and the
@@ -658,14 +771,23 @@ class Database extends Resource implements Awaiting, Scheduling
       //   path: the outermost frame has settled by then, so its awaits are
       //   not adopted, while a nested frame's still belong to the outer one.
       $Previous = $this->Transaction;
+      $PreviousGeneration = $this->TransactionGeneration;
       $Owner = $this->Fiber;
       $begun = false;
       $settled = false;
       $rolling = false;
 
+      if ($Previous !== null && $Previous !== $Transaction && $PreviousGeneration !== null) {
+         $this->Transactions[spl_object_id($Previous)] = [$Previous, $PreviousGeneration];
+      }
+      if ($this->Transactions !== [] && $Generation !== null) {
+         $this->Transactions[spl_object_id($Transaction)] = [$Transaction, $Generation];
+      }
+
       try {
          try {
             $this->Transaction = $Transaction;
+            $this->TransactionGeneration = $Generation;
             $this->Fiber = $Context;
 
             // @ Awaited inside the teardown region, so a Fiber destroyed while
@@ -678,6 +800,24 @@ class Database extends Resource implements Awaiting, Scheduling
             $begun = true;
 
             $result = $work($Transaction, $this);
+
+            // ? Its client left while it waited, and the work went on (caught
+            //   the `Eviction`, or caught an error its own `finally` threw
+            //   while the Fiber was being destroyed): what it wrote may be half
+            //   of what it meant to — never commit it
+            $Current = Fiber::getCurrent();
+
+            if ($Generation?->cancelled === true) {
+               $Transaction->abandon();
+
+               if ($Current !== null && Cancellation::fetch($Current) !== null) {
+                  throw new Eviction;
+               }
+
+               throw new RuntimeException('SQL transaction was abandoned: it can only be rolled back.');
+            }
+
+            unset($Current);
 
             // @@ The work may have opened nested levels and left them open. One
             //    commit() at `depth > 1` releases a savepoint, so the outer
@@ -706,8 +846,21 @@ class Database extends Resource implements Awaiting, Scheduling
             while ($Transaction->depth > $entry);
          }
          finally {
-            $this->Transaction = $Previous;
-            $this->Fiber = $Owner;
+            if ($entry === 0 && $this->Transactions !== []) {
+               unset($this->Transactions[spl_object_id($Transaction)]);
+            }
+            if ($this->Transaction === $Transaction) {
+               if ($Previous !== null && $Previous !== $Transaction && $Previous->depth === 0) {
+                  $this->Transaction = null;
+                  $this->TransactionGeneration = null;
+                  $this->Fiber = null;
+               }
+               else {
+                  $this->Transaction = $Previous;
+                  $this->TransactionGeneration = $PreviousGeneration;
+                  $this->Fiber = $Owner;
+               }
+            }
          }
 
          $settled = true;
@@ -717,14 +870,20 @@ class Database extends Resource implements Awaiting, Scheduling
          return $result;
       }
       catch (Throwable $Throwable) {
-         // ? The Fiber is being destroyed and the work's own unwinding threw —
-         //   a `finally` that queries, a destructor. Nothing here can await a
-         //   rollback, and composing one would discard the statement left in
-         //   flight for the adopter, dropping its session outside the pool's
-         //   accounting. Left unsettled, the finally below adopts it.
+         // ? The client left meanwhile, a postponed Eviction landed on BEGIN,
+         //   or the Fiber is being destroyed and the work's own unwinding
+         //   threw — a `finally` that queries, a destructor. Nobody waits for
+         //   the rollback, a destroyed Fiber cannot await one, and composing it
+         //   would discard the statement left in flight for the adopter,
+         //   dropping its session outside the pool's accounting. Left
+         //   unsettled, the finally below adopts it.
          $Current = Fiber::getCurrent();
 
-         if ($Current !== null && $this->Destroyed?->get() === $Current) {
+         if (
+            $Generation?->cancelled === true
+            || ($begun === false && $Throwable instanceof Eviction)
+            || ($Current !== null && $this->Destroyed?->get() === $Current)
+         ) {
             // ? One that never began left nothing to adopt: code that goes on
             //   and asks again would only pile up adopters.
             $settled = $begun === false && $Begin?->state === OperationStates::Failed;
@@ -746,7 +905,21 @@ class Database extends Resource implements Awaiting, Scheduling
          //   adopter (see withdraw()), as during the work. A nested frame's
          //   rollbacks run on the outer surface, the same transaction, already.
          if ($entry === 0) {
+            if (
+               $this->Transaction !== null
+               && $this->Transaction !== $Transaction
+               && $this->TransactionGeneration !== null
+            ) {
+               $this->Transactions[spl_object_id($this->Transaction)] = [
+                  $this->Transaction,
+                  $this->TransactionGeneration,
+               ];
+            }
+            if ($this->Transactions !== [] && $Generation !== null) {
+               $this->Transactions[spl_object_id($Transaction)] = [$Transaction, $Generation];
+            }
             $this->Transaction = $Transaction;
+            $this->TransactionGeneration = $Generation;
             $this->Fiber = $Context;
             $rolling = true;
          }
@@ -773,6 +946,13 @@ class Database extends Resource implements Awaiting, Scheduling
                try {
                   $this->await($Transaction->rollback());
                }
+               catch (Eviction) {
+                  // ? The client left during the rollback: let the Eviction
+                  //   out so a `catch (RuntimeException)` retry loop stops
+                  //   instead of starting again for a client that left; the
+                  //   finally below still hands the rollback to the adopter
+                  throw new Eviction($Throwable);
+               }
                catch (Throwable) {
                   // Preserve the original work failure.
                }
@@ -787,8 +967,21 @@ class Database extends Resource implements Awaiting, Scheduling
          }
          finally {
             if ($entry === 0) {
-               $this->Transaction = $Previous;
-               $this->Fiber = $Owner;
+               if ($this->Transactions !== []) {
+                  unset($this->Transactions[spl_object_id($Transaction)]);
+               }
+               if ($this->Transaction === $Transaction) {
+                  if ($Previous !== null && $Previous !== $Transaction && $Previous->depth === 0) {
+                     $this->Transaction = null;
+                     $this->TransactionGeneration = null;
+                     $this->Fiber = null;
+                  }
+                  else {
+                     $this->Transaction = $Previous;
+                     $this->TransactionGeneration = $PreviousGeneration;
+                     $this->Fiber = $Owner;
+                  }
+               }
             }
          }
 
@@ -819,6 +1012,23 @@ class Database extends Resource implements Awaiting, Scheduling
          // @phpstan-ignore-next-line (a destroyed Fiber skips the try and the catch)
          if ($entry === 0 && ($settled === false || $rolling)) {
             $Operation = $Transaction->Operation;
+            // ? An operation never written to the wire (`Pending` / `Queued`)
+            //   must not be transmitted by the adopter after client disconnect:
+            //   cancel/withdraw it locally so `adopt()` rolls back directly.
+            if (
+               $Operation !== null
+               && $Operation->finished === false
+               && ($Operation->state === OperationStates::Pending || $Operation->state === OperationStates::Queued)
+            ) {
+               try {
+                  $Operation->lock
+                     ? $this->Database->withdraw($Operation)
+                     : $this->Database->cancel($Operation);
+               }
+               catch (Throwable) {
+                  // ? Severed below if still unfinished
+               }
+            }
             $Pending = $Operation !== null && $Operation->finished === false ? [$Operation] : [];
             $adopted = false;
 
@@ -837,38 +1047,87 @@ class Database extends Resource implements Awaiting, Scheduling
    }
 
    /**
-    * Withdraw what a wait that never came back leaves in flight.
+    * Wait for the statements of a transaction that a client that left had in
+    * flight, before its `Eviction` goes on: the Fiber lives, and the `finally`
+    * blocks it reaches may use the transaction, or end it. The ones that begin
+    * or end a transaction of `transact()` are its adopter's.
     *
     * @param array<int,Operation> $Operations
     */
-   private function withdraw (array $Operations, bool $thrown): void
+   private function finish (array $Operations): void
    {
-      // ! A destroyed Fiber (nothing thrown) leaves the operation its open
-      //   transaction tracks in flight — its BEGIN, a statement, a savepoint
-      //   or the final COMMIT: the outermost transact() frame adopts it (see
-      //   adopt()), and withdrawing it here would sever the very session the
-      //   adopter drains it on. Only this context's transaction qualifies, and
-      //   only while transact() holds it as the surface: a refused or
-      //   interrupted wait, a stranger context, or the outermost frame's
-      //   rollback path after a failed work still withdraws.
+      $Tracked = $this->track();
+
+      // @@
+      foreach ($Operations as $Operation) {
+         $Connection = $Operation->Connection;
+         $Pool = $Operation->Pool ?? $this->Database->Pool;
+         $reserved = $Connection !== null && isset($Pool->locked[spl_object_id($Connection)]);
+         $bound = $Operation === $Tracked
+            ? $Operation->lock === false && $Operation->unlock === false
+            : ($Operation->unlock || ($Operation->lock === false && $reserved));
+
+         if (
+            $bound
+            && $Operation->finished === false
+            && $Operation->state !== OperationStates::Pending
+            && $Operation->state !== OperationStates::Queued
+         ) {
+            $this->await($Operation);
+         }
+      }
+   }
+
+   /**
+    * Track the last operation of the transaction the running context has open
+    * inside `transact()`, if any.
+    */
+   private function track (): null|Operation
+   {
+      return $this->Transaction !== null && $this->Fiber?->get() === Fiber::getCurrent()
+         ? $this->Transaction->Operation
+         : null;
+   }
+
+   /**
+    * Withdraw what a wait that never came back leaves in flight.
+    *
+    * @param array<int,Operation> $Operations
+    * @param null|Throwable $Thrown What ended the wait; `null` in a Fiber that
+    *    is being destroyed.
+    */
+   private function withdraw (array $Operations, null|Throwable $Thrown): void
+   {
+      // ! A client that left, and a destroyed Fiber (nothing thrown), leave the
+      //   operation their open transaction tracks in flight — its BEGIN, a
+      //   statement, a savepoint or the final COMMIT: the outermost transact()
+      //   frame adopts it (see adopt()), and withdrawing it here would sever
+      //   the very session the adopter drains it on. Only this context's
+      //   transaction qualifies, and only while transact() holds it as the
+      //   surface: a refused or interrupted wait, a stranger context, or the
+      //   outermost frame's rollback path after a failed work still withdraws.
+      $orphaned = $Thrown === null || $Thrown instanceof Eviction;
       $Adoptable = null;
       /** @var null|Fiber<mixed,mixed,mixed,mixed> $Current */
       $Current = Fiber::getCurrent();
 
       // ? One already destroyed is told by that record: what its `finally`
       //   asked for is left to the adopter as well, whatever its wait threw
-      if ($thrown === false || ($Current !== null && $this->Destroyed?->get() === $Current)) {
+      if ($orphaned || ($Current !== null && $this->Destroyed?->get() === $Current)) {
          // ! Only a destroyed Fiber's wait comes back with nothing thrown:
          //   recorded, so a throw from the rest of its unwinding is told apart
          //   from a failed work (see transact()).
-         if ($Current !== null) {
+         if ($Thrown === null && $Current !== null) {
             $this->Destroyed = WeakReference::create($Current);
          }
 
          if ($this->Transaction !== null && $this->Fiber?->get() === $Current) {
             $Adoptable = $this->Transaction->Operation;
-            // ! The `finally` blocks the Fiber still runs may ask it for more:
-            //   refused there for ever, work that retries would never end.
+
+            // ! Abandon on both Fiber destruction and Eviction: `query()` and
+            //   `rollback()` remain usable in `finally` once `finish()` drains
+            //   the in-flight statement, while manual `commit()` at depth 1 is
+            //   refused so half-done work can never commit.
             $this->Transaction->abandon();
          }
       }
@@ -890,11 +1149,11 @@ class Database extends Resource implements Awaiting, Scheduling
          return;
       }
 
-      // ? A destroyed Fiber has no exception in flight and nobody to report
-      //   to: a failed withdrawal must not turn its unwinding into an error
-      //   that runs handler code inside a Fiber that can no longer suspend.
-      //   Under an exception it propagates, chained to the one in flight.
-      if ($thrown === false) {
+      // ? Nobody to report to: a failed withdrawal must not turn the unwinding
+      //   of a destroyed Fiber into an error that runs handler code inside a
+      //   Fiber that can no longer suspend. Under any other exception it
+      //   propagates, chained to the one in flight.
+      if ($orphaned) {
          try {
             $this->Database->withdraw(...array_values($Unfinished));
          }

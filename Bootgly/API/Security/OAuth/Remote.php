@@ -43,6 +43,7 @@ use Bootgly\ABI\Data\URI;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\IO\Resolver;
+use Bootgly\ACI\Events\Abandonment;
 use Bootgly\API\Security\OAuth\Failure\Kinds;
 use Bootgly\API\Security\OAuth\Remote\Request;
 use Bootgly\API\Security\OAuth\Remote\Response;
@@ -239,6 +240,9 @@ class Remote
       if ($this->Fetcher !== null) {
          try {
             $Response = ($this->Fetcher)($Request);
+         }
+         catch (Abandonment $Abandonment) {
+            throw $Abandonment;
          }
          catch (Failure $Failure) {
             throw $Failure;

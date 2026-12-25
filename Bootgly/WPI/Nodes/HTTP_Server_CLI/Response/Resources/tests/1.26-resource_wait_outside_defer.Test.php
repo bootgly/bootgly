@@ -23,6 +23,7 @@ use function fopen;
 use function function_exists;
 use function getrusage;
 use function hrtime;
+use function is_resource;
 use function json_encode;
 use function max;
 use function microtime;
@@ -42,7 +43,6 @@ use Bootgly\ADI\Databases\KV\Operation as KVOperation;
 use Bootgly\ADI\Databases\SQL;
 use Bootgly\ADI\Databases\SQL\Operation as SQLOperation;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
-use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource\Blockable;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\Database;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\KV;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Deferred\Backend;
@@ -80,17 +80,6 @@ final class CountingKV extends KVDatabase
       return parent::advance($Operation);
    }
 }
-
-/**
- * The wait alone, over the operations it is given.
- */
-final class Blocking
-{
-   use Blockable {
-      block as public;
-   }
-}
-
 
 return new Test(
    description: 'Resources: a Database or KV wait outside defer() sleeps until the answer instead of spinning, waits for a slot that comes back by time and is refused when nothing can serve it',
@@ -392,17 +381,16 @@ return new Test(
          //   once all ended there is nothing to wait for, a Readiness deadline
          //   earlier than the operation's wakes the wait, and an operation
          //   handed a connection just now returns at once so its readiness arms
-         $Blocking = new Blocking;
          $Unfit = new SQLOperation(null, 'SELECT 1', [], 10.0);
          $Unfit->await(Readiness::read(fopen('php://memory', 'r+')));
          $elapsed = hrtime(true);
 
          for ($i = 0; $i < 10; $i++) {
-            $Blocking->block($SQL, [$First, $Unfit]);
+            $SQL->block([$First, $Unfit]);
          }
 
          $elapsed = (hrtime(true) - $elapsed) / 1e9;
-         $Blocking->block($SQL, [$First, $Second]);
+         $SQL->block([$First, $Second]);
 
          yield assert(
             assertion: $elapsed >= 0.01 && $Unfit->finished === false,
@@ -418,7 +406,7 @@ return new Test(
          $Earlier = new SQLOperation(null, 'SELECT 1', [], 10.0);
          $Earlier->await(Readiness::read($client, microtime(true) + 0.08));
          $wake = hrtime(true);
-         $Blocking->block($SQL, [$Earlier]);
+         $SQL->block([$Earlier]);
          $wake = (hrtime(true) - $wake) / 1e9;
 
          yield assert(
@@ -431,7 +419,7 @@ return new Test(
          $Handed = new SQLOperation(null, 'SELECT 2', [], 10.0);
          $Handed->state = OperationStates::Queued;
          $immediate = hrtime(true);
-         $Blocking->block($SQL, [$Waiting, $Handed]);
+         $SQL->block([$Waiting, $Handed]);
          $immediate = (hrtime(true) - $immediate) / 1e9;
          fclose($client);
          fclose($peer);
@@ -643,7 +631,7 @@ return new Test(
          $SQL->advance($Behind);
          $parked = $Late->state === OperationStates::Pending && $Behind->state === OperationStates::Pending;
          usleep(max(0, (int) (($Primary->vacancy - microtime(true)) * 1_000_000)) + 5_000);
-         $Blocking->block($SQL, [$Late, $Behind]);
+         $SQL->block([$Late, $Behind]);
          $late = [$Late->error, $Behind->error];
          $Resource->drain([$Late, $Behind]);
 
@@ -662,7 +650,7 @@ return new Test(
          $Primary->assign($Behind);
          $parked = $Ahead->Pool === $Replica && $Behind->state === OperationStates::Pending;
          usleep(max(0, (int) (($Primary->vacancy - microtime(true)) * 1_000_000)) + 5_000);
-         $Blocking->block($SQL, [$Ahead, $Behind]);
+         $SQL->block([$Ahead, $Behind]);
          $behind = $Behind->error;
          $Resource->drain([$Ahead, $Behind]);
 
@@ -672,7 +660,7 @@ return new Test(
          $Expired = $SQL->query('SELECT 1');
          $Replica->Config->timeout = 10.0;
          usleep(60_000);
-         $Blocking->block($SQL, [$Expired]);
+         $SQL->block([$Expired]);
          $moved = [$Expired->Pool === $Primary, $Expired->state === OperationStates::Pending, $Expired->error];
          $SQL->withdraw($Expired);
 
@@ -684,7 +672,7 @@ return new Test(
             $Primary->assign($Done->retry());
          };
          usleep(60_000);
-         $Blocking->block($SQL, [$Again]);
+         $SQL->block([$Again]);
          $moved[] = $Again->error;
          $SQL->withdraw($Again);
 
@@ -737,7 +725,7 @@ return new Test(
             if ($end === 'expired') {
                usleep(60_000);
             }
-            $Blocking->block($SQL, [$Heard, $Last, $First]);
+            $SQL->block([$Heard, $Last, $First]);
             $orders[$end] = [$Heard->finished, $First->Connection !== null, $Last->state->name, $Last->error];
             $Resource->drain([$Last, $First]);
             $orders[$end][] = $First->error;
@@ -755,7 +743,7 @@ return new Test(
          $ReplicaLock = $lock($Replica);
          $Lock = $lock($Primary);
          $Twice = $SQL->query('SELECT 1');
-         $Blocking->block($SQL, [$Twice, $Twice]);
+         $SQL->block([$Twice, $Twice]);
          $twice = [$Twice->Pool === $Primary, $Twice->state->name, $Twice->error];
          $SQL->withdraw($Twice);
 
@@ -765,7 +753,7 @@ return new Test(
             $Refused[$i] = new SQLOperation(null, 'SELECT 1', [], 10.0);
             $Primary->assign($Refused[$i]);
          }
-         $Blocking->block($SQL, $Refused);
+         $SQL->block($Refused);
          $refused = array_map(static fn (SQLOperation $Operation): null|string => $Operation->error, $Refused);
          $unlock($Primary, $Lock);
 
@@ -785,7 +773,7 @@ return new Test(
          $Heard->Waker = static function () use ($SQL, $Running): void {
             $SQL->withdraw($Running);
          };
-         $Blocking->block($SQL, [$Heard, $Patient]);
+         $SQL->block([$Heard, $Patient]);
          $patient = [$Heard->finished, $Primary->vacancy > 0.0, $Patient->state->name, $Patient->error];
          $Resource->drain([$Patient]);
          $patient[] = $Patient->error;
@@ -797,6 +785,191 @@ return new Test(
                && $patient === [true, true, 'Pending', null, null],
             description: 'Each one is refused once, all of them in one look, and none that a slot comes back for: '
                . json_encode([$twice, $refused, $patient])
+         );
+
+         // @ TEST-143: (1a) block() returns immediately without advancing a
+         //   Queued sibling beside a genuinely Reading HOLD operation (kills M12a),
+         //   and (1b) returns promptly (< 0.2 s) when a Pending BEGIN in $Parked
+         //   takes a freed lingering slot beside a Reading HOLD operation (kills M12c)
+         $HoldSQL = new SQL($configure('pgsql', $port, ['min' => 0, 'max' => 2]));
+         $SlowOp = $HoldSQL->query('SELECT 1 HOLD');
+         while ($SlowOp->state !== OperationStates::Reading) {
+            $HoldSQL->advance($SlowOp);
+            usleep(1_000);
+         }
+         // (1a) Queued sibling (Readiness === null) returns immediately without being advanced
+         $QueuedOp = new SQLOperation(null, 'SELECT 2', [], 10.0);
+         $HoldSQL->Pool->assign($QueuedOp);
+         $queuedBefore = [$QueuedOp->Readiness === null, $QueuedOp->state === OperationStates::Queued];
+         $queuedElapsed = hrtime(true);
+         $HoldSQL->block([$SlowOp, $QueuedOp]);
+         $queuedElapsed = (hrtime(true) - $queuedElapsed) / 1e9;
+         $queuedAfter = [$QueuedOp->Readiness === null, $QueuedOp->state === OperationStates::Queued];
+         $HoldSQL->withdraw($QueuedOp);
+         // (1b) Slot 2 lingers for 0.08 s after a withdrawn tx statement; BEGIN
+         //   SlotOp parks Pending, deadline passes, then block() reclaims slot 2
+         $LingerTx = $HoldSQL->begin();
+         assert($LingerTx->Operation instanceof SQLOperation);
+         $HoldSQL->await($LingerTx->Operation);
+         $HoldSQL->Config->timeout = 0.08;
+         $HoldSQL->Pool->Config->timeout = 0.08;
+         $LingerRun = $HoldSQL->advance($LingerTx->query('SELECT 9 HOLD'));
+         $HoldSQL->withdraw($LingerRun);
+         $HoldSQL->Config->timeout = 10.0;
+         $HoldSQL->Pool->Config->timeout = 10.0;
+         $SlotTx = $HoldSQL->begin();
+         assert($SlotTx->Operation instanceof SQLOperation);
+         $SlotOp = $SlotTx->Operation;
+         $slotBefore = $SlotOp->state === OperationStates::Pending;
+         usleep(120_000);
+         $slotElapsed = hrtime(true);
+         $HoldSQL->block([$SlowOp, $SlotOp]);
+         $slotElapsed = (hrtime(true) - $slotElapsed) / 1e9;
+         $slotState = [$slotBefore, $SlotOp->state === OperationStates::Queued];
+         $Backends[0]->release();
+         $HoldSQL->withdraw($SlowOp, $SlotOp);
+
+         // @ TEST-143: (2) same pinned operation asked for twice with its
+         //   fallback pool full is refused once on its pool, not on fallback too
+         $PinSQL = new SQL([
+            'replicas' => [$configure('pgsql', $port, ['min' => 0, 'max' => 1])],
+            'routing' => ['sticky' => 0.0],
+         ] + $configure('pgsql', $port, ['min' => 0, 'max' => 1]));
+         $PinPrimary = $PinSQL->Pool;
+         $PinReplica = $PinSQL->ReplicaPools[0];
+         $PinLock = $lock($PinPrimary);
+         // ! Pause the peer so the opening handshake stays Connecting with an open
+         //   socket; a pinned operation on that connection then stays Pending there
+         $Backends[0]->pause();
+         $Opening = new SQLOperation(null, 'SELECT 1 HOLD', [], 10.0);
+         $PinReplica->assign($Opening);
+         $PinReplica->advance($Opening);
+         $Pinned = new SQLOperation($Opening->Connection, 'SELECT 2', [], 10.0);
+         $Pinned->FallbackPool = $PinPrimary;
+         $PinReplica->assign($Pinned);
+         $pinnedBefore = [$Pinned->Connection !== null, $Pinned->state === OperationStates::Pending, $Pinned->Pool === $PinReplica];
+         $PinSQL->block([$Pinned, $Pinned]);
+         $pinnedAfter = [$Pinned->Pool === $PinPrimary, $Pinned->state->name, $Pinned->error];
+         $Backends[0]->resume();
+         $Backends[0]->release();
+         $PinSQL->withdraw($Pinned, $Opening);
+         $unlock($PinPrimary, $PinLock);
+
+         yield assert(
+            assertion: $queuedBefore === [true, true]
+               && $queuedElapsed < 0.2
+               && $queuedAfter === [true, true]
+               && $slotState === [true, true]
+               && $slotElapsed < 0.2
+               && $pinnedBefore === [true, true, true]
+               && $pinnedAfter === [true, 'Pending', null],
+            description: 'TEST-143: block() returns immediately on Queued and slot-taking Pending siblings and deduplicates pinned ops before fallback: '
+               . json_encode([$queuedBefore, $queuedElapsed, $queuedAfter, $slotState, $slotElapsed, $pinnedBefore, $pinnedAfter])
+         );
+
+         // @ RSRC-26: an expired operation whose listener unlocks the pool and
+         //   calls retry() (without assign()) — or retries onto a locked pool
+         //   unlocked by a later sibling — is served, never refused
+         $RetrySQL = new SQL([
+            'replicas' => [$configure('pgsql', $port, ['min' => 0, 'max' => 1])],
+            'routing' => ['sticky' => 0.0],
+         ] + $configure('pgsql', $port, ['min' => 0, 'max' => 1]));
+         $RetryPrimary = $RetrySQL->Pool;
+         $RetryReplica = $RetrySQL->ReplicaPools[0];
+         $RetryResource = $Response->mount(new Database($RetrySQL), 'Database');
+
+         // (a) Direct retry() without assign() after unlocking idle pool
+         $RetryLock = $lock($RetryPrimary);
+         $Retried = new SQLOperation(null, 'SELECT 202', [], 0.05);
+         $RetryPrimary->assign($Retried);
+         $Retried->Waker = static function (DatabaseOperation $Done) use ($unlock, $RetryPrimary, $RetryLock): void {
+            $unlock($RetryPrimary, $RetryLock);
+            $Done->timeout = 10.0;
+            $Done->retry();
+         };
+         usleep(60_000);
+         $RetrySQL->block([$Retried]);
+         $retryMid = [$Retried->state->name, $Retried->error];
+         $RetryResource->drain([$Retried]);
+
+         // (b) Retry onto locked pool followed by a sibling that unlocks it
+         $RetryRepLock = $lock($RetryReplica);
+         $RetryLock2 = $lock($RetryPrimary);
+         $DelayOp = new SQLOperation(null, 'SELECT 100', [], 10.0);
+         $RetryReplica->assign($DelayOp);
+         $DelayOp->Waker = static function (): void {
+            usleep(70_000);
+         };
+         $Reassigned = new SQLOperation(null, 'SELECT 201', [], 0.05);
+         $RetryPrimary->assign($Reassigned);
+         $Reassigned->Waker = static function (DatabaseOperation $Done) use ($RetryPrimary): void {
+            $Done->timeout = 10.0;
+            $RetryPrimary->assign($Done->retry());
+         };
+         $Unlocker = new SQLOperation(null, 'SELECT 301', [], 0.12);
+         $RetryReplica->assign($Unlocker);
+         $Unlocker->Waker = static function () use ($unlock, $RetryPrimary, $RetryLock2): void {
+            $unlock($RetryPrimary, $RetryLock2);
+         };
+         $RetryResource->drain([$DelayOp, $Reassigned, $Unlocker]);
+         $unlock($RetryReplica, $RetryRepLock);
+
+         // (c) RSRC-26 / DB-7: timeout = 0.0 pinned op on a dead connection whose
+         //   listener calls retry() (keeping deadline === 0.0 on the same Pool)
+         //   while a later sibling frees a slot is distinguished by monotonic
+         //   Operation::$attempts and never refused
+         $ZeroSQL = new SQL([
+            'replicas' => [$configure('pgsql', $port, ['min' => 0, 'max' => 1])],
+            'routing' => ['sticky' => 0.0],
+         ] + $configure('pgsql', $port, ['min' => 0, 'max' => 2]));
+         $ZeroPrimary = $ZeroSQL->Pool;
+         $ZeroReplica = $ZeroSQL->ReplicaPools[0];
+         $ZeroResource = $Response->mount(new Database($ZeroSQL), 'Database');
+         $ZeroRepLock = $lock($ZeroReplica);
+         $Backends[0]->pause();
+         $ZeroOpen1 = new SQLOperation(null, 'SELECT 1', [], 10.0);
+         $ZeroPrimary->assign($ZeroOpen1);
+         $ZeroPrimary->advance($ZeroOpen1);
+         $ZeroOpen2 = new SQLOperation(null, 'SELECT 2', [], 10.0);
+         $ZeroPrimary->assign($ZeroOpen2);
+         $ZeroPrimary->advance($ZeroOpen2);
+         $ZeroPinned = new SQLOperation($ZeroOpen1->Connection, 'SELECT 203', [], 0.0);
+         $ZeroPrimary->assign($ZeroPinned);
+         $zeroAttemptsBefore = $ZeroPinned->attempts;
+         assert($ZeroOpen1->Connection !== null && is_resource($ZeroOpen1->Connection->socket));
+         fclose($ZeroOpen1->Connection->socket);
+         $zeroWakerRuns = 0;
+         $ZeroPinned->Waker = static function (DatabaseOperation $Done) use (&$zeroWakerRuns, $ZeroPrimary): void {
+            if ($zeroWakerRuns++ > 0) {
+               return;
+            }
+            $Done->timeout = 0.0;
+            $ZeroPrimary->assign($Done->retry());
+         };
+         $ZeroUnlocker = new SQLOperation(null, 'SELECT 302', [], 5.0);
+         $ZeroReplica->assign($ZeroUnlocker);
+         $ZeroUnlocker->Waker = static function () use ($ZeroPrimary, $ZeroOpen2): void {
+            $ZeroPrimary->withdraw($ZeroOpen2);
+         };
+         $ZeroSQL->block([$ZeroPinned, $ZeroUnlocker]);
+         $zeroMid = [$zeroWakerRuns, $ZeroPinned->attempts, $ZeroPinned->error];
+         $Backends[0]->resume();
+         $ZeroResource->drain([$ZeroPinned]);
+         $ZeroSQL->withdraw($ZeroOpen1, $ZeroOpen2, $ZeroUnlocker);
+         $unlock($ZeroReplica, $ZeroRepLock);
+
+         yield assert(
+            assertion: $retryMid === ['Pending', null]
+               && $Retried->state === OperationStates::Finished
+               && $Retried->error === null
+               && $Reassigned->state === OperationStates::Finished
+               && $Reassigned->error === null
+               && $zeroAttemptsBefore === 0
+               && $zeroMid === [1, 1, null]
+               && $ZeroPinned->state === OperationStates::Finished
+               && $ZeroPinned->error === null,
+            description: 'RSRC-26: expired and timeout=0 dead-pin operations retried by a listener are served via monotonic attempts, never refused: '
+               . json_encode([$retryMid, $Retried->state->name, $Retried->error, $Reassigned->state->name, $Reassigned->error, $zeroMid, $ZeroPinned->state->name, $ZeroPinned->error])
          );
       }
       finally {

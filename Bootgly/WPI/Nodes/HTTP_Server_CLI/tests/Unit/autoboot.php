@@ -327,5 +327,7 @@ return new Suite(
       '1.160-encoder_hooks_jit_live',
       // # 1.5.7: what an open multipart/form-data stream costs over HTTP/2
       '1.161-http2_form_streams',
+      // # 1.6.0: Eviction lifecycle guards — WeakMap context identity, grace bounds, Buffers accounting, trace trimming, running-cancel Readiness, and Abandonment unwind
+      '1.162-eviction_lifecycle_guards',
    ]
 );

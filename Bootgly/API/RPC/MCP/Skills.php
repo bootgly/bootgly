@@ -72,6 +72,7 @@ use RuntimeException;
 use Throwable;
 use UnexpectedValueException;
 
+use Bootgly\ACI\Events\Abandonment;
 use Bootgly\API\RPC\JSON;
 use Bootgly\API\RPC\JSON\Fault;
 
@@ -867,6 +868,9 @@ final class Skills extends Extension
       // @
       try {
          ($this->Reporter)(new RuntimeException("MCP Skills: {$reason}"), $request, $context);
+      }
+      catch (Abandonment $Abandonment) {
+         throw $Abandonment;
       }
       catch (Throwable) {
          // ! Dropped: the answer still goes out

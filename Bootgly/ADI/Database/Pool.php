@@ -116,7 +116,7 @@ class Pool
    /** @var WeakMap<Operation,true> */
    private WeakMap $Settled;
    /** @var array<int,true> */
-   private array $locked = [];
+   public private(set) array $locked = [];
    // @ Slots still held by withdrawn statements the server may be running:
    //   their session was dropped — at the withdrawal, or later while it was
    //   still draining them (see `lingering`) — but the server finishes what
@@ -341,9 +341,18 @@ class Pool
 
          $read = [];
          $write = [];
+         $timed = false;
+         $until = microtime(true) + 1.0;
 
          if ($Readiness->flag === Scheduler::SCHEDULE_READ) {
             $read[] = $Readiness->socket;
+         }
+         // ? Behind the half-written request of an operation nobody advances
+         //   meanwhile: the socket has room, none of it for this one, and
+         //   would end every wait at once
+         else if (($Writer = $Operation->Protocol?->Writer) !== null && $Writer !== $Operation) {
+            $until = min($until, microtime(true) + 0.001);
+            $timed = true;
          }
          else {
             $write[] = $Readiness->socket;
@@ -357,35 +366,11 @@ class Pool
          //   expired before the budget branch could run. Capped at one
          //   second so a signal or a stalled peer never parks the worker
          //   longer, and clamped at zero once the deadline has passed.
-         $seconds = 1;
-         $microseconds = 0;
-         $deadline = $Readiness->deadline;
-         if ($deadline > 0.0) {
-            $remaining = $deadline - microtime(true);
-
-            if ($remaining < 1.0) {
-               $seconds = 0;
-               $microseconds = $remaining > 0.0 ? (int) ($remaining * 1_000_000) : 0;
-            }
+         if ($Readiness->deadline > 0.0) {
+            $until = min($until, $Readiness->deadline);
          }
 
-         // ? Behind the half-written request of an operation nobody advances
-         //   meanwhile: the socket has room, none of it for this one, and
-         //   would end every wait at once
-         if ($write !== [] && ($Writer = $Operation->Protocol?->Writer) !== null && $Writer !== $Operation) {
-            usleep($seconds === 0 ? min($microseconds, 1_000) : 1_000);
-
-            continue;
-         }
-
-         $interrupted = false;
-         $selected = Selector::poll($read, $write, $seconds, $microseconds, $interrupted);
-
-         if ($selected === false) {
-            if ($interrupted) {
-               continue;
-            }
-
+         if (self::sleep($read, $write, $until, $timed, strict: true) === false) {
             throw new RuntimeException('Database operation readiness wait failed.');
          }
       }
@@ -395,6 +380,217 @@ class Pool
       }
 
       return $Operation;
+   }
+
+   /**
+    * Block the worker until one of the unfinished operations may go on, for one
+    * second at most: the caller then looks at all of them again.
+    *
+    * An operation parked for a connection is waited for while another in this
+    * group runs on that pool (or opens the connection it is pinned to), or
+    * while a slot comes back by itself (`Pool::$vacancy`). Any other waits for
+    * a request that cannot go on while this wait holds the worker, so the pool
+    * refuses it at once (`Pool::refuse()`), and any fallback pool takes it: the
+    * caller then waits for all of them together.
+    *
+    * @param array<int,Operation> $Operations
+    */
+   public function block (array $Operations): void
+   {
+      // !
+      /** @var array<int,Operation> $Parked */
+      $Parked = [];
+      $timed = false;
+      $reads = [];
+      $writes = [];
+      $until = microtime(true) + 1.0;
+
+      // @@
+      foreach ($Operations as $Operation) {
+         if ($Operation->finished) {
+            continue;
+         }
+
+         // ! Its own deadline, whatever else it waits for: the readiness it shares
+         //   with the others of its connection has that of the last one looked at
+         if ($Operation->deadline > 0.0) {
+            $until = min($until, $Operation->deadline);
+         }
+
+         $Readiness = $Operation->Readiness;
+
+         if ($Readiness !== null) {
+            if ($Readiness->flag === Scheduler::SCHEDULE_READ) {
+               $reads[] = $Readiness->socket;
+            }
+            // ? Behind the half-written request of an operation nobody advances
+            //   meanwhile: the socket has room, none of it for this one, and
+            //   would end every sleep at once
+            else if (($Writer = $Operation->Protocol?->Writer) !== null && $Writer !== $Operation) {
+               $until = min($until, microtime(true) + 0.001);
+               $timed = true;
+            }
+            else {
+               $writes[] = $Readiness->socket;
+            }
+
+            if ($Readiness->deadline > 0.0) {
+               $until = min($until, $Readiness->deadline);
+            }
+
+            continue;
+         }
+
+         // ?: Handed a connection just now: the next look arms its readiness
+         if ($Operation->state !== OperationStates::Pending) {
+            return;
+         }
+
+         // ? A pinned one waits for its own connection, never for a slot
+         if ($Operation->Connection !== null) {
+            $Parked[spl_object_id($Operation)] = $Operation;
+
+            continue;
+         }
+
+         $vacancy = ($Operation->Pool ?? $this)->vacancy;
+
+         if ($vacancy > 0.0 && ($Operation->deadline <= 0.0 || $vacancy < $Operation->deadline)) {
+            $until = min($until, $vacancy);
+            $timed = true;
+
+            continue;
+         }
+
+         $Parked[spl_object_id($Operation)] = $Operation;
+      }
+
+      // ? A parked operation with no active one of this group on its pool (or on
+      //   the connection it is pinned to), and no slot returning by time, has
+      //   nothing to wait for: it is refused, so any fallback pool takes it
+      $changed = false;
+
+      // @@
+      foreach ($Parked as $Operation) {
+         $Pool = $Operation->Pool ?? $this;
+         $attempts = $Operation->attempts;
+
+         // ? A slot may have come back, or its deadline passed, since the caller
+         //   looked at it
+         $Pool->advance($Operation);
+
+         if (
+            $Operation->state === OperationStates::Pending
+            && $Operation->Pool === $Pool
+            && $Operation->attempts === $attempts
+         ) {
+            // ! Asked for each one, and only now: the listeners that an advance or a
+            //   refusal runs may give the pool to another operation of the group
+            if ($this->expect($Operation, $Operations)) {
+               continue;
+            }
+
+            $vacancy = $Operation->Connection === null ? $Pool->vacancy : 0.0;
+
+            if ($vacancy <= 0.0 || ($Operation->deadline > 0.0 && $vacancy >= $Operation->deadline)) {
+               $Pool->refuse($Operation);
+            }
+         }
+
+         $changed = true;
+      }
+
+      // ? The caller looks at all of them again
+      if ($changed) {
+         return;
+      }
+
+      self::sleep($reads, $writes, $until, $timed);
+   }
+
+   /**
+    * Tell whether another operation of the group, with a connection now, will
+    * leave a parked one what it waits for: the connection it is pinned to, or a
+    * slot of its pool.
+    *
+    * @param array<int,Operation> $Operations
+    */
+   private function expect (Operation $Parked, array $Operations): bool
+   {
+      $Pool = $Parked->Pool ?? $this;
+
+      // @@
+      foreach ($Operations as $Operation) {
+         // ? Ended, or parked too (`$Parked` itself included)
+         if (
+            $Operation->finished
+            || ($Operation->Readiness === null && $Operation->state === OperationStates::Pending)
+         ) {
+            continue;
+         }
+
+         if (
+            $Parked->Connection !== null
+               ? $Operation->Connection === $Parked->Connection
+               : ($Operation->Pool ?? $this) === $Pool
+         ) {
+            return true;
+         }
+      }
+
+      return false;
+   }
+
+   /**
+    * Sleep until one of the given sockets is ready or `$until` passes, for one
+    * second at most.
+    *
+    * @param array<int,resource> $reads
+    * @param array<int,resource> $writes
+    *
+    * @return bool False only when `$strict` is true and the poll failed without
+    *    being interrupted by a signal.
+    */
+   private static function sleep (array $reads, array $writes, float $until, bool $timed, bool $strict = false): bool
+   {
+      $sockets = $reads !== [] || $writes !== [];
+
+      // ? Nothing to wait for
+      if ($sockets === false && $timed === false) {
+         return true;
+      }
+
+      // !
+      $remaining = max(0, (int) (($until - microtime(true)) * 1_000_000));
+
+      // ? Only time to wait for
+      if ($sockets === false) {
+         usleep($remaining);
+
+         return true;
+      }
+
+      // @
+      $interrupted = false;
+      $selected = Selector::poll(
+         $reads,
+         $writes,
+         $remaining >= 1_000_000 ? 1 : 0,
+         $remaining >= 1_000_000 ? 0 : $remaining,
+         $interrupted
+      );
+
+      if ($selected === false && $interrupted === false) { // @phpstan-ignore identical.alwaysTrue (by reference)
+         if ($strict) {
+            return false;
+         }
+
+         // ? The system cannot wait on that socket (a descriptor past the limit of
+         //   select(), before PHP 8.6): looked at again shortly
+         usleep(1_000);
+      }
+
+      return true;
    }
 
    /**

@@ -48,6 +48,8 @@ use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Eviction;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Evictions;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource\Scheduling;
 
@@ -151,6 +153,9 @@ class S3 extends Resource implements Scheduling
    private null|Fiber $Fiber = null;
    // ! Whether a bridge was refused while a context owned this resource
    private bool $stale = false;
+   // ! Whether this resource was used while an Eviction was postponed inside
+   //   an Announcements listener: abort any stale client state once delivered
+   private bool $postponed = false;
    // ! Public calls entered and not yet left: only the outermost one clears the failure
    private int $depth = 0;
    // ! Budget bytes this instance holds (part of `$inflight`)
@@ -513,6 +518,15 @@ class S3 extends Resource implements Scheduling
          return true;
       }
       catch (Throwable $Throwable) {
+         // ? Its client left: the claim went with the request, and is made again to abort the
+         //   upload here — unless another context took it, whose requests are not cut
+         try {
+            $this->own();
+         }
+         catch (LogicException) {
+            throw $Throwable;
+         }
+
          // ? A throw while requests were in flight (the deferral's Timeout): nothing stays in
          //   flight and its budget is given back with the bodies it held, then the open upload is
          //   aborted on this Fiber, still live — within the `ABORT` bounds, or left to the next claim
@@ -1032,6 +1046,35 @@ class S3 extends Resource implements Scheduling
          throw new LogicException('S3 response resource must be used inside a live deferred context — call it from defer(), before handing off to SSE or a nested defer().');
       }
 
+      // ? Deliver any postponed Eviction before dispatching outbound S3 I/O;
+      //   if this context already used the client while Eviction was postponed
+      //   and that Eviction has now been delivered, abort any stale client state.
+      if (Evictions::$pending > 0) {
+         try {
+            $postponed = Evictions::check($Fiber);
+         }
+         catch (Eviction $Eviction) {
+            if ($this->Fiber === $Fiber) {
+               $this->postponed = false;
+               $this->Client->abort();
+            }
+
+            throw $Eviction;
+         }
+
+         if ($postponed) {
+            $this->postponed = true;
+         }
+         else if ($this->postponed && $this->Fiber === $Fiber) {
+            $this->postponed = false;
+            $this->Client->abort();
+         }
+      }
+      else if ($this->postponed && $this->Fiber === $Fiber) {
+         $this->postponed = false;
+         $this->Client->abort();
+      }
+
       // ?: Already claimed by this context
       if ($this->Fiber === $Fiber) {
          return false;
@@ -1105,10 +1148,11 @@ class S3 extends Resource implements Scheduling
    {
       $this->refund();
       $this->Fiber = null;
+      $this->postponed = false;
       $this->depth = 0;
 
       $this->Client->abort();
-      // @ The generation has settled and its Fiber is never resumed: retire its episode notifier
+      // @ The generation has settled and its wait never returns: retire its episode notifier
       $this->Client->unpark();
    }
 
@@ -1296,7 +1340,16 @@ class S3 extends Resource implements Scheduling
     */
    private function transmit (string $method, string $URI, #[SensitiveParameter] array $headers, string $body): HTTP_Client_CLI\Request\Response
    {
-      $Answer = $this->Client->request($method, $URI, $headers, $body);
+      try {
+         $Answer = $this->Client->request($method, $URI, $headers, $body);
+      }
+      catch (Throwable $Throwable) {
+         if ($Throwable instanceof Eviction) {
+            $this->Client->abort();
+         }
+
+         throw $Throwable;
+      }
 
       // ? Event-driven mode is barred under reactor adoption
       if ($Answer instanceof HTTP_Client_CLI\Request\Response === false) {
@@ -1332,7 +1385,16 @@ class S3 extends Resource implements Scheduling
          }
          $Answers[$number] = $this->transmit('PUT', $URI, $headers, $body);
       }
-      $this->Client->drain();
+      try {
+         $this->Client->drain();
+      }
+      catch (Throwable $Throwable) {
+         if ($Throwable instanceof Eviction) {
+            $this->Client->abort();
+         }
+
+         throw $Throwable;
+      }
 
       foreach ($Answers as $number => $Answer) {
          // ? No answer: the reason the client gave, in the driver's words

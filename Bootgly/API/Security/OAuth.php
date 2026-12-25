@@ -53,6 +53,7 @@ use Throwable;
 use Bootgly\ABI\Clock;
 use Bootgly\ABI\Data\URI;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
+use Bootgly\ACI\Events\Abandonment;
 use Bootgly\API\Security\OAuth\Authorization;
 use Bootgly\API\Security\OAuth\Challenge;
 use Bootgly\API\Security\OAuth\Client;
@@ -1224,6 +1225,9 @@ class OAuth
       try {
          return $this->Store->load($resource);
       }
+      catch (Abandonment $Abandonment) {
+         throw $Abandonment;
+      }
       catch (Failure $Failure) {
          throw $Failure;
       }
@@ -1246,6 +1250,9 @@ class OAuth
       try {
          $this->Store->save($Grant);
       }
+      catch (Abandonment $Abandonment) {
+         throw $Abandonment;
+      }
       catch (Failure $Failure) {
          throw $Failure;
       }
@@ -1267,6 +1274,9 @@ class OAuth
 
       try {
          $this->Store->forget($resource);
+      }
+      catch (Abandonment $Abandonment) {
+         throw $Abandonment;
       }
       catch (Failure $Failure) {
          throw $Failure;
