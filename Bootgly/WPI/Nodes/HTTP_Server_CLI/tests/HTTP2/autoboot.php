@@ -94,7 +94,14 @@ return new Suite(
          host: '0.0.0.0',
          port: 8085,
          workers: 1,
-         health: '/health'
+         health: '/health',
+         streamedRoutes: [
+            'POST /stream/auth',
+            'POST /stream/duplex',
+            'POST /stream/echo',
+            'POST /stream/limit',
+            'POST /stream/unread',
+         ]
       ));
       // ! SSE teardown observability — Close hooks stamp these flags; the
       //   report routes read them (same worker: workers = 1)
@@ -644,6 +651,52 @@ return new Suite(
                return $Response->send((string) $report);
             }
 
+            // @ Phase 5 live HTTP/2 server streaming routes (8.12)
+            if ($Request->URI === '/stream/auth') {
+               return $Response(code: 401, body: 'unauthorized');
+            }
+            if ($Request->URI === '/stream/duplex') {
+               return $Response->defer(static function (Response $Response, Request $Snapshot): void {
+                  $Writer = $Response->open(code: 200, headers: ['Content-Type' => 'text/plain']);
+                  $total = 0;
+                  while (($chunk = $Snapshot->Body->read()) !== null) {
+                     $total += strlen($chunk);
+                     $Writer->write("[{$chunk}]");
+                  }
+                  $seen = $Snapshot->Body->trailers['x-req-trailer'] ?? 'none';
+                  $Writer->close([
+                     'x-req-seen' => is_array($seen) ? $seen[0] : $seen,
+                     'x-total' => (string) $total,
+                  ]);
+               });
+            }
+            if ($Request->URI === '/stream/echo') {
+               return $Response->defer(static function (Response $Response, Request $Snapshot): void {
+                  $body = '';
+                  while (($chunk = $Snapshot->Body->read()) !== null) {
+                     $body .= $chunk;
+                  }
+                  $Response->send($body);
+               });
+            }
+            if ($Request->URI === '/stream/limit') {
+               return (new BodyParser(maxSize: 64))->process(
+                  $Request,
+                  $Response,
+                  static fn (Request $R, Response $S): Response => $S->defer(static function (Response $S, Request $Snap): void {
+                     while ($Snap->Body->read() !== null) {
+                     }
+                     $S->send('ok');
+                  })
+               );
+            }
+            if ($Request->URI === '/stream/unread') {
+               return $Response->defer(static function (Response $Response): void {
+                  $Response->sleep(10);
+                  $Response->send('done');
+               });
+            }
+
             return $Response->send("method={$Request->method};uri={$Request->URI};protocol={$Request->protocol};body={$Request->input}");
          }
       );
@@ -749,5 +802,7 @@ return new Suite(
       '8.10-edge_upload_burst',
       // # 1.5.7: a form with files over HTTP/2 is parsed as over HTTP/1.1
       '8.11-multipart_form',
+      // # 1.6.0 (Phase 5): HTTP/2 server streaming (early 401 + 100x zero-churn, full-duplex + trailers, sibling isolation, BodyParser, DEC-5)
+      '8.12-server_streaming',
    ]
 );

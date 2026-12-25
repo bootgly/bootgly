@@ -225,6 +225,12 @@ class Decompression implements Middleware
     */
    public function process (object $Request, object $Response, Closure $next): object
    {
+      if ($Request instanceof Request && $Request->Body->streamed) { // @phpstan-ignore instanceof.alwaysTrue (runtime accepts test doubles)
+         throw new LogicException(
+            'Decompression middleware cannot buffer a streamed HTTP/2 request; decode compression incrementally while reading $Request->Body->read().'
+         );
+      }
+
       // ? Fast path — zero cost when Content-Encoding is absent
       $contentEncoding = $this->read($Request);
       if ($contentEncoding === null) {

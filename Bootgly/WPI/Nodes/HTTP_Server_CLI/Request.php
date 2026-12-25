@@ -62,6 +62,7 @@ use function unlink;
 use function usort;
 use Closure;
 use JsonException;
+use LogicException;
 use Throwable;
 use WeakMap;
 
@@ -148,6 +149,8 @@ class Request
    public static int $maxFileSize = 500 * 1024 * 1024; // @ 500 megabytes
    /** @var int Maximum body size in bytes for non-multipart requests (default: 10MB) */
    public static int $maxBodySize = 10 * 1024 * 1024; // @ 10 megabytes
+   /** @var int Maximum decoded body size in bytes for opt-in streamed HTTP/2 requests (default: 100MB) */
+   public static int $maxStreamBodySize = 100 * 1024 * 1024; // @ 100 megabytes
    /** @var int Maximum multipart text field size in bytes (default: 1MB) */
    public static int $maxMultipartFieldSize = 1 * 1024 * 1024; // @ 1 megabyte
    /** @var int Maximum multipart part header block size in bytes (default: 8KB) */
@@ -510,6 +513,11 @@ class Request
     */
    public string $input {
       get {
+         if ($this->Body->streaming && $this->Body->streamed) {
+            throw new LogicException(
+               'Cannot read Request::$input on a streamed HTTP/2 request; use $Request->Body->read() inside Response::defer().'
+            );
+         }
          if ($this->Body->input === null) {
             // @ Materialize the raw input without calling `Body::parse()`'s
             //   discarded `json_validate()` scan (H-HSC-36) — parsing into
@@ -587,6 +595,11 @@ class Request
     */
    public array $fields {
       get {
+         if ($this->Body->streaming && $this->Body->streamed) {
+            throw new LogicException(
+               'Cannot read Request::$fields on a streamed HTTP/2 request; use $Request->Body->read() inside Response::defer().'
+            );
+         }
          // ? Parse once, and only with something to parse. `length` leads
          //   because it is the cheapest test and the one that settles the
          //   body-less case in a single scalar compare — it is written by every
@@ -611,7 +624,15 @@ class Request
     * @var array<string, array<string, bool|int|string|array<int|string, bool|int|string>>>
     */
    public array $files {
-      get { return $this->_files; }
+      get {
+         if ($this->Body->streaming && $this->Body->streamed) {
+            throw new LogicException(
+               'Cannot read Request::$files on a streamed HTTP/2 request; use $Request->Body->read() inside Response::defer().'
+            );
+         }
+
+         return $this->_files;
+      }
       set {
          $this->_files = $value;
          // @ Track presence so Encoder can gate clean() without a per-request
@@ -646,6 +667,11 @@ class Request
     */
    public string $raw {
       get {
+         if ($this->Body->streaming && $this->Body->streamed) {
+            throw new LogicException(
+               'Cannot read Request::$raw on a streamed HTTP/2 request; use $Request->Body->read() inside Response::defer().'
+            );
+         }
          // ! The header block: as received (HTTP/1), or the field lines of
          //   the current field map (HTTP/2, which keeps no raw block). The
          //   protocol, not `stream`, tells them apart: a clone zeroes `stream`
@@ -916,6 +942,7 @@ class Request
    private static bool $exchangeSnapshots = false;
    private static bool $cancellationOwners = false;
    private static bool $headerObjects = false;
+   private static int $bodySpecialized = 0;
    /**
     * Whether the immediately following `clone $this` originated in `capture()`.
     */
@@ -924,6 +951,9 @@ class Request
 
    public function __construct ()
    {
+      if (self::$reboundBound === false) {
+         self::bind();
+      }
       // ! Every other slot is declared with its default — the HTTP/2 decoder
       //   builds one Request per stream, and a write that repeats a declared
       //   default costs a typed-property store each.
@@ -986,6 +1016,13 @@ class Request
       }
       self::$capturing = false;
 
+      // @ Transfer active streamed-body reader link onto the captured Body
+      //   so the deferred Fiber reads the stream even after Encoder_::encode()
+      //   scrubs and detaches the live per-connection Request.
+      if ($this->Body->streaming && $this->Body->streamed) {
+         $this->Body->share($Captured->Body);
+      }
+
       // @ Carry the admitted exchange into this private deferred snapshot.
       //   The live per-connection Request may be reused while the captured
       //   alias keeps the earlier exchange independently reachable.
@@ -1015,8 +1052,8 @@ class Request
       }
       //   A body of half a transport read or more may be that read, adopted
       //   whole (`Packages::READ`). Skip the redundant reserve(0, 0) on
-      //   body-less requests.
-      $held = strlen($this->Body->raw);
+      //   body-less or streamed requests (streamed chunks reserve in Bodies).
+      $held = ($this->Body->streaming && $this->Body->streamed) ? 0 : strlen($this->Body->raw);
       if ($held > 0) {
          $footprint = Buffers::weigh(
             $held >= intdiv(Packages::READ, 2) ? max($held, Packages::READ) : $held
@@ -1300,10 +1337,14 @@ class Request
          $hadObjects
          || self::$headerObjects
          || $customHeader
+         || (self::$bodySpecialized > 0 && $this->Body::class !== Body::class)
          || $this->Exchange !== null // @phpstan-ignore notIdentical.alwaysFalse (destructors during scrub may re-admit Exchange)
          || self::$exchangeSnapshots
          || self::$cancellationOwners
       ) {
+         if (self::$bodySpecialized > 0 && $this->Body::class !== Body::class) {
+            $this->restore();
+         }
          $this->drain();
       }
    }
@@ -1351,6 +1392,8 @@ class Request
             || $this->attributes !== []
             || $this->pinned
             || $this->sessioned
+            || ($this->Body->streaming && $this->Body->streamed)
+            || (self::$bodySpecialized > 0 && $this->Body::class !== Body::class)
             || $this->Body->raw !== ''
             || $this->Body->input !== null
             || $this->Header->Bodies !== null
@@ -1413,10 +1456,18 @@ class Request
             $this->_on = null;
             $this->_at = null;
             if ($assuming) {
-               $this->Body->raw = '';
-               $this->Body->input = null;
+               if ($this->Body->streaming || (self::$bodySpecialized > 0 && $this->Body::class !== Body::class)) {
+                  $this->restore();
+               }
+               else {
+                  $this->Body->raw = '';
+                  $this->Body->input = null;
+               }
             }
             else {
+               if (self::$bodySpecialized > 0 && $this->Body::class !== Body::class) {
+                  $this->restore();
+               }
                $this->Body->reset();
             }
          }
@@ -1513,7 +1564,27 @@ class Request
       $this->_queries = null;
       $this->_on = null;
       $this->_at = null;
+      if (self::$bodySpecialized > 0 && $this->Body::class !== Body::class) {
+         $this->restore();
+      }
       $this->Body->reset();
+   }
+
+   /**
+    * Detach any streamed HTTP/2 reader and replace a `Raw\Stream`
+    * specialization with a plain `Raw\Body` for pooled reuse.
+    */
+   private function restore (): void
+   {
+      $Body = $this->Body;
+      $Body->detach();
+      if ($Body::class !== Body::class) {
+         $this->Body = new Body;
+      }
+      else {
+         $Body->raw = '';
+         $Body->input = null;
+      }
    }
 
    /**
@@ -1659,6 +1730,14 @@ class Request
          Header::class
       );
       self::$headerObjects = &$HeaderObjectsRef();
+      $BodySpecializedRef = Closure::bind(
+         static function & (): int {
+            return Body::$specialized;
+         },
+         null,
+         Body::class
+      );
+      self::$bodySpecialized = &$BodySpecializedRef();
       $HeaderDirty = Closure::bind(
          static function (object $Header): bool {
             /** @var Header $Header */
@@ -1743,8 +1822,14 @@ class Request
     */
    final public function scrub (): void
    {
-      $this->Body->raw = '';
-      $this->Body->input = null;
+      $Body = $this->Body;
+      if ($Body->streaming || (self::$bodySpecialized > 0 && $Body::class !== Body::class)) {
+         $this->restore();
+      }
+      else {
+         $Body->raw = '';
+         $Body->input = null;
+      }
       $this->_fields = [];
       if (self::$ValidatedJson !== null) {
          unset(self::$ValidatedJson[$this]);
@@ -1784,6 +1869,10 @@ class Request
     */
    public function check (): bool
    {
+      if ($this->Body->streaming && $this->Body->streamed) {
+         return true;
+      }
+
       // ? Only a JSON body decodes into a structure larger than its bytes
       $type = $this->Header->get('Content-Type');
       if ($type === null || stripos($type, 'json') === false) {
@@ -2170,6 +2259,7 @@ class Request
          $hadObjects
          || self::$headerObjects
          || $customHeader
+         || (self::$bodySpecialized > 0 && $this->Body::class !== Body::class)
          || $this->Exchange !== null // @phpstan-ignore notIdentical.alwaysFalse (destructors during scrub may re-admit Exchange)
          || self::$exchangeSnapshots
          || self::$cancellationOwners
@@ -2343,7 +2433,11 @@ class Request
       $this->Header->adopt($fields);
 
       // # Request Body
+      if (self::$bodySpecialized > 0 && $this->Body::class !== Body::class) {
+         $this->restore();
+      }
       $Body = $this->Body;
+      $Body->detach();
       if ($Body->input !== null) {
          $Body->input = null;
       }
@@ -2849,6 +2943,12 @@ class Request
     */
    public function download (null|string $key = null): array|null
    {
+      if ($this->Body->streaming && $this->Body->streamed) {
+         throw new LogicException(
+            'Cannot call Request::download() on a streamed HTTP/2 request; use $Request->Body->read() inside Response::defer().'
+         );
+      }
+
       // : parsed files || null
       if ($key === null) {
          /** @var array<string,array<string,bool|int|string|array<int|string,bool|int|string>>> $files */
@@ -2937,6 +3037,12 @@ class Request
     */
    public function receive (null|string $key = null): array|string|null
    {
+      if ($this->Body->streaming && $this->Body->streamed) {
+         throw new LogicException(
+            'Cannot call Request::receive() on a streamed HTTP/2 request; use $Request->Body->read() inside Response::defer().'
+         );
+      }
+
       // @ Materialize Body->input from Body->raw without running `Body::parse()`'s
       //   discarded `json_validate()` scan (H-HSC-36).
       //   Side-effect: $this->input property hook stops recursing once
@@ -3486,6 +3592,10 @@ class Request
       //   Only a Request built by `capture()` ever owns one, so this is a
       //   single null read for every other caller.
       if ($release) {
+         $this->Body->detach();
+         if ($this->Body::class !== Body::class) {
+            $this->Body = new Body;
+         }
          $Bodies = $this->Bodies;
          if ($Bodies !== null) {
             $Bodies->release();

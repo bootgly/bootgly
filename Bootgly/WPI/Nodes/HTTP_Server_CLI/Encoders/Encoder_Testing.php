@@ -185,6 +185,7 @@ class Encoder_Testing extends Encoders
                || $Request->pinned
                || $Request->stream !== 0
                || $Request->base !== ''
+               || ($Request->Body->streaming && $Request->Body->streamed)
                || $Request->Body->raw !== ''
                || $Request->Body->input !== null
                || (($headerObjects || $Request->Header::class !== Header::class) && $HeaderDirty($Request->Header));
@@ -284,6 +285,9 @@ class Encoder_Testing extends Encoders
                $dirty = true;
                $Request->pinned = false;
             }
+            if ($Request->Body->streaming && $Request->Body->streamed) {
+               $Request->Body->detach();
+            }
             if (
                $Request->Body->raw !== ''
                || $Request->Body->input !== null
@@ -339,6 +343,7 @@ class Encoder_Testing extends Encoders
             $tampered = $forgedPin
                || $exchangeChanged
                || $HeadDirty($Request)
+               || ($Request->Body->streaming && $Request->Body->streamed)
                || $Request->Body->raw !== ''
                || $Request->Body->input !== null
                || $Request->_fields !== []
@@ -376,6 +381,10 @@ class Encoder_Testing extends Encoders
                      }
                      $again = true;
                   }
+                  if ($Request->Body->streaming && $Request->Body->streamed) {
+                     $Request->Body->detach();
+                     $again = true;
+                  }
                   if ($Request->Body->raw !== '') {
                      $Request->Body->raw = '';
                      $again = true;
@@ -389,6 +398,9 @@ class Encoder_Testing extends Encoders
 
                if ($again) {
                   $QuarantineDrain($Request, $PriorExchange, true);
+               }
+               if ($Request->Body->streaming) {
+                  $Request->Body->detach();
                }
                $Request->Body->raw = '';
                $Request->Body->input = null;
@@ -407,7 +419,8 @@ class Encoder_Testing extends Encoders
       self::$SweepPayload = Closure::bind(
          static function (Request $Request) use ($QuarantineDrain): bool {
             if (
-               $Request->Body->raw === ''
+               ($Request->Body->streaming === false || $Request->Body->streamed === false)
+               && $Request->Body->raw === ''
                && $Request->Body->input === null
                && $Request->_fields === []
             ) {
@@ -418,6 +431,10 @@ class Encoder_Testing extends Encoders
                $again = false;
                if ($Request->_fields !== []) {
                   $Request->_fields = [];
+                  $again = true;
+               }
+               if ($Request->Body->streaming && $Request->Body->streamed) {
+                  $Request->Body->detach();
                   $again = true;
                }
                if ($Request->Body->raw !== '') {
@@ -432,6 +449,9 @@ class Encoder_Testing extends Encoders
             while ($again && ++$rounds < 8);
             if ($again) {
                $QuarantineDrain($Request, null, false);
+            }
+            if ($Request->Body->streaming) {
+               $Request->Body->detach();
             }
             $Request->Body->raw = '';
             $Request->Body->input = null;
@@ -472,6 +492,10 @@ class Encoder_Testing extends Encoders
             if ($Request->attributes !== []) {
                $dirty = true;
                $Request->attributes = [];
+            }
+            if ($Request->Body->streaming && $Request->Body->streamed) {
+               $dirty = true;
+               $Request->Body->detach();
             }
             if ($Request->Body->raw !== '') {
                $dirty = true;
@@ -558,6 +582,9 @@ class Encoder_Testing extends Encoders
             if ($Request->attributes !== []) {
                $hadObjects = true;
                $Request->attributes = [];
+            }
+            if ($Request->Body->streaming) {
+               $Request->Body->detach();
             }
             $Request->Body->raw = '';
             $Request->Body->input = null;

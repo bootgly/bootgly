@@ -24,6 +24,8 @@ use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers\Shares;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Downloading;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body\Causes;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body\Reader;
 
 
 /**
@@ -58,6 +60,14 @@ final class Stream implements Lifetime
    // @ Octets of a form received, those `$Downloading` already took included
    //   (the `$body` of any other request holds all of its own).
    public int $received = 0;
+   // @ Pull-based request body reader attached on opt-in streamed HTTP/2 routes
+   public null|Reader $Reader = null;
+   // @ Pre-encoded HPACK trailer block to emit with END_STREAM once parked
+   //   outbound backlog drains cleanly (`Response\Writer::close($trailers)`)
+   public null|string $trailers = null;
+   // @ Monotonic NS idle deadline for an opt-in streamed request body (requires
+   //   >= 16 KiB real DATA progress to refresh; 0 when unused or paused on 0 supply)
+   public int $idleDeadline = 0;
 
    // * Metadata
    public readonly int $id;
@@ -99,10 +109,10 @@ final class Stream implements Lifetime
    public null|int $length = null;
    // @ Remote side closed (END_STREAM received)
    public bool $ended = false;
-   // @ Local side responded (response frames fully emitted)
+   // @ Local side responded (response frames fully emitted or head committed)
    public bool $responded = false;
-   // @ Long-lived local stream (e.g. SSE) — `drain()`/`pump()` never emit
-   //   END_STREAM nor release the stream while set
+   // @ Long-lived local stream (e.g. SSE / streamed response) — `drain()`/`pump()`
+   //   never emit END_STREAM nor release the stream while set
    public bool $sustained = false;
    /**
     * Whether close() ran. It turns true once, before close() calls
@@ -159,6 +169,30 @@ final class Stream implements Lifetime
       $Owner = $this->Owner;
       if ($Owner !== null) {
          $this->Owner = null;
+      }
+      if ($this->trailers !== null) {
+         $this->trailers = null;
+      }
+      if ($this->idleDeadline !== 0) {
+         $this->idleDeadline = 0;
+      }
+
+      // @ Close any attached streamed request body reader before ownership
+      //   cancellation so queued body bytes are released back to `$Bodies`
+      //   and an abrupt teardown before completion (including full-duplex
+      //   peer TCP drops where `$this->sustained` is still true) records a
+      //   concrete disconnect failure.
+      $Reader = $this->Reader;
+      if ($Reader !== null) {
+         $this->Reader = null;
+         if (
+            $Reader->ended === false
+            && $Reader->Failure === null
+            && ($this->responded === false || $this->sustained)
+         ) {
+            $Reader->fail(Causes::Disconnected, 'HTTP/2 stream closed before request body completed.');
+         }
+         $Reader->close();
       }
 
       // @ Additional stream-scoped work observes closure before any primary

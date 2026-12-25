@@ -17,6 +17,7 @@ use function is_array;
 use function json_encode;
 use function strtolower;
 use Closure;
+use LogicException;
 
 use Bootgly\ADI\Validation;
 use Bootgly\ADI\Validation\Condition;
@@ -72,6 +73,16 @@ class Validator implements Middleware
     */
    public function process (object $Request, object $Response, Closure $next): object
    {
+      if (
+         $Request instanceof Request // @phpstan-ignore instanceof.alwaysTrue (runtime accepts test doubles)
+         && $Request->Body->streamed
+         && ($this->Source === Sources::Fields || $this->Source === Sources::Files)
+      ) {
+         throw new LogicException(
+            "Validator middleware with Sources::{$this->Source->name} cannot run on a streamed HTTP/2 request; validate headers, queries, or cookies instead."
+         );
+      }
+
       // @ Validate before the route handler.
       $source = match ($this->Source) {
          Sources::Cookies => $this->flatten($Request->cookies),

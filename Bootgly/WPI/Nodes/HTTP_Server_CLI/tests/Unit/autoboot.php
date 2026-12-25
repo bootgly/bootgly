@@ -329,5 +329,7 @@ return new Suite(
       '1.161-http2_form_streams',
       // # 1.6.0: Eviction lifecycle guards — WeakMap context identity, grace bounds, Buffers accounting, trace trimming, running-cancel Readiness, and Abandonment unwind
       '1.162-eviction_lifecycle_guards',
+      // # 1.6.0 (Phase 5): HTTP/2 server streaming (5a early answers & DEC-5 trailers, 5b opt-in streamed requests & flow control, 5c full-duplex Writer, backpressure, trailers & eviction)
+      '1.163-http2_server_streaming',
    ]
 );

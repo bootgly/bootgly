@@ -11,6 +11,7 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI;
 
 
+use function array_values;
 use function preg_match;
 use InvalidArgumentException;
 use SensitiveParameter;
@@ -19,6 +20,7 @@ use Bootgly\ABI\Argument;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Configs as TCPConfigs;
 use Bootgly\WPI\Modules\HTTP\Protocols;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs\Listener;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs\Matcher;
 
 
 /**
@@ -78,6 +80,14 @@ class Configs extends TCPConfigs
     * `null` keeps the transport default (64 MiB).
     */
    public private(set) null|int $maxWorkerPendingBytes;
+   /**
+    * Route patterns opting into streamed HTTP/2 request bodies at `HEADERS`
+    * time (e.g. `['POST /upload', 'PUT /files/:id<int>', '/ingest/:path*']`).
+    * Empty by default so buffered routes pay a single null check.
+    *
+    * @var array<int, string>
+    */
+   public private(set) array $streamedRoutes;
 
 
    /**
@@ -92,14 +102,16 @@ class Configs extends TCPConfigs
     * @param null|string $metrics Path of the built-in metrics endpoint (Prometheus text, e.g. `'/metrics'`), answered before the middleware pipeline to the scrapers `Access` allows; `null` keeps it off. Turns `collectors` on.
     * @param null|Access $Access Who may scrape `metrics` — the socket peers and an optional Bearer token; `null` = this host's loopback addresses, no token.
     * @param array<array-key,mixed> $Listeners Additional HTTP listeners (`HTTP_Server_CLI\Configs\Listener`) served under the same master and worker pool.
+    * @param array<array-key,mixed> $streamedRoutes Route patterns that dispatch at HTTP/2 `HEADERS` time with pull-streamed request bodies (`$Request->Body->read()`).
     *
     * @throws InvalidArgumentException When both `secure` and `AutoTLS` are given,
     *         both `protocols` and `enableHTTP2` are given,
     *         a recycling option is out of range (see `TCP_Server_CLI\Configs`),
     *         `metrics` is not an absolute path without query, fragment,
     *         whitespace, empty segment or trailing slash (or equals `health`),
-    *         `Access` is given without `metrics`, or `Listeners` contains an
-    *         invalid entry, conflicting `host:port`, or two distinct `AutoTLS` instances.
+    *         `Access` is given without `metrics`, `Listeners` contains an
+    *         invalid entry, conflicting `host:port`, or two distinct `AutoTLS`
+    *         instances, or `streamedRoutes` contains an invalid route pattern.
     */
    public function __construct (
       Argument $Named = Argument::Undefined,
@@ -124,7 +136,8 @@ class Configs extends TCPConfigs
       bool $collectors = false,
       null|string $metrics = null,
       null|Access $Access = null,
-      array $Listeners = []
+      array $Listeners = [],
+      array $streamedRoutes = []
    )
    {
       // ? One TLS source — a manual context and Auto-TLS cannot both own it
@@ -183,6 +196,14 @@ class Configs extends TCPConfigs
          );
       }
 
+      // ? Streamed HTTP/2 route patterns — validated eagerly at config construction
+      $validatedRoutes = [];
+      if ($streamedRoutes !== []) {
+         Matcher::validate($streamedRoutes);
+         /** @var list<string> $validatedRoutes */
+         $validatedRoutes = array_values($streamedRoutes);
+      }
+
       parent::__construct(
          host: $host,
          port: $port,
@@ -231,5 +252,6 @@ class Configs extends TCPConfigs
       $this->headroom = $headroom;
       $this->connectionIdleTimeout = $connectionIdleTimeout;
       $this->maxWorkerPendingBytes = $maxWorkerPendingBytes;
+      $this->streamedRoutes = $validatedRoutes;
    }
 }

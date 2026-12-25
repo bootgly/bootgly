@@ -94,6 +94,7 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages;
 use Bootgly\WPI\Modules\HTTP;
+use Bootgly\WPI\Modules\HTTP2\Errors as HTTP2Errors;
 use Bootgly\WPI\Modules\HTTP\Server;
 use Bootgly\WPI\Modules\HTTP\Server\Response\Authentication;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies\Refusal;
@@ -103,6 +104,9 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Catcher;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Challenge;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body\Causes as BodyCauses;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body\Failure as BodyFailure;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body\Reader as BodyReader;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Deadline;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Eviction;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Evictions;
@@ -123,6 +127,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\SSE as SSEResource;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\View as ViewResource;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\XML as XMLResource;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Timeout;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Writer;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Recovering;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Route;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Route\Params;
@@ -284,6 +289,14 @@ class Response extends Server\Response
    public bool $prepared;
    public bool $processed;
    public bool $sent;
+   /** Whether the response head is currently in `open()`'s pre-commit sealing pass. */
+   public private(set) bool $opening = false;
+   /** Whether the response head has already been committed onto the wire by `open()`. */
+   public private(set) bool $committed = false;
+   /** Active low-level streaming response writer opened by `open()`. */
+   public private(set) null|Writer $Writer = null;
+   /** @var null|Closure(Decoder_HTTP2, int, HTTP2Errors): void */
+   private static null|Closure $ResetHTTP2 = null;
    // # Deferred
    public bool $deferred;
    /**
@@ -604,6 +617,9 @@ class Response extends Server\Response
       $this->Fiber = null;
       $this->Deadline = null;
       $this->Contexts = [];
+      $this->opening = false;
+      $this->committed = false;
+      $this->Writer = null;
 
       // / Resources
       $Attacher = self::$Attacher ??= static fn (
@@ -739,9 +755,16 @@ class Response extends Server\Response
       $this->sent = false;
       // # Deferred
       $this->deferred = false;
-      // NOTE: $this->Fiber is intentionally left untouched. Deferred work runs on a
-      // private clone (see defer()/__clone) that owns its own Fiber guard; the shared
-      // singleton's Fiber is never populated, so there is nothing to reset here.
+      // NOTE: $this->Fiber is intentionally left untouched (deferred work runs
+      // on a private clone). Guard `$opening`/`$committed`/`$Writer` behind a
+      // cold zero-write branch so buffered requests pay zero stores while direct
+      // `reset()` callers or an accidentally returned opened clone cannot poison
+      // subsequent requests.
+      if ($this->committed || $this->opening) {
+         $this->opening = false;
+         $this->committed = false;
+         $this->Writer = null;
+      }
       $this->Header->clean();
       $this->Body->raw = '';
       // ? The registry publishes whether it has anything to drop. Reading the
@@ -975,6 +998,11 @@ class Response extends Server\Response
             'append() after upgrade(): the connection switches protocols when this response is emitted.'
          );
       }
+      if ($this->committed || $this->opening) {
+         throw new LogicException(
+            'append() after open(): the response head was already committed; write chunks through the Writer.'
+         );
+      }
 
       $this->initied = true;
 
@@ -1061,6 +1089,8 @@ class Response extends Server\Response
          $Package === null
          || $Request === null
          || $this->sent
+         || $this->opening
+         || $this->committed
          || $this->Protocol !== null
          || $this->Cancellation?->settled === true
          || $this->Exchange?->finished === true
@@ -1242,6 +1272,11 @@ class Response extends Server\Response
     */
    public function code (int $code): self
    {
+      if ($this->committed) {
+         throw new LogicException(
+            'code() after open(): the response head was already committed.'
+         );
+      }
       // ? Informational statuses (1xx) are interim by definition (RFC 9110
       //   §15.2) — they can never terminate an exchange as the final
       //   status: HTTP/1.1 would serialize a lone 1xx head with
@@ -1305,6 +1340,11 @@ class Response extends Server\Response
             'send() after upgrade(): the connection switches protocols when this response is emitted.'
          );
       }
+      if ($this->committed || $this->opening) {
+         throw new LogicException(
+            'send() after open(): the response head was already committed; write chunks through the Writer.'
+         );
+      }
       // ?
       if ($this->sent === true) {
          return $this;
@@ -1358,6 +1398,11 @@ class Response extends Server\Response
       if ($this->Protocol !== null) {
          throw new LogicException(
             'upload() after upgrade(): the connection switches protocols when this response is emitted.'
+         );
+      }
+      if ($this->committed || $this->opening) {
+         throw new LogicException(
+            'upload() after open(): the response head was already committed; write chunks through the Writer.'
          );
       }
       // ?!
@@ -1678,9 +1723,9 @@ class Response extends Server\Response
       if ($this->Protocol !== null) {
          throw new LogicException('upgrade() was already called on this Response.');
       }
-      if ($this->sent || $this->stream || $this->deferred) {
+      if ($this->sent || $this->stream || $this->deferred || $this->opening || $this->committed) {
          throw new LogicException(
-            'upgrade() after the response was sent, streamed or deferred: the connection already answers HTTP.'
+            'upgrade() after the response was sent, streamed, committed or deferred: the connection already answers HTTP.'
          );
       }
       if ($this->hints !== '') {
@@ -2397,6 +2442,272 @@ class Response extends Server\Response
    }
 
    /**
+    * Open a low-level streaming response writer (`Response\Writer`) inside a
+    * live `Response::defer()` Fiber, committing the HTTP response head
+    * immediately without waiting for the request body to finish (`END_STREAM`).
+    *
+    * Works on both HTTP/2 (`HEADERS` without `END_STREAM`, incremental `DATA`,
+    * optional trailing `HEADERS(END_STREAM)`) and HTTP/1.1 (`Transfer-Encoding:
+    * chunked`, optional validated chunked trailers). Keeps the deferred
+    * generation's `Cancellation` active so peer `RST_STREAM` and TCP
+    * disconnects cancel or evict the handler cleanly.
+    *
+    * @param null|int $code Final HTTP status (`>= 200`, excluding `204` and `304`), or `null` to keep `$this->code`.
+    * @param array<string, string> $headers Extra response headers merged before committing the head.
+    * @param int $watermark Per-stream pending-output byte threshold before `Writer::write()` parks the Fiber.
+    *
+    * @throws InvalidArgumentException When `$watermark < 1` or `$code` is informational/invalid.
+    * @throws LogicException When called outside a live `Response::defer()` Fiber, after head commitment/upgrade/send/upload, or with a body-less status (`204`/`304`).
+    */
+   public function open (
+      null|int $code = null,
+      array $headers = [],
+      int $watermark = 65_536
+   ): Writer
+   {
+      if ($watermark < 1) {
+         throw new InvalidArgumentException('Response::open() requires a positive `watermark` in bytes.');
+      }
+
+      $Current = Fiber::getCurrent();
+      $Cancellation = $this->Cancellation;
+      if (
+         $Current === null
+         || $this->Fiber !== $Current
+         || $Cancellation === null
+         || $Cancellation->settled
+         || Cancellation::fetch($Current) !== $Cancellation
+      ) {
+         throw new LogicException(
+            'Response::open() must be called inside a live Response::defer() Fiber.'
+         );
+      }
+      unset($Current);
+
+      $Package = $this->Package;
+      $Request = $this->Request;
+      if ($Package === null || $Request === null) {
+         throw new LogicException(
+            'Response::open() requires a Response bound to a live request transport.'
+         );
+      }
+      if ($this->opening || $this->committed || $this->Writer !== null) {
+         throw new LogicException('Response::open() was already called on this Response.');
+      }
+      if ($this->Protocol !== null) {
+         throw new LogicException(
+            'Response::open() after upgrade(): the connection switches protocols when this response is emitted.'
+         );
+      }
+      if ($this->sent || $this->stream || $this->deferred || $this->Exchange?->finished === true) {
+         throw new LogicException(
+            'Response::open() cannot commit a response that was already sent, streamed, deferred, or finished.'
+         );
+      }
+
+      if ($code !== null) {
+         $this->code($code);
+      }
+      if ($this->code < 200 || $this->code === 204 || $this->code === 304) {
+         throw new LogicException(
+            "Response::open() cannot stream a body for status {$this->code}."
+         );
+      }
+
+      foreach ($headers as $name => $value) {
+         $this->Header->set((string) $name, (string) $value);
+      }
+
+      // ! Clear any pre-seeded buffered body and mark `$opening` BEFORE sealing
+      //   so body-representation transforms (`Compression`, `ETag`) skip this
+      //   streamed head and re-entrant `open()`/`send()`/`upload()` calls fail.
+      $this->Body->raw = '';
+      $this->opening = true;
+
+      try {
+         // @ Run middleware sealing pass and session save BEFORE committing the
+         //   response head to the wire so security/CORS headers and Set-Cookie
+         //   travel with the streamed head.
+         if (
+            $this->RouteMiddlewares !== []
+            || ($this->Router !== null && $this->Router->Route->Middlewares !== [])
+            || (isSet(SAPI::$Middlewares) && SAPI::$Middlewares->stack !== [])
+         ) {
+            self::seal($this, $this);
+         }
+         if ($Request->sessioned && $Cancellation->settled === false) { // @phpstan-ignore identical.alwaysTrue (a seal may have waited)
+            self::persist($this);
+         }
+      }
+      finally {
+         $this->opening = false;
+      }
+
+      // ! Re-validate ALL invariants AFTER sealing & session save — a custom
+      //   `Sealing` middleware may have mutated `$this->code` to 204/304/1xx,
+      //   mutated response state, or waited until the client disconnected.
+      if ($Cancellation->settled) { // @phpstan-ignore if.alwaysFalse (a seal or session save may have waited)
+         throw new LogicException(
+            'Response::open() aborted: the request generation ended before the response head could be committed.'
+         );
+      }
+      if ($this->code < 200 || $this->code === 204 || $this->code === 304) {
+         throw new LogicException(
+            "Response::open() cannot stream a body for status {$this->code}."
+         );
+      }
+      if (
+         $this->committed
+         || $this->Writer !== null
+         || $this->Protocol !== null
+         || $this->sent
+         || $this->stream
+         || $this->deferred
+         || $this->Exchange?->finished === true
+      ) {
+         throw new LogicException(
+            'Response::open() aborted: response state became invalid during sealing.'
+         );
+      }
+
+      if (self::$reboundBound === false) {
+         self::alias();
+      }
+      $Connection = (self::$rebound === false && $Package instanceof Connection)
+         ? $Package
+         : $Package->Connection;
+
+      if (
+         $Connection->rejected
+         || $Connection->status > Connections::STATUS_ESTABLISHED
+         || $Connection->lingering > 0
+         || is_resource($Connection->Socket) === false
+      ) {
+         throw new LogicException(
+            'Response::open() aborted: the transport connection is no longer open.'
+         );
+      }
+
+      $stream = $Request->stream;
+      $headOnly = $Request->method === 'HEAD';
+      $Header = $this->Header;
+      $Header->remove('Content-Length');
+      $Header->remove('Transfer-Encoding');
+
+      $chunked = false;
+      $closeAfter = false;
+      $H2 = null;
+      $Stream = null;
+
+      if ($stream !== 0) {
+         $Decoded = $Package->decoded;
+         if ($Decoded instanceof Decoder_HTTP2 === false || isSet($Decoded->Streams[$stream]) === false) {
+            throw new LogicException(
+               'Response::open() aborted: the HTTP/2 stream is no longer open.'
+            );
+         }
+         $H2 = $Decoded;
+         $Stream = $Decoded->Streams[$stream];
+      }
+      else {
+         $isHTTP10 = $Request->protocol === 'HTTP/1.0';
+         if ($headOnly === false && $isHTTP10 === false) {
+            $Header->set('Transfer-Encoding', 'chunked');
+            $this->chunked = true;
+            $chunked = true;
+         }
+         $connectionField = $Header->get('Connection');
+         $headerClose = false;
+         if ($connectionField !== '') {
+            foreach (explode(',', $connectionField) as $token) {
+               if (strcasecmp(trim($token), 'close') === 0) {
+                  $headerClose = true;
+                  break;
+               }
+            }
+         }
+         $closeAfter = $isHTTP10 || $Request->closeConnection || $headerClose;
+         if ($closeAfter && $isHTTP10 === false && $headerClose === false) {
+            $Header->set('Connection', 'close');
+         }
+      }
+
+      $Header->build();
+      $this->committed = true;
+      $this->cacheable = false;
+
+      $Writer = new Writer(
+         Connection: $Connection,
+         code: $this->code,
+         status: $this->status,
+         Header: $Header,
+         stream: $stream,
+         headOnly: $headOnly,
+         chunked: $chunked,
+         closeAfter: $closeAfter,
+         watermark: $watermark,
+         Pause: self::pause(...),
+         OwnerLease: $Cancellation,
+         H2: $H2,
+         Stream: $Stream,
+      );
+      $this->Writer = $Writer;
+
+      // :
+      return $Writer;
+   }
+
+   /**
+    * Park the currently running deferred Fiber on a monotonic `Delay` timer
+    * while honoring Pre-Phase 3 `Evictions` when enabled.
+    *
+    * @internal Shared bridge registered with `Request\Raw\Body\Reader` and `Response\Writer`.
+    *
+    * @throws Eviction When the client departed with `evict: true`.
+    */
+   public static function pause (Delay $Delay): bool
+   {
+      $Current = Fiber::getCurrent();
+      $Response = WPI->Response;
+      if ($Current === null || $Response->Fiber !== $Current) {
+         return false;
+      }
+      unset($Current);
+
+      if ($Response->evict === false) {
+         try {
+            Fiber::suspend($Delay);
+         }
+         catch (FiberError) {
+            return false;
+         }
+
+         return true;
+      }
+
+      return $Response->park($Delay);
+   }
+
+   /**
+    * Emit `RST_STREAM($Error)` and flush through `Decoder_HTTP2` for an
+    * uncaught streamed-body protocol failure before head commitment.
+    */
+   private static function abort (Decoder_HTTP2 $H2, int $stream, HTTP2Errors $Error): void
+   {
+      self::$ResetHTTP2 ??= Closure::bind(
+         static function (Decoder_HTTP2 $H2, int $stream, HTTP2Errors $Error): void {
+            $H2->reset($stream, $Error);
+            if ($H2->Package !== null) {
+               $H2->flush($H2->Package);
+            }
+         },
+         null,
+         Decoder_HTTP2::class
+      );
+      (self::$ResetHTTP2)($H2, $stream, $Error);
+   }
+
+   /**
     * Initialize worker-shared cancellation readers and direct-slot handlers
     * once per worker process so `defer()` avoids per-request closures and
     * WeakMap churn on short-lived Response and Request clones.
@@ -2432,6 +2743,7 @@ class Response extends Server\Response
          Request::class,
       );
       Cancellation::register(Request::class, $ReadRequest, $ClearRequest);
+      BodyReader::bind(self::pause(...), Evictions::check(...));
       Cancellation::register(
          self::class,
          static function (object $Owner): null|Cancellation {
@@ -2633,6 +2945,25 @@ class Response extends Server\Response
             //   abandoned this generation. The outer job must not serialize a
             //   second response after that terminal handoff.
             if ($Cancellation->settled === false) {
+               // ?: Low-level streaming response writer (`Response::open()`):
+               //    the head was already sealed, persisted, and written on the
+               //    wire; auto-close if the handler returned without closing,
+               //    then settle without re-encoding.
+               if ($Response->Writer !== null) {
+                  if ($Response->Writer->closed === false) {
+                     $Response->Writer->close();
+                  }
+                  $Cancellation->finish();
+                  if ($Response->Writer->aborted || $Cancellation->cancelled) {
+                     $Exchange?->finish(null);
+                  }
+                  else {
+                     $Exchange?->finish($Response->code, $Response->Writer->written);
+                  }
+                  $selected = true;
+               }
+            }
+            if ($selected === false && $Cancellation->settled === false) {
                // @ Sealing pass before the wire: the post-`$next()` half of
                //   the onion never ran against this clone (BG-22). A throw
                //   here flows into the catch below — boundaries first, as the
@@ -2738,6 +3069,43 @@ class Response extends Server\Response
             }
          }
          catch (Throwable $Throwable) {
+            // ! A committed streaming response head (`Response::open()`) cannot
+            //   be replaced by a second head or 500 error page. Report the
+            //   error, abort/truncate the open writer cleanly, and settle.
+            if ($Response->committed && $selected === false) {
+               if ($Throwable instanceof Timeout) {
+                  self::warn($Response, $Throwable);
+               }
+               else if ($Throwable instanceof Eviction === false) {
+                  $Snapshot = $Response->Request;
+                  Throwables::notify($Throwable, [
+                     'interface' => 'WPI',
+                     'phase' => 'Stream',
+                     'method' => $Snapshot->method ?? '',
+                     'URI' => explode('?', $Snapshot->URI ?? '', 2)[0],
+                     'peer' => $Snapshot->peer ?? '',
+                  ]);
+               }
+
+               if ($Response->Writer !== null && $Response->Writer->closed === false) {
+                  $ResetError = HTTP2Errors::Cancel;
+                  if ($Throwable instanceof BodyFailure) {
+                     $ResetError = match ($Throwable->Cause) {
+                        BodyCauses::LengthMismatch => HTTP2Errors::Protocol,
+                        BodyCauses::IdleTimeout, BodyCauses::WallTimeout => HTTP2Errors::EnhanceYourCalm,
+                        default => HTTP2Errors::Cancel,
+                     };
+                  }
+                  else if ($Throwable instanceof Timeout) {
+                     $ResetError = HTTP2Errors::EnhanceYourCalm;
+                  }
+                  $Response->Writer->abort($ResetError);
+               }
+
+               $Cancellation->finish();
+               $Exchange?->finish(null);
+               $selected = true;
+            }
             // ! An out-of-band child/SSE may have completed and user code may
             //   then throw. Its terminal token wins; neither a boundary nor
             //   Catcher may append a second response to the same connection.
@@ -2774,19 +3142,59 @@ class Response extends Server\Response
                   $Errored = null;
                }
                else if ($Errored === null) {
-                  // ? Unhandled — a deferral past its budget, or a parse the
-                  //   worker budget refused, is answered as unavailable, not
-                  //   as an application error: no report intake, no debug
-                  //   page. Recomputed: a boundary may have replaced the
-                  //   Throwable on its way out.
-                  $unavailable = $Throwable instanceof Timeout || $Throwable instanceof Refusal;
-                  try {
-                     $Errored = $unavailable
-                        ? Catcher::respond($Response->Request, $Response, code: 503)
-                        : Catcher::respond($Response->Request, $Response, $Throwable);
+                  // ?: Unhandled streamed request-body failures map directly to
+                  //    RFC-compliant stream resets or client status codes
+                  //    without reporting noise as an internal application error.
+                  if ($Throwable instanceof BodyFailure) {
+                     $bodyCode = match ($Throwable->Cause) {
+                        BodyCauses::TooLarge => 413,
+                        BodyCauses::IdleTimeout, BodyCauses::WallTimeout => 408,
+                        BodyCauses::Budget => 503,
+                        default => 0,
+                     };
+                     if ($bodyCode === 0) {
+                        $Cancellation->finish();
+                        if (
+                           $Response->Request !== null
+                           && $Response->Request->stream !== 0
+                           && $Package->decoded instanceof Decoder_HTTP2
+                           && isSet($Package->decoded->Streams[$Response->Request->stream])
+                        ) {
+                           self::abort(
+                              $Package->decoded,
+                              $Response->Request->stream,
+                              $Throwable->Cause === BodyCauses::LengthMismatch
+                                 ? HTTP2Errors::Protocol
+                                 : HTTP2Errors::Cancel
+                           );
+                        }
+                        $Exchange?->finish(null);
+                        $selected = true;
+                     }
+                     else {
+                        try {
+                           $Errored = Catcher::respond($Response->Request, $Response, code: $bodyCode);
+                        }
+                        catch (Throwable) {
+                           $Errored = new Response(code: $bodyCode, body: '');
+                        }
+                     }
                   }
-                  catch (Throwable) {
-                     $Errored = new Response(code: $unavailable ? 503 : 500, body: '');
+                  else {
+                     // ? Unhandled — a deferral past its budget, or a parse the
+                     //   worker budget refused, is answered as unavailable, not
+                     //   as an application error: no report intake, no debug
+                     //   page. Recomputed: a boundary may have replaced the
+                     //   Throwable on its way out.
+                     $unavailable = $Throwable instanceof Timeout || $Throwable instanceof Refusal;
+                     try {
+                        $Errored = $unavailable
+                           ? Catcher::respond($Response->Request, $Response, code: 503)
+                           : Catcher::respond($Response->Request, $Response, $Throwable);
+                     }
+                     catch (Throwable) {
+                        $Errored = new Response(code: $unavailable ? 503 : 500, body: '');
+                     }
                   }
                }
 
@@ -2937,6 +3345,15 @@ class Response extends Server\Response
             //   generation off, or the transport left) stops the walk's
             //   deadline here
             $Walk?->stop();
+            // @ Ensure any uncommitted/open streaming Writer tears down cleanly
+            //   even when the Fiber is destroyed directly (`FiberExit` bypasses catch)
+            if ($Response->Writer !== null) {
+               if ($Response->Writer->closed === false) {
+                  $Response->Writer->abort();
+               }
+               $Response->Writer = null;
+            }
+            $Response->committed = false;
             // ! A Fiber that is being destroyed is never lent again
             $destroyed = $Cancellation->cancelled && $Response->Fiber === null;
 
@@ -3296,6 +3713,11 @@ class Response extends Server\Response
       if ($this->Protocol !== null) {
          throw new LogicException(
             'defer() after upgrade(): the connection switches protocols when this response is emitted.'
+         );
+      }
+      if ($this->committed || $this->opening) {
+         throw new LogicException(
+            'defer() after open(): the response head was already committed.'
          );
       }
 
@@ -4165,6 +4587,11 @@ class Response extends Server\Response
     */
    public function end (null|int $code = null, null|string $context = null): self
    {
+      if ($this->committed || $this->opening) {
+         throw new LogicException(
+            'end() after open(): the response head was already committed; close the Writer instead.'
+         );
+      }
       // ?
       if ($this->sent === true) {
          return $this;

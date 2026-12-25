@@ -121,6 +121,11 @@ final class Exchange implements Disconnecting, Lease
    private array $Observers = [];
    private null|int $code = null;
    /**
+    * Streamed body bytes reported by `Response\Writer` when finishing this
+    * exchange (`null` for buffered/non-writer responses).
+    */
+   public private(set) null|int $bytes = null;
+   /**
     * Monotonic nanoseconds (`hrtime(true)`) at which this exchange was opened.
     *
     * A terminal observer measures the exchange's duration from it, so a
@@ -967,8 +972,10 @@ final class Exchange implements Disconnecting, Lease
     *
     * @param null|int|Response $Response The final status code, or the final
     *        Response; `null` for a cancellation.
+    * @param null|int $bytes Optional final streamed response body byte count
+    *        (supplied by `Response\Writer` completion).
     */
-   public function finish (null|int|Response $Response): bool
+   public function finish (null|int|Response $Response, null|int $bytes = null): bool
    {
       if ($this->finished) {
          return false;
@@ -987,6 +994,7 @@ final class Exchange implements Disconnecting, Lease
          ? $Response
          : ($Response instanceof Response ? $Response->code : null);
       $this->code = $code;
+      $this->bytes = $code !== null ? $bytes : null;
 
       // ! Remove every discovery alias before callbacks. A retained Request
       //   clone must never propagate a completed exchange into later work,

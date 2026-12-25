@@ -219,10 +219,20 @@ final class Encoder_HTTP2
          static function (Decoder_HTTP2 $H2, int $stream, null|Stream $Stream = null): void {
             if ($Stream !== null) {
                if (($H2->RawStreams[$stream] ?? null) === $Stream) {
+                  $early = $Stream->ended === false && ($Stream->Reader !== null || $H2->incompleteCount > 0);
+                  $earlySupply = $early ? $Stream->supply : 0;
                   $released = $Stream->Buffers->retained;
-                  unset($H2->RawStreams[$stream]);
+                  unset($H2->RawStreams[$stream], $H2->outputDeadlines[$stream], $H2->backlogOffsets[$stream], $H2->streamDrainProgress[$stream], $H2->streamSent[$stream]);
                   if ($H2->opened > 0) {
                      $H2->opened--;
+                  }
+                  if ($early) {
+                     if ($H2->incompleteCount > 0) {
+                        $H2->incompleteCount--;
+                     }
+                     $H2->Bodies->remember($stream, $earlySupply, $H2->supply);
+                     $H2->Bodies->expect($earlySupply, $H2->supply);
+                     $H2->watch();
                   }
                   $cache = $H2->weighCache;
                   $prevCount = count($H2->RawStreams) + 1;
@@ -316,6 +326,7 @@ final class Encoder_HTTP2
             int $syncStream = 0,
             mixed $Stream = null
          ): bool {
+            $early = false;
             if ($syncStream !== 0) {
                if ($H2->syncStream !== 0 && ($H2->syncStream >> 32) === $syncStream) {
                   $H2->syncStream = 0;
@@ -327,11 +338,27 @@ final class Encoder_HTTP2
             }
             else if ($Stream instanceof Stream) {
                $id = $Stream->id;
+               $early = $Stream->ended === false && ($Stream->Reader !== null || $H2->incompleteCount > 0);
+               $earlySupply = $early ? $Stream->supply : 0;
                if (($H2->RawStreams[$id] ?? null) === $Stream) {
                   $released = $Stream->Buffers->retained;
                   unset($H2->RawStreams[$id]);
                   if ($H2->opened > 0) {
                      $H2->opened--;
+                  }
+                  if ($early) {
+                     if ($H2->incompleteCount > 0) {
+                        $H2->incompleteCount--;
+                     }
+                     $H2->Bodies->remember($id, $earlySupply, $H2->supply);
+                     $H2->Bodies->expect($earlySupply, $H2->supply);
+                     $frames .= Frame::pack(
+                        HTTP2::FRAME_RST_STREAM,
+                        0,
+                        $id,
+                        pack('N', Errors::None->value)
+                     );
+                     $H2->counters |= Encoder_HTTP2::FLAG_WATCH_DIRTY;
                   }
                   $cache = $H2->weighCache;
                   $prevCount = count($H2->RawStreams) + 1;
@@ -362,7 +389,8 @@ final class Encoder_HTTP2
             $pipelining = $H2->pipelining;
             $H2->pipelining = false;
             if (
-               $H2->opened === 0
+               $early === false
+               && $H2->opened === 0
                && $H2->outbox === ''
                && ($H2->expected | $H2->stalledSince | $H2->incompleteSince | $H2->incompleteAborts | $H2->abortedAt | $H2->uncompletedAborts | $H2->idleDeadline) === 0
                && ($counters & (Encoder_HTTP2::FLAG_WATCH_DIRTY | Encoder_HTTP2::FLAG_DRAIN_FAILED)) === 0
@@ -404,7 +432,8 @@ final class Encoder_HTTP2
                return true;
             }
             else if (
-               ($pipelining || ($hasMore && $relaying))
+               $early === false
+               && ($pipelining || ($hasMore && $relaying))
                && $H2->opened > 0
                && $H2->incompleteCount === $H2->opened
                && $H2->outbox === ''
@@ -895,6 +924,12 @@ final class Encoder_HTTP2
 
             if ($backpressured) {
                $Stream->responded = true;
+               $Stream->deadline = 0;
+               $Stream->idleDeadline = 0;
+               if ($Stream->Reader !== null) {
+                  $Stream->Reader->close();
+                  $Stream->Reader = null;
+               }
                // @ Release Connection ownership before park() so this already-
                //   finished deferred Fiber cannot disarm `guard()`'s idle timeout
                //   while leaving Stream teardown ownership intact until finish().
@@ -922,6 +957,12 @@ final class Encoder_HTTP2
 
             if ($done === false) {
                $Stream->responded = true;
+               $Stream->deadline = 0;
+               $Stream->idleDeadline = 0;
+               if ($Stream->Reader !== null) {
+                  $Stream->Reader->close();
+                  $Stream->Reader = null;
+               }
                // @ Release Connection ownership before park() so a zero-window
                //   deferred route cannot bypass `guard()`'s idle deadline; keep
                //   Stream ownership so `fail() -> Stream::close()` still cancels.
@@ -1127,11 +1168,12 @@ final class Encoder_HTTP2
          }
 
          $name = strtolower(substr($line, 0, $mark));
-         // ? Connection-specific fields do not exist in HTTP/2
+         // ? Connection-specific fields do not exist in HTTP/2 (RFC 9113 §8.2.2)
          if (
             $name === 'connection'
             || $name === 'keep-alive'
             || $name === 'proxy-connection'
+            || $name === 'te'
             || $name === 'transfer-encoding'
             || $name === 'upgrade'
          ) {

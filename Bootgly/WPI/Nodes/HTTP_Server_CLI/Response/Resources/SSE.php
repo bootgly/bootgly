@@ -133,6 +133,8 @@ class SSE extends Resource implements Disconnecting
    private static null|Closure $ParkHTTP2 = null;
    /** @var null|Closure(Decoder_HTTP2, int): int */
    private static null|Closure $TakeHTTP2 = null;
+   /** @var null|Closure(Decoder_HTTP2, int, int): void */
+   private static null|Closure $SettleEarlyHTTP2 = null;
    /** @var null|Closure(Decoder_HTTP2, int): void */
    private static null|Closure $DropHTTP2 = null;
    /** @var null|Closure(Decoder_HTTP2): bool */
@@ -295,6 +297,11 @@ class SSE extends Resource implements Disconnecting
             'An SSE stream cannot open after upgrade(): the connection switches protocols when the response is emitted.'
          );
       }
+      if ($Response->committed || $Response->opening) {
+         throw new LogicException(
+            'An SSE stream cannot open after Response::open(): the response head was already committed.'
+         );
+      }
       // ! A carried resource binds during __clone(), which runs BEFORE defer()
       //   opens the generation on that clone — so a null snapshot means "not
       //   known yet", never "none". Fill it once from the response this
@@ -422,9 +429,20 @@ class SSE extends Resource implements Disconnecting
             //   so a synchronous `writing() -> drain() -> resume() -> guard()`
             //   never evaluates pre-`park()` state while `park() -> guard() ->
             //   fail()` still emits HEADERS atomically before `GOAWAY`.
+            $early = $Stream->ended === false;
+            $earlySupply = $early ? $Stream->supply : 0;
             $released = $Stream->Buffers->retained;
             unset($H2->Streams[$this->stream]);
             $H2->opened--;
+            if ($early) {
+               self::reconcile($H2, $this->stream, $earlySupply);
+               $head .= Frame::pack(
+                  HTTP2::FRAME_RST_STREAM,
+                  0,
+                  $this->stream,
+                  pack('N', Errors::None->value)
+               );
+            }
             self::drop($H2, $released);
             $Stream->close();
             if (self::check($Connection)) {
@@ -802,6 +820,8 @@ class SSE extends Resource implements Disconnecting
             && ($H2->Streams[$this->stream] ?? null) === $Stream
          ) {
             $Stream->sustained = false;
+            $Stream->deadline = 0;
+            $Stream->idleDeadline = 0;
 
             // ?: Window-starved backlog — pump() emits the END_STREAM tail
             //    and releases the stream (notifying this unit) when credit
@@ -811,6 +831,10 @@ class SSE extends Resource implements Disconnecting
             //    bytes, the stream and this unit mapped forever — the
             //    stall deadline in supervise() bounds that in time.
             if ($Stream->backlog !== '') {
+               if ($Stream->Reader !== null) {
+                  $Stream->Reader->close();
+                  $Stream->Reader = null;
+               }
                $this->draining = true;
                self::park($H2, false, false);
                $this->notify();
@@ -827,9 +851,20 @@ class SSE extends Resource implements Disconnecting
             //   `writing() -> drain() -> resume() -> guard()` never evaluates
             //   pre-`park()` state while `park() -> guard() -> fail()` still
             //   emits the final SSE frame atomically before `GOAWAY`.
+            $early = $Stream->ended === false;
+            $earlySupply = $early ? $Stream->supply : 0;
             $released = $Stream->Buffers->retained;
             unset($H2->Streams[$this->stream]);
             $H2->opened--;
+            if ($early) {
+               self::reconcile($H2, $this->stream, $earlySupply);
+               $frames .= Frame::pack(
+                  HTTP2::FRAME_RST_STREAM,
+                  0,
+                  $this->stream,
+                  pack('N', Errors::None->value)
+               );
+            }
             $sent = self::take($H2, $this->stream);
             self::drop($H2, $released);
             $Stream->close();
@@ -1042,9 +1077,14 @@ class SSE extends Resource implements Disconnecting
       //   can close the connection synchronously (decoder teardown clears the
       //   whole stream map and zeroes `opened`); releasing after would
       //   double-decrement the count. close() notifies this unit (Owner) once.
+      $early = $Stream->ended === false;
+      $earlySupply = $early ? $Stream->supply : 0;
       $released = $Stream->Buffers->retained;
       unset($H2->Streams[$this->stream]);
       $H2->opened--;
+      if ($early) {
+         self::reconcile($H2, $this->stream, $earlySupply);
+      }
       self::take($H2, $this->stream);
       self::drop($H2, $released);
       $Stream->close();
@@ -1094,6 +1134,27 @@ class SSE extends Resource implements Disconnecting
       );
 
       return (self::$TakeHTTP2)($H2, $stream);
+   }
+
+   /**
+    * Settle incomplete-request accounting and register early-answer credit
+    * when an SSE stream completes or aborts before request END_STREAM.
+    */
+   private static function reconcile (Decoder_HTTP2 $H2, int $stream, int $supply): void
+   {
+      self::$SettleEarlyHTTP2 ??= Closure::bind(
+         static function (Decoder_HTTP2 $H2, int $stream, int $supply): void {
+            if ($H2->incompleteCount > 0) {
+               $H2->incompleteCount--;
+            }
+            $H2->Bodies->remember($stream, $supply, $H2->supply);
+            $H2->Bodies->expect($supply, $H2->supply);
+            $H2->watch();
+         },
+         null,
+         Decoder_HTTP2::class
+      );
+      (self::$SettleEarlyHTTP2)($H2, $stream, $supply);
    }
 
    /**

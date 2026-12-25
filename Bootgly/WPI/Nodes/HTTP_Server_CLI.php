@@ -209,6 +209,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\CertificateSnapshot;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\Challenges;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\AutoTLS;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Census;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs\Matcher;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Downloading\Downloads;
@@ -576,6 +577,15 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          if ($Config->downloadsMaxBytesOnDisk !== null) {
             Downloads::$maxBytesOnDisk = $Config->downloadsMaxBytesOnDisk;
          }
+         if ($Config->maxStreamBodySize !== null) {
+            Request::$maxStreamBodySize = $Config->maxStreamBodySize;
+         }
+         if ($Config->maxStreamIdleTime !== null) {
+            Decoder_HTTP2::$maxStreamIdleTime = $Config->maxStreamIdleTime;
+         }
+         if ($Config->maxStreamWallTime !== null) {
+            Decoder_HTTP2::$maxStreamWallTime = $Config->maxStreamWallTime;
+         }
 
          return;
       }
@@ -882,6 +892,11 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       if ($Config->maxWorkerPendingBytes !== null) {
          self::$maxWorkerPendingBytes = $Config->maxWorkerPendingBytes;
       }
+      // @ Streamed HTTP/2 request routes — unconditional assign so statics
+      //   never inherit a previous configuration in the same process
+      Decoder_HTTP2::$Streamed = $Config->streamedRoutes === []
+         ? null
+         : new Matcher($Config->streamedRoutes);
    }
 
    /**

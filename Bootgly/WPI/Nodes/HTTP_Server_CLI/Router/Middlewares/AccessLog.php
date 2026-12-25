@@ -11,6 +11,8 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares;
 
 
+use function array_pop;
+use function count;
 use function hrtime;
 use function ord;
 use function preg_match;
@@ -136,6 +138,15 @@ class AccessLog implements Middleware, Sealing
     * @var WeakMap<Exchange,Entry>
     */
    private WeakMap $Entries;
+   /**
+    * Active `process()` invocations (`[Request, Entry]`) so a synchronous
+    * `seal()` inside `Response::open()` before the first suspension still
+    * binds and records headers (e.g. `X-Request-Id`) against this instance's
+    * entry before `$next()` unwinds.
+    *
+    * @var array<int, array{0: object, 1: Entry}>
+    */
+   private array $Active = [];
 
 
    /**
@@ -173,12 +184,16 @@ class AccessLog implements Middleware, Sealing
    public function process (object $Request, object $Response, Closure $next): object
    {
       $Entry = $this->open($Request);
+      $this->Active[] = [$Request, $Entry];
 
       try {
          $Result = $next($Request, $Response);
       }
       catch (Throwable $Throwable) {
-         $this->record($Entry, $Request, $Response);
+         array_pop($this->Active);
+         if ($Entry->deferred === false) {
+            $this->record($Entry, $Request, $Response);
+         }
          $Entry->throwable = $Throwable::class;
 
          // ? A deferred generation owns the wire — settled already (a work
@@ -199,8 +214,12 @@ class AccessLog implements Middleware, Sealing
          throw $Throwable;
       }
 
+      array_pop($this->Active);
+
       /** @var Response $Result */
-      $this->record($Entry, $Request, $Result);
+      if ($Entry->deferred === false) {
+         $this->record($Entry, $Request, $Result);
+      }
 
       // ?: Synchronous outcome — the status and the body are final. Not a
       //   switch (`101`): the client gets it only if the connection is still
@@ -247,9 +266,23 @@ class AccessLog implements Middleware, Sealing
    public function seal (Request $Request, Response $Response): void
    {
       $Exchange = Exchange::fetch($Request);
-      // ? Not a generation this instance opened
-      if ($Exchange === null || isSet($this->Entries[$Exchange]) === false) {
+      if ($Exchange === null) {
          return;
+      }
+
+      if (isSet($this->Entries[$Exchange]) === false) {
+         $Matched = null;
+         for ($i = count($this->Active) - 1; $i >= 0; $i--) {
+            [$ActiveRequest, $ActiveEntry] = $this->Active[$i];
+            if ($ActiveRequest instanceof Request && Exchange::fetch($ActiveRequest) === $Exchange) {
+               $Matched = $ActiveEntry;
+               break;
+            }
+         }
+         if ($Matched === null) {
+            return;
+         }
+         $this->Entries[$Exchange] = $Matched;
       }
 
       $Entry = $this->Entries[$Exchange];
@@ -332,6 +365,9 @@ class AccessLog implements Middleware, Sealing
          }
          else {
             $Entry->code = $code;
+            if ($Exchange->bytes !== null) {
+               $Entry->bytes = $Exchange->bytes;
+            }
          }
 
          $this->write($Entry);
