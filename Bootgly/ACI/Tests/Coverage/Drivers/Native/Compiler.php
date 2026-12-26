@@ -29,6 +29,12 @@ use const T_DOLLAR_OPEN_CURLY_BRACES;
 use const T_DOUBLE_COLON;
 use const T_ELSE;
 use const T_ELSEIF;
+use const T_ENDDECLARE;
+use const T_ENDFOR;
+use const T_ENDFOREACH;
+use const T_ENDIF;
+use const T_ENDSWITCH;
+use const T_ENDWHILE;
 use const T_ENUM;
 use const T_EXTENDS;
 use const T_FILE;
@@ -55,6 +61,7 @@ use const T_VAR;
 use const T_WHILE;
 use const T_WHITESPACE;
 use function array_pop;
+use function count;
 use function dirname;
 use function end;
 use function is_array;
@@ -133,13 +140,19 @@ final class Compiler
       T_EXTENDS    => true,
       T_IMPLEMENTS => true,
       T_AS         => true,
-      // Control-flow continuations — must not be split from their
-      // preceding `}` by an injected statement.
+      // Control-flow continuations & alternative-syntax closers — must not be
+      // split from their preceding `}` / block body by an injected statement.
       T_ELSE       => true,
       T_ELSEIF     => true,
       T_CATCH      => true,
       T_FINALLY    => true,
       T_WHILE      => true,
+      T_ENDDECLARE => true,
+      T_ENDFOR     => true,
+      T_ENDFOREACH => true,
+      T_ENDIF      => true,
+      T_ENDSWITCH  => true,
+      T_ENDWHILE   => true,
    ];
 
 
@@ -196,7 +209,8 @@ final class Compiler
       $pendingLabel = null;
       $afterLabel = false;
 
-      foreach ($tokens as $token) {
+      $tokenCount = count($tokens);
+      foreach ($tokens as $index => $token) {
          if (is_array($token)) {
             [$id, $text, $line] = $token;
             $context = end($stack);
@@ -240,11 +254,30 @@ final class Compiler
                continue;
             }
 
-            // Pass-through trivia.
+            // Pass-through trivia (`T_CLOSE_TAG` is an implicit statement
+            // terminator in PHP; `T_OPEN_TAG_WITH_ECHO` starts an echo
+            // expression, never a standalone statement).
+            if ($id === T_CLOSE_TAG) {
+               if ($statementStart !== null) {
+                  self::seal($lines, $spans, $statementStart, $statementLines, $mode);
+                  $statementStart = null;
+                  $statementLines = [];
+               }
+               if ($depthRound === 0 && $depthSquare === 0) {
+                  $pending = null;
+               }
+               $atStatementStart = true;
+               $afterAccessor = false;
+               $out .= $text;
+               continue;
+            }
+            if ($id === T_OPEN_TAG_WITH_ECHO) {
+               $atStatementStart = false;
+               $out .= $text;
+               continue;
+            }
             if (
                $id === T_OPEN_TAG
-               || $id === T_OPEN_TAG_WITH_ECHO
-               || $id === T_CLOSE_TAG
                || $id === T_INLINE_HTML
                || $id === T_WHITESPACE
                || $id === T_COMMENT
@@ -280,18 +313,48 @@ final class Compiler
             // `get =>`. Any brace an arrow function's expression can reach
             // belongs to a construct that arms its own kind (`match`, an
             // anonymous class) or is a dynamic accessor.
-            if ($id === T_FUNCTION) {
+            if (
+               $id === T_USE
+               && $atStatementStart
+               && $afterAccessor === false
+               && $depthRound === 0
+               && $depthSquare === 0
+               && $pending === null
+               && ($context === self::BODY || $context === self::CLS)
+            ) {
+               // ? Closure capture `use ($x)` is never a group/trait `use` block.
+               $isClosureCapture = false;
+               for ($look = $index + 1; $look < $tokenCount; $look++) {
+                  $next = $tokens[$look];
+                  if (
+                     is_array($next)
+                     && ($next[0] === T_WHITESPACE || $next[0] === T_COMMENT || $next[0] === T_DOC_COMMENT)
+                  ) {
+                     continue;
+                  }
+                  $isClosureCapture = ($next === '(');
+                  break;
+               }
+               if ($isClosureCapture === false) {
+                  // Group `use Foo\{A, B};` or trait `use TraitA { ... }` block:
+                  // its `{ ... }` never holds executable statements.
+                  $pending = self::SKIP;
+               }
+            }
+            else if ($id === T_FUNCTION && $afterAccessor === false && $pending !== self::SKIP) {
                $pending = self::BODY;
             }
-            else if ($id === T_CLASS || $id === T_INTERFACE || $id === T_TRAIT || $id === T_ENUM) {
+            else if (
+               ($id === T_CLASS || $id === T_INTERFACE || $id === T_TRAIT || $id === T_ENUM)
+               && $afterAccessor === false
+            ) {
                $pending = self::CLS;
             }
-            else if ($id === T_MATCH) {
+            else if ($id === T_MATCH && $afterAccessor === false) {
                $pending = self::SKIP;
             }
 
-            $top = end($stack);
-            $injectable = ($top === self::BODY);
+            $injectable = ($context === self::BODY);
 
             if (
                $injectable
@@ -369,10 +432,11 @@ final class Compiler
                // String interpolation `}` must not reset statement
                // boundary — we are still inside the enclosing string.
                if ($popped === self::SKIP) {
-                  // `match (...) { ... }` is an expression, not a block
-                  // boundary. The next token may still be part of the same
-                  // statement (e.g. a ternary false arm), so do not anchor.
-                  $atStatementStart = false;
+                  // `match (...) { ... }` and group `use Foo\{...};` are not
+                  // statement boundaries (next token continues the statement);
+                  // a trait `use TraitA { ... }` inside a class body has no
+                  // trailing `;`, so the next member starts a new statement.
+                  $atStatementStart = (end($stack) === self::CLS);
                }
                else if ($popped !== self::STR) {
                   $atStatementStart = true;
@@ -383,6 +447,7 @@ final class Compiler
                break;
             case ')':
                $depthRound--;
+               $atStatementStart = false;
                break;
             case '[':
                $depthSquare++;
@@ -395,6 +460,9 @@ final class Compiler
                   self::seal($lines, $spans, $statementStart, $statementLines, $mode);
                   $statementStart = null;
                   $statementLines = [];
+               }
+               if ($depthRound === 0 && $depthSquare === 0) {
+                  $pending = null;
                }
                $atStatementStart = true;
                break;
