@@ -311,5 +311,8 @@ return new Suites(
       // # 1.6.0: WPI/Modules/HTTP/Client — WHATWG SSE `text/event-stream` incremental decoder
       //   (appended last to keep every suite index above stable)
       'Bootgly/WPI/Modules/HTTP/Client/tests/',
+      // # 1.6.0: ABI/Syntax/Relaxations — two-pass security relaxation lint rule
+      //   (appended last to keep every suite index above stable)
+      'Bootgly/ABI/Syntax/Relaxations/',
    ]
 );

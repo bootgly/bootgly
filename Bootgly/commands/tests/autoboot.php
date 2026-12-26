@@ -122,5 +122,7 @@ return new Suite(
       '12.8-test-command-leftovers',
       // # 1.6.0: Phase 9 — queue list over DB/unsupported drivers, migrate/seed fixes & --template generator
       '13.3-queue-list-and-migrate-fixes',
+      // # 1.6.0: Phase 11d — lint check extra path refusal (SYN-14/CMD-38), narrowed stale scoping (SYN-13), Rules::Relaxations
+      '10.6-lint-relaxations-and-guards',
    ]
 );

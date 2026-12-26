@@ -25,7 +25,7 @@ use Bootgly\ABI\Syntax\Analyzers\Result;
  * An analyzer reads one PHP file and reports every style violation it is
  * responsible for as a `Result` — the file, its source and its issues. The
  * rule facades (`Casing`, `Imports`, `Methods`, `Nullables`, `Promotions`,
- * `Sections`, `Spacing` — one per `Analyzers\Rules` case) and the analyzers
+ * `Relaxations`, `Sections`, `Spacing` — one per `Analyzers\Rules` case) and the analyzers
  * behind them all extend it, so the lint command holds them by this type alone.
  *
  * Every analyzer works on `token_get_all()` output — never on the raw source

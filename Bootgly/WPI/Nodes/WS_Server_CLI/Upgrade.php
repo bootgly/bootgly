@@ -21,6 +21,7 @@ use Closure;
 use InvalidArgumentException;
 use SensitiveParameter;
 
+use Bootgly\ABI\Syntax\Relaxation;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Modules\HTTP\Origin;
@@ -140,7 +141,9 @@ class Upgrade implements Protocol
     * @throws InvalidArgumentException When an `origins` entry is not a serialized origin.
     */
    public function __construct (
+      #[Relaxation('accepts unauthenticated WebSocket handshakes')]
       bool $anonymous = false,
+      #[Relaxation('allows cross-origin browser WebSocket handshakes')]
       array $origins = [],
       int $heartbeatInterval = Configs::HEARTBEAT_INTERVAL,
       null|int $idleTimeout = null,

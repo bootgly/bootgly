@@ -45,6 +45,7 @@ return new Lint(
       Rules::Spacing,
       Rules::Casing,
       Rules::Sections,
+      Rules::Relaxations,
    ],
    Exemptions: [
       // # Tests
@@ -52,6 +53,25 @@ return new Lint(
          rule: Rules::Sections,
          path: 'Bootgly/**/tests/**',
          reason: 'Test doubles and anonymous test classes hold ad-hoc state, not sectioned API'
+      ),
+      // # Relaxations
+      new Exemption(
+         rule: Rules::Relaxations,
+         path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/tests/E2E/Response/Upgrade/1.1-upgrade_echo_session.Test.php',
+         reason: 'Test fixture exercising an unauthenticated WebSocket upgrade echo endpoint',
+         symbol: 'anonymous'
+      ),
+      new Exemption(
+         rule: Rules::Relaxations,
+         path: 'Bootgly/WPI/Nodes/WS_Server_CLI/tests/**',
+         reason: 'Test suites exercising anonymous WebSocket upgrade endpoints',
+         symbol: 'anonymous'
+      ),
+      new Exemption(
+         rule: Rules::Relaxations,
+         path: 'Bootgly/WPI/Nodes/WS_Server_CLI/tests/8.2-upgrade_negotiate.Test.php',
+         reason: 'Test suite exercising Upgrade origin normalization and cross-origin admission',
+         symbol: 'origins'
       ),
       // # Casing
       new Exemption(rule: Rules::Casing, path: 'Bootgly/ABI/Data/Registry.php', reason: $property, symbol: 'Registry::$items'),
