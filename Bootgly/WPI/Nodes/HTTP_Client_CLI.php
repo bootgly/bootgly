@@ -12,6 +12,8 @@ namespace Bootgly\WPI\Nodes;
 
 
 use const BOOTGLY_ROOT_DIR;
+use const FILTER_FLAG_IPV6;
+use const FILTER_VALIDATE_IP;
 use const PHP_EOL;
 use const PHP_INT_MAX;
 use const SIGTERM;
@@ -24,6 +26,7 @@ use const STREAM_SERVER_BIND;
 use const STREAM_SERVER_LISTEN;
 use const STREAM_SOCK_STREAM;
 use function array_any;
+use function array_search;
 use function array_shift;
 use function array_unshift;
 use function basename;
@@ -31,6 +34,7 @@ use function count;
 use function ctype_digit;
 use function dechex;
 use function fclose;
+use function filter_var;
 use function fread;
 use function function_exists;
 use function fwrite;
@@ -52,7 +56,9 @@ use function pcntl_waitpid;
 use function posix_kill;
 use function register_shutdown_function;
 use function spl_object_id;
+use function str_ends_with;
 use function str_replace;
+use function str_starts_with;
 use function strcasecmp;
 use function stream_context_create;
 use function stream_get_meta_data;
@@ -386,6 +392,10 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    public bool $parked {
       get => $this->Notify !== null;
    }
+   /** Whether `drain()` is currently pumping this client's owned reactor loop. */
+   private bool $looping = false;
+   /** First exception thrown by `$Resolution` during a reactor-loop `dial()`, rethrown after the loop exits cleanly. */
+   private null|Throwable $DialException = null;
 
    public function __construct (int $mode = self::MODE_DEFAULT)
    {
@@ -500,7 +510,11 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
       // @ Auto-set peer_name for hostname verification if secure transport is enabled
       if ($secure !== null && !isset($secure['peer_name'])) {
-         $secure['peer_name'] = $Config->host;
+         $secure['peer_name'] = str_starts_with($Config->host, '[')
+            && str_ends_with($Config->host, ']')
+            && filter_var(substr($Config->host, 1, -1), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
+            ? substr($Config->host, 1, -1)
+            : $Config->host;
       }
       // @ Offer h2 via TLS-ALPN unless HTTP/2 is disabled
       if ($secure !== null && $this->enableHTTP2 !== false && $this->eventDriven === false) {
@@ -3517,8 +3531,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          return;
       }
 
-      // ? Nothing queued: the case of almost every response
-      if ($this->Queue === []) {
+      // ? Nothing queued, or a fatal dial exception is already unwinding drain()
+      if ($this->Queue === [] || $this->DialException !== null) {
          return;
       }
 
@@ -3530,6 +3544,14 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $attempts = 0;
          do {
             $Connection = $this->Pool->acquire();
+            // ? Closing a dead connection inside acquire() may have triggered a nested promotion that recorded a fatal dial exception
+            if ($this->DialException !== null) { // @phpstan-ignore notIdentical.alwaysFalse (re-entrant close() hooks may set $DialException)
+               if ($Connection !== null) {
+                  $this->Pool->release($Connection);
+               }
+
+               break;
+            }
             // ? No capacity — wait for the next release
             if ($Connection === null && $this->Pool->created >= $this->Pool->max) {
                break;
@@ -3548,8 +3570,44 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             }
 
             if ($Connection !== null) {
-               if ($this->dispatch($Request, $Connection)) {
-                  continue;
+               try {
+                  if ($this->dispatch($Request, $Connection)) {
+                     continue;
+                  }
+               }
+               catch (Throwable $Throwable) {
+                  // ? Closing a retired connection inside dispatch() triggered a nested promotion that threw synchronously
+                  if (
+                     $Request->completed === false
+                     && in_array($Request, $this->Queue, true) === false
+                     && in_array($Request, $this->pendingRequests, true) === false
+                  ) {
+                     $tracked = false;
+                     // @@
+                     foreach ($this->pendingStreams as $Streams) {
+                        if (in_array($Request, $Streams, true)) {
+                           $tracked = true;
+                           break;
+                        }
+                     }
+                     if ($tracked === false) {
+                        array_unshift($this->Queue, $Request);
+                        if ($this->starved !== $starved) {
+                           $this->watch($Request, queued: $this->starved === false);
+                        }
+                     }
+                  }
+
+                  throw $Throwable;
+               }
+               // ? Closing the retired connection inside dispatch() may have recorded a fatal dial exception
+               if ($this->DialException !== null) { // @phpstan-ignore notIdentical.alwaysFalse (re-entrant close() hooks may set $DialException)
+                  array_unshift($this->Queue, $Request);
+                  if ($this->starved !== $starved) {
+                     $this->watch($Request, queued: $this->starved === false);
+                  }
+
+                  break;
                }
 
                // ? Retired connection / capacity race — put it back; retry
@@ -3572,7 +3630,29 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                // : No connection takes it, and the pool has room: dialed below, as request() does
             }
 
-            if ($this->dial($Request) === false) {
+            try {
+               $dialed = $this->dial($Request);
+            }
+            catch (Throwable $Throwable) {
+               $Request->connectionState = 'idle';
+               $Request->completed = true;
+               if ($Request->Response->code === 0 && $Request->Response->status === '') {
+                  $Request->Response->status = 'Connection Failed';
+               }
+               $this->unwatch($Request);
+               $this->detach($Request);
+
+               if ($this->looping) {
+                  $this->DialException ??= $Throwable;
+                  $this->Event->loop = false; // @phpstan-ignore-line (property on the Select/Poll impl)
+
+                  break;
+               }
+
+               throw $Throwable;
+            }
+
+            if ($dialed === false) {
                // ? Dial failed — surface the failure and try the next queued
                $Request->Response->code = 0;
                $Request->Response->status = 'Connection Failed';
@@ -3581,15 +3661,19 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                $this->detach($Request);
             }
          }
-         while ($this->Queue !== []);
-
-         // ? Asked here too: with a request in flight, a promotion does not pay for the call
-         if ($this->starved || ($this->pendingRequests === [] && $this->pendingStreams === [])) {
-            $this->limit();
-         }
+         while ($this->Queue !== [] && $this->DialException === null);
       }
       finally {
-         $this->placing--;
+         try {
+            // ? Asked here too: with a request in flight, a promotion does not pay for the call.
+            //   Runs in finally so a synchronous dial() throw also syncs $this->starved via limit().
+            if ($this->starved || ($this->pendingRequests === [] && $this->pendingStreams === [])) {
+               $this->limit();
+            }
+         }
+         finally {
+            $this->placing--;
+         }
       }
    }
 
@@ -3665,23 +3749,78 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             unset($this->pendingRequests[$Lost->id]);
          }
 
-         $Connection = $this->Pool->acquire();
-         if ($Connection !== null && $this->dispatch($Request, $Connection)) {
-            return true;
+         if ($this->DialException === null) {
+            try {
+               $Connection = $this->Pool->acquire();
+               if ($this->DialException !== null) { // @phpstan-ignore notIdentical.alwaysFalse (re-entrant close() hooks may set $DialException)
+                  if ($Connection !== null) {
+                     $this->Pool->release($Connection);
+                  }
+               }
+               else if ($Connection !== null && $this->dispatch($Request, $Connection)) {
+                  return true;
+               }
+            }
+            catch (Throwable $Throwable) {
+               // ? Closing a dead/retired connection inside acquire()/dispatch() triggered a nested promotion that threw synchronously
+               if (
+                  $Request->completed === false
+                  && in_array($Request, $this->Queue, true) === false
+                  && in_array($Request, $this->pendingRequests, true) === false
+               ) {
+                  $tracked = false;
+                  // @@
+                  foreach ($this->pendingStreams as $Streams) {
+                     if (in_array($Request, $Streams, true)) {
+                        $tracked = true;
+                        break;
+                     }
+                  }
+                  if ($tracked === false) {
+                     $this->Queue[] = $Request;
+                     $this->watch($Request, queued: $this->starved === false);
+                     $this->limit();
+                     $this->wake();
+                  }
+               }
+
+               throw $Throwable;
+            }
+
+            if ($this->DialException === null && $this->Pool->created < $this->Pool->max) { // @phpstan-ignore identical.alwaysTrue (re-entrant close() hooks inside acquire()/dispatch() may set $DialException)
+               try {
+                  return $this->dial($Request);
+               }
+               catch (Throwable $Throwable) {
+                  $Request->connectionState = 'idle';
+                  $Request->completed = true;
+                  if ($Request->Response->code === 0 && $Request->Response->status === '') {
+                     $Request->Response->status = 'Connection Failed';
+                  }
+                  $this->unwatch($Request);
+                  $this->detach($Request);
+
+                  if ($this->looping) {
+                     $this->DialException ??= $Throwable;
+                     $this->Event->loop = false; // @phpstan-ignore-line (property on the Select/Poll impl)
+
+                     return false;
+                  }
+
+                  throw $Throwable;
+               }
+            }
          }
 
-         if ($this->Pool->created < $this->Pool->max) {
-            return $this->dial($Request);
-         }
-
-         // ? Pool momentarily full — queue for the next promotion (the owner
-         //   Fiber makes it on an adopted reactor)
+         // ? Pool momentarily full (or drain() is already unwinding a fatal dial
+         //   exception) — queue for the next promotion (the owner Fiber makes it
+         //   on an adopted reactor)
          $this->Queue[] = $Request;
          $this->watch($Request, queued: $this->starved === false);
          $this->limit();
          $this->wake();
          // ? Emptied by a signal handler since it was found full: no release will promote it
-         if ($this->Pool->created < $this->Pool->max) {
+         if ($this->DialException === null && $this->Pool->created < $this->Pool->max) {
             $this->promote();
          }
 
@@ -3922,6 +4061,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       $this->idleTracked = 0;
       $this->Requests = new WeakMap;
       $this->starved = false;
+      $this->DialException = null;
 
       // @ Queued — never dispatched
       foreach ($Queued as $Request) {
@@ -4623,7 +4763,22 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
             $this->wire();
 
-            if ($this->dial($Request) === false) {
+            try {
+               $dialed = $this->dial($Request);
+            }
+            catch (Throwable $Throwable) {
+               $Request->connectionState = 'idle';
+               $Request->completed = true;
+               if ($Request->Response->code === 0 && $Request->Response->status === '') {
+                  $Request->Response->status = 'Connection Failed';
+               }
+               $this->unwatch($Request);
+               $this->detach($Request);
+
+               throw $Throwable;
+            }
+
+            if ($dialed === false) {
                // ? The leg could not be dialed. Retrying it would only re-dial
                //   the same unreachable target, so name the failure precisely
                //   and let retry() veto it.
@@ -4884,6 +5039,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       }
 
       $epoch = $this->streamingEpoch;
+      $this->DialException = null;
 
       try {
          // ? A batch may have waited since its requests were dispatched
@@ -4904,6 +5060,15 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             return;
          }
 
+         // @ Feed any queued requests left stranded by a prior interrupted drain
+         //   into free pool capacity before entering the reactor loop
+         if ($this->Queue !== []) {
+            $this->promote();
+            if ($this->pending() === false) {
+               return;
+            }
+         }
+
          // ? Fast lane for buffered-only drains: zero closure allocation or service loop overhead
          if ($this->Streams === []) {
             $this->Event->loop = true; // @phpstan-ignore-line (property on the Select/Poll impl)
@@ -4912,7 +5077,19 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
                return;
             }
-            $this->Event->loop();
+            $this->looping = true;
+            try {
+               $this->Event->loop();
+            }
+            finally {
+               $this->looping = false;
+            }
+            if ($this->DialException !== null) {
+               $Exception = $this->DialException;
+               $this->DialException = null;
+
+               throw $Exception;
+            }
 
             return;
          }
@@ -4934,7 +5111,23 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
                break;
             }
-            $this->Event->loop();
+            $this->looping = true;
+            try {
+               $this->Event->loop();
+            }
+            finally {
+               $this->looping = false;
+            }
+            if ($this->DialException !== null) {
+               break;
+            }
+         }
+
+         if ($this->DialException !== null) {
+            $Exception = $this->DialException;
+            $this->DialException = null;
+
+            throw $Exception;
          }
 
          $this->halt();
@@ -5420,56 +5613,70 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       $this->wire();
 
       // @ Warm the pool minimum, then acquire an idle pooled connection or dial
-      $this->warm();
+      try {
+         $this->warm();
 
-      // @@ Reuse a pooled connection (h1 keep-alive or h2 stream) — a
-      //    dispatch may retire a stale/GOAWAY'd connection and report
-      //    false; each bounded retry then makes progress (the pool shrank)
-      $placed = false;
-      for ($attempt = 0; $attempt <= $this->Pool->max; $attempt++) {
-         $Connection = $this->Pool->acquire();
-         if ($Connection === null) {
-            break;
+         // @@ Reuse a pooled connection (h1 keep-alive or h2 stream) — a
+         //    dispatch may retire a stale/GOAWAY'd connection and report
+         //    false; each bounded retry then makes progress (the pool shrank)
+         $placed = false;
+         for ($attempt = 0; $attempt <= $this->Pool->max; $attempt++) {
+            $Connection = $this->Pool->acquire();
+            if ($Connection === null) {
+               break;
+            }
+
+            if ($this->dispatch($Request, $Connection)) {
+               $placed = true;
+               break;
+            }
          }
 
-         if ($this->dispatch($Request, $Connection)) {
-            $placed = true;
-            break;
-         }
-      }
+         if ($placed === false && $this->Pool->created < $this->Pool->max) {
+            // @ Connect (fires connect callback which sends the request)
+            if ($this->dial($Request) === false) {
+               // @ Retry on connection failure — a scheduled retry continues
+               //   through the normal drain/redirect/retry pipeline below
+               if ($this->retry($Request) === false) {
+                  // ? Contract: code 0 always names why no response was produced
+                  if ($Request->Response->code === 0 && $Request->Response->status === '') {
+                     $Request->Response->status = 'Connection Failed';
+                  }
+                  $Request->completed = true;
+                  $this->unwatch($Request);
+                  $this->detach($Request);
 
-      if ($placed === false && $this->Pool->created < $this->Pool->max) {
-         // @ Connect (fires connect callback which sends the request)
-         if ($this->dial($Request) === false) {
-            // @ Retry on connection failure — a scheduled retry continues
-            //   through the normal drain/redirect/retry pipeline below
-            if ($this->retry($Request) === false) {
-               // ? Contract: code 0 always names why no response was produced
-               if ($Request->Response->code === 0 && $Request->Response->status === '') {
-                  $Request->Response->status = 'Connection Failed';
+                  return $Request->Response;
                }
-               $Request->completed = true;
-               $this->unwatch($Request);
-               $this->detach($Request);
-
-               return $Request->Response;
+            }
+         }
+         else if ($placed === false) {
+            // @ Pool exhausted — queue until a connection frees (batch overflow)
+            $this->Queue[] = $Request;
+            // ! Queued requests are not dispatched yet: only the caller's absolute
+            //   deadlines bound their wait for capacity, unless nothing is in flight
+            $this->watch($Request, queued: $this->starved === false);
+            // ? Emptied by a signal handler since it was found full: no release will promote it
+            if ($this->Pool->created < $this->Pool->max) {
+               $this->promote();
+            }
+            // ? Asked here too: with a request in flight, a batch does not pay for the call
+            if ($this->starved || ($this->pendingRequests === [] && $this->pendingStreams === [])) {
+               $this->limit();
             }
          }
       }
-      else if ($placed === false) {
-         // @ Pool exhausted — queue until a connection frees (batch overflow)
-         $this->Queue[] = $Request;
-         // ! Queued requests are not dispatched yet: only the caller's absolute
-         //   deadlines bound their wait for capacity, unless nothing is in flight
-         $this->watch($Request, queued: $this->starved === false);
-         // ? Emptied by a signal handler since it was found full: no release will promote it
-         if ($this->Pool->created < $this->Pool->max) {
-            $this->promote();
+      catch (Throwable $Throwable) {
+         $index = array_search($Request, $this->Queue, true);
+         if ($index !== false) {
+            unset($this->Queue[$index]);
          }
-         // ? Asked here too: with a request in flight, a batch does not pay for the call
-         if ($this->starved || ($this->pendingRequests === [] && $this->pendingStreams === [])) {
-            $this->limit();
-         }
+         $Request->connectionState = 'idle';
+         $Request->completed = true;
+         $this->unwatch($Request);
+         $this->detach($Request);
+
+         throw $Throwable;
       }
 
       // @ Batch mode: return Response reference (filled later by drain())

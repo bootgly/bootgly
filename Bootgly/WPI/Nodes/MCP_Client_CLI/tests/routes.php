@@ -14,15 +14,21 @@ namespace Bootgly\WPI\Nodes\MCP_Client_CLI\tests;
 use const DELETE;
 use const GET;
 use const POST;
+use function array_filter;
+use function array_values;
 use function json_encode;
 use function str_starts_with;
+use Closure;
 use Generator;
 use LogicException;
 use Throwable;
 
+use Bootgly\ABI\IO\Resolver;
+use Bootgly\ABI\IO\Resolver\Scopes;
 use Bootgly\ABI\Resources\Cache;
 use Bootgly\API\RPC;
 use Bootgly\API\RPC\MCP_Client;
+use Bootgly\WPI\Nodes\DNS_Client_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
@@ -160,6 +166,49 @@ return [
             }
             catch (Throwable $Throwable) {
                $Response->JSON->send(['error' => $Throwable::class . ": {$Throwable->getMessage()}"]);
+            }
+         });
+      }, [GET]);
+
+      yield $Router->route('/proxy-vet', static function (Request $Request, Response $Response): Response {
+         $fake = (int) ($Request->queries['port'] ?? 0);
+         $rawPath = (string) ($Request->queries['path'] ?? '/mcp');
+         $path = str_starts_with($rawPath, '/') ? $rawPath : '/mcp';
+
+         return $Response->defer(static function (Response $Response) use ($fake, $path): void {
+            $DNS = new DNS_Client_CLI();
+            $seen = [];
+            try {
+               $Transport = new MCP_Client_CLI(
+                  "http://127.0.0.1:{$fake}{$path}",
+                  timeout: 3,
+                  connectTimeout: 1,
+                  Resolution: static function (
+                     string $host,
+                     null|Closure $Wait,
+                     null|int $deadline,
+                     object $Reactor,
+                     int $targetPort
+                  ) use ($DNS, &$seen): array {
+                     $seen[] = [$host, $targetPort];
+
+                     return array_values(array_filter(
+                        $DNS->resolve($host, $Wait, $deadline, $Reactor, $targetPort),
+                        static fn (string $address): bool => Resolver::classify($address) === Scopes::Public
+                     ));
+                  },
+                  Response: $Response,
+                  resolveLiterals: true
+               );
+               $Client = new MCP_Client($Transport, 'ProxyVet', '1');
+               $Client->list();
+               $Response->JSON->send(['refused' => false, 'seen' => $seen]);
+            }
+            catch (MCP_Client\Failure $Failure) {
+               $Response->JSON->send(['refused' => true, 'kind' => $Failure->kind->name, 'seen' => $seen]);
+            }
+            catch (Throwable $Throwable) {
+               $Response->JSON->send(['error' => $Throwable::class . ": {$Throwable->getMessage()}", 'seen' => $seen]);
             }
          });
       }, [GET]);

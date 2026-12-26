@@ -11,21 +11,16 @@
 namespace Bootgly\API\Security\JWT;
 
 
-use const FILTER_FLAG_GLOBAL_RANGE;
-use const FILTER_VALIDATE_IP;
 use const JSON_BIGINT_AS_STRING;
 use const JSON_THROW_ON_ERROR;
 use const PHP_INT_MAX;
 use const PREG_SET_ORDER;
 use function array_slice;
 use function file_get_contents;
-use function filter_var;
 use function hrtime;
 use function http_clear_last_response_headers;
 use function http_get_last_response_headers;
 use function in_array;
-use function inet_ntop;
-use function inet_pton;
 use function is_array;
 use function is_int;
 use function is_string;
@@ -33,7 +28,6 @@ use function json_decode;
 use function json_encode;
 use function max;
 use function min;
-use function ord;
 use function parse_url;
 use function preg_match;
 use function preg_match_all;
@@ -43,7 +37,6 @@ use function stream_context_create;
 use function stream_context_set_option;
 use function strlen;
 use function strtolower;
-use function substr;
 use function trim;
 use Closure;
 use InvalidArgumentException;
@@ -56,6 +49,7 @@ use Bootgly\ABI\Data\URI;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\IO\Resolver;
+use Bootgly\ABI\IO\Resolver\Scopes;
 use Bootgly\ACI\Events\Abandonment;
 use Bootgly\API\Security\JWT\Remote\Response;
 
@@ -895,62 +889,21 @@ class Remote implements KeyResolver
     * Whether one canonical IP address is public — a globally routable unicast
     * destination.
     *
-    * Non-public: loopback, private, link-local, shared (CGNAT), reserved and
-    * documentation ranges (PHP's `FILTER_FLAG_GLOBAL_RANGE`), plus what that
-    * classifier still admits — `0/8`, multicast and `240/4`, the 6to4 relay
-    * anycast `192.88.99/24`, the unspecified `::`, the IPv4-compatible
-    * `::/96`, SIIT `::ffff:0:0/96`, multicast `ff00::/8`, the NAT64 local-use
-    * prefix `64:ff9b:1::/48`, site-local `fec0::/10`, documentation
-    * `3fff::/20` and SRv6 `5f00::/16`. An IPv4-mapped address, and one in the
-    * NAT64 well-known prefix `64:ff9b::/96`, is judged as the IPv4 address it
-    * carries; a network-specific NAT64 prefix is not recognized. Overridable
-    * by a subclass — a test models a public origin on loopback through it.
+    * Delegates to `Bootgly\ABI\IO\Resolver::classify()`. Overridable by a
+    * subclass — a test models a public origin on loopback through it.
     *
     * @param string $IP A canonical IPv4 or IPv6 address.
     */
    protected function permit (string $IP): bool
    {
-      $address = Resolver::normalize($IP);
-      $packed = $address === null ? false : @inet_pton($address);
-      if ($address === null || $packed === false) {
-         return false;
+      // ?: Preserve subclass overrides for IPv4 addresses embedded in NAT64 `64:ff9b::/96`
+      $embedded = Resolver::unwrap($IP);
+      if ($embedded !== null) {
+         return $this->permit($embedded);
       }
 
-      $first = ord($packed[0]);
-      if (strlen($packed) === 4) {
-         // ? `0/8`, multicast `224/4`, reserved `240/4`; the 6to4 relay anycast
-         if ($first === 0 || $first >= 224 || substr($packed, 0, 3) === "\xc0\x58\x63") {
-            return false;
-         }
-      }
-      else {
-         // ?: The NAT64 well-known prefix only translates global IPv4: judge
-         //   the IPv4 address it embeds
-         if (substr($packed, 0, 12) === "\x00\x64\xff\x9b\x00\x00\x00\x00\x00\x00\x00\x00") {
-            $embedded = inet_ntop(substr($packed, 12));
-
-            return is_string($embedded) && $this->permit($embedded);
-         }
-
-         $second = ord($packed[1]);
-         // ? `::/96` (unspecified, IPv4-compatible), SIIT `::ffff:0:0/96`,
-         //   multicast, NAT64 local-use, site-local `fec0::/10`, documentation
-         //   `3fff::/20`, SRv6 `5f00::/16`
-         if (
-            substr($packed, 0, 12) === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
-            || substr($packed, 0, 12) === "\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\x00\x00"
-            || $first === 255
-            || substr($packed, 0, 6) === "\x00\x64\xff\x9b\x00\x01"
-            || ($first === 0xfe && ($second & 0xc0) === 0xc0)
-            || ($first === 0x3f && $second === 0xff && (ord($packed[2]) & 0xf0) === 0)
-            || ($first === 0x5f && $second === 0x00)
-         ) {
-            return false;
-         }
-      }
-
-      // @phpstan-ignore notIdentical.alwaysTrue (GLOBAL_RANGE is narrower than valid-IP)
-      return filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE) !== false;
+      // :
+      return Resolver::classify($IP) === Scopes::Public;
    }
 
    /**

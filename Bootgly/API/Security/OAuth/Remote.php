@@ -11,20 +11,14 @@
 namespace Bootgly\API\Security\OAuth;
 
 
-use const FILTER_FLAG_GLOBAL_RANGE;
-use const FILTER_VALIDATE_IP;
 use const PHP_INT_MAX;
 use function array_slice;
 use function file_get_contents;
-use function filter_var;
 use function hrtime;
 use function http_clear_last_response_headers;
 use function http_get_last_response_headers;
 use function in_array;
-use function inet_ntop;
-use function inet_pton;
 use function is_string;
-use function ord;
 use function preg_match;
 use function str_contains;
 use function str_starts_with;
@@ -32,7 +26,6 @@ use function strcasecmp;
 use function stream_context_create;
 use function stream_context_set_option;
 use function strlen;
-use function substr;
 use function trim;
 use Closure;
 use InvalidArgumentException;
@@ -43,6 +36,7 @@ use Bootgly\ABI\Data\URI;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\IO\Resolver;
+use Bootgly\ABI\IO\Resolver\Scopes;
 use Bootgly\ACI\Events\Abandonment;
 use Bootgly\API\Security\OAuth\Failure\Kinds;
 use Bootgly\API\Security\OAuth\Remote\Request;
@@ -212,28 +206,28 @@ class Remote
       if (str_contains($Request->URI, '#')) {
          $this->refused = true;
 
-         throw new Failure(Kinds::Network, 'OAuth remote URI must not contain a fragment.');
+         throw new Failure(Kinds::Network, 'OAuth remote URI must not contain a fragment.', refusal: true);
       }
       $Parsed = URI::parse($Request->URI);
       if ($Parsed === null) {
          $this->refused = true;
 
-         throw new Failure(Kinds::Network, 'OAuth remote URI is not a valid absolute URI.');
+         throw new Failure(Kinds::Network, 'OAuth remote URI is not a valid absolute URI.', refusal: true);
       }
       if ($Parsed->userinfo !== null) {
          $this->refused = true;
 
-         throw new Failure(Kinds::Network, 'OAuth remote URI must not carry userinfo.');
+         throw new Failure(Kinds::Network, 'OAuth remote URI must not carry userinfo.', refusal: true);
       }
       if (str_starts_with($Parsed->host, '[') === false && preg_match(self::HOSTNAME, $Parsed->host) !== 1) {
          $this->refused = true;
 
-         throw new Failure(Kinds::Network, 'OAuth remote URI host is invalid.');
+         throw new Failure(Kinds::Network, 'OAuth remote URI host is invalid.', refusal: true);
       }
       if ($Parsed->scheme !== 'https' && ($this->insecure === false || $Parsed->scheme !== 'http')) {
          $this->refused = true;
 
-         throw new Failure(Kinds::Network, 'OAuth remote requests require HTTPS.');
+         throw new Failure(Kinds::Network, 'OAuth remote requests require HTTPS.', refusal: true);
       }
 
       // @ Injected fetcher path
@@ -245,6 +239,8 @@ class Remote
             throw $Abandonment;
          }
          catch (Failure $Failure) {
+            $this->refused = $Failure->refusal;
+
             throw $Failure;
          }
          catch (Throwable $Throwable) {
@@ -261,7 +257,7 @@ class Remote
          if ($this->size < PHP_INT_MAX && strlen($Response->body) > $this->size) {
             $this->refused = true;
 
-            throw new Failure(Kinds::Network, 'OAuth remote response exceeded the size limit.', $Response->status);
+            throw new Failure(Kinds::Network, 'OAuth remote response exceeded the size limit.', $Response->status, refusal: true);
          }
 
          return $Response;
@@ -342,30 +338,30 @@ class Remote
          if (str_contains($URI, '#')) {
             $this->refused = true;
 
-            throw new Failure(Kinds::Network, 'OAuth remote URI must not contain a fragment.');
+            throw new Failure(Kinds::Network, 'OAuth remote URI must not contain a fragment.', refusal: true);
          }
          $Hop = URI::parse($URI);
          if ($Hop === null) {
             $this->refused = true;
 
-            throw new Failure(Kinds::Network, 'OAuth remote URI is not a valid absolute URI.');
+            throw new Failure(Kinds::Network, 'OAuth remote URI is not a valid absolute URI.', refusal: true);
          }
          if ($Hop->userinfo !== null) {
             $this->refused = true;
 
-            throw new Failure(Kinds::Network, 'OAuth remote URI must not carry userinfo.');
+            throw new Failure(Kinds::Network, 'OAuth remote URI must not carry userinfo.', refusal: true);
          }
          if (str_starts_with($Hop->host, '[') === false && preg_match(self::HOSTNAME, $Hop->host) !== 1) {
             $this->refused = true;
 
-            throw new Failure(Kinds::Network, 'OAuth remote URI host is invalid.');
+            throw new Failure(Kinds::Network, 'OAuth remote URI host is invalid.', refusal: true);
          }
 
          $scheme = $Hop->scheme;
          if ($scheme !== 'https' && ($this->insecure === false || $scheme !== 'http')) {
             $this->refused = true;
 
-            throw new Failure(Kinds::Network, 'OAuth remote requests require HTTPS.');
+            throw new Failure(Kinds::Network, 'OAuth remote requests require HTTPS.', refusal: true);
          }
 
          // ! Resolve once per hop — dial the literal directly to defeat DNS rebinding
@@ -385,7 +381,7 @@ class Remote
                      ? 'OAuth remote redirect from a public address to a non-public address was refused.'
                      : 'OAuth remote request to a non-public address was refused.';
 
-                  throw new Failure(Kinds::Network, $reason);
+                  throw new Failure(Kinds::Network, $reason, refusal: true);
                }
             }
          }
@@ -402,7 +398,7 @@ class Remote
                if ($hasPublic && $hasNonPublic) {
                   $this->refused = true;
 
-                  throw new Failure(Kinds::Network, 'OAuth remote host resolved to mixed public and non-public addresses.');
+                  throw new Failure(Kinds::Network, 'OAuth remote host resolved to mixed public and non-public addresses.', refusal: true);
                }
             }
          }
@@ -473,7 +469,7 @@ class Remote
          if ($this->size < PHP_INT_MAX && strlen($body) > $this->size) {
             $this->refused = true;
 
-            throw new Failure(Kinds::Network, 'OAuth remote response exceeded the size limit.');
+            throw new Failure(Kinds::Network, 'OAuth remote response exceeded the size limit.', refusal: true);
          }
 
          // ! A hop answered from a public address arms the public-origin boundary
@@ -514,7 +510,7 @@ class Remote
          if ($redirected >= $this->redirects) {
             $this->refused = true;
 
-            throw new Failure(Kinds::Network, 'OAuth remote redirect limit exceeded.', $status);
+            throw new Failure(Kinds::Network, 'OAuth remote redirect limit exceeded.', $status, refusal: true);
          }
 
          // ! RFC 3986 §5 resolution against the answering hop
@@ -522,18 +518,18 @@ class Remote
          if ($Target === null) {
             $this->refused = true;
 
-            throw new Failure(Kinds::Network, 'OAuth remote redirect target is not a valid absolute URI.', $status);
+            throw new Failure(Kinds::Network, 'OAuth remote redirect target is not a valid absolute URI.', $status, refusal: true);
          }
          if ($Target->userinfo !== null) {
             $this->refused = true;
 
-            throw new Failure(Kinds::Network, 'OAuth remote redirect target must not carry userinfo.', $status);
+            throw new Failure(Kinds::Network, 'OAuth remote redirect target must not carry userinfo.', $status, refusal: true);
          }
          // ? Refuse HTTPS → HTTP downgrade even when `$insecure === true`
          if ($scheme === 'https' && $Target->scheme !== 'https') {
             $this->refused = true;
 
-            throw new Failure(Kinds::Network, 'OAuth remote redirect HTTPS downgrade was refused.', $status);
+            throw new Failure(Kinds::Network, 'OAuth remote redirect HTTPS downgrade was refused.', $status, refusal: true);
          }
 
          $URI = (string) $Target;
@@ -559,57 +555,21 @@ class Remote
    /**
     * Whether one canonical IP address is globally routable unicast (public).
     *
-    * Matches `Bootgly\API\Security\JWT\Remote::permit()` — refusing loopback,
-    * private, link-local, CGNAT, `0/8`, multicast, `240/4`, 6to4 relay anycast,
-    * `::/96`, SIIT `::ffff:0:0/96`, NAT64 local-use `64:ff9b:1::/48`, site-local
-    * `fec0::/10`, documentation `3fff::/20`, SRv6 `5f00::/16`, and any IPv4
-    * embedded in the NAT64 well-known prefix `64:ff9b::/96` that is non-public.
-    *
-    * Overridable by a subclass in tests to model public origins on loopback.
+    * Delegates to `Bootgly\ABI\IO\Resolver::classify()`. Overridable by a
+    * subclass in tests to model public origins on loopback.
     *
     * @param string $IP Canonical IPv4 or IPv6 literal.
     */
    protected function permit (string $IP): bool
    {
-      $address = Resolver::normalize($IP);
-      $packed = $address === null ? false : @inet_pton($address);
-      if ($address === null || $packed === false) {
-         return false;
+      // ?: Preserve subclass overrides for IPv4 addresses embedded in NAT64 `64:ff9b::/96`
+      $embedded = Resolver::unwrap($IP);
+      if ($embedded !== null) {
+         return $this->permit($embedded);
       }
 
-      $first = ord($packed[0]);
-      if (strlen($packed) === 4) {
-         // ? `0/8`, multicast `224/4`, reserved `240/4`, 6to4 relay anycast `192.88.99/24`
-         if ($first === 0 || $first >= 224 || substr($packed, 0, 3) === "\xc0\x58\x63") {
-            return false;
-         }
-      }
-      else {
-         // ?: NAT64 well-known prefix `64:ff9b::/96` — judge the embedded IPv4 address
-         if (substr($packed, 0, 12) === "\x00\x64\xff\x9b\x00\x00\x00\x00\x00\x00\x00\x00") {
-            $embedded = inet_ntop(substr($packed, 12));
-
-            return is_string($embedded) && $this->permit($embedded);
-         }
-
-         $second = ord($packed[1]);
-         // ? `::/96`, SIIT `::ffff:0:0/96`, multicast `ff00::/8`, NAT64 local-use,
-         //   site-local `fec0::/10`, documentation `3fff::/20`, SRv6 `5f00::/16`
-         if (
-            substr($packed, 0, 12) === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
-            || substr($packed, 0, 12) === "\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\x00\x00"
-            || $first === 255
-            || substr($packed, 0, 6) === "\x00\x64\xff\x9b\x00\x01"
-            || ($first === 0xfe && ($second & 0xc0) === 0xc0)
-            || ($first === 0x3f && $second === 0xff && (ord($packed[2]) & 0xf0) === 0)
-            || ($first === 0x5f && $second === 0x00)
-         ) {
-            return false;
-         }
-      }
-
-      // @phpstan-ignore notIdentical.alwaysTrue (GLOBAL_RANGE is narrower than valid-IP)
-      return filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE) !== false;
+      // :
+      return Resolver::classify($IP) === Scopes::Public;
    }
 
    /**

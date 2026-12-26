@@ -318,6 +318,9 @@ while (true) {
    else if ($path === '/redirect-userinfo') {
       $respond($Connection, 302, ['Location' => "http://user:pass@127.0.0.1:{$port}/redirect-target"], '');
    }
+   else if ($path === '/redirect-opaque') {
+      $respond($Connection, 302, ['Location' => 'https:keys'], '');
+   }
    else if ($path === '/redirect-target') {
       $respond($Connection, 200, ['Content-Type' => 'application/json'], '{"status":"redirect-ok"}');
    }

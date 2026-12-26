@@ -143,5 +143,7 @@ return new Suite(
       '15.3-streaming-h2_flow_pingpong_trailers',
       '15.4-streaming-errors_idle_reentrancy_replay',
       '15.5-tls-unclean_eof_and_hcli12',
+      // # 1.6.0 (E5): $Resolution port + opt-in $resolveLiterals enforced across redirect hops
+      '10.11-redirect-resolution_literals_and_port',
    ]
 );

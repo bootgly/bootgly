@@ -12,6 +12,8 @@ namespace Bootgly\ABI\IO;
 
 
 use const DNS_AAAA;
+use const FILTER_FLAG_GLOBAL_RANGE;
+use const FILTER_VALIDATE_IP;
 use const PHP_OS_FAMILY;
 use const PREG_SPLIT_NO_EMPTY;
 use const SOCK_STREAM;
@@ -21,12 +23,14 @@ use function dns_get_record;
 use function explode;
 use function file_get_contents;
 use function filesize;
+use function filter_var;
 use function function_exists;
 use function gethostbynamel;
 use function inet_ntop;
 use function inet_pton;
 use function is_array;
 use function is_string;
+use function ord;
 use function preg_match;
 use function preg_replace;
 use function preg_split;
@@ -44,6 +48,8 @@ use function trim;
 use Closure;
 use Throwable;
 
+use Bootgly\ABI\IO\Resolver\Scopes;
+
 
 /**
  * The system's blocking name resolver: a host name to its IP addresses,
@@ -56,11 +62,14 @@ use Throwable;
  * Every call blocks until the system answers: inside a server worker, a
  * non-blocking resolver belongs on the worker's reactor instead.
  *
- * It only resolves — whether an address may be dialed (loopback, private,
- * reserved ranges) is the caller's policy.
+ * It only resolves and classifies — whether an address may be dialed (loopback,
+ * private, reserved ranges) is the caller's policy (`Resolver::classify()`).
  */
 final class Resolver
 {
+   /** 96-bit well-known NAT64 prefix (`64:ff9b::/96`, RFC 6052). */
+   private const string NAT64_PREFIX = "\x00\x64\xff\x9b\x00\x00\x00\x00\x00\x00\x00\x00";
+
    // * Data
    /**
     * Stand-in for `getaddrinfo()`, answering in `socket_addrinfo_explain()`'s
@@ -145,6 +154,144 @@ final class Resolver
 
       // :
       return is_string($normalized) ? $normalized : null;
+   }
+
+   /**
+    * Extract the embedded IPv4 address from a NAT64 well-known prefix
+    * (`64:ff9b::/96`, RFC 6052) literal, or return `null` for any other input.
+    *
+    * Shares the NAT64 prefix check with `classify()` for callers whose custom
+    * IPv4 policies (such as subclass `permit()` overrides) must apply equally
+    * to NAT64-translated addresses.
+    *
+    * @param string $IP An IP literal (IPv6 without brackets or zone).
+    *
+    * @return null|string Canonical embedded IPv4 dotted quad, or `null`.
+    */
+   public static function unwrap (string $IP): null|string
+   {
+      $address = self::normalize($IP);
+      $packed = $address === null ? false : @inet_pton($address);
+      if (
+         $packed === false
+         || strlen($packed) !== 16
+         || substr($packed, 0, 12) !== self::NAT64_PREFIX
+      ) {
+         return null;
+      }
+
+      $embedded = inet_ntop(substr($packed, 12));
+
+      // :
+      return is_string($embedded) ? $embedded : null;
+   }
+
+   /**
+    * Classify an IP literal into its routing scope (`Resolver\Scopes`).
+    *
+    * Normalizes first via `normalize()` (so an IPv4-mapped IPv6 address is
+    * classified as the IPv4 address it carries, and non-literals — names,
+    * brackets, zone identifiers, legacy numeric forms, NUL bytes — return
+    * `null`). An address in the NAT64 well-known prefix (`64:ff9b::/96`) is
+    * classified by its embedded IPv4 address; a network-specific NAT64 prefix
+    * is not recognized.
+    *
+    * Callers enforcing a public-only outbound SSRF boundary check
+    * `Resolver::classify($IP) === Scopes::Public`.
+    *
+    * @param string $IP An IPv4 or IPv6 literal, an IPv6 one without brackets or zone.
+    *
+    * @return null|Scopes The routing scope; `null` when `$IP` is not a valid literal.
+    */
+   public static function classify (string $IP): null|Scopes
+   {
+      $address = self::normalize($IP);
+      $packed = $address === null ? false : @inet_pton($address);
+      if ($address === null || $packed === false) {
+         return null;
+      }
+
+      $first = ord($packed[0]);
+      $second = ord($packed[1]);
+
+      if (strlen($packed) === 4) {
+         // ? `0.0.0.0/8` — "This host on this network" (RFC 1122)
+         if ($first === 0) {
+            return Scopes::Unspecified;
+         }
+         // ? `127.0.0.0/8` — Loopback
+         if ($first === 127) {
+            return Scopes::Loopback;
+         }
+         // ? `169.254.0.0/16` — Link-Local
+         if ($first === 169 && $second === 254) {
+            return Scopes::LinkLocal;
+         }
+         // ? RFC 1918 private (`10/8`, `172.16/12`, `192.168/16`) and CGNAT (`100.64/10`)
+         if (
+            $first === 10
+            || ($first === 172 && ($second & 0xf0) === 16)
+            || ($first === 192 && $second === 168)
+            || ($first === 100 && ($second & 0xc0) === 64)
+         ) {
+            return Scopes::Private;
+         }
+         // ? `224.0.0.0/4` — Multicast
+         if ($first >= 224 && $first <= 239) {
+            return Scopes::Multicast;
+         }
+         // ? `240.0.0.0/4` (Reserved + Broadcast) and 6to4 relay anycast `192.88.99.0/24`
+         if ($first >= 240 || substr($packed, 0, 3) === "\xc0\x58\x63") {
+            return Scopes::Reserved;
+         }
+      }
+      else {
+         // ? `::` — Unspecified
+         if ($packed === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00") {
+            return Scopes::Unspecified;
+         }
+         // ? `::1` — Loopback
+         if ($packed === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01") {
+            return Scopes::Loopback;
+         }
+         // ?: NAT64 well-known prefix `64:ff9b::/96` — classify the embedded IPv4 address
+         if (substr($packed, 0, 12) === self::NAT64_PREFIX) {
+            $embedded = inet_ntop(substr($packed, 12));
+
+            return is_string($embedded) ? self::classify($embedded) : null;
+         }
+         // ? `ff00::/8` — Multicast
+         if ($first === 255) {
+            return Scopes::Multicast;
+         }
+         // ? `fe80::/10` — Link-Local
+         if ($first === 0xfe && ($second & 0xc0) === 0x80) {
+            return Scopes::LinkLocal;
+         }
+         // ? ULA `fc00::/7`, deprecated site-local `fec0::/10`, NAT64 local-use `64:ff9b:1::/48`
+         if (
+            ($first & 0xfe) === 0xfc
+            || ($first === 0xfe && ($second & 0xc0) === 0xc0)
+            || substr($packed, 0, 6) === "\x00\x64\xff\x9b\x00\x01"
+         ) {
+            return Scopes::Private;
+         }
+         // ? `::/96` (IPv4-compatible), SIIT `::ffff:0:0:0/96`, documentation `3fff::/20`, SRv6 `5f00::/16`
+         if (
+            substr($packed, 0, 12) === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+            || substr($packed, 0, 12) === "\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\x00\x00"
+            || ($first === 0x3f && $second === 0xff && (ord($packed[2]) & 0xf0) === 0)
+            || ($first === 0x5f && $second === 0x00)
+         ) {
+            return Scopes::Reserved;
+         }
+      }
+
+      // :
+      // @phpstan-ignore notIdentical.alwaysTrue (GLOBAL_RANGE is narrower than valid-IP)
+      return filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE) !== false
+         ? Scopes::Public
+         : Scopes::Reserved;
    }
 
    /**

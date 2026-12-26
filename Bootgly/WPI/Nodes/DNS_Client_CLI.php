@@ -160,6 +160,7 @@ final class DNS_Client_CLI
     *    nanoseconds): a parked lookup gives up there and returns `[]`; a blocking one cannot be cut.
     * @param null|(Events&Loops&Scheduler) $Reactor The loop the caller runs on: a lookup parks only
     *    when it is the worker's (or none is given); on another loop it blocks.
+    * @param null|int $port Optional target port passed by `TCP_Client_CLI::$Resolution` (unused by DNS).
     *
     * @return list<string> Canonical addresses, ordered for dialing (at most 32 per family); `[]`
     *    when the name does not resolve (or is refused: empty, a NUL byte, `%`, a stray bracket, a
@@ -170,18 +171,23 @@ final class DNS_Client_CLI
       string $host,
       null|Closure $Wait = null,
       null|int $deadline = null,
-      null|(Events & Loops & Scheduler) $Reactor = null
+      null|(Events & Loops & Scheduler) $Reactor = null,
+      null|int $port = null
    ): array
    {
       $now = Query::clock();
       // ! The caller's deadline on the resolver's clock (seconds)
       $until = $deadline === null ? null : $deadline / 1_000_000_000;
 
-      // ? A bracketed IPv6 literal (never with a zone id)
+      // ? A bracketed IPv6 literal (never with a zone id or IPv4 in brackets)
       if (str_starts_with($host, '[') && str_ends_with($host, ']')) {
-         $address = Resolver::normalize(substr($host, 1, -1));
+         $inner = substr($host, 1, -1);
+         if (str_contains($inner, ':') === false) {
+            return [];
+         }
+         $address = Resolver::normalize($inner);
 
-         return $address === null || str_contains($address, ':') === false ? [] : [$address];
+         return $address === null ? [] : [$address];
       }
       // ? An IP literal needs no lookup
       $literal = Resolver::normalize($host);

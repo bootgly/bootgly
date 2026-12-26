@@ -32,5 +32,6 @@ return new Suite(
       '1.6-oauth_redaction_and_layer_pins',
       '1.7-oauth_remote_security',
       '1.8-oauth_e2e_live',
+      '1.9-oauth_fetcher_refusal',
    ]
 );

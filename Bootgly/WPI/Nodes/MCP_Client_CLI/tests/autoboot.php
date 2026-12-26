@@ -92,5 +92,6 @@ return new Suite(
       '1.7-mcp-http-client-oauth',
       '1.8-mcp-http-client-pins',
       '1.9-mcp-http-client-streaming',
+      '1.10-mcp-http-client-resolution',
    ]
 );

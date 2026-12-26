@@ -143,6 +143,13 @@ final class MCP_Client_CLI extends Transport
     * (`Transport`).
     */
    public private(set) int $bytes;
+   /**
+    * Opt-in IP literal vetting through `$Resolution` (`HTTP_Client_CLI::$resolveLiterals`).
+    *
+    * When `true`, URLs whose host is an IP literal also pass through
+    * `$Resolution` alongside host names with the endpoint's port.
+    */
+   public private(set) bool $resolveLiterals;
 
    // * Data
    /** `fn (): null|string` — the bearer token for one request. */
@@ -187,8 +194,9 @@ final class MCP_Client_CLI extends Transport
     * @param int $bytes The largest answer, in bytes (4 MiB, like the stdio client's line).
     * @param null|array<string,mixed> $secure TLS stream context options (null: the defaults on `https`).
     * @param null|Closure $Resolution The dial's name resolution (`HTTP_Client_CLI->Resolution`
-    *        signature) — where the application refuses private addresses.
+    *        signature) — where the application refuses private addresses or disallowed ports.
     * @param null|Response $Response The deferral's Response, inside `defer()`: the worker reactor is adopted.
+    * @param bool $resolveLiterals Opt in to passing IP-literal endpoint hosts through `$Resolution` too.
     *
     * @throws InvalidArgumentException A URL that is not an absolute `http(s)` URL, a non-positive timeout or size.
     * @throws LogicException Built inside a live deferral without its `Response`.
@@ -201,7 +209,8 @@ final class MCP_Client_CLI extends Transport
       int $bytes = 4_194_304,
       #[SensitiveParameter] null|array $secure = null,
       null|Closure $Resolution = null,
-      null|Response $Response = null
+      null|Response $Response = null,
+      bool $resolveLiterals = false
    )
    {
       // ? The endpoint
@@ -234,6 +243,7 @@ final class MCP_Client_CLI extends Transport
       $this->timeout = $timeout;
       $this->connectTimeout = $connectTimeout;
       $this->bytes = $bytes;
+      $this->resolveLiterals = $resolveLiterals;
 
       // * Data
       $this->Token = $Token;
@@ -904,6 +914,7 @@ final class MCP_Client_CLI extends Transport
       $Client->maxRedirects = 0;
       $Client->maxRetries = 0;
       $Client->retryOn = [];
+      $Client->resolveLiterals = $this->resolveLiterals;
       if ($this->Resolution !== null) {
          $Client->Resolution = $this->Resolution;
       }

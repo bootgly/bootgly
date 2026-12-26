@@ -174,7 +174,7 @@ return new Test(
          $DefaultRemote->send(new Request('GET', 'http://127.0.0.1:1/meta', follow: true));
       }
       catch (Failure $Failure) {
-         $ssrfRefused = $Failure->kind === Kinds::Network && $DefaultRemote->refused === true;
+         $ssrfRefused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $DefaultRemote->refused === true;
       }
 
       $CustomProbeSSRF = new class extends Remote {
@@ -204,7 +204,7 @@ return new Test(
          );
       }
       catch (Failure $Failure) {
-         $probeSSRFRefused = $Failure->kind === Kinds::Network && $CustomProbeSSRF->refused === true;
+         $probeSSRFRefused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $CustomProbeSSRF->refused === true;
       }
 
       $CustomDescribeSSRF = new class extends Remote {
@@ -228,7 +228,7 @@ return new Test(
          (new OAuth(Remote: $CustomDescribeSSRF))->describe('http://imds.attacker.test');
       }
       catch (Failure $Failure) {
-         $describeSSRFRefused = $Failure->kind === Kinds::Network && $CustomDescribeSSRF->refused === true;
+         $describeSSRFRefused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $CustomDescribeSSRF->refused === true;
       }
       yield assert(
          assertion: $ssrfRefused
@@ -252,7 +252,7 @@ return new Test(
          $CustomStrict->send(new Request('GET', 'http://as.example.com/meta'));
       }
       catch (Failure $Failure) {
-         $customHttpRefused = $Failure->kind === Kinds::Network && $CustomStrict->refused === true;
+         $customHttpRefused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $CustomStrict->refused === true;
       }
 
       $NativeStrict = new Remote(insecure: false, private: true);
@@ -261,7 +261,7 @@ return new Test(
          $NativeStrict->send(new Request('GET', 'http://127.0.0.1:1/meta'));
       }
       catch (Failure $Failure) {
-         $nativeHttpRefused = $Failure->kind === Kinds::Network && $NativeStrict->refused === true;
+         $nativeHttpRefused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $NativeStrict->refused === true;
       }
 
       $ThrowingFetcher = new Remote(Fetcher: static function (): never {
@@ -382,6 +382,7 @@ return new Test(
          }
          catch (Failure $Failure) {
             $publicToPrivateRefused = $Failure->kind === Kinds::Network
+               && $Failure->refusal === true
                && $PublicOriginRemote->refused === true
                && $PublicOriginRemote->lookups === 2
                && str_contains($Failure->getMessage(), 'non-public');
@@ -395,6 +396,7 @@ return new Test(
          }
          catch (Failure $Failure) {
             $crossHopTaintRefused = $Failure->kind === Kinds::Network
+               && $Failure->refusal === true
                && $PublicOriginRemote->refused === true
                && $PublicOriginRemote->lookups === 2;
          }
@@ -472,13 +474,20 @@ return new Test(
          $MaxSizeRemote = new Remote(size: PHP_INT_MAX, insecure: true, private: true);
          $MaxSizeResp = $MaxSizeRemote->send(new Request('GET', "http://127.0.0.1:{$port}/redirect-target"));
 
-         // # 4d. Userinfo redirect, redirect limit, and native/custom size bounds
+         // # 4d. Userinfo redirect, opaque scheme redirect, redirect limit, and native/custom size bounds
          $userinfoRedirectRefused = false;
          try {
             $LocalRemote->send(new Request('GET', "http://127.0.0.1:{$port}/redirect-userinfo", follow: true));
          }
          catch (Failure $Failure) {
-            $userinfoRedirectRefused = $Failure->kind === Kinds::Network && $LocalRemote->refused === true;
+            $userinfoRedirectRefused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $LocalRemote->refused === true;
+         }
+         $opaqueRedirectRefused = false;
+         try {
+            $LocalRemote->send(new Request('GET', "http://127.0.0.1:{$port}/redirect-opaque", follow: true));
+         }
+         catch (Failure $Failure) {
+            $opaqueRedirectRefused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $LocalRemote->refused === true;
          }
          $ZeroRedirectRemote = new Remote(redirects: 0, insecure: true, private: true);
          $limitRefused = false;
@@ -486,7 +495,7 @@ return new Test(
             $ZeroRedirectRemote->send(new Request('GET', "http://127.0.0.1:{$port}/redirect-safe", follow: true));
          }
          catch (Failure $Failure) {
-            $limitRefused = $Failure->kind === Kinds::Network && $ZeroRedirectRemote->refused === true;
+            $limitRefused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $ZeroRedirectRemote->refused === true;
          }
          $SmallNative = new Remote(size: 64, insecure: true, private: true);
          $nativeSizeRefused = false;
@@ -494,7 +503,7 @@ return new Test(
             $SmallNative->send(new Request('GET', "http://127.0.0.1:{$port}/oversized"));
          }
          catch (Failure $Failure) {
-            $nativeSizeRefused = $Failure->kind === Kinds::Network && $SmallNative->refused === true;
+            $nativeSizeRefused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $SmallNative->refused === true;
          }
          $SmallCustom = new Remote(
             Fetcher: static fn (): Response => new Response(200, str_repeat('x', 65)),
@@ -505,7 +514,7 @@ return new Test(
             $SmallCustom->send(new Request('GET', 'https://as.example.com/meta'));
          }
          catch (Failure $Failure) {
-            $customSizeRefused = $Failure->kind === Kinds::Network && $SmallCustom->refused === true;
+            $customSizeRefused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $SmallCustom->refused === true;
          }
 
          yield assert(
@@ -515,6 +524,7 @@ return new Test(
                && $status2000Refused
                && $MaxSizeResp->status === 200
                && $userinfoRedirectRefused
+               && $opaqueRedirectRefused
                && $limitRefused
                && $nativeSizeRefused
                && $customSizeRefused,
@@ -559,6 +569,7 @@ require '{$rootDir}autoboot.php';
 \$Remote = new \\Bootgly\\API\\Security\\OAuth\\Remote(insecure: true, private: true);
 \$Ok = \$Remote->send(new \\Bootgly\\API\\Security\\OAuth\\Remote\\Request('GET', 'https://127.0.0.1:{$tlsPort}/ok', follow: true));
 \$downgradeRefused = false;
+\$failureRefusal = false;
 \$refusedFlag = false;
 try {
    \$Remote->send(new \\Bootgly\\API\\Security\\OAuth\\Remote\\Request('GET', 'https://127.0.0.1:{$tlsPort}/downgrade', follow: true));
@@ -566,9 +577,10 @@ try {
 catch (\\Bootgly\\API\\Security\\OAuth\\Failure \$Failure) {
    \$downgradeRefused = \$Failure->kind === \\Bootgly\\API\\Security\\OAuth\\Failure\\Kinds::Network
       && str_contains(\$Failure->getMessage(), 'downgrade');
+   \$failureRefusal = \$Failure->refusal;
    \$refusedFlag = \$Remote->refused;
 }
-echo json_encode(['ok' => \$Ok->status, 'downgrade_refused' => \$downgradeRefused, 'refused_flag' => \$refusedFlag]);
+echo json_encode(['ok' => \$Ok->status, 'downgrade_refused' => \$downgradeRefused, 'failure_refusal' => \$failureRefusal, 'refused_flag' => \$refusedFlag]);
 PHP;
          $ClientProcess = proc_open(
             [PHP_BINARY, '-d', "openssl.cafile={$certificate}", '-r', $probeCode],
@@ -590,6 +602,7 @@ PHP;
          yield assert(
             assertion: ($clientResult['ok'] ?? 0) === 200
                && ($clientResult['downgrade_refused'] ?? false) === true
+               && ($clientResult['failure_refusal'] ?? false) === true
                && ($clientResult['refused_flag'] ?? false) === true
                && ($hitsData['hits'] ?? -1) === 0,
             description: 'Refuses real loopback HTTPS -> HTTP redirect downgrade even with insecure: true and sends zero requests to the HTTP listener'
@@ -673,7 +686,7 @@ PHP;
             $TwoOAuth->probe($pubResource, "Bearer resource_metadata=\"{$privMeta}\"");
          }
          catch (Failure $Failure) {
-            $attackA1Refused = $Failure->kind === Kinds::Network && $TwoRemote->refused === true;
+            $attackA1Refused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $TwoRemote->refused === true;
          }
 
          // # Attack A2: unresolvable resource 401 resource_metadata pointing to private 127.0.0.2 MUST fail closed
@@ -682,7 +695,7 @@ PHP;
             $TwoOAuth->probe('http://unresolvable.invalid/mcp', "Bearer resource_metadata=\"{$privMeta}\"");
          }
          catch (Failure $Failure) {
-            $attackA2Refused = $Failure->kind === Kinds::Network && $TwoRemote->refused === true;
+            $attackA2Refused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $TwoRemote->refused === true;
          }
 
          // # Attack A3 (R3-1): same-host dual-stack port pivot (`dual.attacker.test` -> [127.0.0.1, 127.0.0.2]) MUST be refused
@@ -694,7 +707,7 @@ PHP;
             );
          }
          catch (Failure $Failure) {
-            $attackA3Refused = $Failure->kind === Kinds::Network && $TwoRemote->refused === true;
+            $attackA3Refused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $TwoRemote->refused === true;
          }
 
          // # Attack A4 (R3-1 defense-in-depth): direct Remote::send() on mixed [public, non-public] DNS MUST be refused under private: true
@@ -703,7 +716,7 @@ PHP;
             $TwoRemote->send(new Request('GET', "http://dual.attacker.test:{$privPort}/meta"));
          }
          catch (Failure $Failure) {
-            $attackA4Refused = $Failure->kind === Kinds::Network && $TwoRemote->refused === true;
+            $attackA4Refused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $TwoRemote->refused === true;
          }
 
          // # Attack A5 (R4-2): same-host DNS rebinding (127.0.0.1 on check() -> 127.0.0.2 on send()) MUST be refused by OAuth::probe() taint
@@ -715,7 +728,7 @@ PHP;
             );
          }
          catch (Failure $Failure) {
-            $attackA5Refused = $Failure->kind === Kinds::Network && $TwoRemote->refused === true;
+            $attackA5Refused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $TwoRemote->refused === true;
          }
 
          // # Attack B: discovered public AS advertising private 127.0.0.2 registration_endpoint & token_endpoint
@@ -729,7 +742,7 @@ PHP;
             $TwoOAuth->register($DiscoveredMeta, ['http://127.0.0.1:9999/cb']);
          }
          catch (Failure $Failure) {
-            $attackBRegisterRefused = $Failure->kind === Kinds::Network && $TwoRemote->refused === true;
+            $attackBRegisterRefused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $TwoRemote->refused === true;
          }
 
          $attackBExchangeRefused = false;
@@ -737,7 +750,7 @@ PHP;
             $TwoOAuth->exchange($DiscoveredMeta, $TwoClient, $TwoAuth, ['code' => 'c1', 'state' => $TwoAuth->state]);
          }
          catch (Failure $Failure) {
-            $attackBExchangeRefused = $Failure->kind === Kinds::Network && $TwoRemote->refused === true;
+            $attackBExchangeRefused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $TwoRemote->refused === true;
          }
 
          $attackBRefreshRefused = false;
@@ -745,7 +758,7 @@ PHP;
             $TwoOAuth->refresh($DiscoveredMeta, $TwoClient, $TwoGrant);
          }
          catch (Failure $Failure) {
-            $attackBRefreshRefused = $Failure->kind === Kinds::Network && $TwoRemote->refused === true;
+            $attackBRefreshRefused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $TwoRemote->refused === true;
          }
 
          // # Attack C: manually constructed Server (public: false default) with public issuer & private endpoints
@@ -761,21 +774,21 @@ PHP;
             $TwoOAuth->register($ManualPublicServer, ['http://127.0.0.1:9999/cb']);
          }
          catch (Failure $Failure) {
-            $attackCRegisterRefused = $Failure->kind === Kinds::Network && $TwoRemote->refused === true;
+            $attackCRegisterRefused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $TwoRemote->refused === true;
          }
          $attackCExchangeRefused = false;
          try {
             $TwoOAuth->exchange($ManualPublicServer, $TwoClient, $ManualAuth, ['code' => 'c2', 'state' => $ManualAuth->state]);
          }
          catch (Failure $Failure) {
-            $attackCExchangeRefused = $Failure->kind === Kinds::Network && $TwoRemote->refused === true;
+            $attackCExchangeRefused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $TwoRemote->refused === true;
          }
          $attackCRefreshRefused = false;
          try {
             $TwoOAuth->refresh($ManualPublicServer, $TwoClient, $TwoGrant);
          }
          catch (Failure $Failure) {
-            $attackCRefreshRefused = $Failure->kind === Kinds::Network && $TwoRemote->refused === true;
+            $attackCRefreshRefused = $Failure->kind === Kinds::Network && $Failure->refusal === true && $TwoRemote->refused === true;
          }
 
          // # Verify Remote::check() classification directly and confirm ZERO hits ever reached 127.0.0.2!

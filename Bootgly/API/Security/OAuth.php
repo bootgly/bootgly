@@ -309,7 +309,7 @@ class OAuth
          }
          catch (Failure $Failure) {
             // ? Destination/SSRF/downgrade/size refusal fails discovery immediately
-            if ($this->Remote->refused) {
+            if ($this->Remote->refused || $Failure->refusal) {
                throw $Failure;
             }
             $publicTainted = $publicTainted || $this->Remote->public;
@@ -1134,7 +1134,7 @@ class OAuth
             ), publicOnly: $publicTainted);
          }
          catch (Failure $Failure) {
-            if ($this->Remote->refused) {
+            if ($this->Remote->refused || $Failure->refusal) {
                throw $Failure;
             }
             $publicTainted = $publicTainted || $this->Remote->public;

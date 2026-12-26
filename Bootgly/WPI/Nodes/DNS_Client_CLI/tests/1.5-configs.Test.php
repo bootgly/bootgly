@@ -129,8 +129,10 @@ return new Test(
       yield assert(
          assertion: $Bare->resolve('192.0.2.7') === ['192.0.2.7'] && $Bare->resolve('2001:DB8::7') === ['2001:db8::7']
             && $Bare->resolve('[2001:db8::7]') === ['2001:db8::7'] && $Bare->resolve('[192.0.2.7]') === []
-            && $Bare->resolve('[fe80::1%eth0]') === [] && $Bare->resolve('::ffff:192.0.2.7') === ['192.0.2.7'],
-         description: 'IP literals come back canonical (bracketed IPv6 too)'
+            && $Bare->resolve('[fe80::1%eth0]') === [] && $Bare->resolve('::ffff:192.0.2.7') === ['192.0.2.7']
+            && $Bare->resolve('[::ffff:192.0.2.7]') === ['192.0.2.7']
+            && $Bare->resolve('[::ffff:127.0.0.1]', port: 443) === ['127.0.0.1'],
+         description: 'IP literals come back canonical (bracketed IPv6 and mapped IPv4 too, accepting trailing port)'
       );
    }
 );
