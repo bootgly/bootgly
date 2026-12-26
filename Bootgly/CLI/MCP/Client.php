@@ -44,6 +44,7 @@ use function is_int;
 use function is_resource;
 use function is_string;
 use function json_encode;
+use function max;
 use function min;
 use function octdec;
 use function posix_getrlimit;
@@ -132,15 +133,21 @@ use Bootgly\API\RPC\MCP_Client\Transport;
  *   wait (pipes numbered past `FD_SETSIZE`) fails the call (`Transport`).
  * - Lines that are not the awaited answer: notifications are skipped; in the
  *   session era a server `ping` is answered `{}` and any other server request
- *   Method not found; in the stateless era a server request is a violation,
+ *   Method not found (queued answers waiting to be written are bounded by
+ *   `max($line, 512)` bytes — past it the child is discarded and the call
+ *   fails `Protocol`); in the stateless era a server request is a violation,
  *   skipped and reported. Answers to earlier requests (late, after a timeout)
  *   are dropped.
  * - A refusal that names no request (`id: null` with Parse error or Invalid
  *   Request: a line the server could not read, one past its bound) is the
  *   awaited request's, once any of it was written (what stdout held before
- *   that is read first) — unless a request given up on (past its deadline) may
- *   still be refused: until it is answered, or a later request is, such a
- *   refusal is dropped (the awaited request waits for its own answer).
+ *   that is read first, bounded to one pipe buffer / in-progress line) —
+ *   unless a request given up on (past its deadline) may still be refused:
+ *   until it is answered, or a later request is, such a refusal is dropped
+ *   (the awaited request waits for its own answer). When such a refusal
+ *   arrives while only part of the request was written, the child is
+ *   discarded so the unwritten tail never completes and runs the refused
+ *   request.
  * - The child is started on the first message. An unexpected exit fails the
  *   message in flight and the next message starts a new child; a child that
  *   exited while idle is started again for the next message (in the legacy
@@ -238,6 +245,23 @@ final class Client extends Transport
    private string $buffer = '';
    /** The bytes still to write to stdin (the rest of a message, answers to the server). */
    private string $queue = '';
+   /** Total bytes written to the current child's stdin. */
+   private int $written = 0;
+   /** Upper bound on bytes of queued answers to server requests currently in `$queue`. */
+   private int $answers = 0;
+   /**
+    * Active `send()` call depth per child generation (for re-entrant `Sink`/`Reporter` calls).
+    *
+    * @var array<int,int>
+    */
+   private array $active = [];
+   /**
+    * Final bytes written to a child discarded while an active `send()` call was on the stack,
+    * keyed by generation and cleaned up as those calls unwind.
+    *
+    * @var array<int,int>
+    */
+   private array $discarded = [];
    /** Whether the rest of an overlong line is being dropped. */
    private bool $overflow = false;
    /**
@@ -387,209 +411,245 @@ final class Client extends Transport
          $this->launch();
       }
       $Process = $this->process;
+      $generation = $this->generation;
       $stateless = in_array($Exchange->revision, MCP::STATELESS, true);
       $length = strlen($Exchange->message) + 1;
       $this->queue .= "{$Exchange->message}\n";
-      // ! How many queued bytes end the message: none of it is written while they are `$length` or more,
-      //   and the notification is sent once they are written
-      $end = strlen($this->queue);
+      // ! Byte offset in this child's stdin stream at which this message ends:
+      //   derived from `$this->written` on each turn so a re-entrant `send()` from
+      //   `Sink`/`Reporter` advances outer calls too
+      $target = $this->written + strlen($this->queue);
+      $end = $target - $this->written;
       // ! The bytes that make it whole, kept for one write the pipe takes at once or not at all: cut
       //   before them it never runs (cut at its line break it would: a server reads to the end of stdin)
       $tail = min($end, self::ATOMIC);
       // ! What stdout gave during this call
       $seen = 0;
+      $this->active[$generation] = ($this->active[$generation] ?? 0) + 1;
 
-      // @@
-      while (true) {
-         // @@ The whole lines read so far
-         if ($this->process === $Process) {
-            try {
-               while (($line = $this->next()) !== null) {
-                  $Reply = $this->handle($line, $Exchange, $stateless, $end < $length);
-                  if ($Reply !== null) {
-                     return $Reply;
-                  }
-                  if ($this->process !== $Process) {
-                     break;
-                  }
-               }
-            }
-            catch (Failure $Failure) {
-               if ($this->process === $Process) {
-                  // ? A line refused before this message was written: the server never gets it
-                  if ($end >= $length) {
-                     $this->queue = substr($this->queue, 0, $end - $length) . substr($this->queue, $end);
-                  }
-                  // ? Partly written: only a new process keeps it from running
-                  else if ($end > 0) {
-                     $this->discard();
-                  }
-                  // ? Written whole: its answer — or a refusal naming none — may still come
-                  else if ($Exchange->id !== null) {
-                     $this->abandon($Exchange->id);
-                  }
-               }
+      try {
+         // @@
+         while (true) {
+            $written = $this->generation === $generation ? $this->written : ($this->discarded[$generation] ?? 0);
+            $end = $target - $written;
 
-               throw $Failure;
-            }
-         }
-         // ?: A notification is done once written
-         if ($Exchange->id === null && $end <= 0) {
-            return new Reply;
-         }
-         // ? A Sink or Reporter closed or replaced the child during this call
-         if ($this->process !== $Process) {
-            throw new Failure(Kinds::Transport, 'MCP stdio client: the server process was closed.');
-         }
-
-         // ? Past the deadline: the request (written, or still queued) may still be answered — or refused naming no id
-         $remaining = $deadline - hrtime(true);
-         if ($remaining <= 0) {
-            if ($Exchange->id !== null) {
-               $this->abandon($Exchange->id);
-            }
-
-            throw new Failure(Kinds::Timeout, 'MCP stdio client: no answer before the deadline.');
-         }
-         // ! One wait lasts at most `HORIZON` seconds (a deadline further away is waited for again)
-         $seconds = intdiv($remaining, 1_000_000_000);
-         $microseconds = intdiv($remaining % 1_000_000_000, 1000);
-         if ($seconds >= self::HORIZON) {
-            $seconds = self::HORIZON;
-            $microseconds = 0;
-         }
-
-         // ! Wait for the pipes
-         $Readable = [];
-         if ($this->output !== null) {
-            $Readable[] = $this->output;
-         }
-         if ($this->error !== null) {
-            $Readable[] = $this->error;
-         }
-         $Writable = $this->queue !== '' && $this->input !== null ? [$this->input] : [];
-         $Except = null;
-         // ! The wait's own warning, first: an application error handler or
-         //   a signal handler run right after it never hides or replaces it
-         $reason = '';
-         set_error_handler(function (int $level, string $message) use (&$reason): bool {
-            if ($reason === '') {
-               $reason = $message;
-            }
-
-            return true;
-         });
-         try {
-            $ready = stream_select($Readable, $Writable, $Except, $seconds, $microseconds);
-         }
-         finally {
-            restore_error_handler();
-         }
-         if ($ready === false) {
-            // ? A signal cut the wait short (EINTR): wait again
-            if (str_contains($reason, 'Unable to select [4]')) {
-               continue;
-            }
-
-            // ? Anything else never heals by waiting again (a pipe numbered
-            //   past `FD_SETSIZE` when the parent holds that many descriptors)
-            $this->discard();
-            $reason = preg_replace('/\s+/', ' ', $reason) ?? '';
-            $reason = $reason === '' ? '.' : ": {$reason}";
-
-            throw new Failure(Kinds::Transport, "MCP stdio client: could not wait on the server process{$reason}");
-         }
-
-         // ? What stdout holds already is read first, before the message begins and before its last bytes:
-         //   a refusal there is not its own, and a line past the bound fails it before the server can run
-         //   it. As far as one line may go: a server that never stops writing does not hold it back
-         if (
-            ($end >= $length || $end === $tail)
-            && $seen <= $this->line
-            && in_array($this->output, $Readable, true)
-         ) {
-            $Writable = [];
-         }
-
-         // @ Write what stdin takes now
-         if ($Writable !== [] && $this->input !== null && $Writable[0] === $this->input) {
-            $written = @fwrite($this->input, $this->queue, match (true) {
-               $end - $tail > 0 => $end - $tail,
-               $end > 0 => $end,
-               default => strlen($this->queue)
-            });
-            if ($written === false) {
-               $exited = $this->confirm($deadline, $Exchange->id !== null);
-               if ($Exchange->id !== null && $this->buffer !== '') {
-                  try {
-                     while (($line = $this->next()) !== null) {
-                        $Reply = $this->handle($line, $Exchange, $stateless, $end < $length);
-                        if ($Reply !== null) {
-                           if ($this->process === $Process) {
+            // @@ The whole lines read so far
+            if ($this->process === $Process) {
+               try {
+                  while (($line = $this->next()) !== null) {
+                     $end = $target - $this->written;
+                     $Reply = $this->handle($line, $Exchange, $stateless, $end < $length);
+                     if ($Reply !== null) {
+                        // ? A refusal (or answer) arrived before all of this request was written:
+                        //   cut an unwritten request from the queue, or discard the child for a
+                        //   partly written one so the next message never completes and runs it
+                        if ($this->process === $Process) {
+                           $end = $target - $this->written;
+                           if ($end >= $length) {
+                              $this->queue = substr($this->queue, 0, $end - $length) . substr($this->queue, $end);
+                              $this->answers = min($this->answers, strlen($this->queue));
+                           }
+                           else if ($end > 0) {
                               $this->discard();
                            }
+                        }
 
-                           return $Reply;
-                        }
-                        if ($this->process !== $Process) {
-                           throw new Failure(Kinds::Transport, 'MCP stdio client: the server process was closed.');
-                        }
+                        return $Reply;
+                     }
+                     if ($this->process !== $Process) {
+                        break;
                      }
                   }
-                  catch (Failure $Failure) {
-                     if ($this->process === $Process) {
+               }
+               catch (Failure $Failure) {
+                  if ($this->process === $Process) {
+                     $end = $target - $this->written;
+                     // ? A line refused before this message was written: the server never gets it
+                     if ($end >= $length) {
+                        $this->queue = substr($this->queue, 0, $end - $length) . substr($this->queue, $end);
+                        $this->answers = min($this->answers, strlen($this->queue));
+                     }
+                     // ? Partly written: only a new process keeps it from running
+                     else if ($end > 0) {
                         $this->discard();
                      }
-
-                     throw $Failure;
+                     // ? Written whole: its answer — or a refusal naming none — may still come
+                     else if ($Exchange->id !== null) {
+                        $this->abandon($Exchange->id);
+                     }
                   }
+
+                  throw $Failure;
                }
-               if ($this->process === $Process) {
-                  $this->discard();
+            }
+            $written = $this->generation === $generation ? $this->written : ($this->discarded[$generation] ?? 0);
+            $end = $target - $written;
+            // ?: A notification is done once written
+            if ($Exchange->id === null && $end <= 0) {
+               return new Reply;
+            }
+            // ? A Sink or Reporter closed or replaced the child during this call
+            if ($this->process !== $Process) {
+               throw new Failure(Kinds::Transport, 'MCP stdio client: the server process was closed.');
+            }
+
+            // ? Past the deadline: the request (written, or still queued) may still be answered — or refused naming no id
+            $remaining = $deadline - hrtime(true);
+            if ($remaining <= 0) {
+               if ($Exchange->id !== null) {
+                  $this->abandon($Exchange->id);
                }
 
-               throw new Failure(
-                  Kinds::Transport,
-                  $exited
-                     ? 'MCP stdio client: the server process exited.'
-                     : 'MCP stdio client: the server process closed its input.'
-               );
+               throw new Failure(Kinds::Timeout, 'MCP stdio client: no answer before the deadline.');
             }
-            $this->queue = (string) substr($this->queue, $written);
-            $end -= $written;
+            // ! One wait lasts at most `HORIZON` seconds (a deadline further away is waited for again)
+            $seconds = intdiv($remaining, 1_000_000_000);
+            $microseconds = intdiv($remaining % 1_000_000_000, 1000);
+            if ($seconds >= self::HORIZON) {
+               $seconds = self::HORIZON;
+               $microseconds = 0;
+            }
+
+            // ! Wait for the pipes
+            $Readable = [];
+            if ($this->output !== null) {
+               $Readable[] = $this->output;
+            }
+            if ($this->error !== null) {
+               $Readable[] = $this->error;
+            }
+            $Writable = $this->queue !== '' && $this->input !== null ? [$this->input] : [];
+            $Except = null;
+            // ! The wait's own warning, first: an application error handler or
+            //   a signal handler run right after it never hides or replaces it
+            $reason = '';
+            set_error_handler(function (int $level, string $message) use (&$reason): bool {
+               if ($reason === '') {
+                  $reason = $message;
+               }
+
+               return true;
+            });
+            try {
+               $ready = stream_select($Readable, $Writable, $Except, $seconds, $microseconds);
+            }
+            finally {
+               restore_error_handler();
+            }
+            if ($ready === false) {
+               // ? A signal cut the wait short (EINTR): wait again
+               if (str_contains($reason, 'Unable to select [4]')) {
+                  continue;
+               }
+
+               // ? Anything else never heals by waiting again (a pipe numbered
+               //   past `FD_SETSIZE` when the parent holds that many descriptors)
+               $this->discard();
+               $reason = preg_replace('/\s+/', ' ', $reason) ?? '';
+               $reason = $reason === '' ? '.' : ": {$reason}";
+
+               throw new Failure(Kinds::Transport, "MCP stdio client: could not wait on the server process{$reason}");
+            }
+
+            // ? What stdout holds already is read first, before the message begins and before its last bytes:
+            //   a refusal there is not its own, and a line past the bound fails it before the server can run
+            //   it. Bounded to what one pipe buffer holds (64 KiB) or while a single line past that is still
+            //   arriving, so a server that never stops writing does not hold outbound requests back
+            if (
+               ($end >= $length || $end === $tail)
+               && ($seen <= 65_536 || strlen($this->buffer) > 65_536)
+               && in_array($this->output, $Readable, true)
+            ) {
+               $Writable = [];
+            }
+
+            // @ Write what stdin takes now
+            if ($Writable !== [] && $this->input !== null && $Writable[0] === $this->input) {
+               $written = @fwrite($this->input, $this->queue, match (true) {
+                  $end - $tail > 0 => $end - $tail,
+                  $end > 0 => $end,
+                  default => strlen($this->queue)
+               });
+               if ($written === false) {
+                  $exited = $this->confirm($deadline, $Exchange->id !== null);
+                  if ($Exchange->id !== null && $this->buffer !== '') {
+                     try {
+                        while (($line = $this->next()) !== null) {
+                           $Reply = $this->handle($line, $Exchange, $stateless, $end < $length);
+                           if ($Reply !== null) {
+                              if ($this->process === $Process) {
+                                 $this->discard();
+                              }
+
+                              return $Reply;
+                           }
+                           if ($this->process !== $Process) {
+                              throw new Failure(Kinds::Transport, 'MCP stdio client: the server process was closed.');
+                           }
+                        }
+                     }
+                     catch (Failure $Failure) {
+                        if ($this->process === $Process) {
+                           $this->discard();
+                        }
+
+                        throw $Failure;
+                     }
+                  }
+                  if ($this->process === $Process) {
+                     $this->discard();
+                  }
+
+                  throw new Failure(
+                     Kinds::Transport,
+                     $exited
+                        ? 'MCP stdio client: the server process exited.'
+                        : 'MCP stdio client: the server process closed its input.'
+                  );
+               }
+               $this->queue = (string) substr($this->queue, $written);
+               $this->written += $written;
+               $this->answers = min($this->answers, strlen($this->queue));
+               $end = $target - $this->written;
+            }
+
+            // @@ Read what stdout and stderr hold, apart
+            foreach ($Readable as $Pipe) {
+               if ($Pipe !== $this->output && $Pipe !== $this->error) {
+                  continue;
+               }
+
+               $chunk = fread($Pipe, 65_536);
+               $chunk = $chunk === false ? '' : $chunk;
+
+               if ($Pipe === $this->error) {
+                  if ($chunk !== '') {
+                     $this->drain($chunk);
+                  }
+                  else if (feof($Pipe)) {
+                     fclose($Pipe);
+                     $this->error = null;
+                  }
+
+                  continue;
+               }
+
+               // ? stdout ended: the child is gone
+               if ($chunk === '' && feof($Pipe)) {
+                  if ($this->process === $Process) {
+                     $this->discard();
+                  }
+
+                  throw new Failure(Kinds::Transport, 'MCP stdio client: the server process exited.');
+               }
+               $this->buffer .= $chunk;
+               $seen += strlen($chunk);
+            }
          }
-
-         // @@ Read what stdout and stderr hold, apart
-         foreach ($Readable as $Pipe) {
-            if ($Pipe !== $this->output && $Pipe !== $this->error) {
-               continue;
-            }
-
-            $chunk = fread($Pipe, 65_536);
-            $chunk = $chunk === false ? '' : $chunk;
-
-            if ($Pipe === $this->error) {
-               if ($chunk !== '') {
-                  $this->drain($chunk);
-               }
-               else if (feof($Pipe)) {
-                  fclose($Pipe);
-                  $this->error = null;
-               }
-
-               continue;
-            }
-
-            // ? stdout ended: the child is gone
-            if ($chunk === '' && feof($Pipe)) {
-               if ($this->process === $Process) {
-                  $this->discard();
-               }
-
-               throw new Failure(Kinds::Transport, 'MCP stdio client: the server process exited.');
-            }
-            $this->buffer .= $chunk;
-            $seen += strlen($chunk);
+      }
+      finally {
+         if (--$this->active[$generation] <= 0) {
+            unset($this->active[$generation], $this->discarded[$generation]);
          }
       }
    }
@@ -799,6 +859,8 @@ final class Client extends Transport
       $this->pid = (int) proc_get_status($process)['pid'];
       $this->buffer = '';
       $this->queue = '';
+      $this->written = 0;
+      $this->answers = 0;
       $this->overflow = false;
    }
 
@@ -1084,6 +1146,9 @@ final class Client extends Transport
          @proc_close($Process);
       }
 
+      if (isset($this->active[$this->generation])) {
+         $this->discarded[$this->generation] = $this->written;
+      }
       $this->process = null;
       $this->input = null;
       $this->output = null;
@@ -1091,6 +1156,8 @@ final class Client extends Transport
       $this->pid = 0;
       $this->buffer = '';
       $this->queue = '';
+      $this->written = 0;
+      $this->answers = 0;
       $this->overflow = false;
       // ! A new process never saw the requests given up on
       $this->stragglers = [];
@@ -1201,7 +1268,15 @@ final class Client extends Transport
             $answer = $message['method'] === 'ping'
                ? ['jsonrpc' => '2.0', 'id' => $id, 'result' => new stdClass]
                : ['jsonrpc' => '2.0', 'id' => $id, 'error' => ['code' => -32601, 'message' => 'Method not found']];
-            $this->queue .= json_encode($answer, JSON_UNESCAPED_SLASHES) . "\n";
+            $reply = json_encode($answer, JSON_UNESCAPED_SLASHES) . "\n";
+            $limit = max($this->line, self::ATOMIC);
+            if ($this->answers + strlen($reply) > $limit) {
+               $this->discard();
+
+               throw new Failure(Kinds::Protocol, "MCP stdio client: queued answers to server requests exceeded {$limit} bytes.");
+            }
+            $this->queue .= $reply;
+            $this->answers += strlen($reply);
          }
 
          return null;

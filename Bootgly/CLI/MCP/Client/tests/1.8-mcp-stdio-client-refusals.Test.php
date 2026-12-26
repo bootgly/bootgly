@@ -19,6 +19,7 @@ use function defined;
 use function dirname;
 use function file_exists;
 use function function_exists;
+use function glob;
 use function hrtime;
 use function in_array;
 use function intdiv;
@@ -224,6 +225,110 @@ return new Test(
       yield assert(
          assertion: $Thrown instanceof Rejection && $Thrown->getCode() === JSON::INVALID_REQUEST,
          description: "an Invalid Request naming no id is the awaited request's refusal (got {$name($Thrown)})"
+      );
+
+      // @ A refusal (id: null) arriving while only part of a large request was written
+      //   discards the child so the next message never completes and runs the refused request (MCP-22)
+      $partial = <<<'PHP'
+         $runs = [];
+         $first = fgets(STDIN);
+         $decoded = json_decode((string) $first, true);
+         if (is_array($decoded) && isset($decoded['id']) === false) {
+            // Wait deterministically until the large second request starts filling stdin
+            $R = [STDIN];
+            $W = null;
+            $E = null;
+            @stream_select($R, $W, $E, 5);
+            usleep(20_000);
+            fwrite(STDOUT, '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}' . "\n");
+            fflush(STDOUT);
+            usleep(200_000);
+         }
+         else if (is_array($decoded) && isset($decoded['id'])) {
+            $runs[] = $decoded['params']['name'] ?? '?';
+            fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $decoded['id'], 'result' => ['ran' => $runs]]) . "\n");
+            fflush(STDOUT);
+         }
+         while (($line = fgets(STDIN)) !== false) {
+            $m = json_decode($line, true);
+            if (! is_array($m) || ! isset($m['id'])) {
+               continue;
+            }
+            $runs[] = $m['params']['name'] ?? '?';
+            fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $m['id'], 'result' => ['ran' => $runs]]) . "\n");
+            fflush(STDOUT);
+         }
+         PHP;
+      $Partial = new Client([PHP_BINARY, '-r', $partial], timeout: 5);
+      $Partial->send(new Exchange(message: '{"jsonrpc":"2.0","method":"notifications/initialized"}', id: null, revision: '2025-11-25'));
+      $firstPid = $Partial->pid;
+      $second = $Partial->send(new Exchange(
+         message: '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"second","p":"' . str_repeat('a', 300_000) . '"}}',
+         id: 2,
+         revision: '2025-11-25'
+      ))->message;
+      $pidAfterRefusal = $Partial->pid;
+      $third = json_decode((string) $Partial->send(new Exchange(
+         message: '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"third","p":""}}',
+         id: 3,
+         revision: '2025-11-25'
+      ))->message, associative: true);
+      $thirdPid = $Partial->pid;
+      $Partial->close();
+      yield assert(
+         assertion: str_contains((string) $second, '"id":null')
+            && str_contains((string) $second, '-32600')
+            && $pidAfterRefusal === 0
+            && $thirdPid > 0 && $thirdPid !== $firstPid
+            && ($third['result']['ran'] ?? null) === ['third'],
+         description: 'an id:null refusal while a request is partly written discards the child so it never runs ('
+            . json_encode([$pidAfterRefusal, $thirdPid !== $firstPid, $third['result']['ran'] ?? null]) . ')'
+      );
+
+      // @ A server that closes stdin and then writes an id:null refusal before any byte of the request
+      //   is written: the EPIPE recovery path must not take that refusal as the request's answer (MCP-25 m5)
+      $directory = Temporaries::reserve('mcp-client-epipe-refusal');
+      $epipeRefusal = <<<'PHP'
+         $line = fgets(STDIN);
+         $m = json_decode((string) $line, true);
+         fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $m['id'], 'result' => ['ok' => true]]) . "\n");
+         fflush(STDOUT);
+         fgets(STDIN);
+         fclose(STDIN);
+         touch("{$argv[1]}/closed");
+         usleep(15_000);
+         fwrite(STDOUT, '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}' . "\n");
+         fflush(STDOUT);
+         usleep(250_000);
+         PHP;
+      $Epipe = new Client([PHP_BINARY, '-r', $epipeRefusal, '--', $directory], timeout: 5);
+      $Epipe->send(new Exchange(message: '{"jsonrpc":"2.0","id":1,"method":"ping"}', id: 1, revision: '2025-11-25'));
+      $Epipe->send(new Exchange(message: '{"jsonrpc":"2.0","method":"notifications/close-stdin"}', id: null, revision: '2025-11-25'));
+      for ($waits = 0; file_exists("{$directory}/closed") === false && $waits < 5_000; $waits++) {
+         usleep(1_000);
+      }
+      $epipeThrown = null;
+      $epipeReply = null;
+      try {
+         $epipeReply = $Epipe->send(new Exchange(message: '{"jsonrpc":"2.0","id":2,"method":"after-close"}', id: 2, revision: '2025-11-25'));
+      }
+      catch (Throwable $Throwable) {
+         $epipeThrown = $Throwable;
+      }
+      finally {
+         $Epipe->close();
+         foreach (glob("{$directory}/*") ?: [] as $file) {
+            unlink($file);
+         }
+         rmdir($directory);
+      }
+      yield assert(
+         assertion: $epipeReply === null
+            && $epipeThrown instanceof Failure
+            && $epipeThrown->kind === Kinds::Transport
+            && str_contains($epipeThrown->getMessage(), 'closed its input'),
+         description: 'an id:null refusal collected after stdin EPIPE before any byte of the request was written fails Transport (closed its input), not taken as its refusal ('
+            . json_encode([$epipeReply?->message, $epipeThrown !== null ? $epipeThrown::class . ': ' . $epipeThrown->getMessage() : null]) . ')'
       );
    }
 );

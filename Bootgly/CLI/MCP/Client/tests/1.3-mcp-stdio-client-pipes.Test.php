@@ -14,9 +14,11 @@ namespace Bootgly\CLI\MCP\Client;
 use const PHP_BINARY;
 use function assert;
 use function count;
+use function file_exists;
 use function file_get_contents;
 use function glob;
 use function hrtime;
+use function intdiv;
 use function json_decode;
 use function json_encode;
 use function rmdir;
@@ -411,5 +413,307 @@ return new Test(
          description: 'a line of the bound whose `\r\n` arrives split is read'
       );
       $Client->close();
+
+      // @ Re-entrant send() from inside Sink: inner writes advance outer notification's byte target (MCP-23)
+      $directory = Temporaries::reserve('mcp-client-reentrant');
+      $reentrant = <<<'PHP'
+         fgets(STDIN);
+         fwrite(STDOUT, '{"jsonrpc":"2.0","method":"notifications/message"}' . "\n");
+         fflush(STDOUT);
+         fwrite(STDERR, "up\n");
+         fflush(STDERR);
+         touch("{$argv[1]}/ready");
+         $runs = [];
+         while (($line = fgets(STDIN)) !== false) {
+            $m = json_decode($line, true);
+            if (! is_array($m)) {
+               continue;
+            }
+            $runs[] = ($m['method'] ?? '') . ($m['id'] ?? '');
+            if (isset($m['id'])) {
+               fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $m['id'], 'result' => ['ran' => $runs]]) . "\n");
+               fflush(STDOUT);
+            }
+         }
+         PHP;
+      $once = false;
+      $Reentrant = null;
+      $Reentrant = new Client([PHP_BINARY, '-r', $reentrant, '--', $directory], timeout: 3, Sink: static function () use (&$Reentrant, &$once): void {
+         if ($once) {
+            return;
+         }
+         $once = true;
+         $Reentrant?->send(new Exchange('{"jsonrpc":"2.0","method":"nested"}', id: null, revision: '2025-11-25'));
+      });
+      $outerError = null;
+      $outerMs = 0;
+      $fifth = null;
+      try {
+         $Reentrant->send(new Exchange('{"jsonrpc":"2.0","method":"first"}', id: null, revision: '2025-11-25'));
+         $wait("{$directory}/ready");
+         $started = (int) hrtime(true);
+         try {
+            $Reentrant->send(new Exchange('{"jsonrpc":"2.0","method":"outer"}', id: null, revision: '2025-11-25'));
+         }
+         catch (Throwable $Throwable) {
+            $outerError = $Throwable;
+         }
+         $outerMs = intdiv((int) hrtime(true) - $started, 1_000_000);
+         $fifth = json_decode((string) $Reentrant->send(new Exchange('{"jsonrpc":"2.0","id":5,"method":"call"}', id: 5, revision: '2025-11-25'))->message, associative: true);
+      }
+      finally {
+         $Reentrant->close();
+         $clear($directory);
+      }
+      yield assert(
+         assertion: $outerError === null && $outerMs < 1500
+            && ($fifth['result']['ran'] ?? null) === ['outer', 'nested', 'call5'],
+         description: 'a re-entrant send() from Sink advances the outer notification without timing out ('
+            . json_encode([$outerError?->getMessage(), $outerMs, $fifth['result']['ran'] ?? null]) . ')'
+      );
+
+      // @ Bounded queue of server-request answers: a ping flood without reading stdin fails Protocol and discards child (MCP-24)
+      $pinger = '$b = str_repeat(\'{"jsonrpc":"2.0","id":"\' . str_repeat("i", 40) . \'","method":"ping"}\' . "\n", 200); while (@fwrite(STDOUT, $b)) {}';
+      $Flooded = new Client([PHP_BINARY, '-r', $pinger], timeout: 10, line: 4096);
+      $floodError = null;
+      $started = (int) hrtime(true);
+      try {
+         $Flooded->send(new Exchange('{"jsonrpc":"2.0","id":1,"method":"tools/list"}', id: 1, revision: '2025-11-25'));
+      }
+      catch (Throwable $Throwable) {
+         $floodError = $Throwable;
+      }
+      $floodMs = intdiv((int) hrtime(true) - $started, 1_000_000);
+      $floodPid = $Flooded->pid;
+      $Flooded->close();
+      yield assert(
+         assertion: $floodError instanceof Failure
+            && $floodError->kind === Kinds::Protocol
+            && str_contains($floodError->getMessage(), 'queued answers')
+            && $floodPid === 0
+            && $floodMs < 5000,
+         description: 'a server flooding requests without reading stdin fails Protocol and discards the child ('
+            . json_encode([$floodError?->getMessage(), $floodPid, $floodMs]) . ')'
+      );
+
+      // @ Healthy drained server pings past line bound keep working (MCP-24: $answers decrements on write)
+      $healthyPings = <<<'PHP'
+         $answered = 0;
+         while (($line = fgets(STDIN)) !== false) {
+            $m = json_decode($line, true);
+            if (! is_array($m) || ! isset($m['id'])) {
+               continue;
+            }
+            for ($i = 0; $i < 30; $i++) {
+               fwrite(STDOUT, '{"jsonrpc":"2.0","id":"p-' . $i . '","method":"ping"}' . "\n");
+               fflush(STDOUT);
+               $ack = fgets(STDIN);
+               if ($ack !== false) {
+                  $answered++;
+               }
+            }
+            fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $m['id'], 'result' => ['answered' => $answered]]) . "\n");
+            fflush(STDOUT);
+         }
+         PHP;
+      $Drained = new Client([PHP_BINARY, '-r', $healthyPings], timeout: 10, line: 1024);
+      $drainedReply = json_decode((string) $Drained->send(new Exchange('{"jsonrpc":"2.0","id":1,"method":"work"}', id: 1, revision: '2025-11-25'))->message, associative: true);
+      $Drained->close();
+      yield assert(
+         assertion: ($drainedReply['result']['answered'] ?? null) === 30,
+         description: 'healthy drained server pings exceeding line bytes in aggregate never trip the queued-answers cap ('
+            . json_encode($drainedReply) . ')'
+      );
+
+      // @ Bounded pre-write stdout drain under default 4 MiB line bound and slow Reporter (MCP-26)
+      $chatty = <<<'PHP'
+         $line = fgets(STDIN);
+         $m = json_decode((string) $line, true);
+         fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $m['id'], 'result' => ['ready' => true]]) . "\n");
+         fflush(STDOUT);
+         fgets(STDIN);
+         $noise = str_repeat('c', 100) . "\n";
+         $deadline = hrtime(true) + 15_000_000_000;
+         do {
+            @fwrite(STDOUT, $noise);
+            $Read = [STDIN];
+            $Write = null;
+            $Except = null;
+         } while (stream_select($Read, $Write, $Except, 0) === 0 && hrtime(true) < $deadline);
+         $line = fgets(STDIN);
+         $m = json_decode((string) $line, true);
+         fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $m['id'], 'result' => ['ok' => true]]) . "\n");
+         fflush(STDOUT);
+         PHP;
+      $Chatty = new Client(
+         [PHP_BINARY, '-r', $chatty],
+         timeout: 10,
+         Reporter: static function (): void {
+            usleep(1_000);
+         }
+      );
+      $Chatty->send(new Exchange('{"jsonrpc":"2.0","id":1,"method":"ping"}', id: 1, revision: '2025-11-25'));
+      $Chatty->send(new Exchange('{"jsonrpc":"2.0","method":"notifications/flood"}', id: null, revision: '2025-11-25'));
+      usleep(20_000);
+      $chatError = null;
+      $chatReply = null;
+      $started = (int) hrtime(true);
+      try {
+         $chatReply = json_decode((string) $Chatty->send(new Exchange('{"jsonrpc":"2.0","id":2,"method":"echo"}', id: 2, revision: '2025-11-25'))->message, associative: true);
+      }
+      catch (Throwable $Throwable) {
+         $chatError = $Throwable;
+      }
+      $chatMs = intdiv((int) hrtime(true) - $started, 1_000_000);
+      $Chatty->close();
+      yield assert(
+         assertion: $chatError === null && ($chatReply['result']['ok'] ?? null) === true && $chatMs < 5000,
+         description: 'a chatty server flooding 100-byte non-JSON lines under default 4 MiB bound and slow Reporter does not starve the request ('
+            . json_encode([$chatError?->getMessage(), $chatReply, $chatMs]) . ')'
+      );
+
+      // @ Refused line over 128 KiB with line bound 160 KiB still withholds the next request (MCP-25 m9: exercises strlen($buffer) > 65_536)
+      $directory = Temporaries::reserve('mcp-client-over64k');
+      $over64k = <<<'PHP'
+         $calls = [];
+         while (($line = fgets(STDIN)) !== false) {
+            $m = json_decode($line, true);
+            if (! is_array($m)) {
+               continue;
+            }
+            $method = $m['method'] ?? '';
+            if ($method === 'notifications/blurt') {
+               fwrite(STDOUT, str_repeat('b', 65_536));
+               fflush(STDOUT);
+               touch("{$argv[1]}/ready");
+               fwrite(STDOUT, str_repeat('b', 134_464) . "\n");
+               fflush(STDOUT);
+               continue;
+            }
+            $calls[] = $method;
+            fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $m['id'], 'result' => ['calls' => $calls]]) . "\n");
+            fflush(STDOUT);
+         }
+         PHP;
+      $Over = new Client([PHP_BINARY, '-r', $over64k, '--', $directory], timeout: 10, line: 160_000);
+      $overFailure = null;
+      $afterOver = null;
+      $sameOverPid = false;
+      try {
+         $Over->send(new Exchange('{"jsonrpc":"2.0","id":1,"method":"first"}', id: 1, revision: '2025-11-25'));
+         $overPid = $Over->pid;
+         $Over->send(new Exchange('{"jsonrpc":"2.0","method":"notifications/blurt"}', id: null, revision: '2025-11-25'));
+         $wait("{$directory}/ready");
+         try {
+            $Over->send(new Exchange('{"jsonrpc":"2.0","id":2,"method":"withheld"}', id: 2, revision: '2025-11-25'));
+         }
+         catch (Throwable $Throwable) {
+            $overFailure = $Throwable;
+         }
+         $afterOver = json_decode((string) $Over->send(new Exchange('{"jsonrpc":"2.0","id":3,"method":"after"}', id: 3, revision: '2025-11-25'))->message, associative: true);
+         $sameOverPid = $Over->pid === $overPid;
+      }
+      finally {
+         $Over->close();
+         $clear($directory);
+      }
+      yield assert(
+         assertion: $overFailure instanceof Failure
+            && $overFailure->kind === Kinds::Protocol
+            && $sameOverPid
+            && ($afterOver['result']['calls'] ?? null) === ['first', 'after'],
+         description: 'a refused line over 128 KiB (with bound 160 KiB) still withholds the next request ('
+            . json_encode([$overFailure?->getMessage(), $sameOverPid, $afterOver['result']['calls'] ?? null]) . ')'
+      );
+
+      // @ A queued ping answer behind a message stays out of the message's final write (MCP-25 m7)
+      $directory = Temporaries::reserve('mcp-client-tailwrite');
+      $tailWrite = <<<'PHP'
+         $seen = ['methods' => [], 'answered' => []];
+         $line = fgets(STDIN);
+         $m = json_decode((string) $line, true);
+         fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $m['id'], 'result' => ['ok' => true]]) . "\n");
+         fwrite(STDOUT, '{"jsonrpc":"2.0","id":"p1","method":"ping"}' . "\n");
+         fflush(STDOUT);
+         touch("{$argv[1]}/pinged");
+         while (($line = fgets(STDIN)) !== false) {
+            $m = json_decode($line, true);
+            if (! is_array($m)) {
+               continue;
+            }
+            if (isset($m['method'])) {
+               $seen['methods'][] = $m['method'];
+            }
+            else if (isset($m['id'])) {
+               $seen['answered'][] = $m['id'];
+            }
+         }
+         file_put_contents("{$argv[1]}/seen.new", json_encode($seen));
+         rename("{$argv[1]}/seen.new", "{$argv[1]}/seen.json");
+         PHP;
+      $Tail = new Client([PHP_BINARY, '-r', $tailWrite, '--', $directory], timeout: 10);
+      $seenData = null;
+      try {
+         $Tail->send(new Exchange('{"jsonrpc":"2.0","id":1,"method":"init"}', id: 1, revision: '2025-11-25'));
+         $wait("{$directory}/pinged");
+         $Tail->send(new Exchange('{"jsonrpc":"2.0","method":"notifications/tail"}', id: null, revision: '2025-11-25'));
+         $Tail->close();
+         $wait("{$directory}/seen.json");
+         $seenData = file_exists("{$directory}/seen.json")
+            ? json_decode((string) file_get_contents("{$directory}/seen.json"), associative: true)
+            : null;
+      }
+      finally {
+         $Tail->close();
+         $clear($directory);
+      }
+      yield assert(
+         assertion: ($seenData['methods'] ?? null) === ['notifications/tail']
+            && ($seenData['answered'] ?? null) === [],
+         description: 'a queued ping answer behind a message does not piggyback on the message\'s own final write ('
+            . json_encode($seenData) . ')'
+      );
+
+      // @ Pre-emptive matching response already waiting before write cuts the unwritten request from queue
+      $directory = Temporaries::reserve('mcp-client-preempt');
+      $preempt = <<<'PHP'
+         $seen = [];
+         $line = fgets(STDIN);
+         $m = json_decode((string) $line, true);
+         fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $m['id'], 'result' => ['ok' => true]]) . "\n");
+         fwrite(STDOUT, '{"jsonrpc":"2.0","id":2,"result":{"preempt":true}}' . "\n");
+         fflush(STDOUT);
+         touch("{$argv[1]}/ready");
+         while (($line = fgets(STDIN)) !== false) {
+            $m = json_decode($line, true);
+            if (! is_array($m)) {
+               continue;
+            }
+            $seen[] = $m['method'] ?? '';
+            if (isset($m['id'])) {
+               fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $m['id'], 'result' => ['seen' => $seen]]) . "\n");
+               fflush(STDOUT);
+            }
+         }
+         PHP;
+      $Preempt = new Client([PHP_BINARY, '-r', $preempt, '--', $directory], timeout: 10);
+      $preReply = null;
+      $afterPre = null;
+      try {
+         $Preempt->send(new Exchange('{"jsonrpc":"2.0","id":1,"method":"init"}', id: 1, revision: '2025-11-25'));
+         $wait("{$directory}/ready");
+         $preReply = json_decode((string) $Preempt->send(new Exchange('{"jsonrpc":"2.0","id":2,"method":"never_written"}', id: 2, revision: '2025-11-25'))->message, associative: true);
+         $afterPre = json_decode((string) $Preempt->send(new Exchange('{"jsonrpc":"2.0","id":3,"method":"third"}', id: 3, revision: '2025-11-25'))->message, associative: true);
+      }
+      finally {
+         $Preempt->close();
+         $clear($directory);
+      }
+      yield assert(
+         assertion: ($preReply['result']['preempt'] ?? null) === true
+            && ($afterPre['result']['seen'] ?? null) === ['third'],
+         description: 'a pre-emptive response arriving before any byte is written cuts the unwritten request from the queue ('
+            . json_encode([$preReply, $afterPre]) . ')'
+      );
    }
 );
