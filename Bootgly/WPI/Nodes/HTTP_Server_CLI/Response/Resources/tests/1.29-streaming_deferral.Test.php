@@ -21,6 +21,7 @@ use const STREAM_PF_UNIX;
 use const STREAM_SOCK_STREAM;
 use function assert;
 use function class_exists;
+use function count;
 use function fclose;
 use function feof;
 use function fread;
@@ -83,6 +84,9 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Committing as SessionCommitting;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handler as SessionHandler;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Configs as ResponseConfigs;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Eviction;
@@ -3637,6 +3641,313 @@ return new Test(
                   && $r1l2Ok === true
                   && Response::$streams === 0,
                description: "({$loopName}) Orchestrator Round 1 fixes & mutation pins (R1-F1 post-HEAD hard-cancel H1+H2, R1-F2 9 pre-open mutators, R1-F3 post-seal Refusal & throwing Sealing rollback, R1-F4 HTTP/1.0 keep-alive strip, R1-T1 R8-C1/C2 M03-M08, R1-T2 tchar/204 M31/M40, R1-L1 sync POST SSE scrub M51, R1-L2 M14/M15/M17/M56)"
+            );
+
+            // =================================================================
+            // (9) D33 NET-M2 (post-Stream::open Session integrity) & NET-L2
+            //     (RFC 9110 §6.5.1 inbound & outbound H2 forbidden trailers)
+            // =================================================================
+            $OldSessionHandler = SessionHandler::$instance;
+            $oldSessionSecure = Session::$secure;
+            $Store = new class implements SessionCommitting {
+               /** @var array<string, string> */
+               public array $rows = [];
+               /** @var array<string, string> */
+               public array $revs = [];
+               public int $writes = 0;
+               public int $destroys = 0;
+
+               public function read (string $sessionId): string|false
+               {
+                  return $this->rows[$sessionId] ?? false;
+               }
+               public function write (string $sessionId, string $sessionData): bool
+               {
+                  $this->writes++;
+                  $this->rows[$sessionId] = $sessionData;
+                  $this->revs[$sessionId] = 'r' . $this->writes;
+
+                  return true;
+               }
+               public function fetch (string $sessionId, null|string &$revision = null): string|false
+               {
+                  if (isSet($this->rows[$sessionId]) === false) {
+                     return false;
+                  }
+                  $revision = $this->revs[$sessionId] ?? 'r0';
+
+                  return $this->rows[$sessionId];
+               }
+               public function commit (string $sessionId, string $sessionData, null|string &$revision): bool
+               {
+                  if ($revision !== null && ($this->revs[$sessionId] ?? null) !== $revision) {
+                     return false;
+                  }
+                  $this->writes++;
+                  $this->rows[$sessionId] = $sessionData;
+                  $revision = 'r' . $this->writes;
+                  $this->revs[$sessionId] = $revision;
+
+                  return true;
+               }
+               public function revoke (string $sessionId, string $revision): bool
+               {
+                  if (($this->revs[$sessionId] ?? null) !== $revision) {
+                     return false;
+                  }
+                  $this->destroys++;
+                  unset($this->rows[$sessionId], $this->revs[$sessionId]);
+
+                  return true;
+               }
+               public function touch (string $sessionId): bool
+               {
+                  return isSet($this->rows[$sessionId]);
+               }
+               public function destroy (string $sessionId): bool
+               {
+                  $this->destroys++;
+                  unset($this->rows[$sessionId], $this->revs[$sessionId]);
+
+                  return true;
+               }
+               public function purge (int $maxLifetime): bool
+               {
+                  return true;
+               }
+            };
+            try {
+               SessionHandler::$instance = $Store;
+               Session::$secure = false;
+
+               // (9a) Seed an existing session before streaming
+               [, $reqSeed, $resSeed] = $makeH1("GET /d33-login HTTP/1.1\r\nHost: localhost\r\n\r\n", 55620);
+               $reqSeed->Session->set('user', 'alice');
+               $sid = $reqSeed->Session->id;
+               $reqSeed->Session->save();
+               $reqSeed = null;
+               $resSeed = null;
+               $writesAfterSeed = $Store->writes;
+
+               // (9b) Post-open Session::set() on an already-loaded session persists synchronously in Response::loop() finally
+               [, $reqPostSet, $resPostSet, , $pPostSet] = $makeH1(
+                  "GET /d33-post-set HTTP/1.1\r\nHost: localhost\r\nCookie: PHPSID={$sid}\r\n\r\n",
+                  55621
+               );
+               $resPostSet->defer(static function (Response $R, Request $Q): void {
+                  $R->Stream->open('text/plain');
+                  $Q->Session->set('post', 'persisted');
+                  $R->Stream->write('ok');
+                  $R->Stream->close();
+               });
+               $Drain($pPostSet);
+               $writesAfterPostSet = $Store->writes;
+               $savedAfterPostSet = $Store->rows[$sid] ?? '';
+               $postSetPersisted = $writesAfterPostSet === $writesAfterSeed + 1
+                  && str_contains($savedAfterPostSet, 'persisted');
+
+               // (9c) Post-open Session::regenerate() throws LogicException without destroying $sid or persisting on GC
+               $regenThrew = false;
+               [, $reqPostRegen, $resPostRegen, , $pPostRegen] = $makeH1(
+                  "GET /d33-post-regen HTTP/1.1\r\nHost: localhost\r\nCookie: PHPSID={$sid}\r\n\r\n",
+                  55622
+               );
+               $resPostRegen->defer(static function (Response $R, Request $Q) use (&$regenThrew): void {
+                  $R->Stream->open('text/plain');
+                  try {
+                     $Q->Session->regenerate();
+                  }
+                  catch (LogicException) {
+                     $regenThrew = true;
+                  }
+                  $R->Stream->write('done');
+                  $R->Stream->close();
+               });
+               $wireRegen = $Drain($pPostRegen);
+               $reqPostRegen = null;
+               $resPostRegen = null;
+               gc_collect_cycles();
+               $regenSafe = $regenThrew === true
+                  && $Store->destroys === 0
+                  && $Store->writes === $writesAfterPostSet
+                  && isset($Store->rows[$sid])
+                  && stripos($wireRegen, 'Set-Cookie:') === false;
+
+               // (9d) Post-open Session::set/put/delete/forget/flush on a brand-new un-emitted session throw LogicException before mutating and never persist on GC (M4c/M4d/M4f)
+               $freshPostThrew = [];
+               foreach (['set', 'put', 'delete', 'forget', 'flush'] as $op) {
+                  $threwOp = false;
+                  [, $reqNewPost, $resNewPost, , $pNewPost] = $makeH1(
+                     "GET /d33-new-post-{$op} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                     55623
+                  );
+                  $resNewPost->defer(static function (Response $R, Request $Q) use ($op, &$threwOp): void {
+                     $R->Stream->open('text/plain');
+                     try {
+                        match ($op) {
+                           'set' => $Q->Session->set('ghost', 'nope'),
+                           'put' => $Q->Session->put(['ghost' => 'nope']),
+                           'delete' => $Q->Session->delete('ghost'),
+                           'forget' => $Q->Session->forget(['ghost']),
+                           'flush' => $Q->Session->flush(),
+                        };
+                     }
+                     catch (LogicException) {
+                        $threwOp = true;
+                     }
+                     $R->Stream->write('done');
+                     $R->Stream->close();
+                  });
+                  $Drain($pNewPost);
+                  $reqNewPost = null;
+                  $resNewPost = null;
+                  $freshPostThrew[$op] = $threwOp;
+               }
+               gc_collect_cycles();
+               $newPostSafe = $freshPostThrew === [
+                  'set' => true,
+                  'put' => true,
+                  'delete' => true,
+                  'forget' => true,
+                  'flush' => true,
+               ]
+                  && $Store->writes === $writesAfterPostSet
+                  && count($Store->rows) === 1;
+
+               // (9d2) Post-SSE::open() Session::regenerate() and brand-new Session::set() also throw LogicException (SC-6)
+               $sseRegenThrew = false;
+               $sseNewThrew = false;
+               [, $reqSseRegen, $resSseRegen, $sSseRegen, $pSseRegen] = $makeH1(
+                  "GET /d33-sse-regen HTTP/1.1\r\nHost: localhost\r\nCookie: PHPSID={$sid}\r\n\r\n",
+                  55626
+               );
+               $SseEx1 = Exchange::open($reqSseRegen);
+               Exchange::track($resSseRegen, $SseEx1);
+               $SseUnit1 = $resSseRegen->SSE->open();
+               try {
+                  $reqSseRegen->Session->regenerate();
+               }
+               catch (LogicException) {
+                  $sseRegenThrew = true;
+               }
+               $SseUnit1->close();
+               $Drain($pSseRegen);
+               Exchange::release($reqSseRegen);
+               Exchange::untrack($resSseRegen);
+
+               [, $reqSseNew, $resSseNew, $sSseNew, $pSseNew] = $makeH1(
+                  "GET /d33-sse-new HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  55627
+               );
+               $SseEx2 = Exchange::open($reqSseNew);
+               Exchange::track($resSseNew, $SseEx2);
+               $SseUnit2 = $resSseNew->SSE->open();
+               try {
+                  $reqSseNew->Session->set('ghost', 'nope');
+               }
+               catch (LogicException) {
+                  $sseNewThrew = true;
+               }
+               $SseUnit2->close();
+               $Drain($pSseNew);
+               Exchange::release($reqSseNew);
+               Exchange::untrack($resSseNew);
+               $reqSseRegen = null;
+               $resSseRegen = null;
+               $reqSseNew = null;
+               $resSseNew = null;
+               gc_collect_cycles();
+               $sseSessionSafe = $sseRegenThrew === true
+                  && $sseNewThrew === true
+                  && $Store->destroys === 0
+                  && $Store->writes === $writesAfterPostSet
+                  && count($Store->rows) === 1;
+            }
+            finally {
+               SessionHandler::$instance = $OldSessionHandler;
+               Session::$secure = $oldSessionSecure;
+            }
+
+            // (9e) D33 NET-L2: Inbound H2 trailers carrying ALL 6 RFC 9110 §6.5.1 auth/cookie fields are rejected with RST_STREAM PROTOCOL_ERROR (M6a/M6b)
+            [$cTrIn, $h2TrIn, , $pTrIn] = $makeH2(55624);
+            $inTrailerRejected = true;
+            foreach ([
+               1 => ['authorization', 'Bearer tok'],
+               3 => ['cookie', 'a=1'],
+               5 => ['proxy-authenticate', 'Basic'],
+               7 => ['proxy-authorization', 'Basic x'],
+               9 => ['set-cookie', 'a=1'],
+               11 => ['www-authenticate', 'Basic'],
+            ] as $tsid => $pair) {
+               $reqHead = Frame::pack(
+                  HTTP2::FRAME_HEADERS,
+                  HTTP2::FLAG_END_HEADERS,
+                  $tsid,
+                  HPACK::encode([
+                     [':method', 'POST'],
+                     [':scheme', 'http'],
+                     [':path', '/d33-tr'],
+                     [':authority', 'localhost'],
+                  ])
+               );
+               $reqData = Frame::pack(HTTP2::FRAME_DATA, 0, $tsid, 'hi');
+               $reqTr = Frame::pack(
+                  HTTP2::FRAME_HEADERS,
+                  HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM,
+                  $tsid,
+                  HPACK::encode([$pair])
+               );
+               $blob = $reqHead . $reqData . $reqTr;
+               $h2TrIn->decode($cTrIn, $blob, strlen($blob));
+               $wireTr = $Drain($pTrIn);
+               $expectedRst = Frame::pack(HTTP2::FRAME_RST_STREAM, 0, $tsid, pack('N', Errors::Protocol->value));
+               if (str_contains($wireTr, $expectedRst) === false) {
+                  $inTrailerRejected = false;
+               }
+            }
+
+            // (9f) D33 NET-L2: Outbound Response\Writer refuses ALL 6 RFC 9110 §6.5.1 auth/cookie trailers with InvalidArgumentException (M6c/M6d)
+            $outTrailerRejected = [];
+            foreach ([
+               'authorization' => 'Bearer x',
+               'cookie' => 'a=1',
+               'proxy-authenticate' => 'Basic',
+               'proxy-authorization' => 'Basic x',
+               'set-cookie' => 'a=1',
+               'www-authenticate' => 'Basic',
+            ] as $tName => $tVal) {
+               $rejected = false;
+               [, , $resTrOut, , $pTrOut] = $makeH1("GET /d33-out-tr HTTP/1.1\r\nHost: localhost\r\n\r\n", 55625);
+               $resTrOut->defer(static function (Response $R) use ($tName, $tVal, &$rejected): void {
+                  $R->Stream->open('text/plain');
+                  try {
+                     $R->Stream->close([$tName => $tVal]);
+                  }
+                  catch (InvalidArgumentException) {
+                     $rejected = true;
+                     $R->Stream->close();
+                  }
+               });
+               $Drain($pTrOut);
+               $outTrailerRejected[$tName] = $rejected;
+            }
+
+            yield assert(
+               assertion: $postSetPersisted === true
+                  && $regenSafe === true
+                  && $newPostSafe === true
+                  && $sseSessionSafe === true
+                  && $inTrailerRejected === true
+                  && $outTrailerRejected === [
+                     'authorization' => true,
+                     'cookie' => true,
+                     'proxy-authenticate' => true,
+                     'proxy-authorization' => true,
+                     'set-cookie' => true,
+                     'www-authenticate' => true,
+                  ]
+                  && Response::$streams === 0,
+               description: "({$loopName}) D33 NET-M2, SC-6 & NET-L2: post-open Stream/SSE Session guards (set/put/delete/forget/flush/regenerate) and all 6 RFC 9110 §6.5.1 inbound/outbound H2 forbidden trailers"
             );
             }
             finally {

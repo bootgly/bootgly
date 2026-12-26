@@ -359,6 +359,61 @@ return new Test(
             . json_encode(['found' => $r3Found, 'label' => $r3LabelMessage])
       );
 
+      // @ D33 STOR-M1, STOR-M2, SC-3, SC-4, SC-5: cross-file traits (named + anonymous subclasses), parenthesized & escaped class expressions
+      $D33 = new Relaxations;
+      $D33->index([
+         __DIR__ . '/fixtures/declarations.php',
+         __DIR__ . '/fixtures/d33_traits.php',
+         __DIR__ . '/fixtures/d33_edges.php',
+         __DIR__ . '/fixtures/d33_escaped.php',
+      ]);
+      $d33TraitsFound = [];
+      foreach ($D33->analyze(__DIR__ . '/fixtures/d33_traits.php')->issues as $Issue) {
+         $d33TraitsFound[] = [$Issue->line, $Issue->type, $Issue->symbol];
+      }
+      $d33Found = [];
+      foreach ($D33->analyze(__DIR__ . '/fixtures/d33_edges.php')->issues as $Issue) {
+         $d33Found[] = [$Issue->line, $Issue->type, $Issue->symbol];
+      }
+      $d33EscapedFound = [];
+      foreach ($D33->analyze(__DIR__ . '/fixtures/d33_escaped.php')->issues as $Issue) {
+         $d33EscapedFound[] = [$Issue->line, $Issue->type, $Issue->symbol];
+      }
+      yield assert(
+         assertion: $d33TraitsFound === [
+            [11, 'relaxed_default', 'anonymous'],
+            [11, 'relaxed_default', 'origins'],
+            [19, 'relaxed_default', 'anonymous'],
+            [24, 'relaxed_default', 'origins'],
+            [32, 'relaxed_default', 'anonymous'],
+            [37, 'relaxed_default', 'insecure'],
+            [38, 'relaxed_default', 'insecure'],
+            [43, 'relaxed_default', 'origins'],
+         ]
+            && $d33Found === [
+               [33, 'relaxed_default', 'anonymous'],
+               [33, 'relaxed_default', 'origins'],
+               [34, 'relaxed_default', 'anonymous'],
+               [35, 'relaxed_default', 'anonymous'],
+               [36, 'relaxed_default', 'anonymous'],
+               [37, 'relaxed_default', 'origins'],
+               [38, 'relaxed_default', 'insecure'],
+               [39, 'relaxed_default', 'insecure'],
+               [40, 'relaxed_default', 'insecure'],
+               [43, 'relaxed_default', 'insecure'],
+               [44, 'relaxed_default', 'insecure'],
+               [45, 'relaxed_default', 'insecure'],
+               [51, 'relaxed_default', 'anonymous'],
+            ]
+            && $d33EscapedFound === [
+               [7, 'relaxed_default', 'anonymous'],
+               [8, 'relaxed_default', 'insecure'],
+               [9, 'relaxed_default', 'anonymous'],
+            ],
+         description: 'D33 edges must catch cross-file named & anonymous trait relaxations (STOR-M1/SC-4), parenthesized/control-header calls (STOR-M2/SC-3), and escaped class strings (SC-5), got: '
+            . json_encode(['traits' => $d33TraitsFound, 'edges' => $d33Found, 'escaped' => $d33EscapedFound])
+      );
+
       // @ M_R2_12d: direct single-file Index::scan() entry point captures cross-file subclass
       $DirectIndex = new Index;
       $DirectIndex->scan(__DIR__ . '/fixtures/declarations.php');

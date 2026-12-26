@@ -84,15 +84,21 @@ final class Writer implements Disconnecting, Resuming
     * @var array<string, true>
     */
    private const array FORBIDDEN_TRAILERS = [
+      'authorization' => true,
       'connection' => true,
       'content-length' => true,
+      'cookie' => true,
       'host' => true,
       'keep-alive' => true,
+      'proxy-authenticate' => true,
+      'proxy-authorization' => true,
       'proxy-connection' => true,
+      'set-cookie' => true,
       'te' => true,
       'trailer' => true,
       'transfer-encoding' => true,
       'upgrade' => true,
+      'www-authenticate' => true,
    ];
 
    // * Config

@@ -231,6 +231,8 @@ class TCP_Client_CLI implements Clients
    // # Reactor ownership
    /** True while this client owns (and may destroy) its reactor; false after react(). */
    public protected(set) bool $owned = true;
+   /** True while targeting a server-supplied redirect origin (`$Resolution` always vets IP literals). */
+   protected bool $redirected = false;
    // # State
    protected int $started = 0;
    // # Status
@@ -688,9 +690,10 @@ class TCP_Client_CLI implements Clients
          || Resolver::normalize($host) !== null
       );
 
-      // ? No resolver, empty host, or an IP literal while `$resolveLiterals` is off:
-      //   the configured host as given
-      if ($Resolution === null || $host === '' || ($literal && $this->resolveLiterals === false)) {
+      // ? No resolver, empty host, or a caller-configured IP literal while
+      //   `$resolveLiterals` is off (server-supplied redirect origins always
+      //   pass through `$Resolution` to block 302 → private-IP SSRF):
+      if ($Resolution === null || $host === '' || ($literal && $this->resolveLiterals === false && $this->redirected === false)) {
          $options = [
             'socket' => [
                // Setting this option to true will set SOL_TCP, NO_DELAY=1 appropriately,

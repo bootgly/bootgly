@@ -487,6 +487,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $hopped = $this->Home !== null;
          if ($hopped) {
             $this->Home = null;
+            $this->redirected = false;
             $this->origin++;
          }
 
@@ -601,6 +602,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             return [];
          }
          $this->Home = null;
+         $this->redirected = false;
 
          return $this->aim($Home);
       });
@@ -4733,6 +4735,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                // ? The client never left, or the chain came back
                $home = $this->host === $Home->host && $this->port === $Home->port && $this->secure === $Home->secure;
                $this->Home = $home ? null : $Home;
+               $this->redirected = $home === false;
 
                return $Retired;
             });

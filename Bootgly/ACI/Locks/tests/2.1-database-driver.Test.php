@@ -295,5 +295,48 @@ return new Test(
             && $myARel === true,
          description: 'MySQL lock driver hashes project-scoped keys <=64 chars, uses GET_LOCK/IS_USED_LOCK/RELEASE_LOCK, recovers on reconnect and isolates distinct prefixes'
       );
+
+      // # 4. Length-framed key derivation prevents (prefix, name) boundary collisions (D33 STOR-L2)
+      $pgCollisionKeys = [];
+      $pgCollisionRunner = static function (string $SQL, array $parameters = []) use (&$pgCollisionKeys): array {
+         if (str_contains($SQL, 'pg_try_advisory_lock')) {
+            $pgCollisionKeys[] = $parameters[0];
+
+            return ['rows' => [['locked' => true]], 'affected' => 0];
+         }
+
+         return ['rows' => [['unlocked' => true]], 'affected' => 0];
+      };
+      $PgCol1 = (new Locks(['driver' => 'database', 'dialect' => 'pgsql', 'prefix' => 'app:', 'runner' => $pgCollisionRunner]))->fetch('billing:run');
+      $PgCol2 = (new Locks(['driver' => 'database', 'dialect' => 'pgsql', 'prefix' => 'app:billing:', 'runner' => $pgCollisionRunner]))->fetch('run');
+      $PgCol1->acquire();
+      $PgCol2->acquire();
+      $PgCol1->release();
+      $PgCol2->release();
+
+      $myCollisionKeys = [];
+      $myCollisionRunner = static function (string $SQL, array $parameters = []) use (&$myCollisionKeys): array {
+         if (str_contains($SQL, 'GET_LOCK')) {
+            $myCollisionKeys[] = $parameters[0];
+
+            return ['rows' => [['locked' => 1]], 'affected' => 0];
+         }
+
+         return ['rows' => [['unlocked' => 1]], 'affected' => 0];
+      };
+      $MyCol1 = (new Locks(['driver' => 'database', 'dialect' => 'mysql', 'prefix' => 'app:', 'runner' => $myCollisionRunner]))->fetch('billing:run');
+      $MyCol2 = (new Locks(['driver' => 'database', 'dialect' => 'mysql', 'prefix' => 'app:billing:', 'runner' => $myCollisionRunner]))->fetch('run');
+      $MyCol1->acquire();
+      $MyCol2->acquire();
+      $MyCol1->release();
+      $MyCol2->release();
+
+      yield assert(
+         assertion: count($pgCollisionKeys) === 2
+            && $pgCollisionKeys[0] !== $pgCollisionKeys[1]
+            && count($myCollisionKeys) === 2
+            && $myCollisionKeys[0] !== $myCollisionKeys[1],
+         description: 'Database lock key derivation length-frames prefix and name so ("app:", "billing:run") and ("app:billing:", "run") never collide'
+      );
    }
 );

@@ -12,6 +12,9 @@ namespace Bootgly\ADI\Databases\SQL\Schema\Dialects;
 
 
 use function implode;
+use function is_string;
+use function str_contains;
+use function str_replace;
 use BackedEnum;
 use InvalidArgumentException;
 use Stringable;
@@ -579,5 +582,28 @@ class MySQL extends Dialect
          Types::Timestamptz => 'TIMESTAMP',
          Types::Uuid => 'CHAR(36)',
       };
+   }
+
+   /**
+    * Escape a literal column default for MySQL DDL (doubles backslashes before
+    * single quotes and rejects NUL bytes so default `sql_mode` cannot break out
+    * of single-quoted literals).
+    */
+   protected function escape (mixed $value): string
+   {
+      if ($value instanceof Expression) {
+         return (string) $value;
+      }
+
+      if (is_string($value) || $value instanceof Stringable) {
+         $text = (string) $value;
+         if (str_contains($text, "\0")) {
+            throw new InvalidArgumentException('MySQL schema default value cannot contain NUL bytes.');
+         }
+
+         return "'" . str_replace(['\\', "'"], ['\\\\', "''"], $text) . "'";
+      }
+
+      return parent::escape($value);
    }
 }

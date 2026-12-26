@@ -2759,6 +2759,12 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
             || $name === 'te'
             || $name === 'host'
             || $name === 'trailer'
+            || $name === 'authorization'
+            || $name === 'cookie'
+            || $name === 'proxy-authenticate'
+            || $name === 'proxy-authorization'
+            || $name === 'set-cookie'
+            || $name === 'www-authenticate'
             || (
                $value !== ''
                && (

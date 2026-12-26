@@ -276,6 +276,104 @@ return new Test(
          ->to->be([0, 'Redirect Failed', 0, ['[::ffff:127.0.0.1]', $R2['victimPort']], [200, 'OK']])
          ->assert();
 
+      // @ 2b. Cross-origin redirects to IPv4 and mapped IPv6 literals are ALWAYS vetted by $Resolution even when $resolveLiterals === false (D33 NET-H1)
+      $R1Default = $RunRedirect('http://127.0.0.1:{victimPort}/secret', $SSRFPolicy, resolveLiterals: false);
+      $R2Default = $RunRedirect('http://[::ffff:127.0.0.1]:{victimPort}/secret', $SSRFPolicy, resolveLiterals: false);
+      yield new Assertion(
+         description: 'cross-origin redirect to IPv4 and mapped IPv6 literals is vetted by $Resolution even with default $resolveLiterals = false',
+         fallback: 'IP literal redirect bypassed $Resolution when $resolveLiterals = false: ' . json_encode([$R1Default, $R2Default])
+      )
+         ->expect([
+            $R1Default['code'],
+            $R1Default['status'],
+            $R1Default['victimHits'],
+            $R1Default['seen'][1] ?? null,
+            $R1Default['after'],
+            $R2Default['code'],
+            $R2Default['status'],
+            $R2Default['victimHits'],
+            $R2Default['seen'][1] ?? null,
+            $R2Default['after'],
+         ])
+         ->to->be([
+            0, 'Redirect Failed', 0, ['127.0.0.1', $R1Default['victimPort']], [200, 'OK'],
+            0, 'Redirect Failed', 0, ['[::ffff:127.0.0.1]', $R2Default['victimPort']], [200, 'OK'],
+         ])
+         ->assert();
+
+      // @ 2c. Caller-configured IP literal home resets $redirected across restore() and configure()/adopt() when $resolveLiterals = false (M2c/M2d)
+      $IpHome = stream_socket_server('tcp://127.0.0.1:0', $ec, $em);
+      assert($IpHome !== false);
+      $ipHomePort = (int) explode(':', (string) stream_socket_get_name($IpHome, false))[1];
+      $pidIpHome = pcntl_fork();
+      assert($pidIpHome >= 0);
+      if ($pidIpHome === 0) {
+         for ($i = 0; $i < 4; $i++) {
+            $Peer = @stream_socket_accept($IpHome, 5);
+            if (is_resource($Peer) === false) {
+               break;
+            }
+            $req = (string) @fread($Peer, 4096);
+            if (str_contains($req, 'GET /redir')) {
+               fwrite($Peer, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.2:1/blocked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+            else {
+               fwrite($Peer, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+            }
+            fclose($Peer);
+         }
+         fclose($IpHome);
+         exit(0);
+      }
+      fclose($IpHome);
+      try {
+         $ipSeen = [];
+         $reconfigureOnHop = false;
+         $IpClient = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
+         $IpClient->timeout = 2;
+         $IpClient->connectTimeout = 1;
+         $IpClient->maxRedirects = 2;
+         $IpClient->resolveLiterals = false;
+         $IpClient->Resolution = static function (string $host) use (&$ipSeen, &$reconfigureOnHop, $IpClient, $ipHomePort): array {
+            $ipSeen[] = $host;
+            if ($reconfigureOnHop) {
+               // Mid-hop configure() exercises adopt() while $this->Home !== null (kills M2d)
+               $reconfigureOnHop = false;
+               $IpClient->configure(new Configs(host: '127.0.0.1', port: $ipHomePort));
+            }
+
+            return [];
+         };
+         $IpClient->configure(new Configs(host: '127.0.0.1', port: $ipHomePort));
+         $IpBlocked = $IpClient->request('GET', '/redir');
+         // After blocked cross-origin redirect, restore() clears $redirected so direct IP home works again
+         $IpAfterRestore = $IpClient->request('GET', '/ok');
+         // Mid-hop configure() inside $Resolution calls adopt() while $Home is active -> clears $redirected (M2d)
+         $reconfigureOnHop = true;
+         $IpMidHop = $IpClient->request('GET', '/redir');
+         $IpAfterAdopt = $IpClient->request('GET', '/ok');
+
+         yield new Assertion(
+            description: 'caller-configured IP literal home resets $redirected after restore() and mid-hop configure()/adopt() when $resolveLiterals = false',
+            fallback: 'stale $redirected broke subsequent caller-configured IP literal request!'
+         )
+            ->expect([
+               $IpBlocked->code,
+               $IpBlocked->status,
+               $ipSeen,
+               $IpAfterRestore->code,
+               $IpAfterRestore->Body->raw,
+               $IpMidHop->code,
+               $IpAfterAdopt->code,
+               $IpAfterAdopt->Body->raw,
+            ])
+            ->to->be([0, 'Redirect Failed', ['127.0.0.2', '127.0.0.2'], 200, 'OK', 0, 200, 'OK'])
+            ->assert();
+      }
+      finally {
+         pcntl_waitpid($pidIpHome, $sIpHome);
+      }
+
       // @ 3. Redirect to same hostname on a disallowed port is vetted with the target port and blocked
       $R3 = $RunRedirect('http://origin.example.test:{victimPort}/secret', $PortPolicy);
       $r3Report = (string) json_encode($R3);

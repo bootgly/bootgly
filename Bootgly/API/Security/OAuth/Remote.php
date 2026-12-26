@@ -239,14 +239,55 @@ class Remote
             throw $Abandonment;
          }
          catch (Failure $Failure) {
-            $this->refused = $Failure->refusal;
+            if ($Failure->refusal) {
+               $this->refused = true;
+
+               throw $Failure;
+            }
+
+            $refusal = false;
+            $Cursor = $Failure->getPrevious();
+            for ($depth = 0; $Cursor !== null && $depth < 16; $depth++, $Cursor = $Cursor->getPrevious()) {
+               if ($Cursor instanceof Failure && $Cursor->refusal) {
+                  $refusal = true;
+                  break;
+               }
+            }
+            if ($refusal) {
+               $this->refused = true;
+
+               throw new Failure(
+                  $Failure->kind,
+                  $Failure->getMessage(),
+                  $Failure->status,
+                  $Failure->error,
+                  $Failure->description,
+                  Previous: $Failure,
+                  refusal: true
+               );
+            }
+
+            $this->refused = false;
 
             throw $Failure;
          }
          catch (Throwable $Throwable) {
+            $refusal = false;
+            $Cursor = $Throwable->getPrevious();
+            for ($depth = 0; $Cursor !== null && $depth < 16; $depth++, $Cursor = $Cursor->getPrevious()) {
+               if ($Cursor instanceof Failure && $Cursor->refusal) {
+                  $refusal = true;
+                  break;
+               }
+            }
+            if ($refusal) {
+               $this->refused = true;
+            }
+
             throw new Failure(
                Kinds::Network,
                "OAuth fetcher failed: {$Throwable->getMessage()}",
+               refusal: $refusal,
                Previous: $Throwable
             );
          }

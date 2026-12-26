@@ -374,5 +374,51 @@ return new Test(
          assertion: $sizeRefusal && $sizeCalls === 1,
          description: 'Oversized custom-fetcher response carries refusal: true and aborts discovery at candidate 1'
       );
+
+      // @ 12. Wrapped Failure(refusal: true) inside Throwable::$previous preserves refusal and halts probe() on candidate 1 (D33 NET-L1)
+      $wrappedCalls = 0;
+      $WrappedRemote = new Remote(Fetcher: static function () use (&$wrappedCalls): Response {
+         $wrappedCalls++;
+         $Inner = new Failure(Kinds::Network, 'SSRF policy blocked.', refusal: true);
+
+         throw new RuntimeException('transport adapter error', 0, new RuntimeException('layer 1', 0, $Inner));
+      });
+      $wrappedRefusal = false;
+      try {
+         (new OAuth(Remote: $WrappedRemote))->probe(
+            'https://rs.example.com/api/mcp',
+            'Bearer resource_metadata="https://rs.example.com/custom-meta"'
+         );
+      }
+      catch (Failure $Failure) {
+         $wrappedRefusal = $Failure->refusal === true && $WrappedRemote->refused === true;
+      }
+      yield assert(
+         assertion: $wrappedRefusal && $wrappedCalls === 1,
+         description: 'Wrapped Failure(refusal: true) in getPrevious() chain preserves refusal: true and aborts probe() at candidate 1'
+      );
+
+      // @ 13. Outer Failure(refusal: false) wrapping an inner Failure(refusal: true) also preserves refusal: true (SC-9)
+      $outerFailureCalls = 0;
+      $OuterFailureRemote = new Remote(Fetcher: static function () use (&$outerFailureCalls): Response {
+         $outerFailureCalls++;
+         $Inner = new Failure(Kinds::Network, 'SSRF policy blocked.', refusal: true);
+
+         throw new Failure(Kinds::Network, 'outer transport wrapper', refusal: false, Previous: $Inner);
+      });
+      $outerFailureRefusal = false;
+      try {
+         (new OAuth(Remote: $OuterFailureRemote))->probe(
+            'https://rs.example.com/api/mcp',
+            'Bearer resource_metadata="https://rs.example.com/custom-meta"'
+         );
+      }
+      catch (Failure $Failure) {
+         $outerFailureRefusal = $Failure->refusal === true && $OuterFailureRemote->refused === true;
+      }
+      yield assert(
+         assertion: $outerFailureRefusal && $outerFailureCalls === 1,
+         description: 'Outer Failure(refusal: false) wrapping inner Failure(refusal: true) preserves refusal: true and halts probe() at candidate 1'
+      );
    }
 );

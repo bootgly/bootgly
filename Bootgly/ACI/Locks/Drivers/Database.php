@@ -15,6 +15,8 @@ use const PHP_INT_SIZE;
 use function hash;
 use function hexdec;
 use function is_string;
+use function sprintf;
+use function strlen;
 use function strtolower;
 use function substr;
 use Closure;
@@ -230,8 +232,11 @@ class Database extends Driver
     */
    private function derive (string $name): int|string
    {
-      $scoped = "{$this->Config->prefix}{$name}";
-      $digest = hash('sha256', "bootgly:lock:{$scoped}");
+      $prefix = $this->Config->prefix;
+      $digest = hash(
+         'sha256',
+         sprintf('bootgly:lock:%d:%s:%d:%s', strlen($prefix), $prefix, strlen($name), $name)
+      );
 
       if ($this->dialect === 'pgsql') {
          if (PHP_INT_SIZE < 8) {

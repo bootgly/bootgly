@@ -31,10 +31,12 @@ use function dechex;
 use function explode;
 use function fclose;
 use function feof;
+use function fflush;
 use function file_put_contents;
 use function fread;
 use function fwrite;
 use function in_array;
+use function is_executable;
 use function microtime;
 use function openssl_csr_new;
 use function openssl_csr_sign;
@@ -47,6 +49,9 @@ use function pcntl_waitpid;
 use function posix_getpid;
 use function posix_kill;
 use function posix_setpgid;
+use function proc_close;
+use function proc_open;
+use function proc_terminate;
 use function socket_accept;
 use function socket_bind;
 use function socket_close;
@@ -59,6 +64,7 @@ use function socket_set_option;
 use function socket_write;
 use function str_contains;
 use function str_repeat;
+use function str_starts_with;
 use function stream_context_create;
 use function stream_select;
 use function stream_set_blocking;
@@ -227,10 +233,13 @@ return new Test(
                   if ($sk !== false) {
                      @socket_set_option($sk, SOL_TCP, 1, 1); // TCP_NODELAY
                   }
-                  @stream_socket_enable_crypto($C, true, STREAM_CRYPTO_METHOD_TLSv1_2_SERVER | STREAM_CRYPTO_METHOD_TLSv1_3_SERVER);
+                  $tlsMethod = str_starts_with($mode, 'tls12_')
+                     ? STREAM_CRYPTO_METHOD_TLSv1_2_SERVER
+                     : (STREAM_CRYPTO_METHOD_TLSv1_2_SERVER | STREAM_CRYPTO_METHOD_TLSv1_3_SERVER);
+                  @stream_socket_enable_crypto($C, true, $tlsMethod);
                   @fread($C, 4096);
                   $out = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npartial";
-                  if ($mode === 'clean_cork') {
+                  if ($mode === 'clean_cork' || $mode === 'tls12_clean_cork') {
                      if ($sk !== false) {
                         @socket_set_option($sk, SOL_TCP, 3, 1); // TCP_CORK
                      }
@@ -241,7 +250,7 @@ return new Test(
                      }
                      @fclose($C);
                   }
-                  else if ($mode === 'bare_fin') {
+                  else if ($mode === 'bare_fin' || $mode === 'tls12_bare_fin') {
                      @fwrite($C, $out);
                      usleep(20_000);
                      @stream_socket_shutdown($C, STREAM_SHUT_WR);
@@ -336,6 +345,8 @@ return new Test(
          foreach ($Loops as $Loop) {
             $loopName = $Loop === Poll::class ? 'Poll' : 'Select';
             $clean = $runTLS('clean_cork', $Loop);
+            $tls12Clean = $runTLS('tls12_clean_cork', $Loop);
+            $tls12Bare = $runTLS('tls12_bare_fin', $Loop);
             $splitCn = $runTLS('split_cn_tail3', $Loop);
             $splitHdr = $runTLS('split_cn_hdr2', $Loop);
             $bare = $runTLS('bare_fin', $Loop);
@@ -348,6 +359,9 @@ return new Test(
             yield assert(
                assertion: $clean['code'] === 200
                   && $clean['body'] === 'partial'
+                  && $tls12Clean['code'] === 200
+                  && $tls12Clean['body'] === 'partial'
+                  && $tls12Bare['code'] === 0 && $tls12Bare['status'] !== 'Timeout'
                   && $splitCn['code'] === 200
                   && $splitCn['body'] === 'partial'
                   && $splitHdr['code'] === 200
@@ -358,8 +372,153 @@ return new Test(
                   && $fake5Trash['code'] === 0 && $fake5Trash['status'] !== 'Timeout'
                   && $corrupt['code'] === 0 && $corrupt['status'] !== 'Timeout'
                   && $srcWriteFin['code'] === 0 && $srcWriteFin['status'] !== 'Timeout',
-               description: "HCLI-49 ({$loopName}): clean/split-tail/split-hdr2 close_notify return 200 while bare FIN, fake5, corrupt and \$Source write bare-FIN ({$srcWriteFin['code']}:{$srcWriteFin['status']}) fail"
+               description: "HCLI-49 ({$loopName}): clean/TLS1.2/split-tail/split-hdr2 close_notify return 200 while bare FIN, TLS1.2 bare FIN, fake5, corrupt and \$Source write bare-FIN ({$srcWriteFin['code']}:{$srcWriteFin['status']}) fail"
             );
+
+            // D33 NET-M1 / M3a: real TLS 1.2 non-alert HelloRequest (0x16) coalesced with bare TCP FIN must be refused
+            if (is_executable('/usr/bin/openssl')) {
+               $SrvProbe = stream_socket_server('tcp://127.0.0.1:0', $pe1, $pm1);
+               [, $sPort] = explode(':', (string) stream_socket_get_name($SrvProbe, false));
+               fclose($SrvProbe);
+               $MitmSrv = stream_socket_server('tcp://127.0.0.1:0', $pe2, $pm2);
+               [, $mPort] = explode(':', (string) stream_socket_get_name($MitmSrv, false));
+
+               $Proc = proc_open(
+                  ['/usr/bin/openssl', 's_server', '-accept', "127.0.0.1:{$sPort}", '-cert', $pemPath, '-key', $pemPath, '-tls1_2'],
+                  [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                  $Pipes
+               );
+               stream_set_blocking($Pipes[1], false);
+               stream_set_blocking($Pipes[2], false);
+               usleep(250_000);
+
+               $pidDrv = pcntl_fork();
+               if ($pidDrv === 0) {
+                  fclose($MitmSrv);
+                  $obuf = '';
+                  $dl = microtime(true) + 5.0;
+                  while (microtime(true) < $dl) {
+                     $r = [$Pipes[1]];
+                     $w = $e = null;
+                     if (@stream_select($r, $w, $e, 0, 50_000) > 0) {
+                        $c = @fread($Pipes[1], 4096);
+                        if ($c !== '' && $c !== false) {
+                           $obuf .= $c;
+                           if (str_contains($obuf, 'Host:')) {
+                              usleep(40_000);
+                              @fwrite($Pipes[0], "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nPARTIAL_TLS12_" . str_repeat('X', 400) . "\n");
+                              @fflush($Pipes[0]);
+                              usleep(180_000);
+                              @fwrite($Pipes[0], "r\n");
+                              @fflush($Pipes[0]);
+                              usleep(220_000);
+                              @fwrite($Pipes[0], "SECOND_HALF_DROPPED_" . str_repeat('Y', 400) . "\n");
+                              @fflush($Pipes[0]);
+                              usleep(300_000);
+                              break;
+                           }
+                        }
+                     }
+                  }
+                  exit(0);
+               }
+
+               $pidRelay = pcntl_fork();
+               if ($pidRelay === 0) {
+                  $cSock = @stream_socket_accept($MitmSrv, 5);
+                  $uSock = @stream_socket_client("tcp://127.0.0.1:{$sPort}", $ce1, $cm1, 3);
+                  if ($cSock !== false && $uSock !== false) {
+                     stream_set_blocking($cSock, false);
+                     stream_set_blocking($uSock, false);
+                     $s2c = '';
+                     $sawBody = false;
+                     $cut = false;
+                     $dl = microtime(true) + 5.0;
+                     while (microtime(true) < $dl && $cut === false) {
+                        $r = [$cSock, $uSock];
+                        $w = $e = null;
+                        if (@stream_select($r, $w, $e, 0, 50_000) > 0) {
+                           if (in_array($cSock, $r, true)) {
+                              $d = @fread($cSock, 65536);
+                              if ($d === '' || $d === false) {
+                                 break;
+                              }
+                              @fwrite($uSock, $d);
+                           }
+                           if (in_array($uSock, $r, true)) {
+                              $d = @fread($uSock, 65536);
+                              if ($d === '' || $d === false) {
+                                 break;
+                              }
+                              $s2c .= $d;
+                              while (strlen($s2c) >= 5) {
+                                 $rtype = ord($s2c[0]);
+                                 $rlen = (ord($s2c[3]) << 8) | ord($s2c[4]);
+                                 if (strlen($s2c) < 5 + $rlen) {
+                                    break;
+                                 }
+                                 $rec = substr($s2c, 0, 5 + $rlen);
+                                 $s2c = substr($s2c, 5 + $rlen);
+                                 if ($sawBody === false) {
+                                    @fwrite($cSock, $rec);
+                                    if ($rtype === 0x17 && $rlen >= 420 && $rlen <= 600) {
+                                       $sawBody = true;
+                                    }
+                                 }
+                                 else {
+                                    @fwrite($cSock, $rec);
+                                    @stream_socket_shutdown($cSock, STREAM_SHUT_WR);
+                                    $cut = true;
+                                    break;
+                                 }
+                              }
+                           }
+                        }
+                     }
+                     @fclose($cSock);
+                     @fclose($uSock);
+                  }
+                  @fclose($MitmSrv);
+                  exit(0);
+               }
+               fclose($MitmSrv);
+
+               $Tls12HrClient = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
+               if ($Loop === Poll::class) {
+                  $HrConnections = $Tls12HrClient->Connections;
+                  $HrPoll = new Poll($HrConnections);
+                  Closure::bind(static function (TCP_Client_CLI $Target, Poll $Event): void {
+                     $Target->Event = $Event;
+                  }, null, TCP_Client_CLI::class)($Tls12HrClient, $HrPoll);
+               }
+               $Tls12HrClient->timeout = 4;
+               $Tls12HrClient->configure(new Configs(
+                  host: '127.0.0.1',
+                  port: (int) $mPort,
+                  secure: ['verify_peer' => false, 'verify_peer_name' => false, 'allow_self_signed' => true],
+                  enableHTTP2: false,
+               ));
+               try {
+                  $Tls12HrResp = $Tls12HrClient->request('GET', '/tls12-nonalert');
+                  $Tls12HrClient->abort();
+               }
+               finally {
+                  pcntl_waitpid($pidRelay, $sRelay);
+                  pcntl_waitpid($pidDrv, $sDrv);
+                  if ($Proc !== false) {
+                     proc_terminate($Proc, SIGKILL);
+                     foreach ($Pipes as $P) {
+                        @fclose($P);
+                     }
+                     proc_close($Proc);
+                  }
+               }
+
+               yield assert(
+                  assertion: $Tls12HrResp->code === 0 && in_array($Tls12HrResp->status, ['Connection Lost', 'Truncated Response'], true),
+                  description: "HCLI-49 / D33 NET-M1 ({$loopName}): TLS 1.2 non-alert HelloRequest (0x16) coalesced with bare TCP FIN fails as unclean EOF (got {$Tls12HrResp->code}:{$Tls12HrResp->status})"
+               );
+            }
          }
 
          // Direct Packages::fail() unit-on-wire pin for R2-B1: on an encrypted TLS socket whose peer

@@ -220,14 +220,15 @@ class SQLite extends Driver
       }
 
       // ? The sqlite3 extension steps RETURNING statements twice (internal
-      //   step + reset before the fetch), duplicating the write — fail fast.
+      //   step + reset before the fetch), duplicating the write — fail fast
+      //   (and fail closed if PCRE hits a limit).
       $stripped = preg_replace(
-         '/\'(?:[^\']|\'\')*\'|"(?:[^"]|"")*"|\[[^\]]*\]|--[^\n]*|\/\*.*?\*\//s',
-         '',
+         '/\'[^\']*+(?:\'\'[^\']*+)*+\'|"[^"]*+(?:""[^"]*+)*+"|`[^`]*+(?:``[^`]*+)*+`|\[[^\]]*+\]|--[^\n]*+|\/\*[^*]*+(?:\*+(?!\/)[^*]*+)*+(?:\*\/|\z)/',
+         ' ',
          $Operation->SQL
       );
 
-      if ($stripped !== null && preg_match('/\bRETURNING\b/i', $stripped) === 1) {
+      if ($stripped === null || preg_match('/\bRETURNING\b/i', $stripped) === 1) {
          $Operation->fail('SQLite RETURNING is not supported: the sqlite3 extension executes the statement twice, duplicating the write. Read generated ids from Result->inserted.');
 
          return;

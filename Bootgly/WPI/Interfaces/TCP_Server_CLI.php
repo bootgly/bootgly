@@ -28,6 +28,7 @@ use const SIG_BLOCK;
 use const SIG_DFL;
 use const SIG_IGN;
 use const SIG_SETMASK;
+use const SIG_UNBLOCK;
 use const SIGALRM;
 use const SIGCHLD;
 use const SIGCONT;
@@ -1495,15 +1496,30 @@ class TCP_Server_CLI implements Servers
       $this->Process->Signals->install(self::SIGNALS);
       pcntl_signal(SIGPIPE, SIG_IGN, false);
 
+      // ? Never carry lifecycle signals (`self::SIGNALS`) inside the preserved
+      //   launcher mask: a server launched from a signal-masked parent (e.g.
+      //   inside a signal handler or supervisor) unblocks `self::SIGNALS` when
+      //   handlers are installed, so stripping them here keeps `$Stops` live
+      //   during `reload()` and prevents a reloaded master from re-blocking
+      //   SIGTERM/SIGUSR2/SIGCHLD/SIGURG on handoff.
+      self::$mask = array_values(array_diff(self::$mask, self::SIGNALS));
+
       // ? A reload kept SIGUSR2 and the stop signals blocked across execve:
       //   now that the fresh master owns its handlers, restore the launcher's
-      //   mask and dispatch anything held — a pending stop (PID 1 included)
-      //   ends the server before any worker is forked, and a second SIGUSR2
-      //   is queued for the first loop turn.
+      //   non-server mask and dispatch anything held — a pending stop (PID 1
+      //   included) ends the server before any worker is forked, and a second
+      //   SIGUSR2 is queued for the first loop turn.
       if ($handoff === true) {
          if (@pcntl_sigprocmask(SIG_SETMASK, self::$mask) === false) {
             @pcntl_sigprocmask(SIG_SETMASK, []);
          }
+         pcntl_signal_dispatch();
+         if ($this->halt() || $this->Process->stopping) {
+            return false;
+         }
+      }
+      else {
+         @pcntl_sigprocmask(SIG_UNBLOCK, self::SIGNALS);
          pcntl_signal_dispatch();
          if ($this->halt() || $this->Process->stopping) {
             return false;

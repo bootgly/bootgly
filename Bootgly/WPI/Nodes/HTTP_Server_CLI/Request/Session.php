@@ -29,6 +29,7 @@ use function substr;
 use function unserialize;
 use ErrorException;
 use InvalidArgumentException;
+use LogicException;
 use ReflectionClass;
 use ReflectionReference;
 use RuntimeException;
@@ -174,9 +175,9 @@ class Session
    public function set (string $name, mixed $value): void
    {
       // @
+      $this->emit();
       $this->data[$name] = $value;
       $this->needSave = true;
-      $this->emit();
    }
 
    /**
@@ -187,9 +188,9 @@ class Session
    public function delete (string $name): void
    {
       // @
+      $this->emit();
       unset($this->data[$name]);
       $this->needSave = true;
-      $this->emit();
    }
 
    /**
@@ -225,12 +226,12 @@ class Session
       }
 
       // @
+      $this->emit();
       foreach ($key as $k => $v) {
          $this->data[$k] = $v;
       }
 
       $this->needSave = true;
-      $this->emit();
    }
 
    /**
@@ -247,12 +248,12 @@ class Session
       }
 
       // @
+      $this->emit();
       foreach ($name as $key) {
          unset($this->data[$key]);
       }
 
       $this->needSave = true;
-      $this->emit();
    }
 
    /**
@@ -274,9 +275,9 @@ class Session
    public function flush (): void
    {
       // @
+      $this->emit();
       $this->needSave = true;
       $this->data = [];
-      $this->emit();
    }
 
    /**
@@ -290,6 +291,14 @@ class Session
     */
    public function regenerate (): void
    {
+      // ? Headers already flushed (e.g. after Response::open() or SSE::open()):
+      //   cannot deliver the rotated Set-Cookie — refuse BEFORE revoking the old session.
+      if (self::guard()) {
+         throw new LogicException(
+            'Cannot regenerate the session after the response headers have been committed.'
+         );
+      }
+
       // @ Destroy old session data
       $oldId = $this->id;
       $Handler = Handler::$instance;
@@ -366,6 +375,17 @@ class Session
       if ($this->cookieEmitted === true) {
          return;
       }
+      if (self::guard()) {
+         // ? A loaded session's ID is already held by the client cookie — allow
+         //   in-place mutations without appending a futile Set-Cookie header.
+         if ($this->loaded === true) {
+            return;
+         }
+
+         throw new LogicException(
+            'Cannot start a new session after the response headers have been committed.'
+         );
+      }
 
       $Cookie = new Cookie(static::resolve(), $this->id);
       // ? Lifetime 0 = browser-session cookie (omit Max-Age) — PHP setcookie semantics
@@ -378,6 +398,30 @@ class Session
 
       HTTP_Server_CLI::$Response->Header->Cookies->append($Cookie);
       $this->cookieEmitted = true;
+   }
+
+   /**
+    * Whether the active response or its underlying exchange has already
+    * committed HTTP headers onto the wire (`Response::open()`, `Stream::open()`,
+    * `SSE::stream()`, or `SSE::open()`).
+    */
+   private static function guard (): bool
+   {
+      if (isSet(HTTP_Server_CLI::$Response) === false) {
+         return false;
+      }
+
+      $Response = HTTP_Server_CLI::$Response;
+      if ($Response->committed) {
+         return true;
+      }
+
+      if (Exchange::fetch($Response)?->committed === true) {
+         return true;
+      }
+
+      return isSet(HTTP_Server_CLI::$Request)
+         && Exchange::fetch(HTTP_Server_CLI::$Request)?->committed === true;
    }
 
    /**

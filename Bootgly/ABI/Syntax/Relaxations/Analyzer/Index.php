@@ -128,6 +128,27 @@ class Index
     */
    private array $referencedTraits = [];
    /**
+    * Direct parent classes of anonymous classes using each trait:
+    * `strtolower($traitFqcn)` => `array<strtolower($parentFqcn),true>`.
+    *
+    * @var array<string,array<string,true>>
+    */
+   private array $anonymousParents = [];
+   /**
+    * Reverse map of traits transitively mixed into reachable marked classes/subclasses:
+    * `strtolower($traitFqcn)` => `array<strtolower($consumerFqcn),true>`.
+    *
+    * @var array<string,array<string,true>>
+    */
+   private array $consumers = [];
+   /**
+    * Reverse map of reachable parent classes of anonymous subclasses using each trait:
+    * `strtolower($traitFqcn)` => `array<strtolower($parentFqcn),true>`.
+    *
+    * @var array<string,array<string,true>>
+    */
+   private array $anonymousConsumers = [];
+   /**
     * Methods declared directly on each class/trait: `strtolower($owner)` => `array<string,true>`.
     *
     * @var array<string,array<string,true>>
@@ -397,6 +418,103 @@ class Index
    }
 
    /**
+    * Resolve the consuming classes (for `self`/`static`) or their parents (for
+    * `parent`) when analyzing a call inside `$trait`.
+    *
+    * @param string $trait Canonical trait FQCN without a leading backslash
+    * @param bool $parent True for `parent::` / `new parent`, false for `self`/`static`
+    * @param array<string,string> $localParents Same-file `strtolower($child) => strtolower($parent)` map
+    * @param array<string,array<int,string>> $localTraits Same-file trait `use` map
+    * @param string $method Invoked method name (for trait unmarked-override filtering on anonymous consumers)
+    * @param array<string,array<string,true>> $localMethods Same-file declared methods map
+    *
+    * @return array<int,string> Canonical lowercased FQCNs to query against `find()`
+    */
+   public function consume (
+      string $trait,
+      bool $parent = false,
+      array $localParents = [],
+      array $localTraits = [],
+      string $method = '',
+      array $localMethods = []
+   ): array
+   {
+      $traitKey = strtolower($trait);
+
+      /** @var array<string,true> $consumers */
+      $consumers = $this->consumers[$traitKey] ?? [];
+      /** @var array<string,true> $anonParents */
+      $anonParents = $this->anonymousConsumers[$traitKey] ?? [];
+
+      // @ Merge same-file trait edges so single-file analysis without full `index()` also works
+      if ($localTraits !== []) {
+         /** @var array<string,array<int,string>> $reverse */
+         $reverse = [];
+         foreach ($this->traits as $owner => $used) {
+            foreach ($used as $usedTrait) {
+               $reverse[$usedTrait][] = $owner;
+            }
+         }
+         foreach ($localTraits as $owner => $used) {
+            foreach ($used as $usedTrait) {
+               $reverse[$usedTrait][] = $owner;
+            }
+         }
+
+         /** @var array<string,true> $visited */
+         $visited = [$traitKey => true];
+         $queue = [$traitKey];
+         while ($queue !== []) {
+            $current = array_pop($queue);
+            foreach ($reverse[$current] ?? [] as $owner) {
+               if (isset($visited[$owner])) {
+                  continue;
+               }
+               $visited[$owner] = true;
+               $queue[] = $owner;
+               if (isset($this->definedTraits[$owner]) === false) {
+                  $consumers[$owner] = true;
+               }
+            }
+         }
+      }
+
+      if ($parent === false) {
+         $targets = [$traitKey => true];
+         foreach ($consumers as $consumer => $flag) {
+            $targets[$consumer] = true;
+         }
+         // @ Include anonymous-subclass parent targets unless `$trait` itself
+         //   declares an unmarked override of `$method` (SC-4).
+         if ($anonParents !== []) {
+            $methodKey = strtolower($method);
+            $traitUnmarked = $methodKey !== ''
+               && isset($this->Entries[$traitKey][$methodKey]) === false
+               && (isset($this->methods[$traitKey][$methodKey]) || isset($localMethods[$traitKey][$methodKey]));
+            if ($traitUnmarked === false) {
+               foreach ($anonParents as $anonParent => $flag) {
+                  $targets[$anonParent] = true;
+               }
+            }
+         }
+
+         return array_keys($targets);
+      }
+
+      /** @var array<string,true> $parents */
+      $parents = $anonParents;
+      foreach ($consumers as $consumer => $flag) {
+         $resolvedParent = $this->parents[$consumer] ?? $localParents[$consumer] ?? null;
+         if ($resolvedParent !== null && $resolvedParent !== '') {
+            $parents[$resolvedParent] = true;
+         }
+      }
+
+      // :
+      return array_keys($parents);
+   }
+
+   /**
     * Clear all indexed declarations, inheritance/trait edges and scan cache.
     */
    public function reset (): void
@@ -408,6 +526,9 @@ class Index
       $this->excluded = [];
       $this->definedTraits = [];
       $this->referencedTraits = [];
+      $this->anonymousParents = [];
+      $this->consumers = [];
+      $this->anonymousConsumers = [];
       $this->methods = [];
       $this->scanned = [];
       $this->candidates = [];
@@ -627,6 +748,66 @@ class Index
             }
          }
       }
+
+      // @ Reverse trait-to-consumer edges for reachable marked classes/subclasses:
+      //   enables Pass 2 to analyze `parent::__construct()` / `new self()` / `new static()`
+      //   inside unmarked traits mixed into marked subclasses (D33-STOR-M1).
+      $this->consumers = [];
+      $this->anonymousConsumers = [];
+
+      foreach ($reachable as $owner => $flag) {
+         if (isset($this->definedTraits[$owner])) {
+            continue;
+         }
+         $queue = $this->traits[$owner] ?? [];
+         /** @var array<string,true> $seenTraits */
+         $seenTraits = [];
+         while ($queue !== []) {
+            $trait = array_pop($queue);
+            if ($trait === '' || isset($seenTraits[$trait])) {
+               continue;
+            }
+            $seenTraits[$trait] = true;
+            $this->consumers[$trait][$owner] = true;
+            $this->targets[self::shorten($trait)] = true;
+            foreach ($this->traits[$trait] ?? [] as $nested) {
+               if ($nested !== '' && isset($seenTraits[$nested]) === false) {
+                  $queue[] = $nested;
+               }
+            }
+         }
+      }
+
+      foreach ($this->anonymousParents as $rootTrait => $parentSet) {
+         $matchedParents = [];
+         foreach ($parentSet as $parentKey => $flag) {
+            if (isset($reachable[$parentKey])) {
+               $matchedParents[$parentKey] = true;
+            }
+         }
+         if ($matchedParents === []) {
+            continue;
+         }
+         $queue = [$rootTrait];
+         /** @var array<string,true> $seenTraits */
+         $seenTraits = [];
+         while ($queue !== []) {
+            $trait = array_pop($queue);
+            if ($trait === '' || isset($seenTraits[$trait])) {
+               continue;
+            }
+            $seenTraits[$trait] = true;
+            $this->targets[self::shorten($trait)] = true;
+            foreach ($matchedParents as $parentKey => $flag) {
+               $this->anonymousConsumers[$trait][$parentKey] = true;
+            }
+            foreach ($this->traits[$trait] ?? [] as $nested) {
+               if ($nested !== '' && isset($seenTraits[$nested]) === false) {
+                  $queue[] = $nested;
+               }
+            }
+         }
+      }
    }
 
    /**
@@ -747,6 +928,9 @@ class Index
                   foreach ($anonTraits['__anon'] ?? [] as $traitFqcn) {
                      if ($traitFqcn !== '') {
                         $this->referencedTraits[$traitFqcn] = true;
+                        if ($owner['parent'] !== null) {
+                           $this->anonymousParents[$traitFqcn][strtolower($owner['parent'])] = true;
+                        }
                      }
                   }
                }

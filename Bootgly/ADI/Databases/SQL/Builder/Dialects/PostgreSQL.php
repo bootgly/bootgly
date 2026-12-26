@@ -31,7 +31,7 @@ class PostgreSQL extends Dialect
    //   go on after a line break, nested comments, dollar quotes, and names,
    //   which may hold a `$`. A carriage return also ends a `--` comment.
    protected const string OPAQUE = <<<'REGEX'
-   [eE]' (?: [^'\\]++ | \\. | '' | ' [\x20\t\f\x0B]*+ [\n\r] \s*+ ' )*+ (?: ' | \z )
+   [eE]' (?: [^'\\]++ | \\. | '' | ' (?: [\x20\t\f\x0B]++ | --[^\n\r]*+ | (?&comment) )*+ [\n\r] (?: \s++ | --[^\n\r]*+ | (?&comment) )*+ ' )*+ (?: ' | \z )
    | '[^']*+ (?: '' [^']*+ )*+ (?: ' | \z )
    | "[^"]*+ (?: "" [^"]*+ )*+ (?: " | \z )
    | --[^\n\r]*+

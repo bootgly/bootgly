@@ -122,6 +122,8 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
    private string $tlsHeader = '';
    /** Remaining octets of an in-progress TLS record (`0` = boundary, `>0` = exact, `-1` = large > TLS_PEEK). */
    private int $tlsRemaining = 0;
+   /** Content-type byte of the in-progress TLS record (e.g. `0x15` Alert, `0x17` AppData). */
+   private int $tlsType = 0;
 
    public Connection $Connection;
 
@@ -522,7 +524,7 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
     *
     * @param false|string $peek Raw encrypted bytes currently queued in the socket.
     *
-    * @return array{header:string,remaining:int,completed:int}
+    * @return array{header:string,remaining:int,completed:int,type:int}
     */
    private function inspect (false|string $peek): array
    {
@@ -531,6 +533,7 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
             'header' => $this->tlsHeader,
             'remaining' => $this->tlsRemaining,
             'completed' => 0,
+            'type' => $this->tlsType,
          ];
       }
 
@@ -539,11 +542,14 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
             'header' => '',
             'remaining' => -1,
             'completed' => 0,
+            'type' => $this->tlsType,
          ];
       }
 
       $header = $this->tlsHeader;
       $remaining = $this->tlsRemaining;
+      $type = $this->tlsType;
+      $lastType = 0;
       $completed = 0;
       $pos = 0;
       $len = strlen($peek);
@@ -555,11 +561,14 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
                'header' => '',
                'remaining' => $capped ? -1 : ($remaining - $len),
                'completed' => 0,
+               'type' => $type,
             ];
          }
 
          $pos = $remaining;
          $remaining = 0;
+         $lastType = $type;
+         $type = 0;
          $completed++;
       }
 
@@ -570,22 +579,26 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
                'header' => $header . substr($peek, $pos),
                'remaining' => 0,
                'completed' => $completed,
+               'type' => $lastType,
             ];
          }
 
          $fullHeader = $header . substr($peek, $pos, $need);
          $pos += $need;
          $header = '';
+         $recordType = ord($fullHeader[0]);
          $recordLen = (ord($fullHeader[3]) << 8) | ord($fullHeader[4]);
          if ($len - $pos < $recordLen) {
             return [
                'header' => '',
                'remaining' => $capped ? -1 : ($recordLen - ($len - $pos)),
                'completed' => $completed,
+               'type' => $recordType,
             ];
          }
 
          $pos += $recordLen;
+         $lastType = $recordType;
          $completed++;
       }
 
@@ -595,15 +608,18 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
             break;
          }
 
+         $recordType = ord($peek[$pos]);
          $recordLen = (ord($peek[$pos + 3]) << 8) | ord($peek[$pos + 4]);
          $total = 5 + $recordLen;
          if ($pos + $total <= $len) {
             $pos += $total;
+            $lastType = $recordType;
             $completed++;
             continue;
          }
 
          $remaining = $capped ? -1 : (($pos + $total) - $len);
+         $type = $recordType;
          break;
       }
 
@@ -612,6 +628,7 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
          'header' => $header,
          'remaining' => $remaining,
          'completed' => $completed,
+         'type' => $remaining !== 0 ? $type : $lastType,
       ];
    }
    /**
@@ -650,27 +667,34 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
          $this->unclean = true;
          $this->tlsHeader = '';
          $this->tlsRemaining = 0;
+         $this->tlsType = 0;
       }
       else if ($chunk !== '' && $chunk !== false) {
          // @ Plaintext decrypted — OpenSSL stopped cleanly on a TLS record boundary
          $this->tlsHeader = '';
          $this->tlsRemaining = 0;
+         $this->tlsType = 0;
       }
       else {
          $state = $this->inspect($peek);
-         $eof = is_resource($Socket) && stream_get_meta_data($Socket)['eof'];
+         $meta = is_resource($Socket) ? stream_get_meta_data($Socket) : null;
+         $eof = $meta !== null && $meta['eof'];
          if ($eof) {
+            $protocol = isset($meta['crypto']) ? $meta['crypto']['protocol'] : null;
+            $tls12NonAlert = $protocol !== null && $protocol !== 'TLSv1.3' && $state['type'] !== 0x15;
             if (
                $peek === false
                || $peek === ''
                || $state['completed'] === 0
                || $state['header'] !== ''
                || $state['remaining'] !== 0
+               || $tls12NonAlert
             ) {
                $this->unclean = true;
             }
             $this->tlsHeader = '';
             $this->tlsRemaining = 0;
+            $this->tlsType = 0;
          }
          else if ($peek !== false && $peek !== '') {
             // ? Only advance partial-record framing if OpenSSL actually consumed bytes
@@ -681,6 +705,7 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
             if ($after !== $peek) {
                $this->tlsHeader = $state['header'];
                $this->tlsRemaining = $state['remaining'];
+               $this->tlsType = $state['type'];
             }
          }
       }
@@ -729,6 +754,7 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
          $this->unclean = true;
          $this->tlsHeader = '';
          $this->tlsRemaining = 0;
+         $this->tlsType = 0;
 
          return false;
       }
@@ -737,30 +763,39 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
          if ($buffer !== '' && $buffer !== false) {
             $this->tlsHeader = '';
             $this->tlsRemaining = 0;
+            $this->tlsType = 0;
          }
-         else if (stream_get_meta_data($Socket)['eof']) {
-            $state = $this->inspect($peek);
-            if (
-               $peek === false
-               || $peek === ''
-               || $state['completed'] === 0
-               || $state['header'] !== ''
-               || $state['remaining'] !== 0
-            ) {
-               $this->unclean = true;
-            }
-            $this->tlsHeader = '';
-            $this->tlsRemaining = 0;
-         }
-         else if ($peek !== false && $peek !== '') {
-            // ? Persist partial TLS record framing if fallback `fread()` consumed bytes
-            $after = is_resource($Socket)
-               ? @stream_socket_recvfrom($Socket, strlen($peek), STREAM_PEEK)
-               : false;
-            if ($after !== $peek) {
+         else {
+            $meta = is_resource($Socket) ? stream_get_meta_data($Socket) : null;
+            if ($meta !== null && $meta['eof']) {
                $state = $this->inspect($peek);
-               $this->tlsHeader = $state['header'];
-               $this->tlsRemaining = $state['remaining'];
+               $protocol = isset($meta['crypto']) ? $meta['crypto']['protocol'] : null;
+               $tls12NonAlert = $protocol !== null && $protocol !== 'TLSv1.3' && $state['type'] !== 0x15;
+               if (
+                  $peek === false
+                  || $peek === ''
+                  || $state['completed'] === 0
+                  || $state['header'] !== ''
+                  || $state['remaining'] !== 0
+                  || $tls12NonAlert
+               ) {
+                  $this->unclean = true;
+               }
+               $this->tlsHeader = '';
+               $this->tlsRemaining = 0;
+               $this->tlsType = 0;
+            }
+            else if ($peek !== false && $peek !== '') {
+               // ? Persist partial TLS record framing if fallback `fread()` consumed bytes
+               $after = is_resource($Socket)
+                  ? @stream_socket_recvfrom($Socket, strlen($peek), STREAM_PEEK)
+                  : false;
+               if ($after !== $peek) {
+                  $state = $this->inspect($peek);
+                  $this->tlsHeader = $state['header'];
+                  $this->tlsRemaining = $state['remaining'];
+                  $this->tlsType = $state['type'];
+               }
             }
          }
       }

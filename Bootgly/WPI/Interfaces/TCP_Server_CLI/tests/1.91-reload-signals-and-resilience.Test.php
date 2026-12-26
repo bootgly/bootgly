@@ -57,7 +57,12 @@ if (
    //   must run under whatever mask reload() handed it.
    $session = @posix_setsid();
    if ($session !== false && $session !== -1) {
-      pcntl_sigprocmask(SIG_SETMASK, [SIGWINCH]);
+      if ($moment === 'masked-boot') {
+         pcntl_sigprocmask(SIG_SETMASK, [SIGWINCH, SIGTERM, SIGUSR2, SIGCHLD, SIGURG]);
+      }
+      else {
+         pcntl_sigprocmask(SIG_SETMASK, [SIGWINCH]);
+      }
    }
 
    $_SERVER['SCRIPT_FILENAME'] = '';
@@ -362,6 +367,28 @@ return new Test(
             return [
                'reloaded' => $After !== null && $After['pid'] !== $Served['pid'],
                'master mask' => $Mask,
+               'stopped' => $End($Process, $port, $After['pid'] ?? 0),
+            ];
+         });
+
+         // @ 1b) Launcher starting with TCP_Server_CLI::SIGNALS blocked (e.g. inside a pcntl_signal_dispatch handler)
+         //       still strips own handled signals from $mask so post-reload SIGTERM/SIGUSR2 are never blocked (D33 98.01)
+         $MaskedReload = $Run('masked-boot', static function (mixed $Process, int $port, int $master, array $Served) use ($Poll, $Blocked, $End): array {
+            $beforeMask = $Blocked($master);
+            posix_kill($master, SIGUSR2);
+            $After = $Poll($port, static fn (array $Data): bool => $Data['pid'] !== $Served['pid'], 10.0);
+            $settled = hrtime(true) + 10_000_000_000;
+            $afterMask = $Blocked($master);
+            while ($afterMask !== [SIGWINCH] && hrtime(true) < $settled) {
+               usleep(10_000);
+               $afterMask = $Blocked($master);
+            }
+            posix_kill($master, SIGTERM);
+
+            return [
+               'before mask' => $beforeMask,
+               'reloaded' => $After !== null && $After['pid'] !== $Served['pid'],
+               'after mask' => $afterMask,
                'stopped' => $End($Process, $port, $After['pid'] ?? 0),
             ];
          });
@@ -915,6 +942,18 @@ return new Test(
             [
                'reloaded' => true,
                'master mask' => [SIGWINCH],
+               'stopped' => 'exit 0',
+            ],
+            true,
+         ])
+         ->assert();
+
+      yield new Assertion(description: 'a TCP master booted with its own handled signals blocked strips them from the saved mask and responds to SIGTERM after reload')
+         ->expect($MaskedReload, Op::Identical, [
+            [
+               'before mask' => [SIGWINCH],
+               'reloaded' => true,
+               'after mask' => [SIGWINCH],
                'stopped' => 'exit 0',
             ],
             true,

@@ -1117,11 +1117,14 @@ final class Zip implements Archives
          $id = (int) $field['id'];
          $fieldSize = (int) $field['size'];
 
+         if ($at + 4 + $fieldSize > $length) {
+            throw new Refusal('corrupt', 'Truncated extra field');
+         }
          if ($id === 0x0001) {
             throw new Refusal('zip64', 'ZIP64 archives are not accepted');
          }
          if ($id === 0x7075) {
-            if ($fieldSize < 5 || $at + 4 + $fieldSize > $length) {
+            if ($fieldSize < 5) {
                throw new Refusal('corrupt', 'Malformed Unicode path extra field');
             }
             $header = unpack('Cversion/Vcrc', substr($extra, $at + 4, 5));
@@ -1134,6 +1137,10 @@ final class Zip implements Archives
             }
          }
          $at += 4 + $fieldSize;
+      }
+
+      if ($at !== $length) {
+         throw new Refusal('corrupt', 'Trailing bytes in extra field');
       }
    }
 

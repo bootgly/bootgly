@@ -194,7 +194,7 @@ final class Expression
       // ?: Double-quoted constant string (no interpolation)
       if ($quote === '"') {
          return (string) preg_replace_callback(
-            '/\\\\([nrtvef\\\\$"]|x[0-9A-Fa-f]{1,2}|u\{[0-9A-Fa-f]+\}|[0-7]{1,3})/',
+            '/\\\\([nrtvef\\\\$"]|[xX][0-9A-Fa-f]{1,2}|u\{[0-9A-Fa-f]+\}|[0-7]{1,3})/',
             static function (array $match): string {
                $escape = $match[1];
 
@@ -209,7 +209,7 @@ final class Expression
                   '$'  => '$',
                   '"'  => '"',
                   default => match (true) {
-                     str_starts_with($escape, 'x')
+                     str_starts_with($escape, 'x') || str_starts_with($escape, 'X')
                         => chr(((int) hexdec(substr($escape, 1))) & 0xFF),
                      str_starts_with($escape, 'u{')
                         => (string) (mb_chr((int) hexdec(substr($escape, 2, -1)), 'UTF-8') ?: $match[0]),

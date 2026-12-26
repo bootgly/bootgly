@@ -444,6 +444,9 @@ return new Test(
          $upVer2Payload = pack('CV', 2, crc32('safe.txt') & 0xFFFFFFFF) . 'safe.txt';
          $upVer2Extra = pack('vv', 0x7075, strlen($upVer2Payload)) . $upVer2Payload;
          $upTruncExtra = pack('vv', 0x7075, 20) . pack('CV', 1, crc32('safe.txt') & 0xFFFFFFFF) . 'safe.txt';
+         // Oversized non-0x7075 extra field hiding a malicious 0x7075 record and 3-byte trailing extra fragment (D33 STOR-L1)
+         $dummyTruncExtra = pack('vv', 0x1234, strlen($upMismatchExtra) + 10) . $upMismatchExtra;
+         $trailingExtra = pack('vv', 0x5455, 5) . "\x01\x02\x03\x04\x05" . "\xAA\xBB\xCC";
 
          // Truncated 12-byte data descriptor (only 8 bytes between data end and CD)
          $truncDdLfh = pack('VvvvvvVVVvv', 0x04034b50, 20, 0x0008, 0, 0, 0, 0, 0, 0, 5, 0) . 'a.txt' . 'hi' . str_repeat("\0", 8);
@@ -509,6 +512,10 @@ return new Test(
                $reason(static fn () => (new Zip($archive([['path' => 'safe.txt', 'data' => 'hello', 'centralExtra' => $upBadExtra]])))->list()),
                $reason(static fn () => (new Zip($archive([['path' => 'safe.txt', 'data' => 'hello', 'centralExtra' => $upVer2Extra]])))->list()),
                $reason(static fn () => (new Zip($archive([['path' => 'safe.txt', 'data' => 'hello', 'centralExtra' => $upTruncExtra]])))->list()),
+               $reason(static fn () => (new Zip($archive([['path' => 'safe.txt', 'data' => 'hello', 'centralExtra' => $dummyTruncExtra]])))->list()),
+               $reason(static fn () => (new Zip($archive([['path' => 'safe.txt', 'data' => 'hello', 'localExtra' => $dummyTruncExtra]])))->list()),
+               $reason(static fn () => (new Zip($archive([['path' => 'safe.txt', 'data' => 'hello', 'centralExtra' => $trailingExtra]])))->list()),
+               $reason(static fn () => (new Zip($archive([['path' => 'safe.txt', 'data' => 'hello', 'localExtra' => $trailingExtra]])))->list()),
                $reason(static fn () => (new Zip($archive([['path' => 'dd.txt', 'data' => 'hello', 'dataDescriptor' => '16', 'ddSize' => 99]])))->list()),
                $reason(static fn () => (new Zip($archive([['path' => 'a.txt', 'data' => 'hello']], ['cdTrailing' => 'extra'])))->list()),
                $reason(static fn () => (new Zip($archive([['path' => 'dir/', 'data' => 'x', 'method' => 0]])))->list()),
@@ -530,7 +537,7 @@ return new Test(
             ->to->be([
                'method', 'corrupt', 'corrupt', 'corrupt', 'corrupt', 'encrypted', 'zip64',
                'corrupt', 'corrupt', 'corrupt', 'corrupt', 'corrupt', 'corrupt', 'corrupt', 'corrupt',
-               'corrupt', 'corrupt', 'corrupt', 'corrupt', 'corrupt', 'corrupt', 'corrupt',
+               'corrupt', 'corrupt', 'corrupt', 'corrupt', 'corrupt', 'corrupt', 'corrupt', 'corrupt', 'corrupt', 'corrupt', 'corrupt',
                'corrupt', 'corrupt', 'corrupt', 'corrupt', 'corrupt', 'corrupt', 'corrupt',
                'extension', 'corrupt', 'corrupt', 'corrupt', 'corrupt', 0, 'invalid', 'invalid',
             ])

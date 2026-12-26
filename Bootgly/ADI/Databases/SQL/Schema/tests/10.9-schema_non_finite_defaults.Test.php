@@ -16,6 +16,7 @@ use function strtolower;
 use Closure;
 use InvalidArgumentException;
 use RuntimeException;
+use Stringable;
 use Throwable;
 
 use Bootgly\ACI\Tests\Suite\Test;
@@ -482,6 +483,55 @@ return new Test(
             'sqlite' => 'CREATE TABLE "sch13_expression" ("c" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)',
          ],
          description: 'SCH-13: trusted schema expressions remain raw escape hatches'
+      );
+
+      // @ MySQL DDL string and Stringable defaults escape backslashes before quotes and reject NUL bytes (D33 STOR-H1, M7d)
+      $mysqlPayload = "\\'); DROP TABLE pwned; -- ";
+      $MysqlStringable = new class ($mysqlPayload) implements Stringable {
+         // * Data
+         private string $value;
+
+         public function __construct (string $value)
+         {
+            $this->value = $value;
+         }
+         public function __toString (): string
+         {
+            return $this->value;
+         }
+      };
+      $mysqlCreate = $Schemas['mysql']->create('d33_mysql_escape', static function (Blueprint $Table) use ($mysqlPayload): void {
+         $Table->add('note', Types::String)->default = $mysqlPayload;
+      })->SQL;
+      $mysqlAlter = $Schemas['mysql']->alter('d33_mysql_escape', static function (Blueprint $Table) use ($mysqlPayload): void {
+         $Table->change('note', Types::String)->default = $mysqlPayload;
+      })->SQL;
+      $mysqlCreateStringable = $Schemas['mysql']->create('d33_mysql_stringable', static function (Blueprint $Table) use ($MysqlStringable): void {
+         $Table->add('note', Types::String)->default = $MysqlStringable;
+      })->SQL;
+      $mysqlNul = $Capture(static function () use ($Schemas): string {
+         return $Schemas['mysql']->create('d33_mysql_nul', static function (Blueprint $Table): void {
+            $Table->add('note', Types::String)->default = "a\0b";
+         })->SQL;
+      });
+      $mysqlStringableNul = $Capture(static function () use ($Schemas): string {
+         return $Schemas['mysql']->create('d33_mysql_snul', static function (Blueprint $Table): void {
+            $Table->add('note', Types::String)->default = new class implements Stringable {
+               public function __toString (): string
+               {
+                  return "x\0y";
+               }
+            };
+         })->SQL;
+      });
+
+      yield assert(
+         assertion: $mysqlCreate === "CREATE TABLE `d33_mysql_escape` (`note` VARCHAR(255) NOT NULL DEFAULT '\\\\''); DROP TABLE pwned; -- ')"
+            && $mysqlAlter === "ALTER TABLE `d33_mysql_escape` ALTER COLUMN `note` SET DEFAULT '\\\\''); DROP TABLE pwned; -- '"
+            && $mysqlCreateStringable === "CREATE TABLE `d33_mysql_stringable` (`note` VARCHAR(255) NOT NULL DEFAULT '\\\\''); DROP TABLE pwned; -- ')"
+            && ($mysqlNul['class'] ?? null) === InvalidArgumentException::class
+            && ($mysqlStringableNul['class'] ?? null) === InvalidArgumentException::class,
+         description: 'MySQL schema DDL defaults double backslashes before escaping single quotes and reject NUL bytes for string and Stringable values'
       );
    }
 );

@@ -3385,6 +3385,7 @@ class Response extends Server\Response
          $length = null;
          $buffer = '';
          $selected = false;
+         $persisted = false;
          $closing = false;
          $Walk = null;
 
@@ -3452,6 +3453,7 @@ class Response extends Server\Response
                   && $Response->committed === false
                ) {
                   self::persist($Response);
+                  $persisted = true;
                }
 
                // ? A `Sealing` middleware may have committed a streaming head
@@ -3788,6 +3790,7 @@ class Response extends Server\Response
                         && $Errored->committed === false
                      ) {
                         self::persist($Response);
+                        $persisted = true;
                      }
                   }
                   catch (Throwable $Unsaved) {
@@ -3960,15 +3963,14 @@ class Response extends Server\Response
                $Response->committed = false;
             }
 
-            // @ A terminal handoff (SSE, a nested child) settled this
-            //   generation from INSIDE the work, so the pre-encode save above
-            //   never ran. Persist here — the synchronous cycle does exactly
-            //   this for an inline SSE (Encoder_ saves before it suppresses
-            //   the stale representation). An abandonment (cancelled: the
-            //   client left) still persists nothing.
-            if ($selected === false && $Cancellation->settled && $Cancellation->cancelled === false) {
+            // @ Persist any session mutations from a settled non-abandoned
+            //   generation that skipped the pre-encode save (inline SSE,
+            //   nested defer, or post-open streaming mutations on an existing
+            //   session). An abandonment (cancelled: client left) persists nothing.
+            if ($persisted === false && $Cancellation->settled && $Cancellation->cancelled === false) {
                try {
                   self::persist($Response);
+                  $persisted = true;
                }
                catch (Throwable $Unsaved) {
                   $Snapshot = $Response->Request;

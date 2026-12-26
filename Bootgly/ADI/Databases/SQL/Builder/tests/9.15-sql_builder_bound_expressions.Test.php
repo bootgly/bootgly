@@ -523,6 +523,25 @@ return new Test(
          description: 'PostgreSQL literals, names and identifiers that hold $1 are left as written'
       );
 
+      // # PostgreSQL E'...' string continuations separated by line/block comments + newline stay opaque (D33 STOR-M3)
+      $ExpressPg = $from(new PostgreSQL)
+         ->select($Id)
+         ->filter(new Expression("col = E'a' -- comment\n 'b\\' ? ' AND id = ? AND x = 'y'", ['BOUND_VALUE']))
+         ->compile();
+      $SubPg = new Query("SELECT E'a' /* c */\n 'b\\' \$1 ' AS label, \$1 AS real_param, 'tail'", ['INNER']);
+      $RebasePg = $from(new PostgreSQL)
+         ->filter($Id, Operators::Greater, 0)
+         ->filter($Id, Operators::In, $SubPg)
+         ->compile();
+
+      yield assert(
+         assertion: $ExpressPg->SQL === "SELECT \"id\" FROM \"t\" WHERE (col = E'a' -- comment\n 'b\\' ? ' AND id = \$1 AND x = 'y')"
+            && $ExpressPg->parameters === ['BOUND_VALUE']
+            && $RebasePg->SQL === "SELECT * FROM \"t\" WHERE \"id\" > \$1 AND \"id\" IN (SELECT E'a' /* c */\n 'b\\' \$1 ' AS label, \$2 AS real_param, 'tail')"
+            && $RebasePg->parameters === [0, 'INNER'],
+         description: 'PostgreSQL E-string comment-continuations keep inner escaped quotes and placeholders opaque in express() and rebase()'
+      );
+
       $Raw = new Query("SELECT id FROM t WHERE label = 'costs ?1' AND [c?1] = ?1", [7]);
       $Query = $from(new SQLite)->filter($Id, Operators::Greater, 0)->filter($Id, Operators::In, $Raw)->compile();
 

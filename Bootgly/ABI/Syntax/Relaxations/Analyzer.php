@@ -14,18 +14,24 @@ namespace Bootgly\ABI\Syntax\Relaxations;
 use const T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG;
 use const T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG;
 use const T_ATTRIBUTE;
+use const T_CATCH;
 use const T_CLASS;
 use const T_COMMENT;
 use const T_CONST;
 use const T_CONSTANT_ENCAPSED_STRING;
 use const T_CURLY_OPEN;
+use const T_DECLARE;
 use const T_DNUMBER;
 use const T_DOC_COMMENT;
 use const T_DOLLAR_OPEN_CURLY_BRACES;
 use const T_ELLIPSIS;
+use const T_ELSEIF;
 use const T_ENUM;
 use const T_EXTENDS;
+use const T_FOR;
+use const T_FOREACH;
 use const T_FUNCTION;
+use const T_IF;
 use const T_INTERFACE;
 use const T_LNUMBER;
 use const T_NAME_FULLY_QUALIFIED;
@@ -38,15 +44,20 @@ use const T_PAAMAYIM_NEKUDOTAYIM;
 use const T_READONLY;
 use const T_STATIC;
 use const T_STRING;
+use const T_SWITCH;
 use const T_TRAIT;
 use const T_USE;
 use const T_VARIABLE;
+use const T_WHILE;
 use const T_WHITESPACE;
 use function array_pop;
 use function array_slice;
+use function array_values;
 use function count;
 use function file_get_contents;
 use function is_array;
+use function ltrim;
+use function preg_match;
 use function str_contains;
 use function str_starts_with;
 use function strcasecmp;
@@ -154,11 +165,11 @@ class Analyzer extends Analyzers
       // ! Track enclosing class and parent for `self`, `static`, `parent`;
       //   each class-like declaration (including anonymous subclasses via synthetic
       //   `__anon_<brace>` keys) registers its exact opening `{` token index
-      /** @var array<int,array{fqcn:string,parent:null|string}> $pending */
+      /** @var array<int,array{fqcn:string,parent:null|string,isTrait:bool}> $pending */
       $pending = [];
-      /** @var array<int,null|array{fqcn:string,parent:null|string}> $frames */
+      /** @var array<int,null|array{fqcn:string,parent:null|string,isTrait:bool}> $frames */
       $frames = [];
-      /** @var array<int,array{fqcn:string,parent:null|string}> $classes */
+      /** @var array<int,array{fqcn:string,parent:null|string,isTrait:bool}> $classes */
       $classes = [];
 
       // @@
@@ -206,8 +217,9 @@ class Analyzer extends Analyzers
             $brace = $this->open($tokens, $scanFrom, $count);
             if ($brace !== -1) {
                $pending[$brace] = [
-                  'fqcn'   => $fqcn ?? "__anon_{$brace}",
-                  'parent' => $parent,
+                  'fqcn'    => $fqcn ?? "__anon_{$brace}",
+                  'parent'  => $parent,
+                  'isTrait' => $token[0] === T_TRAIT,
                ];
             }
             continue;
@@ -216,6 +228,7 @@ class Analyzer extends Analyzers
          $current = $classes !== [] ? $classes[count($classes) - 1] : null;
          $currentClass = $current['fqcn'] ?? null;
          $currentParent = $current['parent'] ?? null;
+         $inTrait = $current['isTrait'] ?? false;
 
          // @ `new ClassName(...)` and `new class (...) extends Parent`
          if ($token[0] === T_NEW) {
@@ -290,12 +303,47 @@ class Analyzer extends Analyzers
                continue;
             }
 
-            // # Named instantiation `new X(...)`
-            $targetClass = $this->resolve($targetToken, $Context, $cursor, $currentClass, $currentParent);
-            if ($targetClass === null) {
+            // # Named or parenthesized static instantiation `new X(...)` / `new (X::class)(...)` / `new ('FQN')(...)`
+            $targets = [];
+            $afterTarget = $cursor;
+            if ($targetToken === '(') {
+               $closeExpr = $this->pair($tokens, $cursor, $count);
+               if ($closeExpr === -1) {
+                  continue;
+               }
+               $targets = $this->unwrap(
+                  $tokens,
+                  $cursor,
+                  $closeExpr,
+                  $Context,
+                  $currentClass,
+                  $currentParent,
+                  $inTrait,
+                  $localParents,
+                  $localTraits,
+                  '__construct',
+                  $localMethods
+               );
+               $afterTarget = $closeExpr;
+            }
+            else {
+               $targets = $this->target(
+                  $targetToken,
+                  $Context,
+                  $cursor,
+                  $currentClass,
+                  $currentParent,
+                  $inTrait,
+                  $localParents,
+                  $localTraits,
+                  '__construct',
+                  $localMethods
+               );
+            }
+            if ($targets === []) {
                continue;
             }
-            $open = $this->advance($tokens, $cursor, $count);
+            $open = $this->advance($tokens, $afterTarget, $count);
             if ($open === -1 || ($tokens[$open] ?? null) !== '(') {
                continue;
             }
@@ -304,52 +352,30 @@ class Analyzer extends Analyzers
                continue;
             }
 
-            $Entries = $this->Index->find(
-               $targetClass,
+            $this->dispatch(
+               $tokens,
+               $open,
+               $close,
+               $Context,
+               $targets,
                '__construct',
+               $currentClass,
+               $currentParent,
                $localParents,
                $localMethods,
                $localTraits,
                $localAliases,
-               $localExcluded
+               $localExcluded,
+               $Issues
             );
-            if ($Entries !== []) {
-               $this->inspect(
-                  $tokens,
-                  $open,
-                  $close,
-                  $Context,
-                  $Entries,
-                  $targetClass,
-                  '__construct',
-                  $currentClass,
-                  $currentParent,
-                  $Issues
-               );
-            }
             continue;
          }
 
-         // @ Static method call `ClassName::method(...)`
+         // @ Static method call `ClassName::method(...)` or `(ClassName::class)::method(...)` / `('FQN')::method(...)`
          if ($token[0] === T_PAAMAYIM_NEKUDOTAYIM) {
             $left = $this->rewind($tokens, $i);
             $leftToken = $tokens[$left] ?? null;
             if ($left === -1 || $leftToken === null) {
-               continue;
-            }
-            // ? `$this->prop::method()` is dynamic
-            $beforeLeft = $this->rewind($tokens, $left);
-            $beforeToken = $tokens[$beforeLeft] ?? null;
-            if ($beforeLeft !== -1 && is_array($beforeToken)
-               && ($beforeToken[0] === T_OBJECT_OPERATOR
-                  || $beforeToken[0] === T_NULLSAFE_OBJECT_OPERATOR
-                  || $beforeToken[0] === T_PAAMAYIM_NEKUDOTAYIM)
-            ) {
-               continue;
-            }
-
-            $targetClass = $this->resolve($leftToken, $Context, $left, $currentClass, $currentParent);
-            if ($targetClass === null) {
                continue;
             }
 
@@ -368,30 +394,121 @@ class Analyzer extends Analyzers
                continue;
             }
 
-            $methodName = $methodToken[1];
-            $Entries = $this->Index->find(
-               $targetClass,
-               $methodName,
+            $targets = [];
+            if ($leftToken === ')') {
+               $openExpr = $this->unwind($tokens, $left);
+               if ($openExpr === -1) {
+                  continue;
+               }
+               $beforeOpen = $this->rewind($tokens, $openExpr);
+               $beforeOpenToken = $tokens[$beforeOpen] ?? null;
+               // ? Reject `foo()::bar()`, `$obj->m()::bar()`, `$a[0]::bar()`, `$o->{$p}::bar()`,
+               //   while allowing statement boundaries after control headers (`if (...) (X::class)::m()`)
+               //   and statement blocks (`if (...) {} (X::class)::m()`) (SC-3).
+               if ($beforeOpen !== -1) {
+                  $reject = false;
+                  if ($beforeOpenToken === ']') {
+                     $reject = true;
+                  }
+                  else if ($beforeOpenToken === ')') {
+                     $prevOpen = $this->unwind($tokens, $beforeOpen);
+                     $beforePrev = $prevOpen !== -1 ? $this->rewind($tokens, $prevOpen) : -1;
+                     $beforePrevToken = $tokens[$beforePrev] ?? null;
+                     $isControlHeader = is_array($beforePrevToken) && (
+                        $beforePrevToken[0] === T_IF
+                        || $beforePrevToken[0] === T_ELSEIF
+                        || $beforePrevToken[0] === T_WHILE
+                        || $beforePrevToken[0] === T_FOR
+                        || $beforePrevToken[0] === T_FOREACH
+                        || $beforePrevToken[0] === T_SWITCH
+                        || $beforePrevToken[0] === T_CATCH
+                        || $beforePrevToken[0] === T_DECLARE
+                     );
+                     $reject = $isControlHeader === false;
+                  }
+                  else if ($beforeOpenToken === '}') {
+                     $prevBrace = $this->retract($tokens, $beforeOpen);
+                     $beforeBrace = $prevBrace !== -1 ? $this->rewind($tokens, $prevBrace) : -1;
+                     $beforeBraceToken = $tokens[$beforeBrace] ?? null;
+                     $reject = $beforeBraceToken === '$'
+                        || (is_array($beforeBraceToken) && (
+                           $beforeBraceToken[0] === T_OBJECT_OPERATOR
+                           || $beforeBraceToken[0] === T_NULLSAFE_OBJECT_OPERATOR
+                           || $beforeBraceToken[0] === T_PAAMAYIM_NEKUDOTAYIM
+                        ));
+                  }
+                  else if (is_array($beforeOpenToken) && (
+                     $beforeOpenToken[0] === T_STRING
+                     || $beforeOpenToken[0] === T_VARIABLE
+                     || $beforeOpenToken[0] === T_OBJECT_OPERATOR
+                     || $beforeOpenToken[0] === T_NULLSAFE_OBJECT_OPERATOR
+                     || $beforeOpenToken[0] === T_PAAMAYIM_NEKUDOTAYIM
+                  )) {
+                     $reject = true;
+                  }
+                  if ($reject) {
+                     continue;
+                  }
+               }
+               $targets = $this->unwrap(
+                  $tokens,
+                  $openExpr,
+                  $left,
+                  $Context,
+                  $currentClass,
+                  $currentParent,
+                  $inTrait,
+                  $localParents,
+                  $localTraits,
+                  $methodToken[1],
+                  $localMethods
+               );
+            }
+            else {
+               // ? `$this->prop::method()` is dynamic
+               $beforeLeft = $this->rewind($tokens, $left);
+               $beforeToken = $tokens[$beforeLeft] ?? null;
+               if ($beforeLeft !== -1 && is_array($beforeToken)
+                  && ($beforeToken[0] === T_OBJECT_OPERATOR
+                     || $beforeToken[0] === T_NULLSAFE_OBJECT_OPERATOR
+                     || $beforeToken[0] === T_PAAMAYIM_NEKUDOTAYIM)
+               ) {
+                  continue;
+               }
+
+               $targets = $this->target(
+                  $leftToken,
+                  $Context,
+                  $left,
+                  $currentClass,
+                  $currentParent,
+                  $inTrait,
+                  $localParents,
+                  $localTraits,
+                  $methodToken[1],
+                  $localMethods
+               );
+            }
+            if ($targets === []) {
+               continue;
+            }
+
+            $this->dispatch(
+               $tokens,
+               $open,
+               $close,
+               $Context,
+               $targets,
+               $methodToken[1],
+               $currentClass,
+               $currentParent,
                $localParents,
                $localMethods,
                $localTraits,
                $localAliases,
-               $localExcluded
+               $localExcluded,
+               $Issues
             );
-            if ($Entries !== []) {
-               $this->inspect(
-                  $tokens,
-                  $open,
-                  $close,
-                  $Context,
-                  $Entries,
-                  $targetClass,
-                  $methodName,
-                  $currentClass,
-                  $currentParent,
-                  $Issues
-               );
-            }
          }
       }
 
@@ -410,6 +527,16 @@ class Analyzer extends Analyzers
          if ($short !== '' && stripos($source, $short) !== false) {
             return true;
          }
+      }
+
+      // ? Parenthesized double-quoted class-name strings with hex/unicode/octal
+      //   escapes can obscure short class names from raw-text matching (SC-5/R2-2/R2-3/R3-1).
+      if (str_contains($source, '(')
+         && str_contains($source, '"')
+         && str_contains($source, '\\')
+         && preg_match('/\((?:\s|\/\*[^*]*+(?:\*+(?!\/)[^*]*+)*+\*\/|\/\/[^\r\n]*[\r\n]|#[^\r\n]*[\r\n]|\()*+"[^"\\\\]*+(?:\\\\(?![xX][0-9a-fA-F]|u\{[0-9a-fA-F]+\}|[0-7])[\s\S][^"\\\\]*+)*+\\\\(?:[xX][0-9a-fA-F]|u\{[0-9a-fA-F]+\}|[0-7])/', $source) !== 0
+      ) {
+         return true;
       }
 
       return false;
@@ -815,6 +942,277 @@ class Analyzer extends Analyzers
       }
 
       return null;
+   }
+
+   /**
+    * Resolve one class-name token into zero, one or (inside a trait body for
+    * `self`/`static`/`parent`) multiple candidate target classes.
+    *
+    * @param array{int,string,int}|string $token
+    * @param array<string,string> $localParents
+    * @param array<string,array<int,string>> $localTraits
+    * @param array<string,array<string,true>> $localMethods
+    *
+    * @return array<int,string>
+    */
+   private function target (
+      array|string $token,
+      Context $Context,
+      int $index,
+      null|string $currentClass,
+      null|string $currentParent,
+      bool $inTrait,
+      array $localParents,
+      array $localTraits,
+      string $method = '',
+      array $localMethods = []
+   ): array
+   {
+      if (is_array($token) === false) {
+         return [];
+      }
+      if ($inTrait && $currentClass !== null) {
+         if ($token[0] === T_STATIC || ($token[0] === T_STRING && strcasecmp($token[1], 'self') === 0)) {
+            return $this->Index->consume(
+               $currentClass,
+               parent: false,
+               localParents: $localParents,
+               localTraits: $localTraits,
+               method: $method,
+               localMethods: $localMethods
+            );
+         }
+         if ($token[0] === T_STRING && strcasecmp($token[1], 'parent') === 0) {
+            return $this->Index->consume($currentClass, parent: true, localParents: $localParents, localTraits: $localTraits);
+         }
+      }
+
+      $resolved = $this->resolve($token, $Context, $index, $currentClass, $currentParent);
+
+      return $resolved !== null ? [$resolved] : [];
+   }
+
+   /**
+    * Resolve a parenthesized static class expression (`(Upgrade::class)`,
+    * `(self::class)`, `(parent::class)`, `('Fully\\Qualified\\Name')`) into
+    * candidate target classes (D33-STOR-M2).
+    *
+    * @param array<int,array{int,string,int}|string> $tokens
+    * @param array<string,string> $localParents
+    * @param array<string,array<int,string>> $localTraits
+    * @param array<string,array<string,true>> $localMethods
+    *
+    * @return array<int,string>
+    */
+   private function unwrap (
+      array $tokens,
+      int $open,
+      int $close,
+      Context $Context,
+      null|string $currentClass,
+      null|string $currentParent,
+      bool $inTrait,
+      array $localParents,
+      array $localTraits,
+      string $method = '',
+      array $localMethods = []
+   ): array
+   {
+      /** @var array<int,array{int,array{int,string,int}|string}> $items */
+      $items = [];
+      for ($j = $open + 1; $j < $close; $j++) {
+         $piece = $tokens[$j];
+         if (is_array($piece)
+            && ($piece[0] === T_WHITESPACE || $piece[0] === T_COMMENT || $piece[0] === T_DOC_COMMENT)
+         ) {
+            continue;
+         }
+         $items[] = [$j, $piece];
+      }
+
+      // @ Peel redundant outer parens `((Upgrade::class))`
+      while (count($items) >= 2 && $items[0][1] === '(' && $items[count($items) - 1][1] === ')') {
+         $depth = 0;
+         $wrapsAll = true;
+         $last = count($items) - 1;
+         for ($k = 0; $k < $last; $k++) {
+            if ($items[$k][1] === '(') {
+               $depth++;
+            }
+            else if ($items[$k][1] === ')') {
+               $depth--;
+               if ($depth === 0) {
+                  $wrapsAll = false;
+                  break;
+               }
+            }
+         }
+         if ($wrapsAll === false) {
+            break;
+         }
+         $items = array_slice($items, 1, -1);
+      }
+
+      $len = count($items);
+
+      // # Constant class-name string `('Bootgly\WPI\...\Upgrade')`
+      if ($len === 1 && is_array($items[0][1]) && $items[0][1][0] === T_CONSTANT_ENCAPSED_STRING) {
+         $decoded = Expression::decode($items[0][1][1]);
+         if ($decoded === null) {
+            return [];
+         }
+         $fqcn = ltrim($decoded, '\\');
+         if (preg_match('/^[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*(?:\\\\[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)*$/', $fqcn) === 1) {
+            return [$fqcn];
+         }
+
+         return [];
+      }
+
+      // # `Class::class`, `self::class`, `static::class`, `parent::class`
+      if ($len === 3
+         && is_array($items[0][1])
+         && is_array($items[1][1]) && $items[1][1][0] === T_PAAMAYIM_NEKUDOTAYIM
+         && is_array($items[2][1]) && strcasecmp($items[2][1][1], 'class') === 0
+      ) {
+         return $this->target(
+            $items[0][1],
+            $Context,
+            $items[0][0],
+            $currentClass,
+            $currentParent,
+            $inTrait,
+            $localParents,
+            $localTraits,
+            $method,
+            $localMethods
+         );
+      }
+
+      return [];
+   }
+
+   /**
+    * Inspect a call site across one or more resolved target classes,
+    * deduplicating inherited entries so trait calls are reported once.
+    *
+    * @param array<int,array{int,string,int}|string> $tokens
+    * @param array<int,string> $targets
+    * @param array<string,string> $localParents
+    * @param array<string,array<string,true>> $localMethods
+    * @param array<string,array<int,string>> $localTraits
+    * @param array<string,array<string,array{array<int,string>,string}>> $localAliases
+    * @param array<string,array<string,array<string,true>>> $localExcluded
+    * @param array<int,Issue> $Issues
+    */
+   private function dispatch (
+      array $tokens,
+      int $open,
+      int $close,
+      Context $Context,
+      array $targets,
+      string $method,
+      null|string $currentClass,
+      null|string $currentParent,
+      array $localParents,
+      array $localMethods,
+      array $localTraits,
+      array $localAliases,
+      array $localExcluded,
+      array &$Issues
+   ): void
+   {
+      /** @var array<string,array{label:string,entries:array<string,Entry>}> $groups */
+      $groups = [];
+      foreach ($targets as $targetClass) {
+         $Entries = $this->Index->find(
+            $targetClass,
+            $method,
+            $localParents,
+            $localMethods,
+            $localTraits,
+            $localAliases,
+            $localExcluded
+         );
+         if ($Entries === []) {
+            continue;
+         }
+         $ownerKey = strtolower($Entries[0]->class) . '::' . strtolower($Entries[0]->method);
+         if (isset($groups[$ownerKey]) === false) {
+            $groups[$ownerKey] = [
+               'label'   => count($targets) === 1 ? $targetClass : $Entries[0]->class,
+               'entries' => [],
+            ];
+         }
+         foreach ($Entries as $Entry) {
+            $groups[$ownerKey]['entries'][$Entry->name] = $Entry;
+         }
+      }
+
+      foreach ($groups as $group) {
+         $this->inspect(
+            $tokens,
+            $open,
+            $close,
+            $Context,
+            array_values($group['entries']),
+            $group['label'],
+            $method,
+            $currentClass,
+            $currentParent,
+            $Issues
+         );
+      }
+   }
+
+   /**
+    * Find the matching `(` for a `)` at `$close`, or -1.
+    *
+    * @param array<int,array{int,string,int}|string> $tokens
+    */
+   private function unwind (array $tokens, int $close): int
+   {
+      $depth = 0;
+      for ($j = $close; $j >= 0; $j--) {
+         $piece = $tokens[$j];
+         if ($piece === ')') {
+            $depth++;
+         }
+         else if ($piece === '(') {
+            $depth--;
+            if ($depth === 0) {
+               return $j;
+            }
+         }
+      }
+
+      return -1;
+   }
+
+   /**
+    * Find the matching `{` for a `}` at `$close`, or -1.
+    *
+    * @param array<int,array{int,string,int}|string> $tokens
+    */
+   private function retract (array $tokens, int $close): int
+   {
+      $depth = 0;
+      for ($j = $close; $j >= 0; $j--) {
+         $piece = $tokens[$j];
+         if ($piece === '}') {
+            $depth++;
+         }
+         else if ($piece === '{'
+            || (is_array($piece) && ($piece[0] === T_CURLY_OPEN || $piece[0] === T_DOLLAR_OPEN_CURLY_BRACES))
+         ) {
+            $depth--;
+            if ($depth === 0) {
+               return $j;
+            }
+         }
+      }
+
+      return -1;
    }
 
    /**
