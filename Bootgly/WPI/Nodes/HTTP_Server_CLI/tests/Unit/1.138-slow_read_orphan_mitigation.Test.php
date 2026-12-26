@@ -528,7 +528,7 @@ return new Test(
                'e2e_300k_zero_orphans' => true,
             ])->assert();
 
-         // (A3) Chunked and streamed responses under pressure -> adaptive close suppressed
+         // (A3) Chunked (H-HSC-34: closes under SO_MEMINFO pressure, suppressed on non-SO_MEMINFO) and streamed (suppressed)
          [$cA3, , $ConnA3] = $pair();
          $setStatic(Encoder_::class, 'pressured', true);
          $setStatic(Connections::class, 'pressured', true);
@@ -536,11 +536,28 @@ return new Test(
          HTTP_Server_CLI::$Decoder->decode($ConnA3, $reqChunked, strlen($reqChunked));
          $len = null;
          $wireChunked = Encoder_::encode($ConnA3, $len);
-         $chunkedSuppressed = $getStatic(Encoder_::class, 'pressured') === true
-            && str_contains($wireChunked, "Connection: close\r\n") === false
-            && $ConnA3->closeAfterWrite === false;
+         $chunkedCloses = $getStatic(Encoder_::class, 'pressured') === true
+            && str_contains($wireChunked, "Connection: close\r\n") === $getStatic(Encoder_::class, 'meminfo')
+            && $ConnA3->closeAfterWrite === $getStatic(Encoder_::class, 'meminfo');
          $ConnA3->close();
          fclose($cA3);
+
+         [$cA3nf, , $ConnA3nf] = $pair();
+         $setStatic(Encoder_::class, 'pressured', true);
+         $setStatic(Connections::class, 'pressured', true);
+         $prevEncMemA3 = $getStatic(Encoder_::class, 'meminfo');
+         $setStatic(Encoder_::class, 'meminfo', false);
+         HTTP_Server_CLI::$Request = new Request;
+         HTTP_Server_CLI::$Request->decode($ConnA3nf, $reqChunked, strlen($reqChunked));
+         HTTP_Server_CLI::$Response = new Response;
+         $len = null;
+         $wireChunkedNoMem = Encoder_::encode($ConnA3nf, $len);
+         $chunkedNoMemSuppressed = $getStatic(Encoder_::class, 'pressured') === true
+            && str_contains($wireChunkedNoMem, "Connection: close\r\n") === false
+            && $ConnA3nf->closeAfterWrite === false;
+         $setStatic(Encoder_::class, 'meminfo', $prevEncMemA3);
+         $ConnA3nf->close();
+         fclose($cA3nf);
 
          [$cA3b, , $ConnA3b] = $pair();
          $setStatic(Encoder_::class, 'pressured', true);
@@ -555,8 +572,8 @@ return new Test(
          $ConnA3b->close();
          fclose($cA3b);
 
-         yield new Assertion(description: 'A3: adaptive Connection: close is suppressed on chunked and streamed responses under pressure')
-            ->expect($chunkedSuppressed && $streamedSuppressed)
+         yield new Assertion(description: 'A3: adaptive Connection: close fires on chunked responses under SO_MEMINFO pressure (H-HSC-34), suppresses on non-SO_MEMINFO fallback, and stays suppressed on streamed file responses')
+            ->expect($chunkedCloses && $chunkedNoMemSuppressed && $streamedSuppressed)
             ->to->be(true)->assert();
 
          // (A4) Explicit client Connection: close on >= 3 KiB still honors client intent

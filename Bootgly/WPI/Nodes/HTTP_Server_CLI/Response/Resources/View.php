@@ -27,6 +27,7 @@ use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ABI\IO\FS\File;
 use Bootgly\ABI\Templates\Template;
 use Bootgly\ACI\Events\Abandonment;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource\Releasable;
@@ -123,6 +124,11 @@ class View extends Resource
       if ($Response->Protocol !== null) {
          throw new LogicException(
             'render() after upgrade(): the connection switches protocols when this response is emitted.'
+         );
+      }
+      if ($Response->committed || $Response->opening || Exchange::fetch($Response)?->committed === true) {
+         throw new LogicException(
+            'render() after open(): the response head was already committed.'
          );
       }
       // ?!

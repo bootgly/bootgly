@@ -1988,19 +1988,20 @@ class Encoder_ extends Encoders
          return '';
       }
 
-      // @ Adaptive connection close under worker pressure (H-HSC-16 / H-HSC-33):
-      //   armed only after `Handled` deferrals, SSE handoffs, and successful 101
-      //   upgrades have exited. On Linux with kernel `SO_MEMINFO` + `SO_LINGER`
-      //   (`self::$meminfo`), covers all buffered non-streamed/non-chunked HTTP/1.x
+      // @ Adaptive connection close under worker pressure (H-HSC-16 / H-HSC-33 /
+      //   H-HSC-34): armed only after `Handled` deferrals, SSE handoffs, and
+      //   successful 101 upgrades have exited. On Linux with kernel `SO_MEMINFO`
+      //   + `SO_LINGER` (`self::$meminfo`), covers buffered and chunked HTTP/1.x
       //   responses (plus `HEAD` on `upload()` routes) so keep-alive floods on
-      //   `>= 3 KiB` assets (`range-bomb`) cannot pin worker slots while `H-HSC-32`
-      //   prevents kernel orphans. Without `SO_MEMINFO` (non-Linux / no `ext-sockets`),
-      //   keeps the `ADAPTIVE_CLOSE_MAX_BYTES` (3 KiB) cap so `SO_SNDBUF` orphans
-      //   stay bounded by userspace FDs.
+      //   `>= 3 KiB` assets (`range-bomb`) or chunked streams cannot pin worker
+      //   slots while `H-HSC-32` prevents kernel orphans. Without `SO_MEMINFO`
+      //   (non-Linux / no `ext-sockets`), keeps the `ADAPTIVE_CLOSE_MAX_BYTES`
+      //   (3 KiB) cap and suppresses chunked adaptive close so `SO_SNDBUF`
+      //   orphans stay bounded by userspace FDs.
       $pressured = $isHTTP1
          && self::$pressured
          && ($Response->stream === false || $Request->method === 'HEAD')
-         && $Response->chunked === false
+         && ($Response->chunked === false || self::$meminfo)
          && (self::$meminfo || $Request->method === 'HEAD' || strlen($Response->Body->raw) < self::ADAPTIVE_CLOSE_MAX_BYTES);
       if ($pressured) {
          if ($Request->protocol === 'HTTP/1.1') {

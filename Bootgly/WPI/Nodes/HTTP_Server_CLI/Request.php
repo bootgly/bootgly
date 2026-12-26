@@ -1072,6 +1072,22 @@ class Request
    }
 
    /**
+    * Release the fixed deferred-generation reservation (`SNAPSHOT` +
+    * `GENERATION`) from the Inbound bodies share once a streaming response
+    * commits its head (`Response::open()`), leaving any retained HTTP/1 head
+    * fields and buffered request body bytes accounted (`H-HSC-8`).
+    *
+    * @internal
+    *
+    * @return int Bytes released from `Shares::Inbound`.
+    */
+   public function relax (): int
+   {
+      // :
+      return $this->Bodies?->relax(self::SNAPSHOT + self::GENERATION) ?? 0;
+   }
+
+   /**
     * Charge a deferred snapshot `$bytes` more of what it parsed from its head
     * after it was taken; refuse the parse when they do not fit.
     *

@@ -169,6 +169,16 @@ trait Raw
          );
       }
 
+      // ? Single-head backstop (HTTP/1.x): a response or exchange whose head
+      //   was already committed via `Response::open()` / `SSE::open()` must
+      //   never mutate `$Package` (e.g. `closeAfterWrite`) or serialize a
+      //   second head (`R7-S1` / `R8-C2`).
+      if ($this->committed || ($this->Exchange !== null && $this->Exchange->committed)) {
+         $length = 0;
+
+         return '';
+      }
+
       // ? A streamed file that closes the connection once it is sent
       //   (`upload(close: true)`, the default) ends it as `Connection: close`
       //   does (RFC 9112 §9.6): the head says so, and nothing pipelined

@@ -599,6 +599,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          if ($Config->deferredEviction !== null) {
             Response::$deferredEviction = $Config->deferredEviction;
          }
+         if ($Config->maxStreams !== null) {
+            Response::$maxStreams = $Config->maxStreams;
+         }
          if ($Config->Resources !== null) {
             self::$Response->Resources->load($Config->Resources);
          }

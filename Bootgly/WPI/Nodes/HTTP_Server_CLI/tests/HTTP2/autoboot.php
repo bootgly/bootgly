@@ -21,6 +21,7 @@ use function ftruncate;
 use function glob;
 use function is_array;
 use function is_file;
+use function json_decode;
 use function json_encode;
 use function min;
 use function sha1_file;
@@ -28,6 +29,7 @@ use function sprintf;
 use function str_repeat;
 use function str_starts_with;
 use function strlen;
+use function strpos;
 use function strtok;
 use function substr;
 use function unlink;
@@ -48,7 +50,10 @@ use Bootgly\WPI\Endpoints\Servers\Ownership;
 use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers\Shares;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages;
+use Bootgly\WPI\Modules\HTTP\Client\SSE as ClientSSE;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response as ClientResponse;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies\Refusal;
@@ -58,6 +63,9 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_Testing;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Events;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\HTTP as HTTPResource;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\SSE;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\Stream;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authenticating;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authentication;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authentication\Bearer;
@@ -157,9 +165,11 @@ return new Suite(
       )), deferred: true, timeout: 1.5);
       $Decompression = new Decompression;
       $DecompressionLayered = new Decompression(maxLayers: 2);
+      // ! Phase 6 (`RSRC-21`): Close-hook observations keyed by stream tag
+      $rsrc21Closed = [];
       $HTTP_Server_CLI->on(
          Events::RequestReceived,
-         function ($Request, Response $Response) use (&$hooked, &$holdHooks, &$capSent, &$capHooks, &$armed, &$Pressure, &$connectionCap, &$Retained, $Teardown, $Mode, $Decompression, $DecompressionLayered): Response {
+         function ($Request, Response $Response) use (&$hooked, &$holdHooks, &$capSent, &$capHooks, &$armed, &$Pressure, &$connectionCap, &$Retained, &$rsrc21Closed, $Teardown, $Mode, $Decompression, $DecompressionLayered): Response {
             if ($Request->URI === '/decompression' || $Request->URI === '/decompression/layered') {
                $Middleware = $Request->URI === '/decompression/layered' ? $DecompressionLayered : $Decompression;
 
@@ -697,6 +707,136 @@ return new Suite(
                });
             }
 
+            // # Phase 6 (v1.6.0): live streaming deferral routes (8.13)
+            if ($Request->URI === '/phase6/metrics') {
+               return $Response->JSON->send([
+                  'transport' => Buffers::measure(Shares::Transport),
+                  'inbound' => Buffers::measure(Shares::Inbound),
+                  'streams' => Response::$streams,
+               ]);
+            }
+            if (str_starts_with($Request->URI, '/phase6/relay-sse')) {
+               $upPort = (int) ($Request->queries['up'] ?? 0);
+               $mode = (string) ($Request->queries['mode'] ?? 'sse');
+               $watermark = $mode === 'flood' ? 16_384 : 65_536;
+
+               return $Response->defer(static function (Response $R) use ($upPort, $mode, $watermark): void {
+                  $Upstream = $R->mount(new HTTPResource(
+                     host: '127.0.0.1',
+                     port: $upPort,
+                     timeout: 15,
+                     connectTimeout: 5,
+                     enableHTTP2: false,
+                  ), 'Phase6Up');
+                  $R->SSE->heartbeat = 0;
+                  $R->SSE->stream(static function (SSE $SSE) use ($Upstream, $mode): void {
+                     $Decoder = new ClientSSE;
+                     $Upstream->request(
+                        method: 'GET',
+                        URI: $mode === 'flood' ? '/upstream/flood' : '/upstream/sse',
+                        Sink: static function (string $chunk, ClientResponse $Up) use ($SSE, $Decoder, $Upstream): null|false {
+                           foreach ($Decoder->feed($chunk) as $Event) {
+                              if ($SSE->send($Event->data, event: $Event->event, id: $Event->id) === false) {
+                                 $Upstream->cancel($Up);
+
+                                 return false;
+                              }
+                           }
+
+                           return null;
+                        }
+                     );
+                  }, watermark: $watermark);
+               });
+            }
+            if (str_starts_with($Request->URI, '/phase6/relay-ndjson')) {
+               $upPort = (int) ($Request->queries['up'] ?? 0);
+
+               return $Response->defer(static function (Response $R) use ($upPort): void {
+                  $Upstream = $R->mount(new HTTPResource(
+                     host: '127.0.0.1',
+                     port: $upPort,
+                     timeout: 15,
+                     connectTimeout: 5,
+                     enableHTTP2: false,
+                  ), 'Phase6Up');
+                  $Stream = $R->Stream->open(Stream::NDJSON);
+                  if ($Stream->closed) {
+                     return;
+                  }
+                  $buf = '';
+                  $count = 0;
+                  $Upstream->request(
+                     method: 'GET',
+                     URI: '/upstream/ndjson',
+                     Sink: static function (string $chunk) use ($Stream, &$buf, &$count): null|false {
+                        $buf .= $chunk;
+                        while (($nl = strpos($buf, "\n")) !== false) {
+                           $line = substr($buf, 0, $nl);
+                           $buf = substr($buf, $nl + 1);
+                           if ($line !== '') {
+                              $row = json_decode($line, true);
+                              if (is_array($row)) {
+                                 $row['relayed'] = true;
+                                 $count++;
+                                 if ($Stream->emit($row) === false) {
+                                    return false;
+                                 }
+                              }
+                           }
+                        }
+
+                        return null;
+                     }
+                  );
+                  $Stream->close(['x-relayed' => (string) $count]);
+               });
+            }
+            if (str_starts_with($Request->URI, '/phase6/rsrc21-report')) {
+               $report = $rsrc21Closed;
+               $rsrc21Closed = [];
+               return $Response->JSON->send($report);
+            }
+            if (str_starts_with($Request->URI, '/phase6/rsrc21')) {
+               $tag = (string) ($Request->queries['tag'] ?? '');
+               $ticks = 0;
+               $SSE = $Response->SSE;
+               $SSE->heartbeat = 0;
+               $SSE->open(
+                  Tick: static function (SSE $S) use (&$ticks): void {
+                     $ticks++;
+                     $Cur = WPI->Request;
+                     $S->send([
+                        'tick' => $ticks,
+                        'URI' => $Cur->URI,
+                        'auth' => $Cur->headers['authorization'] ?? '',
+                        'cookie' => $Cur->Cookies->get('who'),
+                     ]);
+                     if ($ticks >= 2) {
+                        $S->close();
+                     }
+                  },
+                  interval: 0.15,
+                  Close: static function () use (&$rsrc21Closed, $tag): void {
+                     $Cur = WPI->Request;
+                     $rsrc21Closed[$tag] = [
+                        'URI' => $Cur->URI,
+                        'auth' => $Cur->headers['authorization'] ?? '',
+                        'cookie' => $Cur->Cookies->get('who'),
+                     ];
+                  }
+               );
+
+               return $Response;
+            }
+            if ($Request->URI === '/phase6/throw-mid') {
+               return $Response->defer(static function (Response $R): void {
+                  $S = $R->Stream->open('text/plain');
+                  $S->write('before-boom');
+                  throw new RuntimeException('live-post-head-boom');
+               });
+            }
+
             return $Response->send("method={$Request->method};uri={$Request->URI};protocol={$Request->protocol};body={$Request->input}");
          }
       );
@@ -804,5 +944,7 @@ return new Suite(
       '8.11-multipart_form',
       // # 1.6.0 (Phase 5): HTTP/2 server streaming (early 401 + 100x zero-churn, full-duplex + trailers, sibling isolation, BodyParser, DEC-5)
       '8.12-server_streaming',
+      // # 1.6.0 (Phase 6): live streaming deferral relay, backpressure, RSRC-21 & single-head guarantee
+      '8.13-streaming_deferral',
    ]
 );

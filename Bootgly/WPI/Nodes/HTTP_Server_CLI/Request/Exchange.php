@@ -95,6 +95,12 @@ final class Exchange implements Disconnecting, Lease
     */
    public private(set) bool $finished = false;
    /**
+    * Whether a response head has already been committed onto the wire for this
+    * exchange (`Response::open()` / `SSE::open()`). Shared across sibling
+    * `Response` clones so none can emit a second head (`R7-S1`).
+    */
+   public private(set) bool $committed = false;
+   /**
     * Active deferred selection lease carried directly on this exchange.
     *
     * Checked against `$Lease->settled` on read so `Cancellation::settle()`
@@ -864,8 +870,9 @@ final class Exchange implements Disconnecting, Lease
 
                return;
             }
-            // ? Unanswered, or asked to close: nothing may follow
-            if ($code === null || $close) {
+            // ? Unanswered, asked to close, or already marked close-after-write/drain
+            //   (e.g. a pressured chunked streaming response, H-HSC-34): nothing may follow
+            if ($code === null || $close || $Package->closeAfterWrite || $Package->closeAfterDrain) {
                $Package->closeAfterDrain = true;
                $Package->writing($Socket);
 
@@ -959,6 +966,15 @@ final class Exchange implements Disconnecting, Lease
       $this->Observers[] = $Observer;
 
       return true;
+   }
+
+   /**
+    * Record that the response head for this exchange has been committed onto
+    * the wire so sibling `Response` clones cannot emit a second head (`R7-S1`).
+    */
+   public function commit (): void
+   {
+      $this->committed = true;
    }
 
    /**

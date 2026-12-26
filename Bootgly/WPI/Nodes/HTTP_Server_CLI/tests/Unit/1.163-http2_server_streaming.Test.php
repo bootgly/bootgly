@@ -103,6 +103,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Eviction;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Evictions;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Protocol;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Timeout;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Writer;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\AccessLog;
@@ -2918,10 +2919,20 @@ return new Test(
             }
             if ($Req->URI === '/post-timeout') {
                return $Res->defer(static function (Response $S): void {
-                  $W = $S->open(code: 200);
+                  // Phase 6: deferredTimeout stops at head commitment; producer
+                  // idleTimeout bounds post-head silence and maps to ENHANCE_YOUR_CALM.
+                  $W = $S->open(code: 200, idleTimeout: 0.05);
                   $W->write('slow');
                   $S->sleep(5);
-               }, timeout: 0.05);
+               });
+            }
+            if ($Req->URI === '/post-timeout-throw') {
+               return $Res->defer(static function (Response $S): void {
+                  // Pins Response::loop() Writer::classify(Timeout) while Writer is open.
+                  $W = $S->open(code: 200);
+                  $W->write('throwing-timeout');
+                  throw new Timeout(0.05);
+               });
             }
             if ($Req->URI === '/extra-guards') {
                return $Res->defer(static function (Response $S) use ($DummyProto, &$extraOpenGuards, &$SharedWriter): void {
@@ -2978,7 +2989,7 @@ return new Test(
                   // Trigger peer RST_STREAM synchronously while this Fiber is running so
                   // `Evictions::$pending > 0` is armed BEFORE `$W->write()` executes (kills I16!).
                   if ($Conn13a2 !== null && is_resource($Sock13a2) && is_resource($Peer13a2)) {
-                     fwrite($Peer13a2, Frame::pack(HTTP2::FRAME_RST_STREAM, 0, 9, pack('N', Errors::Cancel->value)));
+                     fwrite($Peer13a2, Frame::pack(HTTP2::FRAME_RST_STREAM, 0, 17, pack('N', Errors::Cancel->value)));
                      $Conn13a2->reading($Sock13a2);
                   }
                   try {
@@ -3044,12 +3055,14 @@ return new Test(
 
          // Normal-window connection for post-head error RST codes, open() guards, cross-Fiber & pre-write Eviction
          [$Conn13a2, $Sock13a2, $Peer13a2] = $newH2('10.50.13.6');
-         // Post-head LengthMismatch (stream 1 -> PROTOCOL_ERROR) & post-head Timeout (stream 3 -> ENHANCE_YOUR_CALM)
+         // Post-head LengthMismatch (stream 1 -> PROTOCOL_ERROR), idleTimeout (stream 3 -> ENHANCE_YOUR_CALM),
+         // & open-Writer Timeout throw (stream 11 -> ENHANCE_YOUR_CALM)
          fwrite(
             $Peer13a2,
             $headersFrame(1, 'POST', '/post-len', [['content-length', '10']], false)
             . $dataFrame(1, 'short', true)
             . $headersFrame(3, 'GET', '/post-timeout', [], true)
+            . $headersFrame(11, 'GET', '/post-timeout-throw', [], true)
          );
          $Conn13a2->reading($Sock13a2);
          $Select->defer((int) hrtime(true) + 80_000_000, static function () use ($Select): void {
@@ -3062,6 +3075,7 @@ return new Test(
          [$fPostErrs] = $parseFrames($drain($Peer13a2));
          $postLenRst = -1;
          $postTimeoutRst = -1;
+         $postTimeoutThrowRst = -1;
          foreach ($fPostErrs as $fr) {
             if ($fr['type'] === HTTP2::FRAME_RST_STREAM) {
                $ec = (int) (unpack('N', $fr['payload'])[1] ?? -1);
@@ -3071,15 +3085,18 @@ return new Test(
                if ($fr['stream'] === 3) {
                   $postTimeoutRst = $ec;
                }
+               if ($fr['stream'] === 11) {
+                  $postTimeoutThrowRst = $ec;
+               }
             }
          }
 
-         // Extra open() guards (stream 5) + cross-Fiber write attempt (stream 7) + pre-write Eviction (stream 9)
+         // Extra open() guards (stream 13) + cross-Fiber write attempt (stream 15) + pre-write Eviction (stream 17)
          fwrite(
             $Peer13a2,
-            $headersFrame(5, 'GET', '/extra-guards', [], true)
-            . $headersFrame(7, 'GET', '/cross-fiber', [], true)
-            . $headersFrame(9, 'GET', '/pre-write-evict', [], true)
+            $headersFrame(13, 'GET', '/extra-guards', [], true)
+            . $headersFrame(15, 'GET', '/cross-fiber', [], true)
+            . $headersFrame(17, 'GET', '/pre-write-evict', [], true)
          );
          $Conn13a2->reading($Sock13a2);
          $pumpReactor($Select, 4);
@@ -3093,7 +3110,7 @@ return new Test(
          [$fExtra] = $parseFrames($drain($Peer13a2));
          $no103OnHint = true;
          foreach ($fExtra as $fr) {
-            if ($fr['stream'] === 5 && $fr['type'] === HTTP2::FRAME_HEADERS) {
+            if ($fr['stream'] === 13 && $fr['type'] === HTTP2::FRAME_HEADERS) {
                if (($decodeHeaders($fr['payload'])[':status'] ?? '') === '103') {
                   $no103OnHint = false;
                }
@@ -3191,6 +3208,7 @@ return new Test(
                'tailOnlyOk' => $tailOnlyOk,
                'postLenRst' => $postLenRst,
                'postTimeoutRst' => $postTimeoutRst,
+               'postTimeoutThrowRst' => $postTimeoutThrowRst,
                'extraOpenGuards' => $extraOpenGuards,
                'no103OnHint' => $no103OnHint,
                'crossFiberErr' => $crossFiberErr,
@@ -3210,6 +3228,7 @@ return new Test(
                'tailOnlyOk' => true,
                'postLenRst' => Errors::Protocol->value,
                'postTimeoutRst' => Errors::EnhanceYourCalm->value,
+               'postTimeoutThrowRst' => Errors::EnhanceYourCalm->value,
                'extraOpenGuards' => [
                   'status_304' => LogicException::class,
                   'status_100' => InvalidArgumentException::class,

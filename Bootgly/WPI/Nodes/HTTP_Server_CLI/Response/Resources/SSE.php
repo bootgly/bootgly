@@ -34,6 +34,7 @@ use LogicException;
 use Throwable;
 use WeakReference;
 
+use const Bootgly\WPI;
 use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ABI\Events\Selector\Probe;
 use Bootgly\ACI\Events\Repeating;
@@ -49,6 +50,8 @@ use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Modules\HTTP2\Errors;
 use Bootgly\WPI\Modules\HTTP2\Frame;
 use Bootgly\WPI\Modules\HTTP\Server\SSE as Encoder;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies\Refusal;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2\Stream;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Streaming;
@@ -56,7 +59,9 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Evictions;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Writer;
 
 
 /**
@@ -110,12 +115,23 @@ class SSE extends Resource implements Disconnecting
 
    // * Metadata
    public private(set) bool $opened = false;
-   public private(set) bool $closed = false;
+   public private(set) bool $closed = false {
+      get => $this->closed || ($this->Writer !== null && $this->Writer->closed);
+   }
    // @ Producer detached by close() while HTTP/2 backlog bytes are still
    //   parked — the supervisor survives as a drain watchdog until pump()
    //   emits the END_STREAM tail or the stall deadline resets the stream
    private bool $draining = false;
    private null|Response $Response = null;
+   // ! The request bound to this stream — restored as `WPI->Request` around
+   //   `Tick` and `Close` hooks so callbacks never read another client's
+   //   ambient request (`RSRC-21`). Released on `disconnect()` / `clean()`.
+   private null|Request $Request = null;
+   // ! Low-level streaming writer active inside `SSE::stream()`.
+   private null|Writer $Writer = null;
+   // ! Optional heartbeat timer owned by `SSE::stream()`, always cancelled in `finally`.
+   private null|Repeating $PulseLoop = null;
+   private int $pulseTimer = 0;
    // ! The response once clean() let it go — its deferred job ended without
    //   this stream opening — held weakly: the response owns this instance, so
    //   the strong edge was a cycle only the collector could break.
@@ -212,6 +228,7 @@ class SSE extends Resource implements Disconnecting
 
       // ! Request context
       if ($Request !== null) {
+         $this->Request = $Request;
          $this->protocol = $Request->protocol;
          $this->method = $Request->method;
          $this->stream = $Request->stream;
@@ -240,6 +257,13 @@ class SSE extends Resource implements Disconnecting
     */
    public function clean (): void
    {
+      if ($this->opened === false || $this->closed) {
+         $this->Request = null;
+      }
+      else {
+         $this->Request?->scrub();
+      }
+
       $Response = $this->Response;
 
       // ? Never bound, already released, or an open stream let it go
@@ -247,7 +271,9 @@ class SSE extends Resource implements Disconnecting
          return;
       }
 
-      $this->Reference = WeakReference::create($Response);
+      $this->Reference = (isSet(HTTP_Server_CLI::$Response) && $Response === HTTP_Server_CLI::$Response)
+         ? null
+         : WeakReference::create($Response);
       $this->Response = null;
    }
 
@@ -297,7 +323,11 @@ class SSE extends Resource implements Disconnecting
             'An SSE stream cannot open after upgrade(): the connection switches protocols when the response is emitted.'
          );
       }
-      if ($Response->committed || $Response->opening) {
+      if (
+         $Response->committed
+         || $Response->opening
+         || ($this->Exchange !== null && $this->Exchange->committed && $this->Exchange->finished === false)
+      ) {
          throw new LogicException(
             'An SSE stream cannot open after Response::open(): the response head was already committed.'
          );
@@ -349,6 +379,11 @@ class SSE extends Resource implements Disconnecting
          ) {
             $this->closed = true;
             return $this;
+         }
+         if ($Stream->responded) {
+            throw new LogicException(
+               'An SSE stream cannot open after Response::open(): the HTTP/2 stream already committed a head.'
+            );
          }
       }
 
@@ -407,6 +442,7 @@ class SSE extends Resource implements Disconnecting
          // @ Select the final lifecycle before HTTP/2 Stream::close() can
          //   notify transport ownership as a cancellation.
          $this->Cancellation?->finish();
+         $this->Exchange?->commit();
          $this->Exchange?->finish($Response->code);
 
          if ($this->stream !== 0) {
@@ -473,6 +509,7 @@ class SSE extends Resource implements Disconnecting
          //   processing lifecycle ended when this final head was selected; it
          //   does not span the stream lifetime.
          $Response->deferred = true;
+         $this->Request = null;
 
          // :
          return $this;
@@ -489,6 +526,7 @@ class SSE extends Resource implements Disconnecting
       //   disconnect()), so the Close hook and supervisor state must
       //   already be in place for that teardown.
       $this->opened = true;
+      $this->Exchange?->commit();
       $Loop = isSet(TCP_Server_CLI::$Event) && TCP_Server_CLI::$Event instanceof Repeating
          ? TCP_Server_CLI::$Event
          : null;
@@ -507,8 +545,15 @@ class SSE extends Resource implements Disconnecting
       // @ Release the Response from the encode pipeline and drop the
       //   worker's singleton Response reference — it is reset and reused by
       //   the next request; this unit lives on via the connection
-      //   (`decoded`) and the supervisor Timer.
+      //   (`decoded`) and the supervisor Timer. Keep a weak handle ONLY for a
+      //   private deferred clone (never the worker singleton, which is reused
+      //   for other tenants' responses) and scrub any retained POST body so
+      //   deferred `SSE::open()` never pins uncharged payload bytes (`RSRC-21`).
       $Response->deferred = true;
+      $this->Request?->scrub();
+      $this->Reference = (isSet(HTTP_Server_CLI::$Response) && $Response === HTTP_Server_CLI::$Response)
+         ? null
+         : WeakReference::create($Response);
       $this->Response = null;
 
       // @ Write the head out-of-band
@@ -640,6 +685,243 @@ class SSE extends Resource implements Disconnecting
    }
 
    /**
+    * Stream Server-Sent Events on the current live `Response::defer()` Fiber.
+    *
+    * Commits the `200` `text/event-stream` response head through
+    * `Response::open()` WITHOUT settling the deferred generation, then runs
+    * `$Work($this)` inside the same live deferred Fiber so `$Work` can freely
+    * perform outbound async I/O (`$Response->HTTP->request(..., Sink: ...)`,
+    * `$Response->Database`, `$Response->wait()`, `$Response->sleep()`) while
+    * emitting frames with `$SSE->send()` / `$SSE->ping()`.
+    *
+    * Unlike `open()`, `send()` and `ping()` inside `stream()` park the
+    * deferred Fiber when pending output reaches `$watermark` (propagating
+    * backpressure upstream). Returning from `$Work` without calling `close()`
+    * finishes the stream cleanly (`0\r\n\r\n` on HTTP/1.1 / `END_STREAM` on
+    * HTTP/2). Any uncaught error after the head was committed resets the
+    * HTTP/2 stream or closes the HTTP/1.1 connection without a terminal chunk.
+    *
+    * @param Closure(self): void $Work Producer executed on the live deferred Fiber.
+    * @param null|int|float $idleTimeout Optional producer-idle limit in seconds (`null` or `0` = disabled).
+    * @param int $watermark Per-stream pending-output byte threshold before `send()`/`ping()` parks the Fiber.
+    *
+    * @return self
+    *
+    * @throws InvalidArgumentException When `$watermark < 1` or `$idleTimeout` is negative/non-finite.
+    * @throws LogicException When called outside a live `Response::defer()` Fiber or after head commit/open/upgrade/send/upload.
+    * @throws Refusal When the worker active-stream ceiling (`Response::$maxStreams`) is reached before committing the head.
+    */
+   public function stream (
+      Closure $Work,
+      null|int|float $idleTimeout = null,
+      int $watermark = 65_536
+   ): self
+   {
+      if ($watermark < 1) {
+         throw new InvalidArgumentException('SSE::stream() requires a positive `watermark` in bytes.');
+      }
+      if ($idleTimeout !== null) {
+         $idle = (float) $idleTimeout;
+         if (is_finite($idle) === false || $idle < 0.0) {
+            throw new InvalidArgumentException(
+               'SSE::stream() requires a finite non-negative `idleTimeout` in seconds.'
+            );
+         }
+      }
+
+      if ($this->opened || $this->closed) {
+         throw new LogicException(
+            'SSE::stream() cannot open a stream that was already opened or closed.'
+         );
+      }
+
+      $Response = $this->Response ?? $this->Reference?->get();
+      if ($Response === null) {
+         throw new LogicException(
+            'SSE::stream() requires a Response bound to a live request.'
+         );
+      }
+      if ($Response->Protocol !== null) {
+         throw new LogicException(
+            'An SSE stream cannot open after upgrade(): the connection switches protocols when the response is emitted.'
+         );
+      }
+      if (
+         $Response->committed
+         || $Response->opening
+         || $this->Exchange?->committed === true
+         || $Response->Writer !== null
+      ) {
+         throw new LogicException(
+            'SSE::stream() cannot open after the response head was already committed.'
+         );
+      }
+      if ($Response->sent || $Response->stream || $Response->deferred || $this->Exchange?->finished === true) {
+         throw new LogicException(
+            'SSE::stream() cannot commit a response that was already sent, streamed, deferred, or finished.'
+         );
+      }
+
+      $Current = Fiber::getCurrent();
+      $Cancellation = Cancellation::fetch($Response);
+      if (
+         $Current === null
+         || $Cancellation === null
+         || $Cancellation->settled
+         || Cancellation::fetch($Current) !== $Cancellation
+      ) {
+         throw new LogicException(
+            'SSE::stream() must be called inside a live Response::defer() Fiber.'
+         );
+      }
+      unset($Current, $Cancellation);
+
+      // ? Unbounded event streams require HTTP/1.1+ (mirrors SSE::open())
+      if ($this->stream === 0 && $this->protocol === 'HTTP/1.0') {
+         $Response->code(505);
+
+         return $this;
+      }
+
+      // ? Pre-flight capacity & state checks BEFORE mutating `$Response->Header`
+      //   so a refused call leaves existing headers (e.g. `Cache-Control`) intact.
+      if ($Response->check() === false) {
+         throw new LogicException(
+            'SSE::stream() cannot open on a response that was already committed, sent, upgraded, or handed off.'
+         );
+      }
+      if ($this->method !== 'HEAD' && Response::admit() === false) {
+         throw new Refusal(
+            'HTTP streaming response rejected: the worker active-stream ceiling is reached.'
+         );
+      }
+
+      // ! Canonicalize SSE head fields, merging any application Cache-Control
+      //   policy with the mandatory `no-cache`.
+      $Header = $Response->Header;
+      $cache = '';
+      $masked = $Header->masked;
+      $sourcesList = isSet($masked['cache-control'])
+         ? [$Header->fields, $Header->prepared]
+         : [$Header->fields, $Header->prepared, $Header->preset];
+      /** @var array<string,string|true> $sources */
+      foreach ($sourcesList as $sources) {
+         foreach ($sources as $name => $value) {
+            if (
+               is_string($value) && $value !== ''
+               && strcasecmp($name, 'Cache-Control') === 0
+            ) {
+               $cache = $cache === '' ? $value : "{$cache}, {$value}";
+            }
+         }
+      }
+
+      // ! Snapshot `$Response->Header` before stripping SSE-owned fields so any
+      //   pre-commit failure inside `Response::open()` (post-seal `Refusal`,
+      //   throwing `Sealing`/`persist`, closed transport) restores prior headers
+      //   cleanly for in-place `catch`/`Recovering` error handlers (`R1-F3`).
+      $PrevHeader = clone $Header;
+      $Header->remove('Content-Length');
+      $Header->remove('Content-Type');
+      $Header->remove('Cache-Control');
+      $Header->remove('Transfer-Encoding');
+      $Header->remove('X-Accel-Buffering');
+
+      try {
+         $Writer = $Response->open(
+            code: 200,
+            headers: [
+               'Content-Type' => Encoder::TYPE,
+               'Cache-Control' => $this->merge($cache),
+               'X-Accel-Buffering' => 'no',
+            ],
+            watermark: $watermark,
+            idleTimeout: $idleTimeout,
+         );
+      }
+      catch (Throwable $Throwable) {
+         if ($Response->committed === false) {
+            $Response->Header = $PrevHeader;
+         }
+
+         throw $Throwable;
+      }
+
+      // ? HEAD request or immediate transport loss: never execute `$Work`
+      if ($Writer->closed) {
+         $this->closed = true;
+         $this->Request = null;
+
+         return $this;
+      }
+
+      $this->Writer = $Writer;
+      $this->opened = true;
+      $this->wrote = time();
+
+      try {
+         // @ Optional keep-alive heartbeat while `$Work` awaits upstream I/O
+         if ($this->heartbeat > 0) {
+            $Loop = isSet(TCP_Server_CLI::$Event) && TCP_Server_CLI::$Event instanceof Repeating
+               ? TCP_Server_CLI::$Event
+               : null;
+            $cadence = (float) $this->heartbeat;
+            if ($Loop !== null) {
+               try {
+                  $this->PulseLoop = $Loop;
+                  $this->pulseTimer = $Loop->repeat(
+                     $cadence,
+                     $this->pulse(...),
+                     $cadence / self::PHASES
+                  );
+               }
+               catch (InvalidArgumentException) {
+                  $this->PulseLoop = null;
+               }
+            }
+            else if ($this->heartbeat <= PHP_INT_MAX - time()) {
+               $timer = Timer::add(interval: $this->heartbeat, handler: $this->pulse(...));
+               if ($timer !== false) {
+                  $this->pulseTimer = $timer;
+               }
+            }
+         }
+
+         if ($this->retry > 0) {
+            if ($Writer->write(Encoder::encode(null, retry: $this->retry)) === false) {
+               $this->closed = true;
+
+               return $this;
+            }
+            $this->wrote = time();
+         }
+
+         $Work($this);
+
+         if ($this->closed === false && $Writer->closed === false) { // @phpstan-ignore identical.alwaysTrue ($Work may close the stream)
+            $Writer->close();
+         }
+      }
+      catch (Throwable $Throwable) {
+         $this->closed = true;
+         if ($Writer->closed === false) {
+            $Writer->abort(Writer::classify($Throwable));
+         }
+
+         throw $Throwable;
+      }
+      finally {
+         $this->silence();
+         $this->Writer = null;
+         $this->Request = null;
+         $this->closed = true;
+      }
+
+      // :
+      return $this;
+   }
+
+   /**
     * Send one event. Non-string `$data` is JSON-encoded.
     *
     * `true` means the payload was ACCEPTED into the bounded transport
@@ -650,6 +932,9 @@ class SSE extends Resource implements Disconnecting
     */
    public function send (mixed $data, null|string $event = null, null|string $id = null): bool
    {
+      if ($this->Writer !== null && Evictions::$pending > 0) {
+         Evictions::check();
+      }
       // ?
       if ($this->opened === false || $this->closed || $this->draining) {
          return false;
@@ -661,8 +946,21 @@ class SSE extends Resource implements Disconnecting
          return false;
       }
 
+      $payload = Encoder::encode($raw, $event, $id);
+      if ($this->Writer !== null) {
+         $accepted = $this->Writer->write($payload);
+         if ($accepted) {
+            $this->wrote = time();
+         }
+         else if ($this->Writer->closed) {
+            $this->closed = true;
+         }
+
+         return $accepted;
+      }
+
       // :
-      return $this->write(Encoder::encode($raw, $event, $id));
+      return $this->write($payload);
    }
 
    /**
@@ -670,13 +968,29 @@ class SSE extends Resource implements Disconnecting
     */
    public function ping (string $comment = ''): bool
    {
+      if ($this->Writer !== null && Evictions::$pending > 0) {
+         Evictions::check();
+      }
       // ?
       if ($this->opened === false || $this->closed || $this->draining) {
          return false;
       }
 
+      $payload = Encoder::comment($comment);
+      if ($this->Writer !== null) {
+         $accepted = $this->Writer->write($payload);
+         if ($accepted) {
+            $this->wrote = time();
+         }
+         else if ($this->Writer->closed) {
+            $this->closed = true;
+         }
+
+         return $accepted;
+      }
+
       // :
-      return $this->write(Encoder::comment($comment));
+      return $this->write($payload);
    }
 
    /**
@@ -771,7 +1085,7 @@ class SSE extends Resource implements Disconnecting
       if ($due && $this->Tick !== null) {
          $this->ticked = time();
          try {
-            ($this->Tick)($this);
+            $this->invoke($this->Tick);
          }
          catch (Throwable $Throwable) {
             Throwables::notify($Throwable, ['origin' => 'sse.tick']);
@@ -799,6 +1113,15 @@ class SSE extends Resource implements Disconnecting
     */
    public function close (): void
    {
+      if ($this->Writer !== null) {
+         $Writer = $this->Writer;
+         $this->closed = true;
+         $this->silence();
+         $Writer->close();
+
+         return;
+      }
+
       // ? Already draining — the supervisor owns the rest of the teardown
       if ($this->draining) {
          return;
@@ -966,6 +1289,7 @@ class SSE extends Resource implements Disconnecting
 
       // # Hook (exactly once)
       $this->notify();
+      $this->Request = null;
    }
 
    /**
@@ -986,10 +1310,113 @@ class SSE extends Resource implements Disconnecting
 
       // @
       try {
-         $Close($this);
+         $this->invoke($Close);
       }
       catch (Throwable $Throwable) {
          Throwables::notify($Throwable, ['origin' => 'sse.close']);
+      }
+   }
+
+   /**
+    * Invoke a `Tick` or `Close` hook under this stream's own captured Request
+    * (and Response, when still alive) so ambient `WPI->Request` reads observe
+    * this stream's request instead of another client's (`RSRC-21`), restoring
+    * the previous bindings unconditionally in `finally`.
+    *
+    * @param Closure(self): void $Hook
+    */
+   private function invoke (Closure $Hook): void
+   {
+      $WPI = WPI;
+      $StreamRequest = $this->Request;
+      $Candidate = $this->Response ?? $this->Reference?->get();
+      // ! Never bind the worker's reusable singleton Response (which holds
+      //   another tenant's Body, Set-Cookie, and live socket once `open()`
+      //   returned): bind only a private deferred clone belonging to this
+      //   stream's Request, or an inert stand-in otherwise (`RSRC-21`).
+      $StreamResponse = (
+         $Candidate !== null
+         && (isSet(HTTP_Server_CLI::$Response) === false || $Candidate !== HTTP_Server_CLI::$Response)
+         && ($StreamRequest === null || $Candidate->Request === $StreamRequest)
+      )
+         ? $Candidate
+         : Response::substitute();
+
+      $hadRequest = isSet($WPI->Request);
+      $PreviousRequest = $hadRequest ? $WPI->Request : null;
+      $hadResponse = isSet($WPI->Response);
+      $PreviousResponse = $hadResponse ? $WPI->Response : null;
+
+      if ($StreamRequest !== null) {
+         $WPI->Request = $StreamRequest;
+      }
+      $WPI->Response = $StreamResponse;
+
+      try {
+         $Hook($this);
+      }
+      finally {
+         if ($hadResponse) {
+            $WPI->Response = $PreviousResponse;
+         }
+         else {
+            unset($WPI->Response); // @phpstan-ignore unset.possiblyHookedProperty
+         }
+         if ($StreamRequest !== null) {
+            if ($hadRequest) {
+               $WPI->Request = $PreviousRequest;
+            }
+            else {
+               unset($WPI->Request); // @phpstan-ignore unset.possiblyHookedProperty
+            }
+         }
+      }
+   }
+
+   /**
+    * Heartbeat callback for `SSE::stream()`: emits a non-parking keep-alive
+    * comment when `$Work` has been write-silent for at least `$heartbeat`
+    * seconds and the stream is not backpressured.
+    */
+   private function pulse (): void
+   {
+      if ($this->closed || $this->Writer === null) {
+         if ($this->Writer !== null && $this->Writer->closed) {
+            $this->closed = true;
+         }
+         $this->silence();
+
+         return;
+      }
+      if ($this->heartbeat > 0 && (time() - $this->wrote) >= $this->heartbeat) {
+         if ($this->Writer->pulse(Encoder::comment(''))) {
+            $this->wrote = time();
+         }
+         else if ($this->Writer->closed) { // @phpstan-ignore if.alwaysFalse (pulse() may tear down Writer on write error)
+            $this->closed = true;
+            $this->silence();
+         }
+      }
+   }
+
+   /**
+    * Stop the `SSE::stream()` keep-alive heartbeat timer.
+    */
+   private function silence (): void
+   {
+      $Loop = $this->PulseLoop;
+      $this->PulseLoop = null;
+      $timer = $this->pulseTimer;
+      $this->pulseTimer = 0;
+
+      if ($timer === 0) {
+         return;
+      }
+      if ($Loop !== null) {
+         $Loop->cancel($timer);
+      }
+      else {
+         Timer::del($timer);
       }
    }
 

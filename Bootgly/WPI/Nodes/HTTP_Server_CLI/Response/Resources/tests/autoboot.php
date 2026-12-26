@@ -57,5 +57,7 @@ return new Suite(
       '1.27-eviction_drain_and_stop',
       // # 1.6.0: HTTP resource streaming $Sink/$Source on deferred Fiber, trailers & cancel()
       '1.28-http_resource_streaming',
+      // # 1.6.0: Streaming deferral (SSE->stream, Response->Stream, limits/H-HSC-8, RSRC-21, H-HSC-34)
+      '1.29-streaming_deferral',
    ]
 );

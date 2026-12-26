@@ -42,6 +42,11 @@ class Configs implements Configuring
     * leaves (`false` = destroy the Fiber directly, the 1.x default).
     */
    public private(set) null|bool $deferredEviction;
+   /**
+    * Maximum concurrent open streaming responses (`Response::open()`,
+    * `$Response->Stream`, `$Response->SSE->stream()`) per worker (`0` = unbounded).
+    */
+   public private(set) null|int $maxStreams;
 
 
    /**
@@ -49,16 +54,24 @@ class Configs implements Configuring
     * @param null|array<array-key,mixed> $Resources Lazy response resource factories, by name — every value must be a Closure.
     * @param null|int|float $deferredTimeout Default budget in seconds for deferred responses (`0` = unbounded).
     * @param null|bool $deferredEviction Whether deferred responses throw `Response\Eviction` when their client leaves.
+    * @param null|int $maxStreams Maximum concurrent open streaming responses per worker (`0` = unbounded).
     *
-    * @throws InvalidArgumentException When a factory is not a named Closure.
+    * @throws InvalidArgumentException When a factory is not a named Closure or `$maxStreams` is negative.
     */
    public function __construct (
       Argument $Named = Argument::Undefined,
       null|array $Resources = null,
       null|int|float $deferredTimeout = null,
-      null|bool $deferredEviction = null
+      null|bool $deferredEviction = null,
+      null|int $maxStreams = null
    )
    {
+      if ($maxStreams !== null && $maxStreams < 0) {
+         throw new InvalidArgumentException(
+            'Response\Configs requires a non-negative `maxStreams` limit.'
+         );
+      }
+
       // ? Validate here, not at apply time — a factory rejected halfway through
       //   `configure()` would leave the Configs applied before it in place
       if ($Resources !== null) {
@@ -81,5 +94,6 @@ class Configs implements Configuring
       $this->Resources = $Resources;
       $this->deferredTimeout = $deferredTimeout;
       $this->deferredEviction = $deferredEviction;
+      $this->maxStreams = $maxStreams;
    }
 }

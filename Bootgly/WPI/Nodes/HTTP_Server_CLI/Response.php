@@ -12,6 +12,7 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI;
 
 
 use const BOOTGLY_PROJECT;
+use const PHP_INT_MAX;
 use const STR_PAD_LEFT;
 use const ZLIB_ENCODING_DEFLATE;
 use const ZLIB_ENCODING_GZIP;
@@ -32,11 +33,16 @@ use function gzcompress;
 use function gzdeflate;
 use function gzencode;
 use function hrtime;
+use function ini_get;
+use function ini_parse_quantity;
 use function intdiv;
 use function is_a;
 use function is_array;
+use function is_finite;
 use function is_resource;
 use function is_string;
+use function max;
+use function memory_get_usage;
 use function microtime;
 use function min;
 use function preg_match;
@@ -124,6 +130,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\Negotiation as Negotiat
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\Plaintext as PlaintextResource;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\Pre as PreResource;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\SSE as SSEResource;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\Stream as StreamResource;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\View as ViewResource;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\XML as XMLResource;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Timeout;
@@ -143,6 +150,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Sealing;
  * @property-read PlaintextResource $Plaintext
  * @property-read PreResource $Pre
  * @property-read SSEResource $SSE
+ * @property-read StreamResource $Stream
  * @property-read ViewResource $View
  * @property-read XMLResource $XML
  */
@@ -167,6 +175,13 @@ class Response extends Server\Response
     * `defer(..., evict:)` argument takes precedence.
     */
    public static bool $deferredEviction = false;
+   /**
+    * Maximum concurrent open streaming responses (`Response::open()`,
+    * `$Response->Stream`, `$Response->SSE->stream()`) per worker (`0` = unbounded,
+    * still bounded by finite PHP `memory_limit` headroom).
+    * Enforced before committing the response head (`503` via `Refusal`, H-HSC-8).
+    */
+   public static int $maxStreams = 2_048;
 
    // * Data
    // # Content
@@ -295,8 +310,30 @@ class Response extends Server\Response
    public private(set) bool $committed = false;
    /** Active low-level streaming response writer opened by `open()`. */
    public private(set) null|Writer $Writer = null;
+   /** Active open streaming deferrals currently live on this worker (H-HSC-8). */
+   public private(set) static int $streams = 0;
+   /** Whether this Response generation currently holds one slot in `self::$streams`. */
+   private bool $counted = false;
+   /** Whether a counted stream on this Response has retired (post-stream Fiber must be confined if it parks). */
+   private bool $retired = false;
+   /** Whether post-stream `Shares::Inbound` + hard-cancel confinement has been applied. */
+   private bool $confined = false;
+   /** Active deferral budget (`deferredTimeout` / `defer(timeout:)`) for post-stream re-arm. */
+   private int|float $budget = 0;
+   /** Last observed `ini_get('memory_limit')` string for stream OOM headroom checks. */
+   private static null|string $memorySpec = null;
+   /** Parsed `memory_limit` in bytes (`0` = unlimited). */
+   private static int $memoryLimit = 0;
    /** @var null|Closure(Decoder_HTTP2, int, HTTP2Errors): void */
    private static null|Closure $ResetHTTP2 = null;
+   /**
+    * Post-stream `Shares::Inbound` holds indexed by confined Response so
+    * `$Settler` can release them BEFORE `Evictions::evict()` reserves its own
+    * `POOL_SHARE` (avoiding a transient 2× spike, R5-C2).
+    *
+    * @var null|WeakMap<self, Buffers>
+    */
+   private static null|WeakMap $Confines = null;
    // # Deferred
    public bool $deferred;
    /**
@@ -618,8 +655,12 @@ class Response extends Server\Response
       $this->Deadline = null;
       $this->Contexts = [];
       $this->opening = false;
-      $this->committed = false;
+      $this->committed = $this->committed || ($Exchange !== null && $Exchange->committed && $Exchange->finished === false);
       $this->Writer = null;
+      $this->counted = false;
+      $this->retired = false;
+      $this->confined = false;
+      $this->budget = 0;
 
       // / Resources
       $Attacher = self::$Attacher ??= static fn (
@@ -665,6 +706,12 @@ class Response extends Server\Response
     */
    public function __invoke (int $code = 200, array $headers = [], string $body = ''): self
    {
+      if ($this->committed || $this->opening || ($this->Exchange !== null && $this->Exchange->committed)) {
+         throw new LogicException(
+            '__invoke() after open(): the response head was already committed.'
+         );
+      }
+
       // ! A 101 is never a status this sets: `code()` throws on any
       //   informational status (a copy that kept an upgrade's 101 included)
       //   and cancels a pending switch on any other
@@ -764,6 +811,21 @@ class Response extends Server\Response
          $this->opening = false;
          $this->committed = false;
          $this->Writer = null;
+         $this->budget = 0;
+         $this->retired = false;
+         if ($this->confined) {
+            $this->confined = false;
+            if (self::$Confines !== null && isSet(self::$Confines[$this])) {
+               self::$Confines[$this]->release();
+               unset(self::$Confines[$this]);
+            }
+         }
+         if ($this->counted) {
+            $this->counted = false;
+            if (self::$streams > 0) {
+               self::$streams--;
+            }
+         }
       }
       $this->Header->clean();
       $this->Body->raw = '';
@@ -937,8 +999,10 @@ class Response extends Server\Response
     * built that Header's Cookies: the first read builds them
     * (`Header::__get()`), and they refer back to the Header — that pair is
     * then left to the cycle collector.
+    *
+    * @internal
     */
-   private static function substitute (): self
+   public static function substitute (): self
    {
       $Inert = new self;
       $Inert->deferred = true;
@@ -968,6 +1032,12 @@ class Response extends Server\Response
     */
    public function authenticate (Authentication $Method): self
    {
+      if ($this->committed || $this->opening || ($this->Exchange !== null && $this->Exchange->committed)) {
+         throw new LogicException(
+            'authenticate() after open(): the response head was already committed.'
+         );
+      }
+
       $this->code( 401);
 
       if ($Method instanceof Authentication\Basic) {
@@ -998,7 +1068,7 @@ class Response extends Server\Response
             'append() after upgrade(): the connection switches protocols when this response is emitted.'
          );
       }
-      if ($this->committed || $this->opening) {
+      if ($this->committed || $this->opening || ($this->Exchange !== null && $this->Exchange->committed)) {
          throw new LogicException(
             'append() after open(): the response head was already committed; write chunks through the Writer.'
          );
@@ -1091,6 +1161,7 @@ class Response extends Server\Response
          || $this->sent
          || $this->opening
          || $this->committed
+         || $this->Exchange?->committed === true
          || $this->Protocol !== null
          || $this->Cancellation?->settled === true
          || $this->Exchange?->finished === true
@@ -1130,10 +1201,11 @@ class Response extends Server\Response
       if ($Request->stream !== 0) {
          $H2 = $Package->decoded;
 
-         // ? Stream already reset — the hint has no destination
+         // ? Stream already reset or head committed — the hint has no destination
          if (
             $H2 instanceof Decoder_HTTP2 === false
             || isSet($H2->Streams[$Request->stream]) === false
+            || $H2->Streams[$Request->stream]->responded
          ) {
             return $this;
          }
@@ -1202,6 +1274,12 @@ class Response extends Server\Response
     */
    public function redirect (string $URI, int|null $code = null, bool $allowExternal = false): self
    {
+      if ($this->committed || $this->opening || ($this->Exchange !== null && $this->Exchange->committed)) {
+         throw new LogicException(
+            'redirect() after open(): the response head was already committed.'
+         );
+      }
+
       // ! Reject before any redirect classification or header normalization.
       //   Header::set() removes CR/LF and permits HTAB, so sanitizing there can
       //   join a split executable scheme after this method has already checked
@@ -1272,7 +1350,7 @@ class Response extends Server\Response
     */
    public function code (int $code): self
    {
-      if ($this->committed) {
+      if ($this->committed || ($this->Exchange !== null && $this->Exchange->committed)) {
          throw new LogicException(
             'code() after open(): the response head was already committed.'
          );
@@ -1340,7 +1418,7 @@ class Response extends Server\Response
             'send() after upgrade(): the connection switches protocols when this response is emitted.'
          );
       }
-      if ($this->committed || $this->opening) {
+      if ($this->committed || $this->opening || ($this->Exchange !== null && $this->Exchange->committed)) {
          throw new LogicException(
             'send() after open(): the response head was already committed; write chunks through the Writer.'
          );
@@ -1400,7 +1478,7 @@ class Response extends Server\Response
             'upload() after upgrade(): the connection switches protocols when this response is emitted.'
          );
       }
-      if ($this->committed || $this->opening) {
+      if ($this->committed || $this->opening || ($this->Exchange !== null && $this->Exchange->committed)) {
          throw new LogicException(
             'upload() after open(): the response head was already committed; write chunks through the Writer.'
          );
@@ -1723,7 +1801,14 @@ class Response extends Server\Response
       if ($this->Protocol !== null) {
          throw new LogicException('upgrade() was already called on this Response.');
       }
-      if ($this->sent || $this->stream || $this->deferred || $this->opening || $this->committed) {
+      if (
+         $this->sent
+         || $this->stream
+         || $this->deferred
+         || $this->opening
+         || $this->committed
+         || $this->Exchange?->committed === true
+      ) {
          throw new LogicException(
             'upgrade() after the response was sent, streamed, committed or deferred: the connection already answers HTTP.'
          );
@@ -2180,8 +2265,12 @@ class Response extends Server\Response
                $Recovered = $Middleware->recover($Request, $Response, $Throwable);
             }
             catch (Throwable $Rethrown) {
-               // ? The client left while it waited: nobody is left to answer
-               if ($Response->Cancellation?->settled === true) {
+               // ? The client left while it waited, or the boundary already
+               //   committed a streamed head before throwing: never offer to
+               //   outer boundaries or Catcher (single-head guarantee).
+               if ($Response->Cancellation?->settled === true || $Response->committed) {
+                  $Throwable = $Rethrown;
+
                   return null;
                }
 
@@ -2194,6 +2283,10 @@ class Response extends Server\Response
             //   Eviction and declined/returned: nobody is left to answer
             if ($Response->Cancellation?->settled === true) {
                return null;
+            }
+            // ? The boundary committed a streamed head on `$Response`
+            if ($Response->committed) {
+               return $Response;
             }
 
             // ?: The first answer wins. A deferred Response bound to no
@@ -2245,8 +2338,8 @@ class Response extends Server\Response
       // @@ Innermost → outermost
       foreach ([$RouteMiddlewares, $GlobalMiddlewares] as $Middlewares) {
          for ($i = count($Middlewares) - 1; $i >= 0; $i--) {
-            // ? Stop walking outer seals once the client left or generation settled
-            if ($Response->Cancellation?->settled === true) {
+            // ? Stop walking outer seals once the client left, generation settled, or stream head committed
+            if ($Response->Cancellation?->settled === true || $Response->committed) {
                return;
             }
 
@@ -2266,7 +2359,7 @@ class Response extends Server\Response
     * each expiry. Returns the armed deadline — the caller stops it — or null
     * when nothing can bound the walk (no reactor scheduler, no Fiber).
     */
-   private static function bound (int|float $budget): null|Deadline
+   private static function bound (int|float $budget, null|Cancellation $Cancellation = null): null|Deadline
    {
       $Event = TCP_Server_CLI::$Event;
       $Current = Fiber::getCurrent();
@@ -2278,7 +2371,7 @@ class Response extends Server\Response
       $Walk = new Deadline(
          $Event,
          $Current,
-         null,
+         $Cancellation,
          $budget,
          static fn (int|float $budget): Timeout => new Timeout($budget)
       );
@@ -2455,18 +2548,29 @@ class Response extends Server\Response
     * @param null|int $code Final HTTP status (`>= 200`, excluding `204` and `304`), or `null` to keep `$this->code`.
     * @param array<string, string> $headers Extra response headers merged before committing the head.
     * @param int $watermark Per-stream pending-output byte threshold before `Writer::write()` parks the Fiber.
+    * @param null|int|float $idleTimeout Optional producer-idle limit in seconds after head commit (`null` or `0` = disabled).
     *
-    * @throws InvalidArgumentException When `$watermark < 1` or `$code` is informational/invalid.
+    * @throws InvalidArgumentException When `$watermark < 1`, `$idleTimeout` is negative/non-finite, or `$code` is informational/invalid.
     * @throws LogicException When called outside a live `Response::defer()` Fiber, after head commitment/upgrade/send/upload, or with a body-less status (`204`/`304`).
+    * @throws Refusal When the worker active-stream ceiling (`self::$maxStreams`) is reached before committing the head.
     */
    public function open (
       null|int $code = null,
       array $headers = [],
-      int $watermark = 65_536
+      int $watermark = 65_536,
+      null|int|float $idleTimeout = null
    ): Writer
    {
       if ($watermark < 1) {
          throw new InvalidArgumentException('Response::open() requires a positive `watermark` in bytes.');
+      }
+      if ($idleTimeout !== null) {
+         $idle = (float) $idleTimeout;
+         if (is_finite($idle) === false || $idle < 0.0) {
+            throw new InvalidArgumentException(
+               'Response::open() requires a finite non-negative `idleTimeout` in seconds.'
+            );
+         }
       }
 
       $Current = Fiber::getCurrent();
@@ -2491,7 +2595,7 @@ class Response extends Server\Response
             'Response::open() requires a Response bound to a live request transport.'
          );
       }
-      if ($this->opening || $this->committed || $this->Writer !== null) {
+      if ($this->opening || $this->committed || $this->Exchange?->committed === true || $this->Writer !== null) {
          throw new LogicException('Response::open() was already called on this Response.');
       }
       if ($this->Protocol !== null) {
@@ -2505,136 +2609,214 @@ class Response extends Server\Response
          );
       }
 
-      if ($code !== null) {
-         $this->code($code);
-      }
-      if ($this->code < 200 || $this->code === 204 || $this->code === 304) {
+      // ? Validate target status and worker stream capacity BEFORE mutating
+      //   `$this->code` or `$this->Header` so refused/invalid calls leave the
+      //   Response untouched.
+      $targetCode = $code ?? $this->code;
+      if ($targetCode === 204 || $targetCode === 304) {
          throw new LogicException(
-            "Response::open() cannot stream a body for status {$this->code}."
+            "Response::open() cannot stream a body for status {$targetCode}."
+         );
+      }
+      if ($code === null && $targetCode < 200) {
+         throw new LogicException(
+            "Response::open() cannot stream a body for status {$targetCode}."
          );
       }
 
-      foreach ($headers as $name => $value) {
-         $this->Header->set((string) $name, (string) $value);
+      $headOnly = $Request->method === 'HEAD';
+      // ? Dedicated worker active-stream ceiling + memory headroom guard
+      //   (H-HSC-8): enforced BEFORE mutating headers/status, sealing, or
+      //   emitting a single wire byte so overflow answers 503 cleanly.
+      if ($headOnly === false && self::admit() === false) {
+         throw new Refusal(
+            'HTTP streaming response rejected: the worker active-stream ceiling is reached.'
+         );
       }
 
-      // ! Clear any pre-seeded buffered body and mark `$opening` BEFORE sealing
-      //   so body-representation transforms (`Compression`, `ETag`) skip this
-      //   streamed head and re-entrant `open()`/`send()`/`upload()` calls fail.
-      $this->Body->raw = '';
-      $this->opening = true;
+      // ! Snapshot mutable response state BEFORE modifying status/headers/body
+      //   so any pre-commit failure (throwing `Sealing`/`persist`, post-seal
+      //   `H-HSC-8` `Refusal`, `204`/`304`, closed transport/stream) rolls back
+      //   cleanly for in-place `catch`/`Recovering` error handlers (`R1-F3`).
+      $prevCode = $this->code;
+      $prevMessage = $this->message;
+      $prevStatus = $this->status;
+      $prevResponse = $this->response;
+      $PrevHeader = clone $this->Header;
+      $prevBody = $this->Body->raw;
+      $prevChunked = $this->chunked;
 
       try {
-         // @ Run middleware sealing pass and session save BEFORE committing the
-         //   response head to the wire so security/CORS headers and Set-Cookie
-         //   travel with the streamed head.
-         if (
-            $this->RouteMiddlewares !== []
-            || ($this->Router !== null && $this->Router->Route->Middlewares !== [])
-            || (isSet(SAPI::$Middlewares) && SAPI::$Middlewares->stack !== [])
-         ) {
-            self::seal($this, $this);
+         if ($code !== null) {
+            $this->code($code);
          }
-         if ($Request->sessioned && $Cancellation->settled === false) { // @phpstan-ignore identical.alwaysTrue (a seal may have waited)
-            self::persist($this);
-         }
-      }
-      finally {
-         $this->opening = false;
-      }
 
-      // ! Re-validate ALL invariants AFTER sealing & session save — a custom
-      //   `Sealing` middleware may have mutated `$this->code` to 204/304/1xx,
-      //   mutated response state, or waited until the client disconnected.
-      if ($Cancellation->settled) { // @phpstan-ignore if.alwaysFalse (a seal or session save may have waited)
-         throw new LogicException(
-            'Response::open() aborted: the request generation ended before the response head could be committed.'
-         );
-      }
-      if ($this->code < 200 || $this->code === 204 || $this->code === 304) {
-         throw new LogicException(
-            "Response::open() cannot stream a body for status {$this->code}."
-         );
-      }
-      if (
-         $this->committed
-         || $this->Writer !== null
-         || $this->Protocol !== null
-         || $this->sent
-         || $this->stream
-         || $this->deferred
-         || $this->Exchange?->finished === true
-      ) {
-         throw new LogicException(
-            'Response::open() aborted: response state became invalid during sealing.'
-         );
-      }
-
-      if (self::$reboundBound === false) {
-         self::alias();
-      }
-      $Connection = (self::$rebound === false && $Package instanceof Connection)
-         ? $Package
-         : $Package->Connection;
-
-      if (
-         $Connection->rejected
-         || $Connection->status > Connections::STATUS_ESTABLISHED
-         || $Connection->lingering > 0
-         || is_resource($Connection->Socket) === false
-      ) {
-         throw new LogicException(
-            'Response::open() aborted: the transport connection is no longer open.'
-         );
-      }
-
-      $stream = $Request->stream;
-      $headOnly = $Request->method === 'HEAD';
-      $Header = $this->Header;
-      $Header->remove('Content-Length');
-      $Header->remove('Transfer-Encoding');
-
-      $chunked = false;
-      $closeAfter = false;
-      $H2 = null;
-      $Stream = null;
-
-      if ($stream !== 0) {
-         $Decoded = $Package->decoded;
-         if ($Decoded instanceof Decoder_HTTP2 === false || isSet($Decoded->Streams[$stream]) === false) {
-            throw new LogicException(
-               'Response::open() aborted: the HTTP/2 stream is no longer open.'
-            );
-         }
-         $H2 = $Decoded;
-         $Stream = $Decoded->Streams[$stream];
-      }
-      else {
-         $isHTTP10 = $Request->protocol === 'HTTP/1.0';
-         if ($headOnly === false && $isHTTP10 === false) {
-            $Header->set('Transfer-Encoding', 'chunked');
-            $this->chunked = true;
-            $chunked = true;
-         }
-         $connectionField = $Header->get('Connection');
-         $headerClose = false;
-         if ($connectionField !== '') {
-            foreach (explode(',', $connectionField) as $token) {
-               if (strcasecmp(trim($token), 'close') === 0) {
-                  $headerClose = true;
-                  break;
-               }
+         foreach ($headers as $name => $value) {
+            $fieldName = str_replace(["\r", "\n"], '', (string) $name);
+            if (strcasecmp($fieldName, 'Content-Type') === 0) {
+               $this->Header->own('Content-Type', (string) $value);
+            }
+            else {
+               $this->Header->set($fieldName, (string) $value);
             }
          }
-         $closeAfter = $isHTTP10 || $Request->closeConnection || $headerClose;
-         if ($closeAfter && $isHTTP10 === false && $headerClose === false) {
-            $Header->set('Connection', 'close');
+
+         // ! Clear any pre-seeded buffered body and mark `$opening` BEFORE sealing
+         //   so body-representation transforms (`Compression`, `ETag`) skip this
+         //   streamed head and re-entrant `open()`/`send()`/`upload()` calls fail.
+         $this->Body->raw = '';
+         $this->opening = true;
+
+         try {
+            // @ Run middleware sealing pass and session save BEFORE committing the
+            //   response head to the wire so security/CORS headers and Set-Cookie
+            //   travel with the streamed head.
+            if (
+               $this->RouteMiddlewares !== []
+               || ($this->Router !== null && $this->Router->Route->Middlewares !== [])
+               || (isSet(SAPI::$Middlewares) && SAPI::$Middlewares->stack !== [])
+            ) {
+               self::seal($this, $this);
+            }
+            if ($Request->sessioned && $Cancellation->settled === false) { // @phpstan-ignore identical.alwaysTrue (a seal may have waited)
+               self::persist($this);
+            }
          }
+         finally {
+            $this->opening = false;
+         }
+
+         // ! Re-validate ALL invariants AFTER sealing & session save — a custom
+         //   `Sealing` middleware may have mutated `$this->code` to 204/304/1xx,
+         //   mutated response state, or waited until the client disconnected.
+         if ($Cancellation->settled) { // @phpstan-ignore if.alwaysFalse (a seal or session save may have waited)
+            throw new LogicException(
+               'Response::open() aborted: the request generation ended before the response head could be committed.'
+            );
+         }
+         if ($this->code < 200 || $this->code === 204 || $this->code === 304) {
+            throw new LogicException(
+               "Response::open() cannot stream a body for status {$this->code}."
+            );
+         }
+         if (
+            $this->committed
+            || $this->Exchange?->committed === true
+            || $this->Writer !== null
+            || $this->Protocol !== null
+            || $this->sent
+            || $this->stream
+            || $this->deferred
+            || $this->Exchange?->finished === true
+         ) {
+            throw new LogicException(
+               'Response::open() aborted: response state became invalid during sealing.'
+            );
+         }
+         if ($headOnly === false && self::admit() === false) {
+            throw new Refusal(
+               'HTTP streaming response rejected: the worker active-stream ceiling is reached.'
+            );
+         }
+
+         if (self::$reboundBound === false) {
+            self::alias();
+         }
+         $Connection = (self::$rebound === false && $Package instanceof Connection)
+            ? $Package
+            : $Package->Connection;
+
+         if (
+            $Connection->rejected
+            || $Connection->status > Connections::STATUS_ESTABLISHED
+            || $Connection->lingering > 0
+            || is_resource($Connection->Socket) === false
+         ) {
+            throw new LogicException(
+               'Response::open() aborted: the transport connection is no longer open.'
+            );
+         }
+
+         $stream = $Request->stream;
+         $Header = $this->Header;
+         $Header->remove('Content-Length');
+         $Header->remove('Transfer-Encoding');
+
+         $chunked = false;
+         $closeAfter = false;
+         $H2 = null;
+         $Stream = null;
+
+         if ($stream !== 0) {
+            $Decoded = $Package->decoded;
+            if (
+               $Decoded instanceof Decoder_HTTP2 === false
+               || isSet($Decoded->Streams[$stream]) === false
+               || $Decoded->Streams[$stream]->responded
+            ) {
+               throw new LogicException(
+                  'Response::open() aborted: the HTTP/2 stream is no longer open or already responded.'
+               );
+            }
+            $H2 = $Decoded;
+            $Stream = $Decoded->Streams[$stream];
+         }
+         else {
+            $isHTTP10 = $Request->protocol === 'HTTP/1.0';
+            if ($headOnly === false && $isHTTP10 === false) {
+               $Header->set('Transfer-Encoding', 'chunked');
+               $this->chunked = true;
+               $chunked = true;
+            }
+            $connectionField = $Header->get('Connection');
+            $headerClose = false;
+            if ($connectionField !== '') {
+               foreach (explode(',', $connectionField) as $token) {
+                  if (strcasecmp(trim($token), 'close') === 0) {
+                     $headerClose = true;
+                     break;
+                  }
+               }
+            }
+            // @ Under worker connection pressure, a chunked HTTP/1.1 streaming
+            //   answer announces `Connection: close` at its head and closes after
+            //   the terminal `0\r\n\r\n` chunk (`H-HSC-34`).
+            $pressured = (self::$pressureBound ? self::$pressured : self::throttle())
+               && (self::$meminfo || $headOnly);
+            $closeAfter = $isHTTP10 || $Request->closeConnection || $headerClose || $pressured;
+            if ($isHTTP10) {
+               // ! HTTP/1.0 streams are close-delimited: never advertise keep-alive (`R1-F4`).
+               $Header->remove('Connection');
+            }
+            else if ($closeAfter && $headerClose === false) {
+               $Header->own('Connection', 'close');
+            }
+         }
+
+         $Header->build();
+      }
+      catch (Throwable $Throwable) {
+         if ($this->committed === false) { // @phpstan-ignore identical.alwaysTrue (guarded defensively before commit)
+            $this->code = $prevCode;
+            $this->message = $prevMessage;
+            $this->status = $prevStatus;
+            $this->response = $prevResponse;
+            $this->Header = $PrevHeader;
+            $this->Body->raw = $prevBody;
+            $this->chunked = $prevChunked;
+         }
+
+         throw $Throwable;
       }
 
-      $Header->build();
       $this->committed = true;
+      ($this->Exchange ?? $this->promote())?->commit();
       $this->cacheable = false;
+
+      $Self = WeakReference::create($this);
+      $OnClose = static function (bool $confine = true) use ($Self): void {
+         $Self->get()?->retire($confine);
+      };
 
       $Writer = new Writer(
          Connection: $Connection,
@@ -2650,11 +2832,265 @@ class Response extends Server\Response
          OwnerLease: $Cancellation,
          H2: $H2,
          Stream: $Stream,
+         idleTimeout: $idleTimeout,
+         OnClose: $OnClose,
       );
       $this->Writer = $Writer;
 
+      // @ Live open stream (`H-HSC-8`): stop the pre-head deferral budget
+      //   (`deferredTimeout`), count against the dedicated active-stream
+      //   ceiling, and release `Request::SNAPSHOT + Request::GENERATION` from
+      //   `Shares::Inbound` so thousands of idle streams leave ordinary
+      //   deferrals and uploads working while keeping headers/POST bodies charged.
+      if ($headOnly === false && $Writer->closed === false) {
+         $this->Deadline?->stop();
+         $this->Deadline = null;
+         self::$streams++;
+         $this->counted = true;
+         $released = $Request->relax();
+         if ($released > 0 && $this->held > 0) {
+            $this->held = $this->held > $released ? $this->held - $released : 0;
+         }
+      }
+      else if ($headOnly && $Writer->closed && $Writer->aborted === false) {
+         // @ HEAD committed its complete answer immediately: mark retired so
+         //   any post-HEAD suspension enters `confine()` (non-catchable hard
+         //   cancel + Deadline fallback when unbounded), without double-charging
+         //   `Shares::Inbound` (`$Request->relax()` did not run) or arming eager
+         //   timers on handlers that exit immediately (`R1-F1`).
+         $this->retired = true;
+         $this->budget = ($this->budget > 0 && is_finite((float) $this->budget))
+            ? $this->budget
+            : (
+               $idleTimeout !== null && $idleTimeout > 0
+                  ? $idleTimeout
+                  : max(1, TCP_Server_CLI::$maxWriteWallTime)
+            );
+      }
+
       // :
       return $Writer;
+   }
+
+   /**
+    * Whether this Response is eligible to commit a streaming head (`open()`).
+    *
+    * @internal
+    */
+   public function check (): bool
+   {
+      return $this->opening === false
+         && $this->committed === false
+         && $this->Exchange?->committed !== true
+         && $this->Writer === null
+         && $this->Protocol === null
+         && $this->sent === false
+         && $this->stream === false
+         && $this->deferred === false
+         && $this->Exchange?->finished !== true;
+   }
+
+   /**
+    * Whether this worker can admit one more live streaming response without
+    * exceeding `Response::$maxStreams` or breaching finite PHP `memory_limit`
+    * headroom (keeping at least 32 MiB or 25% of `memory_limit` free for
+    * `Shares::Inbound`, uploads, and transient allocations, H-HSC-8).
+    *
+    * @internal
+    */
+   public static function admit (): bool
+   {
+      if (self::$maxStreams > 0 && self::$streams >= self::$maxStreams) {
+         return false;
+      }
+
+      $raw = trim((string) ini_get('memory_limit'));
+      if ($raw !== self::$memorySpec) {
+         self::$memorySpec = $raw;
+         $parsed = $raw !== '' ? ini_parse_quantity($raw) : 0;
+         self::$memoryLimit = $parsed > 0 ? $parsed : 0;
+      }
+
+      if (self::$memoryLimit > 0) {
+         $reserve = min(33_554_432, intdiv(self::$memoryLimit, 4));
+         if (memory_get_usage(true) >= self::$memoryLimit - $reserve) {
+            return false;
+         }
+      }
+
+      return true;
+   }
+
+   /**
+    * Decrement the worker's active-stream counter (`Response::$streams`) once
+    * when a live streaming response closes, aborts, or disconnects, and mark
+    * the Response retired so `confine()` bounds the Fiber if it parks again.
+    *
+    * When `$confine` is `true` and the owning Fiber is already suspended under
+    * an unsettled generation (e.g. external `abort()`/`close()` or transport
+    * loss during a timer callback), confines immediately (`R5-S1`). `Writer::expire()`
+    * passes `false` because it synchronously interrupts the Fiber with `Timeout`
+    * immediately afterward (so `$Leave` confines only if the handler catches
+    * `Timeout` and re-parks, preserving `Timeout` delivery under tight
+    * `Shares::Inbound`, `R6-C1`).
+    */
+   private function retire (bool $confine = true): void
+   {
+      $wasCounted = $this->counted;
+      if ($wasCounted) {
+         $this->counted = false;
+         if (self::$streams > 0) {
+            self::$streams--;
+         }
+         $this->retired = true;
+         $this->budget = ($this->budget > 0 && is_finite((float) $this->budget))
+            ? $this->budget
+            : (
+               $this->Writer !== null && $this->Writer->idleTimeout > 0.0
+                  ? $this->Writer->idleTimeout
+                  : max(1, TCP_Server_CLI::$maxWriteWallTime)
+            );
+
+         if (
+            $confine
+            && $this->confined === false
+            && $this->Fiber !== null
+            && $this->Fiber->isSuspended()
+            && $this->Cancellation !== null
+            && $this->Cancellation->settled === false
+         ) {
+            $this->confine();
+         }
+      }
+   }
+
+   /**
+    * Confine a deferred Fiber that suspends AFTER its relaxed live stream has
+    * closed, aborted, or disconnected (HTTP/1.1 & HTTP/2, R4-S1/R5-S1/R6-S2):
+    * re-charges `self::POOL_SHARE` in `Shares::Inbound` (cancelling immediately
+    * if full), arms a catchable `Deadline` for `$postBudget`, and arms a
+    * non-catchable hard-cancel timer.
+    *
+    * Connected post-stream Fibers (peer FD + per-IP + HTTP/2 slot still held)
+    * keep `$postBudget` unclamped by `Evictions::$grace` (`R5-C1`); detached
+    * 0-FD HTTP/1.1 aborted Fibers are capped strictly to `Evictions::$grace`
+    * (or cancelled immediately when `Evictions::$grace <= 0`, `R6-S2`).
+    */
+   private function confine (): void
+   {
+      $this->confined = true;
+
+      $Cancellation = $this->Cancellation;
+      if ($Cancellation === null || $Cancellation->settled) {
+         return;
+      }
+
+      $Package = $this->Package;
+      if ($Package === null) {
+         $Connection = null;
+      }
+      else {
+         if (self::$reboundBound === false) {
+            self::alias();
+         }
+         $Connection = (self::$rebound === false && $Package instanceof Connection)
+            ? $Package
+            : $Package->Connection;
+      }
+      $detached = $Connection === null
+         || $Connection->rejected
+         || $Connection->status > Connections::STATUS_ESTABLISHED
+         || $Connection->lingering > 0
+         || is_resource($Connection->Socket) === false
+         || ($this->Writer !== null && $this->Writer->aborted && $this->Request?->stream === 0);
+
+      $rawBudget = ($this->budget > 0 && is_finite((float) $this->budget))
+         ? (float) $this->budget
+         : (float) max(1, TCP_Server_CLI::$maxWriteWallTime);
+      $postBudget = min(57_600.0, $rawBudget);
+      $hardSeconds = min(86_400.0, max(0.05, $postBudget * 1.5));
+
+      if ($detached) {
+         $grace = (float) Evictions::$grace;
+         if (is_finite($grace) === false || $grace <= 0.0) {
+            $this->evict = false;
+            $Cancellation->cancel();
+
+            return;
+         }
+         $grace = min(86_400.0, $grace);
+         $postBudget = min($postBudget, $grace);
+         $hardSeconds = min($hardSeconds, $grace);
+      }
+
+      $Hold = null;
+      // ! Unrelaxed `HEAD` deferrals still carry their `Request::SNAPSHOT +
+      //   Request::GENERATION` reservation in `Shares::Inbound`, so only relaxed
+      //   non-HEAD streams reserve a replacement `POOL_SHARE` hold (`R1-F1`).
+      if ($this->Writer === null || $this->Writer->headOnly === false) {
+         $Hold = new Buffers(Shares::Inbound);
+         if ($Hold->reserve(self::POOL_SHARE) === false) {
+            $this->evict = false;
+            $Cancellation->cancel();
+
+            return;
+         }
+         self::$Confines ??= new WeakMap;
+         self::$Confines[$this] = $Hold;
+      }
+
+      $SelfRef = WeakReference::create($this);
+      $Event = TCP_Server_CLI::$Event;
+      $hardTimer = null;
+      $EventRef = null;
+      if ($Event instanceof Contextualizing) {
+         $now = (int) hrtime(true);
+         $headroom = PHP_INT_MAX - $now;
+         $scaled = $hardSeconds * 1_000_000_000.0;
+         $hardNs = $scaled >= (float) $headroom ? $headroom : max(1, (int) $scaled);
+         $CancelRef = WeakReference::create($Cancellation);
+         $EventRef = WeakReference::create($Event);
+         $hardTimer = $Event->defer(
+            $now + $hardNs,
+            static function () use ($SelfRef, $CancelRef): void {
+               // ! Non-catchable hard-cancel: clear `$evict` so `$Settler`
+               //   destroys the Fiber directly instead of admitting a second
+               //   `Evictions::$grace` window or throwing spurious `Eviction`
+               //   when the peer never departed (`R7-C1`).
+               $Target = $SelfRef->get();
+               if ($Target !== null) {
+                  $Target->evict = false;
+               }
+               $CancelRef->get()?->cancel();
+            }
+         );
+      }
+      if ($Hold !== null || $hardTimer !== null) {
+         $Cancellation->observe(static function () use ($SelfRef, $Hold, $EventRef, $hardTimer): void {
+            if ($Hold !== null) {
+               $Target = $SelfRef->get();
+               if ($Target !== null && self::$Confines !== null) {
+                  unset(self::$Confines[$Target]);
+               }
+               $Hold->release();
+            }
+            if ($hardTimer !== null) {
+               $EventRef->get()?->cancel($hardTimer);
+            }
+         });
+      }
+
+      if ($this->Deadline === null && $this->Fiber !== null && $Event instanceof Contextualizing) {
+         $Deadline = new Deadline(
+            $Event,
+            $this->Fiber,
+            $Cancellation,
+            $postBudget,
+            static fn (int|float $b): Timeout => new Timeout($b)
+         );
+         $Deadline->arm();
+         $this->Deadline = $Deadline;
+      }
    }
 
    /**
@@ -2786,6 +3222,14 @@ class Response extends Server\Response
             }
             $Context->Request?->clean();
          }
+         else if (
+            $Context->retired
+            && $Context->confined === false
+            && $Cancellation?->settled === false
+            && $Fiber->isSuspended()
+         ) {
+            $Context->confine();
+         }
       };
       self::$Leave = $Leave;
       $Admit = static function (object $Context, null|Fiber $Fiber): false|array {
@@ -2826,6 +3270,15 @@ class Response extends Server\Response
          $Target->Deadline?->stop();
          $Target->Deadline = null;
 
+         // ! Release any post-stream `confine()` Inbound hold BEFORE
+         //   `Evictions::evict()` reserves its own `POOL_SHARE`, preventing a
+         //   transient 2× spike that would spuriously reject grace admission (R5-C2).
+         if ($Target->confined && self::$Confines !== null && isSet(self::$Confines[$Target])) {
+            $Confined = self::$Confines[$Target];
+            unset(self::$Confines[$Target]);
+            $Confined->release();
+         }
+
          // ! Every terminal transition revokes this generation's wait()
          //   capability. In a nested handoff the parent finishes normally
          //   while still RUNNING; allowing it to suspend again afterward
@@ -2838,6 +3291,10 @@ class Response extends Server\Response
             }
 
             return;
+         }
+
+         if ($Target->counted) {
+            $Target->retire();
          }
 
          $running = $Fiber?->isRunning() === true;
@@ -2921,6 +3378,9 @@ class Response extends Server\Response
 
          // ! Drop the job container — only the locals hold the request now
          $job = null;
+         if ($budget > 0) {
+            $Response->budget = $budget;
+         }
          $Connection = null;
          $length = null;
          $buffer = '';
@@ -2945,16 +3405,19 @@ class Response extends Server\Response
             //   abandoned this generation. The outer job must not serialize a
             //   second response after that terminal handoff.
             if ($Cancellation->settled === false) {
-               // ?: Low-level streaming response writer (`Response::open()`):
-               //    the head was already sealed, persisted, and written on the
-               //    wire; auto-close if the handler returned without closing,
-               //    then settle without re-encoding.
-               if ($Response->Writer !== null) {
-                  if ($Response->Writer->closed === false) {
+               // ?: Streaming response head already committed (`Response::open()`,
+               //    `$Response->Stream`, `$Response->SSE->stream()`): auto-close
+               //    if still open, then settle without re-encoding a second head.
+               if ($Response->committed || $Response->Writer !== null) {
+                  if ($Response->Writer !== null && $Response->Writer->closed === false) {
                      $Response->Writer->close();
                   }
                   $Cancellation->finish();
-                  if ($Response->Writer->aborted || $Cancellation->cancelled) {
+                  if (
+                     $Response->Writer === null
+                     || $Response->Writer->aborted
+                     || $Cancellation->cancelled
+                  ) {
                      $Exchange?->finish(null);
                   }
                   else {
@@ -2981,13 +3444,39 @@ class Response extends Server\Response
                //   first wait() has no other save point — the synchronous
                //   cycle saved before this work ran. A failure flows into the
                //   catch below, as the synchronous pre-selection save does.
-               if ($Response->Request?->sessioned === true && $Cancellation->settled === false) { // @phpstan-ignore identical.alwaysTrue (a seal may have waited)
+               //   Skip when `self::seal()` already committed a streaming head
+               //   (`Response::open()` persisted before writing the head).
+               if (
+                  $Response->Request?->sessioned === true
+                  && $Cancellation->settled === false // @phpstan-ignore identical.alwaysTrue (a seal may have waited)
+                  && $Response->committed === false
+               ) {
                   self::persist($Response);
+               }
+
+               // ? A `Sealing` middleware may have committed a streaming head
+               //   during `self::seal()`: settle it cleanly without re-encoding.
+               if ($Cancellation->settled === false && ($Response->committed || $Response->Writer !== null)) { // @phpstan-ignore identical.alwaysTrue (seal may have waited)
+                  if ($Response->Writer !== null && $Response->Writer->closed === false) {
+                     $Response->Writer->close();
+                  }
+                  $Cancellation->finish();
+                  if (
+                     $Response->Writer === null
+                     || $Response->Writer->aborted
+                     || $Cancellation->cancelled
+                  ) {
+                     $Exchange?->finish(null);
+                  }
+                  else {
+                     $Exchange?->finish($Response->code, $Response->Writer->written);
+                  }
+                  $selected = true;
                }
 
                // ? The client left while a seal or the save waited, which did not
                //   let its `Eviction` out: nothing is serialized for it
-               if ($Cancellation->settled === false) { // @phpstan-ignore identical.alwaysTrue (a seal or session save may have waited)
+               if ($selected === false && $Cancellation->settled === false) { // @phpstan-ignore identical.alwaysTrue (a seal or session save may have waited)
                   if (self::$reboundBound === false) {
                      self::alias();
                   }
@@ -3014,7 +3503,7 @@ class Response extends Server\Response
                         && $Snapshot->stream === 0
                         && (self::$pressureBound ? self::$pressured : self::throttle())
                         && ($Response->stream === false || $Snapshot->method === 'HEAD')
-                        && $Response->chunked === false
+                        && ($Response->chunked === false || self::$meminfo)
                         && (self::$meminfo || $Snapshot->method === 'HEAD' || strlen($Response->Body->raw) < self::ADAPTIVE_CLOSE_MAX_BYTES);
                      $closing = $Snapshot !== null
                         && $Snapshot->stream === 0
@@ -3088,22 +3577,20 @@ class Response extends Server\Response
                }
 
                if ($Response->Writer !== null && $Response->Writer->closed === false) {
-                  $ResetError = HTTP2Errors::Cancel;
-                  if ($Throwable instanceof BodyFailure) {
-                     $ResetError = match ($Throwable->Cause) {
-                        BodyCauses::LengthMismatch => HTTP2Errors::Protocol,
-                        BodyCauses::IdleTimeout, BodyCauses::WallTimeout => HTTP2Errors::EnhanceYourCalm,
-                        default => HTTP2Errors::Cancel,
-                     };
-                  }
-                  else if ($Throwable instanceof Timeout) {
-                     $ResetError = HTTP2Errors::EnhanceYourCalm;
-                  }
-                  $Response->Writer->abort($ResetError);
+                  $Response->Writer->abort(Writer::classify($Throwable));
                }
 
+               $cleanlyClosed = $Response->Writer !== null
+                  && $Response->Writer->closed
+                  && $Response->Writer->aborted === false
+                  && $Cancellation->cancelled === false;
                $Cancellation->finish();
-               $Exchange?->finish(null);
+               if ($cleanlyClosed) {
+                  $Exchange?->finish($Response->code, $Response->Writer->written);
+               }
+               else {
+                  $Exchange?->finish(null);
+               }
                $selected = true;
             }
             // ! An out-of-band child/SSE may have completed and user code may
@@ -3127,7 +3614,8 @@ class Response extends Server\Response
                //   transport teardown only.
                $Deadline?->stop();
                $Response->Deadline = null;
-               $Walk = $budget > 0 ? self::bound($budget) : null;
+               $Walk = $budget > 0 ? self::bound($budget, $Cancellation) : null;
+               $Response->Deadline = $Walk;
 
                // @ Error boundaries — the route onion has already unwound, so
                //   the route's middleware snapshot is walked here, innermost
@@ -3136,10 +3624,65 @@ class Response extends Server\Response
                $Errored = self::rescue($Response, $Throwable);
 
                // ? A boundary may have handed this generation off (nested
-               //   defer()/SSE) or parked while the transport left. A settled
-               //   token already owns the wire — serialize nothing.
+               //   defer()/SSE), committed a streamed head (`open()`), or parked
+               //   while the transport left. Never encode a second head onto a
+               //   committed stream.
                if ($Cancellation->settled) { // @phpstan-ignore if.alwaysFalse
                   $Errored = null;
+               }
+               else if ($Response->committed || ($Errored !== null && $Errored->committed)) {
+                  $Walk?->stop();
+                  $Response->Deadline?->stop();
+                  $Response->Deadline = null;
+                  $Committed = $Response->committed ? $Response : $Errored;
+                  if ($Errored === null) {
+                     // Boundary committed a stream head and then threw: log and abort
+                     if ($Throwable instanceof Timeout) {
+                        self::warn($Response, $Throwable);
+                     }
+                     else if ($Throwable instanceof Eviction === false) {
+                        $Snapshot = $Response->Request;
+                        Throwables::notify($Throwable, [
+                           'interface' => 'WPI',
+                           'phase' => 'Stream',
+                           'method' => $Snapshot->method ?? '',
+                           'URI' => explode('?', $Snapshot->URI ?? '', 2)[0],
+                           'peer' => $Snapshot->peer ?? '',
+                        ]);
+                     }
+                     if ($Committed->Writer !== null && $Committed->Writer->closed === false) {
+                        $Committed->Writer->abort(Writer::classify($Throwable));
+                     }
+                     $cleanlyClosed = $Committed->Writer !== null
+                        && $Committed->Writer->closed
+                        && $Committed->Writer->aborted === false
+                        && $Cancellation->cancelled === false;
+                     $Cancellation->finish();
+                     if ($cleanlyClosed) {
+                        $Exchange?->finish($Committed->code, $Committed->Writer->written);
+                     }
+                     else {
+                        $Exchange?->finish(null);
+                     }
+                  }
+                  else {
+                     if ($Committed->Writer !== null && $Committed->Writer->closed === false) {
+                        $Committed->Writer->close();
+                     }
+                     $Cancellation->finish();
+                     if (
+                        $Committed->Writer === null
+                        || $Committed->Writer->aborted
+                        || $Cancellation->cancelled
+                     ) {
+                        $Exchange?->finish(null);
+                     }
+                     else {
+                        $Exchange?->finish($Committed->code, $Committed->Writer->written);
+                     }
+                  }
+                  $Errored = null;
+                  $selected = true;
                }
                else if ($Errored === null) {
                   // ?: Unhandled streamed request-body failures map directly to
@@ -3216,10 +3759,12 @@ class Response extends Server\Response
                   // @ Sealing pass over the chosen answer — the synchronous
                   //   unwind decorates a boundary's response on its way out.
                   //   Contained: a throwing seal never forfeits the answer.
+                  $SealError = null;
                   try {
                      self::seal($Response, $Errored);
                   }
                   catch (Throwable $Unsealed) {
+                     $SealError = $Unsealed;
                      $Snapshot = $Response->Request;
                      $Unsealed instanceof Eviction || Throwables::notify($Unsealed, [
                         'interface' => 'WPI',
@@ -3233,10 +3778,17 @@ class Response extends Server\Response
                   // @ The work — or the boundary — may have written the
                   //   Session before this point: persist as the synchronous
                   //   cycle would, without letting a backend failure replace
-                  //   the response already chosen
+                  //   the response already chosen (skipped when `seal()`
+                  //   already committed a streaming head and persisted).
                   try {
                      // ? The client left while the seal waited
-                     $Cancellation->settled || self::persist($Response); // @phpstan-ignore booleanOr.leftAlwaysFalse (a seal may have waited)
+                     if (
+                        $Cancellation->settled === false // @phpstan-ignore identical.alwaysTrue (a seal may have waited)
+                        && $Response->committed === false
+                        && $Errored->committed === false
+                     ) {
+                        self::persist($Response);
+                     }
                   }
                   catch (Throwable $Unsaved) {
                      $Snapshot = $Response->Request;
@@ -3249,15 +3801,47 @@ class Response extends Server\Response
                      ]);
                   }
 
-                  // ! The walk's deadline ends with the errored answer's seal
-                  //   and save: the encode and the write never park on it
+                  // ! The walk's deadline — and any deadline armed while
+                  //   sealing (e.g. a HEAD stream) — ends here before
+                  //   settlement or encode so it can never poison a pooled Fiber.
                   $Walk?->stop();
+                  $Response->Deadline?->stop();
+                  $Response->Deadline = null;
 
+                  // ? A `Sealing` middleware may have committed a stream head
+                  //   on `$Response` or `$Errored`: abort on a sealing error so
+                  //   clients detect truncation, or close cleanly otherwise.
+                  if (
+                     $Cancellation->settled === false // @phpstan-ignore identical.alwaysTrue (a seal or session save may have waited)
+                     && ($Response->committed || $Errored->committed)
+                  ) {
+                     $Committed = $Response->committed ? $Response : $Errored;
+                     if ($Committed->Writer !== null && $Committed->Writer->closed === false) {
+                        if ($SealError !== null) {
+                           $Committed->Writer->abort(Writer::classify($SealError));
+                        }
+                        else {
+                           $Committed->Writer->close();
+                        }
+                     }
+                     $Cancellation->finish();
+                     if (
+                        $Committed->Writer === null
+                        || $Committed->Writer->aborted
+                        || $Cancellation->cancelled
+                     ) {
+                        $Exchange?->finish(null);
+                     }
+                     else {
+                        $Exchange?->finish($Committed->code, $Committed->Writer->written);
+                     }
+                     $selected = true;
+                  }
                   // ? The client left while a seal or the session save waited
                   //   (whose catch swallowed Eviction): never call encode(),
                   //   which on HTTP/2 drains `$H2->outbox` control frames and
                   //   on HTTP/1.1 can mutate `$Package` without writing
-                  if ($Cancellation->settled === false) { // @phpstan-ignore identical.alwaysTrue (a seal or session save may have waited)
+                  else if ($Cancellation->settled === false) { // @phpstan-ignore identical.alwaysTrue (a seal or session save may have waited)
                      // ! The errored path never switches protocols: a `101`
                      //   left on the chosen answer (the work threw after
                      //   `upgrade()`) is answered `500`, never serialized
@@ -3280,7 +3864,7 @@ class Response extends Server\Response
                            && $Snapshot->stream === 0
                            && self::throttle()
                            && ($Errored->stream === false || $Snapshot->method === 'HEAD')
-                           && $Errored->chunked === false
+                           && ($Errored->chunked === false || self::$meminfo)
                            && (self::$meminfo || $Snapshot->method === 'HEAD' || strlen($Errored->Body->raw) < self::ADAPTIVE_CLOSE_MAX_BYTES);
                         $closing = $Snapshot !== null
                            && $Snapshot->stream === 0
@@ -3345,6 +3929,18 @@ class Response extends Server\Response
             //   generation off, or the transport left) stops the walk's
             //   deadline here
             $Walk?->stop();
+            if ($Response->Deadline !== null) {
+               $Response->Deadline->stop();
+               $Response->Deadline = null;
+            }
+            if ($Response->budget !== 0) {
+               $Response->budget = 0;
+            }
+            // ! A Fiber that is being destroyed is never lent again (read before
+            //   clearing `$Response->Fiber` ahead of `Writer::abort()` so `retire()`
+            //   never arms a throwaway deadline during `FiberExit`).
+            $destroyed = $Cancellation->cancelled && $Response->Fiber === null;
+            $Response->Fiber = null;
             // @ Ensure any uncommitted/open streaming Writer tears down cleanly
             //   even when the Fiber is destroyed directly (`FiberExit` bypasses catch)
             if ($Response->Writer !== null) {
@@ -3353,9 +3949,16 @@ class Response extends Server\Response
                }
                $Response->Writer = null;
             }
-            $Response->committed = false;
-            // ! A Fiber that is being destroyed is never lent again
-            $destroyed = $Cancellation->cancelled && $Response->Fiber === null;
+            if ($Response->counted) {
+               $Response->retire();
+            }
+            if ($Response->retired) {
+               $Response->retired = false;
+               $Response->confined = false;
+            }
+            if ($Response->committed) {
+               $Response->committed = false;
+            }
 
             // @ A terminal handoff (SSE, a nested child) settled this
             //   generation from INSIDE the work, so the pre-encode save above
@@ -3378,9 +3981,6 @@ class Response extends Server\Response
                   ]);
                }
             }
-
-            // @ Unregister Fiber from wait() guard: the work ended
-            $Response->Fiber = null;
 
             // ! A path that neither selected nor handed off is abandonment.
             //   cancel() is idempotent and its committed bridge closes the
@@ -3715,7 +4315,11 @@ class Response extends Server\Response
             'defer() after upgrade(): the connection switches protocols when this response is emitted.'
          );
       }
-      if ($this->committed || $this->opening) {
+      if (
+         $this->committed
+         || $this->opening
+         || ($this->Exchange !== null && $this->Exchange->committed && $this->Exchange->finished === false)
+      ) {
          throw new LogicException(
             'defer() after open(): the response head was already committed.'
          );
@@ -3755,6 +4359,11 @@ class Response extends Server\Response
          $this->deferred = true;
 
          return $this;
+      }
+      if ($Exchange?->committed) {
+         throw new LogicException(
+            'defer() after open(): the response head was already committed.'
+         );
       }
       if (
          $Exchange?->inspect()
@@ -4136,6 +4745,13 @@ class Response extends Server\Response
                         $Response->Request?->clean();
                      }
                   }
+                  else if (
+                     $Response->retired
+                     && $Response->confined === false
+                     && $Fiber->isSuspended() // @phpstan-ignore booleanAnd.rightAlwaysTrue
+                  ) {
+                     $Response->confine();
+                  }
                };
 
                $Event->bind($Fiber, $Enter, $Leave);
@@ -4155,8 +4771,11 @@ class Response extends Server\Response
             //   delivers a `Timeout` and re-arms the same budget, so work that
             //   catches one and parks again is interrupted again. Terminal
             //   disarming runs inside the primary `$Cancellation` guard above.
-            if ($Deadline !== null) {
+            if ($Deadline !== null && $Response->Deadline === $Deadline) {
                $Deadline->arm();
+            }
+            if ($Response->retired && $Response->confined === false && $Cancellation->settled === false) { // @phpstan-ignore booleanAnd.rightAlwaysTrue (schedule() may settle re-entrantly)
+               $Response->confine();
             }
 
             // @ Hold — an HTTP/1.1 connection answers in request order (RFC
@@ -4587,7 +5206,7 @@ class Response extends Server\Response
     */
    public function end (null|int $code = null, null|string $context = null): self
    {
-      if ($this->committed || $this->opening) {
+      if ($this->committed || $this->opening || ($this->Exchange !== null && $this->Exchange->committed)) {
          throw new LogicException(
             'end() after open(): the response head was already committed; close the Writer instead.'
          );

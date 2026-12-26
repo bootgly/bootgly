@@ -594,6 +594,12 @@ final class Encoder_HTTP2
       $Stream = null;
       if ($admittedSync instanceof Stream) {
          $Stream = $admittedSync;
+         // ? Single-head backstop: never serialize a second HEADERS block onto a
+         //   stream whose head was already committed (`Response::open()` / SSE).
+         if ($Response->committed || $Stream->responded) {
+            $length = strlen($outbox);
+            return $outbox;
+         }
       }
       else if (is_int($admittedSync)) {
          $syncState = $admittedSync;

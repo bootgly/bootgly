@@ -78,6 +78,8 @@ final class Bodies
    private int $footprint = 0;
    /** Whether `release()` returned everything this token held. */
    private bool $released = false;
+   /** Whether `relax()` already credited the fixed deferred-generation overhead. */
+   private bool $relaxed = false;
 
 
    /**
@@ -157,6 +159,39 @@ final class Bodies
 
       // :
       return $this->hold($this->head + max(0, $bytes));
+   }
+
+   /**
+    * Credit up to `$credit` bytes of held head/generation overhead once (e.g.
+    * when a deferred streaming response commits its head and transitions from
+    * the Inbound bodies share to the dedicated active-stream cap, H-HSC-8).
+    *
+    * Keeps any remaining request-head bytes and every buffered body byte
+    * (`$footprint`/`$retained`) charged in `Shares::Inbound`. Idempotent.
+    *
+    * @return int Bytes released from `Shares::Inbound`.
+    */
+   public function relax (int $credit): int
+   {
+      if ($this->released || $this->relaxed || $credit <= 0) {
+         return 0;
+      }
+
+      $this->relaxed = true;
+      $current = $this->head;
+      if ($current === 0) {
+         return 0;
+      }
+
+      $target = $current > $credit ? $current - $credit : 0;
+      $released = $current - $target;
+
+      if ($released > 0) {
+         $this->hold($target);
+      }
+
+      // :
+      return $released;
    }
 
    /**

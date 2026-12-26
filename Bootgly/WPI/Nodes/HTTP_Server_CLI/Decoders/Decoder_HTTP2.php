@@ -48,6 +48,7 @@ use function unpack;
 use Closure;
 use LogicException;
 use Throwable;
+use WeakMap;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
@@ -477,6 +478,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    private static null|Closure $InstallStream = null;
    /** What a form parser gets in place of the connection's package. */
    private static null|Packages $Carrier = null;
+   /** @var null|WeakMap<self, int> Active deferred post-stream Fiber slots per `Decoder_HTTP2` (`SETTINGS_MAX_CONCURRENT_STREAMS`). */
+   private static null|WeakMap $Deferred = null;
+   /** Aggregate deferred post-stream Fiber slots across all live instances (zero-slot hot-path scalar guard). */
+   private static int $deferredTotal = 0;
 
 
    public function __construct ()
@@ -1987,6 +1992,11 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $this->Buffers->release();
       $this->RawStreams = [];
       $this->opened = 0;
+      if (self::$deferredTotal > 0 && self::$Deferred !== null && isSet(self::$Deferred[$this])) {
+         $held = self::$Deferred[$this];
+         unset(self::$Deferred[$this]);
+         self::$deferredTotal = self::$deferredTotal > $held ? self::$deferredTotal - $held : 0;
+      }
       $this->weighCache = -1;
       $this->Bodies->clear();
       foreach ($Streams as $Stream) {
@@ -2069,7 +2079,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                && $this->trailing === false
                && $this->retired === false
                && $this->closing === false
-               && $this->opened < static::$streams
+               && (self::$deferredTotal === 0 || self::$Deferred === null ? $this->opened : ($this->opened + (self::$Deferred[$this] ?? 0))) < static::$streams
                && $memo[1] === $Connection->encrypted
                && ($list = $memo[9]) <= static::$list
                && (self::$Streamed === null || self::$Streamed->match($memo[2], $memo[4]) === false)
@@ -2196,7 +2206,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
             return null;
          }
          // ? Concurrency cap — refuse the excess stream, keep the connection
-         if ($this->opened >= static::$streams || $this->closing) {
+         if ((self::$deferredTotal === 0 || self::$Deferred === null ? $this->opened : ($this->opened + (self::$Deferred[$this] ?? 0))) >= static::$streams || $this->closing) {
             $this->peak = $stream;
             $this->last = $stream;
             $this->reset($stream, Errors::RefusedStream);
@@ -5143,6 +5153,11 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $this->outbox = '';
       $this->RawStreams = [];
       $this->opened = 0;
+      if (self::$deferredTotal > 0 && self::$Deferred !== null && isSet(self::$Deferred[$this])) {
+         $held = self::$Deferred[$this];
+         unset(self::$Deferred[$this]);
+         self::$deferredTotal = self::$deferredTotal > $held ? self::$deferredTotal - $held : 0;
+      }
       $this->weighCache = -1;
       $this->Bodies->clear();
       foreach ($Streams as $Stream) {
