@@ -113,6 +113,8 @@ final class Session
    public static int $replenish = 32768;
    /** Per-stream response byte cap (head + undelivered body); 0 = unbounded. */
    public int $limit = 0;
+   /** Cumulative per-stream wire-byte cap (heads + raw DATA + trailers), enforced even when streaming; 0 = unbounded. */
+   public int $wireLimit = 0;
    /**
     * Maximum interim (1xx) HEADERS frames accepted per stream before resetting
     * with `'Invalid Response'` (H-HCLI-5); 0 = unbounded.
@@ -200,6 +202,8 @@ final class Session
    /** Accumulated header block fragments. */
    #[Secret]
    private string $fragments = '';
+   /** Accumulated compressed HPACK fragment octets for the current header block (when `$wireLimit > 0`). */
+   private int $blockBytes = 0;
    /** END_STREAM flag carried by the opening HEADERS frame. */
    private bool $ending = false;
 
@@ -670,6 +674,14 @@ final class Session
 
                $dataLen = strlen($data);
                $Stream->received += $dataLen;
+               // ? Cumulative wire-byte cap (9-octet frame header + full wire payload including padding, before END_STREAM)
+               if ($this->wireLimit > 0) {
+                  $Stream->wireBytes += 9 + $payload;
+                  if ($Stream->wireBytes > $this->wireLimit) {
+                     $this->reset($stream, Errors::Cancel, 'Response Too Large');
+                     break;
+                  }
+               }
                if ($Stream->tracked && ($dataLen > 0 || ($flags & HTTP2::FLAG_END_STREAM) !== 0)) {
                   $this->progressed[$stream] = true;
                }
@@ -782,6 +794,14 @@ final class Session
                   return $this->fail(Errors::Protocol);
                }
 
+               // ? Charge full raw HEADERS frame (9-octet header + padding + priority + compressed HPACK)
+               if ($this->wireLimit > 0) {
+                  $this->blockBytes = strlen($data);
+                  if (isSet($this->Streams[$stream])) {
+                     $this->Streams[$stream]->wireBytes += 9 + $payload;
+                  }
+               }
+
                // !
                $this->ending = ($flags & HTTP2::FLAG_END_STREAM) !== 0;
 
@@ -793,6 +813,16 @@ final class Session
                   break;
                }
 
+               // ? Fail fast before END_HEADERS if raw wire bytes already exceed `$wireLimit`
+               //   (keep `$expected` armed so trailing CONTINUATION frames still sync HPACK)
+               if (
+                  $this->wireLimit > 0
+                  && isSet($this->Streams[$stream])
+                  && $this->Streams[$stream]->wireBytes > $this->wireLimit
+               ) {
+                  $this->reset($stream, Errors::Cancel, 'Response Too Large');
+               }
+
                // @ Await CONTINUATION frames
                $this->expected = $stream;
                $this->fragments = $data;
@@ -802,6 +832,14 @@ final class Session
                // ? Stray CONTINUATION (no block in progress)
                if ($this->expected === 0) {
                   return $this->fail(Errors::Protocol);
+               }
+
+               // ? Charge full raw CONTINUATION frame (9-octet header + compressed HPACK fragment)
+               if ($this->wireLimit > 0) {
+                  $this->blockBytes += $payload;
+                  if (isSet($this->Streams[$stream])) {
+                     $this->Streams[$stream]->wireBytes += 9 + $payload;
+                  }
                }
 
                $this->fragments .= $data;
@@ -818,6 +856,17 @@ final class Session
                   if ($this->resolve($stream, $block) === false) {
                      return false;
                   }
+                  break;
+               }
+
+               // ? Fail fast before END_HEADERS if raw wire bytes already exceed `$wireLimit`
+               //   (keep `$expected` armed so trailing CONTINUATION frames still sync HPACK)
+               if (
+                  $this->wireLimit > 0
+                  && isSet($this->Streams[$stream])
+                  && $this->Streams[$stream]->wireBytes > $this->wireLimit
+               ) {
+                  $this->reset($stream, Errors::Cancel, 'Response Too Large');
                }
                break;
 
@@ -1143,6 +1192,9 @@ final class Session
     */
    private function resolve (int $stream, string $block): bool
    {
+      $blockBytes = $this->blockBytes;
+      $this->blockBytes = 0;
+
       // @ HPACK decompression is connection state — failures are fatal
       $fields = $this->HPACK->decode($block, self::$list);
       if ($fields === null) {
@@ -1201,13 +1253,19 @@ final class Session
          }
 
          $Stream->headBytes += $trailerBytes;
+         if ($this->wireLimit > 0) {
+            $Stream->wireBytes += max(0, $trailerBytes - $blockBytes);
+         }
          if (
-            $this->limit > 0
-            && $Stream->headBytes + (
-               $Stream->streaming
-                  ? ($Stream->discarding ? $Stream->received : $Stream->undelivered)
-                  : strlen($Stream->body)
-            ) > $this->limit
+            (
+               $this->limit > 0
+               && $Stream->headBytes + (
+                  $Stream->streaming
+                     ? ($Stream->discarding ? $Stream->received : $Stream->undelivered)
+                     : strlen($Stream->body)
+               ) > $this->limit
+            )
+            || ($this->wireLimit > 0 && $Stream->wireBytes > $this->wireLimit)
          ) {
             $this->reset($stream, Errors::Cancel, 'Response Too Large');
             return true;
@@ -1283,8 +1341,15 @@ final class Session
          }
          // ! Charge `:status: 1xx\r\n` (14 octets) + regular header lines so empty
          //   `:status 103` bursts cannot bypass `maxResponseBytes`
-         $Stream->headBytes += strlen($head) + 14;
-         if ($this->limit > 0 && $Stream->headBytes > $this->limit) {
+         $addedHeadBytes = strlen($head) + 14;
+         $Stream->headBytes += $addedHeadBytes;
+         if ($this->wireLimit > 0) {
+            $Stream->wireBytes += max(0, $addedHeadBytes - $blockBytes);
+         }
+         if (
+            ($this->limit > 0 && $Stream->headBytes > $this->limit)
+            || ($this->wireLimit > 0 && $Stream->wireBytes > $this->wireLimit)
+         ) {
             $this->reset($stream, Errors::Cancel, 'Response Too Large');
             return true;
          }
@@ -1296,20 +1361,28 @@ final class Session
       }
 
       // @ Final head — charge status digits (3 octets) + regular header lines (HCLI-27)
-      $Stream->headBytes += strlen($head) + 3;
-      if ($this->limit > 0 && $Stream->headBytes > $this->limit) {
+      $addedHeadBytes = strlen($head) + 3;
+      $Stream->headBytes += $addedHeadBytes;
+      if ($this->wireLimit > 0) {
+         $Stream->wireBytes += max(0, $addedHeadBytes - $blockBytes);
+      }
+      if (
+         ($this->limit > 0 && $Stream->headBytes > $this->limit)
+         || ($this->wireLimit > 0 && $Stream->wireBytes > $this->wireLimit)
+      ) {
          $this->reset($stream, Errors::Cancel, 'Response Too Large');
          return true;
       }
-      // ? Buffered mode: fail fast when declared content-length + head exceeds `$limit` (HCLI-27)
+      // ? Fail fast when declared content-length + head exceeds `$limit` (buffered) or `$wireLimit` (any mode)
       if (
          $size !== null
-         && $Stream->streaming === false
          && $Stream->headless === false
          && $code !== 204
          && $code !== 304
-         && $this->limit > 0
-         && $size > $this->limit - $Stream->headBytes
+         && (
+            ($Stream->streaming === false && $this->limit > 0 && $size > $this->limit - $Stream->headBytes)
+            || ($this->wireLimit > 0 && $size > $this->wireLimit - $Stream->wireBytes)
+         )
       ) {
          $this->reset($stream, Errors::Cancel, 'Response Too Large');
          return true;

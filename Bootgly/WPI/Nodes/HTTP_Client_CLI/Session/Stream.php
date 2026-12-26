@@ -49,6 +49,8 @@ final class Stream
    // # Streaming & accounting state (driven by `Session`)
    /** Total decoded DATA octets received on this stream. */
    public int $received = 0;
+   /** Accumulated raw HTTP/2 frame wire octets (frame headers, HEADERS/CONTINUATION padding/priority/fragments + HPACK expansion, and DATA payload/padding) when `Session::$wireLimit > 0`. */
+   public int $wireBytes = 0;
    /** Interim (1xx) HEADERS blocks received on this stream. */
    public int $interims = 0;
    /** Accounted head bytes (all 1xx heads + final head + trailers) for `Session::$limit`. */

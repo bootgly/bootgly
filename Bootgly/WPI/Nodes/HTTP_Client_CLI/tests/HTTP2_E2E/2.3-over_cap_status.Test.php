@@ -44,5 +44,23 @@ return new Test(
          ->expect([$Hits->code, $Hits->Body->raw])
          ->to->be([200, '1'])
          ->assert();
+
+      // @ Verify maxWireBytes is synced to Session::$wireLimit on both pooled (submit) and fresh (wire) h2c streamed calls
+      $Client->maxWireBytes = 65536;
+      $PooledWire = $Client->request(method: 'GET', URI: '/large-counted', Sink: static fn (): bool => true);
+      yield new Assertion(description: "pooled h2c streamed call past maxWireBytes fails Response Too Large: {$PooledWire->code} {$PooledWire->status}")
+         ->expect([$PooledWire->code, $PooledWire->status])
+         ->to->be([0, 'Response Too Large'])
+         ->assert();
+
+      $Fresh = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
+      $Fresh->configure(new HTTP_Client_CLI\Configs(host: '127.0.0.1', port: 8087, enableHTTP2: true));
+      $Fresh->maxResponseBytes = 16_777_216;
+      $Fresh->maxWireBytes = 65536;
+      $FreshWire = $Fresh->request(method: 'GET', URI: '/large-counted', Sink: static fn (): bool => true);
+      yield new Assertion(description: "fresh h2c streamed call past maxWireBytes fails Response Too Large: {$FreshWire->code} {$FreshWire->status}")
+         ->expect([$FreshWire->code, $FreshWire->status])
+         ->to->be([0, 'Response Too Large'])
+         ->assert();
    })
 );

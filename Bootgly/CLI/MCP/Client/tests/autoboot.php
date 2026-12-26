@@ -33,5 +33,6 @@ return new Suite(
       '1.7-mcp-stdio-client-start-trace',
       '1.8-mcp-stdio-client-refusals',
       '1.9-mcp-stdio-client-horizon',
+      '1.10-mcp-stdio-client-pins',
    ]
 );

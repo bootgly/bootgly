@@ -15,6 +15,7 @@ use const DELETE;
 use const GET;
 use const POST;
 use function json_encode;
+use function str_starts_with;
 use Generator;
 use LogicException;
 use Throwable;
@@ -120,6 +121,45 @@ return [
             }
             catch (Throwable $Throwable) {
                $Response->JSON->send(['error' => $Throwable::class]);
+            }
+         });
+      }, [GET]);
+
+      yield $Router->route('/ping', static fn (Request $Request, Response $Response): Response => $Response->JSON->send(['pong' => true]), [GET]);
+
+      yield $Router->route('/stream-proxy', static function (Request $Request, Response $Response): Response {
+         $fake = (int) ($Request->queries['port'] ?? 0);
+         $rawPath = (string) ($Request->queries['path'] ?? '/mcp');
+         $path = str_starts_with($rawPath, '/') ? $rawPath : '/mcp';
+
+         return $Response->defer(static function (Response $Response) use ($fake, $path): void {
+            try {
+               $Client = new MCP_Client(new MCP_Client_CLI("http://127.0.0.1:{$fake}{$path}", timeout: 5, Response: $Response), 'StreamProxy', '1');
+               $result = $Client->call('streamed');
+               $Client->close();
+               $Response->JSON->send(['text' => $result['content'][0]['text'] ?? null]);
+            }
+            catch (Throwable $Throwable) {
+               $Response->JSON->send(['error' => $Throwable::class . ": {$Throwable->getMessage()}"]);
+            }
+         });
+      }, [GET]);
+
+      yield $Router->route('/stream-proxy-pre', static function (Request $Request, Response $Response): Response {
+         $fake = (int) ($Request->queries['port'] ?? 0);
+         $rawPath = (string) ($Request->queries['path'] ?? '/mcp');
+         $path = str_starts_with($rawPath, '/') ? $rawPath : '/mcp';
+         // ! Construct MCP_Client_CLI BEFORE defer() to verify WPI->Response->sleep() targets live forked Response
+         $Client = new MCP_Client(new MCP_Client_CLI("http://127.0.0.1:{$fake}{$path}", timeout: 5, Response: $Response), 'StreamPre', '1');
+
+         return $Response->defer(static function (Response $Response) use ($Client): void {
+            try {
+               $result = $Client->call('streamed_pre');
+               $Client->close();
+               $Response->JSON->send(['text' => $result['content'][0]['text'] ?? null]);
+            }
+            catch (Throwable $Throwable) {
+               $Response->JSON->send(['error' => $Throwable::class . ": {$Throwable->getMessage()}"]);
             }
          });
       }, [GET]);

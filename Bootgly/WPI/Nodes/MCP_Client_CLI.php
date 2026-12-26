@@ -11,38 +11,49 @@
 namespace Bootgly\WPI\Nodes;
 
 
+use const JSON_ERROR_DEPTH;
+use const PHP_INT_MAX;
 use function array_key_exists;
 use function explode;
 use function hrtime;
+use function in_array;
+use function intdiv;
 use function is_array;
+use function is_finite;
+use function json_last_error;
+use function json_validate;
 use function max;
 use function min;
+use function preg_match;
 use function spl_object_id;
-use function str_starts_with;
-use function strcspn;
 use function strlen;
-use function strpos;
 use function strtolower;
-use function substr;
+use function substr_count;
 use function trim;
+use function usleep;
 use Closure;
 use Fiber;
 use InvalidArgumentException;
 use JsonException;
 use LogicException;
+use OverflowException;
 use SensitiveParameter;
 use Throwable;
 use ValueError;
 
+use const Bootgly\WPI;
 use Bootgly\ABI\Data\URI;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
+use Bootgly\API\RPC\MCP;
 use Bootgly\API\RPC\MCP_Client\Exchange;
 use Bootgly\API\RPC\MCP_Client\Failure;
 use Bootgly\API\RPC\MCP_Client\Failure\Kinds;
 use Bootgly\API\RPC\MCP_Client\Reply;
 use Bootgly\API\RPC\MCP_Client\Transport;
 use Bootgly\WPI\Events\Cancellation;
+use Bootgly\WPI\Modules\HTTP\Client\RetryAfter;
+use Bootgly\WPI\Modules\HTTP\Client\SSE;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response as Answer;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\HTTP;
@@ -50,9 +61,9 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\HTTP;
 
 /**
  * The Streamable HTTP transport of the MCP client: every message is one
- * `POST` to the endpoint, every answer is read whole (`application/json`, or a
- * buffered `text/event-stream` whose JSON-RPC response with the request's id
- * is the answer).
+ * `POST` to the endpoint (`application/json`, or a streamed `text/event-stream`
+ * decoded incrementally via `Bootgly\WPI\Modules\HTTP\Client\SSE` and returned
+ * as soon as the JSON-RPC response with the request's id arrives).
  *
  * ```php
  * $Client = new MCP_Client(
@@ -66,30 +77,58 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\HTTP;
  * timeouts, TLS options and a `Resolution` closure (the dial seam where an
  * application vets the addresses: the transport itself vets no destination).
  *
+ * - **Streamed SSE answers** — events are decoded incrementally as chunks
+ *   arrive; notifications and server requests before the matched response are
+ *   skipped. Once the response matching the request's id arrives, a stream
+ *   that ends in the bytes already read or within a short keep-alive grace
+ *   completes normally and keeps its pooled connection; a stream that remains
+ *   open is cancelled so the call returns without waiting for the timeout.
+ * - **`Last-Event-ID` resume** — when a legacy-era `text/event-stream` answer
+ *   ends or breaks before the matched response after committing at least one
+ *   event `id`, the transport resumes it via `GET` carrying `Last-Event-ID`,
+ *   up to `MCP_Client_CLI::RESUMES` attempts, honoring server `retry:` delays
+ *   strictly within the call deadline (never exceeding it, and never re-POSTing
+ *   a call).
+ * - **`Retry-After` surfacing** — any `Retry-After` header (delta-seconds or
+ *   HTTP-date) is parsed into raw non-negative seconds on `Reply::$retryAfter`
+ *   (and surfaced on `Failure::$retryAfter`) without auto-retrying.
  * - **Token hook** — `Token: fn (): null|string`, called once per HTTP request
- *   (the probe, `initialize`, every notification and call, the `DELETE`); the
- *   token is sent as `Authorization: Bearer <token>`, never cached, never put
- *   in a URL, never sent after a redirect (none is followed); `null` sends
- *   none. A `401`/`403` raises `Failure` (`Authentication`) with the
- *   challenge; the application refreshes and calls again.
+ *   (the probe, `initialize`, every notification, call, resume `GET`, and
+ *   `DELETE`); the token is sent as `Authorization: Bearer <token>`, never
+ *   cached, never put in a URL, never sent after a redirect (none is
+ *   followed); `null` sends none. A `401`/`403` raises `Failure`
+ *   (`Authentication`) with the challenge; the application refreshes and calls
+ *   again.
  * - **Commands and jobs** — it runs on its own event loop and blocks the
  *   caller, for as long as the caller keeps it.
  * - **Request handlers** — inside `defer()`, pass the deferral's `Response`:
  *   the transport mounts an HTTP response resource of its own on it and parks
- *   the deferred Fiber on the worker reactor while the server answers. One
- *   client per deferral: a call from another deferred context while it is
- *   owned raises `LogicException`. Built inside a live deferral without the
- *   `Response`, it raises `LogicException` (its own loop would block the
- *   worker).
+ *   the deferred Fiber on the worker reactor while the server answers (and
+ *   during any `retry:` wait). One client per deferral: a call from another
+ *   deferred context while it is owned raises `LogicException`. Built inside a
+ *   live deferral without the `Response`, it raises `LogicException` (its own
+ *   loop would block the worker).
  *
- * Not supported: answers that keep their event stream open after the answer
- * (the call fails at the timeout), server requests on a stream (skipped), the
- * `GET` listening stream.
+ * Not supported: server requests on a stream (skipped), the standalone `GET`
+ * listening stream.
  */
 final class MCP_Client_CLI extends Transport
 {
    use Redactable;
 
+
+   /** Most `GET` resume attempts with `Last-Event-ID` for one broken legacy-era SSE stream. */
+   public const int RESUMES = 5;
+   /** Keep-alive grace after the matched SSE event arrives, in nanoseconds (50 ms). */
+   private const int GRACE = 50_000_000;
+   /** Maximum trailing bytes accepted during the keep-alive grace before cancelling. */
+   private const int GRACE_BYTES = 4_096;
+   /** A valid `Mcp-Session-Id`: visible ASCII, at most 256 bytes. */
+   private const string SESSION = '/^[\x21-\x7E]{1,256}$/D';
+   /** A valid `Last-Event-ID` header value: no C0/DEL control bytes, at most 4 KiB. */
+   private const string EVENT_ID = '/^[^\x00-\x08\x0A-\x1F\x7F]{1,4096}$/D';
+   /** Transport disconnect statuses eligible for legacy-era `Last-Event-ID` `GET` resume. */
+   private const array DISCONNECTS = ['Truncated Response', 'Connection Lost', 'Connection Closed'];
 
    // * Config
    /** The endpoint, its userinfo redacted (the userinfo is never sent). */
@@ -99,10 +138,9 @@ final class MCP_Client_CLI extends Transport
    /** Seconds the name's lookup, the connection and the TLS handshake may take. */
    public private(set) int|float $connectTimeout;
    /**
-    * The largest answer, in bytes, head included (the HTTP client's
-    * `maxResponseBytes`): past it the call fails (`Transport`). An answer is
-    * buffered and decoded whole, so this bounds the memory a server can make
-    * the caller spend.
+    * The largest answer, in bytes, head included (enforced on both buffered
+    * JSON responses and streamed SSE responses): past it the call fails
+    * (`Transport`).
     */
    public private(set) int $bytes;
 
@@ -176,7 +214,7 @@ final class MCP_Client_CLI extends Transport
       if ($URI->scheme !== 'http' && $URI->scheme !== 'https') {
          throw new InvalidArgumentException('MCP HTTP client: the endpoint must be an http or https URL.');
       }
-      if ($timeout <= 0 || $connectTimeout <= 0) {
+      if (($timeout > 0) === false || ($connectTimeout > 0) === false) {
          throw new InvalidArgumentException('MCP HTTP client: the timeouts must be positive.');
       }
       if ($bytes <= 0) {
@@ -230,7 +268,9 @@ final class MCP_Client_CLI extends Transport
    }
 
    /**
-    * `POST` one message and read its answer whole.
+    * `POST` one message and stream its answer incrementally (`application/json`
+    * or `text/event-stream`). For a broken legacy-era SSE stream that emitted
+    * an event id, resumes via `GET` with `Last-Event-ID` without ever re-POSTing.
     *
     * @throws Failure `Transport` (no answer), `Timeout` (past the deadline) or
     *         `Protocol` (a `200` without the answer, an unexpected media type).
@@ -252,32 +292,195 @@ final class MCP_Client_CLI extends Transport
          $this->revision = $Exchange->revision;
       }
 
-      // @
-      $Answer = $this->request('POST', $headers, $Exchange->message, $Exchange->deadline);
+      $legacy = in_array($Exchange->revision, MCP::STATELESS, true) === false;
 
-      // !
-      $status = $Answer->code;
-      $session = $Answer->Header->get('mcp-session-id');
-      $challenge = $Answer->Header->get('www-authenticate');
-      $body = $Answer->Body->raw;
+      // @ Initial POST (never re-POSTed!)
+      $Outcome = $this->stream(
+         method: 'POST',
+         headers: $headers,
+         body: $Exchange->message,
+         deadline: $Exchange->deadline,
+         monotonicDeadline: null,
+         id: $Exchange->id,
+         sseOnly: false,
+         legacy: $legacy,
+         SSE: null
+      );
 
-      // ? A request answered: the message with its id
-      if ($status === 200 && $Exchange->id !== null) {
-         $type = strtolower(trim(explode(';', (string) $Answer->Header->get('content-type'))[0]));
-         $message = match ($type) {
-            'application/json' => $body,
-            'text/event-stream' => self::scan($body, $Exchange->id),
-            default => throw new Failure(Kinds::Protocol, "MCP HTTP client: the answer is {$type}, not JSON or an event stream.", $status)
-         };
-         if ($message === null) {
-            throw new Failure(Kinds::Protocol, 'MCP HTTP client: the event stream holds no answer to the request.', $status);
-         }
-
-         return new Reply($status, $session, $message, $challenge);
+      // ?: Matched SSE response arrived on the initial POST
+      if ($Outcome['matched'] !== null) {
+         return new Reply(
+            $Outcome['status'],
+            $Outcome['session'],
+            $Outcome['matched'],
+            $Outcome['challenge'],
+            $Outcome['retryAfter']
+         );
       }
 
-      // : Anything else: its body when it is a JSON-RPC response
-      return new Reply($status, $session, self::check($body) ? $body : null, $challenge);
+      // ?: Non-SSE 200 or non-200 response (or notification)
+      if ($Outcome['sse'] === false) {
+         $status = $Outcome['status'];
+         $body = $Outcome['body'];
+         if ($status === 200 && $Exchange->id !== null) {
+            return new Reply(
+               $status,
+               $Outcome['session'],
+               $body,
+               $Outcome['challenge'],
+               $Outcome['retryAfter']
+            );
+         }
+
+         return new Reply(
+            $status,
+            $Outcome['session'],
+            self::check($body) ? $body : null,
+            $Outcome['challenge'],
+            $Outcome['retryAfter']
+         );
+      }
+
+      // ? Broken or closed SSE stream with no matched response: resume via GET
+      //   ONLY for legacy-era requests that received a valid Last-Event-ID
+      $SSE = $Outcome['SSE'];
+      $initialSession = $Outcome['session'];
+      $lastStatus = $Outcome['code'] === 0 ? 0 : $Outcome['status'];
+      $lastError = $Outcome['errorStatus'];
+
+      // ! Anchor the call's answer/resume budget at the initial POST post-connect
+      //   dispatch timestamp (after connectTimeout), bounded additionally by any caller Exchange deadline
+      $anchor = $Outcome['dispatchedAt'] !== 0 ? $Outcome['dispatchedAt'] : (int) hrtime(true);
+      $span = $this->timeout * 1_000_000_000;
+      $ownDeadline = is_finite($span) && $span < PHP_INT_MAX - $anchor
+         ? $anchor + (int) $span
+         : PHP_INT_MAX;
+      $callDeadline = $Exchange->deadline !== null
+         ? min($ownDeadline, $Exchange->deadline)
+         : $ownDeadline;
+
+      if (
+         $legacy
+         && $Exchange->id !== null
+         && $SSE !== null
+         && preg_match(self::EVENT_ID, $SSE->lastEventId) === 1
+      ) {
+         $resumeSession = $Exchange->session;
+         if (
+            $resumeSession === null
+            && $initialSession !== null
+            && preg_match(self::SESSION, $initialSession) === 1
+         ) {
+            $resumeSession = $initialSession;
+         }
+
+         // @@ Bounded GET resume loop (never re-POSTs!)
+         for ($attempt = 1; $attempt <= self::RESUMES; $attempt++) {
+            $lastEventId = $SSE->lastEventId;
+            if (preg_match(self::EVENT_ID, $lastEventId) !== 1) {
+               break;
+            }
+
+            $remainingNs = $callDeadline - (int) hrtime(true);
+            if ($remainingNs <= 0) {
+               throw new Failure(Kinds::Timeout, 'MCP HTTP client: GET resume timed out.');
+            }
+
+            $retryMs = $SSE->retry;
+            if ($retryMs !== null && $retryMs > 0) {
+               $retryNs = $retryMs > intdiv(PHP_INT_MAX, 1_000_000)
+                  ? PHP_INT_MAX
+                  : $retryMs * 1_000_000;
+               // ? Server retry: delay must never exceed the remaining call deadline
+               if ($retryNs >= $remainingNs) {
+                  throw new Failure(Kinds::Timeout, 'MCP HTTP client: GET resume retry delay exceeds the call deadline.');
+               }
+               $this->pause($retryNs);
+               if ($callDeadline - (int) hrtime(true) <= 0) {
+                  throw new Failure(Kinds::Timeout, 'MCP HTTP client: GET resume timed out.');
+               }
+            }
+
+            $resumeHeaders = [
+               'Accept' => SSE::TYPE,
+               'Last-Event-ID' => $lastEventId
+            ];
+            if ($Exchange->revision !== '') {
+               $resumeHeaders['MCP-Protocol-Version'] = $Exchange->revision;
+            }
+            if ($resumeSession !== null) {
+               $resumeHeaders['Mcp-Session-Id'] = $resumeSession;
+            }
+
+            // @ Preserve `$lastEventId` and `$retry` across reconnection per WHATWG §9.2.6
+            $SSE->reconnect();
+
+            $Resumed = $this->stream(
+               method: 'GET',
+               headers: $resumeHeaders,
+               body: null,
+               deadline: null,
+               monotonicDeadline: $callDeadline === PHP_INT_MAX ? null : $callDeadline,
+               id: $Exchange->id,
+               sseOnly: true,
+               legacy: true,
+               SSE: $SSE
+            );
+
+            // ?: Matched JSON-RPC response arrived on this GET resume leg
+            if ($Resumed['matched'] !== null) {
+               return new Reply(
+                  $Resumed['status'],
+                  $Resumed['session'] ?? $initialSession,
+                  $Resumed['matched'],
+                  $Resumed['challenge'],
+                  $Resumed['retryAfter']
+               );
+            }
+
+            // ? Auth refusal on GET resume: surface challenge without re-POSTing
+            $resumeStatus = $Resumed['status'];
+            if ($resumeStatus === 401 || $resumeStatus === 403) {
+               return new Reply(
+                  $resumeStatus,
+                  null,
+                  null,
+                  $Resumed['challenge'],
+                  $Resumed['retryAfter']
+               );
+            }
+
+            // ? Any other non-200 HTTP status on GET resume: fail directly so
+            //   MCP_Client never re-initializes and re-POSTs the original call
+            if ($resumeStatus !== 200 && $Resumed['code'] !== 0) {
+               throw new Failure(
+                  $resumeStatus >= 500 || $resumeStatus === 408 || $resumeStatus === 429
+                     ? Kinds::Transport
+                     : Kinds::Protocol,
+                  "MCP HTTP client: GET failed (HTTP {$resumeStatus}).",
+                  $resumeStatus,
+                  retryAfter: $Resumed['retryAfter']
+               );
+            }
+
+            $lastStatus = $Resumed['code'] === 0 ? 0 : $resumeStatus;
+            $lastError = $Resumed['errorStatus'];
+
+            // ? Only continue resuming if the GET opened an SSE stream or suffered a transport disconnect
+            if ($Resumed['sse'] === false) {
+               break;
+            }
+         }
+      }
+
+      // ? No matched response arrived (after initial stream or resume cap)
+      if ($lastStatus === 0) {
+         $error = $lastError !== '' ? $lastError : 'Connection Lost';
+
+         throw new Failure(Kinds::Transport, "MCP HTTP client: stream interrupted ({$error}).");
+      }
+
+      throw new Failure(Kinds::Protocol, 'MCP HTTP client: the event stream holds no answer to the request.', $lastStatus);
    }
 
    /**
@@ -325,14 +528,266 @@ final class MCP_Client_CLI extends Transport
    }
 
    /**
-    * Send one HTTP request — the token asked for it now — and return the
-    * complete answer.
+    * Execute one streamed HTTP leg (`POST` or resume `GET`), decoding
+    * `text/event-stream` incrementally through `Client\SSE` and returning
+    * structured outcome state.
     *
     * @param array<string,string> $headers
     *
-    * @throws Failure `Timeout` or `Transport` when no complete answer arrived.
+    * @return array{
+    *    code:int,
+    *    status:int,
+    *    errorStatus:string,
+    *    session:null|string,
+    *    challenge:null|string,
+    *    retryAfter:null|int,
+    *    body:string,
+    *    sse:bool,
+    *    matched:null|string,
+    *    dispatchedAt:int,
+    *    SSE:null|SSE
+    * }
+    *
+    * @throws Failure
     */
-   private function request (string $method, #[SensitiveParameter] array $headers, null|string $body, null|int $deadline): Answer
+   private function stream (
+      string $method,
+      #[SensitiveParameter] array $headers,
+      null|string $body,
+      null|int $deadline,
+      null|int $monotonicDeadline,
+      null|int $id,
+      bool $sseOnly,
+      bool $legacy,
+      null|SSE $SSE
+   ): array
+   {
+      $Client = $this->Resource->Client ?? $this->build();
+
+      // ! Per-leg streaming state captured by `$Sink`
+      $headed = false;
+      $status = 0;
+      $session = null;
+      $challenge = null;
+      $retryAfter = null;
+      $type = '';
+      $isSSE = false;
+      $matched = null;
+      $buffered = '';
+      $trailing = 0;
+      $tooLarge = false;
+      $badType = false;
+      $graceTimer = 0;
+      $graceDeadline = 0;
+
+      $Sink = function (string $chunk, Answer $Response) use (
+         $Client,
+         $id,
+         $sseOnly,
+         $deadline,
+         $monotonicDeadline,
+         &$headed,
+         &$status,
+         &$session,
+         &$challenge,
+         &$retryAfter,
+         &$type,
+         &$isSSE,
+         &$SSE,
+         &$matched,
+         &$buffered,
+         &$trailing,
+         &$tooLarge,
+         &$badType,
+         &$graceTimer,
+         &$graceDeadline
+      ): bool {
+         // @ First chunk: inspect response status and headers once
+         if ($headed === false) {
+            $headed = true;
+            $status = $Response->code;
+            $session = $Response->Header->get('mcp-session-id');
+            $challenge = $Response->Header->get('www-authenticate');
+            $retryAfter = RetryAfter::parse($Response->Header->get('retry-after'));
+            $type = strtolower(trim(explode(';', (string) $Response->Header->get('content-type'))[0]));
+
+            if ($status === 200 && $id !== null) {
+               if ($type === SSE::TYPE) {
+                  $isSSE = true;
+                  $SSE ??= new SSE(maxEventBytes: $this->bytes);
+               }
+               else if ($sseOnly || $type !== 'application/json') {
+                  $badType = true;
+
+                  return false;
+               }
+            }
+         }
+
+         // ? Already matched on SSE: tolerate only brief trailing bytes during keep-alive grace
+         if ($matched !== null) {
+            $trailing += strlen($chunk);
+            if ($trailing > self::GRACE_BYTES || (int) hrtime(true) >= $graceDeadline) {
+               return false;
+            }
+
+            return true;
+         }
+
+         // ?: Non-SSE response: accumulate body (total wire bytes enforced by `HTTP_Client_CLI::$maxWireBytes`)
+         if ($isSSE === false) {
+            $buffered .= $chunk;
+
+            return true;
+         }
+
+         // @ Streamed SSE response: decode incrementally
+         /** @var SSE $SSE */
+         try {
+            $Events = $SSE->feed($chunk);
+         }
+         catch (OverflowException) {
+            $tooLarge = true;
+
+            return false;
+         }
+
+         foreach ($Events as $Event) {
+            if ($id !== null && self::match($Event->data, $id)) {
+               $matched = $Event->data;
+
+               // ? No keep-alive connection to preserve: stop the stream at once
+               if ($Response->closeConnection) {
+                  return false;
+               }
+
+               // @ Keep-alive: allow a short grace for the server's terminal chunk so
+               //   the pooled connection stays alive; cancel only if still open after grace
+               $now = (int) hrtime(true);
+               $anchor = $Client->dispatchedAt !== 0 ? $Client->dispatchedAt : $now;
+               $span = $this->timeout * 1_000_000_000;
+               $ownDeadline = is_finite($span) && $span < PHP_INT_MAX - $anchor
+                  ? $anchor + (int) $span
+                  : PHP_INT_MAX;
+               $bound = $monotonicDeadline !== null
+                  ? min($ownDeadline, $monotonicDeadline)
+                  : ($deadline !== null ? min($ownDeadline, $deadline) : $ownDeadline);
+               $graceDeadline = min($bound, $now <= PHP_INT_MAX - self::GRACE ? $now + self::GRACE : PHP_INT_MAX);
+               if ($graceDeadline <= $now) {
+                  return false;
+               }
+               $graceTimer = $Client->Event->defer($graceDeadline, static function () use ($Client, $Response): void {
+                  $Client->cancel($Response);
+               });
+
+               return true;
+            }
+         }
+
+         return true;
+      };
+
+      // ! Decide which code-0 outcomes are handled here instead of throwing directly in request()
+      $Accept = static function (Answer $Answer) use (
+         $legacy,
+         $id,
+         $sseOnly,
+         &$matched,
+         &$tooLarge,
+         &$badType,
+         &$isSSE,
+         &$SSE
+      ): bool {
+         if ($matched !== null || $tooLarge || $badType) {
+            return true;
+         }
+
+         return $legacy
+            && $id !== null
+            && ($sseOnly || ($isSSE && $SSE !== null && preg_match(self::EVENT_ID, $SSE->lastEventId) === 1))
+            && in_array($Answer->status, self::DISCONNECTS, true);
+      };
+
+      try {
+         $Answer = $this->request($method, $headers, $body, $deadline, $Sink, $Accept, $monotonicDeadline);
+      }
+      finally {
+         if ($graceTimer !== 0) {
+            $Client->Event->cancel($graceTimer);
+         }
+      }
+
+      // ? Empty-body responses (or 0-chunk GET disconnects) never invoked `$Sink`
+      if ($headed === false) {
+         if ($Answer->code === 0) {
+            $status = 0;
+            $isSSE = $sseOnly;
+         }
+         else {
+            $status = $Answer->code;
+            $session = $Answer->Header->get('mcp-session-id');
+            $challenge = $Answer->Header->get('www-authenticate');
+            $retryAfter = RetryAfter::parse($Answer->Header->get('retry-after'));
+            $type = strtolower(trim(explode(';', (string) $Answer->Header->get('content-type'))[0]));
+
+            if ($status === 200 && $id !== null) {
+               if ($type === SSE::TYPE) {
+                  $isSSE = true;
+               }
+               else if ($sseOnly || $type !== 'application/json') {
+                  $badType = true;
+               }
+            }
+         }
+      }
+
+      if ($tooLarge) {
+         throw new Failure(Kinds::Transport, "MCP HTTP client: {$method} failed (Response Too Large).");
+      }
+      if ($badType) {
+         $expected = $sseOnly ? 'an event stream' : 'JSON or an event stream';
+
+         throw new Failure(Kinds::Protocol, "MCP HTTP client: the answer is {$type}, not {$expected}.", $status);
+      }
+
+      $SSE?->finish();
+
+      // :
+      return [
+         'code' => $Answer->code,
+         'status' => $status,
+         'errorStatus' => $Answer->status,
+         'session' => $session,
+         'challenge' => $challenge,
+         'retryAfter' => $retryAfter,
+         'body' => $buffered,
+         'sse' => $isSSE,
+         'matched' => $matched,
+         'dispatchedAt' => $Client->dispatchedAt,
+         'SSE' => $SSE
+      ];
+   }
+
+   /**
+    * Send one HTTP request — the token asked for it now — and return the
+    * response (optionally streaming chunks to `$Sink`).
+    *
+    * @param array<string,string> $headers
+    * @param null|Closure(string,Answer):mixed $Sink
+    * @param null|Closure(Answer):bool $Accept Optional predicate allowing handled code-0 outcomes to return.
+    * @param null|int $monotonicDeadline Optional combined monotonic deadline (ns) applied without halving.
+    *
+    * @throws Failure `Timeout` or `Transport` when no usable answer arrived.
+    */
+   private function request (
+      string $method,
+      #[SensitiveParameter] array $headers,
+      null|string $body,
+      null|int $deadline,
+      null|Closure $Sink = null,
+      null|Closure $Accept = null,
+      null|int $monotonicDeadline = null
+   ): Answer
    {
       // ! The token, once per request
       if ($this->Token !== null) {
@@ -345,7 +800,7 @@ final class MCP_Client_CLI extends Transport
       $Client = $this->Resource->Client ?? $this->build();
       $timeout = $this->timeout;
       $connectTimeout = $this->connectTimeout;
-      // ? A deadline (the cancellation): the dial and the answer are two
+      // ? An Exchange deadline (cancellation): the dial and the answer are two
       //   windows of the HTTP client, so each gets half of what remains —
       //   together they never pass it
       if ($deadline !== null) {
@@ -355,17 +810,24 @@ final class MCP_Client_CLI extends Transport
       }
       $Client->timeout = $timeout;
       $Client->connectTimeout = $connectTimeout;
+      $previousDeadline = $Client->monotonicDeadline;
+      $Client->monotonicDeadline = $monotonicDeadline;
 
       // @
-      $Answer = $this->Resource !== null
-         ? $this->Resource->request($method, $this->target, $headers, $body)
-         : $Client->request($method, $this->target, $headers, $body);
+      try {
+         $Answer = $this->Resource !== null
+            ? $this->Resource->request($method, $this->target, $headers, $body, $Sink)
+            : $Client->request($method, $this->target, $headers, $body, $Sink);
+      }
+      finally {
+         $Client->monotonicDeadline = $previousDeadline;
+      }
       if ($Answer instanceof Answer === false) {
          throw new Failure(Kinds::Transport, 'MCP HTTP client: no answer.');
       }
 
-      // ? No complete answer
-      if ($Answer->code === 0) {
+      // ? No complete answer (unless explicitly accepted by the streaming caller)
+      if ($Answer->code === 0 && ($Accept === null || $Accept($Answer) === false)) {
          $status = $Answer->status;
 
          throw new Failure(
@@ -376,6 +838,33 @@ final class MCP_Client_CLI extends Transport
 
       // :
       return $Answer;
+   }
+
+   /**
+    * Pause for `$nanoseconds` before a `Last-Event-ID` resume attempt — parking
+    * the deferred Fiber non-blockingly on the worker reactor inside `defer()`
+    * via `WPI->Response->sleep()`, or sleeping monotonically in standalone CLI mode.
+    */
+   private function pause (int $nanoseconds): void
+   {
+      // ?
+      if ($nanoseconds <= 0) {
+         return;
+      }
+
+      // ?: Inside a deferral: park the live deferred Fiber on one monotonic timer
+      if ($this->Resource !== null) {
+         WPI->Response->sleep($nanoseconds / 1_000_000_000);
+
+         return;
+      }
+
+      // @ Standalone: bounded monotonic sleep
+      $now = (int) hrtime(true);
+      $until = $nanoseconds < PHP_INT_MAX - $now ? $now + $nanoseconds : PHP_INT_MAX;
+      while (($left = $until - (int) hrtime(true)) > 0) {
+         usleep((int) min(100_000, max(1, intdiv($left, 1_000))));
+      }
    }
 
    /**
@@ -411,6 +900,7 @@ final class MCP_Client_CLI extends Transport
    {
       // @
       $Client->maxResponseBytes = $this->bytes;
+      $Client->maxWireBytes = $this->bytes;
       $Client->maxRedirects = 0;
       $Client->maxRetries = 0;
       $Client->retryOn = [];
@@ -420,80 +910,29 @@ final class MCP_Client_CLI extends Transport
    }
 
    /**
-    * The JSON-RPC response with `$id` in a buffered event stream, raw; null
-    * when none. Lines end in CRLF, LF or CR; a leading BOM is skipped; an
-    * event ends at a blank line (one cut off at the end is not dispatched);
-    * its `data:` lines are joined with `\n`; comments and other fields are
-    * ignored.
-    */
-   private static function scan (string $body, int $id): null|string
-   {
-      // !
-      if (str_starts_with($body, "\xEF\xBB\xBF")) {
-         $body = substr($body, 3);
-      }
-      // ! Walked line by line in place: never split into an array (a body of
-      //   line breaks would cost an element per byte), the current event's
-      //   data kept as one string
-      $length = strlen($body);
-      $offset = 0;
-      $data = '';
-      $filled = false;
-
-      // @@
-      while ($offset < $length) {
-         $size = strcspn($body, "\r\n", $offset);
-         // ? What follows the last line break is never a whole line
-         if ($offset + $size >= $length) {
-            break;
-         }
-         $line = substr($body, $offset, $size);
-         $offset += $size + ($body[$offset + $size] === "\r" && ($body[$offset + $size + 1] ?? '') === "\n" ? 2 : 1);
-
-         // ? A blank line dispatches the event
-         if ($line === '') {
-            if ($filled && self::match($data, $id)) {
-               return $data;
-            }
-            $data = '';
-            $filled = false;
-
-            continue;
-         }
-         // ? A comment
-         if ($line[0] === ':') {
-            continue;
-         }
-
-         $colon = strpos($line, ':');
-         $field = $colon === false ? $line : substr($line, 0, $colon);
-         if ($field !== 'data') {
-            continue;
-         }
-         $value = $colon === false ? '' : substr($line, $colon + 1);
-         if (str_starts_with($value, ' ')) {
-            $value = substr($value, 1);
-         }
-         // (appended in place: a long event never copies its data per line)
-         if ($filled) {
-            $data .= "\n";
-         }
-         $data .= $value;
-         $filled = true;
-      }
-
-      // :
-      return null;
-   }
-
-   /**
     * Whether a message is the JSON-RPC response to request `$id`.
     */
    private static function match (string $message, int $id): bool
    {
+      // ? Fast-reject non-object or syntax-invalid payloads without JsonException trace overhead
+      $trimmed = trim($message, " \t\r\n");
+      if ($trimmed === '' || $trimmed[0] !== '{' || $trimmed[-1] !== '}') {
+         return false;
+      }
+      if (
+         json_validate($trimmed) === false
+         && (
+            json_last_error() !== JSON_ERROR_DEPTH
+            || strlen($trimmed) <= self::CONTAINERS
+            || substr_count($trimmed, '{') + substr_count($trimmed, '[') <= self::CONTAINERS
+         )
+      ) {
+         return false;
+      }
+
       // !
       try {
-         $decoded = self::decode($message);
+         $decoded = self::decode($trimmed);
       }
       catch (JsonException) {
          return false;
@@ -512,13 +951,24 @@ final class MCP_Client_CLI extends Transport
    private static function check (string $body): bool
    {
       // ?
-      if ($body === '') {
+      $trimmed = trim($body, " \t\r\n");
+      if ($trimmed === '' || $trimmed[0] !== '{' || $trimmed[-1] !== '}') {
+         return false;
+      }
+      if (
+         json_validate($trimmed) === false
+         && (
+            json_last_error() !== JSON_ERROR_DEPTH
+            || strlen($trimmed) <= self::CONTAINERS
+            || substr_count($trimmed, '{') + substr_count($trimmed, '[') <= self::CONTAINERS
+         )
+      ) {
          return false;
       }
 
       // !
       try {
-         $decoded = self::decode($body);
+         $decoded = self::decode($trimmed);
       }
       catch (JsonException) {
          return false;

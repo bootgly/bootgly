@@ -117,7 +117,7 @@ class HTTP extends Resource implements Scheduling
    public function __construct (
       string $host,
       null|int $port = null,
-      null|array $secure = null,
+      #[SensitiveParameter] null|array $secure = null,
       null|array $pool = null,
       int|float $timeout = 30,
       int|float $connectTimeout = 30,

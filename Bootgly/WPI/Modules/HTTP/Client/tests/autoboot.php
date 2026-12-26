@@ -16,5 +16,6 @@ return new Suite(
    tests: [
       '1.1-sse_decode',
       '1.2-sse_bounds',
+      '1.3-retry_after',
    ]
 );

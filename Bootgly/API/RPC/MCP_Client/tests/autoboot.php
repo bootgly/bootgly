@@ -34,5 +34,7 @@ return new Suite(
       '1.8-mcp-client-headers',
       '1.9-mcp-client-cancel',
       '1.10-mcp-client-guards',
+      '1.11-mcp-client-pins',
+      '1.12-mcp-client-retry-after',
    ]
 );

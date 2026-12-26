@@ -113,6 +113,8 @@ class Decoder_Chunked extends Decoder
    protected bool $streaming = false;
    /** @var int Head bytes already accounted toward `$maxSize` (buffered mode). */
    protected int $headBytes = 0;
+   /** @var int Optional cumulative wire-byte cap (0 = disabled); driven by HTTP_Client_CLI::$maxWireBytes. */
+   protected int $wireLimit = 0;
 
    // * Metadata
    /** @var string Accumulated raw body from decoded chunks (buffered mode). */
@@ -128,15 +130,18 @@ class Decoder_Chunked extends Decoder
    private int $chunkRemaining = 0;
    /** @var int Total decoded body bytes observed so far. */
    private int $decodedBytes = 0;
+   /** @var int Cumulative chunked wire bytes accounted when `$wireLimit > 0`. */
+   private int $wireBytes = 0;
    /** Wire bytes occupied by the latest completed trailer section (for `maxResponseBytes` accounting). */
    public private(set) int $trailerBytes = 0;
 
 
-   public function __construct (int $maxSize = 0, bool $streaming = false, int $headBytes = 0)
+   public function __construct (int $maxSize = 0, bool $streaming = false, int $headBytes = 0, int $wireLimit = 0)
    {
       $this->maxSize = $maxSize;
       $this->streaming = $streaming;
       $this->headBytes = $headBytes;
+      $this->wireLimit = $wireLimit;
    }
 
    /**
@@ -228,8 +233,10 @@ class Decoder_Chunked extends Decoder
                   return null; // Need more data
                }
 
+               $lineStart = $offset;
                $chunkSizeHex = substr($data, $offset, $EOL - $offset);
                $offset = $EOL + 2;
+               $lineWire = $offset - $lineStart;
 
                // @ Validate and strip chunk-extension (RFC 9112 §7.1.1, H-HCLI-2)
                $semicolon = strpos($chunkSizeHex, ';');
@@ -286,6 +293,18 @@ class Decoder_Chunked extends Decoder
 
                // ? Terminal chunk (last-chunk: chunk-size = 0)
                if ($chunkSize === 0) {
+                  if ($this->wireLimit > 0) {
+                     $this->wireBytes += $lineWire;
+                     if ($this->headBytes + $this->wireBytes > $this->wireLimit) {
+                        $this->reset();
+
+                        return [
+                           'failed'   => true,
+                           'status'   => 'Response Too Large',
+                           'consumed' => $size,
+                        ];
+                     }
+                  }
                   $this->state = self::READ_TRAILERS;
                   break;
                }
@@ -299,6 +318,23 @@ class Decoder_Chunked extends Decoder
                      'status'   => 'Invalid Chunked Encoding',
                      'consumed' => $size,
                   ];
+               }
+
+               // ? Cumulative wire-byte cap: fail fast as soon as a declared chunk
+               //   header alone exceeds `$wireLimit`, before any stalling body bytes
+               if ($this->wireLimit > 0) {
+                  $this->wireBytes += $lineWire;
+                  $remaining = $this->wireLimit - $this->headBytes - $this->wireBytes;
+                  if ($remaining < 2 || $chunkSize > $remaining - 2) {
+                     $this->reset();
+
+                     return [
+                        'failed'   => true,
+                        'status'   => 'Response Too Large',
+                        'consumed' => $size,
+                     ];
+                  }
+                  $this->wireBytes += $chunkSize + 2;
                }
 
                // ? Buffered mode: fail fast when a declared chunk would exceed maxSize (HCLI-11).
@@ -411,6 +447,15 @@ class Decoder_Chunked extends Decoder
 
                // ?: Fast path — empty trailer section (`0\r\n\r\n`)
                if ($available >= 2 && $data[$offset] === "\r" && $data[$offset + 1] === "\n") {
+                  if ($this->wireLimit > 0 && $this->headBytes + $this->wireBytes + 2 > $this->wireLimit) {
+                     $this->reset();
+
+                     return [
+                        'failed'   => true,
+                        'status'   => 'Response Too Large',
+                        'consumed' => $size,
+                     ];
+                  }
                   $offset += 2;
                }
                else {
@@ -448,7 +493,10 @@ class Decoder_Chunked extends Decoder
                   }
                   // ? Enforce per-response byte cap on trailer sections too (HCLI-27 H1/H2 parity)
                   $used = $this->headBytes + ($this->streaming ? 0 : $this->decodedBytes);
-                  if ($this->maxSize > 0 && $used + $trailerSpan > $this->maxSize) {
+                  if (
+                     ($this->maxSize > 0 && $used + $trailerSpan > $this->maxSize)
+                     || ($this->wireLimit > 0 && $this->headBytes + $this->wireBytes + $trailerSpan > $this->wireLimit)
+                  ) {
                      $this->reset();
 
                      return [
@@ -578,6 +626,7 @@ class Decoder_Chunked extends Decoder
       $this->state = self::READ_SIZE;
       $this->chunkRemaining = 0;
       $this->decodedBytes = 0;
+      $this->wireBytes = 0;
    }
 
    /**

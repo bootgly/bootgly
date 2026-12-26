@@ -382,5 +382,162 @@ return new Test(
             && isSet($credAfterNetPosShrink[$oscSid]),
          description: 'HTTP/2 trailers (including raw-OWS cap & single RST_STREAM on early CL mismatch), debt reconciliation and $progressed precision all pass'
       );
+
+      // @ Session::$wireLimit (cumulative wire-byte cap across buffered, streamed END_STREAM,
+      //   multi-frame streamed, FLAG_PADDED DATA, 1xx interim, declared content-length, and trailers)
+      $Wire = new Session;
+      $Wire->limit = 16_777_216;
+      $Wire->wireLimit = 100;
+      $Wire->feed(Frame::pack(HTTP2::FRAME_SETTINGS, 0, 0, (new Settings)->pack()), 0);
+
+      // 1. Buffered response exceeding wireLimit
+      $wBuf = $Wire->open('GET', 'https', 'example.com', '/w-buf', []);
+      $Wire->feed(
+         Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $wBuf, HPACK::encode([[':status', '200']]))
+         . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $wBuf, str_repeat('A', 120)),
+         0
+      );
+      // 2. Single-read END_STREAM streamed response exceeding wireLimit
+      $wSingle = $Wire->open('GET', 'https', 'example.com', '/w-single', [], streaming: true);
+      $Wire->feed(
+         Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $wSingle, HPACK::encode([[':status', '200']]))
+         . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $wSingle, str_repeat('B', 120)),
+         0
+      );
+      // 3. Multi-frame streamed response whose earlier chunk was delivered/drained before final END_STREAM pushes total past wireLimit
+      $wMulti = $Wire->open('GET', 'https', 'example.com', '/w-multi', [], streaming: true);
+      $Wire->feed(
+         Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $wMulti, HPACK::encode([[':status', '200']]))
+         . Frame::pack(HTTP2::FRAME_DATA, 0, $wMulti, str_repeat('C', 60)),
+         0
+      );
+      $MultiStream = $Wire->Streams[$wMulti];
+      $MultiStream->chunks = [];
+      $MultiStream->undelivered = 0;
+      $Wire->feed(
+         Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $wMulti, str_repeat('C', 60)),
+         0
+      );
+      // 4. FLAG_PADDED DATA with tiny payload but padding pushing wire bytes past wireLimit
+      $wPad = $Wire->open('GET', 'https', 'example.com', '/w-pad', [], streaming: true);
+      $Wire->feed(
+         Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $wPad, HPACK::encode([[':status', '200']]))
+         . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_PADDED | HTTP2::FLAG_END_STREAM, $wPad, "\x64" . 'x' . str_repeat("\x00", 100)),
+         0
+      );
+      // 5. 1xx interim head exceeding wireLimit
+      $w1xx = $Wire->open('GET', 'https', 'example.com', '/w-1xx', [], streaming: true);
+      $Wire->feed(
+         Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $w1xx, HPACK::encode([[':status', '103'], ['link', str_repeat('l', 110)]])),
+         0
+      );
+      // 6. Streamed response declaring content-length past wireLimit fails immediately at head
+      $wCl = $Wire->open('GET', 'https', 'example.com', '/w-cl', [], streaming: true);
+      $Wire->feed(
+         Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $wCl, HPACK::encode([[':status', '200'], ['content-length', '500']])),
+         0
+      );
+      // 7. Trailers pushing cumulative head + wireBytes past wireLimit even after undelivered chunks were freed
+      $wTr = $Wire->open('GET', 'https', 'example.com', '/w-tr', [], streaming: true);
+      $Wire->feed(
+         Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $wTr, HPACK::encode([[':status', '200']]))
+         . Frame::pack(HTTP2::FRAME_DATA, 0, $wTr, str_repeat('D', 60)),
+         0
+      );
+      $TrStream = $Wire->Streams[$wTr];
+      $TrStream->chunks = [];
+      $TrStream->undelivered = 0;
+      $Wire->feed(
+         Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM, $wTr, HPACK::encode([['x-tail', str_repeat('t', 60)]])),
+         0
+      );
+      // 8. Final 200 head-only END_STREAM exceeding wireLimit (no content-length, no DATA)
+      $wHead = $Wire->open('GET', 'https', 'example.com', '/w-head', [], streaming: true);
+      $Wire->feed(
+         Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM, $wHead, HPACK::encode([[':status', '200'], ['x-big-head', str_repeat('h', 110)]])),
+         0
+      );
+      // 9. Single FLAG_PADDED 200 HEADERS exceeding wireLimit via padding bytes alone (R1-F2 / R2-L1)
+      $wPadHdr = $Wire->open('GET', 'https', 'example.com', '/w-pad-hdr', [], streaming: true);
+      $h103 = HPACK::encode([[':status', '103']]);
+      $h200 = HPACK::encode([[':status', '200']]);
+      $Wire->feed(
+         Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_PADDED | HTTP2::FLAG_END_STREAM, $wPadHdr, "\x78" . $h200 . str_repeat("\x00", 120)),
+         0
+      );
+      // 10. 1,000 empty 0-byte DATA frames (9,000 B wire headers) exceeding wireLimit (R1-F2)
+      $wEmptyData = $Wire->open('GET', 'https', 'example.com', '/w-empty-data', [], streaming: true);
+      $emptyDataFrames = Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $wEmptyData, $h200);
+      for ($k = 0; $k < 1000; $k++) {
+         $emptyDataFrames .= Frame::pack(HTTP2::FRAME_DATA, 0, $wEmptyData, '');
+      }
+      $emptyDataFrames .= Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $wEmptyData, 'ok');
+      $Wire->feed($emptyDataFrames, 0);
+      // 11. FLAG_PRIORITY HEADERS overhead pushing cumulative wire bytes past wireLimit (R1-F2)
+      $wPrioHdr = $Wire->open('GET', 'https', 'example.com', '/w-prio-hdr', [], streaming: true);
+      $prioFrames = '';
+      for ($k = 0; $k < 4; $k++) {
+         $prioFrames .= Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_PRIORITY, $wPrioHdr, "\x00\x00\x00\x00\x0F" . $h103);
+      }
+      $Wire->feed($prioFrames, 0);
+      // 12. Empty CONTINUATION frame-header flood exceeding wireLimit (R1-F2)
+      $wContHdr = $Wire->open('GET', 'https', 'example.com', '/w-cont-hdr', [], streaming: true);
+      $contFrames = Frame::pack(HTTP2::FRAME_HEADERS, 0, $wContHdr, $h200);
+      for ($k = 0; $k < 12; $k++) {
+         $contFrames .= Frame::pack(HTTP2::FRAME_CONTINUATION, $k === 11 ? HTTP2::FLAG_END_HEADERS : 0, $wContHdr, '');
+      }
+      $Wire->feed($contFrames, 0);
+      // 13. Unterminated FLAG_PADDED HEADERS fails immediately before END_HEADERS while keeping HPACK dynamic table synchronized for a sibling stream (R2-F1)
+      $wUntermPad = $Wire->open('GET', 'https', 'example.com', '/w-unterm-pad', [], streaming: true);
+      $wSibling = $Wire->open('GET', 'https', 'example.com', '/w-sibling', [], streaming: true);
+      $Wire->feed(
+         Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_PADDED, $wUntermPad, "\x78" . "\x88" . str_repeat("\x00", 120)),
+         0
+      );
+      $untermPadBeforeCont = $Wire->done[$wUntermPad]['status'] ?? null;
+      // Trailing CONTINUATION(END_HEADERS) inserts `x-dyn: sync` into dynamic table index 62; sibling stream references 0xBE (index 62)
+      $Wire->feed(
+         Frame::pack(HTTP2::FRAME_CONTINUATION, HTTP2::FLAG_END_HEADERS, $wUntermPad, "\x40\x05x-dyn\x04sync")
+         . Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM, $wSibling, "\x88\xBE"),
+         0
+      );
+      // 14. HPACK Dynamic Table Size Update (\x20) wire amplification exceeding wireLimit (R2-F1)
+      $wDtsu = $Wire->open('GET', 'https', 'example.com', '/w-dtsu', [], streaming: true);
+      $Wire->feed(
+         Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM, $wDtsu, str_repeat("\x20", 16_000) . "\x88"),
+         0
+      );
+      // 15. Unterminated empty CONTINUATION flood fails immediately before END_HEADERS (R2-F1)
+      $WireUnterm = new Session;
+      $WireUnterm->limit = 16_777_216;
+      $WireUnterm->wireLimit = 100;
+      $WireUnterm->feed(Frame::pack(HTTP2::FRAME_SETTINGS, 0, 0, (new Settings)->pack()), 0);
+      $wUntermCont = $WireUnterm->open('GET', 'https', 'example.com', '/w-unterm-cont', [], streaming: true);
+      $WireUnterm->feed(
+         Frame::pack(HTTP2::FRAME_HEADERS, 0, $wUntermCont, $h200)
+         . str_repeat(Frame::pack(HTTP2::FRAME_CONTINUATION, 0, $wUntermCont, ''), 20),
+         0
+      );
+
+      yield assert(
+         assertion: ($Wire->done[$wBuf]['status'] ?? null) === 'Response Too Large'
+            && ($Wire->done[$wSingle]['status'] ?? null) === 'Response Too Large'
+            && ($Wire->done[$wMulti]['status'] ?? null) === 'Response Too Large'
+            && ($Wire->done[$wPad]['status'] ?? null) === 'Response Too Large'
+            && ($Wire->done[$w1xx]['status'] ?? null) === 'Response Too Large'
+            && ($Wire->done[$wCl]['status'] ?? null) === 'Response Too Large'
+            && ($Wire->done[$wTr]['status'] ?? null) === 'Response Too Large'
+            && ($Wire->done[$wHead]['status'] ?? null) === 'Response Too Large'
+            && ($Wire->done[$wPadHdr]['status'] ?? null) === 'Response Too Large'
+            && ($Wire->done[$wEmptyData]['status'] ?? null) === 'Response Too Large'
+            && ($Wire->done[$wPrioHdr]['status'] ?? null) === 'Response Too Large'
+            && ($Wire->done[$wContHdr]['status'] ?? null) === 'Response Too Large'
+            && ($Wire->done[$wDtsu]['status'] ?? null) === 'Response Too Large'
+            && $untermPadBeforeCont === 'Response Too Large'
+            && ($Wire->done[$wSibling]['code'] ?? null) === 200
+            && str_contains((string) ($Wire->done[$wSibling]['headerRaw'] ?? ''), "x-dyn: sync\r\n")
+            && ($WireUnterm->done[$wUntermCont]['status'] ?? null) === 'Response Too Large',
+         description: 'HTTP/2 Session::$wireLimit enforces cumulative wire bytes across buffered, streamed, padded/priority HEADERS, HPACK DTSU, unterminated HEADERS/CONTINUATION floods (preserving HPACK sync), 0-byte DATA floods, 1xx, declared content-length, and trailers'
+      );
    }
 );

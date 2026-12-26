@@ -77,10 +77,11 @@ use Bootgly\API\RPC\MCP_Client\Transport;
  * request does not probe every time; a legacy session is never shared
  * between two clients. One era per client.
  *
- * Answers are buffered (an SSE answer is read whole), results are returned
- * decoded as associative arrays (`{}` and `[]` read the same — the raw JSON
- * stays on the transport's `Reply`). A JSON-RPC error from the server raises
- * `MCP_Client\Rejection`; any other failure raises `MCP_Client\Failure`.
+ * Results are returned decoded as associative arrays (`{}` and `[]` read the
+ * same — the raw JSON stays on the transport's `Reply`). A JSON-RPC error from
+ * the server raises `MCP_Client\Rejection`; any other failure raises
+ * `MCP_Client\Failure` (carrying `$retryAfter` when the server sent a
+ * `Retry-After` header — the client reports it and never retries automatically).
  *
  * Minimal on purpose: no subscriptions, sampling, elicitation, roots or
  * logging; `input_required` is followed only with its `requestState`;
@@ -713,7 +714,14 @@ final class MCP_Client
                   // (no JSON-RPC answer in the body: nothing to keep)
                }
 
-               throw new Failure(Kinds::Transport, "MCP client: the server answered HTTP {$status}.", $status, null, $Previous);
+               throw new Failure(
+                  Kinds::Transport,
+                  "MCP client: the server answered HTTP {$status}.",
+                  $status,
+                  null,
+                  $Previous,
+                  $Reply->retryAfter
+               );
             }
          }
 
@@ -1341,7 +1349,8 @@ final class MCP_Client
       return new Failure(
          $status >= 500 || $status === 0 || $status === 408 || $status === 429 ? Kinds::Transport : Kinds::Protocol,
          "MCP client: the server answered HTTP {$status}.",
-         $status
+         $status,
+         retryAfter: $Reply->retryAfter
       );
    }
 
@@ -1355,7 +1364,8 @@ final class MCP_Client
          Kinds::Authentication,
          "MCP client: the server refused the credentials (HTTP {$Reply->status}).",
          (int) $Reply->status,
-         $Reply->challenge
+         $Reply->challenge,
+         retryAfter: $Reply->retryAfter
       );
    }
 

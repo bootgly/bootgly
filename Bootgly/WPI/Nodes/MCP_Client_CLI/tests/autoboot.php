@@ -90,5 +90,7 @@ return new Suite(
       '1.5-mcp-http-client-sse',
       '1.6-mcp-http-client-deferral',
       '1.7-mcp-http-client-oauth',
+      '1.8-mcp-http-client-pins',
+      '1.9-mcp-http-client-streaming',
    ]
 );

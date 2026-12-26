@@ -68,10 +68,8 @@ use function strlen;
 use function strpos;
 use function strrpos;
 use function strtolower;
-use function strtotime;
 use function strtoupper;
 use function substr;
-use function time;
 use function trim;
 use function usleep;
 use BackedEnum;
@@ -106,6 +104,7 @@ use Bootgly\WPI\Interfaces\TCP_Client_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Client_CLI\Pool;
 use Bootgly\WPI\Modules\HTTP;
 use Bootgly\WPI\Modules\HTTP2\Errors;
+use Bootgly\WPI\Modules\HTTP\Client\RetryAfter;
 use Bootgly\WPI\Nodes\DNS_Client_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Configs;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Events;
@@ -225,6 +224,13 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     */
    public int $maxResponseBytes = 16_777_216;
    /**
+    * Optional cumulative wire-byte cap (headers + raw body bytes) per request leg,
+    * enforced even when streaming to a `$Sink` (`0` = disabled, default, allowing
+    * multi-GiB `$Sink` downloads bounded only by `$maxResponseBytes` undelivered).
+    * Past it the request fails with code 0 and status `'Response Too Large'`.
+    */
+   public int $maxWireBytes = 0;
+   /**
     * Maximum bytes of answers an HTTP/2 server may make one connection owe it — SETTINGS and PING
     * acknowledgements, WINDOW_UPDATE replenishes — counted since the connection last drained its
     * output (a single read's answers included), so a server that does not read them cannot grow
@@ -287,6 +293,11 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
    // * Metadata
    protected bool $eventDriven = false;
+   /**
+    * Monotonic timestamp (nanoseconds from `hrtime(true)`) when the latest
+    * sync/batch request opened its post-connect response window, or `0`.
+    */
+   public private(set) int $dispatchedAt = 0;
    public int $bytesReceived = 0;
    // # Pool
    /** Per-origin connection pool (sync/batch modes). */
@@ -742,6 +753,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                //   client preface + SETTINGS into its outbox
                $Session = new Session;
                $Session->limit = $HTTP_Client_CLI->maxResponseBytes;
+               $Session->wireLimit = $HTTP_Client_CLI->maxWireBytes;
                $Session->interimLimit = self::INTERIM_LIMIT;
                $Session->outputLimit = self::H2_WRITE_WATERMARK;
                $Session->quota = $HTTP_Client_CLI->maxControlBytes;
@@ -854,9 +866,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             //   responses bound head + currently undelivered bytes so delivered chunks
             //   free their charge and multi-GiB streams pass small caps (HCLI-27)
             if (
-               $hasSink === false
-               && $HTTP_Client_CLI->maxResponseBytes > 0
-               && $Request->bytesReceived > $HTTP_Client_CLI->maxResponseBytes
+               ($hasSink === false && $HTTP_Client_CLI->maxResponseBytes > 0 && $Request->bytesReceived > $HTTP_Client_CLI->maxResponseBytes)
+               || ($HTTP_Client_CLI->maxWireBytes > 0 && $Request->bytesReceived > $HTTP_Client_CLI->maxWireBytes)
             ) {
                $HTTP_Client_CLI->reject($Request, $Connection, $socketId, 'Response Too Large', $receivedNS);
                return;
@@ -934,8 +945,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
             $Request->headBytes += (int) $parsed['consumed'];
             if (
-               $HTTP_Client_CLI->maxResponseBytes > 0
-               && $Request->headBytes > $HTTP_Client_CLI->maxResponseBytes
+               ($HTTP_Client_CLI->maxResponseBytes > 0 && $Request->headBytes > $HTTP_Client_CLI->maxResponseBytes)
+               || ($HTTP_Client_CLI->maxWireBytes > 0 && $Request->headBytes > $HTTP_Client_CLI->maxWireBytes)
             ) {
                $HTTP_Client_CLI->reject($Request, $Connection, $socketId, 'Response Too Large', $receivedNS);
                return;
@@ -1080,10 +1091,10 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             $Response->Body->downloaded = (int) $parsed['bodyDownloaded'];
             $Response->Body->waiting = (bool) $parsed['bodyWaiting'];
 
-            // ? Head alone past maxResponseBytes fails immediately (buffered & streamed)
+            // ? Head alone past maxResponseBytes / maxWireBytes fails immediately (buffered & streamed)
             if (
-               $HTTP_Client_CLI->maxResponseBytes > 0
-               && $Request->headBytes > $HTTP_Client_CLI->maxResponseBytes
+               ($HTTP_Client_CLI->maxResponseBytes > 0 && $Request->headBytes > $HTTP_Client_CLI->maxResponseBytes)
+               || ($HTTP_Client_CLI->maxWireBytes > 0 && $Request->headBytes > $HTTP_Client_CLI->maxWireBytes)
             ) {
                $HTTP_Client_CLI->reject($Request, $Connection, $socketId, 'Response Too Large', $receivedNS);
                return;
@@ -1116,13 +1127,15 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                }
             }
 
-            // ? A declared Content-Length past the cap fails now on buffered or discarding
-            //   calls, before its body is downloaded — streamed `$Sink` calls free bytes as they deliver
+            // ? A declared Content-Length past the cap fails now on buffered, discarding,
+            //   or `$maxWireBytes`-capped calls, before its body is downloaded — unbounded
+            //   streamed `$Sink` calls free bytes as they deliver
             if (
-               $hasSink === false
-               && $parsed['chunked'] === false
-               && $HTTP_Client_CLI->maxResponseBytes > 0
-               && $Request->headBytes + (int) $parsed['bodyLength'] > $HTTP_Client_CLI->maxResponseBytes
+               $parsed['chunked'] === false
+               && (
+                  ($hasSink === false && $HTTP_Client_CLI->maxResponseBytes > 0 && $Request->headBytes + (int) $parsed['bodyLength'] > $HTTP_Client_CLI->maxResponseBytes)
+                  || ($HTTP_Client_CLI->maxWireBytes > 0 && $Request->headBytes + (int) $parsed['bodyLength'] > $HTTP_Client_CLI->maxWireBytes)
+               )
             ) {
                $HTTP_Client_CLI->reject($Request, $Connection, $socketId, 'Response Too Large', $receivedNS);
                return;
@@ -1140,7 +1153,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                $Chunked = new Decoder_Chunked(
                   $HTTP_Client_CLI->maxResponseBytes,
                   streaming: $hasSink,
-                  headBytes: $Request->headBytes
+                  headBytes: $Request->headBytes,
+                  wireLimit: $HTTP_Client_CLI->maxWireBytes
                );
                $Chunked->init();
                if ($chunkInit !== '') {
@@ -2588,6 +2602,9 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $responseDeadline = microtime(true) + $this->timeout;
          // ! Never past the clock's last tick (a timeout beyond the int range of nanoseconds)
          $nowMonotonic = (int) hrtime(true);
+         if ($Request->sentAt > 0.0) {
+            $this->dispatchedAt = $nowMonotonic;
+         }
          $span = $this->timeout * 1_000_000_000;
          $responseMonotonicDeadline = $span < PHP_INT_MAX - $nowMonotonic
             ? $nowMonotonic + (int) $span
@@ -2867,6 +2884,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
       // @ Keep per-connection limits in sync when caller adjusts knobs between pooled calls
       $Session->limit = $this->maxResponseBytes;
+      $Session->wireLimit = $this->maxWireBytes;
       $Session->quota = $this->maxControlBytes;
 
       // @ Open the stream (HEADERS[+DATA] queued into the Session outbox)
@@ -4648,11 +4666,11 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $delay += $delay * $this->retryJitter * (mt_rand(0, 1000) / 1000);
       }
 
-      // @ Retry-After may extend the wait (server-solicited pacing)
+      // @ Retry-After may extend the wait (server-solicited pacing; clamped to MAX_RETRY_AFTER here)
       if ($Response !== null) {
-         $after = $this->parse($Response->Header->get('Retry-After'));
+         $after = RetryAfter::parse($Response->Header->get('Retry-After'));
          if ($after !== null) {
-            $delay = max($delay, (float) $after);
+            $delay = max($delay, (float) min($after, self::MAX_RETRY_AFTER));
          }
       }
 
@@ -4670,35 +4688,6 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
       // :
       return $delay;
-   }
-
-   /**
-    * Parse a Retry-After header value (RFC 9110 §10.2.3).
-    *
-    * @param null|string $value Delta-seconds or IMF-fixdate.
-    *
-    * @return null|int Seconds to wait (clamped), or null when absent/invalid.
-    */
-   private function parse (null|string $value): null|int
-   {
-      // ?
-      if ($value === null || $value === '') {
-         return null;
-      }
-
-      // ?: Delta-seconds form
-      if (ctype_digit($value)) {
-         return min((int) $value, self::MAX_RETRY_AFTER);
-      }
-
-      // ?: HTTP-date form
-      $timestamp = strtotime($value);
-      if ($timestamp === false) {
-         return null;
-      }
-
-      // :
-      return min(max(0, $timestamp - time()), self::MAX_RETRY_AFTER);
    }
 
    /**
@@ -5425,6 +5414,9 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       }
 
       // @ Sync/batch mode — the reactor is persistent (constructor-built)
+      if ($this->batching === false) {
+         $this->dispatchedAt = 0;
+      }
       $this->wire();
 
       // @ Warm the pool minimum, then acquire an idle pooled connection or dial

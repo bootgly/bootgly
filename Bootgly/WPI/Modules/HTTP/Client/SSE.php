@@ -19,6 +19,7 @@ use function str_starts_with;
 use function strcspn;
 use function strlen;
 use function strpos;
+use function strspn;
 use function substr;
 use InvalidArgumentException;
 use OverflowException;
@@ -147,6 +148,24 @@ final class SSE
 
       // @@ Split lines on CR, LF or CRLF
       while ($offset < $length) {
+         // @ Fast-path consecutive blank lines when no line or event state is pending
+         if (
+            $this->lineBuffer === ''
+            && $this->dataBuffer === ''
+            && $this->idChanged === false
+            && $this->eventType === ''
+            && $this->eventRetry === null
+         ) {
+            $blank = strspn($chunk, "\r\n", $offset);
+            if ($blank > 0) {
+               $offset += $blank;
+               if ($offset >= $length) {
+                  $this->skipLF = $chunk[$length - 1] === "\r";
+                  break;
+               }
+            }
+         }
+
          $span = strcspn($chunk, "\r\n", $offset);
 
          // ?: No line ending in the remainder of this chunk — carry it forward
@@ -215,6 +234,20 @@ final class SSE
 
       // :
       return [];
+   }
+
+   /**
+    * Reset per-stream framing buffers for a `Last-Event-ID` reconnection while
+    * preserving `$lastEventId` and `$retry` across legs (WHATWG HTML §9.2.6).
+    *
+    * @return void
+    */
+   public function reconnect (): void
+   {
+      $this->bomPending = true;
+      $this->bomBuffer = '';
+      $this->skipLF = false;
+      $this->clear();
    }
 
    /**

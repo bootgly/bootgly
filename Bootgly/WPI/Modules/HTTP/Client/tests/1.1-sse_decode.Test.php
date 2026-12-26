@@ -14,7 +14,9 @@ namespace Bootgly\WPI\Modules\HTTP\Client\tests;
 use const PHP_INT_MAX;
 use function assert;
 use function count;
+use function str_repeat;
 use function strlen;
+use ReflectionProperty;
 
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Modules\HTTP\Client\SSE;
@@ -162,6 +164,48 @@ return new Test(
             && $RTEvents[1]->id === 'ev-7'
             && $RT->retry === 3000,
          description: 'Server\SSE::encode() and comment() round-trip cleanly through Client\SSE'
+      );
+
+      // @ Isolated field-only blocks reset eventType/eventRetry and commit id across blank-line fast path
+      $SoloEvent = new SSE;
+      $EAfterGhost = $SoloEvent->feed("event: ghost\n\ndata: a\n\n");
+      $SoloRetry = new SSE;
+      $EAfterRetry = $SoloRetry->feed("retry: 2500\n\ndata: b\n\n");
+      $SoloId = new SSE;
+      $EAfterId = $SoloId->feed("id: solo\n\ndata: c\n\n");
+      $BlankFlood = new SSE;
+      $EAfterBlanks = $BlankFlood->feed(str_repeat("\r\n", 500_000) . "data: ok\n\n");
+      yield assert(
+         assertion: count($EAfterGhost) === 1 && $EAfterGhost[0]->event === 'message' && $EAfterGhost[0]->data === 'a'
+            && count($EAfterRetry) === 1 && $EAfterRetry[0]->retry === null && $SoloRetry->retry === 2500
+            && count($EAfterId) === 1 && $EAfterId[0]->id === 'solo' && $SoloId->lastEventId === 'solo'
+            && count($EAfterBlanks) === 1 && $EAfterBlanks[0]->data === 'ok',
+         description: 'isolated event:/retry:/id: blocks and massive blank-line runs preserve WHATWG dispatch semantics'
+      );
+
+      // @ reconnect() resets in-progress line/event/skipLF/BOM directly (even without finish()) while preserving lastEventId and retry
+      $Recon = new SSE;
+      $Recon->feed("id: leg-1\nretry: 750\n\nid: stale\nevent: stale-evt\ndata: partial\r");
+      $Recon->reconnect();
+      $skipAfterRecon = (new ReflectionProperty(SSE::class, 'skipLF'))->getValue($Recon);
+      $AfterRecon = $Recon->feed("\xEF\xBB\xBFdata: resumed\n\n");
+      $AfterResetId = $Recon->feed("id:\n\n");
+      $MidBom = new SSE;
+      $MidBom->feed("\xEF\xBB");
+      $MidBom->reconnect();
+      $AfterMidBom = $MidBom->feed("\xEF\xBB\xBFdata: mid-bom-ok\n\n");
+      yield assert(
+         assertion: $skipAfterRecon === false
+            && count($AfterRecon) === 1
+            && $AfterRecon[0]->event === 'message'
+            && $AfterRecon[0]->data === 'resumed'
+            && $AfterRecon[0]->id === 'leg-1'
+            && $Recon->retry === 750
+            && $AfterResetId === []
+            && $Recon->lastEventId === ''
+            && count($AfterMidBom) === 1
+            && $AfterMidBom[0]->data === 'mid-bom-ok',
+         description: 'reconnect() clears partial line/event/skipLF/bomBuffer and strips fresh BOM while preserving lastEventId & retry until empty id:'
       );
    }
 );
