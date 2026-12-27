@@ -311,6 +311,36 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
                //   call before close() exposes the remainder to accounting.
                $this->output = substr($buffer, $written);
                $this->sending = false;
+               // @ Peer may have sent an early final response (e.g. HTTP 413)
+               //   and closed/RSTed immediately while unread upload bytes
+               //   remained; drain queued inbound bytes before tearing down
+               if ($this->crossed === TLS::NONE) {
+                  for ($pass = 0; $pass < 16; $pass++) {
+                     if (
+                        is_resource($Socket) === false
+                        || $this->Connection->status !== Connection::STATUS_ESTABLISHED
+                     ) {
+                        return false;
+                     }
+                     try {
+                        $peek = @stream_socket_recvfrom($Socket, 1, STREAM_PEEK);
+                        $unread = ($peek !== false && $peek !== '')
+                           || ($this->Connection->encrypted && stream_get_meta_data($Socket)['unread_bytes'] > 0);
+                     }
+                     catch (TypeError) {
+                        break;
+                     }
+                     if ($unread === false) {
+                        break;
+                     }
+                     if ($this->reading($Socket) === false) {
+                        break;
+                     }
+                  }
+               }
+               if ($this->Connection->status !== Connection::STATUS_ESTABLISHED) {
+                  return false;
+               }
                return $this->fail($Socket, 'write', $written);
             }
             // ? Zero progress — the kernel buffer is full. Yield back to the

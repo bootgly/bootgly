@@ -133,6 +133,13 @@ final class Session
     * 0 = unbounded.
     */
    public int $quota = 0;
+   /**
+    * When `true` (set by the transport owner), a stream whose 2xx response
+    * completed waits until `confirm()` proves its final outbound DATA frame
+    * reached the socket before entering `$done`. Standalone socketless
+    * sessions leave this `false`.
+    */
+   public bool $confirmWrite = false;
 
    // * Data
    /** Our advertised settings (push=false, streams=128, list=16384). */
@@ -181,6 +188,10 @@ final class Session
    public protected(set) int $next = 1;
    /** Open stream count. */
    public protected(set) int $opened = 0;
+   /** Cumulative octets ever appended to `$outbox` over this connection's lifetime. */
+   private int $framed = 0;
+   /** @var array<int,int> Stream IDs with outbound DATA awaiting transport write confirmation (`streamId => framed offset`). */
+   private array $uploading = [];
    /** Spare stream capacity (pool protocol-awareness hook). */
    public int $capacity {
       get => ($this->closing || $this->error !== null)
@@ -223,6 +234,7 @@ final class Session
       // @ The client preface + our SETTINGS lead every connection (RFC 9113 §3.4)
       $settings = Frame::pack(HTTP2::FRAME_SETTINGS, 0, 0, $Local->pack());
       $this->outbox = HTTP2::PREFACE . $settings;
+      $this->framed = strlen($this->outbox);
       $this->window = 65535;
       $this->supply = $Local->window;
       $this->pending = 0;
@@ -352,23 +364,23 @@ final class Session
 
       $length = strlen($block);
       if ($length <= $limit) {
-         $this->outbox .= Frame::pack(HTTP2::FRAME_HEADERS, $flags, $id, $block);
+         $this->append(Frame::pack(HTTP2::FRAME_HEADERS, $flags, $id, $block));
       }
       else {
          // @ END_STREAM stays on HEADERS; END_HEADERS moves to the last CONTINUATION
-         $this->outbox .= Frame::pack(
+         $this->append(Frame::pack(
             HTTP2::FRAME_HEADERS,
             $flags & ~HTTP2::FLAG_END_HEADERS,
             $id,
             substr($block, 0, $limit)
-         );
+         ));
          for ($offset = $limit; $offset < $length; $offset += $limit) {
-            $this->outbox .= Frame::pack(
+            $this->append(Frame::pack(
                HTTP2::FRAME_CONTINUATION,
                $offset + $limit >= $length ? HTTP2::FLAG_END_HEADERS : 0,
                $id,
                substr($block, $offset, $limit)
-            );
+            ));
          }
       }
 
@@ -384,8 +396,9 @@ final class Session
          ) {
             $this->window -= $bodyLen;
             $Stream->window -= $bodyLen;
-            $Stream->uploading = $tracked;
-            $this->outbox .= Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $id, $body);
+            $this->append(Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $id, $body));
+            $Stream->uploading = true;
+            $this->uploading[$id] = $this->framed;
          }
          else {
             $Stream->queue($body);
@@ -426,7 +439,12 @@ final class Session
          $this->drain($stream, $Stream, $queued);
       }
       else if ($end) {
-         $this->outbox .= Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $stream, '');
+         $this->append(Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $stream, ''));
+         $Stream->uploading = true;
+         $this->uploading[$stream] = $this->framed;
+         if ($Stream->ended && $this->confirmWrite === false) {
+            $this->emit($stream, $Stream);
+         }
       }
 
       // :
@@ -567,6 +585,9 @@ final class Session
       // ! Peer-induced bytes still held can never exceed what the transport still holds
       if ($backlog !== null && $this->debt > $backlog) {
          $this->debt = max(0, $backlog);
+      }
+      if ($backlog !== null && $this->uploading !== []) {
+         $this->confirm($backlog);
       }
       $queued = $backlog ?? 0;
 
@@ -1040,7 +1061,17 @@ final class Session
                /** @var array{1: int} $reason */
                $reason = unpack('N', $data);
                $code = $reason[1];
+               // @ RFC 9113 §8.1: RST_STREAM(NO_ERROR) after a complete response
+               //   aborts only the remaining request body — deliver the response
+               if ($Stream->ended && $code === Errors::None->value) {
+                  $Stream->clear();
+                  $Stream->sourceEnded = true;
+                  $Stream->uploading = false;
+                  $this->emit($stream, $Stream);
+                  break;
+               }
                // @ REFUSED_STREAM guarantees no processing — retryable (§8.7)
+               $Stream->clear();
                $this->done[$stream] = [
                   'stream' => $stream,
                   'code' => $Stream->code,
@@ -1051,7 +1082,7 @@ final class Session
                   'retryable' => $code === Errors::RefusedStream->value,
                   'status' => null
                ];
-               unset($this->Streams[$stream]);
+               unset($this->Streams[$stream], $this->uploading[$stream]);
                if ($this->updated !== []) {
                   unset($this->updated[$stream]);
                }
@@ -1082,6 +1113,14 @@ final class Session
                //   acted upon (RFC 9113 §6.8) — safe to retry elsewhere
                foreach ($this->Streams as $id => $Stream) {
                   if ($id > $this->goaway) {
+                     if ($Stream->ended) {
+                        $Stream->clear();
+                        $Stream->sourceEnded = true;
+                        $Stream->uploading = false;
+                        $this->emit($id, $Stream);
+                        continue;
+                     }
+                     $Stream->clear();
                      $this->done[$id] = [
                         'stream' => $id,
                         'code' => 0,
@@ -1092,7 +1131,7 @@ final class Session
                         'retryable' => true,
                         'status' => null
                      ];
-                     unset($this->Streams[$id], $this->updated[$id], $this->credited[$id], $this->progressed[$id]);
+                     unset($this->Streams[$id], $this->uploading[$id], $this->updated[$id], $this->credited[$id], $this->progressed[$id]);
                      $this->opened--;
                   }
                }
@@ -1135,9 +1174,9 @@ final class Session
       }
 
       // @ Tell the peer, then fail the stream locally
-      $this->outbox .= Frame::pack(
+      $this->append(Frame::pack(
          HTTP2::FRAME_RST_STREAM, 0, $stream, pack('N', $error->value)
-      );
+      ));
 
       $Stream->clear();
       $this->done[$stream] = [
@@ -1150,7 +1189,7 @@ final class Session
          'retryable' => false,
          'status' => $status
       ];
-      unset($this->Streams[$stream]);
+      unset($this->Streams[$stream], $this->uploading[$stream]);
       if ($this->updated !== []) {
          unset($this->updated[$stream]);
       }
@@ -1161,6 +1200,78 @@ final class Session
          unset($this->progressed[$stream]);
       }
       $this->opened--;
+   }
+
+   /**
+    * Confirm per-stream outbound frames that have already left the transport
+    * write buffer (`$framed - $pending - strlen($outbox)`). Clears upload flags
+    * for confirmed streams and emits any half-closed (remote) streams whose
+    * local request body is now complete, without waiting on sibling streams.
+    *
+    * @param int $pending Unsent octets still held by the underlying transport output.
+    *
+    * @return array<int,true> Stream IDs whose outbound DATA just reached the socket.
+    */
+   public function confirm (int $pending = 0): array
+   {
+      if ($this->uploading === []) {
+         return [];
+      }
+
+      $written = $this->framed - max(0, $pending) - strlen($this->outbox);
+      $uploaded = [];
+      foreach ($this->uploading as $id => $offset) {
+         if ($written < $offset) {
+            continue;
+         }
+         unset($this->uploading[$id]);
+
+         $Stream = $this->Streams[$id] ?? null;
+         if ($Stream === null) {
+            continue;
+         }
+         $Stream->uploading = false;
+         $uploaded[$id] = true;
+
+         if ($Stream->ended && $Stream->remaining === 0 && $Stream->sourceEnded) {
+            $this->emit($id, $Stream);
+         }
+      }
+
+      // :
+      return $uploaded;
+   }
+
+   /**
+    * Complete a half-closed (remote) stream whose remaining request body is
+    * abandoned (stalled `$Source` or peer connection close), optionally
+    * queuing `RST_STREAM(NO_ERROR)` to tell the peer (RFC 9113 §8.1).
+    *
+    * @param int $stream Stream ID.
+    * @param bool $reset Whether to queue `RST_STREAM(NO_ERROR)` into `$outbox`.
+    *
+    * @return bool `true` when the stream had a complete response and was emitted into `$done`.
+    */
+   public function abandon (int $stream, bool $reset = true): bool
+   {
+      $Stream = $this->Streams[$stream] ?? null;
+      if ($Stream === null || $Stream->ended === false) {
+         return false;
+      }
+
+      if ($reset && ($Stream->remaining > 0 || $Stream->sourceEnded === false || $Stream->uploading)) {
+         $this->append(Frame::pack(
+            HTTP2::FRAME_RST_STREAM, 0, $stream, pack('N', Errors::None->value)
+         ));
+      }
+
+      $Stream->clear();
+      $Stream->sourceEnded = true;
+      $Stream->uploading = false;
+      $this->emit($stream, $Stream);
+
+      // :
+      return true;
    }
 
    /**
@@ -1176,9 +1287,9 @@ final class Session
 
       // @ The client never accepts pushes, so the last peer-initiated
       //   stream id is always 0 (RFC 9113 §6.8)
-      $this->outbox .= Frame::pack(
+      $this->append(Frame::pack(
          HTTP2::FRAME_GOAWAY, 0, 0, pack('NN', 0, Errors::None->value)
-      );
+      ));
       $this->closing = true;
    }
 
@@ -1211,8 +1322,8 @@ final class Session
 
       // ?: Trailers — HEADERS on an already-headed stream (RFC 9113 §8.1)
       if ($Stream->headed) {
-         // ? Trailers must end the stream
-         if ($this->ending === false) {
+         // ? Already received END_STREAM, or trailers without END_STREAM
+         if ($Stream->ended || $this->ending === false) {
             $this->reset($stream, Errors::Protocol);
             return true;
          }
@@ -1435,16 +1546,39 @@ final class Session
          return;
       }
 
-      // ? The response completed while the request body tail or source was still
-      //   open — tell the peer to stop expecting it (RFC 9113 §8.1)
-      if ($Stream->remaining > 0 || $Stream->sourceEnded === false) {
-         $Stream->clear();
-         $Stream->sourceEnded = true;
-         $this->outbox .= Frame::pack(
-            HTTP2::FRAME_RST_STREAM, 0, $stream, pack('N', Errors::None->value)
-         );
+      // ? The response completed while the request body tail, open source or
+      //   unflushed DATA frame was still in progress (RFC 9113 §8.1):
+      //   - 3xx/4xx/5xx+: stop uploading now and notify the peer with RST_STREAM(NO_ERROR)
+      //   - 2xx: stay half-closed (remote) until the full request body finishes
+      //     writing (or the peer sends RST_STREAM(NO_ERROR) / closes)
+      $bodyOpen = $Stream->remaining > 0 || $Stream->sourceEnded === false;
+      if ($bodyOpen || ($this->confirmWrite && $Stream->uploading)) {
+         if ($Stream->code >= 300) {
+            $Stream->clear();
+            $Stream->sourceEnded = true;
+            $Stream->uploading = false;
+            if ($bodyOpen) {
+               $this->append(Frame::pack(
+                  HTTP2::FRAME_RST_STREAM, 0, $stream, pack('N', Errors::None->value)
+               ));
+            }
+         }
+         else {
+            if ($Stream->sourceEnded === false) {
+               $this->updated[$stream] = true;
+            }
+            return;
+         }
       }
 
+      $this->emit($stream, $Stream);
+   }
+
+   /**
+    * Move a completed stream into `$done` and remove it from active tracking.
+    */
+   private function emit (int $stream, Stream $Stream): void
+   {
       // @ Completion record
       $record = [
          'stream' => $stream,
@@ -1460,7 +1594,7 @@ final class Session
          $record['chunks'] = $Stream->chunks;
       }
       $this->done[$stream] = $record;
-      unset($this->Streams[$stream]);
+      unset($this->Streams[$stream], $this->uploading[$stream]);
       if ($this->updated !== []) {
          unset($this->updated[$stream]);
       }
@@ -1471,6 +1605,15 @@ final class Session
          unset($this->progressed[$stream]);
       }
       $this->opened--;
+   }
+
+   /**
+    * Append packed frame bytes to `$outbox` and advance the cumulative `$framed` counter.
+    */
+   private function append (string $bytes): void
+   {
+      $this->outbox .= $bytes;
+      $this->framed += strlen($bytes);
    }
 
    /**
@@ -1497,18 +1640,27 @@ final class Session
          $Stream->window -= $send;
          $sent += $send;
 
-         $this->outbox .= Frame::pack(
+         $this->append(Frame::pack(
             HTTP2::FRAME_DATA,
             ($left === 0 && $Stream->sourceEnded) ? HTTP2::FLAG_END_STREAM : 0,
             $id,
             $payload
-         );
+         ));
       }
 
       if ($sent > 0) {
          $Stream->uploading = true;
+         $this->uploading[$id] = $this->framed;
          if ($track && $Stream->tracked) {
             $this->progressed[$id] = true;
+         }
+         if (
+            $Stream->ended
+            && $left === 0
+            && $Stream->sourceEnded
+            && $this->confirmWrite === false
+         ) {
+            $this->emit($id, $Stream);
          }
       }
    }
@@ -1527,7 +1679,7 @@ final class Session
          return false;
       }
 
-      $this->outbox .= $frame;
+      $this->append($frame);
 
       // :
       return true;
@@ -1544,9 +1696,9 @@ final class Session
    {
       // @ The client never accepts pushes, so the last peer-initiated
       //   stream id is always 0 (RFC 9113 §6.8)
-      $this->outbox .= Frame::pack(
+      $this->append(Frame::pack(
          HTTP2::FRAME_GOAWAY, 0, 0, pack('NN', 0, $error->value)
-      );
+      ));
 
       $this->error = $error;
       $this->closing = true;
@@ -1575,6 +1727,7 @@ final class Session
       }
       $this->Streams = [];
       $this->opened = 0;
+      $this->uploading = [];
 
       // :
       return false;
