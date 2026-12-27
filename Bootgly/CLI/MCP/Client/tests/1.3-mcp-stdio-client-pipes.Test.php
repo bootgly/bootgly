@@ -29,6 +29,7 @@ use function sort;
 use function str_contains;
 use function str_repeat;
 use function strlen;
+use function touch;
 use function trim;
 use function unlink;
 use function usleep;
@@ -577,10 +578,9 @@ return new Test(
       );
 
       // @ Refused line over 128 KiB with line bound 160 KiB still withholds the next request (MCP-25 m9: exercises strlen($buffer) > 65_536)
-      // ! Stream 8 KiB chunks paired with STDERR sequence markers so that after
-      //   each STDOUT read frees >= 8 KiB, Sink waits for the next 8 KiB chunk
-      //   to enter STDOUT before the next stream_select() turn — race-free even
-      //   on 1 CPU (taskset -c 0) and deadlock-free for any pipe/chunk >= 8 KiB.
+      // ! Lock-step 8 KiB chunks via ack/ready files so STDOUT never exceeds
+      //   8 KiB (zero pipe-full deadlock on any OS) yet always holds 8 KiB
+      //   before every stream_select() turn (zero scheduler race on 1 CPU).
       $directory = Temporaries::reserve('mcp-client-over64k');
       $over64k = <<<'PHP'
          $calls = [];
@@ -591,13 +591,20 @@ return new Test(
             }
             $method = $m['method'] ?? '';
             if ($method === 'notifications/blurt') {
-               for ($i = 0; $i < 22; $i++) {
-                  fwrite(STDOUT, $i === 21 ? str_repeat('b', 8_191) . "\n" : str_repeat('b', 8_192));
+               for ($i = 0; $i < 20; $i++) {
+                  fwrite(STDOUT, str_repeat('b', 8_192));
                   fflush(STDOUT);
                   fwrite(STDERR, "{$i}\n");
                   fflush(STDERR);
                   touch("{$argv[1]}/c{$i}");
+                  $dl = hrtime(true) + 5_000_000_000;
+                  while (is_file("{$argv[1]}/ack{$i}") === false && hrtime(true) < $dl) {
+                     usleep(500);
+                  }
                }
+               fwrite(STDOUT, "\n");
+               fflush(STDOUT);
+               touch("{$argv[1]}/c20");
                continue;
             }
             $calls[] = $method;
@@ -616,7 +623,8 @@ return new Test(
                   $last = max($last, (int) $step);
                }
             }
-            if ($last >= 0 && $last < 21) {
+            if ($last >= 0 && $last < 20) {
+               touch("{$directory}/ack{$last}");
                $next = $last + 1;
                $wait("{$directory}/c{$next}");
             }
