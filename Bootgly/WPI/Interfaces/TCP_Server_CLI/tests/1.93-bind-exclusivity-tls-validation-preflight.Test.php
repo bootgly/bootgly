@@ -614,8 +614,9 @@ return new Test(
 
          // ================================================================
          // # 5) R2-M1, R3-F2 (php.ini prepend added/removed live & quoted -d),
-         //      R2-M2 (reload under ulimit -Sn 100 with 60 workers), and
-         //      R3-F6 (sweep() cleans dead-PID bootgly-preflight-* dir)
+         //      R2-M2 (reload under ulimit -Sn 160 with 45 workers, FDs >= 3 closed),
+         //      R3-F6 (sweep() cleans dead-PID bootgly-preflight-* dir), and
+         //      R4-F4 (SIGKILLing master terminates middleman + preflight child)
          // ================================================================
          mkdir("{$root}/st-r2m1", 0700, true);
          mkdir("{$root}/r2-ini", 0700, true);
@@ -727,12 +728,21 @@ return new Test(
          use Bootgly\WPI\Nodes\HTTP_Server_CLI\\{Configs, Events};
          \$v = trim((string) file_get_contents('{$verR2M2}'));
          \$Server = new HTTP_Server_CLI(Mode: Modes::Foreground);
-         \$Server->configure(new Configs(host: '127.0.0.1', port: {$pReload}, workers: 60));
+         \$Server->configure(new Configs(host: '127.0.0.1', port: {$pReload}, workers: 45));
          \$Server->on(Events::RequestReceived, static fn (\$R, \$S) => \$S->send(\$v));
          \$Server->start();
          PHP);
+         // ! Close any descriptors inherited from the test runner / host before
+         //   lowering RLIMIT_NOFILE: 45 workers hold ~100 steady-state FDs
+         //   (45 listeners + 45 beacons + ~10 base, ~145 peak during fork),
+         //   which fits cleanly under 160 while still > 50% of the cap so a
+         //   preflight that doubled parent FDs without a middleman hits EMFILE.
+         $phpBinArg = escapeshellarg(PHP_BINARY);
+         $srvM2Arg = escapeshellarg($srvR2M2);
+         $m2Shell = 'if [ -d /proc/$$/fd ]; then for fd in /proc/$$/fd/*; do n=${fd##*/}; case "$n" in ""|*[!0-9]*) continue ;; esac; [ "$n" -gt 2 ] && eval "exec ${n}>&-" 2>/dev/null || true; done; fi; '
+            . "ulimit -Sn 160 && exec {$phpBinArg} -d opcache.jit=0 {$srvM2Arg}";
          $ProcM2 = proc_open(
-            ['bash', '-c', 'ulimit -Sn 100 && exec ' . escapeshellarg(PHP_BINARY) . ' -d opcache.jit=0 ' . escapeshellarg($srvR2M2)],
+            ['bash', '-c', $m2Shell],
             [0 => ['file', '/dev/null', 'r'], 1 => ['file', "{$root}/r2-m2.log", 'w'], 2 => ['file', "{$root}/r2-m2.log", 'a']],
             $pM2,
             BOOTGLY_ROOT_BASE
@@ -858,8 +868,28 @@ return new Test(
          }
 
          yield assert(
-            assertion: $r2IniOk && $r3IniChangedOk && $r2QuotedOk && $r2NofileOk && $sweepCleaned && $r4ParentDeathOk,
-            description: 'R2-M1/M2, R3-F2/F6 & R4-F1/F3/F4: reload preflight survives PHP startup warnings on stdout, preserves defined-but-empty env vars, tracks live php.ini auto_prepend_file add/remove, quoted -d, ulimit -Sn 100 with 60 workers, sweep() removes abandoned preflight dirs, and SIGKILLing master terminates middleman + preflight child'
+            assertion: $r2IniOk,
+            description: 'R2-M1 & R4-F1/F3: reload preflight survives PHP startup warnings on stdout, preserves defined-but-empty env vars, and chains php.ini auto_prepend_file'
+         );
+         yield assert(
+            assertion: $r3IniChangedOk,
+            description: 'R3-F2 & R4-F1: reload preflight tracks live php.ini auto_prepend_file removal and addition under PHP startup warnings'
+         );
+         yield assert(
+            assertion: $r2QuotedOk,
+            description: 'R2-M1: reload preflight preserves quoted -d auto_prepend_file across reload'
+         );
+         yield assert(
+            assertion: $r2NofileOk,
+            description: 'R2-M2: reload preflight succeeds under ulimit -Sn 160 with 45 workers (~100 steady-state master FDs)'
+         );
+         yield assert(
+            assertion: $sweepCleaned,
+            description: 'R3-F6: sweep() removes abandoned dead-PID bootgly-preflight-* directories'
+         );
+         yield assert(
+            assertion: $r4ParentDeathOk,
+            description: 'R4-F4: SIGKILLing master during a hanging preflight terminates both middleman and preflight child'
          );
       }
       finally {
