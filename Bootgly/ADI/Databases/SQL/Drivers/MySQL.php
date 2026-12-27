@@ -1618,10 +1618,13 @@ class MySQL extends Driver
          $type = is_int($type) ? $type : 0;
          $flags = $column['flags'] ?? 0;
          $flags = is_int($flags) ? $flags : 0;
+         $decimals = $column['decimals'] ?? 0;
+         $decimals = is_int($decimals) ? $decimals : 0;
          $this->meta[] = [
             'name' => $name,
             'type' => $type,
             'flags' => $flags,
+            'decimals' => $decimals,
          ];
 
          if ($this->draining === false) {

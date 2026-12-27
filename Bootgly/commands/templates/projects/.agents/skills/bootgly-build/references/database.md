@@ -42,7 +42,7 @@ bootgly project <Name> migrate up [N]                  # apply every pending one
 bootgly project <Name> migrate down 1                  # revert the last N (the number is required)
 bootgly project <Name> seed [list]                     # default action: list seeders
 bootgly project <Name> seed create "notes"             # database/seeders/notes.php (a slug; never overwrites)
-bootgly project <Name> seed run --dry-run              # print the SQL, execute nothing
+bootgly project <Name> seed run --dry-run              # run seeder closures, print returned SQL, execute no returned SQL
 bootgly project <Name> seed run [notes]                # all seeders in file order, or one
 ```
 Fill the stub — `Up` and `Down` each return one query or a list of queries:

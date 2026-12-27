@@ -36,5 +36,7 @@ return new Suite(
       '10.18-schema_blueprint_postgresql_live',
       '10.19-schema_blueprint_mysql_live',
       '10.20-schema_migration_generator',
+      // # 1.6.0: distinguish permission/filesystem failures from active SQL lock contention
+      '10.21-schema_lock_permissions',
    ]
 );

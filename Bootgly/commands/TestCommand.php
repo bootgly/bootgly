@@ -191,6 +191,7 @@ use const Bootgly\ABI\BOOTSTRAP_FILENAME;
 use const Bootgly\CLI;
 use Bootgly\ABI\Code\__String;
 use Bootgly\ABI\Code\__String\Escapeable\Text\Formattable;
+use Bootgly\ABI\Context;
 use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Logs\Logger;
@@ -511,6 +512,12 @@ class TestCommand extends Command
          passthru($line, $code);
          exit($code);
       }
+
+      // ! Keep explicit project-local roots passed to Context::bind() inside
+      //   in-process tests even when BOOTGLY_STORAGE_DIR is set for the test
+      //   runner (user redirect or parallel worker slot), while keeping
+      //   BOOTGLY_STORAGE_DIR intact in the environment for spawned subprocesses.
+      Context::$override = false;
 
       // ! Worker detection — parallel worker subprocesses spawned by `Workers`
       //   skip agent auto-detection, generation increment, temporary sweeps,

@@ -52,7 +52,8 @@
   nested segment). In the `bootgly/bootgly.kit` image: `docker exec -w /bootgly/projects/<Name> <container> bootgly …`.
 - **MUST** — Pass the same `BOOTGLY_STORAGE_DIR` to `show`/`logs`/`stop` (`sudo` drops it; use
   `env BOOTGLY_STORAGE_DIR=…`, `docker exec -e`, or systemd `Environment=`): `pids/` stays in
-  `storage/pids/`, while mounted projects always use `projects/<Name>/storage/` (ignoring it).
+  `storage/pids/`, while mounted projects default to `projects/<Name>/storage/` and honor an
+  explicit env `BOOTGLY_STORAGE_DIR` under `<BOOTGLY_STORAGE_DIR>/projects/<slug>/`.
 - **MUST** — Never leave a defect you found only in chat or a note: fix it in the change, or record it,
   reproduced, where the project tracks its issues (ask where when it has none) — a documented caveat
   does not close it. Found a framework or host-language/runtime bug, vulnerability or missing feature

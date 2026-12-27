@@ -19,10 +19,13 @@ use function mb_str_split;
 use function preg_match;
 use function preg_replace;
 use function quoted_printable_encode;
+use function rtrim;
 use function str_replace;
 use function strlen;
 use function strpbrk;
+use function strpos;
 use function strrpos;
+use function strspn;
 use function substr;
 use InvalidArgumentException;
 
@@ -165,17 +168,28 @@ class Encoder
 
       // @@ Fold each physical line independently
       foreach (explode("\r\n", $line) as $physical) {
+         // ! Offset past the last non-WSP byte: O(1) guard against whitespace-only continuations
+         $lastContent = strlen(rtrim($physical, " \t"));
+
          while (strlen($physical) > self::LINE_LIMIT) {
             $window = substr($physical, 0, self::LINE_LIMIT + 1);
             $break = strrpos($window, ' ');
 
-            // ? No foldable space within the limit — leave the line long
-            if ($break === false || $break === 0) {
+            // ? No space within the limit beyond the line's own indent — take
+            //   the first space after the leading WSP and the token that follows
+            $indent = strspn($physical, " \t");
+            if ($break === false || $break < $indent) {
+               $break = strpos($physical, ' ', $indent);
+            }
+            // ? No foldable space at all — leave the line long. A remainder of
+            //   WSP alone never becomes a line of its own (RFC 5322 §3.2.2)
+            if ($break === false || $break >= $lastContent) {
                break;
             }
 
             $folded[] = substr($physical, 0, $break);
             $physical = substr($physical, $break);
+            $lastContent -= $break;
          }
 
          $folded[] = $physical;

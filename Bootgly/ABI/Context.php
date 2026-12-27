@@ -29,6 +29,7 @@ use function explode;
 use function file_get_contents;
 use function function_exists;
 use function getcwd;
+use function getenv;
 use function hexdec;
 use function implode;
 use function in_array;
@@ -62,6 +63,14 @@ use InvalidArgumentException;
  */
 class Context
 {
+   // * Config
+   /**
+    * Whether an explicit `BOOTGLY_STORAGE_DIR` environment variable matching
+    * the booted storage root overrides a project-local `$root` passed to
+    * `bind()`.
+    */
+   public static bool $override = true;
+
    // * Metadata
    /**
     * Encoded active project slug (e.g. `Demo~HTTP_Server_CLI`), or `''` when
@@ -94,7 +103,10 @@ class Context
     * and rejects dot-only names, path separators, colons, globs, whitespace
     * and control bytes. When `$root` is supplied it must be a non-empty
     * absolute POSIX path without NUL/control bytes, not `/`, and without `..`
-    * traversal segments; it is stored normalized with a trailing `/`.
+    * traversal segments; it is stored normalized with a trailing `/`, unless
+    * `BOOTGLY_STORAGE_DIR` was explicitly set in the process environment to
+    * the active storage root (in which case mounted projects honor
+    * `<BOOTGLY_STORAGE_DIR>/projects/<slug>/`).
     *
     * @throws InvalidArgumentException When `$project` or `$root` is invalid.
     */
@@ -143,6 +155,19 @@ class Context
             throw new InvalidArgumentException("Invalid project storage root: `{$escaped}`.");
          }
          $normalizedRoot = "{$normalized}/";
+
+         // ?: When BOOTGLY_STORAGE_DIR came from the process environment, honor
+         //    it for mounted projects too (`<BOOTGLY_STORAGE_DIR>/projects/<slug>/`)
+         $envStorage = getenv('BOOTGLY_STORAGE_DIR');
+         $trimmedEnv = is_string($envStorage) === true ? rtrim($envStorage, '/') : '';
+         if (
+            self::$override === true
+            && defined('BOOTGLY_STORAGE_DIR') === true
+            && $trimmedEnv !== ''
+            && $trimmedEnv === rtrim(BOOTGLY_STORAGE_DIR, '/')
+         ) {
+            $normalizedRoot = '';
+         }
       }
 
       // @
@@ -863,14 +888,20 @@ class Context
       while (true) {
          if (is_link($cursor) === true) {
             $label = $cursor === $localRoot ? 'directory' : 'ancestor';
-            self::$reason = "{$label} {$cursor} is a symbolic link";
+            self::$reason = implode('; ', [
+               ...$loose,
+               "{$label} {$cursor} is a symbolic link",
+            ]);
 
             return false;
          }
          $state = self::inspect($cursor);
          if ($state === null) {
             if ($cursor === '/') {
-               self::$reason = 'ancestor / could not be inspected';
+               self::$reason = implode('; ', [
+                  ...$loose,
+                  'ancestor / could not be inspected',
+               ]);
 
                return false;
             }
@@ -884,7 +915,10 @@ class Context
 
                continue;
             }
-            self::$reason = "ancestor {$cursor} could not be inspected";
+            self::$reason = implode('; ', [
+               ...$loose,
+               "ancestor {$cursor} could not be inspected",
+            ]);
 
             return false;
          }
@@ -894,7 +928,10 @@ class Context
          $isLocal = $cursor === $localRoot;
          $label = $isLocal ? 'directory' : 'ancestor';
          if (($mode & 0170000) !== 0040000) {
-            self::$reason = "{$label} {$cursor} is not a directory";
+            self::$reason = implode('; ', [
+               ...$loose,
+               "{$label} {$cursor} is not a directory",
+            ]);
 
             return false;
          }
@@ -912,9 +949,8 @@ class Context
                || ($isStickyTemp === false && self::trust($cursor, $mode, $rootUID, $EUID) === false)
             )
          ) {
-            self::$reason = "{$label} {$cursor} is owned by uid {$uid} (expected root or uid {$EUID})";
-
-            return false;
+            // ! Keep loose folders found on the way up and continue walking to `/`
+            $loose[] = "{$label} {$cursor} is owned by uid {$uid} (expected root or uid {$EUID})";
          }
 
          if ($isLocal === true) {

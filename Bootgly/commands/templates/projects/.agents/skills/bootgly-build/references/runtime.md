@@ -6,8 +6,10 @@ subsystem stays isolated to its own project.
 
 ## 1. Per-project storage layout
 
-- Mounted projects always store runtime data inside `projects/<Name>/storage/` (`logs/`, `cache/`,
-  `queues/`, `schedule/`, `sessions/`, `temp/`, `files/`), ignoring `BOOTGLY_STORAGE_DIR`.
+- Mounted projects store runtime data inside `projects/<Name>/storage/` (`logs/`, `cache/`,
+  `queues/`, `schedule/`, `sessions/`, `temp/`, `files/`) by default. When `BOOTGLY_STORAGE_DIR`
+  is explicitly set in the process environment, mounted projects honor it under
+  `<BOOTGLY_STORAGE_DIR>/projects/<slug>/` (with the same safety checks on the chosen root).
 - Add `/storage/` to the project's `.gitignore` so runtime files are never committed.
 - Process tracking (`pids/`) remains global in `storage/pids/` at the kit root so `show`, `stop`,
   and process discovery stay unified across projects.

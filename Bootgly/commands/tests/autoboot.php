@@ -124,5 +124,7 @@ return new Suite(
       '13.3-queue-list-and-migrate-fixes',
       // # 1.6.0: Phase 11d — lint check extra path refusal (SYN-14/CMD-38), narrowed stale scoping (SYN-13), Rules::Relaxations
       '10.6-lint-relaxations-and-guards',
+      // # 1.6.0: SQL lock permission STDERR, honest seed --dry-run, and ScheduleCommand job failure logging
+      '13.4-sql-lock-dryrun-and-schedule-failed',
    ]
 );

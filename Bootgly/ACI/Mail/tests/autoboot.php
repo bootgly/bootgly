@@ -38,5 +38,7 @@ return new Suite(
       '1.2-config-dump',
       '1.3-config-trace',
       '5.2-auth-trace',
+      // # 1.6.0: header folding stays under 998 bytes past long tokens with no blank continuations
+      '7.5-message-encoder-fold',
    ]
 );

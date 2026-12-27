@@ -16,11 +16,13 @@ use function count;
 use function date_default_timezone_get;
 use function gmdate;
 use function intdiv;
+use function is_finite;
 use function is_int;
 use function is_string;
 use function ord;
 use function sprintf;
 use function str_pad;
+use function str_repeat;
 use function strlen;
 use function strpos;
 use function substr;
@@ -335,6 +337,8 @@ class Decoder
       $type = ord($payload[$cursor] ?? "\0");
       $cursor += 1;
       $flags = $this->unpack($payload, $cursor, 2);
+      $cursor += 2;
+      $decimals = ord($payload[$cursor] ?? "\0");
 
       // :
       return [
@@ -342,6 +346,7 @@ class Decoder
          'length' => $length,
          'type' => $type,
          'flags' => $flags,
+         'decimals' => $decimals,
       ];
    }
 
@@ -404,7 +409,8 @@ class Decoder
 
          $type = (int) ($columns[$index]['type'] ?? self::TYPE_VAR_STRING);
          $flags = (int) ($columns[$index]['flags'] ?? 0);
-         $Fields[] = $this->value($payload, $cursor, $type, $flags);
+         $decimals = isset($columns[$index]['decimals']) ? (int) $columns[$index]['decimals'] : null;
+         $Fields[] = $this->value($payload, $cursor, $type, $flags, $decimals);
       }
 
       // :
@@ -414,7 +420,7 @@ class Decoder
    /**
     * Read one binary-protocol value at the cursor.
     */
-   private function value (string $payload, int &$cursor, int $type, int $flags): mixed
+   private function value (string $payload, int &$cursor, int $type, int $flags, null|int $decimals = null): mixed
    {
       $unsigned = ($flags & self::FLAG_UNSIGNED) !== 0;
 
@@ -462,9 +468,21 @@ class Decoder
             /** @var array{1:float} $parts */
             $parts = unpack('g', substr($payload, $cursor, 4));
             $cursor += 4;
+            $value = $parts[1];
 
-            // :
-            return $parts[1];
+            if (is_finite($value) === false) {
+               return $value;
+            }
+
+            // : Match the server's text-protocol precision: fixed FLOAT(M,D)
+            //   rounds to D decimal places; plain FLOAT (decimals = 31) uses
+            //   6 significant digits (FLT_DIG). Locale-independent %F / %h keep
+            //   dot decimals intact under comma-decimal LC_NUMERIC locales.
+            if ($decimals !== null && $decimals >= 0 && $decimals < 31) {
+               return (float) sprintf("%.{$decimals}F", $value);
+            }
+
+            return (float) sprintf('%.6h', $value);
 
          case self::TYPE_DOUBLE:
             /** @var array{1:float} $parts */
@@ -478,11 +496,11 @@ class Decoder
          case self::TYPE_DATETIME:
          case self::TYPE_TIMESTAMP:
             // :
-            return $this->stamp($payload, $cursor);
+            return $this->stamp($payload, $cursor, $type, $decimals);
 
          case self::TYPE_TIME:
             // :
-            return $this->clock($payload, $cursor);
+            return $this->clock($payload, $cursor, $decimals);
 
          default:
             // :
@@ -501,13 +519,21 @@ class Decoder
     * `setTime()` would keep the midnight offset of an ambiguous hour) takes the
     * constructor as before. Zero dates cannot be represented and stay strings.
     */
-   private function stamp (string $payload, int &$cursor): DateTimeImmutable|string
+   private function stamp (string $payload, int &$cursor, int $type, null|int $decimals = null): DateTimeImmutable|string
    {
       $length = ord($payload[$cursor] ?? "\0");
       $cursor += 1;
 
-      // ? Zero length encodes the zero date
+      // ? Zero length encodes the zero date/datetime/timestamp
       if ($length === 0) {
+         if ($type === self::TYPE_DATE) {
+            return '0000-00-00';
+         }
+
+         if ($decimals !== null && $decimals > 0 && $decimals <= 6) {
+            return '0000-00-00 00:00:00.' . str_repeat('0', $decimals);
+         }
+
          return '0000-00-00 00:00:00';
       }
 
@@ -590,7 +616,10 @@ class Decoder
       if ($length >= 7) {
          $value .= sprintf(' %02d:%02d:%02d', $hour, $minute, $second);
       }
-      if ($length >= 11) {
+      if ($decimals !== null && $decimals > 0 && $decimals <= 6 && $length >= 7 && $micro <= 999999) {
+         $value .= '.' . substr(sprintf('%06d', $micro), 0, $decimals);
+      }
+      elseif ($length >= 11) {
          $value .= sprintf('.%06d', $micro);
       }
 
@@ -612,14 +641,18 @@ class Decoder
    /**
     * Read one binary time (duration) value.
     */
-   private function clock (string $payload, int &$cursor): string
+   private function clock (string $payload, int &$cursor, null|int $decimals = null): string
    {
       $length = ord($payload[$cursor] ?? "\0");
       $cursor += 1;
 
-      // ?
+      $scale = $decimals !== null && $decimals > 0 && $decimals <= 6 ? $decimals : null;
+
+      // ? Zero length encodes 00:00:00 (with fractional zeros when column has fsp)
       if ($length === 0) {
-         return '00:00:00';
+         return $scale !== null
+            ? '00:00:00.' . str_repeat('0', $scale)
+            : '00:00:00';
       }
 
       $negative = ord($payload[$cursor] ?? "\0") === 1;
@@ -629,8 +662,11 @@ class Decoder
       $seconds = ord($payload[$cursor + 7] ?? "\0");
       $value = sprintf('%s%02d:%02d:%02d', $negative ? '-' : '', $hours, $minutes, $seconds);
 
-      if ($length >= 12) {
-         $micro = $this->unpack($payload, $cursor + 8, 4);
+      $micro = $length >= 12 ? $this->unpack($payload, $cursor + 8, 4) : 0;
+      if ($scale !== null) {
+         $value .= '.' . substr(sprintf('%06d', $micro), 0, $scale);
+      }
+      elseif ($length >= 12 && ($decimals === null || $decimals > 6)) {
          $value .= sprintf('.%06d', $micro);
       }
 

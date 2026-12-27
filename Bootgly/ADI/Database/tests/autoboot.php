@@ -210,5 +210,7 @@ return new Suite(
       '10.29-mysql_half_written_head',
       // # 1.6.0: … and so does whoever waits behind a half-written Redis frame
       '8.19-kv_redis_half_written_frame',
+      // # 1.6.0: MySQL binary protocol decodes FLOAT, TIME(fsp) and zero DATE/DATETIME(fsp) using column decimals
+      '10.30-mysql_binary_decimals_parity',
    ]
 );

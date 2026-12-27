@@ -28,6 +28,7 @@ use function function_exists;
 use function fwrite;
 use function is_file;
 use function is_resource;
+use function is_string;
 use function max;
 use function mb_scrub;
 use function opcache_invalidate;
@@ -40,8 +41,11 @@ use Throwable;
 use const Bootgly\CLI;
 use Bootgly\ABI\Code\__String\Controls;
 use Bootgly\ABI\Data\URI;
+use Bootgly\ABI\Events\Emission;
+use Bootgly\ABI\Events\Emitter;
 use Bootgly\ACI\Events\Watcher;
 use Bootgly\ACI\Schedule;
+use Bootgly\ACI\Schedule\Events as ScheduleEvents;
 use Bootgly\CLI\Command;
 
 
@@ -293,6 +297,18 @@ class ScheduleCommand extends Command
          }
       };
 
+      // ! Record job and lock failures on STDERR (Schedule emits Failed and
+      //   swallows the Throwable so one broken job never kills the worker)
+      $onFailed = function (Emission $Emission): void {
+         $id = $Emission->payload[0] ?? null;
+         $Throwable = $Emission->payload[1] ?? null;
+         if (is_string($id) && $Throwable instanceof Throwable) {
+            $safeId = Controls::escape(mb_scrub(URI::redact($id), 'UTF-8'));
+            $this->report("schedule.job {$safeId}", $Throwable);
+         }
+      };
+      Emitter::$Instance->listen(ScheduleEvents::Failed, $onFailed);
+
       try {
          // ! Graceful shutdown (SIGTERM/SIGINT/SIGQUIT) and live reload (SIGHUP/SIGUSR2)
          if (function_exists('pcntl_signal')) {
@@ -397,6 +413,7 @@ class ScheduleCommand extends Command
          $this->report('schedule.worker', $Throwable);
       }
       finally {
+         Emitter::$Instance->forget(ScheduleEvents::Failed, $onFailed);
          $Loop->destroy();
       }
 

@@ -14,7 +14,6 @@ namespace Bootgly\ADI\Database;
 use function array_key_last;
 use function array_shift;
 use function count;
-use function hrtime;
 use function is_resource;
 use function max;
 use function microtime;
@@ -45,12 +44,6 @@ class Pool
    public const int DEFAULT_FAILURES = 2;
    public const float DEFAULT_RETRY = 5.0;
    public const float DEFAULT_JITTER = 0.25;
-   /**
-    * Idle time, in nanoseconds, past which a session is probed before it is lent.
-    * Below it the last answer is proof enough, so a busy pool pays no probe — and
-    * losing any session voids that proof for the others (see drop()).
-    */
-   private const int GRACE = 500_000_000;
    /**
     * Seconds the slot of a session given up while it was being opened stays
     * counted when a listener of `Connected` had a statement running there, unless
@@ -157,10 +150,6 @@ class Pool
    //   are lent again (see taint()).
    /** @var array<int,true> */
    private array $tainted = [];
-   // @ When each session last returned to `idle` (monotonic, in nanoseconds):
-   //   one that idled past GRACE, or has no entry, is probed before it is lent.
-   /** @var array<int,float|int> */
-   private array $parked = [];
    // @ Round-robin cursor for co-locating pipelined operations across connections.
    private int $cursor = 0;
 
@@ -1268,7 +1257,6 @@ class Pool
       //   branch above disconnects for the same reason, so this does too.
       if (isset($this->counted[$id])) {
          $this->idle[$id] = $Connection;
-         $this->parked[$id] = hrtime(true);
       }
       else {
          $Connection->disconnect();
@@ -1540,7 +1528,6 @@ class Pool
       }
 
       $fallback = null;
-      $now = null;
 
       // @@
       foreach ($this->idle as $id => $Connection) {
@@ -1564,32 +1551,24 @@ class Pool
 
          // ? The server may have ended a session that idled — a restart, an idle
          //   timeout, a kill: nothing was sent on it yet, so another one serves.
-         //   One used a moment ago is lent as it is: under load the look is
-         //   never paid. It goes through the driver, never around it: a claimant
-         //   that has not flushed still points there.
+         //   Always probed before lending so bursts over freshly dropped sessions
+         //   recover cleanly. It goes through the driver, never around it: a
+         //   claimant that has not flushed still points there.
          $Protocol = $Connection->Protocol;
 
-         if (
-            $Protocol !== null
-            && ($now ??= hrtime(true)) - ($this->parked[$id] ?? 0) > self::GRACE
-         ) {
-            if ($Protocol->probe() === false) {
-               unset($this->idle[$id]);
+         if ($Protocol !== null && $Protocol->probe() === false) {
+            unset($this->idle[$id]);
 
-               // @ Settled here, not through release(), which promotes a parked
-               //   operation. drop() ends every claim, and the slot goes to
-               //   this request.
-               foreach ($Protocol->drain() as $Completed) {
-                  $this->Settled[$Completed] = true;
-               }
-
-               $this->drop($Connection);
-
-               continue;
+            // @ Settled here, not through release(), which promotes a parked
+            //   operation. drop() ends every claim, and the slot goes to
+            //   this request.
+            foreach ($Protocol->drain() as $Completed) {
+               $this->Settled[$Completed] = true;
             }
 
-            // ! A session passed over below is not looked at again for a while.
-            $this->parked[$id] = $now;
+            $this->drop($Connection);
+
+            continue;
          }
 
          // ? A session still owing the answers of withdrawn statements serves
@@ -1710,11 +1689,6 @@ class Pool
       unset($this->counted[$id]);
       unset($this->claims[$id]);
       unset($this->tainted[$id]);
-
-      // ! One session lost may be the server going: whatever idles now is probed
-      //   before it is lent, however recent, so a restart under load does not
-      //   fail one operation per session.
-      $this->parked = [];
 
       // ? The session goes while withdrawn statements it was draining may
       //   still run on the server: their slot stays counted until the latest

@@ -44,6 +44,7 @@ use Throwable;
 
 use Bootgly\ABI\Data\RESP\Decoder;
 use Bootgly\ABI\Data\RESP\Encoder;
+use Bootgly\ABI\Events\Selector;
 use Bootgly\ABI\Resources\Cache\Atomic;
 use Bootgly\ABI\Resources\Cache\Driver;
 
@@ -661,6 +662,22 @@ LUA;
     */
    private function connect (): void
    {
+      // ? Between two commands the server says nothing: anything readable now
+      //   is an EOF/error from a dropped connection — drop and reconnect cleanly
+      if ($this->connected === true && $this->ext === false) {
+         if (is_resource($this->Socket) === false) {
+            $this->drop();
+         }
+         else {
+            $read = [$this->Socket];
+            $write = [];
+            $ready = Selector::poll($read, $write, 0, 0);
+            if ($ready !== false && $ready > 0) {
+               $this->drop();
+            }
+         }
+      }
+
       // ?
       if ($this->connected === true) {
          return;

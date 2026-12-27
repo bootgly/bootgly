@@ -82,5 +82,7 @@ return new Suite(
       '5.17-shared-known-records',
       // # 1.6.0: a class that was not declared is a miss inside private state too
       '7.10-security-refused-nested',
+      // # 1.6.0: native Redis lane drops stale idle sockets before writing the next command
+      '5.18-redis-stale-socket-reconnect',
    ]
 );

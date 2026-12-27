@@ -144,13 +144,19 @@ return new Test(
       );
 
       // # Synchronous await() across a mid-wait fallback (readiness delegation)
-      // ! The primary's answer waits before anyone asks it, which an idle session reads as a
-      //   goodbye: keep that session recent, whatever this process is held up by
-      $Clock = new ReflectionProperty(Pool::class, 'parked');
-      $Clock->setValue($Database->Pool, [spl_object_id($Database->Connection) => hrtime(true) + 60_000_000_000]);
+      // ! Answer on the primary only once the replica attempt fails and fallback
+      //   acquires the primary session — writing before acquire() would look like
+      //   unsolicited bytes on an idle connection to Pool::acquire()'s probe
       $Awaited = $Database->query($SQL);
       fwrite($replicaServer, $partial);
-      fwrite($primaryServer, $full);
+      $answeredPrimary = false;
+      $answerPrimary = static function () use (&$answeredPrimary, $primaryServer, $full): void {
+         if ($answeredPrimary === false) {
+            $answeredPrimary = true;
+            fwrite($primaryServer, $full);
+         }
+      };
+      Emitter::$Instance->listen(Events::Failed, $answerPrimary);
       $caught = null;
 
       try {
@@ -158,6 +164,9 @@ return new Test(
       }
       catch (RuntimeException $Exception) {
          $caught = $Exception->getMessage();
+      }
+      finally {
+         Emitter::$Instance->forget(Events::Failed, $answerPrimary);
       }
 
       yield assert(
@@ -485,7 +494,6 @@ return new Test(
                if ($how === 'assign') {
                   // ! Its caller has not flushed it: the session idles, and is found ended by the look
                   $Pool->release($Lost);
-                  (new ReflectionProperty(Pool::class, 'parked'))->setValue($Pool, []);
                   $Reader->Lost = $Lost;
                   $Pool->assign($Driven);
                }

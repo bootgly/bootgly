@@ -27,6 +27,7 @@ use const SIGKILL;
 use const SIGSTOP;
 use const SIGTERM;
 use const SIGUSR2;
+use const STDERR;
 use function array_filter;
 use function array_key_first;
 use function array_keys;
@@ -80,6 +81,7 @@ use function json_decode;
 use function json_encode;
 use function lstat;
 use function max;
+use function mb_scrub;
 use function microtime;
 use function min;
 use function mkdir;
@@ -124,6 +126,7 @@ use InvalidArgumentException;
 use Throwable;
 
 use const Bootgly\CLI;
+use Bootgly\ABI\Code\__String\Controls;
 use Bootgly\ABI\Context;
 use Bootgly\ABI\Data\URI;
 use Bootgly\ACI\Events\Watcher;
@@ -279,7 +282,7 @@ class ProjectCommand extends Command
       'Show help information' => ['--help', '-h'],
       'Server mode — foreground, interactive or monitor; the scaffold maps them (start)' => ['-f', '-i', '-m'],
       'Generate a built-in table migration: queues or sessions (migrate)' => ['--template=NAME'],
-      'Preview the run without executing SQL (seed)' => ['--dry-run'],
+      'Preview returned SQL without executing it (seed)' => ['--dry-run'],
       'Keep following new records — unrelated to `start -f` (logs)' => ['-f', '--follow'],
       'Log filters and output shape (logs)' => ['--instance=<id>', '--channel=<channel>', '--level=<level>', '--since=<time>', '--json'],
       'Number of supervised worker processes — default: 1 (queue)' => ['--workers=N'],
@@ -1639,6 +1642,10 @@ class ProjectCommand extends Command
          $Alert->Type::Failure->set();
          $Alert->message = "{$message}@.;";
          $Alert->render();
+         if (defined('STDERR') && is_resource(STDERR)) {
+            $detail = Controls::escape(mb_scrub(URI::redact($Throwable->getMessage()), 'UTF-8'));
+            @fwrite(STDERR, "[project.migrate] {$detail}" . PHP_EOL);
+         }
 
          return false;
       }
@@ -1771,7 +1778,7 @@ class ProjectCommand extends Command
 
                   $Alert = new Alert($Output);
                   $Alert->Type::Attention->set();
-                  $Alert->message = 'Dry run only; no seeder SQL was executed.@.;';
+                  $Alert->message = 'Dry run only; seeder closures ran, returned SQL was not executed.@.;';
                   $Alert->render();
 
                   return true;
@@ -1798,6 +1805,10 @@ class ProjectCommand extends Command
          $Alert->Type::Failure->set();
          $Alert->message = "{$message}@.;";
          $Alert->render();
+         if (defined('STDERR') && is_resource(STDERR)) {
+            $detail = Controls::escape(mb_scrub(URI::redact($Throwable->getMessage()), 'UTF-8'));
+            @fwrite(STDERR, "[project.seed] {$detail}" . PHP_EOL);
+         }
 
          return false;
       }
@@ -2841,8 +2852,8 @@ class ProjectCommand extends Command
       ) {
          $after = [...$after, 'redis.service', 'redis-server.service', 'valkey.service'];
       }
-      // ! Kit-level storage directory for global `pids/` and unmounted state;
-      //   it never overrides a mounted project's own `projects/<Name>/storage/`
+      // ! Storage directory taken from the environment: propagates into the unit
+      //   for global `pids/` and mounted-project storage (`<dir>/projects/<slug>/`)
       $storage = getenv('BOOTGLY_STORAGE_DIR');
       $environment = $storage !== false && rtrim($storage, '/') === BOOTGLY_STORAGE_BASE
          ? ['BOOTGLY_STORAGE_DIR' => BOOTGLY_STORAGE_BASE]
