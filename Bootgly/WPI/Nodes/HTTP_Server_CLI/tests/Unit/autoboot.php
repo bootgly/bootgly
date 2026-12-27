@@ -331,5 +331,7 @@ return new Suite(
       '1.162-eviction_lifecycle_guards',
       // # 1.6.0 (Phase 5): HTTP/2 server streaming (5a early answers & DEC-5 trailers, 5b opt-in streamed requests & flow control, 5c full-duplex Writer, backpressure, trailers & eviction)
       '1.163-http2_server_streaming',
+      // # 1.6.0 (TLS-3, TLS-13, TLS-15, TLS-16, TLS-20): Auto-TLS full-disk & unwritable-store resilience
+      '1.164-autotls_full_disk_resilience',
    ]
 );

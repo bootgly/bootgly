@@ -1543,11 +1543,11 @@ class TCP_Server_CLI implements Servers
       // @ Fork process workers — each runs the overridable worker() boot body.
       $this->Logger->log(notice: "Forking {$this->workers} workers... @.;");
       // ! One beacon pair per slot, before the fork: `classify()` tells a
-      //   worker that died at boot from one that served by its byte, and a
-      //   recycle is announced on it. Test mode never reforks, so it never
-      //   pays for them.
+      //   worker that died at boot from one that served by its byte, `attest()`
+      //   proves startup readiness when a node uses the beacon barrier, and a
+      //   recycle is announced on it.
       $Pairs = [];
-      for ($index = 0; $this->Mode !== Modes::Test && $index < $this->workers; $index++) {
+      for ($index = 0; $index < $this->workers; $index++) {
          $Pairs[$index] = self::pair();
       }
       $this->Process->fork($this->workers, instance: function (Process $Process, int $index) use ($Pairs): void {
@@ -1629,6 +1629,11 @@ class TCP_Server_CLI implements Servers
 
          $this->Process->stopping = true;
          $this->Process->Children->terminate();
+         foreach ($this->Beacons as $End) {
+            is_resource($End) && fclose($End);
+         }
+         $this->Beacons = [];
+         $this->words = [];
          foreach ($this->Listeners as $Listener) {
             fclose($Listener);
          }
@@ -3252,6 +3257,64 @@ class TCP_Server_CLI implements Servers
       return array_diff($Workers, $this->Process->Children->PIDs, array_keys($this->recycled));
    }
    /**
+    * Whether every worker from the barrier snapshot has sent `!` on its beacon
+    * (proving it crossed `wire()` and entered its event loop) or recycled
+    * cleanly after serving. Call `heed()` first so beacon bytes are current.
+    *
+    * @param array<int,int> $Workers Slot index => PID when the barrier began.
+    */
+   protected function attest (array $Workers): bool
+   {
+      foreach ($Workers as $index => $PID) {
+         if (isSet($this->recycled[$PID])) {
+            continue;
+         }
+         if (str_contains($this->words[$index] ?? '', '!') === false) {
+            return false;
+         }
+      }
+
+      // :
+      return true;
+   }
+   /**
+    * Send a one-byte startup notice to every serving worker over its beacon
+    * pair (used by a node's startup barrier before workers enter their loop).
+    */
+   protected function notify (string $byte): void
+   {
+      foreach ($this->Beacons as $End) {
+         if (is_resource($End)) {
+            @fwrite($End, $byte);
+         }
+      }
+   }
+   /**
+    * Non-blocking read of any startup notice sent by the master on this
+    * worker's beacon (before the event loop starts). Preserves any `'G'`
+    * go-byte for `await()` if one ever arrived early. Uses non-blocking
+    * `@fread()` directly rather than `stream_select()` so high FDs
+    * (`>= FD_SETSIZE`, common under `Io\Poll`) never fail silently.
+    */
+   protected function peek (): string
+   {
+      if (is_resource($this->Beacon) === false) {
+         return '';
+      }
+
+      stream_set_blocking($this->Beacon, false);
+      $bytes = @fread($this->Beacon, 16);
+      if (is_string($bytes) === false || $bytes === '') {
+         return '';
+      }
+      if (str_contains($bytes, 'G')) {
+         self::$gated = false;
+      }
+
+      // :
+      return $bytes;
+   }
+   /**
     * Classify the workers reaped since the last turn — recorded by the
     * SIGCHLD dispatch, or reaped here for a child it could not see yet (one
     * that died before the master tracked it). A retiree is logged and lets
@@ -4807,6 +4870,13 @@ class TCP_Server_CLI implements Servers
       if ($key !== null && is_string($key) === false) {
          return null;
       }
+      // ? A sealed combined PEM stores `local_pk === local_cert` so PHP's
+      //   merging `stream_context_set_options()` overwrites any prior split key.
+      //   When re-sealing that inherited artifact against a combined-PEM hash
+      //   (`key === null`), treat it as combined rather than a separate key file.
+      if ($key === $certificate && ($hashes === null || $hashes['key'] === null)) {
+         $key = null;
+      }
       $private = is_string($key)
          ? @file_get_contents($key, false, null, 0, 65537)
          : $leaf;
@@ -4844,7 +4914,7 @@ class TCP_Server_CLI implements Servers
       catch (Throwable) {
          return null;
       }
-      if (mkdir($directory, 0700) === false) {
+      if (@mkdir($directory, 0700) === false) {
          return null;
       }
 
@@ -4876,7 +4946,7 @@ class TCP_Server_CLI implements Servers
          $sealed['local_pk'] = $files[0];
       }
 
-      if (chmod($directory, 0500) === false || $this->probe($sealed, $leaf) === false) {
+      if (@chmod($directory, 0500) === false || $this->probe($sealed, $leaf) === false) {
          $this->release(['directory' => $directory, 'files' => $files, 'handles' => $Handles, 'owner' => $owner]);
          return null;
       }
@@ -4973,15 +5043,15 @@ class TCP_Server_CLI implements Servers
          $length = strlen($contents);
          $offset = 0;
          while ($offset < $length) {
-            $written = fwrite($Handle, substr($contents, $offset));
+            $written = @fwrite($Handle, substr($contents, $offset));
             if ($written === false || $written === 0) {
                break;
             }
             $offset += $written;
          }
          $complete = $offset === $length
-            && fflush($Handle)
-            && (!function_exists('fsync') || fsync($Handle));
+            && @fflush($Handle)
+            && (!function_exists('fsync') || @fsync($Handle));
       }
       finally {
          fclose($Handle);
@@ -7075,6 +7145,31 @@ class TCP_Server_CLI implements Servers
       }
 
       $this->Logger->log(notice: '@\;Reloading (graceful re-exec)...@.;');
+
+      // ! Prove every active sealed TLS credential can still be sealed into the
+      //   temporary directory BEFORE establishing the relay or draining a
+      //   single worker — a full or unwritable temporary directory otherwise
+      //   tears down serving workers only for the fresh image to fail sealing.
+      if ($this->credential !== null || $this->credentials !== []) {
+         foreach ($this->resolve() as $index => $endpoint) {
+            if (
+               is_array($endpoint['secure']) === false
+               || (isSet($this->credentials[$index]) === false && ($index !== 0 || $this->credential === null))
+            ) {
+               continue;
+            }
+            $check = $this->seal($endpoint['secure'], null);
+            if ($check === null) {
+               $this->Logger->log(
+                  error: '@\;Reload aborted: could not seal the active TLS credential (temporary directory may be full or unwritable).@\;'
+               );
+               self::unmask($Signals);
+
+               return;
+            }
+            $this->release($check['credential']);
+         }
+      }
 
       // ! Establish the authenticated descriptor relay BEFORE draining a
       //   single worker. Failure leaves the current service fully intact.

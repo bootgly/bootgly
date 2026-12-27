@@ -611,7 +611,7 @@ class AutoTLS
          );
       }
       if (is_dir($this->path) === false) {
-         if (mkdir($this->path, 0700, true) === false && is_dir($this->path) === false) {
+         if (@mkdir($this->path, 0700, true) === false && is_dir($this->path) === false) {
             throw new RuntimeException(
                "AutoTLS storage directory `{$this->path}` could not be created."
             );
@@ -697,7 +697,7 @@ class AutoTLS
 
          // @ A success resets the backoff
          if (is_file("{$this->Certificates->path}order.json")) {
-            unlink("{$this->Certificates->path}order.json");
+            @unlink("{$this->Certificates->path}order.json");
          }
 
          // :
@@ -750,7 +750,7 @@ class AutoTLS
             && $before['dev'] === $opened['dev']
             && $before['ino'] === $opened['ino'];
       }
-      if ($same === false || chmod($file, 0600) === false) {
+      if ($same === false || @chmod($file, 0600) === false) {
          fclose($Handle);
          return null;
       }
@@ -813,7 +813,7 @@ class AutoTLS
          return ['attempts' => 0, 'retry' => 0];
       }
 
-      $JSON = file_get_contents($file, false, null, 0, 65537);
+      $JSON = @file_get_contents($file, false, null, 0, 65537);
       $decoded = is_string($JSON) && strlen($JSON) <= 65536
          ? json_decode($JSON, true)
          : null;
@@ -854,7 +854,7 @@ class AutoTLS
          return; // project storage ancestors are unsafe — never operate through them
       }
       if (is_dir($this->Certificates->path) === false) {
-         if (mkdir($this->Certificates->path, 0700, true) === false && is_dir($this->Certificates->path) === false) {
+         if (@mkdir($this->Certificates->path, 0700, true) === false && is_dir($this->Certificates->path) === false) {
             return;
          }
       }
@@ -887,29 +887,35 @@ class AutoTLS
       if ($Handle === false) {
          return;
       }
-      $written = false;
+      $committed = false;
       try {
-         $length = strlen($JSON);
-         $offset = 0;
-         while ($offset < $length) {
-            $bytes = fwrite($Handle, substr($JSON, $offset));
-            if ($bytes === false || $bytes === 0) {
-               break;
+         $written = false;
+         try {
+            $length = strlen($JSON);
+            $offset = 0;
+            while ($offset < $length) {
+               $bytes = @fwrite($Handle, substr($JSON, $offset));
+               if ($bytes === false || $bytes === 0) {
+                  break;
+               }
+               $offset += $bytes;
             }
-            $offset += $bytes;
+            $written = $offset === $length
+               && @fflush($Handle)
+               && (!function_exists('fsync') || @fsync($Handle));
          }
-         $written = $offset === $length
-            && fflush($Handle)
-            && (!function_exists('fsync') || fsync($Handle));
+         finally {
+            fclose($Handle);
+         }
+
+         if ($written && @rename($temporary, $file)) {
+            $committed = true;
+         }
       }
       finally {
-         fclose($Handle);
-         if ($written === false) {
+         if ($committed === false) {
             @unlink($temporary);
          }
-      }
-      if ($written === false || rename($temporary, $file) === false) {
-         @unlink($temporary);
       }
    }
 }

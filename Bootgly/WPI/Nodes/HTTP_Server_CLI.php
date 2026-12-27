@@ -399,6 +399,16 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    protected float $pendingSince = 0.0;
    protected int $pendingAttempts = 0;
    protected bool $swapFallbackQueued = false;
+   /** Validated active snapshot captured for degraded startup/respawn activation (TLS-13). */
+   private null|CertificateSnapshot $BootSnapshot = null;
+   /** Whether `{path}/swaps/` could not be written (degraded start/swap; retried by manifest watch). */
+   private bool $swapsDegraded = false;
+   /** Whether the current unwritable-swaps outage has already been logged once. */
+   private bool $swapsReported = false;
+   /** Consecutive failed certifier exits for master in-memory backoff (TLS-20). */
+   private int $certifierFailures = 0;
+   /** Earliest unix timestamp for the next certifier fork under master in-memory backoff (TLS-20). */
+   private int $certifierRetry = 0;
    /** Whether `loading()` auto-wired the default `$Router->routing()` listener for direct routes. */
    private bool $autoWired = false;
    /** Whether the current start crossed the node-specific ownership barrier. */
@@ -704,15 +714,16 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                'Auto-TLS did not produce a fully validated startup credential.'
             );
          }
+         $degraded = false;
          // No swap pathname operation is allowed while privileged. A storage
          // tree from an earlier run belongs to the runtime identity, so the
          // initial rendezvous is deferred until start() irreversibly demotes
-         // the master. Workers join it inside their fail-closed wire().
+         // the master. Workers join it inside their fail-closed wire(). When
+         // `{path}/swaps/` cannot be written on a valid store (TLS-13), start
+         // degraded and let the 15 s manifest watch publish once it is writable.
          if (posix_geteuid() !== 0) {
             if ($AutoTLS->Swaps->request($Snapshot) === null) {
-               throw new RuntimeException(
-                  'Auto-TLS could not persist its initial generation rendezvous.'
-               );
+               $degraded = true;
             }
          }
 
@@ -765,6 +776,11 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $this->PendingSnapshot = null;
          $this->pendingAttempt = '';
          $this->swapFallbackQueued = false;
+         $this->BootSnapshot = $Snapshot;
+         $this->swapsDegraded = $degraded;
+         $this->swapsReported = false;
+         $this->certifierFailures = 0;
+         $this->certifierRetry = 0;
          $autoTLSSecure = $AutoTLS->options + $Snapshot->secure();
       }
       else {
@@ -795,6 +811,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $this->appliedAttempt = '';
          $this->PendingSnapshot = null;
          $this->pendingAttempt = '';
+         $this->swapFallbackQueued = false;
+         $this->BootSnapshot = null;
+         $this->swapsDegraded = false;
+         $this->swapsReported = false;
+         $this->certifierFailures = 0;
+         $this->certifierRetry = 0;
       }
 
       // @ Resolve every listener's TLS context (Auto-TLS credential, safe
@@ -1986,49 +2008,86 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       // also performs the lease-proved stale-namespace sweep.
       $AutoTLS->Swaps->sweep();
       $crossed = $this->exchange();
-      if ($crossed === false) {
-         $this->fault = $this->diagnose($this->Process->Children->PIDs);
-         if ($this->halt() === false) {
-            $this->fault .= ' Auto-TLS auxiliary children could not be proved retired.';
-         }
-         $AutoTLS->retire();
-         return false;
-      }
-
-      // ! A worker that dies inside the barrier can never acknowledge — its
-      //   startup credential was rejected, or it crashed. The barrier reaps
-      //   without reforking (`$starting`), so a lost worker is a definitive
-      //   failure: fail fast instead of waiting out the whole ACK budget.
-      //   A worker that recycled served and left on purpose: not lost
-      //   (`audit()`) — its slot is reforked once the barrier ends, and the
-      //   acknowledgements awaited are the remaining workers'. `heed()`
-      //   classifies each turn's deaths and reads the beacons first.
       $Workers = $this->Process->Children->PIDs;
-
       $deadline = microtime(true)
          + ((self::$swapAckRetries + 1) * max(1, self::$swapAckTimeout))
          + 1.0;
-      while ($this->PendingSnapshot !== null && microtime(true) < $deadline) {
-         pcntl_signal_dispatch();
-         $this->heed();
-         if ($this->audit($Workers) !== []) {
-            break;
-         }
-         $this->reconcile();
-         if ($this->PendingSnapshot === null) {
-            break;
-         }
-         usleep(10000);
-      }
 
-      $this->heed();
-      $desired = $AutoTLS->Swaps->fetch();
-      $ready = $desired !== null
-         && $this->audit($Workers) === []
-         && $this->PendingSnapshot === null
-         && $this->swapFallbackQueued === false
-         && $this->appliedGeneration === $desired['generation']
-         && $this->appliedAttempt === $desired['attempt'];
+      if ($crossed === false) {
+         // ? Degraded start/reload (TLS-13): when a valid certificate is in
+         //   the store and only `{path}/swaps/` could not be written, activate
+         //   the validated snapshot on the master, signal workers on their
+         //   beacons and require every worker to prove activation via `!`.
+         if ($this->swapsDegraded === false || $this->activate($AutoTLS) === false) {
+            $this->fault = $this->diagnose($Workers);
+            if ($this->halt() === false) {
+               $this->fault .= ' Auto-TLS auxiliary children could not be proved retired.';
+            }
+            $AutoTLS->retire();
+            return false;
+         }
+
+         $this->notify('D');
+
+         while (microtime(true) < $deadline) {
+            pcntl_signal_dispatch();
+            $this->heed();
+            if ($this->audit($Workers) !== [] || $this->attest($Workers)) {
+               break;
+            }
+            usleep(10000);
+         }
+
+         $this->heed();
+         $ready = $this->audit($Workers) === [] && $this->attest($Workers);
+      }
+      else {
+         // ! A worker that dies inside the barrier can never acknowledge — its
+         //   startup credential was rejected, or it crashed. The barrier reaps
+         //   without reforking (`$starting`), so a lost worker is a definitive
+         //   failure: fail fast instead of waiting out the whole ACK budget.
+         //   A worker that recycled served and left on purpose: not lost
+         //   (`audit()`) — its slot is reforked once the barrier ends, and the
+         //   acknowledgements awaited are the remaining workers'. `heed()`
+         //   classifies each turn's deaths and reads the beacons first.
+         while ($this->PendingSnapshot !== null && microtime(true) < $deadline) {
+            pcntl_signal_dispatch();
+            $this->heed();
+            if ($this->audit($Workers) !== []) {
+               break;
+            }
+            $this->reconcile();
+            if ($this->PendingSnapshot === null) {
+               break;
+            }
+            usleep(10000);
+         }
+
+         $this->heed();
+         if ($this->swapsDegraded) {
+            // ? Store became unwritable mid-barrier after `request.json` landed:
+            //   workers activated locally and prove readiness via `!`.
+            while (microtime(true) < $deadline) {
+               pcntl_signal_dispatch();
+               $this->heed();
+               if ($this->audit($Workers) !== [] || $this->attest($Workers)) {
+                  break;
+               }
+               usleep(10000);
+            }
+            $this->heed();
+            $ready = $this->audit($Workers) === [] && $this->attest($Workers);
+         }
+         else {
+            $desired = $AutoTLS->Swaps->fetch();
+            $ready = $desired !== null
+               && $this->audit($Workers) === []
+               && $this->PendingSnapshot === null
+               && $this->swapFallbackQueued === false
+               && $this->appliedGeneration === $desired['generation']
+               && $this->appliedAttempt === $desired['attempt'];
+         }
+      }
       if ($ready === false) {
          $this->fault = $this->diagnose($Workers);
          if ($this->halt() === false) {
@@ -2447,24 +2506,41 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       if ($AutoTLS === null) {
          return;
       }
-      $master = $this->Process->master;
-      $budget = max(
-         5,
-         ((self::$swapAckRetries + 1) * max(1, self::$swapAckTimeout)) + 1
-      );
-      $deadline = microtime(true) + $budget;
-      do {
-         $desired = $AutoTLS->Swaps->fetch();
-         if ($desired !== null) {
-            break;
-         }
-         if (posix_getppid() !== $master) {
-            break;
-         }
-         usleep(10000);
-      } while (microtime(true) < $deadline);
 
-      if ($desired === null || $this->exchange() === false) {
+      // ? Degraded start or refork (TLS-13): check once in case the rendezvous
+      //   store recovered before fork; otherwise activate the validated
+      //   snapshot directly through the same seal, probe and hash check.
+      $desired = $AutoTLS->Swaps->fetch();
+      $degraded = $desired === null && $this->swapsDegraded;
+
+      if ($desired === null && $degraded === false) {
+         $master = $this->Process->master;
+         $budget = max(
+            5,
+            ((self::$swapAckRetries + 1) * max(1, self::$swapAckTimeout)) + 1
+         );
+         $deadline = microtime(true) + $budget;
+         do {
+            $desired = $AutoTLS->Swaps->fetch();
+            if ($desired !== null) {
+               break;
+            }
+            if (str_contains($this->peek(), 'D')) {
+               $degraded = true;
+               break;
+            }
+            if (posix_getppid() !== $master) {
+               break;
+            }
+            usleep(10000);
+         } while (microtime(true) < $deadline);
+      }
+
+      $activated = $desired !== null
+         ? $this->exchange()
+         : ($degraded && $this->activate($AutoTLS));
+
+      if ($activated === false) {
          $this->Logger->log(
             critical: '@\\;Auto-TLS: worker startup credential activation/acknowledgement failed; refusing to accept traffic.@\\;'
          );
@@ -3579,6 +3655,30 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
       $now = time();
 
+      // # Reap a finished certifier and advance master in-memory backoff on
+      //   failure so a full/unwritable store (where `AutoTLS::record()` cannot
+      //   persist `order.json`) cannot spend a certificate every 60 s (TLS-20).
+      if ($this->certifier > 0) {
+         $status = 0;
+         $reaped = pcntl_waitpid($this->certifier, $status, WNOHANG);
+         if ($reaped === $this->certifier) {
+            $this->certifier = 0;
+            if (pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0) {
+               $this->certifierFailures = 0;
+               $this->certifierRetry = 0;
+            }
+            else {
+               $this->certifierFailures++;
+               $delays = [60, 300, 900, 3600, 21600];
+               $delay = $delays[$this->certifierFailures - 1] ?? 21600;
+               $this->certifierRetry = $now + $delay;
+            }
+         }
+         else if ($reaped === -1 && $this->ping($this->certifier) === false) {
+            $this->certifier = 0;
+         }
+      }
+
       // # Swap convergence is checked every master tick (0.5s in daemon /
       //   foreground), independently from the slower manifest/helper watch.
       $this->reconcile();
@@ -3658,32 +3758,38 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          return;
       }
 
+      // ? A certifier is still active (or exited mid-tick and awaits reaping
+      //   with backoff accounting at the top of the next supervise() turn)
+      if ($this->certifier > 0) {
+         return;
+      }
+
       $days = $AutoTLS->Certificates->inspect();
       $due = $AutoTLS->check() === false
          || $days === null
          || $days <= $AutoTLS->threshold;
 
-      $this->checked = $now + ($due ? 60 : 43200);
-
       if ($due === false) {
+         $this->certifierFailures = 0;
+         $this->certifierRetry = 0;
+         $this->checked = $now + 43200;
+
          return;
       }
+
+      if ($now < $this->certifierRetry) {
+         $this->checked = min($this->certifierRetry, $now + 60);
+
+         return;
+      }
+
+      $this->checked = $now + 60;
 
       // A locally owned gate must have a helper that explicitly reached its
       // event loop before an ACME validation can be triggered.
       if ($this->helperReady === false) {
          return;
       }
-
-      // ? A certifier is still running (parentage-checked — a recycled PID
-      //   never suppresses renewal)
-      if ($this->certifier > 0 && $this->ping($this->certifier)) {
-         return;
-      }
-      if ($this->certifier > 0) {
-         pcntl_waitpid($this->certifier, $status, WNOHANG);
-      }
-      $this->certifier = 0;
 
       $this->certify();
    }
@@ -4077,14 +4183,23 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                $this->appliedAttempt = $desired['attempt'];
             }
 
-            return $success && $acknowledged;
+            // ! Worker activation is its own result (TLS-15): leaving
+            //   `appliedGeneration`/`appliedAttempt` unset lets a later wake-up
+            //   retry the ACK once the store is writable without crash-looping.
+            return $success;
          }
       }
 
       if (
          $Snapshot === null
          || $mismatch
-         || ($Snapshot->bootstrap && $this->appliedGeneration !== '' && $Snapshot->generation !== $this->appliedGeneration)
+         || (
+            $Snapshot->bootstrap
+            && (
+               ($this->BootSnapshot !== null && $this->BootSnapshot->bootstrap === false)
+               || ($this->appliedGeneration !== '' && $Snapshot->generation !== $this->appliedGeneration)
+            )
+         )
       ) {
          if ($level === 'child' && $desired !== null) {
             $AutoTLS->Swaps->acknowledge(
@@ -4125,13 +4240,19 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $Snapshot->keyHash,
             $success ? '' : 'worker stream context rejected the validated generation'
          );
+         if ($success) {
+            $this->BootSnapshot = $Snapshot;
+         }
          if ($success && $acknowledged) {
             $this->applied = $Snapshot->certificate;
             $this->appliedGeneration = $Snapshot->generation;
             $this->appliedAttempt = $desired['attempt'];
          }
 
-         return $success && $acknowledged;
+         // ! Worker activation is its own result (TLS-15): leaving
+         //   `appliedGeneration`/`appliedAttempt` unset lets a later wake-up
+         //   retry the ACK once the store is writable without crash-looping.
+         return $success;
       }
 
       // # Master — publish before signaling. Repeated/coalesced wake-ups only
@@ -4145,15 +4266,44 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       ) {
          $attempt = $AutoTLS->Swaps->request($Snapshot);
          if ($attempt === null) {
-            $this->Logger->log(error: '@\\;Auto-TLS: could not publish the desired swap generation.@\\;');
+            $this->swapsDegraded = true;
+            if ($this->swapsReported === false) {
+               $this->swapsReported = true;
+               $this->Logger->log(
+                  error: "@\\;Auto-TLS: could not publish the swap rendezvous at `{$AutoTLS->path}swaps`; serving continues on the current certificate until the store is writable.@\\;"
+               );
+            }
             return false;
          }
          $desired = $AutoTLS->Swaps->fetch();
          if ($desired === null || $desired['attempt'] !== $attempt) {
-            $this->Logger->log(error: '@\\;Auto-TLS: desired swap attempt could not be read back safely.@\\;');
+            if ($AutoTLS->Swaps->probe() === false) {
+               $this->swapsDegraded = true;
+               if ($this->swapsReported === false) {
+                  $this->swapsReported = true;
+                  $this->Logger->log(
+                     error: "@\\;Auto-TLS: desired swap attempt could not be read back safely at `{$AutoTLS->path}swaps`; serving continues on the current certificate until the store is writable.@\\;"
+                  );
+               }
+            }
+            else {
+               $this->Logger->log(error: '@\\;Auto-TLS: desired swap attempt could not be read back safely.@\\;');
+            }
             return false;
          }
+         $this->swapsDegraded = false;
       }
+
+      // ? Degraded mode with an already-matching request.json on disk (e.g.
+      //   mid-barrier or mid-swap disk full): verify the store accepts writes
+      //   BEFORE re-sealing and signaling workers, preventing a 15 s storm.
+      if ($this->swapsDegraded) {
+         if ($AutoTLS->Swaps->probe() === false) {
+            return false;
+         }
+         $this->swapsDegraded = false;
+      }
+
       /** @var array<int,array<string,mixed>> $updates */
       $updates = [];
       foreach ($targets as $listenerIndex) {
@@ -4163,6 +4313,10 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $this->Logger->log(error: '@\\;Auto-TLS: master rejected the validated swap generation.@\\;');
          return false;
       }
+      // ! Keep `BootSnapshot` synchronized with the master's live sealed
+      //   artifact so a replacement worker forked after a mid-swap degradation
+      //   verifies against the active generation rather than a superseded one.
+      $this->BootSnapshot = $Snapshot;
 
       if (
          $this->PendingSnapshot?->generation !== $Snapshot->generation
@@ -4181,6 +4335,96 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       $this->Process->Signals->send(SIGURG, master: false, children: true);
+      return true;
+   }
+
+   /**
+    * Validate, seal, probe and install the active Auto-TLS snapshot without
+    * writing a rendezvous file under `{path}/swaps/` (TLS-13 degraded start,
+    * reload or worker respawn). Fails closed on any hash, chain, pair, window,
+    * SAN, sealing or probe failure.
+    */
+   private function activate (AutoTLS $AutoTLS): bool
+   {
+      $targets = $this->autoTLSListeners !== [] ? $this->autoTLSListeners : [0];
+      $Snapshot = $AutoTLS->snapshot();
+      $Boot = $this->BootSnapshot;
+      $level = isset($this->Process) ? $this->Process->level : 'master';
+
+      // ! Never silently downgrade a CA-issued active generation back to a
+      //   leftover self-signed bootstrap.pem, and pin both master and child
+      //   degraded activation to the exact validated boot generation.
+      $downgrade = $Snapshot !== null
+         && $Boot !== null
+         && $Boot->bootstrap === false
+         && $Snapshot->bootstrap === true;
+      $mismatch = $Snapshot === null
+         || $downgrade
+         || (
+            $Boot !== null
+            && (
+               $Snapshot->generation !== $Boot->generation
+               || $Snapshot->certificateHash !== $Boot->certificateHash
+               || $Snapshot->keyHash !== $Boot->keyHash
+            )
+         );
+
+      // ? Replacement worker forked after a degraded boot whose store was
+      //   later modified or removed: recover from the master's inherited
+      //   sealed artifact verified against the boot snapshot's pinned hashes.
+      if ($level === 'child' && $mismatch && $Boot !== null) {
+         $endpoints = $this->resolve();
+         $recoverable = true;
+         foreach ($targets as $listenerIndex) {
+            if (empty($endpoints[$listenerIndex]['secure'])) {
+               $recoverable = false;
+               break;
+            }
+         }
+         if ($recoverable) {
+            /** @var array<int,array<string,mixed>> $inheritedUpdates */
+            $inheritedUpdates = [];
+            foreach ($targets as $listenerIndex) {
+               /** @var array<string,mixed> $inherited */
+               $inherited = $endpoints[$listenerIndex]['secure'];
+               $inheritedUpdates[$listenerIndex] = $inherited;
+            }
+
+            return $this->replace($inheritedUpdates, $Boot->hash());
+         }
+
+         return false;
+      }
+
+      if ($Snapshot === null || $mismatch) {
+         if ($level === 'master') {
+            $this->Logger->log(
+               error: '@\\;Auto-TLS: degraded startup generation did not match the validated credential or attempted a bootstrap downgrade; refusing to start.@\\;'
+            );
+         }
+
+         return false;
+      }
+
+      /** @var array<int,array<string,mixed>> $updates */
+      $updates = [];
+      foreach ($targets as $listenerIndex) {
+         $updates[$listenerIndex] = $this->compose($AutoTLS, $Snapshot, $listenerIndex);
+      }
+      if ($this->replace($updates, $Snapshot->hash()) === false) {
+         if ($level === 'master') {
+            $this->Logger->log(error: '@\\;Auto-TLS: master rejected the validated swap generation.@\\;');
+         }
+
+         return false;
+      }
+
+      if ($level === 'master') {
+         $this->applied = $Snapshot->certificate;
+         $this->BootSnapshot = $Snapshot;
+      }
+
+      // :
       return true;
    }
 
@@ -4283,7 +4527,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $reason = $failed !== []
             ? 'worker rejection: ' . implode(',', $failed)
             : 'missing acknowledgements: ' . implode(',', $missing);
-         $this->retry($reason);
+         $this->retry($reason, rejected: $failed !== []);
       }
    }
 
@@ -4303,21 +4547,45 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       $this->applied = $Snapshot->certificate;
       $this->appliedGeneration = $Snapshot->generation;
       $this->appliedAttempt = $attempt;
+      $this->BootSnapshot = $Snapshot;
       $this->PendingSnapshot = null;
       $this->pendingAttempt = '';
       $this->pendingAttempts = 0;
       $this->swapFallbackQueued = false;
+      $this->swapsDegraded = false;
+      $this->swapsReported = false;
       $this->Logger->log(
          info: "@\\;Auto-TLS: generation `{$Snapshot->generation}` acknowledged by every worker; certificate `{$Snapshot->certificate}` is active.@\\;"
       );
    }
 
-   private function retry (string $reason): void
+   private function retry (string $reason, bool $rejected = false): void
    {
       $Snapshot = $this->PendingSnapshot;
       if ($Snapshot === null) {
          return;
       }
+
+      // ? Unwritable rendezvous store (TLS-13): never schedule a SIGUSR2
+      //   reload fallback loop when `{path}/swaps/` itself cannot be written;
+      //   drop the pending attempt and let the 15 s manifest watch publish
+      //   once the store is writable again.
+      $AutoTLS = $this->AutoTLS;
+      if ($rejected === false && $AutoTLS !== null && $AutoTLS->Swaps->probe() === false) {
+         $this->PendingSnapshot = null;
+         $this->pendingAttempt = '';
+         $this->pendingAttempts = 0;
+         $this->swapFallbackQueued = false;
+         $this->swapsDegraded = true;
+         if ($this->swapsReported === false) {
+            $this->swapsReported = true;
+            $this->Logger->log(
+               error: "@\\;Auto-TLS: could not persist swap convergence at `{$AutoTLS->path}swaps` ({$reason}); serving continues on the current certificate until the store is writable.@\\;"
+            );
+         }
+         return;
+      }
+
       if ($this->pendingAttempts < self::$swapAckRetries) {
          $this->pendingAttempts++;
          $this->pendingSince = microtime(true);
