@@ -194,6 +194,8 @@ return new Suite(
       // # 1.6.0: work that retries inside a transaction whose client left ends, and commits nothing
       '14.4-abandoned_transaction_ends',
       // # 1.6.0: SecureHeaders seals deferred responses with a custom permissionsPolicy
-      '14.5-deferred_custom_permissions_policy'
+      '14.5-deferred_custom_permissions_policy',
+      // # 1.6.0: SecureHeaders preserves handler-set Content-Security-Policy on sync and deferred responses
+      '14.6-deferred_preserve_csp'
    ]
 );

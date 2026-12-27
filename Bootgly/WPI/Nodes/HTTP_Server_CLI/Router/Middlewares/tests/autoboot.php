@@ -67,5 +67,7 @@ return new Suite(
       '2.10-rate_limit_mapped_ipv4',
       // # 1.6.0: SecureHeaders HSTS includeSubDomains opt-out
       '6.2-secure_headers_hsts_subdomains',
+      // # 1.6.0: SecureHeaders preserves handler-set Content-Security-Policy
+      '6.3-secure_headers_preserve_csp',
    ]
 );

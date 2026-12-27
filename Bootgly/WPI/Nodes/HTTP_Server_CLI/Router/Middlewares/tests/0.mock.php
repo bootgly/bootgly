@@ -50,10 +50,35 @@ return function (
 
       public function get (string $name): string|null
       {
-         return $this->headers[$name] ?? $this->prepared[$name] ?? null;
+         if (isSet($this->headers[$name])) {
+            return $this->headers[$name];
+         }
+         foreach ($this->headers as $field => $value) {
+            if (\strcasecmp($field, $name) === 0) {
+               return $value;
+            }
+         }
+         // ? Scan $prepared in insertion order (matching real Header::get()/build()
+         //   when case-colliding keys exist in prepared).
+         foreach ($this->prepared as $field => $value) {
+            if (\strcasecmp($field, $name) === 0) {
+               return $value;
+            }
+         }
+
+         return null;
       }
       public function set (string $name, string $value): void
       {
+         if (isSet($this->headers[$name]) === false) {
+            foreach ($this->headers as $existing => $ignored) {
+               if (\strcasecmp($existing, $name) === 0) {
+                  unset($this->headers[$existing]);
+                  break;
+               }
+            }
+         }
+
          $this->headers[$name] = $value;
       }
       // Mirrors Response\Raw\Header::prepare() — replaces the prepared set
@@ -65,6 +90,15 @@ return function (
       public function append (string $name, string $value = '', string|null $separator = ', '): void
       {
          $separator ??= ', ';
+
+         if (isSet($this->headers[$name]) === false) {
+            foreach ($this->headers as $existing => $ignored) {
+               if (\strcasecmp($existing, $name) === 0) {
+                  $name = $existing;
+                  break;
+               }
+            }
+         }
 
          if (isSet($this->headers[$name])) {
             $this->headers[$name] .= $separator . $value;
@@ -78,22 +112,32 @@ return function (
       public function vary (string $name): void
       {
          $pending = [];
-         if (isSet($this->prepared['Vary'])) {
-            foreach (\explode(',', $this->prepared['Vary']) as $token) {
-               $token = \trim($token);
-               if ($token !== '') {
-                  $pending[] = $token;
+         foreach ($this->prepared as $preparedName => $preparedValue) {
+            if (\strcasecmp($preparedName, 'Vary') === 0) {
+               foreach (\explode(',', $preparedValue) as $token) {
+                  $token = \trim($token);
+                  if ($token !== '') {
+                     $pending[] = $token;
+                  }
                }
+               unset($this->prepared[$preparedName]);
             }
-            unset($this->prepared['Vary']);
          }
          $pending[] = $name;
 
+         $varyKey = 'Vary';
+         foreach ($this->headers as $headerName => $ignored) {
+            if (\strcasecmp($headerName, 'Vary') === 0) {
+               $varyKey = $headerName;
+               break;
+            }
+         }
+
          foreach ($pending as $field) {
-            $current = $this->headers['Vary'] ?? '';
+            $current = $this->headers[$varyKey] ?? '';
 
             if (\trim($current) === '') {
-               $this->headers['Vary'] = $field;
+               $this->headers[$varyKey] = $field;
 
                continue;
             }
@@ -110,7 +154,7 @@ return function (
             }
 
             if ($covered === false) {
-               $this->headers['Vary'] = "{$current}, {$field}";
+               $this->headers[$varyKey] = "{$current}, {$field}";
             }
          }
       }
