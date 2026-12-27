@@ -14,6 +14,8 @@ namespace Bootgly\CLI\MCP\Client;
 use const PHP_BINARY;
 use function assert;
 use function count;
+use function ctype_digit;
+use function explode;
 use function file_exists;
 use function file_get_contents;
 use function glob;
@@ -21,11 +23,13 @@ use function hrtime;
 use function intdiv;
 use function json_decode;
 use function json_encode;
+use function max;
 use function rmdir;
 use function sort;
 use function str_contains;
 use function str_repeat;
 use function strlen;
+use function trim;
 use function unlink;
 use function usleep;
 use Throwable;
@@ -573,6 +577,10 @@ return new Test(
       );
 
       // @ Refused line over 128 KiB with line bound 160 KiB still withholds the next request (MCP-25 m9: exercises strlen($buffer) > 65_536)
+      // ! Stream 8 KiB chunks paired with STDERR sequence markers so that after
+      //   each STDOUT read frees >= 8 KiB, Sink waits for the next 8 KiB chunk
+      //   to enter STDOUT before the next stream_select() turn — race-free even
+      //   on 1 CPU (taskset -c 0) and deadlock-free for any pipe/chunk >= 8 KiB.
       $directory = Temporaries::reserve('mcp-client-over64k');
       $over64k = <<<'PHP'
          $calls = [];
@@ -583,11 +591,13 @@ return new Test(
             }
             $method = $m['method'] ?? '';
             if ($method === 'notifications/blurt') {
-               fwrite(STDOUT, str_repeat('b', 65_536));
-               fflush(STDOUT);
-               touch("{$argv[1]}/ready");
-               fwrite(STDOUT, str_repeat('b', 134_464) . "\n");
-               fflush(STDOUT);
+               for ($i = 0; $i < 22; $i++) {
+                  fwrite(STDOUT, $i === 21 ? str_repeat('b', 8_191) . "\n" : str_repeat('b', 8_192));
+                  fflush(STDOUT);
+                  fwrite(STDERR, "{$i}\n");
+                  fflush(STDERR);
+                  touch("{$argv[1]}/c{$i}");
+               }
                continue;
             }
             $calls[] = $method;
@@ -595,7 +605,23 @@ return new Test(
             fflush(STDOUT);
          }
          PHP;
-      $Over = new Client([PHP_BINARY, '-r', $over64k, '--', $directory], timeout: 10, line: 160_000);
+      $Over = new Client(
+         [PHP_BINARY, '-r', $over64k, '--', $directory],
+         timeout: 10,
+         line: 160_000,
+         Sink: static function (string $chunk) use ($wait, $directory): void {
+            $last = -1;
+            foreach (explode("\n", trim($chunk)) as $step) {
+               if ($step !== '' && ctype_digit($step)) {
+                  $last = max($last, (int) $step);
+               }
+            }
+            if ($last >= 0 && $last < 21) {
+               $next = $last + 1;
+               $wait("{$directory}/c{$next}");
+            }
+         }
+      );
       $overFailure = null;
       $afterOver = null;
       $sameOverPid = false;
@@ -603,7 +629,7 @@ return new Test(
          $Over->send(new Exchange('{"jsonrpc":"2.0","id":1,"method":"first"}', id: 1, revision: '2025-11-25'));
          $overPid = $Over->pid;
          $Over->send(new Exchange('{"jsonrpc":"2.0","method":"notifications/blurt"}', id: null, revision: '2025-11-25'));
-         $wait("{$directory}/ready");
+         $wait("{$directory}/c0");
          try {
             $Over->send(new Exchange('{"jsonrpc":"2.0","id":2,"method":"withheld"}', id: 2, revision: '2025-11-25'));
          }

@@ -431,6 +431,30 @@ return new Test(
          \$Project->boot();
          PHP);
 
+         $baselineSocketCmd = <<<'PHP'
+            $count = 0;
+            if (is_dir('/proc/self/fd')) {
+               foreach (scandir('/proc/self/fd') ?: [] as $e) {
+                  if (ctype_digit($e) && str_contains((string) @readlink("/proc/self/fd/{$e}"), 'socket:')) {
+                     $count++;
+                  }
+               }
+            }
+            echo $count;
+            PHP;
+         $baseProc = proc_open(
+            [PHP_BINARY, '-d', 'opcache.jit=0', '-r', $baselineSocketCmd],
+            [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']],
+            $basePipes,
+            BOOTGLY_ROOT_BASE
+         );
+         $baselineSockets = 0;
+         if (is_resource($baseProc)) {
+            $baselineSockets = (int) trim((string) stream_get_contents($basePipes[1]));
+            fclose($basePipes[1]);
+            proc_close($baseProc);
+         }
+
          $log24 = "{$root}/24.log";
          $Proc24 = proc_open(
             [PHP_BINARY, '-d', 'opcache.jit=0', $srv24],
@@ -440,12 +464,24 @@ return new Test(
          );
          $pid24 = is_resource($Proc24) ? (int) proc_get_status($Proc24)['pid'] : 0;
          $preflightOk = false;
+         $leakedFds24 = [];
          try {
             $dl = hrtime(true) + 10_000_000_000;
             while (hrtime(true) < $dl && $Ask($pReload) !== 'v1') {
                usleep(50_000);
             }
             $allKeptV1 = $Ask($pReload) === 'v1';
+            $masterFds24 = [];
+            if ($pid24 > 0 && is_dir("/proc/{$pid24}/fd")) {
+               foreach (scandir("/proc/{$pid24}/fd") ?: [] as $fdEntry) {
+                  if (ctype_digit($fdEntry)) {
+                     $fdTarget = (string) @readlink("/proc/{$pid24}/fd/{$fdEntry}");
+                     if (str_contains($fdTarget, 'socket:') || str_contains($fdTarget, '.lock')) {
+                        $masterFds24[$fdTarget] = true;
+                     }
+                  }
+               }
+            }
             foreach ([
                'syntax' => '<?php syntax error(',
                'dup' => "<?php use Bootgly\\WPI\\Nodes\\HTTP_Server_CLI\\Configs\\Listener; \$extra = ['Listeners' => [new Listener(host: '127.0.0.1', port: {$pReload})]];",
@@ -509,7 +545,30 @@ return new Test(
                   break;
                }
             }
-            $noLeakedFds = trim((string) @file_get_contents($fds24)) === '[]';
+            $childFdsRaw = @file_get_contents($fds24);
+            $childFdsDecoded = is_string($childFdsRaw) ? json_decode($childFdsRaw, true) : null;
+            $childFdsList = is_array($childFdsDecoded) ? $childFdsDecoded : null;
+            $childSocketCount = 0;
+            $leakedFds24 = [];
+            if ($childFdsList !== null) {
+               foreach ($childFdsList as $fdNum => $fdTarget) {
+                  $targetStr = (string) $fdTarget;
+                  if (str_contains($targetStr, 'socket:')) {
+                     $childSocketCount++;
+                  }
+                  if (str_contains($targetStr, '.lock') || isset($masterFds24[$targetStr])) {
+                     $leakedFds24[$fdNum] = $targetStr;
+                  }
+               }
+            }
+            // ? Zero .lock FDs, zero sockets shared with the master (listeners,
+            //   beacons, LogTap, LogPipe), and no extra sockets beyond what a
+            //   fresh standalone PHP process opens (e.g. Xdebug 3.5's control
+            //   socket on itself), which also catches a leaked prove() $Pair[1].
+            $noLeakedFds = $childFdsList !== null
+               && count($masterFds24) >= 3
+               && $leakedFds24 === []
+               && $childSocketCount <= $baselineSockets;
             $v2Ans = $Ask($pReload);
             $preflightOk = $allKeptV1
                && $v2Ans === 'v2'
@@ -530,9 +589,12 @@ return new Test(
          $rebindAfterStop = $rebindProbe !== false;
          is_resource($rebindProbe) && fclose($rebindProbe);
 
+         $fdsDiag = $noLeakedFds
+            ? 'ok'
+            : ('no(base=' . $baselineSockets . ',master=' . count($masterFds24) . ',child=' . trim((string) @file_get_contents($fds24)) . ')');
          $diag24 = 'v1=' . ($allKeptV1 ? 'ok' : 'no') . " v2={$v2Ans} ansi=" . ($throwLineClean ? 'ok' : 'no')
             . ' tail=' . ($ansiTailCaptured ? 'ok' : 'no')
-            . ' shut=' . ($noShutdownFired ? 'ok' : 'no') . ' fds=' . ($noLeakedFds ? 'ok' : 'no')
+            . ' shut=' . ($noShutdownFired ? 'ok' : 'no') . " fds={$fdsDiag}"
             . ' orphan=' . ($orphanKilled ? 'killed' : "alive:{$orphanPid}")
             . ' rebind=' . ($rebindAfterStop ? 'ok' : 'no');
          yield assert(
