@@ -15,7 +15,6 @@ use const AF_INET;
 use const INF;
 use const NAN;
 use const SIGKILL;
-use const SO_RCVBUF;
 use const SO_REUSEADDR;
 use const SOCK_STREAM;
 use const SOL_SOCKET;
@@ -2193,7 +2192,9 @@ return new Test(
       socket_getsockname($L5, $addr5, $port5);
       $pid5 = pcntl_fork();
       if ($pid5 === 0) {
-         // Conn 1: drop immediately so PUT retries; Conn 2: slow-read 8 MiB upload (> 3x idleTimeout=0.22s) -> 200
+         // Conn 1: drop immediately so PUT retries; Conn 2: pace 384 KiB upload via H2 WINDOW_UPDATE
+         // across ~450 ms (> 2x idleTimeout=0.22s) so upload progress stays strictly application-paced
+         // (immune to Linux loopback TCP buffer autotuning) while still killing R2-F1 if retry() drops $idleTracked.
          for ($connNum = 1; $connNum <= 2; $connNum++) {
             $P = @socket_accept($L5);
             if ($P === false) {
@@ -2203,20 +2204,15 @@ return new Test(
                @socket_close($P);
                continue;
             }
-            @socket_set_option($P, SOL_SOCKET, SO_RCVBUF, 32768);
             $Srv5 = new Settings;
-            $Srv5->window = 16_000_000;
-            @socket_write(
-               $P,
-               Frame::pack(HTTP2::FRAME_SETTINGS, 0, 0, $Srv5->pack())
-               . Frame::pack(HTTP2::FRAME_WINDOW_UPDATE, 0, 0, pack('N', 16_000_000))
-            );
+            $Srv5->window = 65_535;
+            @socket_write($P, Frame::pack(HTTP2::FRAME_SETTINGS, 0, 0, $Srv5->pack()));
             $buf = '';
             $off = 0;
             $preface = false;
             $received = [];
-            $connStart = microtime(true);
-            $dl = $connStart + 10.0;
+            $granted = [];
+            $dl = microtime(true) + 10.0;
             while (microtime(true) < $dl) {
                $r = [$P];
                $w = null;
@@ -2224,13 +2220,7 @@ return new Test(
                if (@socket_select($r, $w, $e, 0, 50000) <= 0) {
                   continue;
                }
-               if (microtime(true) - $connStart < 0.65) {
-                  usleep(12_000);
-                  $c = @socket_read($P, 131_072);
-               }
-               else {
-                  $c = @socket_read($P, 262_144);
-               }
+               $c = @socket_read($P, 131_072);
                if ($c === '' || $c === false) {
                   break;
                }
@@ -2264,15 +2254,25 @@ return new Test(
                   }
                   else if ($tp === HTTP2::FRAME_HEADERS) {
                      $received[$sid] = 0;
+                     $granted[$sid] = 65_535;
                   }
                   else if ($tp === HTTP2::FRAME_DATA) {
                      $received[$sid] = ($received[$sid] ?? 0) + $sz;
                      if (($fl & HTTP2::FLAG_END_STREAM) !== 0) {
-                        $body = 'UPLOADED=' . $received[$sid];
+                        $body = "UPLOADED={$received[$sid]}";
                         @socket_write(
                            $P,
                            Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $sid, HPACK::encode([[':status', '200']]))
                            . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $sid, $body)
+                        );
+                     }
+                     else if ($received[$sid] >= ($granted[$sid] ?? 65_535)) {
+                        usleep(75_000);
+                        $granted[$sid] = ($granted[$sid] ?? 65_535) + 65_536;
+                        @socket_write(
+                           $P,
+                           Frame::pack(HTTP2::FRAME_WINDOW_UPDATE, 0, 0, pack('N', 65_536))
+                           . Frame::pack(HTTP2::FRAME_WINDOW_UPDATE, 0, $sid, pack('N', 65_536))
                         );
                      }
                   }
@@ -2328,7 +2328,7 @@ return new Test(
          $C5->retryDelay = 0.01;
          $C5->retryJitter = 0;
          $C5->idleTimeout = 0.22;
-         $RR2RetryUp = $C5->request('PUT', '/upload-retry', body: str_repeat('U', 8_388_608));
+         $RR2RetryUp = $C5->request('PUT', '/upload-retry', body: str_repeat('U', 393_216));
          $idleAfterRetry = $IdleProp->getValue($C5);
          $C5->abort();
 
@@ -2343,12 +2343,12 @@ return new Test(
 
          yield assert(
             assertion: $RR2RetryUp->code === 200
-               && $RR2RetryUp->Body->raw === 'UPLOADED=8388608'
+               && $RR2RetryUp->Body->raw === 'UPLOADED=393216'
                && $idleAfterRetry === 0
                && $RR2CloseRedir->code === 200
                && $RR2CloseRedir->Body->raw === 'ok'
                && $idleAfterCloseRedir === 0,
-            description: 'R2-F1 (retry() restores $idleTracked on buffered H2 upload) and R2-F3 (follow() keeps $idleTracked balanced across same-origin Connection: close redirects) pass'
+            description: "R2-F1 (retry() restores \$idleTracked on buffered H2 upload) and R2-F3 (follow() keeps \$idleTracked balanced across same-origin Connection: close redirects) pass (up={$RR2RetryUp->code}:{$RR2RetryUp->status} idle={$idleAfterRetry} redir={$RR2CloseRedir->code} idleR={$idleAfterCloseRedir})"
          );
       }
       finally {
