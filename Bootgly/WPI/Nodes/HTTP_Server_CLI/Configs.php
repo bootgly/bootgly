@@ -204,16 +204,23 @@ class Configs extends TCPConfigs
       //   instances would require independent ACME helpers and swap state.
       $ActiveAutoTLS = $AutoTLS;
       foreach ($this->Listeners as $Listener) {
-         if ($Listener instanceof Listener && $Listener->AutoTLS !== null) {
-            if ($ActiveAutoTLS === null) {
-               $ActiveAutoTLS = $Listener->AutoTLS;
-            }
-            else if ($Listener->AutoTLS !== $ActiveAutoTLS) {
-               $Configs = static::class;
-
+         if ($Listener instanceof Listener) {
+            if ($metrics !== null && $Listener->health === $metrics) {
                throw new InvalidArgumentException(
-                  "{$Configs} supports at most one distinct AutoTLS instance across its listeners (reuse the same AutoTLS instance to share one certificate across multiple listeners)."
+                  '`metrics` and `health` cannot be the same path.'
                );
+            }
+            if ($Listener->AutoTLS !== null) {
+               if ($ActiveAutoTLS === null) {
+                  $ActiveAutoTLS = $Listener->AutoTLS;
+               }
+               else if ($Listener->AutoTLS !== $ActiveAutoTLS) {
+                  $Configs = static::class;
+
+                  throw new InvalidArgumentException(
+                     "{$Configs} supports at most one distinct AutoTLS instance across its listeners (reuse the same AutoTLS instance to share one certificate across multiple listeners)."
+                  );
+               }
             }
          }
       }

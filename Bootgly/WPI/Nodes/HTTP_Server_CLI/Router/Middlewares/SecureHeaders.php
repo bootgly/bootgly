@@ -29,6 +29,8 @@ class SecureHeaders implements Middleware, Sealing
    public private(set) int $hstsMaxAge;
    /** Configured `Permissions-Policy` header value. */
    public private(set) string $permissionsPolicy;
+   /** Whether the HSTS header appends the `includeSubDomains` directive. */
+   public private(set) bool $hstsIncludeSubDomains;
 
    // * Data
    // ...
@@ -42,6 +44,7 @@ class SecureHeaders implements Middleware, Sealing
     * @param bool $hsts Whether to enable HSTS.
     * @param int $hstsMaxAge HSTS max-age in seconds (default: 1 year).
     * @param string $permissionsPolicy Permissions-Policy header value (visible ASCII with optional internal SP/HTAB).
+    * @param bool $hstsIncludeSubDomains Whether to include `includeSubDomains` in the HSTS header (default: `true`).
     *
     * @throws InvalidArgumentException When `$permissionsPolicy` is empty, has leading/trailing whitespace, or contains non-ASCII or disallowed control characters.
     */
@@ -49,7 +52,8 @@ class SecureHeaders implements Middleware, Sealing
       string $contentSecurityPolicy = "default-src 'self'",
       bool $hsts = true,
       int $hstsMaxAge = 31536000,
-      string $permissionsPolicy = 'camera=(), microphone=(), geolocation=()'
+      string $permissionsPolicy = 'camera=(), microphone=(), geolocation=()',
+      bool $hstsIncludeSubDomains = true
    )
    {
       // ? Require visible ASCII with optional internal SP/HTAB and no leading/trailing whitespace
@@ -64,6 +68,7 @@ class SecureHeaders implements Middleware, Sealing
       $this->hsts = $hsts;
       $this->hstsMaxAge = $hstsMaxAge;
       $this->permissionsPolicy = $permissionsPolicy;
+      $this->hstsIncludeSubDomains = $hstsIncludeSubDomains;
    }
 
    public function process (object $Request, object $Response, Closure $next): object
@@ -112,7 +117,9 @@ class SecureHeaders implements Middleware, Sealing
       if ($this->hsts) {
          $Response->Header->set( // @phpstan-ignore-line
             'Strict-Transport-Security',
-            "max-age={$this->hstsMaxAge}; includeSubDomains"
+            $this->hstsIncludeSubDomains
+               ? "max-age={$this->hstsMaxAge}; includeSubDomains"
+               : "max-age={$this->hstsMaxAge}"
          );
       }
    }

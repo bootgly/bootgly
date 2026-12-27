@@ -613,6 +613,8 @@ return new Suite(
          '8.2-cold_router-rewind',
          // The site root with a query string reaches the root route
          '1.4-route_root-query_string',
+         // Unmatched 404 + intercept(), multi-request large bodies, UTF-8 filename + boundary params
+         '8.3-unmatched_404_and_multirequest_large',
       ],
       'Router/Middleware/' => [
          // CORS

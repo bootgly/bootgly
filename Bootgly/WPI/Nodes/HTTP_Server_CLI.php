@@ -46,6 +46,7 @@ use const STREAM_SOCK_STREAM;
 use const WNOHANG;
 use function array_diff;
 use function array_diff_key;
+use function array_key_exists;
 use function array_key_first;
 use function array_keys;
 use function array_pop;
@@ -273,6 +274,21 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     * @var array<int,Protocols>
     */
    public static array $modes = [];
+   // # Listeners
+   /**
+    * Per-listener health endpoint path map (`index => null|string`) when
+    * listeners diverge from `$health`; empty when every listener shares `$health`.
+    *
+    * @var array<int,null|string>
+    */
+   public static array $healths = [];
+   /**
+    * Per-listener bound local port map (`index => port`), updated from
+    * configured listeners and resolved in workers when `port === 0`.
+    *
+    * @var array<int,int>
+    */
+   public static array $ports = [];
    // # Protocol upgrades
    /**
     * @var array<class-string, array{wire: Closure(array<int,array<int,resource>>, int, int): void, detach: Closure(): void, limit: int}>
@@ -470,6 +486,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       self::$Decoders = [];
       self::$ListenerProtocols = [];
       self::$modes = [];
+      self::$healths = [];
+      self::$ports = [];
       Decoder_HTTP2::$Streamed = null;
 
       switch ($Mode) {
@@ -598,6 +616,10 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          if ($Config->maxStreamWallTime !== null) {
             Decoder_HTTP2::$maxStreamWallTime = $Config->maxStreamWallTime;
          }
+         if ($Config->maxBodyTime !== null) {
+            Request::$maxBodyTime = $Config->maxBodyTime;
+            Decoder_HTTP2::$maxRequestWallTime = $Config->maxBodyTime;
+         }
 
          return;
       }
@@ -634,14 +656,15 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       $user = $Config->user;
       $group = $Config->group;
       $health = $Config->health;
-      /** @var list<array{host:string,port:int,secure:null|array<string,mixed>,AutoTLS:null|AutoTLS,protocols:Protocols}> $raw */
+      /** @var list<array{host:string,port:int,secure:null|array<string,mixed>,AutoTLS:null|AutoTLS,protocols:Protocols,health:null|string}> $raw */
       $raw = [
          [
             'host' => $Config->host,
             'port' => $Config->port,
             'secure' => $Config->secure,
             'AutoTLS' => $Config->AutoTLS,
-            'protocols' => $Config->protocols
+            'protocols' => $Config->protocols,
+            'health' => $health
          ]
       ];
       foreach ($Config->Listeners as $Listener) {
@@ -651,7 +674,10 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             'port' => $Listener->port,
             'secure' => $Listener->secure,
             'AutoTLS' => $Listener->AutoTLS,
-            'protocols' => $Listener->protocols
+            'protocols' => $Listener->protocols,
+            'health' => $Listener->health === null
+               ? $health
+               : ($Listener->health === false ? null : $Listener->health)
          ];
       }
 
@@ -882,7 +908,19 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
       // @ Health endpoint — opt-in; unconditional assign so statics never
       //   inherit a previous configuration in the same process
+      $healths = [];
+      $healthUniform = true;
+      $ports = [];
+      foreach ($raw as $index => $item) {
+         $ports[$index] = $item['port'];
+         $healths[$index] = $item['health'];
+         if ($item['health'] !== $health) {
+            $healthUniform = false;
+         }
+      }
       self::$health = $health;
+      self::$healths = $healthUniform ? [] : $healths;
+      self::$ports = $ports;
 
       // @ Metrics endpoint — opt-in, the same unconditional assign; its
       //   snapshot directory is set up at boot, once the instance is named
@@ -1849,6 +1887,11 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    {
       parent::forfeit($index);
 
+      unset(self::$ports[$index]);
+      if (self::$healths !== []) {
+         unset(self::$healths[$index]);
+      }
+
       // ?
       if ($this->AutoTLS === null || in_array($index, $this->autoTLSListeners, true) === false) {
          return;
@@ -1868,6 +1911,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       return [
          ...parent::recall(),
          'protocols' => (self::$modes[0] ?? self::$protocols)->name,
+         'health' => self::$healths === [] ? self::$health : (self::$healths[0] ?? null),
          // ! Auto-TLS renews its certificate: only one of the same domains can go on doing it
          'domains' => in_array(0, $this->autoTLSListeners, true) ? $this->AutoTLS?->domains : null
       ];
@@ -1882,6 +1926,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    protected function restore (array $former, #[SensitiveParameter] array $primary): int
    {
       $modes = self::$modes !== [] ? self::$modes : [0 => self::$protocols];
+      $healths = self::$healths;
 
       $index = parent::restore($former, $primary);
 
@@ -1892,6 +1937,23 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          }
       }
       $this->negotiate($modes);
+
+      self::$ports[$index] = (int) $this->listeners[$index]['port'];
+      // ? An older image (v1.5.9 / v1.6.0-beta.1) sends no `health` key in
+      //   `$primary`: keep the new server's default `self::$health` instead of
+      //   silently disabling health on the retained address.
+      $restoredHealth = array_key_exists('health', $primary)
+         ? (is_string($primary['health']) ? $primary['health'] : null)
+         : self::$health;
+      if ($healths !== [] || $restoredHealth !== self::$health) {
+         if ($healths === []) {
+            foreach ($this->listeners as $listenerIndex => $_) {
+               $healths[$listenerIndex] = self::$health;
+            }
+         }
+         $healths[$index] = $restoredHealth;
+         self::$healths = $healths;
+      }
 
       // ?
       $AutoTLS = $this->AutoTLS;
@@ -1926,6 +1988,16 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
       [$modes[0], $modes[$index]] = [$modes[$index], $modes[0]];
       $this->negotiate($modes);
+      if (isSet(self::$ports[0], self::$ports[$index])) {
+         [self::$ports[0], self::$ports[$index]] = [self::$ports[$index], self::$ports[0]];
+      }
+      if (self::$healths !== []) {
+         $primaryHealth = self::$healths[0] ?? null;
+         $otherHealth = self::$healths[$index] ?? null;
+         self::$healths[0] = $otherHealth;
+         self::$healths[$index] = $primaryHealth;
+         self::$health = $otherHealth;
+      }
       $listeners = [];
       foreach ($this->autoTLSListeners as $listener) {
          $listeners[] = match ($listener) {
@@ -2395,6 +2467,20 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     */
    protected function wire (int $index): void
    {
+      // @ Resolve ephemeral bound ports (`port: 0`) so `$Request->serverPort`
+      //   reports the real kernel-assigned listening port on every listener.
+      foreach ($this->Sockets as $listenerIndex => $Socket) {
+         if ((self::$ports[$listenerIndex] ?? 0) === 0 && is_resource($Socket)) {
+            $bound = @stream_socket_get_name($Socket, false);
+            if (is_string($bound)) {
+               $colon = strrpos($bound, ':');
+               if ($colon !== false) {
+                  self::$ports[$listenerIndex] = (int) substr($bound, $colon + 1);
+               }
+            }
+         }
+      }
+
       // @ Metrics endpoint — the request telemetry (once per registry), this
       //   worker's first snapshot, then one every `Census::INTERVAL` seconds
       $Census = self::$Census;
@@ -6226,7 +6312,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                      $input = '';
                      // @ Get Response from Server
                      if ( $Connection->reading($Socket, $responseLength, $timeout) ) {
-                        $input = $Connection->input;
+                        $input = $completeBody($Connection->input, $requestData);
                      }
                      // @ Reconnect and retry if response is empty (half-closed
                      //   connection). A sized read never sets `expired`: on a
@@ -6243,7 +6329,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                         $Connection->output = $requestData;
                         if ($Connection->writing($Socket, $requestLength)) {
                            if ($Connection->reading($Socket, $responseLength, $timeout)) {
-                              $input = $Connection->input;
+                              $input = $completeBody($Connection->input, $requestData);
                            }
                         }
                      }

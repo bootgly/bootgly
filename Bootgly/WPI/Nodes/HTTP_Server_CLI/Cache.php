@@ -168,9 +168,10 @@ class Cache
     * Every component is length-framed rather than delimiter-separated: HTTP
     * request targets and field values can contain delimiter-like bytes, so
     * concatenation would permit distinct requests to collide. Transport scheme
-    * (`$Request->scheme`) and exact authority are part of the primary key
-    * because a multi-listener worker may serve HTTP and HTTPS simultaneously
-    * and application routing/generated links can depend on both. Raw
+    * (`$Request->scheme`), accepting listener index (`$Request->listener`),
+    * and exact authority are part of the primary key because a multi-listener
+    * worker may serve multiple ports/schemes simultaneously and application
+    * routing, access policy, or generated links can depend on all three. Raw
     * TrustedProxy inputs are also framed: that
     * middleware can change application address/scheme after cache lookup, so
     * a forwarded request must never read an entry primed without those fields.
@@ -198,8 +199,9 @@ class Cache
          ? $headers['x-real-ip']
          : null;
 
-      $key = '6'
+      $key = '7'
          . self::frame($Request->scheme)
+         . self::frame((string) $Request->listener)
          . self::frame($Request->method)
          . self::frame($Request->host)
          . self::frame($Request->URI)

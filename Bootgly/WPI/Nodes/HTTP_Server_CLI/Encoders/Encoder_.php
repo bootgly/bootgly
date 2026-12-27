@@ -111,6 +111,9 @@ class Encoder_ extends Encoders
    // # Whether the worker cache was invalidated for the current mediated
    //   configuration. Kept across requests so a stable stack pays one flush.
    private static bool $guarded = false;
+   // # Last direct-return handler observed with an empty cold Router: lets
+   //   mediated non-Router handlers skip the pre-handler Response snapshot.
+   private static null|Closure $DirectHandler = null;
    // # Reference alias to `Connections::$pressured`, bound once per worker so
    //   the per-request hot path reads an inline static bool with zero calls.
    private static bool $pressured = false;
@@ -803,6 +806,7 @@ class Encoder_ extends Encoders
             $Request->address = '';
             $Request->peer = '';
             $Request->port = 0;
+            $Request->listener = 0;
             $Request->scheme = '';
             $Request->method = '';
             $Request->protocol = '';
@@ -872,6 +876,7 @@ class Encoder_ extends Encoders
             $Request->address = '';
             $Request->peer = '';
             $Request->port = 0;
+            $Request->listener = 0;
             $Request->scheme = '';
             $Request->method = '';
             $Request->protocol = '';
@@ -963,10 +968,26 @@ class Encoder_ extends Encoders
             $Router->rewind();
          }
 
+         // ! Snapshot Response state before calling the handler ONLY when
+         //   mediated (global middleware / Received ran) and routing may still
+         //   run — repeated direct-return handlers with an empty Router skip
+         //   the snapshot so mediated non-Router requests pay zero overhead.
+         $before = self::$mediated
+            && ($Router->cached || self::$DirectHandler !== SAPI::$Handler)
+            ? [self::capture($Res), $Res->deferred, $Res->cacheable, $Res->Protocol]
+            : null;
+
          $Result = (SAPI::$Handler)($Request, $Res, $Router);
 
          // ?: Handler returned a Response directly — short-circuit
          if ($Result instanceof Response) {
+            if (
+               self::$DirectHandler !== SAPI::$Handler
+               && $Router->cached === false
+               && $Router->populated === false
+            ) {
+               self::$DirectHandler = SAPI::$Handler;
+            }
             if ($Result->cache !== 0) {
                self::$handled = self::capture($Result);
             }
@@ -974,12 +995,46 @@ class Encoder_ extends Encoders
             return $Result;
          }
 
+         self::$DirectHandler = null;
+
          // @ Resolve through the cache (handler may have yielded a Generator
          //   of routes, or registered routes via direct $Router->route() calls)
          $Routes = $Result instanceof Generator ? $Result : null;
+         $matched = false;
          foreach ($Router->routing($Routes) as $Responses) {
             if ($Responses instanceof Response) {
                $Res = $Responses;
+               $matched = true;
+            }
+         }
+
+         // ?: Routing ran, no route matched, and the handler left $Response
+         //   untouched (not sent, still empty 200): answer 404 through
+         //   root-scope intercept() middlewares.
+         if (
+            $matched === false
+            && $Res->sent === false
+            && $Res->code === 200
+            && $Res->Body->raw === ''
+         ) {
+            $untouched = $before !== null
+               ? $before === [self::capture($Res), $Res->deferred, $Res->cacheable, $Res->Protocol]
+               : (
+                  $Res->deferred === false
+                  && $Res->stream === false
+                  && $Res->chunked === false
+                  && $Res->encoded === false
+                  && ($Res->cacheable || self::$mediated)
+                  && $Res->Protocol === null
+                  && $Res->hints === ''
+                  && $Res->Header->fields === []
+                  && $Res->Header->queued === []
+                  && $Res->Header->prepared === []
+                  && $Res->Header->masked === []
+                  && $Res->Header->type === 'text/html; charset=UTF-8'
+               );
+            if ($untouched) {
+               $Res = $Router->miss($Request, $Res);
             }
          }
 
@@ -1002,7 +1057,9 @@ class Encoder_ extends Encoders
          || $Request->closeConnection
          || self::$pressured
          || $Request->protocol !== 'HTTP/1.1'
-         || $Request->URI === Server::$health
+         || $Request->URI === (Server::$healths === []
+            ? Server::$health
+            : (Server::$healths[$Request->listener] ?? null))
          || (Server::$metrics !== null && Exposition::match($Request->URI))
          || strncmp($Request->URI, Challenge::PREFIX, 28) === 0
       ) {
@@ -1327,8 +1384,11 @@ class Encoder_ extends Encoders
          //   middleware pipeline, so RateLimit/Authentication or any user
          //   middleware can never break a liveness/readiness check
          if (
-            Server::$health !== null
-            && $Request->URI === Server::$health
+            (Server::$health !== null || Server::$healths !== [])
+            && ($health = Server::$healths === []
+               ? Server::$health
+               : (Server::$healths[$Request->listener] ?? null)) !== null
+            && $Request->URI === $health
             && ($Request->method === 'GET' || $Request->method === 'HEAD')
          ) {
             Check::respond($Request, $Response);

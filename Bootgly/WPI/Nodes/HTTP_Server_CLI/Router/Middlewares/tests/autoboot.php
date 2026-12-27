@@ -65,5 +65,7 @@ return new Suite(
       '2.9-rate_limit_project_isolation_and_preflight',
       // # 1.6.0: an IPv4 client of a dual-stack listener has a counter of its own
       '2.10-rate_limit_mapped_ipv4',
+      // # 1.6.0: SecureHeaders HSTS includeSubDomains opt-out
+      '6.2-secure_headers_hsts_subdomains',
    ]
 );

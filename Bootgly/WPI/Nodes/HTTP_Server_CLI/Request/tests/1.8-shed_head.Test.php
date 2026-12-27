@@ -146,7 +146,7 @@ return new Test(
       //   next decode resets (`reset()` / `assume()`) — Session, body fields
       //   (`scrub()` empties them), files, attributes
       $keeps = [
-         'Header', 'Body', 'base', 'address', 'peer', 'port', 'scheme', 'method',
+         'Header', 'Body', 'base', 'address', 'peer', 'port', 'listener', 'scheme', 'method',
          'protocol', 'sessioned', 'Session', 'Bodies', 'Cancellation', 'Exchange',
          '_fields', '_files', 'hasFiles', '_on', '_at', 'time', 'attributes',
          'closeConnection', 'stream', 'pinned',

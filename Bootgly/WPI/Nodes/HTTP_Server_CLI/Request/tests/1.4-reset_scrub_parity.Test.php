@@ -39,7 +39,7 @@ return new Test(
       // ! Members `decode()` rewrites on every Complete — reset() may skip.
       $decodeCovered = [
          'method', 'URI', 'protocol',
-         'address', 'peer', 'port', 'scheme',
+         'address', 'peer', 'port', 'listener', 'scheme',
          'closeConnection',
       ];
 

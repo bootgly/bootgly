@@ -333,5 +333,7 @@ return new Suite(
       '1.163-http2_server_streaming',
       // # 1.6.0 (TLS-3, TLS-13, TLS-15, TLS-16, TLS-20): Auto-TLS full-disk & unwritable-store resilience
       '1.164-autotls_full_disk_resilience',
+      // # 1.6.0 (rc.1): UTF-8 upload filenames, configurable maxBodyTime, multipart boundary, unmatched 404 + intercept(), scoped health, Request::$listener/$serverPort
+      '1.165-rc1_http_server_defects',
    ]
 );

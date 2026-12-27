@@ -25,7 +25,7 @@ return new Test(
       */
 
       $expected = <<<HTML_RAW
-      HTTP/1.1 200 OK\r
+      HTTP/1.1 404 Not Found\r
       Server: Bootgly\r
       Content-Type: text/html; charset=UTF-8\r
       Content-Length: 0\r

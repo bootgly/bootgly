@@ -88,6 +88,8 @@ class Router
    // # Middleware
    /** @var array<Middleware> */
    private array $Middlewares = [];
+   /** @var array<Middleware> Root-scope middlewares accumulated for the unmatched-route `404` dispatcher. */
+   private array $RootMiddlewares = [];
    // # Cache
    /** @var array<string,array<string,Closure|string>> */
    private array $staticCache = [];
@@ -110,6 +112,8 @@ class Router
    /** Fast flag — set true iff any dynamic route was registered. */
    private bool $hasDynamic = false;
    private null|Closure $CatchAllCache = null;
+   /** What answers a request no route matched: `404` behind the middlewares intercepted on the root scope. */
+   private null|Closure $Miss = null;
    /** @var array<array{prefix:string,handler:callable,methods:array<string>,Middlewares:array<Middleware>,stream:bool}> */
    private array $pendingGroups = [];
    private null|string $groupPrefix = null;
@@ -349,10 +353,15 @@ class Router
       if ($this->fresh && $this->Baseline !== null) {
          $this->fresh = false;
          $this->Middlewares = $this->Baseline->Middlewares;
+         $this->RootMiddlewares = $this->Baseline->RootMiddlewares;
       }
 
+      $root = $this->groupPrefix === null;
       foreach ($Middlewares as $Middleware) {
          $this->Middlewares[] = $Middleware;
+         if ($root) {
+            $this->RootMiddlewares[] = $Middleware;
+         }
       }
    }
    /**
@@ -1302,6 +1311,9 @@ class Router
       }
 
       try {
+         if ($this->fresh && $this->Baseline !== null) {
+            $this->RootMiddlewares = $this->Baseline->RootMiddlewares;
+         }
          $this->Middlewares = [];
          // ! A warm-up registers on its own: no trail to take from
          $this->fresh = false;
@@ -1309,6 +1321,11 @@ class Router
          if ($Routes !== null) {
             foreach ($Routes as $_) {
                // @ Intentional drain: route() registers via cache(), yields false
+            }
+            // ? A nested routing() call inside the Generator may have already
+            //   warmed and compiled this Router (including `$this->Miss`).
+            if ($this->cached) { // @phpstan-ignore if.alwaysFalse (nested routing() inside $Routes can warm this Router)
+               return;
             }
          }
          // ? Speculative startup warm-up (`HTTP_Server_CLI::wire()`): if the
@@ -1324,6 +1341,7 @@ class Router
          }
          // ! An attempt that registered nothing keeps what the last one
          //   left: its groups are flattened as they stand
+         $this->Middlewares = [];
          $this->stale = false;
          $this->flatten();
          // ? Speculative warm-up whose new groups yielded zero concrete routes:
@@ -1335,6 +1353,13 @@ class Router
             $this->revert($Found);
             return;
          }
+         if ($this->Routes !== []) {
+            $this->Miss = $this->dispatch(
+               static fn (Request $Request, Response $Response): Response => $Response(code: 404, body: ''),
+               $this->RootMiddlewares
+            );
+         }
+         $this->RootMiddlewares = [];
       }
       catch (Throwable $Throwable) {
          // ! What the failed attempt stored would otherwise pile up with
@@ -1904,6 +1929,7 @@ class Router
       $this->dynamicCache = $Baseline->dynamicCache;
       $this->hasDynamic = $Baseline->hasDynamic;
       $this->CatchAllCache = $Baseline->CatchAllCache;
+      $this->Miss = $Baseline->Miss;
       $this->pendingGroups = $Baseline->pendingGroups;
       $this->streamedRoot = $Baseline->streamedRoot;
       $this->streamedStatic = $Baseline->streamedStatic;
@@ -1926,6 +1952,7 @@ class Router
       $this->active = $Found->active;
       $this->cached = $Found->cached;
       $this->Middlewares = $Found->Middlewares;
+      $this->RootMiddlewares = $Found->RootMiddlewares;
       $this->stale = $Found->stale;
       $this->fresh = $Found->fresh;
       $this->Trail = $Found->Trail;
@@ -1935,6 +1962,19 @@ class Router
       $this->groupPrefix = $Found->groupPrefix;
       $this->groupMethods = $Found->groupMethods;
       $this->groupStream = $Found->groupStream;
+   }
+   /**
+    * Answer a request that no route of a warm Router matched: `404` through
+    * the middlewares intercepted on the root scope. Returns `$Response`
+    * unchanged when no routes are registered or the Router is paused.
+    */
+   public function miss (Request $Request, Response $Response): Response
+   {
+      if ($this->Miss === null || $this->active === false) {
+         return $Response;
+      }
+
+      return $this->complete(($this->Miss)($Request, $Response), $Response);
    }
    /**
     * Drain the route Generator once to populate the cache (first request only),

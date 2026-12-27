@@ -2577,11 +2577,14 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
             }
 
             $now = (int) hrtime(true);
-            $seconds = max(1, static::$maxRequestWallTime);
+            $seconds = max(1, Request::$maxBodyTime ?? static::$maxRequestWallTime);
             // ? The parser refuses a form past its own deadline, but only when
             //   octets reach it: the stream ends with it, whatever the peer sends
             if ($boundary !== '') {
-               $seconds = min($seconds, Decoder_Downloading::BODY_DEADLINE);
+               $seconds = min(
+                  $seconds,
+                  max(1, Request::$maxBodyTime ?? Decoder_Downloading::BODY_DEADLINE)
+               );
             }
             $remaining = PHP_INT_MAX - $now;
             $timeout = $seconds > intdiv($remaining, self::NANOSECOND)
@@ -6246,6 +6249,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
             $Request->address = $IP;
             $Request->peer = $IP;
             $Request->port = $Connection->port;
+            $Request->listener = $Connection->listener;
             $Request->scheme = $Connection->encrypted ? 'https' : 'http';
             $Request->method = $method;
             $Request->URI = $URI;

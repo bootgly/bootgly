@@ -11,6 +11,7 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs;
 
 
+use function is_string;
 use InvalidArgumentException;
 use SensitiveParameter;
 
@@ -37,6 +38,12 @@ class Listener extends TCPListener
    public private(set) null|AutoTLS $AutoTLS;
    /** Served HTTP protocol mode (`Auto`, `HTTP1`, or `HTTP2`). */
    public private(set) Protocols $protocols;
+   /**
+    * Built-in health endpoint on this listener: `null` inherits the server's
+    * `Configs::$health`, `false` disables it on this listener, and a path
+    * string (e.g. `'/health'`) exposes it at that exact path on this listener.
+    */
+   public private(set) null|false|string $health;
 
 
    /**
@@ -46,9 +53,11 @@ class Listener extends TCPListener
     * @param null|array<string,mixed> $secure Secure SSL/TLS Stream Context options.
     * @param null|AutoTLS $AutoTLS Auto-TLS runtime; mutually exclusive with `secure`.
     * @param Protocols $protocols Served HTTP protocol mode (`Auto`, `HTTP1`, or `HTTP2`).
+    * @param null|false|string $health Health endpoint override (`null` inherits server `health`, `false` disables on this listener, string sets path).
     *
     * @throws InvalidArgumentException When both `secure` and `AutoTLS` are given,
     *         when `protocols` is `Protocols::HTTP2` with a non-`h2` `alpn_protocols`,
+    *         when `health` is an empty or non-absolute string path,
     *         or when `host`/`port` is invalid.
     */
    public function __construct (
@@ -57,7 +66,8 @@ class Listener extends TCPListener
       null|int $port = null,
       #[SensitiveParameter] null|array $secure = null,
       null|AutoTLS $AutoTLS = null,
-      Protocols $protocols = Protocols::Auto
+      Protocols $protocols = Protocols::Auto,
+      null|false|string $health = null
    )
    {
       // ? One TLS source — a manual context and Auto-TLS cannot both own it
@@ -85,6 +95,13 @@ class Listener extends TCPListener
          );
       }
 
+      // ? A listener-specific health path must be an absolute path
+      if (is_string($health) && ($health === '' || $health[0] !== '/')) {
+         throw new InvalidArgumentException(
+            "`health` must be an absolute path starting with '/', false to disable, or null to inherit."
+         );
+      }
+
       parent::__construct(
          host: $host,
          port: $port,
@@ -94,5 +111,6 @@ class Listener extends TCPListener
       // * Config
       $this->AutoTLS = $AutoTLS;
       $this->protocols = $protocols;
+      $this->health = $health;
    }
 }

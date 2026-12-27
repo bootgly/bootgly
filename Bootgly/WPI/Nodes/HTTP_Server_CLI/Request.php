@@ -151,6 +151,13 @@ class Request
    public static int $maxBodySize = 10 * 1024 * 1024; // @ 10 megabytes
    /** @var int Maximum decoded body size in bytes for opt-in streamed HTTP/2 requests (default: 100MB) */
    public static int $maxStreamBodySize = 100 * 1024 * 1024; // @ 100 megabytes
+   /**
+    * Maximum wall-clock seconds allowed to receive a complete request body
+    * across HTTP/1.1 (Content-Length, multipart/form-data, chunked) and HTTP/2
+    * buffered/multipart paths (`null` keeps each decoder's built-in default:
+    * 60 s Content-Length/multipart, 30 s chunked, 300 s HTTP/2).
+    */
+   public static null|int $maxBodyTime = null;
    /** @var int Maximum multipart text field size in bytes (default: 1MB) */
    public static int $maxMultipartFieldSize = 1 * 1024 * 1024; // @ 1 megabyte
    /** @var int Maximum multipart part header block size in bytes (default: 8KB) */
@@ -219,6 +226,18 @@ class Request
     * The port of the HTTP Client.
     */
    public int $port = 0;
+   /**
+    * The server listener index that accepted this connection (`0` = primary, `1+` = extra `Listeners`).
+    */
+   public protected(set) int $listener = 0;
+   /**
+    * The local port of the server listener that accepted this connection (`0` when unbound).
+    */
+   public int $serverPort {
+      get => ($this->port === 0 && $this->scheme === '')
+         ? 0
+         : (Server::$ports[$this->listener] ?? 0);
+   }
    /**
     * The scheme of the Request.
     */
@@ -1682,6 +1701,7 @@ class Request
       $this->address = '';
       $this->peer = '';
       $this->port = 0;
+      $this->listener = 0;
       $this->scheme = '';
       $this->method = '';
       $this->protocol = '';
@@ -2315,6 +2335,7 @@ class Request
       $this->address = $Connection->ip;
       $this->peer = $Connection->ip;
       $this->port = $Connection->port;
+      $this->listener = $Connection->listener;
       $this->scheme = $Connection->encrypted ? 'https' : 'http';
    }
 
@@ -2414,6 +2435,8 @@ class Request
       $this->peer = $IP;
       // port
       $this->port = $Connection->port;
+      // listener
+      $this->listener = $Connection->listener;
       // scheme (transport truth, like HTTP/1.1)
       $this->scheme = $Connection->encrypted ? 'https' : 'http';
       // @@
@@ -2781,6 +2804,8 @@ class Request
       $this->peer = $Connection->ip;
       // port
       $this->port = $Connection->port;
+      // listener
+      $this->listener = $Connection->listener;
       // scheme
       $this->scheme = $Connection->encrypted ? 'https' : 'http';
       // @@

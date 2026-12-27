@@ -53,12 +53,19 @@ class Configs implements Configuring
    public private(set) null|int $maxStreamIdleTime;
    /** Maximum total wall-clock seconds an opt-in streamed HTTP/2 request body may stay open. */
    public private(set) null|int $maxStreamWallTime;
+   /**
+    * Maximum total wall-clock seconds to receive a complete request body across
+    * HTTP/1.1 (Content-Length, multipart/form-data, chunked) and HTTP/2
+    * buffered/multipart paths (`null` keeps each decoder's built-in default:
+    * 60 s Content-Length/multipart, 30 s chunked, 300 s HTTP/2).
+    */
+   public private(set) null|int $maxBodyTime;
 
 
    /**
     * @param Argument $Named Guard slot — never pass it; it only rejects positional calls.
     *
-    * @throws InvalidArgumentException When any streamed-request limit is out of range.
+    * @throws InvalidArgumentException When any body or streamed-request limit is out of range.
     */
    public function __construct (
       Argument $Named = Argument::Undefined,
@@ -72,7 +79,8 @@ class Configs implements Configuring
       null|int $downloadsMaxBytesOnDisk = null,
       null|int $maxStreamBodySize = null,
       null|int $maxStreamIdleTime = null,
-      null|int $maxStreamWallTime = null
+      null|int $maxStreamWallTime = null,
+      null|int $maxBodyTime = null
    )
    {
       if ($maxStreamBodySize !== null && $maxStreamBodySize < 0) {
@@ -90,6 +98,11 @@ class Configs implements Configuring
             '`maxStreamWallTime` must be at least 1 second.'
          );
       }
+      if ($maxBodyTime !== null && $maxBodyTime < 1) {
+         throw new InvalidArgumentException(
+            '`maxBodyTime` must be at least 1 second.'
+         );
+      }
 
       // * Config
       $this->maxFileSize = $maxFileSize;
@@ -105,5 +118,6 @@ class Configs implements Configuring
       $this->maxStreamBodySize = $maxStreamBodySize;
       $this->maxStreamIdleTime = $maxStreamIdleTime;
       $this->maxStreamWallTime = $maxStreamWallTime;
+      $this->maxBodyTime = $maxBodyTime;
    }
 }

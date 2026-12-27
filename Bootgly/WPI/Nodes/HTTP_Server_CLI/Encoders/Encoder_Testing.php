@@ -533,6 +533,7 @@ class Encoder_Testing extends Encoders
             $Request->address = '';
             $Request->peer = '';
             $Request->port = 0;
+            $Request->listener = 0;
             $Request->scheme = '';
             $Request->method = '';
             $Request->protocol = '';
@@ -602,6 +603,7 @@ class Encoder_Testing extends Encoders
             $Request->address = '';
             $Request->peer = '';
             $Request->port = 0;
+            $Request->listener = 0;
             $Request->scheme = '';
             $Request->method = '';
             $Request->protocol = '';
@@ -648,7 +650,9 @@ class Encoder_Testing extends Encoders
          Cache::$entries === []
          || $Request->closeConnection
          || $Request->protocol !== 'HTTP/1.1'
-         || $Request->URI === Server::$health
+         || $Request->URI === (Server::$healths === []
+            ? Server::$health
+            : (Server::$healths[$Request->listener] ?? null))
          || (Server::$metrics !== null && Exposition::match($Request->URI))
          || strncmp($Request->URI, Challenge::PREFIX, 28) === 0
       ) {
@@ -937,8 +941,11 @@ class Encoder_Testing extends Encoders
          // ?: Built-in health endpoint (K8s probes) — dispatched before the
          //   middleware pipeline (mirrors Encoder_)
          if (
-            Server::$health !== null
-            && $Request->URI === Server::$health
+            (Server::$health !== null || Server::$healths !== [])
+            && ($health = Server::$healths === []
+               ? Server::$health
+               : (Server::$healths[$Request->listener] ?? null)) !== null
+            && $Request->URI === $health
             && ($Request->method === 'GET' || $Request->method === 'HEAD')
          ) {
             Check::respond($Request, $Response);
@@ -1003,6 +1010,10 @@ class Encoder_Testing extends Encoders
                      return $Res;
                   }
 
+                  $before = $mediated
+                     ? [Encoder_::capture($Res), $Res->deferred, $Res->cacheable, $Res->Protocol]
+                     : null;
+
                   $Result = (SAPI::$Handler)($Request, $Res, $Router);
 
                   // ?: Handler returned a Response directly — short-circuit
@@ -1017,9 +1028,41 @@ class Encoder_Testing extends Encoders
                   // @ Resolve through the cache (handler may have yielded a Generator
                   //   of routes, or registered routes via direct $Router->route() calls)
                   $Routes = $Result instanceof Generator ? $Result : null;
+                  $matched = false;
                   foreach ($Router->routing($Routes) as $Responses) {
                      if ($Responses instanceof Response) {
                         $Res = $Responses;
+                        $matched = true;
+                     }
+                  }
+
+                  // ?: Mirror production: answer 404 through root-scope intercept()
+                  //   middlewares when routing ran, no route matched, and the handler
+                  //   left $Response untouched (not sent, still empty 200).
+                  if (
+                     $matched === false
+                     && $Res->sent === false
+                     && $Res->code === 200
+                     && $Res->Body->raw === ''
+                  ) {
+                     $untouched = $before !== null
+                        ? $before === [Encoder_::capture($Res), $Res->deferred, $Res->cacheable, $Res->Protocol]
+                        : (
+                           $Res->deferred === false
+                           && $Res->stream === false
+                           && $Res->chunked === false
+                           && $Res->encoded === false
+                           && $Res->cacheable
+                           && $Res->Protocol === null
+                           && $Res->hints === ''
+                           && $Res->Header->fields === []
+                           && $Res->Header->queued === []
+                           && $Res->Header->prepared === []
+                           && $Res->Header->masked === []
+                           && $Res->Header->type === 'text/html; charset=UTF-8'
+                        );
+                     if ($untouched) {
+                        $Res = $Router->miss($Request, $Res);
                      }
                   }
 
