@@ -54,6 +54,7 @@ use Bootgly\API\RPC\MCP_Client\Transport;
 use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Modules\HTTP\Client\RetryAfter;
 use Bootgly\WPI\Modules\HTTP\Client\SSE;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Events as RequestEvents;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response as Answer;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\HTTP;
@@ -825,9 +826,16 @@ final class MCP_Client_CLI extends Transport
 
       // @
       try {
-         $Answer = $this->Resource !== null
-            ? $this->Resource->request($method, $this->target, $headers, $body, $Sink)
-            : $Client->request($method, $this->target, $headers, $body, $Sink);
+         if ($Sink !== null) {
+            $Answer = $this->Resource !== null
+               ? $this->Resource->on(RequestEvents::Receive, $Sink)->request($method, $this->target, $headers, $body)
+               : $Client->on(RequestEvents::Receive, $Sink)->request($method, $this->target, $headers, $body);
+         }
+         else {
+            $Answer = $this->Resource !== null
+               ? $this->Resource->request($method, $this->target, $headers, $body)
+               : $Client->request($method, $this->target, $headers, $body);
+         }
       }
       finally {
          $Client->monotonicDeadline = $previousDeadline;

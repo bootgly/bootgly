@@ -92,6 +92,7 @@ use Bootgly\WPI\Nodes\HTTP_Client_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Configs;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Events;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Events as RequestEvents;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response;
 use Io\Poll\Context;
 
@@ -314,18 +315,16 @@ return new Test(
             $Client->timeout = 2.0;
             if ($mode === 'source_write_bare_fin') {
                $chunksSent = 0;
-               $R = $Client->request(
-                  'POST',
-                  '/upload',
-                  Sink: static function (): void {},
-                  Source: static function () use (&$chunksSent): null|string {
+               $R = $Client
+                  ->on(RequestEvents::Receive, static function (): void {})
+                  ->on(RequestEvents::Send, static function () use (&$chunksSent): null|string {
                      if ($chunksSent >= 32) {
                         return null;
                      }
                      $chunksSent++;
                      return str_repeat('W', 16_384);
-                  }
-               );
+                  })
+                  ->request('POST', '/upload');
             }
             else {
                $R = $Client->request('GET', '/');
@@ -760,22 +759,22 @@ return new Test(
          $Sync->configure(new Configs(host: '127.0.0.1', port: $port, enableHTTP2: false));
          $Sync->timeout = 2;
          $srcDone = false;
-         $RSrc100 = $Sync->request('POST', '/src100', ['Expect' => '100-continue'], Source: static function () use (&$srcDone): null|string {
+         $RSrc100 = $Sync->on(RequestEvents::Send, static function () use (&$srcDone): null|string {
             if ($srcDone) {
                return null;
             }
             $srcDone = true;
             return 'SRC-100';
-         });
+         })->request('POST', '/src100', ['Expect' => '100-continue']);
          $RSendX = $Sync->request('POST', '/sendx', ['X-Expect' => '100-continue'], 'SEND-X');
          $srcXDone = false;
-         $RSrcSendX = $Sync->request('POST', '/srcsendx', ['X-Expect' => '100-continue'], Source: static function () use (&$srcXDone): null|string {
+         $RSrcSendX = $Sync->on(RequestEvents::Send, static function () use (&$srcXDone): null|string {
             if ($srcXDone) {
                return null;
             }
             $srcXDone = true;
             return 'SRC-SEND-X';
-         });
+         })->request('POST', '/srcsendx', ['X-Expect' => '100-continue']);
          $Sync->abort();
 
          yield assert(

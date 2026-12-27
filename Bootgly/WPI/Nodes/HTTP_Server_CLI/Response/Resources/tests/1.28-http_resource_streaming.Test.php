@@ -42,6 +42,8 @@ use function strpos;
 use function substr;
 use function usleep;
 use Fiber;
+use Generator;
+use InvalidArgumentException;
 use LogicException;
 
 use Bootgly\ACI\Events\Delay;
@@ -52,6 +54,7 @@ use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Client_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Events as RequestEvents;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response as ClientResponse;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\HTTP;
 use Io\Poll\Context;
@@ -166,6 +169,13 @@ return new Test(
          $cancelStatus = '';
          $idleTimedOut = false;
          $outsideCancelThrew = false;
+         $outsideOnThrew = false;
+         $outsideForgetThrew = false;
+         $forgetRemovedKey = false;
+         $reentrantOnBlocked = false;
+         $badCtorIdleThrew = false;
+         $genBodyOk = false;
+         $ctorIdleOk = false;
          $fastOk = false;
 
          $HTTP = null;
@@ -173,49 +183,93 @@ return new Test(
          $Fiber = new Fiber(static function () use (
             $port, $Event, &$HTTP, &$Fiber, &$sinkSameFiber, &$sourceSameFiber, &$streamBody,
             &$sourceEchoed, &$trailers, &$activeCancelTrue, &$settledCancelFalse, &$cancelStatus,
-            &$idleTimedOut, &$fastOk
+            &$idleTimedOut, &$fastOk, &$genBodyOk, &$ctorIdleOk, &$forgetRemovedKey,
+            &$reentrantOnBlocked, &$badCtorIdleThrew
          ): void {
             Fiber::suspend();
             try {
                $HTTP = new HTTP(host: '127.0.0.1', port: $port, pool: ['max' => 4], enableHTTP2: false);
                $HTTP->schedule(static fn (Readiness $R): mixed => Fiber::suspend($R));
 
-               // 1. $Sink + $Source + trailers + server verification of $Source body
+               // 1. Request\Events::Receive + Send + trailers + server verification of streamed body
                $parts = ['hello ', 'world'];
-               $R = $HTTP->request(
-                  'POST',
-                  '/stream',
-                  Sink: static function (string $chunk, ClientResponse $Resp) use (&$Fiber, &$sinkSameFiber, &$streamBody): void {
+               $HTTP->Client->idleTimeout = 2.0;
+               $R = $HTTP
+                  ->on(RequestEvents::Receive, static function (string $chunk, ClientResponse $Resp) use (&$Fiber, &$sinkSameFiber, &$streamBody): void {
                      if (Fiber::getCurrent() !== $Fiber) {
                         $sinkSameFiber = false;
                      }
                      $streamBody .= $chunk;
-                  },
-                  Source: static function () use (&$Fiber, &$sourceSameFiber, &$parts): null|string {
+                  }, key: 'duplex')
+                  ->on(RequestEvents::Send, static function () use (&$Fiber, &$sourceSameFiber, &$parts): null|string {
                      if (Fiber::getCurrent() !== $Fiber) {
                         $sourceSameFiber = false;
                      }
                      return array_shift($parts);
-                  },
-                  idleTimeout: 2.0
-               );
+                  }, key: 'duplex')
+                  ->request('POST', '/stream', key: 'duplex');
+               $HTTP->forget(key: 'duplex');
+               // M16c: verify HTTP::forget(key: 'duplex') actually removed the key
+               try {
+                  $HTTP->request('GET', '/fast', key: 'duplex');
+               }
+               catch (InvalidArgumentException) {
+                  $forgetRemovedKey = true;
+               }
+               $HTTP->Client->idleTimeout = 0;
                $sourceEchoed = $R->Header->get('X-Body') === 'matched';
                $trailers = $R->trailers;
 
-               // 2. Active HTTP::cancel() directly on the owning deferred Fiber (inside $Sink)
-               $RCancel = $HTTP->request(
-                  'GET',
-                  '/cancel-me',
-                  Sink: static function (string $chunk, ClientResponse $Resp) use ($HTTP, &$activeCancelTrue): void {
-                     $activeCancelTrue = $HTTP->cancel($Resp);
+               // 1b. SEC-2: re-entrant HTTP::on()/forget() inside Receive throws LogicException without leaking
+               $reentOn = false;
+               $reentForget = false;
+               $HTTP->on(RequestEvents::Receive, static function () use ($HTTP, &$reentOn, &$reentForget): void {
+                  try {
+                     $HTTP->on(RequestEvents::Receive, static function (): void {});
                   }
-               );
+                  catch (LogicException) {
+                     $reentOn = true;
+                  }
+                  try {
+                     $HTTP->forget();
+                  }
+                  catch (LogicException) {
+                     $reentForget = true;
+                  }
+               })->request('GET', '/fast');
+               $RAfterReent = $HTTP->request('GET', '/fast');
+               $reentrantOnBlocked = $reentOn && $reentForget && $RAfterReent->Body->raw === 'ok';
+
+               // Invalid constructor idleTimeout throws InvalidArgumentException
+               try {
+                  new HTTP(host: '127.0.0.1', port: $port, idleTimeout: -1);
+               }
+               catch (InvalidArgumentException) {
+                  $badCtorIdleThrew = true;
+               }
+
+               // 2. Active HTTP::cancel() directly on the owning deferred Fiber (inside Receive)
+               $RCancel = $HTTP
+                  ->on(RequestEvents::Receive, static function (string $chunk, ClientResponse $Resp) use ($HTTP, &$activeCancelTrue): void {
+                     $activeCancelTrue = $HTTP->cancel($Resp);
+                  })
+                  ->request('GET', '/cancel-me');
                $cancelStatus = $RCancel->status;
                $settledCancelFalse = $HTTP->cancel($RCancel) === false;
 
-               // 3. $idleTimeout forwarded by HTTP::request()
-               $RIdle = $HTTP->request('GET', '/idle-stall', Sink: static function (): void {}, idleTimeout: 0.15);
+               // 3. $idleTimeout enforced via constructor argument AND embedded client property
+               $HTTPIdle = new HTTP(host: '127.0.0.1', port: $port, pool: ['max' => 2], enableHTTP2: false, idleTimeout: 0.15);
+               $HTTPIdle->schedule(static fn (Readiness $R): mixed => Fiber::suspend($R));
+               $RIdle = $HTTPIdle->on(RequestEvents::Receive, static function (): void {})->request('GET', '/idle-stall');
+               $ctorIdleOk = $HTTPIdle->Client->idleTimeout === 0.15;
                $idleTimedOut = $RIdle->code === 0 && $RIdle->status === 'Timeout';
+
+               // 3b. Generator $body upload via HTTP::request()
+               $RGen = $HTTP->request('POST', '/stream', body: (static function (): Generator {
+                  yield 'hello ';
+                  yield 'world';
+               })());
+               $genBodyOk = $RGen->code === 200 && $RGen->Header->get('X-Body') === 'matched';
 
                // 4. Subsequent normal call still works cleanly
                $RFast = $HTTP->request('GET', '/fast');
@@ -232,13 +286,25 @@ return new Test(
             $Event->schedule($Fiber);
             $Event->loop();
 
-            // 5. Ownership check: HTTP::cancel() outside deferred Fiber throws LogicException
+            // 5. Ownership check: HTTP::cancel()/on()/forget() outside deferred Fiber throw LogicException
             if ($HTTP !== null) {
                try {
                   $HTTP->cancel(new ClientResponse);
                }
                catch (LogicException) {
                   $outsideCancelThrew = true;
+               }
+               try {
+                  $HTTP->on(RequestEvents::Receive, static function (): void {});
+               }
+               catch (LogicException) {
+                  $outsideOnThrew = true;
+               }
+               try {
+                  $HTTP->forget();
+               }
+               catch (LogicException) {
+                  $outsideForgetThrew = true;
                }
             }
          }
@@ -267,11 +333,11 @@ return new Test(
 
          $Fiber2 = new Fiber(static function () use ($HTTP2, &$connsBeforeCancel): void {
             Fiber::suspend();
-            $HTTP2->request('GET', '/suspend-sink', Sink: static function () use ($HTTP2, &$connsBeforeCancel): void {
+            $HTTP2->on(RequestEvents::Receive, static function () use ($HTTP2, &$connsBeforeCancel): void {
                $connsBeforeCancel = count($HTTP2->Client->Connections->Connections);
-               // Suspend on Delay so the Fiber genuinely stays parked inside $Sink ($streaming === 1)
+               // Suspend on Delay so the Fiber genuinely stays parked inside Receive ($streaming === 1)
                Fiber::suspend(new Delay(5.0));
-            });
+            })->request('GET', '/suspend-sink');
          });
 
          $Token2 = Cancellation::open($Fiber2);
@@ -330,7 +396,7 @@ return new Test(
                   $batchingIntactAfterGC = $pendingBeforeDrain && $R3b->code === 200 && $R3b->Body->raw === 'ok';
 
                   $streamOk = false;
-                  $R3s = $HTTP2->request('GET', '/fast', Sink: static function (string $c) use (
+                  $R3s = $HTTP2->on(RequestEvents::Receive, static function (string $c) use (
                      $HTTP2, &$reentrancyIntactAfterGC, &$streamOk
                   ): void {
                      if ($c === 'ok') {
@@ -351,7 +417,7 @@ return new Test(
                         $batchBlocked = str_contains($E->getMessage(), 're-enter');
                      }
                      $reentrancyIntactAfterGC = $reqBlocked && $batchBlocked;
-                  });
+                  })->request('GET', '/fast');
                   $R3 = $HTTP2->request('GET', '/fast');
                   $reusedAfterCancelOk = $streamOk && $R3s->code === 200 && $R3->code === 200 && $R3->Body->raw === 'ok';
                }
@@ -382,11 +448,11 @@ return new Test(
             $srcEntered = false;
             $Fiber4 = new Fiber(static function () use ($HTTP2, &$srcEntered): void {
                Fiber::suspend();
-               $HTTP2->request('POST', '/echo', Source: static function () use (&$srcEntered): null {
+               $HTTP2->on(RequestEvents::Send, static function () use (&$srcEntered): null {
                   $srcEntered = true;
                   Fiber::suspend(new Delay(5.0));
                   return null;
-               });
+               })->request('POST', '/echo');
             });
             $Token4 = Cancellation::open($Fiber4);
             $Fiber4->start();
@@ -426,14 +492,14 @@ return new Test(
                   $Event4 = null;
                   $Host4 = null;
                   gc_collect_cycles();
-                  $HTTP2->request('GET', '/fast', Sink: static function () use ($HTTP2, &$srcReentrancyIntact): void {
+                  $HTTP2->on(RequestEvents::Receive, static function () use ($HTTP2, &$srcReentrancyIntact): void {
                      try {
                         $HTTP2->batch();
                      }
                      catch (LogicException $E) {
                         $srcReentrancyIntact = str_contains($E->getMessage(), 're-enter');
                      }
-                  });
+                  })->request('GET', '/fast');
                }
                finally {
                   $Token5?->finish();
@@ -468,6 +534,13 @@ return new Test(
                && $cancelStatus === 'Cancelled'
                && $settledCancelFalse
                && $outsideCancelThrew
+               && $outsideOnThrew
+               && $outsideForgetThrew
+               && $forgetRemovedKey
+               && $reentrantOnBlocked
+               && $badCtorIdleThrew
+               && $ctorIdleOk
+               && $genBodyOk
                && $idleTimedOut
                && $fastOk
                && $wasSuspendedBeforeCancel

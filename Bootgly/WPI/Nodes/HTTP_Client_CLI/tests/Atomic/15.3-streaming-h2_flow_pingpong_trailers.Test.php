@@ -22,6 +22,7 @@ use const STREAM_PF_UNIX;
 use const STREAM_SOCK_STREAM;
 use function assert;
 use function class_exists;
+use function count;
 use function fclose;
 use function fread;
 use function fwrite;
@@ -50,6 +51,7 @@ use function unpack;
 use function usleep;
 use Closure;
 use Fiber;
+use Generator;
 
 use Bootgly\ACI\Events\Delay;
 use Bootgly\ACI\Events\Readiness;
@@ -63,6 +65,7 @@ use Bootgly\WPI\Modules\HTTP2\HPACK;
 use Bootgly\WPI\Modules\HTTP2\Settings;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Configs;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Events as RequestEvents;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response;
 use Io\Poll\Context;
 
@@ -249,7 +252,7 @@ return new Test(
                Fiber::suspend();
                try {
                   $Client->batch();
-                  $RP = $Client->request('GET', '/parked', Sink: static function (string $chunk, Response $R) use (
+                  $RP = $Client->on(RequestEvents::Receive, static function (string $chunk, Response $R) use (
                      $Client, &$RS, &$siblingDoneWhileParked
                   ): void {
                      // Park this Fiber until sibling buffered call finishes on the SAME connection!
@@ -259,7 +262,7 @@ return new Test(
                      }
                      $siblingDoneWhileParked = ($RS->code === 200 && strlen($RS->Body->raw) === 65_536);
                      $Client->cancel($R);
-                  });
+                  })->request('GET', '/parked');
                   $RS = $Client->request('GET', '/sibling');
                   $Client->drain();
 
@@ -408,16 +411,13 @@ return new Test(
             $nextPing = 'ping-1';
             $step = 1;
             $pongs = [];
-            $RBidi = $Bidi->request(
-               'POST',
-               '/bidi',
-               ['TE' => 'trailers'],
-               Sink: static function (string $chunk) use (&$pongs, &$nextPing, &$step): void {
+            $RBidi = $Bidi
+               ->on(RequestEvents::Receive, static function (string $chunk) use (&$pongs, &$nextPing, &$step): void {
                   $pongs[] = $chunk;
                   $step++;
                   $nextPing = $step <= 3 ? "ping-{$step}" : null;
-               },
-               Source: static function () use (&$nextPing): null|string {
+               }, key: 'bidi')
+               ->on(RequestEvents::Send, static function () use (&$nextPing): null|string {
                   if ($nextPing === null) {
                      return null;
                   }
@@ -427,8 +427,8 @@ return new Test(
                   $send = $nextPing;
                   $nextPing = '';
                   return $send;
-               }
-            );
+               }, key: 'bidi')
+               ->request('POST', '/bidi', ['TE' => 'trailers'], key: 'bidi');
             $Bidi->abort();
 
             yield assert(
@@ -636,17 +636,43 @@ return new Test(
          $C1->configure(new Configs(host: '127.0.0.1', port: $port3, pool: ['max' => 1], enableHTTP2: true));
          $C1->timeout = 5;
 
-         $RStopMid = $C1->request('GET', '/stop-mid', Sink: static fn (): bool => false);
-         $RStopEof = $C1->request('GET', '/stop-eof', Sink: static fn (): bool => false);
-         // Buffered ($Sink === null) slow progressing h2 stream passes 0.15s idleTimeout across 8 × 35 ms DATA frames!
-         $RSlowProg = $C1->request('GET', '/slow-progress', idleTimeout: 0.15);
+         $C1->on(RequestEvents::Receive, static fn (): bool => false, key: 'stop');
+         $RStopMid = $C1->request('GET', '/stop-mid', key: 'stop');
+         $RStopEof = $C1->request('GET', '/stop-eof', key: 'stop');
+         $C1->forget(key: 'stop');
+         // Buffered (no Receive) slow progressing h2 stream passes 0.15s idleTimeout across 8 × 35 ms DATA frames!
+         $C1->idleTimeout = 0.15;
+         $RSlowProg = $C1->request('GET', '/slow-progress');
          // Buffered 160 KiB HTTP/2 upload paced by 50 ms WINDOW_UPDATEs passes 0.15s idleTimeout (proves WINDOW_UPDATE refreshes idle clock!)
-         $RSlowUp = $C1->request('POST', '/slow-upload', [], str_repeat('U', 163_840), idleTimeout: 0.15);
+         $RSlowUp = $C1->request('POST', '/slow-upload', [], str_repeat('U', 163_840));
+         $C1->idleTimeout = 0;
+         // Named key reuse across parallel batch() streams + forget() selective/one-shot clearing
+         $sharedSeen = [];
+         $soloSeen = '';
+         $C1->on(RequestEvents::Receive, static function (string $c, Response $R) use (&$sharedSeen): void {
+            $sharedSeen[] = $c;
+         }, key: 'shared');
+         $C1->on(RequestEvents::Receive, static function (string $c) use (&$soloSeen): void {
+            $soloSeen .= $c;
+         }, key: 'solo');
+         $C1->batch();
+         $RBatchShared1 = $C1->request('GET', '/ok', key: 'shared');
+         $RBatchShared2 = $C1->request('GET', '/ok', key: 'shared');
+         $RBatchSolo = $C1->request('GET', '/ok', key: 'solo');
+         $RBatchBuf = $C1->request('GET', '/ok');
+         $C1->drain();
+         $C1->forget(key: 'shared')->forget(key: 'solo');
+         // One-shot forget() removes armed Receive so follow-up request returns buffered body
+         $forgottenOneShotFired = false;
+         $C1->on(RequestEvents::Receive, static function () use (&$forgottenOneShotFired): void {
+            $forgottenOneShotFired = true;
+         });
+         $C1->forget(RequestEvents::Receive);
          $ROkSame = $C1->request('GET', '/ok');
          $conn1Count = $C1->Pool->created;
          $C1->abort();
 
-         // Conn #2: warmup GET settles peer SETTINGS(window=1024), then small-window $Source upload wakes on `$events['credited']`
+         // Conn #2: warmup GET settles peer SETTINGS(window=1024), then small-window Send & Generator uploads wake on `$events['credited']`
          $C2 = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
          $C2->configure(new Configs(host: '127.0.0.1', port: $port3, pool: ['max' => 1], enableHTTP2: true));
          $C2->timeout = 5;
@@ -654,7 +680,7 @@ return new Test(
          $upRemaining = 4096;
          $smallWinCalls = 0;
          $smallWinMaxBudget = 0;
-         $RSmallWin = $C2->request('POST', '/small-win', Source: static function (int $budget) use (
+         $RSmallWin = $C2->on(RequestEvents::Send, static function (int $budget) use (
             &$upRemaining, &$smallWinCalls, &$smallWinMaxBudget
          ): null|string {
             if ($upRemaining <= 0) {
@@ -667,7 +693,24 @@ return new Test(
             $take = min($budget, $upRemaining);
             $upRemaining -= $take;
             return str_repeat('W', $take);
-         });
+         })->request('POST', '/small-win');
+         // Single 4096-byte Generator yield sliced transparently across 1024-byte HTTP/2 windows
+         $RSmallWinGen = $C2->request('POST', '/small-win', body: (static function (): Generator {
+            yield str_repeat('G', 4096);
+         })());
+         // Selective forget(Receive, key:) preserves Send on the same key
+         $selSendUsed = false;
+         $C2->on(RequestEvents::Receive, static function (): void {}, key: 'sel');
+         $C2->on(RequestEvents::Send, static function () use (&$selSendUsed): null|string {
+            if ($selSendUsed) {
+               return null;
+            }
+            $selSendUsed = true;
+            return 'SEL';
+         }, key: 'sel');
+         $C2->forget(RequestEvents::Receive, key: 'sel');
+         $RSelSend = $C2->request('POST', '/small-win', key: 'sel');
+         $C2->forget(key: 'sel');
          $C2->abort();
 
          // Conn #3: $Session->acknowledge() Control Flood reports deterministic 'Control Flood' (not 'Connection Closed')
@@ -676,7 +719,7 @@ return new Test(
          $C3->timeout = 5;
          // 10B < 13B stream WINDOW_UPDATE -> trips Control Flood deterministically even after prior control frames drained!
          $C3->maxControlBytes = 10;
-         $RFlood = $C3->request('GET', '/flood-ack', Sink: static function (): void {});
+         $RFlood = $C3->on(RequestEvents::Receive, static function (): void {})->request('GET', '/flood-ack');
          $C3->abort();
 
          // Conn #4: end-to-end HTTP_Client_CLI HCLI-26 outputLimit cap on 4 MiB upload against non-reading peer
@@ -705,6 +748,21 @@ return new Test(
                && $RSlowUp->code === 200
                && $RSlowUp->Body->raw === '163840'
                && $ROkSame->code === 200
+               && $ROkSame->Body->raw !== ''
+               && $forgottenOneShotFired === false
+               && count($sharedSeen) === 2
+               && $RBatchShared1->code === 200
+               && $RBatchShared1->Body->raw === ''
+               && $RBatchShared2->code === 200
+               && $RBatchShared2->Body->raw === ''
+               && $RBatchSolo->code === 200
+               && $soloSeen !== ''
+               && $RBatchBuf->code === 200
+               && $RBatchBuf->Body->raw !== ''
+               && $RSmallWinGen->code === 200
+               && $RSmallWinGen->Body->raw === '4096'
+               && $RSelSend->code === 200
+               && $RSelSend->Body->raw === '3'
                && $conn1Count === 1
                && $RSmallWin->code === 200
                && $RSmallWin->Body->raw === '4096'
@@ -1047,12 +1105,14 @@ return new Test(
             Fiber::suspend();
             try {
                $EmbBp->batch();
-               $RBpB = $EmbBp->request('GET', '/bp-b', Sink: static function (): void {
+               $RBpB = $EmbBp->on(RequestEvents::Receive, static function (): void {
                   Fiber::suspend(new Delay(0.22));
-               });
-               $RBpA = $EmbBp->request('GET', '/bp-a', Sink: static function (string $c) use (&$bpAGot): void {
+               })->request('GET', '/bp-b');
+               $EmbBp->idleTimeout = 0.10;
+               $RBpA = $EmbBp->on(RequestEvents::Receive, static function (string $c) use (&$bpAGot): void {
                   $bpAGot += strlen($c);
-               }, idleTimeout: 0.10);
+               })->request('GET', '/bp-a');
+               $EmbBp->idleTimeout = 0;
                $EmbBp->drain();
             }
             finally {
@@ -1069,7 +1129,7 @@ return new Test(
          $C4b->configure(new Configs(host: '127.0.0.1', port: $port4, pool: ['max' => 1], enableHTTP2: true));
          $C4b->timeout = 2;
          $C4b->maxControlBytes = 100;
-         $RFlood302 = $C4b->request('GET', '/flood-302', Sink: static function (): void {});
+         $RFlood302 = $C4b->on(RequestEvents::Receive, static function (): void {})->request('GET', '/flood-302');
          $C4b->abort();
 
          // Conn #3 (R3-B2): active sibling stream + peer PINGs MUST NOT keep a hung stream alive past idleTimeout
@@ -1077,44 +1137,49 @@ return new Test(
          $C4c->configure(new Configs(host: '127.0.0.1', port: $port4, pool: ['max' => 1], enableHTTP2: true));
          $C4c->timeout = 2;
          $C4c->batch();
-         $RHung = $C4c->request('GET', '/hung', idleTimeout: 0.18);
+         $C4c->idleTimeout = 0.18;
+         $RHung = $C4c->request('GET', '/hung');
+         $C4c->idleTimeout = 0;
          $activeBytes = 0;
-         $RActive = $C4c->request('GET', '/active', Sink: static function (string $c) use (&$activeBytes): void {
+         $RActive = $C4c->on(RequestEvents::Receive, static function (string $c) use (&$activeBytes): void {
             $activeBytes += strlen($c);
-         });
+         })->request('GET', '/active');
          $C4c->drain();
-         $RPingHung = $C4c->request('GET', '/ping-hung', idleTimeout: 0.18);
+         $C4c->idleTimeout = 0.18;
+         $RPingHung = $C4c->request('GET', '/ping-hung');
          $C4c->abort();
 
          // Conn #4 (R3-B4a): empty & padded 0-data DATA frames MUST NOT bypass idleTimeout
          $C4d = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
          $C4d->configure(new Configs(host: '127.0.0.1', port: $port4, pool: ['max' => 1], enableHTTP2: true));
          $C4d->timeout = 2;
-         $REmptyData = $C4d->request('GET', '/empty-data', Sink: static function (): void {}, idleTimeout: 0.18);
+         $C4d->idleTimeout = 0.18;
+         $REmptyData = $C4d->on(RequestEvents::Receive, static function (): void {})->request('GET', '/empty-data');
          $C4d->abort();
 
          // Conn #5 (R3-B4b): SETTINGS(0 <-> 1) toggle while stream window is negative MUST NOT bypass idleTimeout
          $C4e = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
          $C4e->configure(new Configs(host: '127.0.0.1', port: $port4, pool: ['max' => 1], enableHTTP2: true));
          $C4e->timeout = 2;
-         $RToggle = $C4e->request('POST', '/settings-toggle', [], str_repeat('T', 131_072), idleTimeout: 0.18);
+         $C4e->idleTimeout = 0.18;
+         $RToggle = $C4e->request('POST', '/settings-toggle', [], str_repeat('T', 131_072));
          $C4e->abort();
 
-         // Conn #6 (R3-B3 + R3-B6): H2 $Source clamps $budget to declared Content-Length AND finishes END_STREAM at window=0
+         // Conn #6 (R3-B3 + R3-B6): H2 Send clamps $budget to declared Content-Length AND finishes END_STREAM at window=0
          $C4f = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
          $C4f->configure(new Configs(host: '127.0.0.1', port: $port4, pool: ['max' => 1], enableHTTP2: true));
          $C4f->timeout = 2;
          $exactStep = 0;
-         $RExact65535 = $C4f->request('POST', '/exact-65535', ['Content-Length' => '65535'], Source: static function (int $b) use (&$exactStep): null|string {
+         $RExact65535 = $C4f->on(RequestEvents::Send, static function (int $b) use (&$exactStep): null|string {
             if ($exactStep === 0) {
                $exactStep = 1;
                return str_repeat('A', $b);
             }
             return null;
-         });
+         })->request('POST', '/exact-65535', ['Content-Length' => '65535']);
          $clampStep = 0;
          $clampBudget = 0;
-         $RClClamp = $C4f->request('POST', '/cl-clamp', ['Content-Length' => '10'], Source: static function (int $b) use (
+         $RClClamp = $C4f->on(RequestEvents::Send, static function (int $b) use (
             &$clampStep, &$clampBudget
          ): null|string {
             if ($clampStep === 0) {
@@ -1123,28 +1188,30 @@ return new Test(
                return str_repeat('Z', $b);
             }
             return null;
-         });
+         })->request('POST', '/cl-clamp', ['Content-Length' => '10']);
          $C4f->abort();
 
-         // Conn #7 (R4-B1a): coalesced SETTINGS(1)+SETTINGS(0) oscillation on eager $Source MUST NOT bypass idleTimeout
+         // Conn #7 (R4-B1a): coalesced SETTINGS(1)+SETTINGS(0) oscillation on eager Send MUST NOT bypass idleTimeout
          $C4g = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
          $C4g->configure(new Configs(host: '127.0.0.1', port: $port4, pool: ['max' => 1], enableHTTP2: true));
          $C4g->timeout = 2;
          $C4g->request('GET', '/ok'); // Settle SETTINGS(window=0)
-         $ROscEager = $C4g->request('POST', '/osc-eager', Source: static fn (): string => 'data', idleTimeout: 0.18);
+         $C4g->idleTimeout = 0.18;
+         $ROscEager = $C4g->on(RequestEvents::Send, static fn (): string => 'data')->request('POST', '/osc-eager');
          $C4g->abort();
 
-         // Conn #8 (R4-B1b + R5-B1): explicit SETTINGS(0) / SETTINGS(65535) oscillation on waiting $Source('')
-         // MUST NOT re-poll $Source or stretch idleTimeout!
+         // Conn #8 (R4-B1b + R5-B1): explicit SETTINGS(0) / SETTINGS(65535) oscillation on waiting Send('')
+         // MUST NOT re-poll Send or stretch idleTimeout!
          $C4h = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
          $C4h->configure(new Configs(host: '127.0.0.1', port: $port4, pool: ['max' => 1], enableHTTP2: true));
          $C4h->timeout = 2;
+         $C4h->idleTimeout = 0.18;
          $oscWaitCalls = 0;
-         $ROscWait = $C4h->request('POST', '/osc-wait', Source: static function () use (&$oscWaitCalls): string {
+         $ROscWait = $C4h->on(RequestEvents::Send, static function () use (&$oscWaitCalls): string {
             $oscWaitCalls++;
             usleep(5_000);
             return '';
-         }, idleTimeout: 0.18);
+         })->request('POST', '/osc-wait');
          $C4h->abort();
 
          yield assert(

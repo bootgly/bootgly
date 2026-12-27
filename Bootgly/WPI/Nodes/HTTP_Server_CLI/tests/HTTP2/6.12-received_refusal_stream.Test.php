@@ -54,11 +54,11 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\tests\HTTP2\Client;
 return new Test(
    description: 'ENC-12: a throwing Received listener refuses its h2 stream alone (:status 500/503), never the connection',
    test: new Assertions(Case: function (): Generator {
-      // ! One leg per encoder — the testing one last: the worker keeps the
-      //   encoder `Modes::Test` booted
+      // ! One leg per encoder — production last so the worker returns to the
+      //   canonical `Encoder_` that `autoboot.php` installed
       $legs = [
-         'production' => Encoder_::class,
-         'testing' => Encoder_Testing::class
+         'testing' => Encoder_Testing::class,
+         'production' => Encoder_::class
       ];
 
       // @@

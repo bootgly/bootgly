@@ -932,6 +932,7 @@ class Encoder_Testing extends Encoders
 
       // ! Response
       // @
+      $dispatched = false;
       try {
          // ?: Built-in health endpoint (K8s probes) — dispatched before the
          //   middleware pipeline (mirrors Encoder_)
@@ -962,6 +963,9 @@ class Encoder_Testing extends Encoders
             $Response->send('');
          }
          else {
+            $dispatched = true;
+            Decoder_HTTP2::$Streamed = null;
+
             if ($mediated) {
                $Response->guard();
                if ($guarded === false) {
@@ -1076,6 +1080,13 @@ class Encoder_Testing extends Encoders
          Throwables::drop($Throwable);
          unset($Response);
          $Response = $Errored;
+      }
+
+      // ? Per-test isolation: clear streamed matcher after user dispatch so
+      //   Test N's Router never leaks into Test N+1's HTTP/2 HEADERS decode,
+      //   while preserving built-in probes and explicit swaps back to Encoder_.
+      if ($dispatched && Server::$Encoder instanceof self) {
+         Decoder_HTTP2::$Streamed = null;
       }
 
       // ---

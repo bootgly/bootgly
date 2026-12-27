@@ -71,6 +71,7 @@ use function unlink;
 use function usleep;
 use Closure;
 use Fiber;
+use Generator;
 use InvalidArgumentException;
 use UnexpectedValueException;
 
@@ -82,6 +83,7 @@ use Bootgly\WPI\Events\Select;
 use Bootgly\WPI\Interfaces\TCP_Client_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Configs;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Events as RequestEvents;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response;
 use Io\Poll\Context;
 
@@ -217,7 +219,7 @@ return new Test(
                   ): void {
                      Fiber::suspend();
                      try {
-                        $Response = $Client->request('GET', '/meg', Sink: static function (string $chunk, Response $R) use (
+                        $Response = $Client->on(RequestEvents::Receive, static function (string $chunk, Response $R) use (
                            $Client, $countPaused, &$got, &$chunks, &$everPaused, &$headSeenInSink, &$siblingTicks
                         ): void {
                            if ($R->code === 200) {
@@ -239,7 +241,7 @@ return new Test(
                            }
                            $got .= $chunk;
                            $chunks++;
-                        });
+                        })->request('GET', '/meg');
                      }
                      finally {
                         $running = false;
@@ -284,7 +286,7 @@ return new Test(
 
          $pidS = pcntl_fork();
          if ($pidS === 0) {
-            for ($i = 0; $i < 24; $i++) {
+            for ($i = 0; $i < 30; $i++) {
                $Peer = @socket_accept($L);
                if ($Peer === false) {
                   break;
@@ -405,23 +407,40 @@ return new Test(
             $Client->configure(new Configs(host: '127.0.0.1', port: $portS, enableHTTP2: false));
             $Client->timeout = 5;
 
-            // 2a. Chunked $Source (128 KiB across 8 chunks)
+            // 2a. Chunked Request\Events::Send (128 KiB across 8 chunks)
             $uploadData = str_repeat('U', 131_072);
             $sentSlices = 0;
-            $RChunked = $Client->request('POST', '/chunked', Source: static function (int $budget) use (&$sentSlices): null|string {
+            $RChunked = $Client->on(RequestEvents::Send, static function (int $budget) use (&$sentSlices): null|string {
                if ($sentSlices >= 8) {
                   return null;
                }
                $sentSlices++;
                return str_repeat('U', 16_384);
-            });
+            })->request('POST', '/chunked');
 
-            // 2b. Explicit lowercase content-length $Source with real fread($fh, $budget) proving $budget >= 1 on EOF poll
+            // 2a-bis. Generator $body upload with chunks > H1_WRITE_WATERMARK (128 KiB single yield sliced across budget)
+            //         + multi-yield Generator with empty '' chunks (C2-5: never stalls/deadlocks!)
+            $genBody = (static function () use ($uploadData): Generator {
+               yield $uploadData;
+            })();
+            $RGenChunked = $Client->request('POST', '/chunked', body: $genBody);
+
+            $genMultiEmpty = (static function (): Generator {
+               yield '';
+               yield 'part1';
+               yield '';
+               yield '';
+               yield 'part2';
+               yield '';
+            })();
+            $RGenMulti = $Client->request('POST', '/chunked', body: $genMultiEmpty);
+
+            // 2b. Explicit lowercase content-length Send with real fread($fh, $budget) proving $budget >= 1 on EOF poll
             $Fh = fopen('php://memory', 'r+');
             fwrite($Fh, 'helloworld');
             rewind($Fh);
             $minBudget = 999_999;
-            $RFixed = $Client->request('POST', '/fixed', ['content-length' => '10'], Source: static function (int $budget) use ($Fh, &$minBudget): null|string {
+            $RFixed = $Client->on(RequestEvents::Send, static function (int $budget) use ($Fh, &$minBudget): null|string {
                if ($budget < $minBudget) {
                   $minBudget = $budget;
                }
@@ -430,63 +449,71 @@ return new Test(
                }
                $s = fread($Fh, $budget);
                return ($s === false || $s === '') ? null : $s;
-            });
+            })->request('POST', '/fixed', ['content-length' => '10']);
             fclose($Fh);
 
-            // 2c. $Sink returning false stops stream early, keeps head & allows next call
+            // 2c. Receive returning false stops stream early, keeps head & allows next call
             $seen = '';
-            $RStop = $Client->request('GET', '/stop', Sink: static function (string $c) use (&$seen): bool {
+            $RStop = $Client->on(RequestEvents::Receive, static function (string $c) use (&$seen): bool {
                $seen .= $c;
                return false;
-            });
+            })->request('GET', '/stop');
             $RNext = $Client->request('GET', '/after');
 
             // 2d. Multi-read Decoder_Waiting streaming (Content-Length + close-delimited)
             $waitClGot = '';
             $waitClChunks = 0;
-            $RWaitCl = $Client->request('GET', '/wait-cl', Sink: static function (string $c) use (&$waitClGot, &$waitClChunks): void {
+            $RWaitCl = $Client->on(RequestEvents::Receive, static function (string $c) use (&$waitClGot, &$waitClChunks): void {
                $waitClGot .= $c;
                $waitClChunks++;
-            });
+            })->request('GET', '/wait-cl');
             $waitEofGot = '';
             $waitEofChunks = 0;
-            $RWaitEof = $Client->request('GET', '/wait-eof', Sink: static function (string $c) use (&$waitEofGot, &$waitEofChunks): void {
+            $RWaitEof = $Client->on(RequestEvents::Receive, static function (string $c) use (&$waitEofGot, &$waitEofChunks): void {
                $waitEofGot .= $c;
                $waitEofChunks++;
-            });
+            })->request('GET', '/wait-eof');
 
-            // 2e. HEAD, 204, 304, Content-Length: 0 with $Sink -> 0 Sink invocations, intact head
+            // 2e. HEAD, 204, 304, Content-Length: 0 with named reusable key -> 0 Receive invocations, intact head, then forget()
             $emptyCalls = 0;
-            $noBodySink = static function () use (&$emptyCalls): void {
+            $Client->on(RequestEvents::Receive, static function () use (&$emptyCalls): void {
                $emptyCalls++;
-            };
-            $RHead = $Client->request('HEAD', '/head', Sink: $noBodySink);
-            $R204 = $Client->request('GET', '/204', Sink: $noBodySink);
-            $R304 = $Client->request('GET', '/304', Sink: $noBodySink);
-            $RZero = $Client->request('GET', '/zero', Sink: $noBodySink);
+            }, key: 'empty');
+            $RHead = $Client->request('HEAD', '/head', key: 'empty');
+            $R204 = $Client->request('GET', '/204', key: 'empty');
+            $R304 = $Client->request('GET', '/304', key: 'empty');
+            $RZero = $Client->request('GET', '/zero', key: 'empty');
+            $Client->forget(key: 'empty');
+            $forgottenThrew = false;
+            try {
+               $Client->request('GET', '/after', key: 'empty');
+            }
+            catch (InvalidArgumentException) {
+               $forgottenThrew = true;
+            }
 
-            // 2f. HTTP/1.1 $Sink oversized trailer AND undelivered body trip maxResponseBytes (HCLI-27 H1/H2 parity);
-            //     head-refused $Sink never leaks raw body into Response->Body->raw
+            // 2f. HTTP/1.1 Receive oversized trailer AND undelivered body trip maxResponseBytes (HCLI-27 H1/H2 parity);
+            //     head-refused Receive never leaks raw body into Response->Body->raw
             $Client->maxResponseBytes = 1000;
-            $RBigTr = $Client->request('GET', '/big-trailer', Sink: static function (): void {});
+            $RBigTr = $Client->on(RequestEvents::Receive, static function (): void {})->request('GET', '/big-trailer');
             $Client->maxResponseBytes = 16_384;
-            $RBigUndel = $Client->request('GET', '/big-undel', Sink: static function (): void {});
+            $RBigUndel = $Client->on(RequestEvents::Receive, static function (): void {})->request('GET', '/big-undel');
             $Client->maxResponseBytes = 16_777_216;
             $Client->Redirection = static fn (): bool => false;
-            $RRefusedHead = $Client->request('GET', '/refused-head', Sink: static function (): void {});
+            $RRefusedHead = $Client->on(RequestEvents::Receive, static function (): void {})->request('GET', '/refused-head');
             $Client->Redirection = null;
 
             // 2g. Buffered wire byte parity
             $RWire = $Client->request('POST', '/wire', ['X-Test' => '1'], 'hello');
             $expectedWire = "POST /wire HTTP/1.1\r\nHost: 127.0.0.1:{$portS}\r\nConnection: keep-alive\r\nUser-Agent: Bootgly/HTTP_Client_CLI\r\nX-Test: 1\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
 
-            // 2h. $Source validation & runtime errors: underflow, overflow, invalid return type, framing header conflicts & CL int overflow
+            // 2h. Send & Generator validation/runtime errors: underflow, overflow, invalid return/yield type, framing conflicts & CL int overflow
             $shortThrew = false;
             try {
                $one = ['abc'];
-               $Client->request('POST', '/fixed', ['Content-Length' => '10'], Source: static function () use (&$one): null|string {
+               $Client->on(RequestEvents::Send, static function () use (&$one): null|string {
                   return array_shift($one);
-               });
+               })->request('POST', '/fixed', ['Content-Length' => '10']);
             }
             catch (UnexpectedValueException) {
                $shortThrew = true;
@@ -495,9 +522,9 @@ return new Test(
             $overThrew = false;
             try {
                $big = ['0123456789EXTRA'];
-               $Client->request('POST', '/fixed', ['Content-Length' => '10'], Source: static function () use (&$big): null|string {
+               $Client->on(RequestEvents::Send, static function () use (&$big): null|string {
                   return array_shift($big);
-               });
+               })->request('POST', '/fixed', ['Content-Length' => '10']);
             }
             catch (UnexpectedValueException) {
                $overThrew = true;
@@ -505,15 +532,26 @@ return new Test(
 
             $badTypeThrew = false;
             try {
-               $Client->request('POST', '/chunked', Source: static fn (): int => 123);
+               $Client->on(RequestEvents::Send, static fn (): int => 123)->request('POST', '/chunked');
             }
             catch (UnexpectedValueException) {
                $badTypeThrew = true;
             }
 
+            $badGenYieldThrew = false;
+            try {
+               $badGen = (static function (): Generator {
+                  yield 123;
+               })();
+               $Client->request('POST', '/chunked', body: $badGen);
+            }
+            catch (UnexpectedValueException) {
+               $badGenYieldThrew = true;
+            }
+
             $conflictThrew = false;
             try {
-               $Client->request('POST', '/chunked', ['Content-Length' => '5', 'Transfer-Encoding' => 'chunked'], Source: static fn (): null => null);
+               $Client->on(RequestEvents::Send, static fn (): null => null)->request('POST', '/chunked', ['Content-Length' => '5', 'Transfer-Encoding' => 'chunked']);
             }
             catch (InvalidArgumentException) {
                $conflictThrew = true;
@@ -521,7 +559,7 @@ return new Test(
 
             $badTeThrew = false;
             try {
-               $Client->request('POST', '/chunked', ['Transfer-Encoding' => 'gzip'], Source: static fn (): null => null);
+               $Client->on(RequestEvents::Send, static fn (): null => null)->request('POST', '/chunked', ['Transfer-Encoding' => 'gzip']);
             }
             catch (InvalidArgumentException) {
                $badTeThrew = true;
@@ -529,7 +567,7 @@ return new Test(
 
             $clIntOverThrew = false;
             try {
-               $Client->request('POST', '/fixed', ['Content-Length' => '99999999999999999999999999999'], Source: static fn (): null => null);
+               $Client->on(RequestEvents::Send, static fn (): null => null)->request('POST', '/fixed', ['Content-Length' => '99999999999999999999999999999']);
             }
             catch (InvalidArgumentException) {
                $clIntOverThrew = true;
@@ -542,6 +580,10 @@ return new Test(
             yield assert(
                assertion: $RChunked->code === 200
                   && $RChunked->Body->raw === md5($uploadData) . ':131072:1'
+                  && $RGenChunked->code === 200
+                  && $RGenChunked->Body->raw === md5($uploadData) . ':131072:1'
+                  && $RGenMulti->code === 200
+                  && $RGenMulti->Body->raw === md5('part1part2') . ':10:1'
                   && $RFixed->code === 200
                   && $RFixed->Body->raw === 'helloworld:0'
                   && $minBudget >= 1
@@ -564,6 +606,7 @@ return new Test(
                   && $R304->code === 304
                   && $RZero->code === 200
                   && $emptyCalls === 0
+                  && $forgottenThrew
                   && $RBigTr->code === 0
                   && $RBigTr->status === 'Response Too Large'
                   && $RBigUndel->code === 0
@@ -575,12 +618,13 @@ return new Test(
                   && $shortThrew
                   && $overThrew
                   && $badTypeThrew
+                  && $badGenYieldThrew
                   && $conflictThrew
                   && $badTeThrew
                   && $clIntOverThrew
                   && $RAfterErrs->code === 200
                   && $RAfterErrs->Body->raw === 'ok',
-               description: 'HTTP/1.1 $Source framing/errors, Decoder_Waiting streaming, HEAD/204/304/CL:0, trailer cap and buffered wire parity all pass'
+               description: 'HTTP/1.1 Send/Generator framing/errors, named key + forget(), Decoder_Waiting streaming, HEAD/204/304/CL:0, trailer cap and buffered wire parity all pass'
             );
          }
          finally {

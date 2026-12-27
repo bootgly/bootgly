@@ -58,6 +58,7 @@ use Bootgly\WPI\Modules\HTTP2\HPACK;
 use Bootgly\WPI\Modules\HTTP2\Settings;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Configs;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Events as RequestEvents;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response;
 
 
@@ -150,11 +151,11 @@ return new Test(
          $H1->drain();
          $wall1 = microtime(true) - $t0;
 
-         // 1b. Non-batch cancel($Response) directly inside $Sink (verifies Requests registration outside batch)
+         // 1b. Non-batch cancel($Response) directly inside Receive (verifies Requests registration outside batch)
          $sinkCancelRet = null;
-         $RNonBatch = $H1->request('GET', '/stream', Sink: static function (string $c, Response $R) use ($H1, &$sinkCancelRet): void {
+         $RNonBatch = $H1->on(RequestEvents::Receive, static function (string $c, Response $R) use ($H1, &$sinkCancelRet): void {
             $sinkCancelRet = $H1->cancel($R);
-         });
+         })->request('GET', '/stream');
 
          // 1c. Cancel a queued request (pool max = 1, 2nd request sits in Queue)
          $H1Q = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
@@ -384,11 +385,11 @@ return new Test(
          $H2->drain();
          $wall2 = microtime(true) - $t0;
 
-         // Non-batch HTTP/2 cancel($Response) directly inside $Sink (stream 5)
+         // Non-batch HTTP/2 cancel($Response) directly inside Receive (stream 5)
          $h2SinkCancel = null;
-         $RH2Sink = $H2->request('GET', '/stream-cancel', Sink: static function (string $c, Response $R) use ($H2, &$h2SinkCancel): void {
+         $RH2Sink = $H2->on(RequestEvents::Receive, static function (string $c, Response $R) use ($H2, &$h2SinkCancel): void {
             $h2SinkCancel = $H2->cancel($R);
-         });
+         })->request('GET', '/stream-cancel');
 
          // Follow-up call reuses the SAME h2 connection (stream 7, pool created stays 1)
          $RAfter = $H2->request('GET', '/after');

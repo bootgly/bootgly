@@ -117,6 +117,7 @@ use Bootgly\WPI\Nodes\HTTP_Client_CLI\Events;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Encoder;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Encoders\Encoder_;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Events as RequestEvents;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response\Decoders\Decoder_;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response\Decoders\Decoder_Chunked;
@@ -220,6 +221,16 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    public int|float $connectTimeout = 30;
    /** Response timeout in seconds (0 = no timeout). */
    public int|float $timeout = 30;
+   /** Idle peer timeout in seconds while awaiting progress (0 = disabled). */
+   public int|float $idleTimeout = 0 {
+      set (int|float $value) {
+         if (is_finite((float) $value) === false || $value < 0) {
+            throw new InvalidArgumentException('Invalid $idleTimeout: expected a non-negative finite number of seconds.');
+         }
+
+         $this->idleTimeout = $value;
+      }
+   }
    /**
     * Maximum response bytes (headers + undelivered body) per request — 16 MiB by default, on
     * HTTP/1.1 and HTTP/2 alike. `0` removes the limit (an explicit opt-out). Past it the request
@@ -375,9 +386,23 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    private WeakMap $Requests;
    /** @var array<int,Request> Active streaming requests (`$Request->Stream !== null`), keyed by Request object id. */
    private array $Streams = [];
-   /** Number of active requests with a per-call `$idleTimeout` (including buffered calls without `$Sink`/`$Source`). */
+   /**
+    * Pending one-shot request streaming handlers (`key: null`), consumed on the next keyless `request()`.
+    *
+    * @var array{receive?:Closure(string,Response):mixed,send?:Closure}
+    */
+   #[Secret]
+   private array $nextStream = [];
+   /**
+    * Named reusable request streaming handlers keyed by `$key`.
+    *
+    * @var array<string,array{receive?:Closure(string,Response):mixed,send?:Closure}>
+    */
+   #[Secret]
+   private array $streamHandlers = [];
+   /** Number of active requests with an `$idleTimeout` (including buffered calls without streaming handlers). */
    private int $idleTracked = 0;
-   /** Re-entrancy guard depth while `$Sink` or `$Source` is executing on the caller stack/Fiber. */
+   /** Re-entrancy guard depth while a streaming `Receive` or `Send` callback is executing on the caller stack/Fiber. */
    private int $streaming = 0;
    /** Epoch incremented by `dispose()` so an evicted Fiber's later unwind never underflows `$streaming`. */
    private int $streamingEpoch = 0;
@@ -643,29 +668,95 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    /**
     * Register an event handler for the HTTP Client.
     *
+    * Accepts two event families:
+    * - `HTTP_Client_CLI\Request\Events` (`Receive` / `Send`) for per-request
+    *   streaming over HTTP/1.1 and HTTP/2 (works in sync, `batch()`, and
+    *   adopted-reactor / `Response\Resources\HTTP` modes). Passing `$key = null`
+    *   registers a one-shot handler consumed by the next keyless `request()`;
+    *   passing a non-empty `$key` registers a reusable named handler bound via
+    *   `request(..., key: $key)` and removable via `forget()`.
+    * - `HTTP_Client_CLI\Events` (`WorkerStarted`, `ClientConnect`, `DataRead`,
+    *   `DataWrite`, `ResponseReceive`, `ClientDisconnect`) for legacy
+    *   event-driven HTTP/1.1 mode (`$key` must be `null`).
+    *
     * @param Event&BackedEnum $Event The event to listen to.
     * @param Closure $Callback The event callback.
+    * @param null|string $key Optional stream handler key (`Request\Events` only; `null` = one-shot).
     *
     * @return self
+    * @throws InvalidArgumentException On an unsupported event, duplicate client event, or invalid key.
+    * @throws LogicException When called re-entrantly from inside a streaming callback, or when mixing event-driven mode with request streaming, batching, `$idleTimeout`, or adopted reactors.
     */
    public function on (
       Event & BackedEnum $Event,
-      Closure $Callback
+      Closure $Callback,
+      null|string $key = null
    ): self
    {
+      if ($this->streaming > 0) {
+         throw new LogicException(
+            'Cannot re-enter HTTP_Client_CLI::on() from inside a streaming Receive or Send callback; use a separate client or resource.'
+         );
+      }
+
+      // ?: Per-request streaming events (`Receive` / `Send`)
+      if ($Event instanceof RequestEvents) {
+         if ($this->eventDriven) {
+            throw new LogicException('Request streaming events are not supported in event-driven mode.');
+         }
+         if ($key === '') {
+            throw new InvalidArgumentException('Request streaming key cannot be an empty string; pass null for a one-shot handler.');
+         }
+
+         if ($key === null) {
+            if ($Event === RequestEvents::Receive) {
+               /** @var Closure(string,Response):mixed $Callback */
+               $this->nextStream['receive'] = $Callback;
+            }
+            else {
+               $this->nextStream['send'] = $Callback;
+            }
+         }
+         else {
+            if ($Event === RequestEvents::Receive) {
+               /** @var Closure(string,Response):mixed $Callback */
+               $this->streamHandlers[$key]['receive'] = $Callback;
+            }
+            else {
+               $this->streamHandlers[$key]['send'] = $Callback;
+            }
+         }
+
+         return $this;
+      }
+
       if ($Event instanceof Events === false) {
          throw new InvalidArgumentException('Invalid HTTP Client event.');
+      }
+
+      if ($key !== null) {
+         throw new InvalidArgumentException("Client event '{$Event->value}' does not accept a key.");
+      }
+
+      if (
+         $this->nextStream !== []
+         || $this->streamHandlers !== []
+         || $this->Streams !== []
+         || $this->batching
+         || $this->idleTimeout > 0
+      ) {
+         throw new LogicException('Cannot enter event-driven mode while request streaming, batching, or idleTimeout is active.');
+      }
+
+      // ? The two ownership models are exclusive: event-driven owns its loop
+      if ($this->owned === false) {
+         throw new LogicException('An adopted-reactor client cannot enter event-driven mode.');
       }
 
       if (isset($this->Events[$Event->value])) {
          throw new InvalidArgumentException("The event '{$Event->value}' is already registered.");
       }
       $this->Events[$Event->value] = true;
-
-      // ? The two ownership models are exclusive: event-driven owns its loop
-      if ($this->owned === false) {
-         throw new LogicException('An adopted-reactor client cannot enter event-driven mode.');
-      }
 
       // @ Mark as event-driven mode
       $this->eventDriven = true;
@@ -682,6 +773,60 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          Events::DataWrite => $this->httpOnWrite = $Callback,
          Events::ResponseReceive => $this->onResponse = $Callback,
       };
+
+      return $this;
+   }
+
+   /**
+    * Remove registered per-request streaming event handler(s).
+    *
+    * - `forget(Request\Events::Receive, key: 'sse')` removes only `Receive` for `'sse'`.
+    * - `forget(key: 'sse')` removes all handlers under `'sse'`.
+    * - `forget(Request\Events::Receive)` removes the pending one-shot `Receive` handler.
+    * - `forget()` clears all pending one-shot handlers.
+    *
+    * @param null|(Event&BackedEnum) $Event Specific `Request\Events` case, or `null` for all events of the key.
+    * @param null|string $key Named handler key, or `null` for pending one-shot handlers.
+    *
+    * @return self
+    * @throws InvalidArgumentException On an unsupported event or empty string key.
+    * @throws LogicException When called re-entrantly from inside a streaming callback.
+    */
+   public function forget (
+      null|(Event & BackedEnum) $Event = null,
+      null|string $key = null
+   ): self
+   {
+      if ($this->streaming > 0) {
+         throw new LogicException(
+            'Cannot re-enter HTTP_Client_CLI::forget() from inside a streaming Receive or Send callback; use a separate client or resource.'
+         );
+      }
+
+      if ($Event !== null && $Event instanceof RequestEvents === false) {
+         throw new InvalidArgumentException('Only HTTP_Client_CLI\\Request\\Events handlers can be forgotten.');
+      }
+      if ($key === '') {
+         throw new InvalidArgumentException('Request streaming key cannot be an empty string; pass null for one-shot handlers.');
+      }
+
+      if ($key === null) {
+         if ($Event === null) {
+            $this->nextStream = [];
+         }
+         else {
+            unset($this->nextStream[$Event->value]);
+         }
+      }
+      else if ($Event === null) {
+         unset($this->streamHandlers[$key]);
+      }
+      else {
+         unset($this->streamHandlers[$key][$Event->value]);
+         if (isset($this->streamHandlers[$key]) && $this->streamHandlers[$key] === []) {
+            unset($this->streamHandlers[$key]);
+         }
+      }
 
       return $this;
    }
@@ -4264,7 +4409,9 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
       $this->promote();
       $this->limit();
-      $this->signal();
+      if ($this->Streams !== [] || $this->owned === false) {
+         $this->signal();
+      }
       $this->halt();
 
       // :
@@ -4543,7 +4690,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
             if ($chunk !== null && is_string($chunk) === false) {
                $this->terminate($Request, keepHead: false, status: 'Cancelled');
-               throw new UnexpectedValueException('HTTP client request $Source must return null or string.');
+               throw new UnexpectedValueException('HTTP client streamed request body must return null or string.');
             }
 
             // ?: Nothing yet — wait for peer data, window credit or write drain
@@ -4561,7 +4708,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                if ($Stream->sourceDeclared !== null && $Stream->sourceSent !== $Stream->sourceDeclared) {
                   $this->terminate($Request, keepHead: false, status: 'Cancelled');
                   throw new UnexpectedValueException(
-                     "HTTP client request \$Source ended after {$Stream->sourceSent} byte(s); declared Content-Length is {$Stream->sourceDeclared}."
+                     "HTTP client streamed request body ended after {$Stream->sourceSent} byte(s); declared Content-Length is {$Stream->sourceDeclared}."
                   );
                }
 
@@ -4583,7 +4730,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             if ($Stream->sourceDeclared !== null && $len > $Stream->sourceDeclared - $Stream->sourceSent) {
                $this->terminate($Request, keepHead: false, status: 'Cancelled');
                throw new UnexpectedValueException(
-                  "HTTP client request \$Source exceeded declared Content-Length of {$Stream->sourceDeclared} byte(s)."
+                  "HTTP client streamed request body exceeded declared Content-Length of {$Stream->sourceDeclared} byte(s)."
                );
             }
             $Stream->sourceSent += $len;
@@ -5038,7 +5185,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    public function drain (): void
    {
       if ($this->streaming > 0) {
-         throw new LogicException('Cannot re-enter HTTP_Client_CLI::drain() from inside a streaming $Sink or $Source callback; use a separate client or resource.');
+         throw new LogicException('Cannot re-enter HTTP_Client_CLI::drain() from inside a streaming Receive or Send callback; use a separate client or resource.');
       }
 
       $epoch = $this->streamingEpoch;
@@ -5208,7 +5355,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    public function abort (): void
    {
       if ($this->streaming > 0) {
-         throw new LogicException('Cannot re-enter HTTP_Client_CLI::abort() from inside a streaming $Sink or $Source callback; use cancel() or a separate client.');
+         throw new LogicException('Cannot re-enter HTTP_Client_CLI::abort() from inside a streaming Receive or Send callback; use cancel() or a separate client.');
       }
 
       $this->dispose();
@@ -5227,6 +5374,10 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       //   reusable while an evicted suspended Fiber awaits GC unwind in the graveyard
       $this->streaming = 0;
       $this->streamingEpoch++;
+      $this->nextStream = [];
+      if ($this->owned === false) {
+         $this->streamHandlers = [];
+      }
 
       // ? On a redirect hop: the call that made it ends here, and the client goes home
       $this->restore();
@@ -5432,7 +5583,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    public function batch (): void
    {
       if ($this->streaming > 0) {
-         throw new LogicException('Cannot re-enter HTTP_Client_CLI::batch() from inside a streaming $Sink or $Source callback; use a separate client or resource.');
+         throw new LogicException('Cannot re-enter HTTP_Client_CLI::batch() from inside a streaming Receive or Send callback; use a separate client or resource.');
       }
 
       $this->batching = true;
@@ -5459,48 +5610,78 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * redirect of another call fails with code 0 `'Connection Failed'`, and nothing is sent:
     * the client is at the target of the redirect then, not at the origin configured.
     *
-    * Passing `$Sink` streams decoded response chunks to `$Sink(string $chunk, Response $Response): mixed`
-    * on the caller's stack/Fiber (`$Response->Body->raw` stays `''`; returning `false` ends the call).
-    * Passing `$Source` streams request body chunks from `$Source(int $budget): null|string`
-    * (non-empty string = bytes, `''` = nothing yet, `null` = EOF).
-    * Passing `$idleTimeout` bounds peer silence while paused during `$Sink`/`$Source` execution.
+    * Passing a `Generator` in `$body` streams request body chunks incrementally
+    * (`string` = bytes, empty `''` chunks skipped, generator end = EOF).
+    * Registering `Request\Events::Receive` / `Request\Events::Send` via `on()`
+    * streams response chunks and/or credit-aware full-duplex request chunks on
+    * the caller's stack/Fiber (one-shot when `$key === null`, or reusable when
+    * bound by `$key`). Configure peer silence limits via `$this->idleTimeout`.
     *
     * @param string $method HTTP method.
     * @param string $URI Request URI.
     * @param array<string,string> $headers Additional headers.
-    * @param mixed $body Request body (mutually exclusive with `$Source`).
-    * @param null|Closure(string,Response):mixed $Sink Streamed response body consumer.
-    * @param null|Closure $Source Streamed request body producer (`Closure(int=): (null|string)`).
-    * @param null|float $idleTimeout Idle peer timeout in seconds (`null` or `0.0` = disabled).
+    * @param mixed $body Request body (`string`, `array` for JSON, `Generator` for streamed upload, or `null`).
+    * @param null|string $key Optional named streaming handler key registered via `on(Request\Events::*, ..., key: $key)`.
     *
     * @return self|Response Self in event-driven mode, Response in sync mode.
-    * @throws InvalidArgumentException When method, URI, body/$Source, framing headers or $idleTimeout are invalid.
-    * @throws LogicException When re-entered from inside `$Sink`/`$Source` or streaming is used in event-driven mode.
+    * @throws InvalidArgumentException When method, URI, key, body/Send conflict, or framing headers are invalid.
+    * @throws LogicException When re-entered from inside a streaming callback or streaming is used in event-driven mode.
     */
    public function request (
       string $method = 'GET',
       string $URI = '/',
       #[SensitiveParameter] array $headers = [],
       mixed $body = null,
-      null|Closure $Sink = null,
-      null|Closure $Source = null,
-      null|float $idleTimeout = null
+      null|string $key = null
    ): self|Response
    {
-      // ? Never allow re-entrant dispatch on the same client from inside `$Sink`/`$Source`
+      // ? Never allow re-entrant dispatch on the same client from inside a streaming callback
       if ($this->streaming > 0) {
-         throw new LogicException('Cannot re-enter HTTP_Client_CLI::request() from inside a streaming $Sink or $Source callback; use a separate client or resource.');
+         throw new LogicException('Cannot re-enter HTTP_Client_CLI::request() from inside a streaming Receive or Send callback; use a separate client or resource.');
       }
 
-      // ? Validate streaming arguments before mutating any state or touching the network
-      if ($body !== null && $Source !== null) {
-         throw new InvalidArgumentException('Cannot pass both $body and $Source to HTTP_Client_CLI::request().');
+      // ! Resolve streaming handlers (`Receive` / `Send`) for this request
+      $Sink = null;
+      $Source = null;
+      if ($key !== null) {
+         if ($this->eventDriven) {
+            throw new LogicException('Streamed requests with $key are not supported in event-driven mode.');
+         }
+         if ($key === '') {
+            throw new InvalidArgumentException('Request streaming key cannot be an empty string; pass null for default/one-shot handling.');
+         }
+         $handlers = $this->streamHandlers[$key] ?? null;
+         if ($handlers === null || $handlers === []) {
+            throw new InvalidArgumentException("No request streaming handlers registered for key '{$key}'.");
+         }
+         $Sink = $handlers[RequestEvents::Receive->value] ?? null;
+         $Source = $handlers[RequestEvents::Send->value] ?? null;
       }
-      if ($idleTimeout !== null && (is_finite($idleTimeout) === false || $idleTimeout < 0.0)) {
-         throw new InvalidArgumentException('Invalid $idleTimeout: expected a non-negative finite number of seconds.');
+      else if ($this->nextStream !== []) {
+         $handlers = $this->nextStream;
+         $this->nextStream = [];
+         $Sink = $handlers[RequestEvents::Receive->value] ?? null;
+         $Source = $handlers[RequestEvents::Send->value] ?? null;
       }
-      if ($this->eventDriven && ($Sink !== null || $Source !== null || $idleTimeout !== null)) {
-         throw new LogicException('Streamed $Sink, $Source and $idleTimeout are not supported in event-driven mode.');
+
+      // ? Adapt Generator `$body` into a budget-respecting streamed producer
+      if ($body instanceof Generator) {
+         if ($this->eventDriven) {
+            throw new LogicException('Generator request bodies are not supported in event-driven mode.');
+         }
+         if ($Source !== null) {
+            throw new InvalidArgumentException('Cannot pass both a Generator $body and a Request\\Events::Send handler to HTTP_Client_CLI::request().');
+         }
+         $Source = self::adapt($body);
+         $body = null;
+      }
+      else if ($body !== null && $Source !== null) {
+         throw new InvalidArgumentException('Cannot pass both $body and a Request\\Events::Send handler to HTTP_Client_CLI::request().');
+      }
+
+      $effectiveIdle = $this->idleTimeout > 0 ? (float) $this->idleTimeout : null;
+      if ($this->eventDriven && ($Sink !== null || $Source !== null || $effectiveIdle !== null)) {
+         throw new LogicException('Streamed Request\\Events, Generator bodies and $idleTimeout are not supported in event-driven mode.');
       }
 
       // ! First: the request is for this origin, whatever a signal handler configures from here on
@@ -5537,7 +5718,6 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       $Request->origin = $origin;
 
       // @ Configure per-request streaming / idle state when opted in
-      $effectiveIdle = ($idleTimeout !== null && $idleTimeout > 0.0) ? $idleTimeout : null;
       if ($Sink !== null || $Source !== null || $effectiveIdle !== null) {
          $Stream = new Stream(Sink: $Sink, Source: $Source, idleTimeout: $effectiveIdle);
 
@@ -5545,24 +5725,24 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             $cl = $Request->Header->get('Content-Length');
             $te = $Request->Header->get('Transfer-Encoding');
             if ($cl !== null && $te !== null) {
-               throw new InvalidArgumentException('Cannot supply both Content-Length and Transfer-Encoding with a streamed $Source.');
+               throw new InvalidArgumentException('Cannot supply both Content-Length and Transfer-Encoding with a streamed request body.');
             }
             if ($cl !== null) {
                $clTrim = trim($cl, " \t");
                if ($clTrim === '' || ctype_digit($clTrim) === false) {
-                  throw new InvalidArgumentException('Invalid Content-Length header for streamed $Source.');
+                  throw new InvalidArgumentException('Invalid Content-Length header for streamed request body.');
                }
                $clSig = ltrim($clTrim, '0');
                $declared = $clSig === '' ? 0 : (int) $clSig;
                if ($clSig !== '' && (string) $declared !== $clSig) {
-                  throw new InvalidArgumentException('Content-Length header exceeds maximum supported integer for streamed $Source.');
+                  throw new InvalidArgumentException('Content-Length header exceeds maximum supported integer for streamed request body.');
                }
                $Stream->sourceChunked = false;
                $Stream->sourceDeclared = $declared;
             }
             else if ($te !== null) {
                if (strcasecmp(trim($te, " \t"), 'chunked') !== 0) {
-                  throw new InvalidArgumentException('Only Transfer-Encoding: chunked is supported with a streamed $Source.');
+                  throw new InvalidArgumentException('Only Transfer-Encoding: chunked is supported with a streamed request body.');
                }
                $Stream->sourceChunked = true;
             }
@@ -5732,6 +5912,76 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       }
 
       return $Request->Response;
+   }
+
+   /**
+    * Adapt a PHP `Generator` request body into a budget-respecting streamed producer closure.
+    *
+    * Lazily advances `$Body` only when the transport has write credit, slices
+    * chunks larger than `$budget` without losing bytes or overflowing watermarks,
+    * skips empty yielded `''` chunks, and ends cleanly on generator exhaustion.
+    *
+    * @param Generator<mixed,mixed,mixed,mixed> $Body
+    *
+    * @return Closure(int): (null|string)
+    */
+   private static function adapt (Generator $Body): Closure
+   {
+      $started = false;
+      $pending = '';
+      $offset = 0;
+      $length = 0;
+
+      return static function (int $budget) use ($Body, &$started, &$pending, &$offset, &$length): null|string {
+         if ($offset < $length) {
+            $take = $length - $offset;
+            if ($take <= $budget) {
+               $slice = $offset === 0 ? $pending : substr($pending, $offset);
+               $pending = '';
+               $offset = 0;
+               $length = 0;
+
+               return $slice;
+            }
+
+            $slice = substr($pending, $offset, $budget);
+            $offset += $budget;
+
+            return $slice;
+         }
+
+         while (true) {
+            if ($started === false) {
+               $started = true;
+            }
+            else {
+               $Body->next();
+            }
+
+            if ($Body->valid() === false) {
+               return null;
+            }
+
+            $chunk = $Body->current();
+            if (is_string($chunk) === false) {
+               throw new UnexpectedValueException('HTTP client Generator $body must yield strings.');
+            }
+            if ($chunk === '') {
+               continue;
+            }
+
+            $len = strlen($chunk);
+            if ($len <= $budget) {
+               return $chunk;
+            }
+
+            $pending = $chunk;
+            $offset = $budget;
+            $length = $len;
+
+            return substr($chunk, 0, $budget);
+         }
+      };
    }
 
    // # Testing

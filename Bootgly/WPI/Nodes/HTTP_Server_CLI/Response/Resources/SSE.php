@@ -690,7 +690,7 @@ class SSE extends Resource implements Disconnecting
     * Commits the `200` `text/event-stream` response head through
     * `Response::open()` WITHOUT settling the deferred generation, then runs
     * `$Work($this)` inside the same live deferred Fiber so `$Work` can freely
-    * perform outbound async I/O (`$Response->HTTP->request(..., Sink: ...)`,
+    * perform outbound async I/O (`$Response->HTTP->on(Request\Events::Receive, ...)->request(...)`,
     * `$Response->Database`, `$Response->wait()`, `$Response->sleep()`) while
     * emitting frames with `$SSE->send()` / `$SSE->ping()`.
     *

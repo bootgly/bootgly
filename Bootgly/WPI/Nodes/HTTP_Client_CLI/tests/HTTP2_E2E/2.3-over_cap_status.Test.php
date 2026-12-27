@@ -5,6 +5,7 @@ use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Events as RequestEvents;
 
 
 // ? M2 — the 16 MiB default makes the HTTP/2 response cap reachable without any setting: a
@@ -47,7 +48,7 @@ return new Test(
 
       // @ Verify maxWireBytes is synced to Session::$wireLimit on both pooled (submit) and fresh (wire) h2c streamed calls
       $Client->maxWireBytes = 65536;
-      $PooledWire = $Client->request(method: 'GET', URI: '/large-counted', Sink: static fn (): bool => true);
+      $PooledWire = $Client->on(RequestEvents::Receive, static fn (): bool => true)->request(method: 'GET', URI: '/large-counted');
       yield new Assertion(description: "pooled h2c streamed call past maxWireBytes fails Response Too Large: {$PooledWire->code} {$PooledWire->status}")
          ->expect([$PooledWire->code, $PooledWire->status])
          ->to->be([0, 'Response Too Large'])
@@ -57,7 +58,7 @@ return new Test(
       $Fresh->configure(new HTTP_Client_CLI\Configs(host: '127.0.0.1', port: 8087, enableHTTP2: true));
       $Fresh->maxResponseBytes = 16_777_216;
       $Fresh->maxWireBytes = 65536;
-      $FreshWire = $Fresh->request(method: 'GET', URI: '/large-counted', Sink: static fn (): bool => true);
+      $FreshWire = $Fresh->on(RequestEvents::Receive, static fn (): bool => true)->request(method: 'GET', URI: '/large-counted');
       yield new Assertion(description: "fresh h2c streamed call past maxWireBytes fails Response Too Large: {$FreshWire->code} {$FreshWire->status}")
          ->expect([$FreshWire->code, $FreshWire->status])
          ->to->be([0, 'Response Too Large'])

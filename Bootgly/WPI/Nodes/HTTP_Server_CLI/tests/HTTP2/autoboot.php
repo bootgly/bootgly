@@ -35,6 +35,7 @@ use function substr;
 use function unlink;
 use function usleep;
 use Closure;
+use Generator;
 use InvalidArgumentException;
 use RuntimeException;
 
@@ -53,6 +54,7 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers\Shares;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages;
 use Bootgly\WPI\Modules\HTTP\Client\SSE as ClientSSE;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Events as RequestEvents;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response as ClientResponse;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies;
@@ -66,6 +68,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\HTTP as HTTPResource;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\SSE;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\Stream;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authenticating;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authentication;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authentication\Bearer;
@@ -102,14 +105,7 @@ return new Suite(
          host: '0.0.0.0',
          port: 8085,
          workers: 1,
-         health: '/health',
-         streamedRoutes: [
-            'POST /stream/auth',
-            'POST /stream/duplex',
-            'POST /stream/echo',
-            'POST /stream/limit',
-            'POST /stream/unread',
-         ]
+         health: '/health'
       ));
       // ! SSE teardown observability — Close hooks stamp these flags; the
       //   report routes read them (same worker: workers = 1)
@@ -169,7 +165,52 @@ return new Suite(
       $rsrc21Closed = [];
       $HTTP_Server_CLI->on(
          Events::RequestReceived,
-         function ($Request, Response $Response) use (&$hooked, &$holdHooks, &$capSent, &$capHooks, &$armed, &$Pressure, &$connectionCap, &$Retained, &$rsrc21Closed, $Teardown, $Mode, $Decompression, $DecompressionLayered): Response {
+         static function (Request $Request, Response $Response, Router $Router) use (&$hooked, &$holdHooks, &$capSent, &$capHooks, &$armed, &$Pressure, &$connectionCap, &$Retained, &$rsrc21Closed, $Teardown, $Mode, $Decompression, $DecompressionLayered): Generator {
+            // @ Phase 5 live HTTP/2 server streaming routes (8.12) — declared via
+            //   a streamed Router group (`stream: true` inherited by all children)
+            //   and warmed automatically in `HTTP_Server_CLI::wire()` before stream 1
+            yield $Router->route('/stream/:*', static function () use ($Router): Generator {
+               yield $Router->route('auth', static fn (Request $Request, Response $Response): Response => $Response(code: 401, body: 'unauthorized'));
+               yield $Router->route('duplex', static fn (Request $Request, Response $Response): Response => $Response->defer(
+                  static function (Response $Response, Request $Snapshot): void {
+                     $Writer = $Response->open(code: 200, headers: ['Content-Type' => 'text/plain']);
+                     $total = 0;
+                     while (($chunk = $Snapshot->Body->read()) !== null) {
+                        $total += strlen($chunk);
+                        $Writer->write("[{$chunk}]");
+                     }
+                     $seen = $Snapshot->Body->trailers['x-req-trailer'] ?? 'none';
+                     $Writer->close([
+                        'x-req-seen' => is_array($seen) ? $seen[0] : $seen,
+                        'x-total' => (string) $total,
+                     ]);
+                  }
+               ));
+               yield $Router->route('echo', static fn (Request $Request, Response $Response): Response => $Response->defer(
+                  static function (Response $Response, Request $Snapshot): void {
+                     $body = '';
+                     while (($chunk = $Snapshot->Body->read()) !== null) {
+                        $body .= $chunk;
+                     }
+                     $Response->send($body);
+                  }
+               ));
+               yield $Router->route('limit', static fn (Request $Request, Response $Response): Response => $Response->defer(
+                  static function (Response $S, Request $Snap): void {
+                     while ($Snap->Body->read() !== null) {
+                     }
+                     $S->send('ok');
+                  }
+               ), middlewares: [new BodyParser(maxSize: 64)]);
+               yield $Router->route('unread', static fn (Request $Request, Response $Response): Response => $Response->defer(
+                  static function (Response $Response): void {
+                     $Response->sleep(10);
+                     $Response->send('done');
+                  }
+               ));
+            }, methods: 'POST', stream: true);
+
+            yield $Router->route('/*', static function (Request $Request, Response $Response) use (&$hooked, &$holdHooks, &$capSent, &$capHooks, &$armed, &$Pressure, &$connectionCap, &$Retained, &$rsrc21Closed, $Teardown, $Mode, $Decompression, $DecompressionLayered): Response {
             if ($Request->URI === '/decompression' || $Request->URI === '/decompression/layered') {
                $Middleware = $Request->URI === '/decompression/layered' ? $DecompressionLayered : $Decompression;
 
@@ -661,52 +702,6 @@ return new Suite(
                return $Response->send((string) $report);
             }
 
-            // @ Phase 5 live HTTP/2 server streaming routes (8.12)
-            if ($Request->URI === '/stream/auth') {
-               return $Response(code: 401, body: 'unauthorized');
-            }
-            if ($Request->URI === '/stream/duplex') {
-               return $Response->defer(static function (Response $Response, Request $Snapshot): void {
-                  $Writer = $Response->open(code: 200, headers: ['Content-Type' => 'text/plain']);
-                  $total = 0;
-                  while (($chunk = $Snapshot->Body->read()) !== null) {
-                     $total += strlen($chunk);
-                     $Writer->write("[{$chunk}]");
-                  }
-                  $seen = $Snapshot->Body->trailers['x-req-trailer'] ?? 'none';
-                  $Writer->close([
-                     'x-req-seen' => is_array($seen) ? $seen[0] : $seen,
-                     'x-total' => (string) $total,
-                  ]);
-               });
-            }
-            if ($Request->URI === '/stream/echo') {
-               return $Response->defer(static function (Response $Response, Request $Snapshot): void {
-                  $body = '';
-                  while (($chunk = $Snapshot->Body->read()) !== null) {
-                     $body .= $chunk;
-                  }
-                  $Response->send($body);
-               });
-            }
-            if ($Request->URI === '/stream/limit') {
-               return (new BodyParser(maxSize: 64))->process(
-                  $Request,
-                  $Response,
-                  static fn (Request $R, Response $S): Response => $S->defer(static function (Response $S, Request $Snap): void {
-                     while ($Snap->Body->read() !== null) {
-                     }
-                     $S->send('ok');
-                  })
-               );
-            }
-            if ($Request->URI === '/stream/unread') {
-               return $Response->defer(static function (Response $Response): void {
-                  $Response->sleep(10);
-                  $Response->send('done');
-               });
-            }
-
             // # Phase 6 (v1.6.0): live streaming deferral routes (8.13)
             if ($Request->URI === '/phase6/metrics') {
                return $Response->JSON->send([
@@ -731,10 +726,9 @@ return new Suite(
                   $R->SSE->heartbeat = 0;
                   $R->SSE->stream(static function (SSE $SSE) use ($Upstream, $mode): void {
                      $Decoder = new ClientSSE;
-                     $Upstream->request(
-                        method: 'GET',
-                        URI: $mode === 'flood' ? '/upstream/flood' : '/upstream/sse',
-                        Sink: static function (string $chunk, ClientResponse $Up) use ($SSE, $Decoder, $Upstream): null|false {
+                     $Upstream->on(
+                        RequestEvents::Receive,
+                        static function (string $chunk, ClientResponse $Up) use ($SSE, $Decoder, $Upstream): null|false {
                            foreach ($Decoder->feed($chunk) as $Event) {
                               if ($SSE->send($Event->data, event: $Event->event, id: $Event->id) === false) {
                                  $Upstream->cancel($Up);
@@ -745,6 +739,9 @@ return new Suite(
 
                            return null;
                         }
+                     )->request(
+                        method: 'GET',
+                        URI: $mode === 'flood' ? '/upstream/flood' : '/upstream/sse'
                      );
                   }, watermark: $watermark);
                });
@@ -766,10 +763,9 @@ return new Suite(
                   }
                   $buf = '';
                   $count = 0;
-                  $Upstream->request(
-                     method: 'GET',
-                     URI: '/upstream/ndjson',
-                     Sink: static function (string $chunk) use ($Stream, &$buf, &$count): null|false {
+                  $Upstream->on(
+                     RequestEvents::Receive,
+                     static function (string $chunk) use ($Stream, &$buf, &$count): null|false {
                         $buf .= $chunk;
                         while (($nl = strpos($buf, "\n")) !== false) {
                            $line = substr($buf, 0, $nl);
@@ -788,6 +784,9 @@ return new Suite(
 
                         return null;
                      }
+                  )->request(
+                     method: 'GET',
+                     URI: '/upstream/ndjson'
                   );
                   $Stream->close(['x-relayed' => (string) $count]);
                });
@@ -838,6 +837,7 @@ return new Suite(
             }
 
             return $Response->send("method={$Request->method};uri={$Request->URI};protocol={$Request->protocol};body={$Request->input}");
+            });
          }
       );
       // ! These specs exercise the real dispatch pipeline, not the

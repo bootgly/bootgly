@@ -8,9 +8,10 @@
  * --------------------------------------------------------------------------
  */
 
-namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs;
+namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
 
 
+use function array_slice;
 use function count;
 use function explode;
 use function implode;
@@ -32,17 +33,14 @@ use InvalidArgumentException;
 
 /**
  * Compiled route-pattern matcher evaluated at HTTP/2 `HEADERS` time so
- * opt-in routes can dispatch and stream their request bodies incrementally
- * before `END_STREAM`.
+ * routes registered with `Router::route(..., stream: true)` dispatch and
+ * pull-stream their request bodies incrementally before `END_STREAM`.
  *
- * Uses Bootgly's canonical `Router` pattern grammar: exact paths (`'/upload'`),
- * parameterized paths (`'/files/:id'`, `'/files/:id<int>'`,
- * `'/items/:code<alphanum>'`, `'/posts/:slug<slug>'`, `'/blobs/:id<uuid>'`),
- * catch-all tails (`'/ingest/:path*'`, `'/ingest/*'`, `'/*'`), and optional
- * leading HTTP method filters (`'POST /upload'`, `'POST|PUT /files/:id<int>'`).
- *
- * Static paths resolve in O(1) with zero regex execution; dynamic patterns
- * are partitioned by segment count, matching `Router`.
+ * Built automatically by `Router::warm()` via `Matcher::compile()` with full
+ * precedence and grammar parity against `Router::resolve()` (including static
+ * shadow entries, segment-bucketed dynamic routes, inline/pre-set regex
+ * constraints, and catch-all routes), and also constructible directly from
+ * canonical Router pattern strings (`new Matcher(['POST /upload', ...])`).
  */
 final class Matcher
 {
@@ -67,20 +65,33 @@ final class Matcher
    private const string CTLS = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f";
 
    // * Data
-   /** @var array<string, array<string, true>> Exact static paths keyed by method (`''` = any method). */
+   /**
+    * Static paths keyed by method (`''` = any method): `true` = streamed,
+    * `false` = buffered route shadowing a broader streamed entry.
+    *
+    * @var array<string, array<string, bool>>
+    */
    private array $static = [];
    /**
-    * Dynamic routes (`:param` / wildcard `*`).
+    * Dynamic routes partitioned by first literal segment (`''` = param-first)
+    * and segment count (`0` = catch-all), matching `Router::$dynamicCache`.
     *
-    * @var array<int, array{
+    * @var array<string, array<int, array<int, array{
     *    methods: array<int, string>,
     *    prefix: null|string,
     *    prefixLength: int,
-    *    segments: null|int,
-    *    regex: null|string
-    * }>
+    *    regex: null|string,
+    *    stream: bool
+    * }>>>
     */
    private array $dynamic = [];
+   /**
+    * Catch-all (`/*`) method filter: `null` = no streamed catch-all,
+    * `[]` = method-agnostic catch-all, non-empty list = specific methods.
+    *
+    * @var null|array<int, string>
+    */
+   private null|array $catchAll = null;
 
    // * Metadata
    /** Whether any method-agnostic static entry exists. */
@@ -94,8 +105,12 @@ final class Matcher
     *
     * @throws InvalidArgumentException When any pattern is malformed.
     */
-   public function __construct (array $patterns)
+   public function __construct (array $patterns = [])
    {
+      if ($patterns === []) {
+         return;
+      }
+
       $normalized = self::validate($patterns);
 
       foreach ($normalized as $entry) {
@@ -116,23 +131,68 @@ final class Matcher
             continue;
          }
 
+         // ?: Generic catch-all (`/*`)
+         if ($path === '/*') {
+            if ($methods === []) {
+               $this->catchAll = [];
+            }
+            else if ($this->catchAll !== []) {
+               $this->catchAll ??= [];
+               foreach ($methods as $method) {
+                  if (in_array($method, $this->catchAll, true) === false) {
+                     $this->catchAll[] = $method;
+                  }
+               }
+            }
+            continue;
+         }
+
          $this->hasDynamic = true;
 
-         // ?: Simple literal-prefix wildcard (`/*` or `/prefix/*`)
+         // ?: Simple literal-prefix wildcard (`/prefix/*`)
          if (str_contains($path, ':') === false) {
             $prefix = substr($path, 0, -1); // keeps trailing `/`
-            $this->dynamic[] = [
+            $slash = strpos($prefix, '/', 1);
+            $firstSeg = $slash !== false ? substr($prefix, 1, $slash - 1) : substr($prefix, 1);
+            $this->dynamic[$firstSeg][0][] = [
                'methods' => $methods,
                'prefix' => $prefix,
                'prefixLength' => strlen($prefix),
-               'segments' => null,
                'regex' => null,
+               'stream' => true,
             ];
             continue;
          }
 
-         // @ Parameterized route compiled to an anchored PCRE
+         // @ Parameterized route compiled into Router-equivalent segment buckets
          $parts = explode('/', substr($path, 1));
+         $firstSeg = $parts[0][0] === ':' ? '' : $parts[0];
+         $lastIndex = count($parts) - 1;
+
+         // ?: Pure literal-prefix trailing catch-all (`/:path*` or `/prefix/:path*`)
+         $purePrefixCatchAll = $parts[$lastIndex][0] === ':' && str_ends_with($parts[$lastIndex], '*');
+         if ($purePrefixCatchAll) {
+            for ($i = 0; $i < $lastIndex; $i++) {
+               if ($parts[$i][0] === ':') {
+                  $purePrefixCatchAll = false;
+                  break;
+               }
+            }
+         }
+         if ($purePrefixCatchAll) {
+            $prefix = $lastIndex === 0
+               ? '/'
+               : '/' . implode('/', array_slice($parts, 0, -1)) . '/';
+            $this->dynamic[$firstSeg][0][] = [
+               'methods' => $methods,
+               'prefix' => $prefix,
+               'prefixLength' => strlen($prefix),
+               'regex' => null,
+               'stream' => true,
+            ];
+            continue;
+         }
+
          $regexParts = [];
          $wildcard = false;
          foreach ($parts as $part) {
@@ -161,18 +221,51 @@ final class Matcher
          }
 
          $joined = implode('/', $regexParts);
-         $this->dynamic[] = [
+         $segCount = $wildcard ? 0 : count($parts);
+         $this->dynamic[$firstSeg][$segCount][] = [
             'methods' => $methods,
             'prefix' => null,
             'prefixLength' => 0,
-            'segments' => $wildcard ? null : count($parts),
             'regex' => "#\A/{$joined}\z#D",
+            'stream' => true,
          ];
       }
    }
 
    /**
-    * Validate raw `$streamedRoutes` configuration entries.
+    * Build a compiled matcher directly from `Router::warm()`'s resolved tables,
+    * preserving exact `Router::resolve()` precedence (including buffered
+    * routes that shadow broader streamed dynamic or catch-all entries).
+    *
+    * @param array<string, array<string, bool>> $static
+    * @param array<string, array<int, array<int, array{
+    *    methods: array<int, string>,
+    *    prefix: null|string,
+    *    prefixLength: int,
+    *    regex: null|string,
+    *    stream: bool
+    * }>>> $dynamic
+    * @param null|array<int, string> $catchAll
+    */
+   public static function compile (
+      array $static,
+      array $dynamic,
+      null|array $catchAll
+   ): self
+   {
+      $Matcher = new self;
+      $Matcher->static = $static;
+      $Matcher->agnostic = isSet($static['']);
+      $Matcher->dynamic = $dynamic;
+      $Matcher->hasDynamic = $dynamic !== [];
+      $Matcher->catchAll = $catchAll;
+
+      // :
+      return $Matcher;
+   }
+
+   /**
+    * Validate raw route pattern strings.
     *
     * @param array<array-key, mixed> $patterns
     *
@@ -187,12 +280,12 @@ final class Matcher
       foreach ($patterns as $index => $pattern) {
          if (is_string($pattern) === false || $pattern === '') {
             throw new InvalidArgumentException(
-               "`streamedRoutes` entry #{$index} must be a non-empty route pattern string."
+               "Streamed route pattern entry #{$index} must be a non-empty route pattern string."
             );
          }
          if (strcspn($pattern, self::CTLS) !== strlen($pattern)) {
             throw new InvalidArgumentException(
-               "`streamedRoutes` entry #{$index} contains control characters."
+               "Streamed route pattern entry #{$index} contains control characters."
             );
          }
 
@@ -206,14 +299,14 @@ final class Matcher
             $path = substr($pattern, $space + 1);
             if ($methodSpec === '' || $path === '' || str_contains($path, ' ')) {
                throw new InvalidArgumentException(
-                  "`streamedRoutes` pattern '{$pattern}' has an invalid method/path layout."
+                  "Streamed route pattern '{$pattern}' has an invalid method/path layout."
                );
             }
 
             foreach (explode('|', $methodSpec) as $method) {
                if (isSet(self::METHODS[$method]) === false) {
                   throw new InvalidArgumentException(
-                     "`streamedRoutes` pattern '{$pattern}' names unsupported HTTP method '{$method}'."
+                     "Streamed route pattern '{$pattern}' names unsupported HTTP method '{$method}'."
                   );
                }
                if (in_array($method, $methods, true) === false) {
@@ -229,7 +322,7 @@ final class Matcher
             || str_contains($path, ' ')
          ) {
             throw new InvalidArgumentException(
-               "`streamedRoutes` pattern '{$pattern}' must specify an absolute path without query, fragment, or whitespace."
+               "Streamed route pattern '{$pattern}' must specify an absolute path without query, fragment, or whitespace."
             );
          }
 
@@ -238,7 +331,7 @@ final class Matcher
             $path = rtrim($path, '/');
             if ($path === '') {
                throw new InvalidArgumentException(
-                  "`streamedRoutes` pattern '{$pattern}' contains empty path segments."
+                  "Streamed route pattern '{$pattern}' contains empty path segments."
                );
             }
          }
@@ -249,13 +342,13 @@ final class Matcher
             foreach ($segments as $segIndex => $segment) {
                if ($segment === '') {
                   throw new InvalidArgumentException(
-                     "`streamedRoutes` pattern '{$pattern}' contains an empty path segment."
+                     "Streamed route pattern '{$pattern}' contains an empty path segment."
                   );
                }
                if ($segment === '*') {
                   if ($segIndex !== $lastIndex) {
                      throw new InvalidArgumentException(
-                        "`streamedRoutes` pattern '{$pattern}' allows wildcard `*` only as the final segment."
+                        "Streamed route pattern '{$pattern}' allows wildcard `*` only as the final segment."
                      );
                   }
                   continue;
@@ -264,26 +357,26 @@ final class Matcher
                   $spec = substr($segment, 1);
                   if (str_contains($spec, ':')) {
                      throw new InvalidArgumentException(
-                        "`streamedRoutes` pattern '{$pattern}' uses unsupported parameter syntax '{$segment}'; use canonical Router syntax `:name<type>` (e.g. `:id<int>`)."
+                        "Streamed route pattern '{$pattern}' uses unsupported parameter syntax '{$segment}'; use canonical Router syntax `:name<type>` (e.g. `:id<int>`)."
                      );
                   }
                   if (str_ends_with($spec, '*')) {
                      if ($segIndex !== $lastIndex) {
                         throw new InvalidArgumentException(
-                           "`streamedRoutes` pattern '{$pattern}' allows catch-all param '{$segment}' only as the final segment."
+                           "Streamed route pattern '{$pattern}' allows catch-all param '{$segment}' only as the final segment."
                         );
                      }
                      $paramName = substr($spec, 0, -1);
                      if (preg_match('/\A[A-Za-z_][A-Za-z0-9_]*\z/', $paramName) !== 1) {
                         throw new InvalidArgumentException(
-                           "`streamedRoutes` pattern '{$pattern}' has an invalid catch-all parameter name '{$segment}'."
+                           "Streamed route pattern '{$pattern}' has an invalid catch-all parameter name '{$segment}'."
                         );
                      }
                      continue;
                   }
                   if (str_contains($spec, '*')) {
                      throw new InvalidArgumentException(
-                        "`streamedRoutes` pattern '{$pattern}' allows `*` only as a trailing catch-all modifier on a parameter (`:name*`)."
+                        "Streamed route pattern '{$pattern}' allows `*` only as a trailing catch-all modifier on a parameter (`:name*`)."
                      );
                   }
                   if (str_ends_with($spec, '>') && ($angle = strpos($spec, '<')) !== false) {
@@ -291,31 +384,31 @@ final class Matcher
                      $constraint = substr($spec, $angle + 1, -1);
                      if (preg_match('/\A[A-Za-z_][A-Za-z0-9_]*\z/', $paramName) !== 1) {
                         throw new InvalidArgumentException(
-                           "`streamedRoutes` pattern '{$pattern}' has an invalid parameter name '{$segment}'."
+                           "Streamed route pattern '{$pattern}' has an invalid parameter name '{$segment}'."
                         );
                      }
                      if (isSet(self::CONSTRAINTS[$constraint]) === false) {
                         throw new InvalidArgumentException(
-                           "`streamedRoutes` pattern '{$pattern}' has an unknown parameter constraint '<{$constraint}>'."
+                           "Streamed route pattern '{$pattern}' has an unknown parameter constraint '<{$constraint}>'."
                         );
                      }
                      continue;
                   }
                   if (preg_match('/\A[A-Za-z_][A-Za-z0-9_]*\z/', $spec) !== 1) {
                      throw new InvalidArgumentException(
-                        "`streamedRoutes` pattern '{$pattern}' has an invalid parameter segment '{$segment}'."
+                        "Streamed route pattern '{$pattern}' has an invalid parameter segment '{$segment}'."
                      );
                   }
                   continue;
                }
                if (str_contains($segment, '*')) {
                   throw new InvalidArgumentException(
-                     "`streamedRoutes` pattern '{$pattern}' allows wildcard `*` only as a standalone final segment."
+                     "Streamed route pattern '{$pattern}' allows wildcard `*` only as a standalone final segment."
                   );
                }
                if (str_contains($segment, ':')) {
                   throw new InvalidArgumentException(
-                     "`streamedRoutes` pattern '{$pattern}' has a misplaced colon in segment '{$segment}'."
+                     "Streamed route pattern '{$pattern}' has a misplaced colon in segment '{$segment}'."
                   );
                }
             }
@@ -346,43 +439,67 @@ final class Matcher
          }
       }
 
-      // 1. O(1) static path lookup
-      if (isSet($this->static[$method][$path])) {
-         return true;
+      // 1. O(1) static path lookup (method-specific shadows agnostic)
+      $hit = $this->static[$method][$path] ?? null;
+      if ($hit !== null) {
+         return $hit;
       }
-      if ($this->agnostic && isSet($this->static[''][$path])) {
-         return true;
-      }
-
-      // 2. Dynamic / wildcard lookup
-      if ($this->hasDynamic === false) {
-         return false;
-      }
-
-      $segCount = $path === '/' ? 0 : substr_count($path, '/');
-
-      foreach ($this->dynamic as $entry) {
-         if ($entry['methods'] !== [] && in_array($method, $entry['methods'], true) === false) {
-            continue;
+      if ($this->agnostic) {
+         $hit = $this->static[''][$path] ?? null;
+         if ($hit !== null) {
+            return $hit;
          }
+      }
 
-         if ($entry['prefix'] !== null) {
-            if (
-               $entry['prefixLength'] === 1
-               || (strlen($path) > $entry['prefixLength'] && str_starts_with($path, $entry['prefix']))
-            ) {
-               return true;
+      // 2. Dynamic / wildcard lookup (same bucket precedence as Router::resolve())
+      if ($this->hasDynamic && $path !== '' && $path !== '/') {
+         $slash = strpos($path, '/', 1);
+         $first = $slash !== false ? substr($path, 1, $slash - 1) : substr($path, 1);
+         $segCount = substr_count($path, '/');
+
+         for ($bucketIdx = 0; $bucketIdx < 2; $bucketIdx++) {
+            $segBucket = $bucketIdx === 0
+               ? ($this->dynamic[$first] ?? null)
+               : ($this->dynamic[''] ?? null);
+            if ($segBucket === null) {
+               continue;
             }
-            continue;
-         }
 
-         if ($entry['segments'] !== null && $entry['segments'] !== $segCount) {
-            continue;
-         }
+            for ($scIdx = 0; $scIdx < 2; $scIdx++) {
+               $bucket = $scIdx === 0
+                  ? ($segBucket[$segCount] ?? null)
+                  : ($segBucket[0] ?? null);
+               if ($bucket === null) {
+                  continue;
+               }
 
-         if ($entry['regex'] !== null && preg_match($entry['regex'], $path) === 1) {
-            return true;
+               foreach ($bucket as $entry) {
+                  if ($entry['methods'] !== [] && in_array($method, $entry['methods'], true) === false) {
+                     continue;
+                  }
+
+                  if ($entry['prefix'] !== null) {
+                     if (
+                        strlen($path) > $entry['prefixLength']
+                        && str_starts_with($path, $entry['prefix'])
+                        && str_contains($path, "\n") === false
+                     ) {
+                        return $entry['stream'];
+                     }
+                     continue;
+                  }
+
+                  if ($entry['regex'] !== null && preg_match($entry['regex'], $path) === 1) {
+                     return $entry['stream'];
+                  }
+               }
+            }
          }
+      }
+
+      // 3. Catch-all (`/*`) fallback
+      if ($this->catchAll !== null) {
+         return $this->catchAll === [] || in_array($method, $this->catchAll, true);
       }
 
       // :

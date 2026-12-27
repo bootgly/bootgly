@@ -76,6 +76,11 @@ final readonly class Registration
     * Which lookup dispatches the route.
     */
    public Kinds $Kind;
+   /**
+    * Whether the route opts into HTTP/2 request-body streaming (dispatched at
+    * `HEADERS` time so the handler pulls chunks via `$Request->Body->read()`).
+    */
+   public bool $stream;
 
 
    /**
@@ -93,7 +98,8 @@ final readonly class Registration
       array $Middlewares,
       array $parameters,
       null|array $cache,
-      Kinds $Kind
+      Kinds $Kind,
+      bool $stream = false
    )
    {
       // * Config
@@ -105,5 +111,6 @@ final readonly class Registration
       $this->parameters = $parameters;
       $this->cache = $cache;
       $this->Kind = $Kind;
+      $this->stream = $stream;
    }
 }

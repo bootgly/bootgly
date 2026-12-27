@@ -31,6 +31,8 @@ use function fclose;
 use function fread;
 use function fwrite;
 use function microtime;
+use function ob_get_clean;
+use function ob_start;
 use function pack;
 use function pcntl_fork;
 use function pcntl_waitpid;
@@ -61,7 +63,9 @@ use function substr;
 use function unlink;
 use function unpack;
 use function usleep;
+use function var_dump;
 use Fiber;
+use Generator;
 use InvalidArgumentException;
 use LogicException;
 use ReflectionProperty;
@@ -79,6 +83,7 @@ use Bootgly\WPI\Modules\HTTP2\Settings;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Configs;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Events;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Events as RequestEvents;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response;
 
 
@@ -432,68 +437,59 @@ return new Test(
          ): void {
             Fiber::suspend();
             try {
-               $RIdleOk = $Emb->request(
-                  'GET',
-                  '/idle-ok',
-                  Sink: static function (string $c) use (&$idleGot): void {
-                     if ($idleGot === '') {
-                        Fiber::suspend(new Delay(0.32)); // > 0.18s idleTimeout while reactor ticks!
-                     }
-                     $idleGot .= $c;
-                  },
-                  idleTimeout: 0.18
-               );
+               $Emb->idleTimeout = 0.18;
+               $RIdleOk = $Emb->on(RequestEvents::Receive, static function (string $c) use (&$idleGot): void {
+                  if ($idleGot === '') {
+                     Fiber::suspend(new Delay(0.32)); // > 0.18s idleTimeout while reactor ticks!
+                  }
+                  $idleGot .= $c;
+               })->request('GET', '/idle-ok');
 
                $srcStep = 0;
-               $RIdleSrcOk = $Emb->request(
-                  'POST',
-                  '/idle-src-ok',
-                  Source: static function () use (&$srcStep): null|string {
-                     if ($srcStep === 0) {
-                        $srcStep = 1;
-                        Fiber::suspend(new Delay(0.32)); // > 0.18s idleTimeout while reactor ticks!
-                        return 'abc';
-                     }
-                     return null;
-                  },
-                  idleTimeout: 0.18
-               );
+               $RIdleSrcOk = $Emb->on(RequestEvents::Send, static function () use (&$srcStep): null|string {
+                  if ($srcStep === 0) {
+                     $srcStep = 1;
+                     Fiber::suspend(new Delay(0.32)); // > 0.18s idleTimeout while reactor ticks!
+                     return 'abc';
+                  }
+                  return null;
+               })->request('POST', '/idle-src-ok');
 
                // Backpressure on HTTP/1.1 pauses $idleTimeout: sibling B suspends 250 ms while A (idleTimeout 0.10s) hits 64 KiB pause
                $Emb->configure(new Configs(host: '127.0.0.1', port: $Emb->port ?? 80, pool: ['max' => 4], enableHTTP2: false));
                $Emb->batch();
-               $RBpB = $Emb->request('GET', '/bp-idle-b', Sink: static function (): void {
+               $Emb->idleTimeout = 1.0;
+               $RBpB = $Emb->on(RequestEvents::Receive, static function (): void {
                   Fiber::suspend(new Delay(0.25));
-               }, idleTimeout: 1.0);
-               $RBpA = $Emb->request('GET', '/bp-idle-a', Sink: static function (string $c) use (&$bpGotA): void {
+               })->request('GET', '/bp-idle-b');
+               $Emb->idleTimeout = 0.10;
+               $RBpA = $Emb->on(RequestEvents::Receive, static function (string $c) use (&$bpGotA): void {
                   $bpGotA += strlen($c);
-               }, idleTimeout: 0.10);
+               })->request('GET', '/bp-idle-a');
+               $Emb->idleTimeout = 0;
                $Emb->drain();
 
-               // Wire EOF arriving while $Sink is suspended on last chunk must NOT prematurely complete or mutate trailers mid-$Sink
+               // Wire EOF arriving while Receive is suspended on last chunk must NOT prematurely complete or mutate trailers mid-Receive
                try {
-                  $Emb->request('GET', '/eof-race', Sink: static function (string $c, Response $R) use (
+                  $Emb->on(RequestEvents::Receive, static function (string $c, Response $R) use (
                      &$eofRaceTrailersInSink, &$REofRace
                   ): never {
                      $REofRace = $R;
                      Fiber::suspend(new Delay(0.12));
                      $eofRaceTrailersInSink = $R->trailers;
                      throw new RuntimeException('eof-race-boom');
-                  });
+                  })->request('GET', '/eof-race');
                }
                catch (RuntimeException $E) {
                   $eofRaceCaught = $E->getMessage() === 'eof-race-boom';
                }
 
                $t0 = microtime(true);
-               $RIdleFail = $Emb->request(
-                  'GET',
-                  '/idle-stall',
-                  Sink: static function (string $c) use (&$stallGot): void {
-                     $stallGot .= $c;
-                  },
-                  idleTimeout: 0.18
-               );
+               $Emb->idleTimeout = 0.18;
+               $RIdleFail = $Emb->on(RequestEvents::Receive, static function (string $c) use (&$stallGot): void {
+                  $stallGot .= $c;
+               })->request('GET', '/idle-stall');
+               $Emb->idleTimeout = 0;
                $stallWall = microtime(true) - $t0;
             }
             finally {
@@ -528,12 +524,12 @@ return new Test(
          $Client->configure(new Configs(host: '127.0.0.1', port: $port, enableHTTP2: false));
          $Client->timeout = 5;
 
-         // @ 1c. Throwing $Sink and throwing $Source cancel cleanly and next call works
+         // @ 1c. Throwing Receive and throwing Send cancel cleanly and next call works
          $sinkThrew = false;
          try {
-            $Client->request('GET', '/throw-sink', Sink: static function (): never {
+            $Client->on(RequestEvents::Receive, static function (): never {
                throw new RuntimeException('sink-boom');
-            });
+            })->request('GET', '/throw-sink');
          }
          catch (RuntimeException $E) {
             $sinkThrew = $E->getMessage() === 'sink-boom';
@@ -542,9 +538,9 @@ return new Test(
 
          $sourceThrew = false;
          try {
-            $Client->request('POST', '/throw-source', Source: static function (): never {
+            $Client->on(RequestEvents::Send, static function (): never {
                throw new RuntimeException('source-boom');
-            });
+            })->request('POST', '/throw-source');
          }
          catch (RuntimeException $E) {
             $sourceThrew = $E->getMessage() === 'source-boom';
@@ -558,17 +554,32 @@ return new Test(
                && $sourceThrew
                && $RAfterSourceThrow->code === 200
                && $RAfterSourceThrow->Body->raw === 'ok',
-            description: 'HTTP/1.1 throwing $Sink and throwing $Source cancel cleanly and keep the client usable'
+            description: 'HTTP/1.1 throwing Receive and throwing Send cancel cleanly and keep the client usable'
          );
 
-         // @ 1d. Re-entrancy guard blocks request(), batch(), drain(), abort() BEFORE dispatch
-         $blocked = ['req' => false, 'batch' => false, 'drain' => false, 'abort' => false, 'src' => false];
-         $Client->request('GET', '/ok', Sink: static function () use ($Client, &$blocked): void {
+         // @ 1d. Re-entrancy guard blocks request(), on(), forget(), batch(), drain(), abort() BEFORE mutating/dispatching (SEC-2 / C2-2)
+         $blocked = ['req' => false, 'on' => false, 'forget' => false, 'batch' => false, 'drain' => false, 'abort' => false, 'src' => false];
+         $hijacked = false;
+         $Client->on(RequestEvents::Receive, static function () use ($Client, &$blocked, &$hijacked): void {
             try {
                $Client->request('GET', '/reentrant-probe');
             }
             catch (LogicException) {
                $blocked['req'] = true;
+            }
+            try {
+               $Client->on(RequestEvents::Receive, static function () use (&$hijacked): void {
+                  $hijacked = true;
+               })->request('GET', '/reentrant-probe');
+            }
+            catch (LogicException) {
+               $blocked['on'] = true;
+            }
+            try {
+               $Client->forget();
+            }
+            catch (LogicException) {
+               $blocked['forget'] = true;
             }
             try {
                $Client->batch();
@@ -588,9 +599,10 @@ return new Test(
             catch (LogicException) {
                $blocked['abort'] = true;
             }
-         });
+         })->request('GET', '/ok');
+         $RAfterReentOn = $Client->request('GET', '/ok');
          $doneSrc = false;
-         $Client->request('POST', '/ok', Source: static function () use ($Client, &$blocked, &$doneSrc): null|string {
+         $Client->on(RequestEvents::Send, static function () use ($Client, &$blocked, &$doneSrc): null|string {
             if ($doneSrc) {
                return null;
             }
@@ -602,147 +614,152 @@ return new Test(
                $blocked['src'] = true;
             }
             return 'x';
-         });
+         })->request('POST', '/ok');
          $RHits = $Client->request('GET', '/reentrant-hits');
 
          yield assert(
             assertion: $blocked['req']
+               && $blocked['on']
+               && $blocked['forget']
                && $blocked['batch']
                && $blocked['drain']
                && $blocked['abort']
                && $blocked['src']
+               && $hijacked === false
+               && $RAfterReentOn->code === 200
+               && $RAfterReentOn->Body->raw === 'ok'
                && $RHits->Body->raw === '0',
-            description: 'Re-entrant calls inside $Sink or $Source throw LogicException before dispatching any request'
+            description: 'Re-entrant calls (request/on/forget/batch/drain/abort) inside Receive or Send throw LogicException without leaking handlers or dispatching'
          );
 
          // @ 1e. Same-origin, close-delimited, cross-origin (+ cancel on target hop) redirects,
-         //       early-401 pool isolation, mid-Source 303 non-smuggling, truncated cross-origin 303 no-retry,
-         //       POST+$Source 302->GET, retryOn, replay rules and argument validations
+         //       early-401 pool isolation, mid-Send 303 non-smuggling, truncated cross-origin 303 no-retry,
+         //       POST+Send 302->GET, retryOn, replay rules and argument validations
          $redirBody = '';
-         $RRedir = $Client->request('GET', '/redir', Sink: static function (string $c) use (&$redirBody): void {
+         $RRedir = $Client->on(RequestEvents::Receive, static function (string $c) use (&$redirBody): void {
             $redirBody .= $c;
-         });
+         })->request('GET', '/redir');
 
-         // Close-delimited 302 with $Sink follows cleanly and keeps Body->raw === ''
+         // Close-delimited 302 with Receive follows cleanly and keeps Body->raw === ''
          $closeDelimBody = '';
-         $RCloseDelim = $Client->request('GET', '/redir-close-delim', Sink: static function (string $c) use (&$closeDelimBody): void {
+         $RCloseDelim = $Client->on(RequestEvents::Receive, static function (string $c) use (&$closeDelimBody): void {
             $closeDelimBody .= $c;
-         });
+         })->request('GET', '/redir-close-delim');
 
-         // Cross-origin 302 with $Sink follows cleanly & strips Authorization
+         // Cross-origin 302 with Receive follows cleanly & strips Authorization
          $xBody = '';
-         $RXOrigin = $Client->request('GET', '/xredir', ['Authorization' => 'Bearer SECRET'], Sink: static function (string $c) use (&$xBody): void {
+         $RXOrigin = $Client->on(RequestEvents::Receive, static function (string $c) use (&$xBody): void {
             $xBody .= $c;
-         });
+         })->request('GET', '/xredir', ['Authorization' => 'Bearer SECRET']);
 
-         // Cross-origin 302 with cancel($R) inside $Sink on the target hop
+         // Cross-origin 302 with cancel($R) inside Receive on the target hop
          $xCancelRet = null;
-         $RXCancel = $Client->request('GET', '/xredir-cancel', Sink: static function (string $c, Response $R) use ($Client, &$xCancelRet): void {
+         $RXCancel = $Client->on(RequestEvents::Receive, static function (string $c, Response $R) use ($Client, &$xCancelRet): void {
             $xCancelRet = $Client->cancel($R);
-         });
+         })->request('GET', '/xredir-cancel');
 
-         // Early keep-alive 401 to unfinished $Source with pool max=1: socket MUST close (never reused for queued /victim!)
+         // Early keep-alive 401 to unfinished Send with pool max=1: socket MUST close (never reused for queued /victim!)
          $ClientPool = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
          $ClientPool->configure(new Configs(host: '127.0.0.1', port: $port, pool: ['max' => 1], enableHTTP2: false));
          $ClientPool->timeout = 3;
          $earlyStep = 0;
          $ClientPool->batch();
-         $R401 = $ClientPool->request('POST', '/early-401', Source: static function () use (&$earlyStep): null|string {
+         $R401 = $ClientPool->on(RequestEvents::Send, static function () use (&$earlyStep): null|string {
             if ($earlyStep === 0) {
                $earlyStep = 1;
                return 'SENSITIVE_PAYLOAD';
             }
             return ''; // Keep body unfinished when 401 keep-alive arrives!
-         });
+         })->request('POST', '/early-401');
          $RVictim = $ClientPool->request('GET', '/victim');
          $ClientPool->drain();
          $RSlowB = $ClientPool->request('GET', '/slow-batch');
          $ClientPool->abort();
 
-         // Same-origin keep-alive 303 mid-$Source dials a fresh socket (no request smuggling onto POST socket)
+         // Same-origin keep-alive 303 mid-Send dials a fresh socket (no request smuggling onto POST socket)
          $midStep = 0;
-         $RMid303 = $Client->request('POST', '/mid-src-303', Source: static function () use (&$midStep): null|string {
+         $RMid303 = $Client->on(RequestEvents::Send, static function () use (&$midStep): null|string {
             if ($midStep === 0) {
                $midStep = 1;
                return 'PART1';
             }
             return ''; // Keep body unfinished until 303 arrives!
-         });
+         })->request('POST', '/mid-src-303');
 
-         // POST + $Source 302 -> GET drops $Source and Transfer-Encoding
+         // POST + Send 302 -> GET drops Send and Transfer-Encoding
          $p302 = ['body'];
-         $RPost302 = $Client->request('POST', '/post-302', Source: static function () use (&$p302): null|string {
+         $RPost302 = $Client->on(RequestEvents::Send, static function () use (&$p302): null|string {
             return array_shift($p302);
-         });
+         })->request('POST', '/post-302');
 
          $Client->maxRetries = 2;
          $Client->retryDelay = 0.02;
          $Client->retryJitter = 0;
          $Client->retryOn = [503];
 
-         // Truncated cross-origin 303 on POST + $Sink MUST NOT retry as GET /foreign-on-a against Origin A
-         $RTrunc303 = $Client->request('POST', '/trunc-303', [], 'important', Sink: static function (): void {});
+         // Truncated cross-origin 303 on POST + Receive MUST NOT retry as GET /foreign-on-a against Origin A
+         $RTrunc303 = $Client->on(RequestEvents::Receive, static function (): void {})->request('POST', '/trunc-303', [], 'important');
 
          $retryBody = '';
-         $RRetry = $Client->request('GET', '/retry503', Sink: static function (string $c) use (&$retryBody): void {
+         $RRetry = $Client->on(RequestEvents::Receive, static function (string $c) use (&$retryBody): void {
             $retryBody .= $c;
-         });
+         })->request('GET', '/retry503');
 
-         // retryOn 503 with already-read $Source MUST NOT replay
+         // retryOn 503 with already-read Send MUST NOT replay
          $rSrc = ['data'];
-         $RRetryReadSrc = $Client->request('POST', '/retry-read-src', Source: static function () use (&$rSrc): null|string {
+         $RRetryReadSrc = $Client->on(RequestEvents::Send, static function () use (&$rSrc): null|string {
             return array_shift($rSrc);
-         });
+         })->request('POST', '/retry-read-src');
 
          // Truncated after first chunk delivered → MUST NOT retry
          $dropBody = '';
-         $RDrop = $Client->request('GET', '/drop', Sink: static function (string $c) use (&$dropBody): void {
+         $RDrop = $Client->on(RequestEvents::Receive, static function (string $c) use (&$dropBody): void {
             $dropBody .= $c;
-         });
+         })->request('GET', '/drop');
 
-         // 307 on POST after $Source was already read → stays 307, never replayed
+         // 307 on POST after Send was already read → stays 307, never replayed
          $srcParts = ['abc'];
-         $R307 = $Client->request('POST', '/redir307', Source: static function () use (&$srcParts): null|string {
+         $R307 = $Client->on(RequestEvents::Send, static function () use (&$srcParts): null|string {
             return array_shift($srcParts);
-         });
+         })->request('POST', '/redir307');
 
          $Client->maxRetries = 0;
          $RStats = $Client->request('GET', '/stats');
 
-         // R4-B2 + T5-3: H1 discarding 302 / retryOn 503 with $Sink MUST enforce maxResponseBytes on single-read CL, head-only CL fast-fail & chunked-extension bodies
+         // R4-B2 + T5-3: H1 discarding 302 / retryOn 503 with Receive MUST enforce maxResponseBytes on single-read CL, head-only CL fast-fail & chunked-extension bodies
          $Client->maxResponseBytes = 500;
-         $RBig302Cl = $Client->request('GET', '/big-302-cl', Sink: static function (): void {});
-         $RBig302ClHead = $Client->request('GET', '/big-302-cl-head', Sink: static function (): void {});
-         $RBig302Ext = $Client->request('GET', '/big-302-ext', Sink: static function (): void {});
+         $RBig302Cl = $Client->on(RequestEvents::Receive, static function (): void {})->request('GET', '/big-302-cl');
+         $RBig302ClHead = $Client->on(RequestEvents::Receive, static function (): void {})->request('GET', '/big-302-cl-head');
+         $RBig302Ext = $Client->on(RequestEvents::Receive, static function (): void {})->request('GET', '/big-302-ext');
          $Client->maxRetries = 1;
-         $RBig503Cl = $Client->request('GET', '/big-503-cl', Sink: static function (): void {});
+         $RBig503Cl = $Client->on(RequestEvents::Receive, static function (): void {})->request('GET', '/big-503-cl');
          $Client->maxRetries = 0;
          $Client->maxResponseBytes = 10_485_760;
 
-         // R5-B3: H1 $Source-only (no $Sink) screens early 301 head immediately (stops upload on refused & followed redirects!)
+         // R5-B3: H1 Send-only (no Receive) screens early 301 head immediately (stops upload on refused & followed redirects!)
          $ClientPin = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
          $ClientPin->configure(new Configs(host: '127.0.0.1', port: $port, enableHTTP2: false));
          $ClientPin->timeout = 3;
          $ClientPin->pin();
          $h1RefusedCalls = 0;
-         $RH1Src301Refused = $ClientPin->request('POST', '/h1-src-301-refused', Source: static function () use (&$h1RefusedCalls): null|string {
+         $RH1Src301Refused = $ClientPin->on(RequestEvents::Send, static function () use (&$h1RefusedCalls): null|string {
             if ($h1RefusedCalls >= 10) {
                return null;
             }
             $h1RefusedCalls++;
             return str_repeat('S', 65_536);
-         });
+         })->request('POST', '/h1-src-301-refused');
          $ClientPin->abort();
          $h1RedirCalls = 0;
-         $RH1Src301Redir = $Client->request('POST', '/h1-src-301-redir', Source: static function () use (&$h1RedirCalls): null|string {
+         $RH1Src301Redir = $Client->on(RequestEvents::Send, static function () use (&$h1RedirCalls): null|string {
             if ($h1RedirCalls >= 10) {
                return null;
             }
             $h1RedirCalls++;
             return str_repeat('S', 65_536);
-         });
+         })->request('POST', '/h1-src-301-redir');
 
-         // R6-B1: batch-mode cross-origin/closing 302 MUST invoke $Client->Redirection strictly once per hop ($Sink AND $Source-only)
+         // R6-B1: batch-mode cross-origin/closing 302 MUST invoke $Client->Redirection strictly once per hop (Receive AND Send-only)
          $ClientRedir = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
          $ClientRedir->configure(new Configs(host: '127.0.0.1', port: $port, enableHTTP2: false));
          $ClientRedir->timeout = 3;
@@ -751,18 +768,18 @@ return new Test(
             return (++$h1BatchSinkCalls) === 1;
          };
          $ClientRedir->batch();
-         $RH1BatchSink302 = $ClientRedir->request('GET', '/xredir', Sink: static function (): void {});
+         $RH1BatchSink302 = $ClientRedir->on(RequestEvents::Receive, static function (): void {})->request('GET', '/xredir');
          $ClientRedir->drain();
          $h1BatchSrcCalls = 0;
          $ClientRedir->Redirection = static function () use (&$h1BatchSrcCalls): bool {
             return (++$h1BatchSrcCalls) === 1;
          };
          $ClientRedir->batch();
-         $RH1BatchSrc302 = $ClientRedir->request('POST', '/h1-src-301-refused', Source: static fn (): string => '');
+         $RH1BatchSrc302 = $ClientRedir->on(RequestEvents::Send, static fn (): string => '')->request('POST', '/h1-src-301-refused');
          $ClientRedir->drain();
          $ClientRedir->abort();
 
-         // R5-B2 (C5-1 on H1): suspended $Source returning null after early 413 response with declared Content-Length MUST NOT throw!
+         // R5-B2 (C5-1 on H1): suspended Send returning null after early 413 response with declared Content-Length MUST NOT throw!
          $Host413 = new TCP_Client_CLI(TCP_Client_CLI::MODE_TEST);
          $Event413 = $Host413->Event;
          $Emb413 = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_EMBEDDED);
@@ -775,18 +792,15 @@ return new Test(
          $Fiber413 = new Fiber(static function () use ($Emb413, $Event413, &$REarly413H1, &$early413H1Body): void {
             Fiber::suspend();
             try {
-               $REarly413H1 = $Emb413->request(
-                  'POST',
-                  '/early-413-cl',
-                  ['Content-Length' => '100'],
-                  Sink: static function (string $c) use (&$early413H1Body): void {
+               $REarly413H1 = $Emb413
+                  ->on(RequestEvents::Receive, static function (string $c) use (&$early413H1Body): void {
                      $early413H1Body .= $c;
-                  },
-                  Source: static function (): null {
+                  })
+                  ->on(RequestEvents::Send, static function (): null {
                      Fiber::suspend(new Delay(0.08));
                      return null;
-                  }
-               );
+                  })
+                  ->request('POST', '/early-413-cl', ['Content-Length' => '100']);
             }
             finally {
                $Emb413->abort();
@@ -797,56 +811,279 @@ return new Test(
          $Event413->schedule($Fiber413);
          $Event413->loop();
 
-         // Argument validations (including event-driven $Source-only LogicException)
+         // Argument & API contract validations (body+Send, Generator+Send, idleTimeout hook, key guards, event-driven exclusions)
          $badBoth = false;
          try {
-            $Client->request('POST', '/ok', [], 'body', Source: static fn (): null => null);
+            $Client->on(RequestEvents::Send, static fn (): null => null)->request('POST', '/ok', [], 'body');
          }
          catch (InvalidArgumentException) {
             $badBoth = true;
          }
+         $badGenBoth = false;
+         try {
+            $Client->on(RequestEvents::Send, static fn (): null => null)->request('POST', '/ok', [], (static function (): Generator {
+               yield 'x';
+            })());
+         }
+         catch (InvalidArgumentException) {
+            $badGenBoth = true;
+         }
+         $badEmptyKey = false;
+         try {
+            $Client->on(RequestEvents::Receive, static function (): void {}, key: '');
+         }
+         catch (InvalidArgumentException) {
+            $badEmptyKey = true;
+         }
+         $badUnknownKey = false;
+         try {
+            $Client->request('GET', '/ok', key: 'missing');
+         }
+         catch (InvalidArgumentException) {
+            $badUnknownKey = true;
+         }
+         $badClientKey = false;
+         try {
+            $Client->on(Events::ResponseReceive, static function (): void {}, key: 'bad');
+         }
+         catch (InvalidArgumentException) {
+            $badClientKey = true;
+         }
+         $badMixOrder = false;
+         $Mix = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
+         $secretToken = 'BEARER_SECRET_D34_TOKEN';
+         $Mix->on(RequestEvents::Receive, static function () use ($secretToken): void {
+            $_ = $secretToken;
+         }, key: 'k');
+         $Mix->on(RequestEvents::Receive, static function () use ($secretToken): void {
+            $_ = $secretToken;
+         });
+         // SEC-6: #[Secret] masks $nextStream and $streamHandlers in Redactable debug dumps
+         ob_start();
+         var_dump($Mix);
+         $dumpStr = (string) ob_get_clean();
+         $secretRedactedOk = str_contains($dumpStr, $secretToken) === false;
+         try {
+            $Mix->on(Events::ResponseReceive, static function (): void {});
+         }
+         catch (LogicException) {
+            $badMixOrder = true;
+         }
+         // M2 / M6 / M7: no-arg forget() clears only one-shot; selective forget() prunes empty bucket; invalid forget() args throw
+         $Mix->forget();
+         $forgetInvalidEventThrew = false;
+         try {
+            $Mix->forget(Events::ResponseReceive);
+         }
+         catch (InvalidArgumentException) {
+            $forgetInvalidEventThrew = true;
+         }
+         $forgetEmptyKeyThrew = false;
+         try {
+            $Mix->forget(key: '');
+         }
+         catch (InvalidArgumentException) {
+            $forgetEmptyKeyThrew = true;
+         }
+         $Mix->forget(RequestEvents::Receive, key: 'k');
+         // Empty bucket pruned -> switching to event-driven now succeeds (M6)
+         $Mix->on(Events::ResponseReceive, static function (): void {});
+         $pruneThenEventOk = true;
+
+         // M14 / M15b: standalone abort()/dispose() clears pending one-shot $nextStream while keeping named $streamHandlers
+         $DispStandalone = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
+         $DispStandalone->configure(new Configs(host: '127.0.0.1', port: $port, enableHTTP2: false));
+         $oneShotCalledAfterAbort = false;
+         $keyedCalledAfterAbort = false;
+         $DispStandalone->on(RequestEvents::Receive, static function () use (&$oneShotCalledAfterAbort): void {
+            $oneShotCalledAfterAbort = true;
+         });
+         $DispStandalone->on(RequestEvents::Receive, static function () use (&$keyedCalledAfterAbort): void {
+            $keyedCalledAfterAbort = true;
+         }, key: 'stay');
+         $DispStandalone->abort();
+         $RAfterStandaloneAbort1 = $DispStandalone->request('GET', '/ok');
+         $RAfterStandaloneAbort2 = $DispStandalone->request('GET', '/ok', key: 'stay');
+         $DispStandalone->abort();
+         $standaloneDisposeOk = $oneShotCalledAfterAbort === false
+            && $RAfterStandaloneAbort1->Body->raw === 'ok'
+            && $keyedCalledAfterAbort === true
+            && $RAfterStandaloneAbort2->code === 200;
+
+         // M15a & C2-8: embedded dispose() clears BOTH $nextStream and $streamHandlers; adopted-reactor on(Events::*) throws LogicException consistently twice
+         $HostDisp = new TCP_Client_CLI(TCP_Client_CLI::MODE_TEST);
+         $EmbDisp = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_EMBEDDED);
+         $EmbDisp->react($HostDisp->Event);
+         $EmbDisp->on(RequestEvents::Receive, static function (): void {}, key: 'ephemeral');
+         $EmbDisp->dispose();
+         $embClearedKey = false;
+         try {
+            $EmbDisp->request('GET', '/ok', key: 'ephemeral');
+         }
+         catch (InvalidArgumentException) {
+            $embClearedKey = true;
+         }
+         $adoptedEv1 = false;
+         $adoptedEv2 = false;
+         try {
+            $EmbDisp->on(Events::ResponseReceive, static function (): void {});
+         }
+         catch (LogicException) {
+            $adoptedEv1 = true;
+         }
+         try {
+            $EmbDisp->on(Events::ResponseReceive, static function (): void {});
+         }
+         catch (LogicException) {
+            $adoptedEv2 = true;
+         }
+         $HostDisp->Event->destroy();
+
+         // SEC-7 / C2-2(2): on(Events::*) blocked while batching or $idleTimeout > 0
+         $BatchMix = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
+         $BatchMix->configure(new Configs(host: '127.0.0.1', port: $port, enableHTTP2: false));
+         $BatchMix->batch();
+         $badMixBatch = false;
+         try {
+            $BatchMix->on(Events::ResponseReceive, static function (): void {});
+         }
+         catch (LogicException) {
+            $badMixBatch = true;
+         }
+         $BatchMix->abort();
+         $IdleMix = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
+         $IdleMix->idleTimeout = 0.5;
+         $badMixIdle = false;
+         try {
+            $IdleMix->on(Events::ResponseReceive, static function (): void {});
+         }
+         catch (LogicException) {
+            $badMixIdle = true;
+         }
+
+         // C2-4: Buffered batch() where one leg hits $idleTimeout MUST NOT prematurely exit drain() leaving sibling incomplete
+         $c24Srv = @stream_socket_server('tcp://127.0.0.1:0', $ec24, $es24);
+         $c24Port = $c24Srv !== false ? (int) explode(':', (string) stream_socket_get_name($c24Srv, false))[1] : 0;
+         $c24Pid = $c24Srv !== false ? pcntl_fork() : -1;
+         if ($c24Pid === 0 && $c24Srv !== false) {
+            stream_set_blocking($c24Srv, false);
+            $peers = [];
+            $deadline = microtime(true) + 3.0;
+            while (microtime(true) < $deadline) {
+               $c = @stream_socket_accept($c24Srv, 0);
+               if ($c !== false) {
+                  stream_set_blocking($c, false);
+                  $peers[] = ['s' => $c, 'buf' => '', 'stage' => 0, 'at' => 0.0];
+               }
+               foreach ($peers as $idx => &$p) {
+                  if ($p['stage'] === 0) {
+                     $d = @fread($p['s'], 4096);
+                     if ($d !== false && $d !== '') {
+                        $p['buf'] .= $d;
+                     }
+                     if (str_contains($p['buf'], "\r\n\r\n")) {
+                        if (str_contains($p['buf'], 'GET /stall ')) {
+                           @fwrite($p['s'], "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\none\r\n");
+                           $p['stage'] = 9;
+                        }
+                        else {
+                           @fwrite($p['s'], "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n");
+                           $p['stage'] = 1;
+                           $p['at'] = microtime(true) + 0.22;
+                        }
+                     }
+                  }
+                  else if ($p['stage'] === 1 && microtime(true) >= $p['at']) {
+                     @fwrite($p['s'], "6\r\n world\r\n0\r\n\r\n");
+                     @fclose($p['s']);
+                     $p['stage'] = 2;
+                  }
+               }
+               unset($p);
+               usleep(5_000);
+            }
+            @fclose($c24Srv);
+            exit(0);
+         }
+         if ($c24Srv !== false) {
+            @fclose($c24Srv);
+         }
+         $c24Ok = false;
+         if ($c24Pid > 0) {
+            try {
+               $C24 = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
+               $C24->configure(new Configs(host: '127.0.0.1', port: $c24Port, pool: ['max' => 4], enableHTTP2: false));
+               $C24->timeout = 3;
+               $C24->batch();
+               $C24->idleTimeout = 0.08;
+               $RC24Stall = $C24->request('GET', '/stall');
+               $C24->idleTimeout = 0;
+               $RC24Slow = $C24->request('GET', '/slow');
+               $C24->drain();
+               $C24->abort();
+               $c24Ok = $RC24Stall->code === 0
+                  && $RC24Stall->status === 'Timeout'
+                  && $RC24Slow->code === 200
+                  && $RC24Slow->Body->raw === 'hello world';
+            }
+            finally {
+               posix_kill($c24Pid, SIGKILL);
+               pcntl_waitpid($c24Pid, $c24St);
+            }
+         }
          $badIdle = false;
          try {
-            $Client->request('GET', '/ok', idleTimeout: -1.0);
+            $Client->idleTimeout = -1.0;
          }
          catch (InvalidArgumentException) {
             $badIdle = true;
          }
          $badIdleNan = false;
          try {
-            $Client->request('GET', '/ok', idleTimeout: NAN);
+            $Client->idleTimeout = NAN;
          }
          catch (InvalidArgumentException) {
             $badIdleNan = true;
          }
          $badIdleInf = false;
          try {
-            $Client->request('GET', '/ok', idleTimeout: INF);
+            $Client->idleTimeout = INF;
          }
          catch (InvalidArgumentException) {
             $badIdleInf = true;
          }
-         // idleTimeout: 0.0 means disabled (must succeed normally without timing out!)
-         $RIdleZero = $Client->request('GET', '/ok', idleTimeout: 0.0);
+         // idleTimeout: 0 means disabled (must succeed normally without timing out!)
+         $Client->idleTimeout = 0;
+         $RIdleZero = $Client->request('GET', '/ok');
          $Ev = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
          $Ev->on(Events::ResponseReceive, static function (): void {});
          $badEvSink = false;
          try {
-            $Ev->request('GET', '/ok', Sink: static function (): void {});
+            $Ev->on(RequestEvents::Receive, static function (): void {});
          }
          catch (LogicException) {
             $badEvSink = true;
          }
          $badEvSrc = false;
          try {
-            $Ev->request('POST', '/ok', Source: static fn (): null => null);
+            $Ev->on(RequestEvents::Send, static fn (): null => null);
          }
          catch (LogicException) {
             $badEvSrc = true;
          }
-         $badEvIdle = false;
+         $badEvGen = false;
          try {
-            $Ev->request('GET', '/ok', idleTimeout: 0.5);
+            $Ev->request('POST', '/ok', [], (static function (): Generator {
+               yield 'x';
+            })());
+         }
+         catch (LogicException) {
+            $badEvGen = true;
+         }
+         $badEvIdle = false;
+         $Ev->idleTimeout = 0.5;
+         try {
+            $Ev->request('GET', '/ok');
          }
          catch (LogicException) {
             $badEvIdle = true;
@@ -901,12 +1138,29 @@ return new Test(
                && $REarly413H1?->code === 413
                && $early413H1Body === 'too-big'
                && $badBoth
+               && $badGenBoth
+               && $badEmptyKey
+               && $badUnknownKey
+               && $badClientKey
+               && $badMixOrder
+               && $secretRedactedOk
+               && $forgetInvalidEventThrew
+               && $forgetEmptyKeyThrew
+               && $pruneThenEventOk
+               && $standaloneDisposeOk
+               && $embClearedKey
+               && $adoptedEv1
+               && $adoptedEv2
+               && $badMixBatch
+               && $badMixIdle
+               && $c24Ok
                && $badIdle
                && $badIdleNan
                && $badIdleInf
                && $RIdleZero->code === 200
                && $badEvSink
                && $badEvSrc
+               && $badEvGen
                && $badEvIdle,
             description: "Redirects (same/close-delim/cross-origin/cancel), pool isolation, mid-Source 303, truncated 303, retryOn, replay and validations pass (stats={$RStats->Body->raw})"
          );
@@ -1213,9 +1467,9 @@ return new Test(
          $H2->timeout = 5;
          $h2Threw = false;
          try {
-            $H2->request('GET', '/throw', Sink: static function (): never {
+            $H2->on(RequestEvents::Receive, static function (): never {
                throw new RuntimeException('h2-sink-boom');
-            });
+            })->request('GET', '/throw');
          }
          catch (RuntimeException $E) {
             $h2Threw = $E->getMessage() === 'h2-sink-boom';
@@ -1223,27 +1477,27 @@ return new Test(
 
          $h2SrcThrew = false;
          try {
-            $H2->request('POST', '/throw-src', Source: static function (): never {
+            $H2->on(RequestEvents::Send, static function (): never {
                throw new RuntimeException('h2-src-boom');
-            });
+            })->request('POST', '/throw-src');
          }
          catch (RuntimeException $E) {
             $h2SrcThrew = $E->getMessage() === 'h2-src-boom';
          }
 
          $h2RedirGot = '';
-         $RH2Redir = $H2->request('GET', '/h2-redir', Sink: static function (string $c) use (&$h2RedirGot): void {
+         $RH2Redir = $H2->on(RequestEvents::Receive, static function (string $c) use (&$h2RedirGot): void {
             $h2RedirGot .= $c;
-         });
+         })->request('GET', '/h2-redir');
 
          $H2->maxRetries = 2;
          $H2->retryDelay = 0.02;
          $H2->retryJitter = 0;
          $H2->retryOn = [503];
          $h2RetryGot = '';
-         $RH2Retry = $H2->request('GET', '/h2-retry', Sink: static function (string $c) use (&$h2RetryGot): void {
+         $RH2Retry = $H2->on(RequestEvents::Receive, static function (string $c) use (&$h2RetryGot): void {
             $h2RetryGot .= $c;
-         });
+         })->request('GET', '/h2-retry');
 
          $RH2After = $H2->request('GET', '/ok');
          $h2PoolCount = $H2->Pool->created;
@@ -1252,13 +1506,13 @@ return new Test(
          $H2->maxRetries = 0;
          $H2->maxResponseBytes = 1_000;
          $h2Big302Got = '';
-         $RH2Big302 = $H2->request('GET', '/h2-big-302', Sink: static function (string $c) use (&$h2Big302Got): void {
+         $RH2Big302 = $H2->on(RequestEvents::Receive, static function (string $c) use (&$h2Big302Got): void {
             $h2Big302Got .= $c;
-         });
+         })->request('GET', '/h2-big-302');
          $H2->maxResponseBytes = 10_485_760;
          $H2->abort();
 
-         // T3-5 (R2-B7 on H2): trailing HEADERS(END_STREAM) arriving while embedded $Sink is suspended on final chunk
+         // T3-5 (R2-B7 on H2): trailing HEADERS(END_STREAM) arriving while embedded Receive is suspended on final chunk
          $HostH2 = new TCP_Client_CLI(TCP_Client_CLI::MODE_TEST);
          $EventH2 = $HostH2->Event;
          $EmbH2 = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_EMBEDDED);
@@ -1275,14 +1529,14 @@ return new Test(
             Fiber::suspend();
             try {
                try {
-                  $EmbH2->request('GET', '/h2-eof-race', Sink: static function (string $c, Response $R) use (
+                  $EmbH2->on(RequestEvents::Receive, static function (string $c, Response $R) use (
                      &$h2EofRaceTrailers, &$RH2EofRace
                   ): never {
                      $RH2EofRace = $R;
                      Fiber::suspend(new Delay(0.12));
                      $h2EofRaceTrailers = $R->trailers;
                      throw new RuntimeException('h2-eof-boom');
-                  });
+                  })->request('GET', '/h2-eof-race');
                }
                catch (RuntimeException $E) {
                   $h2EofRaceCaught = $E->getMessage() === 'h2-eof-boom';
@@ -1297,7 +1551,7 @@ return new Test(
          $EventH2->schedule($FiberH2);
          $EventH2->loop();
 
-         // Conn #3 (R5-B2 / C5-1 on H2): suspended $Source handles early 413, discarding 302 (zero leak!), and instant in-place 302!
+         // Conn #3 (R5-B2 / C5-1 on H2): suspended Send handles early 413, discarding 302 (zero leak!), and instant in-place 302!
          $HostC5 = new TCP_Client_CLI(TCP_Client_CLI::MODE_TEST);
          $EventC5 = $HostC5->Event;
          $EmbC5 = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_EMBEDDED);
@@ -1318,63 +1572,52 @@ return new Test(
          ): void {
             Fiber::suspend();
             try {
-               $RH2Early413 = $EmbC5->request(
-                  'POST',
-                  '/h2-early-413',
-                  ['Content-Length' => '100'],
-                  Sink: static function (string $c) use (&$h2Early413Body): void {
+               $RH2Early413 = $EmbC5
+                  ->on(RequestEvents::Receive, static function (string $c) use (&$h2Early413Body): void {
                      $h2Early413Body .= $c;
-                  },
-                  Source: static function (): null {
+                  })
+                  ->on(RequestEvents::Send, static function (): null {
                      Fiber::suspend(new Delay(0.06));
                      return null;
-                  }
-               );
+                  })
+                  ->request('POST', '/h2-early-413', ['Content-Length' => '100']);
                $early302Step = 0;
-               $RH2Early302 = $EmbC5->request(
-                  'POST',
-                  '/h2-early-302',
-                  Source: static function () use (&$early302Step): null|string {
+               $EmbC5->idleTimeout = 1.0;
+               $RH2Early302 = $EmbC5
+                  ->on(RequestEvents::Send, static function () use (&$early302Step): null|string {
                      if ($early302Step === 0) {
                         $early302Step = 1;
                         Fiber::suspend(new Delay(0.06));
                         return 'SECRET_POST_BODY';
                      }
                      return null;
-                  },
-                  idleTimeout: 1.0
-               );
+                  })
+                  ->request('POST', '/h2-early-302');
                $tStall0 = microtime(true);
-               $RH2Early302Stall = $EmbC5->request(
-                  'POST',
-                  '/h2-early-302-stall',
-                  Source: static function (): null {
+               $EmbC5->idleTimeout = 0.15;
+               $RH2Early302Stall = $EmbC5
+                  ->on(RequestEvents::Send, static function (): null {
                      Fiber::suspend(new Delay(0.06));
                      return null;
-                  },
-                  idleTimeout: 0.15
-               );
+                  })
+                  ->request('POST', '/h2-early-302-stall');
                $h2Early302StallWall = microtime(true) - $tStall0;
-               $RH2Instant302 = $EmbC5->request(
-                  'POST',
-                  '/h2-instant-302',
-                  ['Content-Length' => '100'],
-                  Source: static function (): null {
+               $EmbC5->idleTimeout = 1.0;
+               $RH2Instant302 = $EmbC5
+                  ->on(RequestEvents::Send, static function (): null {
                      Fiber::suspend(new Delay(0.06));
                      return null;
-                  },
-                  idleTimeout: 1.0
-               );
+                  })
+                  ->request('POST', '/h2-instant-302', ['Content-Length' => '100']);
                $tM23 = microtime(true);
-               $RH2Instant302Stall = $EmbC5->request(
-                  'POST',
-                  '/h2-instant-302-stall',
-                  Source: static function (): null {
+               $EmbC5->idleTimeout = 0.25;
+               $RH2Instant302Stall = $EmbC5
+                  ->on(RequestEvents::Send, static function (): null {
                      Fiber::suspend(new Delay(0.18));
                      return null;
-                  },
-                  idleTimeout: 0.25
-               );
+                  })
+                  ->request('POST', '/h2-instant-302-stall');
+               $EmbC5->idleTimeout = 0;
                $h2Instant302StallWall = microtime(true) - $tM23;
             }
             finally {
@@ -1393,11 +1636,11 @@ return new Test(
             return (++$h2BatchSinkCalls) === 1;
          };
          $H2->batch();
-         $RH2BatchSink302 = $H2->request('GET', '/h2-xredir', Sink: static function (): void {});
+         $RH2BatchSink302 = $H2->on(RequestEvents::Receive, static function (): void {})->request('GET', '/h2-xredir');
          $H2->drain();
          $H2->abort();
 
-         // Conn #5 (initial window 0): $Source MUST NOT be polled while discarding a 307 or retryOn 503!
+         // Conn #5 (initial window 0): Send MUST NOT be polled while discarding a 307 or retryOn 503!
          $H2W = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
          $H2W->configure(new Configs(host: '127.0.0.1', port: $port2, pool: ['max' => 1], enableHTTP2: true));
          $H2W->timeout = 5;
@@ -1405,16 +1648,14 @@ return new Test(
 
          $src307Parts = ['PART1', 'PART2'];
          $h2307Got = '';
-         $RH2307Src = $H2W->request(
-            'POST',
-            '/h2-307-src',
-            Sink: static function (string $c) use (&$h2307Got): void {
+         $RH2307Src = $H2W
+            ->on(RequestEvents::Receive, static function (string $c) use (&$h2307Got): void {
                $h2307Got .= $c;
-            },
-            Source: static function () use (&$src307Parts): null|string {
+            })
+            ->on(RequestEvents::Send, static function () use (&$src307Parts): null|string {
                return array_shift($src307Parts);
-            }
-         );
+            })
+            ->request('POST', '/h2-307-src');
 
          $H2W->maxRetries = 1;
          $H2W->retryDelay = 0.02;
@@ -1422,34 +1663,28 @@ return new Test(
          $H2W->retryOn = [503];
          $src503Parts = ['RETRY-BODY'];
          $h2503Got = '';
-         $RH2503Src = $H2W->request(
-            'POST',
-            '/h2-503-src',
-            Sink: static function (string $c) use (&$h2503Got): void {
+         $RH2503Src = $H2W
+            ->on(RequestEvents::Receive, static function (string $c) use (&$h2503Got): void {
                $h2503Got .= $c;
-            },
-            Source: static function () use (&$src503Parts): null|string {
+            })
+            ->on(RequestEvents::Send, static function () use (&$src503Parts): null|string {
                return array_shift($src503Parts);
-            }
-         );
+            })
+            ->request('POST', '/h2-503-src');
 
-         // R4-B3: HTTP/2 $Source-only (no $Sink) MUST ALSO screen 307 / retryOn 503 at head without polling $Source!
+         // R4-B3: HTTP/2 Send-only (no Receive) MUST ALSO screen 307 / retryOn 503 at head without polling Send!
          $src307Only = ['ONLY1', 'ONLY2'];
-         $RH2307Only = $H2W->request(
-            'POST',
-            '/h2-307-src-only',
-            Source: static function () use (&$src307Only): null|string {
+         $RH2307Only = $H2W
+            ->on(RequestEvents::Send, static function () use (&$src307Only): null|string {
                return array_shift($src307Only);
-            }
-         );
+            })
+            ->request('POST', '/h2-307-src-only');
          $src503Only = ['ONLY-503'];
-         $RH2503Only = $H2W->request(
-            'POST',
-            '/h2-503-src-only',
-            Source: static function () use (&$src503Only): null|string {
+         $RH2503Only = $H2W
+            ->on(RequestEvents::Send, static function () use (&$src503Only): null|string {
                return array_shift($src503Only);
-            }
-         );
+            })
+            ->request('POST', '/h2-503-src-only');
          $H2W->abort();
 
          yield assert(
@@ -1829,35 +2064,31 @@ return new Test(
          $s3a = ['body'];
          $h1R303Sink = '';
          $h1R303Calls = 0;
-         $RH1R303 = $C3->request(
-            'POST',
-            '/r303-503',
-            Sink: static function (string $c) use (&$h1R303Sink, &$h1R303Calls): void {
+         $RH1R303 = $C3
+            ->on(RequestEvents::Receive, static function (string $c) use (&$h1R303Sink, &$h1R303Calls): void {
                $h1R303Calls++;
                $h1R303Sink .= $c;
-            },
-            Source: static function () use (&$s3a): null|string {
+            })
+            ->on(RequestEvents::Send, static function () use (&$s3a): null|string {
                return array_shift($s3a);
-            }
-         );
+            })
+            ->request('POST', '/r303-503');
 
          $s3b = ['body'];
-         $RH1R303Drop = $C3->request(
-            'POST',
-            '/r303-drop',
-            Source: static function () use (&$s3b): null|string {
+         $RH1R303Drop = $C3
+            ->on(RequestEvents::Send, static function () use (&$s3b): null|string {
                return array_shift($s3b);
-            }
-         );
+            })
+            ->request('POST', '/r303-drop');
 
          $h1503InvOkSink = '';
-         $RH1503InvOk = $C3->request('GET', '/r503-invalid-ok', Sink: static function (string $c) use (&$h1503InvOkSink): void {
+         $RH1503InvOk = $C3->on(RequestEvents::Receive, static function (string $c) use (&$h1503InvOkSink): void {
             $h1503InvOkSink .= $c;
-         });
+         })->request('GET', '/r503-invalid-ok');
          $h1503InvExhSink = '';
-         $RH1503InvExh = $C3->request('GET', '/r503-invalid-exhaust', Sink: static function (string $c) use (&$h1503InvExhSink): void {
+         $RH1503InvExh = $C3->on(RequestEvents::Receive, static function (string $c) use (&$h1503InvExhSink): void {
             $h1503InvExhSink .= $c;
-         });
+         })->request('GET', '/r503-invalid-exhaust');
          $C3->abort();
 
          // Verify R1-SC-2 on H2
@@ -1871,17 +2102,15 @@ return new Test(
          $s4 = ['body'];
          $h2R303Sink = '';
          $h2R303Calls = 0;
-         $RH2R303 = $C4->request(
-            'POST',
-            '/h2-r303-503',
-            Sink: static function (string $c) use (&$h2R303Sink, &$h2R303Calls): void {
+         $RH2R303 = $C4
+            ->on(RequestEvents::Receive, static function (string $c) use (&$h2R303Sink, &$h2R303Calls): void {
                $h2R303Calls++;
                $h2R303Sink .= $c;
-            },
-            Source: static function () use (&$s4): null|string {
+            })
+            ->on(RequestEvents::Send, static function () use (&$s4): null|string {
                return array_shift($s4);
-            }
-         );
+            })
+            ->request('POST', '/h2-r303-503');
          $C4->abort();
 
          // Verify R1-SC-1 on H1 & H2 over slow TLS replay dials
@@ -1896,7 +2125,8 @@ return new Test(
          $CTls1->connectTimeout = 3.0;
          $CTls1->timeout = 3.0;
          $RTls1A = $CTls1->request('GET', '/one');
-         $RTls1B = $CTls1->request('GET', '/two', idleTimeout: 0.08);
+         $CTls1->idleTimeout = 0.08;
+         $RTls1B = $CTls1->request('GET', '/two');
          $CTls1->abort();
 
          $CTls2 = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
@@ -1912,15 +2142,11 @@ return new Test(
          $RTls2A = $CTls2->request('GET', '/one');
          $h2ReplaySink = '';
          $h2ReplayCalls = 0;
-         $RTls2B = $CTls2->request(
-            'GET',
-            '/two',
-            Sink: static function (string $c) use (&$h2ReplaySink, &$h2ReplayCalls): void {
-               $h2ReplayCalls++;
-               $h2ReplaySink .= $c;
-            },
-            idleTimeout: 0.08
-         );
+         $CTls2->idleTimeout = 0.08;
+         $RTls2B = $CTls2->on(RequestEvents::Receive, static function (string $c) use (&$h2ReplaySink, &$h2ReplayCalls): void {
+            $h2ReplayCalls++;
+            $h2ReplaySink .= $c;
+         })->request('GET', '/two');
          $CTls2->abort();
 
          yield assert(
@@ -2101,7 +2327,8 @@ return new Test(
          $C5->maxRetries = 1;
          $C5->retryDelay = 0.01;
          $C5->retryJitter = 0;
-         $RR2RetryUp = $C5->request('PUT', '/upload-retry', body: str_repeat('U', 8_388_608), idleTimeout: 0.22);
+         $C5->idleTimeout = 0.22;
+         $RR2RetryUp = $C5->request('PUT', '/upload-retry', body: str_repeat('U', 8_388_608));
          $idleAfterRetry = $IdleProp->getValue($C5);
          $C5->abort();
 
@@ -2109,7 +2336,8 @@ return new Test(
          $C6->configure(new Configs(host: '127.0.0.1', port: $port6, enableHTTP2: false));
          $C6->maxRedirects = 5;
          $C6->timeout = 3.0;
-         $RR2CloseRedir = $C6->request('GET', '/r2-hop1', idleTimeout: 1.0);
+         $C6->idleTimeout = 1.0;
+         $RR2CloseRedir = $C6->request('GET', '/r2-hop1');
          $idleAfterCloseRedir = $IdleProp->getValue($C6);
          $C6->abort();
 

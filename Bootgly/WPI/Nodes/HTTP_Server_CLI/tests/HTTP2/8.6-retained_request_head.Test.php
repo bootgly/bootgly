@@ -105,8 +105,8 @@ return new Test(
       ];
       $basic = base64_encode('alice:secret');
 
-      // @@ One leg per encoder
-      foreach (['production' => Encoder_::class, 'testing' => Encoder_Testing::class] as $leg => $class) {
+      // @@ One leg per encoder (production last to restore the suite's Encoder_)
+      foreach (['testing' => Encoder_Testing::class, 'production' => Encoder_::class] as $leg => $class) {
          $Client = $Connect();
          $HPACK = new HPACK(4096);
 

@@ -16,6 +16,7 @@ use const T_FUNCTION;
 use function array_fill;
 use function array_intersect;
 use function array_keys;
+use function array_reverse;
 use function array_slice;
 use function array_values;
 use function count;
@@ -55,6 +56,8 @@ use Throwable;
 use const Bootgly\WPI;
 use Bootgly\ABI\IO\FS\File;
 use Bootgly\API\Workables\Server\Middleware;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2\Matcher;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Registration;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Registration\Kinds;
@@ -107,11 +110,33 @@ class Router
    /** Fast flag — set true iff any dynamic route was registered. */
    private bool $hasDynamic = false;
    private null|Closure $CatchAllCache = null;
-   /** @var array<array{prefix:string,handler:callable,methods:array<string>,Middlewares:array<Middleware>}> */
+   /** @var array<array{prefix:string,handler:callable,methods:array<string>,Middlewares:array<Middleware>,stream:bool}> */
    private array $pendingGroups = [];
    private null|string $groupPrefix = null;
    /** @var null|array<string> Active group methods; an empty list is method-agnostic. */
    private null|array $groupMethods = null;
+   /** Whether the active group opts children into HTTP/2 request streaming. */
+   private bool $groupStream = false;
+   /** @var array<string,bool> Root route streaming flags keyed by method, cleared on warm. */
+   private array $streamedRoot = [];
+   /** @var array<string,array<string,bool>> Static route streaming flags keyed by method then path, cleared on warm. */
+   private array $streamedStatic = [];
+   /**
+    * Dynamic route streaming descriptors in `dynamicCache` bucket order, cleared on warm.
+    *
+    * @var array<string,array<int,array<int,array{
+    *    methods: array<int,string>,
+    *    prefix: null|string,
+    *    prefixLength: int,
+    *    regex: null|string,
+    *    stream: bool
+    * }>>>
+    */
+   private array $streamedDynamic = [];
+   /** Whether the catch-all (`/*`) route opted into HTTP/2 request streaming. */
+   private bool $streamedCatchAll = false;
+   /** Fast flag — set true iff any registration requested `stream: true`. */
+   private bool $hasStreamed = false;
 
    /**
     * Whether the route cache has been warmed (all routes registered).
@@ -120,9 +145,34 @@ class Router
     * Written internally when warming finishes.
     */
    public bool $cached = false;
+   /**
+    * @internal Router instance currently undergoing speculative startup warm-up
+    * in `HTTP_Server_CLI::wire()`: suppresses `resolve()` inside `routing()` so
+    * `yield from $Router->routing()` warms without invoking `/` or `/*` handlers.
+    */
+   public static null|self $Warming = null;
+   /**
+    * Re-entrancy guard tracking whether the outer speculative `warm()` call
+    * owns rollback for `self::$Warming`.
+    */
+   private static bool $warming = false;
 
    // * Metadata
    public Route $Route;
+   /**
+    * Compiled matcher for routes opted into HTTP/2 request-body streaming
+    * (`route(..., stream: true)`), built when the Router warms; `null` when
+    * no route streams so buffered HTTP/2 keeps a single null check.
+    */
+   public private(set) null|Matcher $Streamed = null;
+   /**
+    * Whether this Router already holds registered routes or pending groups
+    * (or is warm), allowing `HTTP_Server_CLI` to auto-wire and auto-warm
+    * direct `$Router->route(...)` setups before the first connection.
+    */
+   public bool $populated {
+      get => $this->cached || $this->Routes !== [] || $this->pendingGroups !== [];
+   }
    /**
     * The routes this Router stored, one row per registration, in registration
     * order — a registration log, complete once `$cached` is true.
@@ -390,17 +440,19 @@ class Router
             $SavedMiddlewares = $this->Middlewares;
             $savedPrefix = $this->groupPrefix;
             $savedMethods = $this->groupMethods;
+            $savedStream = $this->groupStream;
 
             // ! Set group context
             $this->Middlewares = $group['Middlewares'];
             $this->groupPrefix = $group['prefix'];
             $this->groupMethods = $group['methods'];
+            $this->groupStream = $group['stream'];
 
             try {
                // @ Call group handler to register nested routes
                $Handler = $group['handler'];
                if ($Handler instanceof Closure) {
-                  $Handler = $Handler->bindTo($this->Route, $this->Route) ?? $Handler;
+                  $Handler = @$Handler->bindTo($this->Route, $this->Route) ?? $Handler;
                }
                /** @var Generator|mixed $NestedRoutes */
                $NestedRoutes = $Handler();
@@ -419,6 +471,7 @@ class Router
                $this->Middlewares = $SavedMiddlewares;
                $this->groupPrefix = $savedPrefix;
                $this->groupMethods = $savedMethods;
+               $this->groupStream = $savedStream;
             }
          }
       }
@@ -712,8 +765,18 @@ class Router
       null|string|array $methods,
       array $Middlewares,
       null|array $cacheConfig = null,
-      null|string $directBody = null
+      null|string $directBody = null,
+      null|bool $stream = null
    ): void {
+      // ! Streamed request-body opt-in: `serve()` returns an immutable body
+      //   and never streams; omitted `stream` inherits the active group.
+      $effectiveStream = $directBody === null && ($stream ?? $this->groupStream);
+      if ($effectiveStream && $cacheConfig !== null) {
+         throw new InvalidArgumentException(
+            'A streamed route (`stream: true`) cannot use the route response cache (`cache:`).'
+         );
+      }
+
       $normalizedRoute = ($route === '/' ? '' : rtrim($route, '/'));
 
       // @ Prepend group prefix when flattening nested routes
@@ -846,6 +909,10 @@ class Router
          $this->rebase();
          $this->trace($trail, $turn, $Intercepted);
          $this->CatchAllCache = $this->dispatch($boundHandler, $MergedMiddlewares);
+         $this->streamedCatchAll = $effectiveStream;
+         if ($effectiveStream) {
+            $this->hasStreamed = true;
+         }
          // @ Route list row — the single slot is tested against no method
          $this->Routes[] = new Registration(
             path: $normalizedRoute,
@@ -855,7 +922,8 @@ class Router
             Middlewares: $MergedMiddlewares,
             parameters: [],
             cache: $cacheOptions,
-            Kind: Kinds::CatchAll
+            Kind: Kinds::CatchAll,
+            stream: $effectiveStream
          );
          return;
       }
@@ -873,6 +941,7 @@ class Router
                'handler' => $handler,
                'methods' => $methodsList,
                'Middlewares' => $MergedMiddlewares,
+               'stream' => $effectiveStream,
             ];
             return;
          }
@@ -971,7 +1040,10 @@ class Router
             }
          }
 
-         $pattern = '/^\\/' . implode('\\/', $regexParts) . '$/';
+         $pattern = '/^\\/' . implode('\\/', $regexParts) . '$/D';
+         if (@preg_match($pattern, '') === false) {
+            throw new InvalidArgumentException("Invalid route regex pattern compiled for '{$normalizedRoute}'.");
+         }
 
          // @ Identify duplicated params (appear > 1 time)
          /** @var array<string,bool> $duplicateParams */
@@ -1036,6 +1108,16 @@ class Router
             'duplicateParams' => $duplicateParams,
             'dispatcher' => $this->dispatch($boundHandler, $MergedMiddlewares),
          ];
+         $this->streamedDynamic[$firstSegKey][$segCountKey][] = [
+            'methods' => $methodsList,
+            'prefix' => $prefix,
+            'prefixLength' => $prefixLength,
+            'regex' => $prefix !== null ? null : $pattern,
+            'stream' => $effectiveStream,
+         ];
+         if ($effectiveStream) {
+            $this->hasStreamed = true;
+         }
          $this->hasDynamic = true;
          // @ Route list row — an empty method list matches every method;
          //   equal parameter lists are stored once
@@ -1047,7 +1129,8 @@ class Router
             Middlewares: $MergedMiddlewares,
             parameters: $this->parameterLists[serialize($parameters)] ??= $parameters,
             cache: $cacheOptions,
-            Kind: Kinds::Dynamic
+            Kind: Kinds::Dynamic,
+            stream: $effectiveStream
          );
          return;
       }
@@ -1070,13 +1153,18 @@ class Router
       foreach ($methodsList as $method) {
          if ($normalizedRoute === '') {
             $this->RootCache[$method] = $Dispatcher;
+            $this->streamedRoot[$method] = $effectiveStream;
          }
          else {
             $this->staticCache[$method][$normalizedRoute] = $Dispatcher;
+            $this->streamedStatic[$method][$normalizedRoute] = $effectiveStream;
          }
          if ($method === '') {
             $this->hasAgnosticStatic = true;
          }
+      }
+      if ($effectiveStream) {
+         $this->hasStreamed = true;
       }
       // @ Route list row — equal method lists are stored once (a dynamic
       //   row shares its list with the cache entry instead). An empty method
@@ -1091,7 +1179,8 @@ class Router
          Middlewares: $MergedMiddlewares,
          parameters: [],
          cache: $cacheOptions,
-         Kind: is_string($Dispatcher) ? Kinds::Body : Kinds::Static
+         Kind: is_string($Dispatcher) ? Kinds::Body : Kinds::Static,
+         stream: $effectiveStream
       );
    }
 
@@ -1106,13 +1195,24 @@ class Router
     *                                    route opts in to the per-worker route
     *                                    response cache (GET only).
     *                                    `TTL`: entry lifetime in seconds.
+    * @param null|bool $stream Opt into HTTP/2 request-body streaming (dispatched
+    *                          at `HEADERS` time so `$Request->Body->read()` pulls
+    *                          chunks incrementally). `null` inherits the enclosing
+    *                          group (`false` at top level); `false` explicitly opts
+    *                          out inside a streamed group. For Stream 1 activation,
+    *                          register via `Router::load()`, a `Generator`-returning
+    *                          `Events::RequestReceived` handler, or pre-`start()`
+    *                          `$Router->route(...)` so `HTTP_Server_CLI::wire()`
+    *                          compiles `Decoder_HTTP2::$Streamed` before accepting
+    *                          connections.
     */
    public function route (
       string $route,
       callable $handler,
       null|string|array $methods = null,
       array $middlewares = [],
-      null|array $cache = null
+      null|array $cache = null,
+      null|bool $stream = null
    ): false
    {
       // ? Router paused
@@ -1121,7 +1221,7 @@ class Router
       }
       // ? Cache already warmed — ignore further registrations on this Router
       if ($this->cached === false) {
-         $this->cache($route, $handler, $methods, $middlewares, $cache);
+         $this->cache($route, $handler, $methods, $middlewares, $cache, stream: $stream);
       }
       return false;
    }
@@ -1190,8 +1290,16 @@ class Router
          return;
       }
 
-      // ! Where a failed warm-up goes back to
+      // ! Where a failed or aborted speculative warm-up goes back to (in-place)
       $Found = clone $this;
+      $speculative = self::$Warming === $this && self::$warming === false;
+      $beforeRoutes = 0;
+      $beforeGroups = 0;
+      if ($speculative) {
+         self::$warming = true;
+         $beforeRoutes = count($this->Routes);
+         $beforeGroups = count($this->pendingGroups);
+      }
 
       try {
          $this->Middlewares = [];
@@ -1203,34 +1311,283 @@ class Router
                // @ Intentional drain: route() registers via cache(), yields false
             }
          }
+         // ? Speculative startup warm-up (`HTTP_Server_CLI::wire()`): if the
+         //   handler added neither routes nor pending groups, revert BEFORE
+         //   `flatten()` so pre-registered groups never run twice or commit early.
+         if (
+            $speculative
+            && count($this->Routes) === $beforeRoutes
+            && count($this->pendingGroups) === $beforeGroups
+         ) {
+            $this->revert($Found);
+            return;
+         }
          // ! An attempt that registered nothing keeps what the last one
          //   left: its groups are flattened as they stand
          $this->stale = false;
          $this->flatten();
+         // ? Speculative warm-up whose new groups yielded zero concrete routes:
+         //   revert in-place rather than committing an empty/unchanged Router.
+         if (
+            $speculative
+            && ($this->Routes === [] || count($this->Routes) <= $beforeRoutes)
+         ) {
+            $this->revert($Found);
+            return;
+         }
       }
       catch (Throwable $Throwable) {
          // ! What the failed attempt stored would otherwise pile up with
          //   every retry, and a route only it registered would go on
          //   answering.
-         // ? Unless a route set warmed the Router by itself before it threw
-         if ($this->cached === false) {
-            $this->restore($Found);
-            $this->Middlewares = $Found->Middlewares;
-            $this->stale = $Found->stale;
-            $this->fresh = $Found->fresh;
-            $this->Trail = $Found->Trail;
+         // ? Unless a non-speculative route set warmed the Router by itself
+         //   before it threw — speculative startup warm-up always reverts whole.
+         if ($speculative || $this->cached === false) {
+            $this->revert($Found);
          }
 
          throw $Throwable;
       }
+      finally {
+         if ($speculative) {
+            self::$warming = false;
+         }
+      }
+
+      // ? A route set that already warmed the Router itself kept its compiled
+      //   tables; re-compiling over cleared warm-up tables would clobber Streamed
+      if ($this->cached) {
+         return;
+      }
+
+      // @ Compile the HTTP/2 streamed-route matcher before freeing warm-up tables
+      $this->Streamed = $this->compile();
 
       // @ The rows keep what they share; the warm-up tables are done
       $this->methodLists = [];
       $this->parameterLists = [];
       $this->declarations = [];
       $this->turns = [];
+      $this->streamedRoot = [];
+      $this->streamedStatic = [];
+      $this->streamedDynamic = [];
+      $this->streamedCatchAll = false;
+      $this->hasStreamed = false;
       $this->Baseline = null;
       $this->cached = true;
+   }
+   /**
+    * Build the compiled HTTP/2 streamed-route matcher from the warm-up tables,
+    * or return `null` when no effective route opted into `stream: true`.
+    */
+   private function compile (): null|Matcher
+   {
+      if ($this->hasStreamed === false) {
+         return null;
+      }
+
+      $anyStatic = false;
+      foreach ($this->streamedRoot as $flag) {
+         if ($flag) {
+            $anyStatic = true;
+            break;
+         }
+      }
+      if ($anyStatic === false) {
+         foreach ($this->streamedStatic as $paths) {
+            foreach ($paths as $flag) {
+               if ($flag) {
+                  $anyStatic = true;
+                  break 2;
+               }
+            }
+         }
+      }
+
+      $anyDynamic = false;
+      foreach ($this->streamedDynamic as $segBuckets) {
+         foreach ($segBuckets as $bucket) {
+            foreach ($bucket as $entry) {
+               if ($entry['stream']) {
+                  $anyDynamic = true;
+                  break 3;
+               }
+            }
+         }
+      }
+
+      $anyCatchAll = $this->streamedCatchAll;
+      if ($anyStatic === false && $anyDynamic === false && $anyCatchAll === false) {
+         return null;
+      }
+
+      // @ Static map: preserve buffered shadows whenever a dynamic or catch-all
+      //   route streams, or when a method-specific buffered route overrides an
+      //   agnostic streamed static path.
+      /** @var array<string,array<string,bool>> $static */
+      $static = [];
+      $keepShadows = $anyDynamic || $anyCatchAll;
+      $agnosticRoot = $this->streamedRoot[''] ?? false;
+      foreach ($this->streamedRoot as $method => $flag) {
+         if ($keepShadows || $flag || ($method !== '' && $agnosticRoot)) {
+            $static[$method]['/'] = $flag;
+         }
+      }
+      $agnosticPaths = $this->streamedStatic[''] ?? [];
+      foreach ($this->streamedStatic as $method => $paths) {
+         foreach ($paths as $path => $flag) {
+            if ($keepShadows || $flag || ($method !== '' && ($agnosticPaths[$path] ?? false))) {
+               $static[$method][$path] = $flag;
+            }
+         }
+      }
+
+      // @ Dynamic buckets: prune unrelated buffered buckets and non-shadowing
+      //   buffered entries so pre-auth HEADERS matching only runs regexes that
+      //   are either streamed themselves or can shadow a later streamed route.
+      /** @var array<string,array<int,array<int,array{methods:array<int,string>,prefix:null|string,prefixLength:int,regex:null|string,stream:bool}>>> $dynamic */
+      $dynamic = [];
+      if ($anyDynamic || $anyCatchAll) {
+         $paramFirstBuckets = $this->streamedDynamic[''] ?? [];
+         $anyParamFirstStream = false;
+         /** @var array<int,array{has:bool,agnostic:bool,methods:array<string,true>}> $paramFirstInfo */
+         $paramFirstInfo = [];
+         foreach ($paramFirstBuckets as $segKey => $pBucket) {
+            $has = false;
+            $agnostic = false;
+            $methods = [];
+            foreach ($pBucket as $pEntry) {
+               if ($pEntry['stream']) {
+                  $has = true;
+                  $anyParamFirstStream = true;
+                  if ($pEntry['methods'] === []) {
+                     $agnostic = true;
+                  }
+                  else {
+                     foreach ($pEntry['methods'] as $m) {
+                        $methods[$m] = true;
+                     }
+                  }
+               }
+            }
+            if ($has) {
+               $paramFirstInfo[$segKey] = ['has' => true, 'agnostic' => $agnostic, 'methods' => $methods];
+            }
+         }
+
+         foreach ($this->streamedDynamic as $first => $segBuckets) {
+            $firstHasStream = false;
+            $firstCatchHas = false;
+            $firstCatchAgnostic = false;
+            /** @var array<string,true> $firstCatchMethods */
+            $firstCatchMethods = [];
+
+            foreach ($segBuckets as $segKey => $bucket) {
+               foreach ($bucket as $entry) {
+                  if ($entry['stream']) {
+                     $firstHasStream = true;
+                     if ($segKey === 0) {
+                        $firstCatchHas = true;
+                        if ($entry['methods'] === []) {
+                           $firstCatchAgnostic = true;
+                        }
+                        else {
+                           foreach ($entry['methods'] as $m) {
+                              $firstCatchMethods[$m] = true;
+                           }
+                        }
+                     }
+                  }
+               }
+            }
+
+            if ($anyCatchAll === false && $anyParamFirstStream === false && $firstHasStream === false) {
+               continue;
+            }
+
+            foreach ($segBuckets as $segCount => $bucket) {
+               // ! Downstream streamed targets reachable after ($first, $segCount)
+               $laterStream = $anyCatchAll;
+               $laterAgnostic = $anyCatchAll;
+               /** @var array<string,true> $laterMethods */
+               $laterMethods = [];
+
+               if ($segCount > 0 && $firstCatchHas) {
+                  $laterStream = true;
+                  if ($firstCatchAgnostic) {
+                     $laterAgnostic = true;
+                  }
+                  else {
+                     foreach ($firstCatchMethods as $m => $_) {
+                        $laterMethods[$m] = true;
+                     }
+                  }
+               }
+
+               if ($first !== '') {
+                  $pKeys = $segCount === 0
+                     ? array_keys($paramFirstInfo)
+                     : [$segCount, 0];
+                  foreach ($pKeys as $pKey) {
+                     if (isSet($paramFirstInfo[$pKey])) {
+                        $laterStream = true;
+                        if ($paramFirstInfo[$pKey]['agnostic']) {
+                           $laterAgnostic = true;
+                        }
+                        else {
+                           foreach ($paramFirstInfo[$pKey]['methods'] as $m => $_) {
+                              $laterMethods[$m] = true;
+                           }
+                        }
+                     }
+                  }
+               }
+
+               // @ Walk backwards: keep streamed entries and only buffered entries
+               //   whose method set overlaps a later/downstream streamed entry.
+               $kept = [];
+               for ($i = count($bucket) - 1; $i >= 0; $i--) {
+                  $entry = $bucket[$i];
+                  if ($entry['stream']) {
+                     $kept[] = $entry;
+                     $laterStream = true;
+                     if ($entry['methods'] === []) {
+                        $laterAgnostic = true;
+                     }
+                     else {
+                        foreach ($entry['methods'] as $m) {
+                           $laterMethods[$m] = true;
+                        }
+                     }
+                     continue;
+                  }
+
+                  if ($laterStream === false) {
+                     continue;
+                  }
+
+                  if ($laterAgnostic || $entry['methods'] === []) {
+                     $kept[] = $entry;
+                     continue;
+                  }
+
+                  foreach ($entry['methods'] as $m) {
+                     if (isSet($laterMethods[$m])) {
+                        $kept[] = $entry;
+                        break;
+                     }
+                  }
+               }
+
+               if ($kept !== []) {
+                  $dynamic[$first][$segCount] = array_reverse($kept);
+               }
+            }
+         }
+      }
+
+      // :
+      return Matcher::compile($static, $dynamic, $anyCatchAll ? [] : null);
    }
    /**
     * Mark the start of a registration attempt on a cold Router. The first
@@ -1548,10 +1905,36 @@ class Router
       $this->hasDynamic = $Baseline->hasDynamic;
       $this->CatchAllCache = $Baseline->CatchAllCache;
       $this->pendingGroups = $Baseline->pendingGroups;
+      $this->streamedRoot = $Baseline->streamedRoot;
+      $this->streamedStatic = $Baseline->streamedStatic;
+      $this->streamedDynamic = $Baseline->streamedDynamic;
+      $this->streamedCatchAll = $Baseline->streamedCatchAll;
+      $this->hasStreamed = $Baseline->hasStreamed;
+      $this->Streamed = $Baseline->Streamed;
       // # Route list
       $this->methodLists = $Baseline->methodLists;
       $this->parameterLists = $Baseline->parameterLists;
       $this->Routes = $Baseline->Routes;
+   }
+   /**
+    * Revert this Router in-place to the pre-warm snapshot `$Found`, keeping
+    * object identity (`$this`, `$this->Route`, captured group closures) intact.
+    */
+   private function revert (self $Found): void
+   {
+      $this->restore($Found);
+      $this->active = $Found->active;
+      $this->cached = $Found->cached;
+      $this->Middlewares = $Found->Middlewares;
+      $this->stale = $Found->stale;
+      $this->fresh = $Found->fresh;
+      $this->Trail = $Found->Trail;
+      $this->Baseline = $Found->Baseline;
+      $this->turns = $Found->turns;
+      $this->declarations = $Found->declarations;
+      $this->groupPrefix = $Found->groupPrefix;
+      $this->groupMethods = $Found->groupMethods;
+      $this->groupStream = $Found->groupStream;
    }
    /**
     * Drain the route Generator once to populate the cache (first request only),
@@ -1564,9 +1947,32 @@ class Router
     */
    public function routing (null|Generator $Routes = null): Generator
    {
+      // ? Speculative startup warm-up (`HTTP_Server_CLI::wire()`): re-yield any
+      //   sub-Generator routes (with Middlewares cleared) so the outer `warm()`
+      //   owns flattening, Response-abort detection, and in-place rollback, and
+      //   never invoke `resolve()` before a real client connects.
+      if (self::$Warming === $this) {
+         if ($Routes !== null && $this->cached === false) {
+            $savedMiddlewares = $this->Middlewares;
+            $this->Middlewares = [];
+            try {
+               yield from $Routes;
+            }
+            finally {
+               $this->Middlewares = $savedMiddlewares;
+            }
+         }
+
+         return;
+      }
+
       // ! First request: register every route, then flatten group routes
       if ($this->cached === false) {
          $this->warm($Routes);
+         $WPI = WPI;
+         if (isSet($WPI->Router) && $WPI->Router === $this) {
+            Decoder_HTTP2::$Streamed = $this->Streamed;
+         }
       }
 
       // @ Resolve current request from the cache

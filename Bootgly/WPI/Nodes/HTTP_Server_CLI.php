@@ -209,7 +209,6 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\CertificateSnapshot;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\Challenges;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\AutoTLS;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Census;
-use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs\Matcher;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Downloading\Downloads;
@@ -400,6 +399,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    protected float $pendingSince = 0.0;
    protected int $pendingAttempts = 0;
    protected bool $swapFallbackQueued = false;
+   /** Whether `loading()` auto-wired the default `$Router->routing()` listener for direct routes. */
+   private bool $autoWired = false;
    /** Whether the current start crossed the node-specific ownership barrier. */
    private bool $startupReady = false;
    public static int $swapAckTimeout = 3;
@@ -459,6 +460,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       self::$Decoders = [];
       self::$ListenerProtocols = [];
       self::$modes = [];
+      Decoder_HTTP2::$Streamed = null;
 
       switch ($Mode) {
          case Modes::Test:
@@ -895,11 +897,6 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       if ($Config->maxWorkerPendingBytes !== null) {
          self::$maxWorkerPendingBytes = $Config->maxWorkerPendingBytes;
       }
-      // @ Streamed HTTP/2 request routes — unconditional assign so statics
-      //   never inherit a previous configuration in the same process
-      Decoder_HTTP2::$Streamed = $Config->streamedRoutes === []
-         ? null
-         : new Matcher($Config->streamedRoutes);
    }
 
    /**
@@ -1042,12 +1039,13 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       return $this;
    }
 
-   private function listen (Closure $Callback): void
+   private function listen (Closure $Callback, bool $auto = false): void
    {
       if (isset(SAPI::$Middlewares) === false) {
          SAPI::$Middlewares = new Middlewares;
       }
 
+      $this->autoWired = $auto;
       SAPI::$Handler = $Callback;
    }
 
@@ -1071,8 +1069,15 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       if (
          $this->Mode === Modes::Test
          && (self::$Encoder instanceof Encoder_Testing) === false
-         && isSet(SAPI::$Handler)
+         && (isSet(SAPI::$Handler) || self::$Router->populated)
       ) {
+         if (isSet(SAPI::$Handler) === false) {
+            $this->listen(
+               static fn (Request $Request, Response $Response, Router $Router): Generator => $Router->routing(),
+               auto: true
+            );
+         }
+
          return;
       }
 
@@ -1083,9 +1088,21 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                : Environments::Production
          );
       }
-      else if (isSet(SAPI::$Handler) === false) {
-         $this->Logger->log(error: '@\;No request handler defined. Call on(Events::RequestReceived, ...) before start().@\;');
-         exit(1);
+
+      if (
+         isSet(SAPI::$Handler) === false
+         && (self::$Encoder instanceof Encoder_Testing) === false
+      ) {
+         if (self::$Router->populated) {
+            $this->listen(
+               static fn (Request $Request, Response $Response, Router $Router): Generator => $Router->routing(),
+               auto: true
+            );
+         }
+         else if (self::$Application === null) {
+            $this->Logger->log(error: '@\;No request handler defined. Call on(Events::RequestReceived, ...) before start().@\;');
+            exit(1);
+         }
       }
    }
 
@@ -2348,6 +2365,72 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       self::$siblings = max(0, $this->workers - 1);
       foreach (self::$Upgrades as $class => $Upgrade) {
          ($Upgrade['wire'])($this->buses[$class] ?? [], $index, $this->workers);
+      }
+
+      // @ Warm declarative Router sets before the first connection arrives so
+      //   streamed HTTP/2 routes (`route(..., stream: true)`) are active on stream 1
+      if (self::$Encoder instanceof Encoder_Testing) {
+         Decoder_HTTP2::$Streamed = null;
+      }
+      else {
+         $Router = self::$Router;
+         if ($Router->cached === false) {
+            if ($this->autoWired || isSet(SAPI::$Handler) === false) {
+               if ($Router->populated) {
+                  $Router->warm();
+               }
+            }
+            else {
+               $Ref = new ReflectionFunction(SAPI::$Handler);
+               $Return = $Ref->getReturnType();
+               if (
+                  $Ref->isGenerator()
+                  || ($Return instanceof ReflectionNamedType && $Return->getName() === Generator::class)
+               ) {
+                  // ! `Router::warm()` reverts `$Router` in-place on abort or
+                  //   throw so `$Router` and `$Router->Route` preserve identity
+                  //   for captured `use ($Router)` groups and pre-bound closures;
+                  //   snapshot `Route` mutable fields against rollback.
+                  $BaselineRoute = $Router->Route;
+                  $BaselineParams = clone $BaselineRoute->Params;
+                  $baselinePath = $BaselineRoute->path;
+                  $baselineMiddlewares = $BaselineRoute->Middlewares;
+                  Router::$Warming = $Router;
+                  try {
+                     // @ Drain through `Router::warm()` so pre-start `intercept()`
+                     //   middlewares are cleared before advancing `SAPI::$Handler`
+                     //   and aborts unwind before `flatten()` executes.
+                     $Router->warm((static function () use ($Router): Generator {
+                        $Routes = (SAPI::$Handler)(new Request, new Response, $Router);
+                        if ($Routes instanceof Generator === false) {
+                           throw new RuntimeException('Speculative warm-up aborted: non-Generator handler.');
+                        }
+                        foreach ($Routes as $Yielded) {
+                           if ($Yielded instanceof Response) {
+                              throw new RuntimeException('Speculative warm-up aborted: handler yielded a Response.');
+                           }
+                           yield $Yielded;
+                        }
+                     })());
+                  }
+                  catch (Throwable) {
+                     // @ Reverted in-place by `Router::warm()`; first real request runs normally
+                  }
+                  finally {
+                     Router::$Warming = null;
+                     if (self::$Router->cached === false) {
+                        $BaselineRoute->Params = $BaselineParams;
+                        $BaselineRoute->path = $baselinePath;
+                        $BaselineRoute->Middlewares = $baselineMiddlewares;
+                        $Router->Route = $BaselineRoute;
+                     }
+                  }
+               }
+            }
+         }
+         Decoder_HTTP2::$Streamed = $Router->cached
+            ? $Router->Streamed
+            : null;
       }
 
       if (is_resource($this->Gate)) {

@@ -11,6 +11,8 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Unit;
 
 
+use const BOOTGLY_ROOT_DIR;
+use const PHP_BINARY;
 use const SO_RCVBUF;
 use const SO_SNDBUF;
 use const SOL_SOCKET;
@@ -19,7 +21,9 @@ use const STREAM_PF_UNIX;
 use const STREAM_SOCK_STREAM;
 use function array_key_exists;
 use function count;
+use function escapeshellarg;
 use function fclose;
+use function file_put_contents;
 use function fread;
 use function function_exists;
 use function fwrite;
@@ -30,13 +34,18 @@ use function hrtime;
 use function ini_get;
 use function ini_set;
 use function is_array;
+use function is_dir;
+use function is_file;
 use function is_resource;
 use function memory_get_usage;
 use function microtime;
+use function mkdir;
 use function ob_get_clean;
 use function ob_start;
 use function ord;
 use function pack;
+use function rmdir;
+use function shell_exec;
 use function socket_import_stream;
 use function socket_set_option;
 use function str_contains;
@@ -47,8 +56,13 @@ use function stream_socket_pair;
 use function stripos;
 use function strlen;
 use function substr;
+use function sys_get_temp_dir;
+use function trim;
+use function uniqid;
+use function unlink;
 use function unpack;
 use function var_dump;
+use function var_export;
 use Closure;
 use Fiber;
 use Generator;
@@ -69,6 +83,7 @@ use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\API\Environments;
 use Bootgly\API\Workables\Server as SAPI;
 use Bootgly\API\Workables\Server\Middleware;
@@ -85,12 +100,13 @@ use Bootgly\WPI\Modules\HTTP2\HPACK;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Cache;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs;
-use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs\Matcher;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2\Matcher;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2\Stream;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_HTTP2;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_Testing;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Configs as RequestConfigs;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body;
@@ -119,7 +135,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Sealing;
 
 /**
  * Phase 5 (`v1.6.0`) — HTTP/2 server streaming (`5a`, `5b`, `5c`):
- * - (1) `Configs(streamedRoutes:)`, `Matcher` & `Request\Configs` streamed limits validation + slot invariance (`Decoder_HTTP2` === 76 backed slots);
+ * - (1) `Router::route(..., stream: true)` (group inheritance, `stream: false` opt-out, `serve()`, shadowing, `cache:` refusal, `wire()` auto-warm), `Matcher` & `Request\Configs` streamed limits validation + slot invariance (`Decoder_HTTP2` === 76 backed slots);
  * - (2) `COMPLIANCE DEC-5` inbound HTTP/2 trailer field validation + valid trailer exposure on `$Request->Body->trailers`;
  * - (3) `5a` early answers (`RST_STREAM(NO_ERROR)`), 100 consecutive early `401`s on one connection with 0 reset-churn GOAWAY, and `hold()` counting early-dispatched streams;
  * - (4) `5b` safety traps (`input`/`fields`/`files`/`Body->raw`/`raw`/`receive`/`download` throw `LogicException`), `read()` outside `defer()`, and middleware contracts (`BodyParser`, `Decompression`, `CSRF`, `Validator`);
@@ -398,8 +414,8 @@ return new Test(
          $DecoderPoolProp->setValue(null, null);
 
          // ==================================================================
-         // (1) Configs, Matcher (canonical Router syntax), Request\Configs
-         //     limits & slot invariance (Decoder_HTTP2=76, Body=7, Request=39, Stream=29)
+         // (1) Router::route(..., stream: true), Matcher (canonical Router syntax),
+         //     Request\Configs limits & slot invariance (Decoder_HTTP2=76, Body=7, Request=39, Stream=29)
          // ==================================================================
          $Matcher = new Matcher([
             'POST /upload',
@@ -433,10 +449,13 @@ return new Test(
             && $Matcher->match('POST', '/plain/a/b') === false
             && $Matcher->match('POST', '/ingest/a/b/c')
             && $Matcher->match('POST', '/ingest') === false
+            && $Matcher->match('POST', "/ingest/a\nb") === false
             && $Matcher->match('POST', '/wild/x/y')
             && $Matcher->match('POST', '/wild') === false
             && $Matcher->match('PATCH', '/items/my_item-1/data')
             && $Matcher->match('PATCH', '/items/bad.slug/data') === false
+            && $Matcher->match('GET', '') === false
+            && $Matcher->match('GET', '?foo=bar') === false
             && $CatchAllMatcher->match('POST', '/')
             && $CatchAllMatcher->match('GET', '/anything/nested');
 
@@ -463,12 +482,186 @@ return new Test(
          $rejectedCount = 0;
          foreach ($invalidPatterns as $bad) {
             try {
-               new Configs(host: '127.0.0.1', port: 8080, workers: 1, streamedRoutes: [$bad]);
+               new Matcher([$bad]);
             }
             catch (InvalidArgumentException) {
                $rejectedCount++;
             }
          }
+
+         // @ Router::route(..., stream: true) — static, dynamic, inline regex,
+         //   pre-set param regex, group inheritance, explicit `stream: false` opt-out,
+         //   `serve()` non-streamed inside streamed group, overlapping buffered static &
+         //   dynamic shadowing, unrelated bucket pruning (SEC-4), overridden static route,
+         //   Registration::$stream, invalid regex refusal (SEC-9), rewind rollback & `cache:` refusal.
+         $noop = static fn (Request $R, Response $S): Response => $S(code: 200, body: 'ok');
+         $StreamRouter = new Router;
+         $StreamRouter->Route->Params->code = '[A-Z]{3}';
+         $StreamRouter->route('/upload', $noop, methods: 'POST', stream: true);
+         $StreamRouter->route('/any-up', $noop, stream: true);
+         $StreamRouter->route('/any-up', $noop, methods: 'GET', stream: false);
+         // Actually overlaps `/files/:id<int>` on POST /files/42 (PUT /files/42 still streams!)
+         $StreamRouter->route('/files/42', $noop, methods: 'POST');
+         $StreamRouter->route('/files/:id<int>', $noop, methods: ['POST', 'PUT'], stream: true);
+         // Buffered dynamic route shadowing a later streamed dynamic route in the same bucket (M25)
+         $StreamRouter->route('/dyn/:id<int>', $noop, methods: 'POST');
+         $StreamRouter->route('/dyn/:slug<slug>', $noop, methods: 'POST', stream: true);
+         // Unrelated buffered dynamic route with custom regex must be pruned from Matcher (SEC-4)
+         $StreamRouter->route('/admin/:tok(([a-z]+)+b)', $noop, methods: 'GET');
+         $StreamRouter->route('/regex/:n(\d+)', $noop, methods: 'POST', stream: true);
+         $StreamRouter->route('/preset/:code', $noop, methods: 'POST', stream: true);
+         $StreamRouter->route('/override', $noop, methods: 'POST', stream: true);
+         $StreamRouter->route('/override', $noop, methods: 'POST', stream: false);
+         $StreamRouter->route('/ingest/:*', static function () use ($StreamRouter, $noop): Generator {
+            yield $StreamRouter->route('chunks', $noop);
+            yield $StreamRouter->route('status', $noop, stream: false);
+            yield $StreamRouter->serve('ping', 'pong');
+         }, methods: 'POST', stream: true);
+         // Sibling non-streamed group after a streamed group must NOT inherit stream: true (M20)
+         $StreamRouter->route('/plain-group/:*', static function () use ($StreamRouter, $noop): Generator {
+            yield $StreamRouter->route('item', $noop);
+         }, methods: 'POST');
+
+         $cacheStreamRejected = false;
+         try {
+            $StreamRouter->route('/bad-cache-stream', $noop, methods: 'GET', cache: ['TTL' => 30], stream: true);
+         }
+         catch (InvalidArgumentException) {
+            $cacheStreamRejected = true;
+         }
+
+         // Inherited group stream: true + child cache: throws during warm() and rolls back (M17b),
+         // and restores $groupStream in finally so post-failure routes stay non-streamed (M20 / R2-F6)
+         $BadGroupRouter = new Router;
+         $BadGroupRouter->route('/bad-grp/:*', static function () use ($BadGroupRouter, $noop): Generator {
+            yield $BadGroupRouter->route('cached', $noop, methods: 'GET', cache: ['TTL' => 30]);
+         }, stream: true);
+         $inheritedCacheRejected = false;
+         try {
+            $BadGroupRouter->warm();
+         }
+         catch (InvalidArgumentException) {
+            $inheritedCacheRejected = $BadGroupRouter->cached === false && $BadGroupRouter->Streamed === null;
+         }
+         $BadGroupRouter->route('/after-fail', $noop, methods: 'POST');
+         $afterFailReg = $BadGroupRouter->Routes[count($BadGroupRouter->Routes) - 1] ?? null;
+         $inheritedCacheRejected = $inheritedCacheRejected
+            && $afterFailReg !== null
+            && $afterFailReg->path === '/after-fail'
+            && $afterFailReg->stream === false;
+
+         // R2-F1: buffered first-segment wildcard ($first, 0) ahead of streamed param-first ('', $segCount > 0)
+         $WildParamRouter = new Router;
+         $WildParamRouter->route('/foo/:rest*', $noop, methods: 'POST');
+         $WildParamRouter->route('/:tenant/:id', $noop, methods: 'POST', stream: true);
+         $WildParamRouter->warm();
+         $wildParamShadowOk = $WildParamRouter->Streamed !== null
+            && $WildParamRouter->Streamed->match('POST', '/foo/123') === false
+            && $WildParamRouter->Streamed->match('POST', '/bar/123') === true;
+
+         // Invalid pre-set regex containing unescaped delimiter '/' rejected at registration (SEC-9)
+         $BadRegexRouter = new Router;
+         $BadRegexRouter->Route->Params->bad = 'a/b';
+         $badRegexRejected = false;
+         try {
+            $BadRegexRouter->route('/delim/:bad', $noop, methods: 'POST', stream: true);
+         }
+         catch (InvalidArgumentException) {
+            $badRegexRejected = true;
+         }
+
+         // Method-specific buffered static shadowing agnostic streamed static with NO dynamic routes (M24)
+         $StaticShadowRouter = new Router;
+         $StaticShadowRouter->route('/agnostic', $noop, stream: true);
+         $StaticShadowRouter->route('/agnostic', $noop, methods: 'GET', stream: false);
+         $StaticShadowRouter->warm();
+         $staticShadowOk = $StaticShadowRouter->Streamed !== null
+            && $StaticShadowRouter->Streamed->match('POST', '/agnostic') === true
+            && $StaticShadowRouter->Streamed->match('GET', '/agnostic') === false;
+
+         // Router::rewind() / restore() rolls back streamed tables cleanly (M26)
+         $RewindRouter = new Router;
+         $RewindRouter->rewind();
+         $RewindRouter->route('/abandoned', $noop, methods: 'POST', stream: true);
+         $RewindRouter->rewind();
+         $RewindRouter->route('/kept', $noop, methods: 'POST');
+         $RewindRouter->warm();
+         $rewindRollbackOk = $RewindRouter->Streamed === null;
+
+         // Re-entrant warm() inside a route Generator preserves compiled $Streamed (C2-3)
+         $ReentrantWarmRouter = new Router;
+         $ReentrantWarmRouter->warm((static function () use ($ReentrantWarmRouter, $noop): Generator {
+            yield $ReentrantWarmRouter->route('/re-warm', $noop, methods: 'POST', stream: true);
+            $ReentrantWarmRouter->warm();
+         })());
+         $reentrantWarmOk = $ReentrantWarmRouter->Streamed !== null
+            && $ReentrantWarmRouter->Streamed->match('POST', '/re-warm') === true;
+
+         $StreamRouter->warm();
+         $Compiled = $StreamRouter->Streamed;
+         $MatcherDynamicProp = new ReflectionProperty(Matcher::class, 'dynamic');
+         /** @var array<string,mixed> $compiledDynamic */
+         $compiledDynamic = $Compiled !== null ? $MatcherDynamicProp->getValue($Compiled) : [];
+         $unrelatedBucketPruned = isSet($compiledDynamic['admin']) === false;
+         $registrationFlags = [];
+         foreach ($StreamRouter->Routes as $Reg) {
+            $registrationFlags[$Reg->path] = $Reg->stream;
+         }
+         $routerStreamOk = $Compiled !== null
+            && $Compiled->match('POST', '/upload')
+            && $Compiled->match('GET', '/upload') === false
+            && $Compiled->match('POST', '/any-up')
+            && $Compiled->match('GET', '/any-up') === false
+            && $Compiled->match('POST', '/files/42') === false
+            && $Compiled->match('PUT', '/files/42')
+            && $Compiled->match('POST', '/files/99')
+            && $Compiled->match('POST', '/files/abc') === false
+            && $Compiled->match('POST', '/dyn/123') === false
+            && $Compiled->match('POST', '/dyn/abc-slug')
+            && $Compiled->match('POST', '/regex/123')
+            && $Compiled->match('POST', '/regex/abc') === false
+            && $Compiled->match('POST', '/preset/ABC')
+            && $Compiled->match('POST', '/preset/abc') === false
+            && $Compiled->match('POST', '/override') === false
+            && $Compiled->match('POST', '/ingest/chunks')
+            && $Compiled->match('GET', '/ingest/chunks') === false
+            && $Compiled->match('POST', '/ingest/status') === false
+            && $Compiled->match('POST', '/ingest/ping') === false
+            && $Compiled->match('POST', '/plain-group/item') === false
+            && ($registrationFlags['/upload'] ?? false) === true
+            && ($registrationFlags['/files/42'] ?? true) === false
+            && ($registrationFlags['/ingest/chunks'] ?? false) === true
+            && ($registrationFlags['/ingest/status'] ?? true) === false
+            && ($registrationFlags['/ingest/ping'] ?? true) === false
+            && ($registrationFlags['/plain-group/item'] ?? true) === false
+            && $unrelatedBucketPruned
+            && $cacheStreamRejected
+            && $inheritedCacheRejected
+            && $badRegexRejected
+            && $wildParamShadowOk
+            && $staticShadowOk
+            && $rewindRollbackOk
+            && $reentrantWarmOk;
+
+         // @ Router with no streamed routes (or only overridden-to-false) compiles to null
+         $PlainRouter = new Router;
+         $PlainRouter->route('/up', $noop, methods: 'POST', stream: true);
+         $PlainRouter->route('/up', $noop, methods: 'POST', stream: false);
+         $PlainRouter->warm();
+         $plainNullOk = $PlainRouter->Streamed === null;
+
+         // @ Catch-all streamed route shadowed by buffered static & dynamic routes
+         $CatchRouter = new Router;
+         $CatchRouter->route('/health', $noop, methods: 'GET');
+         $CatchRouter->route('/items/:id<int>', $noop, methods: 'POST');
+         $CatchRouter->route('/*', $noop, stream: true);
+         $CatchRouter->warm();
+         $catchShadowOk = $CatchRouter->Streamed !== null
+            && $CatchRouter->Streamed->match('GET', '/health') === false
+            && $CatchRouter->Streamed->match('POST', '/health') === true
+            && $CatchRouter->Streamed->match('POST', '/items/7') === false
+            && $CatchRouter->Streamed->match('POST', '/items/abc') === true
+            && $CatchRouter->Streamed->match('POST', '/') === true;
 
          $badLimitsRejected = 0;
          foreach ([
@@ -484,21 +677,474 @@ return new Test(
             }
          }
 
+         $callWire = Closure::bind(
+            static function (HTTP_Server_CLI $S): void {
+               $S->wire(0);
+            },
+            null,
+            HTTP_Server_CLI::class
+         );
+
+         // @ wire() auto-warms inline Generator RequestReceived
          $ConfigServer = new HTTP_Server_CLI;
          $ConfigServer->configure(
-            new Configs(host: '127.0.0.1', port: 8080, workers: 1, streamedRoutes: ['POST /up']),
+            new Configs(host: '127.0.0.1', port: 8080, workers: 1),
             new RequestConfigs(maxStreamBodySize: 123_456, maxStreamIdleTime: 11, maxStreamWallTime: 77)
          );
-         $configuredOk = Decoder_HTTP2::$Streamed !== null
+         $ConfigServer->on(
+            HTTP_Server_CLI\Events::RequestReceived,
+            static function (Request $R, Response $S, Router $Rt) use ($noop): Generator {
+               yield $Rt->route('/up', $noop, methods: 'POST', stream: true);
+            }
+         );
+         $callWire($ConfigServer);
+         $configuredOk = HTTP_Server_CLI::$Router->cached === true
+            && Decoder_HTTP2::$Streamed !== null
             && Decoder_HTTP2::$Streamed->match('POST', '/up')
             && Request::$maxStreamBodySize === 123_456
             && Decoder_HTTP2::$maxStreamIdleTime === 11
             && Decoder_HTTP2::$maxStreamWallTime === 77;
-         // Reconfiguring without streamedRoutes resets Decoder_HTTP2::$Streamed to null
-         $ConfigServer->configure(new Configs(host: '127.0.0.1', port: 8080, workers: 1));
-         $resetStreamedOk = Decoder_HTTP2::$Streamed === null;
 
-         // Restore server pointers altered by $ConfigServer constructor
+         // @ __construct() clears stale Decoder_HTTP2::$Streamed, and loading() + wire() auto-wire &
+         //   auto-warm direct $Router->route() in production Modes::Daemon with unset SAPI::$Handler (L3-F1 / C2-1 / M30)
+         $DirectServer = new HTTP_Server_CLI(Mode: Modes::Daemon);
+         $resetOnConstructOk = Decoder_HTTP2::$Streamed === null;
+         $DirectServer->configure(new Configs(host: '127.0.0.1', port: 8080, workers: 1));
+         $DirectServer::$Router->route('/direct', $noop, methods: 'PUT', stream: true);
+         $callWire($DirectServer);
+         $directInProcessOk = HTTP_Server_CLI::$Router->cached === true
+            && Decoder_HTTP2::$Streamed !== null
+            && Decoder_HTTP2::$Streamed->match('PUT', '/direct')
+            && Decoder_HTTP2::$Streamed->match('GET', '/direct') === false;
+         $daemonProbe = 'require ' . var_export(BOOTGLY_ROOT_DIR . 'autoboot.php', true) . ';'
+            . 'use Bootgly\API\Endpoints\Server\Modes;'
+            . 'use Bootgly\API\Workables\Server as SAPI;'
+            . 'use Bootgly\WPI\Nodes\HTTP_Server_CLI;'
+            . 'use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs;'
+            . 'use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;'
+            . 'use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;'
+            . 'use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;'
+            . 'use const Bootgly\WPI;'
+            . 'use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;'
+            // Standalone Router::routing() before any HTTP_Server_CLI sets WPI::$Router must not throw
+            . '$W = WPI; $W->Request = new Request; $W->Response = new Response;'
+            . '$Solo = new Router;'
+            . '$Solo->route("/solo", static fn (Request $R, Response $P): Response => $P(code: 200), methods: "POST", stream: true);'
+            . 'foreach ($Solo->routing() as $_) {}'
+            . '$soloOk = $Solo->cached && Decoder_HTTP2::$Streamed === null;'
+            . '$S = new HTTP_Server_CLI(Mode: Modes::Daemon);'
+            . '$S->configure(new Configs(host: "127.0.0.1", port: 8080, workers: 1));'
+            . '$S::$Router->route("/direct", static fn (Request $R, Response $P): Response => $P(code: 200), methods: "PUT", stream: true);'
+            . 'Closure::bind(static function (HTTP_Server_CLI $X): void { $X->loading(); $X->wire(0); }, null, HTTP_Server_CLI::class)($S);'
+            . 'echo ($soloOk && isSet(SAPI::$Handler) && HTTP_Server_CLI::$Router->cached && Decoder_HTTP2::$Streamed !== null && Decoder_HTTP2::$Streamed->match("PUT", "/direct") && Decoder_HTTP2::$Streamed->match("GET", "/direct") === false) ? "OK" : "FAIL";';
+         $daemonOut = shell_exec(escapeshellarg(PHP_BINARY) . ' -r ' . escapeshellarg($daemonProbe));
+         $directWireOk = $directInProcessOk && trim((string) $daemonOut) === 'OK';
+
+         // @ wire() auto-warms delegating Generator-returning closure (SEC-3) & Router::load() single/multi-set (M29)
+         $DelegateServer = new HTTP_Server_CLI;
+         $DelegateServer->configure(new Configs(host: '127.0.0.1', port: 8080, workers: 1));
+         $mount = static function (Router $Rt) use ($noop): Generator {
+            yield $Rt->route('/delegated', $noop, methods: 'POST', stream: true);
+         };
+         $DelegateServer->on(
+            HTTP_Server_CLI\Events::RequestReceived,
+            static fn (Request $R, Response $S, Router $Rt): Generator => $mount($Rt)
+         );
+         $callWire($DelegateServer);
+         $delegateWireOk = HTTP_Server_CLI::$Router->cached === true
+            && Decoder_HTTP2::$Streamed !== null
+            && Decoder_HTTP2::$Streamed->match('POST', '/delegated');
+
+         $loadDir = sys_get_temp_dir() . '/bootgly-h2-load-' . uniqid('', true);
+         $loadWireOk = false;
+         try {
+            mkdir("{$loadDir}/routes", 0700, true);
+            file_put_contents(
+               "{$loadDir}/routes/one.routes.php",
+               "<?php\nreturn static function (\\Bootgly\\WPI\\Nodes\\HTTP_Server_CLI\\Request \$R, \\Bootgly\\WPI\\Nodes\\HTTP_Server_CLI\\Response \$S, \\Bootgly\\WPI\\Nodes\\HTTP_Server_CLI\\Router \$Rt): \\Generator {\n"
+               . "   yield \$Rt->route('/loaded-one', static fn (): \\Bootgly\\WPI\\Nodes\\HTTP_Server_CLI\\Response => \$S(code: 200), methods: 'POST', stream: true);\n"
+               . "};\n"
+            );
+            file_put_contents(
+               "{$loadDir}/routes/two.routes.php",
+               "<?php\nreturn static function (\\Bootgly\\WPI\\Nodes\\HTTP_Server_CLI\\Request \$R, \\Bootgly\\WPI\\Nodes\\HTTP_Server_CLI\\Response \$S, \\Bootgly\\WPI\\Nodes\\HTTP_Server_CLI\\Router \$Rt): \\Generator {\n"
+               . "   yield \$Rt->route('/loaded-two', static fn (): \\Bootgly\\WPI\\Nodes\\HTTP_Server_CLI\\Response => \$S(code: 200), methods: 'PUT', stream: true);\n"
+               . "};\n"
+            );
+            file_put_contents("{$loadDir}/router.index.php", "<?php\nreturn ['one'];\n");
+            $LoadSingle = new HTTP_Server_CLI;
+            $LoadSingle->configure(new Configs(host: '127.0.0.1', port: 8080, workers: 1));
+            $LoadSingle->on(HTTP_Server_CLI\Events::RequestReceived, $LoadSingle::$Router->load($loadDir));
+            $callWire($LoadSingle);
+            $singleOk = HTTP_Server_CLI::$Router->cached === true
+               && Decoder_HTTP2::$Streamed !== null
+               && Decoder_HTTP2::$Streamed->match('POST', '/loaded-one');
+
+            file_put_contents("{$loadDir}/router.index.php", "<?php\nreturn ['one', 'two'];\n");
+            $LoadMulti = new HTTP_Server_CLI;
+            $LoadMulti->configure(new Configs(host: '127.0.0.1', port: 8080, workers: 1));
+            $LoadMulti->on(HTTP_Server_CLI\Events::RequestReceived, $LoadMulti::$Router->load($loadDir));
+            $callWire($LoadMulti);
+            $multiOk = HTTP_Server_CLI::$Router->cached === true
+               && Decoder_HTTP2::$Streamed !== null
+               && Decoder_HTTP2::$Streamed->match('POST', '/loaded-one')
+               && Decoder_HTTP2::$Streamed->match('PUT', '/loaded-two');
+
+            $loadWireOk = $singleOk && $multiOk;
+         }
+         finally {
+            foreach (["{$loadDir}/routes/one.routes.php", "{$loadDir}/routes/two.routes.php", "{$loadDir}/router.index.php"] as $f) {
+               if (is_file($f)) {
+                  unlink($f);
+               }
+            }
+            if (is_dir("{$loadDir}/routes")) {
+               rmdir("{$loadDir}/routes");
+            }
+            if (is_dir($loadDir)) {
+               rmdir($loadDir);
+            }
+         }
+         $delegateWireOk = $delegateWireOk && $loadWireOk;
+
+         // @ wire() safely rolls back throwing, Response-yielding, and 0-route Generators (SEC-1)
+         //   and skips warm-up under Encoder_Testing (C2-6)
+         $GuardServer1 = new HTTP_Server_CLI;
+         $GuardServer1->configure(new Configs(host: '127.0.0.1', port: 8080, workers: 1));
+         $GuardServer1->on(
+            HTTP_Server_CLI\Events::RequestReceived,
+            static function (Request $R, Response $S, Router $Rt): Generator {
+               yield $S->defer(static function (): void {});
+            }
+         );
+         $callWire($GuardServer1);
+         $wireThrowRollbackOk = HTTP_Server_CLI::$Router->cached === false && Decoder_HTTP2::$Streamed === null;
+
+         $GuardServer2 = new HTTP_Server_CLI;
+         $GuardServer2->configure(new Configs(host: '127.0.0.1', port: 8080, workers: 1));
+         $GuardServer2->on(
+            HTTP_Server_CLI\Events::RequestReceived,
+            static function (Request $R, Response $S, Router $Rt) use ($noop): Generator {
+               if ($R->URI === '') {
+                  yield $S(code: 404, body: 'early');
+                  return;
+               }
+               yield $Rt->route('/api', $noop, methods: 'GET');
+            }
+         );
+         $callWire($GuardServer2);
+         $wireEarlyYieldRollbackOk = HTTP_Server_CLI::$Router->cached === false && HTTP_Server_CLI::$Router->Routes === [];
+
+         $GuardServer3 = new HTTP_Server_CLI;
+         $GuardServer3->configure(new Configs(host: '127.0.0.1', port: 8080, workers: 1));
+         $GuardServer3->on(
+            HTTP_Server_CLI\Events::RequestReceived,
+            static function (Request $R, Response $S, Router $Rt) use ($noop): Generator {
+               if ($R->URI === '') {
+                  return;
+               }
+               yield $Rt->route('/api', $noop, methods: 'GET');
+            }
+         );
+         $callWire($GuardServer3);
+         $wireEmptyRollbackOk = HTTP_Server_CLI::$Router->cached === false;
+
+         // @ R3-F1: conditional cold Generator delegating `yield from $Router->routing()`
+         //   must NOT commit an empty 0-route warmed Router
+         $GuardServer4 = new HTTP_Server_CLI;
+         $GuardServer4->configure(new Configs(host: '127.0.0.1', port: 8080, workers: 1));
+         $GuardServer4->on(
+            HTTP_Server_CLI\Events::RequestReceived,
+            static function (Request $R, Response $S, Router $Rt) use ($noop): Generator {
+               if ($R->URI !== '') {
+                  yield $Rt->route('/hello', $noop, methods: 'GET');
+               }
+               yield from $Rt->routing();
+            }
+         );
+         $callWire($GuardServer4);
+         $wireEmptyRollbackOk = $wireEmptyRollbackOk
+            && HTTP_Server_CLI::$Router->cached === false
+            && HTTP_Server_CLI::$Router->Routes === [];
+
+         // @ R3-F2 / R4-F2 / R4-F4: wire() rollback reverts `$Router` in-place preserving
+         //   BOTH `$Router` identity (captured `use ($Router)` pre-registered groups) and
+         //   `$Router->Route` identity (pre-bound non-static closures), restoring Params,
+         //   path, Middlewares, and even a replaced `$Rt->Route = new Route`
+         $BoundServer = new HTTP_Server_CLI;
+         $BoundServer->configure(new Configs(host: '127.0.0.1', port: 8080, workers: 1));
+         $OrigBoundRouter = $BoundServer::$Router;
+         $OrigRoute = $OrigBoundRouter->Route;
+         $boundSeen = '';
+         $groupPanelSeen = false;
+         $groupFlattenCount = 0;
+         $OrigBoundRouter->route('/pre/:id', function (Request $Req, Response $Res) use (&$boundSeen): Response {
+            $boundSeen = "{$this->Params->id}:{$this->path}";
+            return $Res(code: 200, body: $boundSeen);
+         }, methods: 'GET');
+         $OrigBoundRouter->route('/admin/:*', static function () use ($OrigBoundRouter, &$groupPanelSeen, &$groupFlattenCount): Generator {
+            $groupFlattenCount++;
+            yield $OrigBoundRouter->route('panel', static function (Request $Req, Response $Res) use (&$groupPanelSeen): Response {
+               $groupPanelSeen = true;
+               return $Res(code: 200, body: 'ADMIN-OK');
+            }, methods: 'GET');
+         });
+         $DummyRouteMw = new class implements Middleware {
+            public function process (object $Request, object $Response, Closure $Next): object
+            {
+               return $Next($Request, $Response);
+            }
+         };
+         $BoundServer->on(
+            HTTP_Server_CLI\Events::RequestReceived,
+            static function (Request $R, Response $S, Router $Rt) use ($noop, $DummyRouteMw): Generator {
+               if ($R->URI === '') {
+                  $Rt->Route->Params->poison = 'LEAK';
+                  $Rt->Route->path = '/poisoned';
+                  $Rt->Route->Middlewares = [$DummyRouteMw];
+                  $Rt->Route = new Router\Route;
+                  yield $S(code: 404, body: 'early');
+                  return;
+               }
+               yield $Rt->route('/app', $noop, methods: 'GET');
+            }
+         );
+         $callWire($BoundServer);
+         // R4-F3: group closure must NOT have been flattened during aborted wire()
+         $r3f2RolledBack = HTTP_Server_CLI::$Router === $OrigBoundRouter
+            && HTTP_Server_CLI::$Router->cached === false
+            && $groupFlattenCount === 0
+            && HTTP_Server_CLI::$Router->Route === $OrigRoute
+            && HTTP_Server_CLI::$Router->Route->Params->poison === null
+            && HTTP_Server_CLI::$Router->Route->path === ''
+            && HTTP_Server_CLI::$Router->Route->Middlewares === [];
+         $BoundReq = new Request;
+         (Closure::bind(static function (Request $Req): void {
+            $Req->method = 'GET';
+            $Req->URI = '/pre/42';
+         }, null, Request::class))($BoundReq);
+         $WPI->Request = $BoundReq;
+         $WPI->Response = new Response;
+         $BoundGen = (SAPI::$Handler)($BoundReq, $WPI->Response, HTTP_Server_CLI::$Router);
+         foreach (HTTP_Server_CLI::$Router->routing($BoundGen) as $_) {
+         }
+         $AdminReq = new Request;
+         (Closure::bind(static function (Request $Req): void {
+            $Req->method = 'GET';
+            $Req->URI = '/admin/panel';
+         }, null, Request::class))($AdminReq);
+         $WPI->Request = $AdminReq;
+         $WPI->Response = new Response;
+         HTTP_Server_CLI::$Router->resolve();
+         $wireRollbackRouteBindOk = $r3f2RolledBack
+            && $boundSeen === '42:/pre/42'
+            && $groupPanelSeen === true
+            && $groupFlattenCount === 1;
+
+         // @ R4-F1: pre-registered pending group + conditional 0-route Generator (and
+         //   `yield from $Router->routing()`) must NOT flatten/commit prematurely,
+         //   and an empty new group with 0 routes rolls back; sub-Generator
+         //   `yield from $Router->routing($subGen)` warms cleanly (R4-F4)
+         $PreGrpServer = new HTTP_Server_CLI;
+         $PreGrpServer->configure(new Configs(host: '127.0.0.1', port: 8080, workers: 1));
+         $PreGrpRouter = $PreGrpServer::$Router;
+         $preGrpFlattens = 0;
+         $PreGrpRouter->route('/pre-grp/:*', static function () use ($PreGrpRouter, $noop, &$preGrpFlattens): Generator {
+            $preGrpFlattens++;
+            yield $PreGrpRouter->route('item', $noop, methods: 'GET');
+         });
+         $PreGrpServer->on(
+            HTTP_Server_CLI\Events::RequestReceived,
+            static function (Request $R, Response $S, Router $Rt) use ($noop): Generator {
+               if ($R->URI !== '') {
+                  yield $Rt->route('/dyn-app', $noop, methods: 'GET');
+               }
+               yield from $Rt->routing();
+            }
+         );
+         $callWire($PreGrpServer);
+         $r4f1Ok = HTTP_Server_CLI::$Router->cached === false && $preGrpFlattens === 0;
+
+         $EmptyGrpServer = new HTTP_Server_CLI;
+         $EmptyGrpServer->configure(new Configs(host: '127.0.0.1', port: 8080, workers: 1));
+         $EmptyGrpServer->on(
+            HTTP_Server_CLI\Events::RequestReceived,
+            static function (Request $R, Response $S, Router $Rt): Generator {
+               yield $Rt->route('/empty-grp/:*', static function (): Generator {
+                  if (false) {
+                     yield false;
+                  }
+               });
+            }
+         );
+         $callWire($EmptyGrpServer);
+         $r4f1Ok = $r4f1Ok && HTTP_Server_CLI::$Router->cached === false && HTTP_Server_CLI::$Router->Routes === [];
+
+         $SubGenServer = new HTTP_Server_CLI;
+         $SubGenServer->configure(new Configs(host: '127.0.0.1', port: 8080, workers: 1));
+         $SubGenServer->on(
+            HTTP_Server_CLI\Events::RequestReceived,
+            static function (Request $R, Response $S, Router $Rt) use ($noop): Generator {
+               yield from $Rt->routing((static function () use ($Rt, $noop): Generator {
+                  yield $Rt->route('/sub-stream', $noop, methods: 'POST', stream: true);
+               })());
+            }
+         );
+         $callWire($SubGenServer);
+         $r4f1Ok = $r4f1Ok
+            && HTTP_Server_CLI::$Router->cached === true
+            && Decoder_HTTP2::$Streamed !== null
+            && Decoder_HTTP2::$Streamed->match('POST', '/sub-stream') === true;
+         $wireRollbackRouteBindOk = $wireRollbackRouteBindOk && $r4f1Ok;
+
+         // @ R3-F3: pre-start `Router::intercept()` middlewares do NOT leak onto `SAPI::$Handler` routes
+         $MwServer = new HTTP_Server_CLI;
+         $MwServer->configure(new Configs(host: '127.0.0.1', port: 8080, workers: 1));
+         $mwLog = [];
+         $PreMw = new class ($mwLog) implements Middleware {
+            // * Data
+            /** @var array<int,string> */
+            public array $log;
+            /** @param array<int,string> $log */
+            public function __construct (array &$log)
+            {
+               $this->log = &$log;
+            }
+            public function process (object $Request, object $Response, Closure $Next): object
+            {
+               /** @var Request $Request */
+               $this->log[] = $Request->URI;
+               return $Next($Request, $Response);
+            }
+         };
+         $MwServer::$Router->intercept($PreMw);
+         $MwServer::$Router->route('/admin', $noop, methods: 'GET');
+         $MwServer->on(
+            HTTP_Server_CLI\Events::RequestReceived,
+            static function (Request $R, Response $S, Router $Rt) use ($noop): Generator {
+               yield $Rt->route('/public', $noop, methods: 'GET');
+            }
+         );
+         $callWire($MwServer);
+         foreach (['/admin', '/public'] as $probeUri) {
+            $MwReq = new Request;
+            (Closure::bind(static function (Request $Req, string $u): void {
+               $Req->method = 'GET';
+               $Req->URI = $u;
+            }, null, Request::class))($MwReq, $probeUri);
+            $WPI->Request = $MwReq;
+            $WPI->Response = new Response;
+            $MwServer::$Router->resolve();
+         }
+         $wireMiddlewareIsolatedOk = $mwLog === ['/admin'];
+
+         $TestingServer = new HTTP_Server_CLI(Mode: Modes::Test);
+         $TestingServer->configure(new Configs(host: '127.0.0.1', port: 8080, workers: 1));
+         $testingRan = false;
+         Decoder_HTTP2::$Streamed = new Matcher(['POST /stale']);
+         $TestingServer->on(
+            HTTP_Server_CLI\Events::RequestReceived,
+            static function (Request $R, Response $S, Router $Rt) use ($noop, &$testingRan): Generator {
+               $testingRan = true;
+               yield $Rt->route('/t', $noop, methods: 'POST', stream: true);
+            }
+         );
+         $callWire($TestingServer);
+         $testingWireSkippedOk = $testingRan === false
+            && HTTP_Server_CLI::$Router->cached === false
+            && Decoder_HTTP2::$Streamed === null;
+
+         // @ R2-F2: pre-populated $Router->route('/pre') + explicit Generator on(RequestReceived)
+         //   drains BOTH /pre and /app instead of locking $Router early with only /pre
+         $HybridServer = new HTTP_Server_CLI;
+         $HybridServer->configure(new Configs(host: '127.0.0.1', port: 8080, workers: 1));
+         $HybridServer::$Router->route('/pre', $noop, methods: 'GET');
+         $HybridServer->on(
+            HTTP_Server_CLI\Events::RequestReceived,
+            static function (Request $R, Response $S, Router $Rt) use ($noop): Generator {
+               yield $Rt->route('/app', $noop, methods: 'POST', stream: true);
+            }
+         );
+         $callWire($HybridServer);
+         $hybridPaths = [];
+         foreach (HTTP_Server_CLI::$Router->Routes as $Reg) {
+            $hybridPaths[$Reg->path] = true;
+         }
+         $hybridWireOk = HTTP_Server_CLI::$Router->cached === true
+            && isSet($hybridPaths['/pre'], $hybridPaths['/app'])
+            && Decoder_HTTP2::$Streamed !== null
+            && Decoder_HTTP2::$Streamed->match('POST', '/app') === true;
+
+         // @ R2-F4: cold Generator ending with `yield from $Router->routing()` warms without
+         //   executing `/` or `/*` handlers before a client connects, and leaves Stream 1 active
+         $catchAllBootCalls = 0;
+         $YieldRoutingServer = new HTTP_Server_CLI;
+         $YieldRoutingServer->configure(new Configs(host: '127.0.0.1', port: 8080, workers: 1));
+         $YieldRoutingServer->on(
+            HTTP_Server_CLI\Events::RequestReceived,
+            static function (Request $R, Response $S, Router $Rt) use ($noop, &$catchAllBootCalls): Generator {
+               yield $Rt->route('/up', $noop, methods: 'POST', stream: true);
+               yield $Rt->route('/*', static function (Request $Req, Response $Res) use (&$catchAllBootCalls): Response {
+                  $catchAllBootCalls++;
+                  return $Res(code: 200, body: 'catch');
+               });
+               yield from $Rt->routing();
+            }
+         );
+         $callWire($YieldRoutingServer);
+         $yieldRoutingWireOk = $catchAllBootCalls === 0
+            && Router::$Warming === null
+            && HTTP_Server_CLI::$Router->cached === true
+            && Decoder_HTTP2::$Streamed !== null
+            && Decoder_HTTP2::$Streamed->match('POST', '/up') === true;
+
+         // @ R2-F3: Encoder_Testing::encode() clears Decoder_HTTP2::$Streamed AFTER user dispatch
+         //   so Test 0's streamed Router never leaks into Test 1's HTTP/2 HEADERS decode
+         TCP_Server_CLI::$Event = $Select;
+         TCP_Server_CLI::$Decoder = new Decoder_;
+         TCP_Server_CLI::$Encoder = new Encoder_Testing;
+         HTTP_Server_CLI::$Response = new Response;
+         $WPI->Response = HTTP_Server_CLI::$Response;
+         Decoder_HTTP2::$Streamed = null;
+         SAPI::$Handler = static function (Request $Req, Response $Res, Router $Rt) use ($noop): Generator {
+            yield $Rt->route('/t0-stream', $noop, methods: 'POST', stream: true);
+         };
+         [$ConnEncT, $SockEncT, $PeerEncT] = $newH2('10.50.1.99');
+         $writeAll($PeerEncT, $ConnEncT, $SockEncT, Frame::pack(
+            HTTP2::FRAME_HEADERS,
+            HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM,
+            1,
+            HPACK::encode([
+               [':method', 'POST'],
+               [':scheme', 'http'],
+               [':path', '/t0-stream'],
+               [':authority', 'localhost'],
+            ])
+         ));
+         $encoderTestingClearedOk = Decoder_HTTP2::$Streamed === null;
+         @fclose($PeerEncT);
+         @fclose($SockEncT);
+
+         // @ Router::routing() clears stale Decoder_HTTP2::$Streamed on active server Router (SEC-5)
+         //   while standalone scratch Router does not clobber active server Decoder_HTTP2::$Streamed (C2-6)
+         $ActiveRouter = new Router;
+         HTTP_Server_CLI::$Router = $ActiveRouter;
+         $WPI->Router = $ActiveRouter;
+         Decoder_HTTP2::$Streamed = new Matcher(['POST /stale']);
+         $ActiveRouter->route('/buffered', $noop, methods: 'POST');
+         foreach ($ActiveRouter->routing() as $_) {
+         }
+         $routingClearedStaleOk = Decoder_HTTP2::$Streamed === null;
+         Decoder_HTTP2::$Streamed = new Matcher(['POST /keep']);
+         $ScratchRouter = new Router;
+         $ScratchRouter->route('/scratch', $noop, methods: 'POST', stream: true);
+         foreach ($ScratchRouter->routing() as $_) {
+         }
+         $scratchIsolatedOk = Decoder_HTTP2::$Streamed !== null
+            && Decoder_HTTP2::$Streamed->match('POST', '/keep') === true
+            && Decoder_HTTP2::$Streamed->match('POST', '/scratch') === false;
+
+         // Restore server pointers altered by test servers above
          TCP_Server_CLI::$Event = $Select;
          TCP_Server_CLI::$Decoder = new Decoder_;
          TCP_Server_CLI::$Encoder = new Encoder_;
@@ -506,6 +1152,7 @@ return new Test(
          HTTP_Server_CLI::$Response = new Response;
          $WPI->Router = $Router;
          $WPI->Response = HTTP_Server_CLI::$Response;
+         Decoder_HTTP2::$Streamed = null;
          Request::$maxStreamBodySize = 100 * 1024 * 1024;
          Decoder_HTTP2::$maxStreamIdleTime = 30;
          Decoder_HTTP2::$maxStreamWallTime = 300;
@@ -523,14 +1170,29 @@ return new Test(
          };
 
          yield new Assertion(
-            description: '1: Configs(streamedRoutes:), canonical Router Matcher grammar, Request\\Configs validation & hot-object slot invariants'
+            description: '1: Router::route(stream:), canonical Matcher grammar, wire()/loading() auto-warm, Request\\Configs validation & hot-object slot invariants'
          )
             ->expect([
                'matcher' => $matcherOk,
                'invalidRejected' => $rejectedCount,
+               'routerStream' => $routerStreamOk,
+               'plainNull' => $plainNullOk,
+               'catchShadow' => $catchShadowOk,
                'badLimitsRejected' => $badLimitsRejected,
                'configured' => $configuredOk,
-               'resetStreamed' => $resetStreamedOk,
+               'resetOnConstruct' => $resetOnConstructOk,
+               'directWire' => $directWireOk,
+               'delegateWire' => $delegateWireOk,
+               'wireRollback' => $wireThrowRollbackOk
+                  && $wireEarlyYieldRollbackOk
+                  && $wireEmptyRollbackOk
+                  && $wireRollbackRouteBindOk
+                  && $wireMiddlewareIsolatedOk,
+               'testingWireSkipped' => $testingWireSkippedOk,
+               'hybridWire' => $hybridWireOk,
+               'yieldRoutingWire' => $yieldRoutingWireOk,
+               'encoderTestingCleared' => $encoderTestingClearedOk,
+               'routingSync' => $routingClearedStaleOk && $scratchIsolatedOk,
                'h2Slots' => $countSlots(Decoder_HTTP2::class),
                'bodySlots' => $countSlots(Body::class),
                'reqSlots' => $countSlots(Request::class),
@@ -539,9 +1201,20 @@ return new Test(
             ->to->be([
                'matcher' => true,
                'invalidRejected' => count($invalidPatterns),
+               'routerStream' => true,
+               'plainNull' => true,
+               'catchShadow' => true,
                'badLimitsRejected' => 3,
                'configured' => true,
-               'resetStreamed' => true,
+               'resetOnConstruct' => true,
+               'directWire' => true,
+               'delegateWire' => true,
+               'wireRollback' => true,
+               'testingWireSkipped' => true,
+               'hybridWire' => true,
+               'yieldRoutingWire' => true,
+               'encoderTestingCleared' => true,
+               'routingSync' => true,
                'h2Slots' => 76,
                'bodySlots' => 7,
                'reqSlots' => 39,

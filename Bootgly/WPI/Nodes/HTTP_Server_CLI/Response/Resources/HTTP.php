@@ -11,6 +11,7 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources;
 
 
+use BackedEnum;
 use Closure;
 use Fiber;
 use InvalidArgumentException;
@@ -19,6 +20,7 @@ use RuntimeException;
 use SensitiveParameter;
 use Throwable;
 
+use Bootgly\WPI\Event;
 use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI;
@@ -78,8 +80,9 @@ class HTTP extends Resource implements Scheduling
     * Every knob not covered by the constructor (`retryOn`, `retryDelay`,
     * `allowInsecureRedirect`, `Redirection`, `crossOriginHeaders`, ...) is set
     * here — `Redirection` comes pinned to the upstream origin. Never send
-    * through it: only `request()`, `batch()` and `drain()` claim the deferred
-    * context, and only that claim releases the client when the deferral settles.
+    * through it: only `on()`, `forget()`, `request()`, `cancel()`, `batch()`
+    * and `drain()` claim the deferred context, and only that claim releases
+    * the client when the deferral settles.
     */
    public private(set) HTTP_Client_CLI $Client;
 
@@ -111,8 +114,10 @@ class HTTP extends Resource implements Scheduling
     * @param null|bool $enableHTTP2 HTTP/2 negotiation (null = ALPN when secure; true = also h2c; false = never).
     * @param null|int $maxResponseBytes Maximum raw response bytes per request (null = the client's default, 16 MiB;
     *   0 = unbounded) — past it the handler gets code 0 `'Response Too Large'`.
+    * @param int|float $idleTimeout Idle peer timeout in seconds while awaiting progress (`0` = disabled).
     *
     * @throws RuntimeException When constructed outside the HTTP server reactor.
+    * @throws InvalidArgumentException When `$idleTimeout` is negative or non-finite.
     */
    public function __construct (
       string $host,
@@ -124,7 +129,8 @@ class HTTP extends Resource implements Scheduling
       int $maxRedirects = 10,
       int $maxRetries = 0,
       null|bool $enableHTTP2 = null,
-      null|int $maxResponseBytes = null
+      null|int $maxResponseBytes = null,
+      int|float $idleTimeout = 0
    )
    {
       parent::__construct();
@@ -150,6 +156,7 @@ class HTTP extends Resource implements Scheduling
       ));
       $Client->timeout = $timeout;
       $Client->connectTimeout = $connectTimeout;
+      $Client->idleTimeout = $idleTimeout;
       $Client->maxRedirects = $maxRedirects;
       $Client->maxRetries = $maxRetries;
       if ($maxResponseBytes !== null) {
@@ -189,37 +196,81 @@ class HTTP extends Resource implements Scheduling
    }
 
    /**
+    * Register a per-request streaming event handler (`HTTP_Client_CLI\Request\Events::Receive`
+    * or `Send`) on the embedded client.
+    *
+    * Passing `$key = null` registers a one-shot handler consumed by the next
+    * keyless `request()`; passing a non-empty `$key` registers a reusable named
+    * handler bound via `request(..., key: $key)` and removable via `forget()`.
+    *
+    * @param Event&BackedEnum $Event Must be a `HTTP_Client_CLI\Request\Events` case.
+    * @param Closure $Callback Handler closure (`(string, Response): mixed` for `Receive`, `(int): (null|string)` for `Send`).
+    * @param null|string $key Named handler key, or `null` for one-shot use.
+    *
+    * @return static
+    * @throws LogicException When called outside a live deferred context, while another context owns this resource, or on client-level events.
+    * @throws InvalidArgumentException On an unsupported event or empty string key.
+    */
+   public function on (
+      Event & BackedEnum $Event,
+      Closure $Callback,
+      null|string $key = null
+   ): static
+   {
+      $this->own();
+      $this->Client->on($Event, $Callback, $key);
+
+      return $this;
+   }
+
+   /**
+    * Remove registered per-request streaming event handler(s) from the embedded client.
+    *
+    * @param null|(Event&BackedEnum) $Event Specific `Request\Events` case, or `null` for all events of the key.
+    * @param null|string $key Named handler key, or `null` for pending one-shot handlers.
+    *
+    * @return static
+    * @throws LogicException When called outside a live deferred context or while another context owns this resource.
+    * @throws InvalidArgumentException On an unsupported event or empty string key.
+    */
+   public function forget (
+      null|(Event & BackedEnum) $Event = null,
+      null|string $key = null
+   ): static
+   {
+      $this->own();
+      $this->Client->forget($Event, $key);
+
+      return $this;
+   }
+
+   /**
     * Send one HTTP request through the embedded client.
     *
     * Outside `batch()` the deferred Fiber parks until the response completes.
     * Inside it the returned Response is filled later, by `drain()`.
     *
-    * Passing `$Sink` streams decoded response chunks to `$Sink(string $chunk, Response $Response): mixed`
-    * on the deferred Fiber (`$Response->Body->raw` stays `''`; returning `false` stops the call).
-    * Passing `$Source` streams request body chunks from `$Source(int $budget): null|string`
-    * (`''` = nothing yet, `null` = EOF).
-    * Passing `$idleTimeout` bounds peer silence while paused during `$Sink`/`$Source` execution.
+    * Passing a `Generator` in `$body` streams request body chunks incrementally;
+    * registering `HTTP_Client_CLI\Request\Events::Receive` / `Send` via `on()`
+    * streams response chunks and/or credit-aware full-duplex request chunks on
+    * the deferred Fiber (one-shot when `$key === null`, or reusable via `$key`).
     *
     * @param string $method HTTP method.
     * @param string $URI Request URI.
     * @param array<string,string> $headers Additional headers.
-    * @param mixed $body Request body (mutually exclusive with `$Source`).
-    * @param null|Closure(string,Response):mixed $Sink Streamed response body consumer.
-    * @param null|Closure $Source Streamed request body producer (`Closure(int=): (null|string)`).
-    * @param null|float $idleTimeout Idle peer timeout in seconds (`null` or `0.0` = disabled).
+    * @param mixed $body Request body (`string`, `array` for JSON, `Generator` for streamed upload, or `null`).
+    * @param null|string $key Optional named streaming handler key registered via `on()`.
     *
     * @return Response The upstream response (the client's `Request\Response`).
-    * @throws LogicException When called outside a live deferred context, re-entered from `$Sink`/`$Source`, or while another context owns this resource.
-    * @throws InvalidArgumentException When method, URI, body/$Source, framing headers or `$idleTimeout` are invalid.
+    * @throws LogicException When called outside a live deferred context, re-entered from a streaming callback, or while another context owns this resource.
+    * @throws InvalidArgumentException When method, URI, key, body/Send conflict, or framing headers are invalid.
     */
    public function request (
       string $method = 'GET',
       string $URI = '/',
       #[SensitiveParameter] array $headers = [],
       mixed $body = null,
-      null|Closure $Sink = null,
-      null|Closure $Source = null,
-      null|float $idleTimeout = null
+      null|string $key = null
    ): Response
    {
       $this->own();
@@ -230,9 +281,7 @@ class HTTP extends Resource implements Scheduling
             $URI,
             $headers,
             $body,
-            $Sink,
-            $Source,
-            $idleTimeout
+            $key
          );
       }
       catch (Throwable $Throwable) {

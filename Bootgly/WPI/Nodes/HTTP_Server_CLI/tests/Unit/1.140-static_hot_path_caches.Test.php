@@ -413,11 +413,11 @@ return new Test(
       }
 
       yield assert(
-         assertion: $prefixes['/^\/static\/(.+)$/'] === ['complex', '/static/', 8]
-            && $prefixes['/^\/assets\/v1\/(.+)$/'] === ['complex', '/assets/v1/', 11]
-            && $prefixes['/^\/(.+)$/'] === ['complex', '/', 1]
-            && $prefixes['/^\/multi\/([^\/]+)\/(.+)$/'] === ['complex', null, 0]
-            && $prefixes['/^\/files\/(.+)\/download$/'] === ['complex', null, 0]
+         assertion: $prefixes['/^\/static\/(.+)$/D'] === ['complex', '/static/', 8]
+            && $prefixes['/^\/assets\/v1\/(.+)$/D'] === ['complex', '/assets/v1/', 11]
+            && $prefixes['/^\/(.+)$/D'] === ['complex', '/', 1]
+            && $prefixes['/^\/multi\/([^\/]+)\/(.+)$/D'] === ['complex', null, 0]
+            && $prefixes['/^\/files\/(.+)\/download$/D'] === ['complex', null, 0]
             && $mStatic === true && $pStatic === ['file' => 'js/app.js']
             && $mDeep === true && $pDeep === ['asset' => 'img/hero.webp']
             && $mBare === true && $pBare === ['fallback' => 'static']

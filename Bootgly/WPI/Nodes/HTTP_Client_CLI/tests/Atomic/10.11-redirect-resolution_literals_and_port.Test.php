@@ -61,6 +61,7 @@ use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Nodes\DNS_Client_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Configs;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Events as RequestEvents;
 
 
 return new Test(
@@ -539,13 +540,15 @@ return new Test(
             return ['127.0.0.1'];
          };
          $C7a->configure(new Configs(host: '127.0.0.1', port: $srvPort));
+         $C7a->idleTimeout = 2;
          $err7a = null;
          try {
-            $C7a->request('GET', '/ok', Sink: $DiscardSink, idleTimeout: 2);
+            $C7a->on(RequestEvents::Receive, $DiscardSink)->request('GET', '/ok');
          }
          catch (RuntimeException $Exception) {
             $err7a = $Exception->getMessage();
          }
+         $C7a->idleTimeout = 0;
          $throwInitial = false;
          $ok7a = $C7a->request('GET', '/ok');
 
@@ -562,13 +565,15 @@ return new Test(
             return ['127.0.0.1'];
          };
          $C7b->configure(new Configs(host: '127.0.0.1', port: $srvPort, pool: ['min' => 1, 'max' => 2]));
+         $C7b->idleTimeout = 2;
          $err7b = null;
          try {
-            $C7b->request('GET', '/ok', Sink: $DiscardSink, idleTimeout: 2);
+            $C7b->on(RequestEvents::Receive, $DiscardSink)->request('GET', '/ok');
          }
          catch (RuntimeException $Exception) {
             $err7b = $Exception->getMessage();
          }
+         $C7b->idleTimeout = 0;
          $throwWarm = false;
          $ok7b = $C7b->request('GET', '/ok');
 
@@ -587,13 +592,15 @@ return new Test(
             return ['127.0.0.1'];
          };
          $C7c->configure(new Configs(host: '127.0.0.1', port: $srvPort));
+         $C7c->idleTimeout = 2;
          $err7c = null;
          try {
-            $C7c->request('GET', '/same-redirect', Sink: $DiscardSink, idleTimeout: 2);
+            $C7c->on(RequestEvents::Receive, $DiscardSink)->request('GET', '/same-redirect');
          }
          catch (RuntimeException $Exception) {
             $err7c = $Exception->getMessage();
          }
+         $C7c->idleTimeout = 0;
          $ok7c = $C7c->request('GET', '/ok');
 
          yield new Assertion(
@@ -657,11 +664,13 @@ return new Test(
          $C8b->configure(new Configs(host: '127.0.0.1', port: $srvPort, pool: ['min' => 0, 'max' => 1]));
          $C8b->batch();
          $B1b = $C8b->request('GET', '/ok');
-         $B2b = $C8b->request('GET', '/ok', Sink: $DiscardSink, idleTimeout: 2);
+         $C8b->idleTimeout = 2;
+         $B2b = $C8b->on(RequestEvents::Receive, $DiscardSink)->request('GET', '/ok');
          $b3Body = '';
-         $B3b = $C8b->request('GET', '/ok', Sink: static function (string $chunk) use (&$b3Body): void {
+         $B3b = $C8b->on(RequestEvents::Receive, static function (string $chunk) use (&$b3Body): void {
             $b3Body .= $chunk;
-         }, idleTimeout: 2);
+         })->request('GET', '/ok');
+         $C8b->idleTimeout = 0;
          $err8b = null;
          try {
             $C8b->drain();
@@ -734,13 +743,15 @@ return new Test(
             return ['127.0.0.1'];
          };
          $C9b->configure(new Configs(host: '127.0.0.1', port: $srvPort));
+         $C9b->idleTimeout = 2;
          $err9b = null;
          try {
-            $C9b->request('GET', '/retry-503', Sink: $DiscardSink, idleTimeout: 2);
+            $C9b->on(RequestEvents::Receive, $DiscardSink)->request('GET', '/retry-503');
          }
          catch (RuntimeException $Exception) {
             $err9b = $Exception->getMessage();
          }
+         $C9b->idleTimeout = 0;
          $ok9b = $C9b->request('GET', '/ok');
 
          yield new Assertion(
@@ -773,13 +784,15 @@ return new Test(
          };
          $C10->configure(new Configs(host: '127.0.0.1', port: $srvPort));
          $First = $C10->request('GET', '/keep-then-drop');
+         $C10->idleTimeout = 2;
          $err10 = null;
          try {
-            $C10->request('GET', '/ok', Sink: $DiscardSink, idleTimeout: 2);
+            $C10->on(RequestEvents::Receive, $DiscardSink)->request('GET', '/ok');
          }
          catch (RuntimeException $Exception) {
             $err10 = $Exception->getMessage();
          }
+         $C10->idleTimeout = 0;
          $ok10 = $C10->request('GET', '/ok');
 
          yield new Assertion(
@@ -1334,14 +1347,14 @@ return new Test(
 
          $gated = false;
          $C13b->batch();
-         $PR0 = $C13b->request('GET', '/gate', Sink: static function () use ($GatePair, &$gated): void {
+         $PR0 = $C13b->on(RequestEvents::Receive, static function () use ($GatePair, &$gated): void {
             if ($gated === false) {
                $gated = true;
                @fwrite($GatePair[0], '1');
                stream_set_timeout($GatePair[0], 3);
                @fread($GatePair[0], 1);
             }
-         });
+         })->request('GET', '/gate');
          $PR1 = $C13b->request('GET', '/r1');
          $PR2 = $C13b->request('GET', '/r2');
          $err13b = null;
@@ -1586,18 +1599,18 @@ return new Test(
          $C14->batch();
          $C14->request('POST', '/r1', body: 'DROP');
          $C14->request('POST', '/r2', body: 'GOAW');
-         $C14->request('POST', '/gate', body: 'GATE', Sink: static function () use ($Gate14, &$gated14): void {
+         $C14->on(RequestEvents::Receive, static function () use ($Gate14, &$gated14): void {
             if ($gated14 === false) {
                $gated14 = true;
                @fwrite($Gate14[0], '1');
                stream_set_timeout($Gate14[0], 3);
                @fread($Gate14[0], 1);
             }
-         });
+         })->request('POST', '/gate', body: 'GATE');
          $Q14_0 = $C14->request('GET', '/q0');
-         $Q14_1 = $C14->request('GET', '/q1', Sink: static function (string $chunk) use (&$q1Body): void {
+         $Q14_1 = $C14->on(RequestEvents::Receive, static function (string $chunk) use (&$q1Body): void {
             $q1Body .= $chunk;
-         });
+         })->request('GET', '/q1');
          $Q14_2 = $C14->request('GET', '/q2');
          $err14a = null;
          try {
@@ -1762,14 +1775,14 @@ return new Test(
          $C15->request('POST', '/drop');
          $C15->request('POST', '/p2');
          $C15->request('POST', '/p3');
-         $C15->request('GET', '/gate', Sink: static function () use ($R15Ctl, &$gated15): void {
+         $C15->on(RequestEvents::Receive, static function () use ($R15Ctl, &$gated15): void {
             if ($gated15 === false) {
                $gated15 = true;
                @fwrite($R15Ctl[0], '1');
                stream_set_timeout($R15Ctl[0], 3);
                @fread($R15Ctl[0], 1);
             }
-         });
+         })->request('GET', '/gate');
          $Q15_0 = $C15->request('GET', '/q0');
          $Q15_1 = $C15->request('GET', '/q1');
          $err15a = null;
@@ -1782,9 +1795,9 @@ return new Test(
 
          $rnewBody = '';
          $C15->batch();
-         $Rnew = $C15->request('GET', '/rnew', Sink: static function (string $chunk) use (&$rnewBody): void {
+         $Rnew = $C15->on(RequestEvents::Receive, static function (string $chunk) use (&$rnewBody): void {
             $rnewBody .= $chunk;
-         });
+         })->request('GET', '/rnew');
          // @ Signal server to close BOTH remaining pooled sockets before drain() #2 -> probe() -> replay() -> acquire()
          @fwrite($R15Ctl[0], '3');
          stream_set_timeout($R15Ctl[0], 3);

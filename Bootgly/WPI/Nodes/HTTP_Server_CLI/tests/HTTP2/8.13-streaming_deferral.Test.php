@@ -25,7 +25,7 @@ require_once __DIR__ . '/Client.php';
 /**
  * Live E2E proof of Phase 6 streaming deferral against the real forked
  * `HTTP_Server_CLI` worker (`Encoder_` on port 8085):
- * - (1) Full ROADMAP SSE relay (`Browser` -> `defer()` -> `$Response->SSE->stream()` -> `$Response->HTTP->request(..., Sink: ...)` -> Upstream SSE) over HTTP/1.1 & HTTP/2;
+ * - (1) Full ROADMAP SSE relay (`Browser` -> `defer()` -> `$Response->SSE->stream()` -> `$Response->HTTP->on(Request\Events::Receive, ...)->request(...)` -> Upstream SSE) over HTTP/1.1 & HTTP/2;
  * - (2) Full NDJSON relay (`$Response->Stream->open(Stream::NDJSON)` + `emit()` + trailers) over HTTP/1.1 & HTTP/2;
  * - (3) End-to-end backpressure: stalled HTTP/2 browser stops upstream flood with server transport delta `< 32 KiB`, and `RST_STREAM(CANCEL)` closes upstream immediately and returns `Response::$streams` to `0`;
  * - (4) Live `RSRC-21` over HTTP/2: interleaved SSE streams observe their own `WPI->Request` (`URI`, `Authorization`, `Cookie`) in both `Tick` and `Close` hooks;
