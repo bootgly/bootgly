@@ -84,5 +84,7 @@ return new Suite(
       '7.10-security-refused-nested',
       // # 1.6.0: native Redis lane drops stale idle sockets before writing the next command
       '5.18-redis-stale-socket-reconnect',
+      // # 1.6.0: Cache::__construct() accepts an injected Driver without registry lookup
+      '5.19-custom-driver-injection',
    ]
 );

@@ -320,6 +320,95 @@ return new Test(
          description: 'A CTE that writes takes the statement to the primary, and one that reads does not'
       );
 
+      // @ Writable and locking CTEs carrying Expressions stay on the primary across
+      //   INSERT/UPDATE/DELETE/FOR UPDATE/FOR SHARE, nested CTEs and two-CTE chains,
+      //   while read-only CTEs carrying Expressions preserve lazy $raws classification.
+      $At = new Identifier('at');
+      $Count = new Identifier('count');
+      $Logs = new Identifier('logs');
+      $C1 = new Identifier('c1');
+      $C2 = new Identifier('c2');
+      $InsertExpr = new Builder()->table($Logs)->insert()
+         ->set($Id, new Expression('? + 1', [41]))
+         ->set($At, new Expression('now()'))
+         ->output($Id);
+      $UpdateExpr = new Builder()->table($Logs)->update()
+         ->set($Count, new Expression('count + ?', [1]))
+         ->filter(new Expression('at < now()'))
+         ->output($Id);
+      $DeleteExpr = new Builder()->table($Logs)->delete()
+         ->filter(new Expression('at < now()'))
+         ->and->filter(new Expression('count < ?', [10]))
+         ->output($Id);
+      $LockUpdateExpr = new Builder()->table(new Identifier('jobs'))
+         ->select($Id, new Expression('now()'), new Expression('id + ?', [1]))
+         ->lock(Locks::Update);
+      $LockShareExpr = new Builder()->table(new Identifier('jobs'))
+         ->select($Id, new Expression('now()'))
+         ->lock(Locks::Share);
+      $ReadExprCte = new Builder()->table(new Identifier('t'))
+         ->select($Id, new Expression('now()'));
+      $NestedWriteCte = new Builder()->table(new Identifier('c'))
+         ->define(new Identifier('c'), $InsertExpr)
+         ->select($Id, new Expression('now()'));
+      $CteShapes = [
+         'INSERT CTE with Expression' => new Builder()->table(new Identifier('c'))->define(new Identifier('c'), $InsertExpr)->select($Id)->compile(),
+         'UPDATE CTE with Expression' => new Builder()->table(new Identifier('c'))->define(new Identifier('c'), $UpdateExpr)->select($Id)->compile(),
+         'DELETE CTE with Expression' => new Builder()->table(new Identifier('c'))->define(new Identifier('c'), $DeleteExpr)->select($Id)->compile(),
+         'SELECT FOR UPDATE CTE with Expression' => new Builder()->table(new Identifier('c'))->define(new Identifier('c'), $LockUpdateExpr)->select($Id)->compile(),
+         'SELECT FOR SHARE CTE with Expression' => new Builder()->table(new Identifier('c'))->define(new Identifier('c'), $LockShareExpr)->select($Id)->compile(),
+         'nested CTE wrapping writable CTE with Expression' => new Builder()->table($C2)->define($C2, $NestedWriteCte)->select($Id, new Expression('now()'))->compile(),
+         'two-CTE chain (writable + Expression then read + Expression)' => new Builder()->table($C2)->define($C1, $UpdateExpr)->define($C2, $ReadExprCte)->select($Id)->compile(),
+         'two-CTE chain (read + Expression then writable + Expression)' => new Builder()->table($C2)->define($C1, $ReadExprCte)->define($C2, $DeleteExpr)->select($Id)->compile(),
+         'locking CTE with Expression replayed on MySQL' => new Builder()->table(new Identifier('c'))->define(new Identifier('c'), $LockUpdateExpr)->select($Id)->compile(new MySQL),
+         'sliced query from writable CTE with Expression' => new Builder()->table(new Identifier('c'))->define(new Identifier('c'), $InsertExpr)->select($Id)->limit(10)->compile()->slice(5),
+         'derived table wrapping locking Builder with Expression' => new Builder()->table($LockUpdateExpr, new Identifier('s'))->select($Id)->compile(),
+         'IN subquery wrapping locking Builder with Expression' => new Builder()->table(new Identifier('t'))->select($Id)->filter($Id, Operators::In, $LockUpdateExpr)->compile(),
+         'HAVING IN subquery wrapping locking Builder with Expression' => new Builder()->table(new Identifier('t'))->select($Id)->group($Id)->having($Id, Operators::In, $LockShareExpr)->compile(),
+         'nested group IN subquery wrapping locking Builder with Expression' => new Builder()->table(new Identifier('t'))->select($Id)->nest(static fn (Builder $G) => $G->filter($Id, Operators::In, $LockUpdateExpr))->compile(),
+         'JOIN closure IN subquery wrapping locking Builder with Expression' => new Builder()->table(new Identifier('t'))->select($Id)->join(new Identifier('u'), static fn (Builder $On) => $On->filter($Id, Operators::In, $LockUpdateExpr))->compile(),
+      ];
+      foreach ($CteShapes as $label => $Compiled) {
+         yield assert(
+            assertion: $Compiled->raws === [] && $Compiled->reading === false,
+            description: "Primary routing with empty raws holds for {$label}"
+         );
+      }
+
+      // @ Query::__construct() adopts writing Followers before retaining $raws:
+      //   benign $raws must never flip $reading back to true on lazy classify().
+      $ReadWithWriteFollower = new Query(
+         'SELECT 1',
+         [],
+         reading: true,
+         raws: ['now()'],
+         Followers: [new Query('INSERT INTO t VALUES (1)', [], reading: false)]
+      );
+      yield assert(
+         assertion: $ReadWithWriteFollower->raws === [] && $ReadWithWriteFollower->reading === false,
+         description: 'A read Query with benign raws and a writing Follower drops raws and stays on the primary'
+      );
+
+      $cteLazyText = "nextval('cte_lazy_routing')";
+      $LazyCteQuery = new Builder()->table(new Identifier('c'))
+         ->define(
+            new Identifier('c'),
+            new Builder()->table(new Identifier('t'))->select($Id, new Expression($cteLazyText))
+         )
+         ->select($Id)
+         ->compile();
+      $cteKnownBefore = in_array($cteLazyText, $Property('affecting')->getValue(), true);
+      $cteRawsBefore = $LazyCteQuery->raws;
+
+      yield assert(
+         assertion: $cteKnownBefore === false
+            && $cteRawsBefore === [$cteLazyText]
+            && $LazyCteQuery->reading === false
+            && $LazyCteQuery->raws === []
+            && in_array($cteLazyText, $Property('affecting')->getValue(), true),
+         description: 'A read-only CTE with an Expression preserves lazy $raws until $reading is asked'
+      );
+
       $from = static fn (): Builder => new Builder()->table(new Identifier('t'))->select($Id);
 
       yield assert(

@@ -56,18 +56,41 @@ class Cache
 
 
    /**
+    * Create a cache facade backed by a built-in or injected driver.
+    *
+    * When `$Driver` is given, registry lookup is skipped — no built-in driver
+    * is resolved or connected, even if `$Driver->Config->driver` names an
+    * unregistered driver or the default `'file'` driver. Omit `$config` (or
+    * pass `[]` or `$Driver->Config` itself) so the facade and driver share one
+    * `Config` (`prefix`, `TTL`, `classes`, `Clock`); passing a separate
+    * configuration alongside `$Driver` is refused to prevent prefix and
+    * allow-list divergence.
+    *
     * @param array<string,mixed>|Config $config Sensitive: it may carry the Redis password.
+    * @param null|Driver $Driver Pre-built driver instance; skips registry resolution.
+    *
+    * @throws InvalidArgumentException When a separate `$config` is passed alongside `$Driver`.
     */
-   public function __construct (#[SensitiveParameter] array|Config $config = [])
+   public function __construct (#[SensitiveParameter] array|Config $config = [], null|Driver $Driver = null)
    {
+      // ? Keep one Config between facade and driver: diverging prefix or
+      //   classes breaks clear()/invalidate() scoping and allow-list checks.
+      if ($Driver !== null && $config !== [] && $config !== $Driver->Config) {
+         throw new InvalidArgumentException(
+            'Cache: cannot pass a separate config when injecting a Driver; configure the Driver\'s Config directly (or omit $config / pass $Driver->Config).'
+         );
+      }
+
       // * Config
-      $this->Config = $config instanceof Config
-         ? $config
-         : new Config($config);
+      $this->Config = match (true) {
+         $Driver !== null => $Driver->Config,
+         $config instanceof Config => $config,
+         default => new Config($config),
+      };
 
       // * Data
       $this->Drivers = new Drivers($this->Config);
-      $this->Driver = $this->Drivers->fetch($this->Config->driver);
+      $this->Driver = $Driver ?? $this->Drivers->fetch($this->Config->driver);
 
       // * Metadata
       $this->prefix = $this->Config->prefix;

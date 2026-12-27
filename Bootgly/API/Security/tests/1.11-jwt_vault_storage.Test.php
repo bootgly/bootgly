@@ -378,6 +378,222 @@ return new Test(
          description: 'vault refuses an injected custom atomic backend without a secret'
       );
 
+      // @ Injecting a custom Atomic Driver directly via Cache::__construct(Driver:) needs no Cache subclass
+      $InjectedAtomic = new class (new Config(['driver' => 'custom-vault', 'prefix' => 'vlt:'])) extends Driver implements Atomic {
+         /** @var array<string,array{e:int,v:mixed}> */
+         private array $entries = [];
+
+
+         public function fetch (string $key): mixed
+         {
+            if (isset($this->entries[$key]) === false) {
+               return null;
+            }
+            $record = $this->entries[$key];
+            if ($record['e'] !== 0 && $record['e'] <= $this->Config->Clock->time) {
+               unset($this->entries[$key]);
+
+               return null;
+            }
+
+            return $record['v'];
+         }
+
+         /** @param array<int,string> $tags */
+         public function store (string $key, mixed $value, int $TTL = 0, array $tags = []): bool
+         {
+            $this->entries[$key] = [
+               'e' => $TTL > 0 ? $this->Config->Clock->time + $TTL : 0,
+               'v' => $value,
+            ];
+
+            return true;
+         }
+
+         /** @param array<int,string> $tags */
+         public function create (string $key, mixed $value, int $TTL = 0, array $tags = []): bool
+         {
+            $now = $this->Config->Clock->time;
+            if (isset($this->entries[$key]) === true) {
+               $expiry = $this->entries[$key]['e'];
+               if ($expiry === 0 || $expiry > $now) {
+                  return false;
+               }
+               unset($this->entries[$key]);
+            }
+            $this->entries[$key] = ['e' => $TTL > 0 ? $now + $TTL : 0, 'v' => $value];
+
+            return true;
+         }
+
+         /** @param array<int,string> $tags */
+         public function swap (
+            string $key,
+            mixed $expected,
+            mixed $value,
+            int $TTL = 0,
+            array $tags = [],
+         ): bool
+         {
+            $now = $this->Config->Clock->time;
+            if (isset($this->entries[$key]) === false) {
+               return false;
+            }
+            $record = $this->entries[$key];
+            if (($record['e'] !== 0 && $record['e'] <= $now) || $record['v'] !== $expected) {
+               return false;
+            }
+            $this->entries[$key] = ['e' => $TTL > 0 ? $now + $TTL : 0, 'v' => $value];
+
+            return true;
+         }
+
+         public function evict (string $key, mixed $expected): bool
+         {
+            $now = $this->Config->Clock->time;
+            if (isset($this->entries[$key]) === false) {
+               return false;
+            }
+            $record = $this->entries[$key];
+            if (($record['e'] !== 0 && $record['e'] <= $now) || $record['v'] !== $expected) {
+               return false;
+            }
+            unset($this->entries[$key]);
+
+            return true;
+         }
+
+         public function delete (string $key): bool
+         {
+            unset($this->entries[$key]);
+
+            return true;
+         }
+
+         public function clear (): bool
+         {
+            $this->entries = [];
+
+            return true;
+         }
+
+         public function check (string $key): bool
+         {
+            return $this->fetch($key) !== null;
+         }
+
+         public function increment (string $key, int $by = 1, int $TTL = 0): int
+         {
+            return $by;
+         }
+
+         public function remain (string $key): int
+         {
+            return -2;
+         }
+
+         public function invalidate (string $tag): bool
+         {
+            return true;
+         }
+
+         public function purge (): int
+         {
+            return 0;
+         }
+      };
+      $DirectStorage = new Cache(Driver: $InjectedAtomic);
+      $directMissingSecret = false;
+      try {
+         new Vault($DirectStorage);
+      }
+      catch (InvalidArgumentException $Exception) {
+         $directMissingSecret = str_contains($Exception->getMessage(), 'secret is required');
+      }
+      $DirectVault = new Vault($DirectStorage, secret: $secret);
+      $directWritten = $DirectVault->write('direct', 'hello', 60);
+      $directRead = $DirectVault->read('direct');
+      $directClaim1 = $DirectVault->claim('once', 'winner', 60);
+      $directClaim2 = $DirectVault->claim('once', 'loser', 60);
+      $directTake = $DirectVault->take('once');
+      $directDelete = $DirectVault->delete('direct');
+      $directPurge = $DirectVault->purge();
+
+      yield assert(
+         assertion: $DirectStorage->Driver === $InjectedAtomic
+            && $directMissingSecret === true
+            && $directWritten === true
+            && $directRead === 'hello'
+            && $directClaim1 === true
+            && $directClaim2 === false
+            && $directTake === 'winner'
+            && $DirectVault->read('once') === null
+            && $directDelete === true
+            && $DirectVault->read('direct') === null
+            && $directPurge === true,
+         description: 'vault works directly with Cache(Driver: $CustomAtomicDriver) without subclassing Cache'
+      );
+
+      $InjectedNonAtomic = new class (new Config(['driver' => 'custom-non-atomic'])) extends Driver {
+         public function fetch (string $key): mixed
+         {
+            return null;
+         }
+
+         /** @param array<int,string> $tags */
+         public function store (string $key, mixed $value, int $TTL = 0, array $tags = []): bool
+         {
+            return false;
+         }
+
+         public function delete (string $key): bool
+         {
+            return false;
+         }
+
+         public function clear (): bool
+         {
+            return false;
+         }
+
+         public function check (string $key): bool
+         {
+            return false;
+         }
+
+         public function increment (string $key, int $by = 1, int $TTL = 0): int
+         {
+            return 0;
+         }
+
+         public function remain (string $key): int
+         {
+            return -2;
+         }
+
+         public function invalidate (string $tag): bool
+         {
+            return false;
+         }
+
+         public function purge (): int
+         {
+            return 0;
+         }
+      };
+      $directNonAtomic = false;
+      try {
+         new Vault(new Cache(Driver: $InjectedNonAtomic), secret: $secret);
+      }
+      catch (InvalidArgumentException $Exception) {
+         $directNonAtomic = str_contains($Exception->getMessage(), 'atomic create, swap and evict');
+      }
+
+      yield assert(
+         assertion: $directNonAtomic === true,
+         description: 'vault rejects a non-atomic Driver injected directly via Cache(Driver:)'
+      );
+
       $Shared = null;
       try {
          $Shared = new Vault(new Cache(['driver' => 'redis']), secret: str_repeat('k', 32));
