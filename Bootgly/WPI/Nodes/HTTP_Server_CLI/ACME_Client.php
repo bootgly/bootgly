@@ -13,6 +13,7 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI;
 
 use const FILTER_FLAG_GLOBAL_RANGE;
 use const FILTER_VALIDATE_IP;
+use function array_pop;
 use function array_unique;
 use function array_values;
 use function ctype_digit;
@@ -42,6 +43,7 @@ use function strtotime;
 use function substr;
 use function time;
 use function usleep;
+use Closure;
 use InvalidArgumentException;
 use Throwable;
 
@@ -261,14 +263,19 @@ class ACME_Client
     * challenge trigger → polls → finalize with a fresh CSR → certificate
     * chain download (RFC 8555 §7.4).
     *
+    * When `$Hold` is given, it is invoked with `($orderURL, $CSR->key)` right
+    * before `finalize` is posted so the caller can durably persist the pending
+    * order and private key; if `$Hold` throws, `finalize` is never sent.
+    *
     * @param array<int,string> $domains
+    * @param null|Closure(string, string): void $Hold
     *
     * @return array{certificate:string, key:string} Fullchain PEM + key PEM.
     *
     * @throws Throwable Typed ACME exceptions (`Exceptioning`) plus local
     *                   crypto/serialization failures from the helpers.
     */
-   public function order (array $domains, int $bits = 2048): array
+   public function order (array $domains, int $bits = 2048, null|Closure $Hold = null): array
    {
       // ! ONE monotonic deadline for the WHOLE issuance, started before
       //   the first network step — serial per-SAN authorization polling
@@ -367,6 +374,11 @@ class ACME_Client
             // @ Trigger the validation and wait for `valid`
             $this->expect($this->post($trigger, []), [200], 'challenge trigger');
             $this->poll($authorization, ['valid'], ['pending', 'processing'], $deadline);
+
+            // @ Authorization settled — drop its token immediately so an
+            //   interruption during finalize or download leaves no stale token
+            Challenges::drop($token, $this->challenges);
+            array_pop($tokens);
          }
 
          // @ Wait for the order to reach `ready` — a conforming asynchronous
@@ -383,9 +395,14 @@ class ACME_Client
             );
          }
 
-         // @ Finalize with a fresh CSR
+         // @ Finalize with a fresh CSR — persist the order URL and private key
+         //   BEFORE sending finalize so a reload, stop, crash or PATIENCE
+         //   timeout resumes the same order instead of burning CA rate limits
          $this->expire($deadline);
-         $this->expire($deadline);
+         if ($Hold !== null) {
+            $_ = $CSR->DER;
+            $Hold($orderURL, $CSR->key);
+         }
          try {
             $this->expect(
                $this->post($finalize, ['csr' => $CSR->DER]),
@@ -443,6 +460,132 @@ class ACME_Client
          foreach ($tokens as $token) {
             Challenges::drop($token, $this->challenges);
          }
+         $this->deadline = null;
+      }
+   }
+
+   /**
+    * Resume a previously finalized ACME order and download its certificate
+    * chain once `valid` (RFC 8555 §7.4).
+    *
+    * Returns the fullchain PEM when the order reaches `valid`. Returns `null`
+    * when the order is terminal or unusable (`invalid`, expired, unfinalized
+    * `pending`/`ready`, unknown 4xx other than 429, or missing/unapproved
+    * `certificate` URL) so the caller discards it and places a fresh order.
+    * Rethrows transient transport, 429/5xx, `accountDoesNotExist` and
+    * still-`processing` timeout errors so the caller keeps the pending order.
+    *
+    * @throws Throwable Transient transport, server or poll-budget failures.
+    */
+   public function resume (string $URL): null|string
+   {
+      $deadline = hrtime(true) + self::PATIENCE * 1_000_000_000;
+      $this->deadline = $deadline;
+
+      try {
+         try {
+            $this->authorize($URL);
+         }
+         catch (ProtocolException) {
+            return null;
+         }
+
+         $budget = $this->polls;
+         while ($budget-- > 0 && hrtime(true) < $deadline) {
+            try {
+               $result = $this->expect($this->post($URL, null), [200], 'order resume');
+            }
+            catch (ServerException $Exception) {
+               if (
+                  $Exception->status === 429
+                  || $Exception->status >= 500
+                  || str_ends_with($Exception->type, ':accountDoesNotExist')
+               ) {
+                  throw $Exception;
+               }
+
+               // ? 400/403/404/410 — order gone or unknown at the CA: discard
+               return null;
+            }
+
+            $order = $result['JSON'];
+            if ($order === null) {
+               return null;
+            }
+
+            $status = $order['status'] ?? null;
+
+            // ? An expired order that has not settled as `valid` cannot complete
+            if ($status !== 'valid' && is_string($order['expires'] ?? null)) {
+               $expiresAt = strtotime($order['expires']);
+               if (is_int($expiresAt) && $expiresAt <= time()) {
+                  return null;
+               }
+            }
+
+            // ?: Settled — download the certificate chain directly (`valid` is expected here)
+            if ($status === 'valid') {
+               $certificate = $order['certificate'] ?? null;
+               if (is_string($certificate) === false) {
+                  return null;
+               }
+               try {
+                  $this->authorize($certificate);
+               }
+               catch (ProtocolException) {
+                  return null;
+               }
+
+               $this->expire($deadline);
+               try {
+                  $downloaded = $this->expect(
+                     $this->post(
+                        $certificate,
+                        null,
+                        ['Accept' => 'application/pem-certificate-chain']
+                     ),
+                     [200],
+                     'certificate download'
+                  );
+               }
+               catch (ServerException $Exception) {
+                  if (
+                     $Exception->status === 429
+                     || $Exception->status >= 500
+                     || str_ends_with($Exception->type, ':accountDoesNotExist')
+                  ) {
+                     throw $Exception;
+                  }
+
+                  return null;
+               }
+
+               return $downloaded['body'];
+            }
+
+            // ? Still finalizing at the CA — wait and poll again
+            if ($status === 'processing') {
+               $remaining = intdiv((int) ($deadline - hrtime(true)), 1000);
+               if ($remaining <= 0) {
+                  $this->expire((int) $deadline);
+               }
+               $delay = $result['retryAfter'];
+               $wanted = $delay !== null && $delay > 0
+                  ? min($delay, 30) * 1_000_000
+                  : $this->wait * 1_000_000;
+               $this->pause((int) min($wanted, $remaining), (int) $deadline);
+               continue;
+            }
+
+            // ? `invalid`, unfinalized `pending`/`ready`, or unknown — discard
+            return null;
+         }
+
+         throw new OrderException(
+            "ACME order at `{$URL}` is still processing after {$this->polls} polls / " . self::PATIENCE . 's.'
+         );
+      }
+      finally {
          $this->deadline = null;
       }
    }

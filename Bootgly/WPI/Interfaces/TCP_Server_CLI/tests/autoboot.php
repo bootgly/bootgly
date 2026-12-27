@@ -158,5 +158,7 @@ return new Suite(
       '1.91-reload-signals-and-resilience',
       // # 1.6.0: SIGTERM gracefully drains in-flight requests up to stopTimeout before fast teardown
       '1.92-graceful-stop-sigterm',
+      // # 1.6.0-rc.1 (Items 26/TCP-10+132, 25/TCP-123, 24/TCP-120): exclusive bind probe on startup/reload, static TLS validation & read-only reload preflight
+      '1.93-bind-exclusivity-tls-validation-preflight',
    ]
 );

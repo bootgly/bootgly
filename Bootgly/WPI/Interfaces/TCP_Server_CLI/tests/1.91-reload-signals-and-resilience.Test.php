@@ -44,24 +44,27 @@ if (
 
    // @ Record each image boot and fire boot-window signals BEFORE autoboot/start
    //   installs handlers (deterministically exercising TCP-102 and PID-1 stop).
-   $boot = (int) getenv('TCP_PROBE_BOOT') + 1;
-   putenv("TCP_PROBE_BOOT={$boot}");
-   if ($bootFile !== '') {
-      @file_put_contents($bootFile, "{$boot}\n", FILE_APPEND);
-   }
-   if ($boot === 2 && ($moment === 'boot-usr2' || $moment === 'boot-term')) {
-      posix_kill(posix_getpid(), $moment === 'boot-usr2' ? SIGUSR2 : $signal);
-   }
-
-   // ? First launch only — the replayed image already leads its session and
-   //   must run under whatever mask reload() handed it.
-   $session = @posix_setsid();
-   if ($session !== false && $session !== -1) {
-      if ($moment === 'masked-boot') {
-         pcntl_sigprocmask(SIG_SETMASK, [SIGWINCH, SIGTERM, SIGUSR2, SIGCHLD, SIGURG]);
+   //   Skip during reload preflight probes, which validate boot without execing.
+   if (getenv('BOOTGLY_RELOAD_PREFLIGHT') === false) {
+      $boot = (int) getenv('TCP_PROBE_BOOT') + 1;
+      putenv("TCP_PROBE_BOOT={$boot}");
+      if ($bootFile !== '') {
+         @file_put_contents($bootFile, "{$boot}\n", FILE_APPEND);
       }
-      else {
-         pcntl_sigprocmask(SIG_SETMASK, [SIGWINCH]);
+      if ($boot === 2 && ($moment === 'boot-usr2' || $moment === 'boot-term')) {
+         posix_kill(posix_getpid(), $moment === 'boot-usr2' ? SIGUSR2 : $signal);
+      }
+
+      // ? First launch only — the replayed image already leads its session and
+      //   must run under whatever mask reload() handed it.
+      $session = @posix_setsid();
+      if ($session !== false && $session !== -1) {
+         if ($moment === 'masked-boot') {
+            pcntl_sigprocmask(SIG_SETMASK, [SIGWINCH, SIGTERM, SIGUSR2, SIGCHLD, SIGURG]);
+         }
+         else {
+            pcntl_sigprocmask(SIG_SETMASK, [SIGWINCH]);
+         }
       }
    }
 
@@ -78,6 +81,17 @@ if (
       public static string $failFlag = '';
       public static string $workerFile = '';
       private bool $asked = false;
+
+
+      protected static function shelve (): array
+      {
+         $forced = getenv('TCP_PROBE_ONLY_SHELF');
+         if (is_string($forced) && $forced !== '') {
+            return [$forced];
+         }
+
+         return parent::shelve();
+      }
 
 
       public static function boot (mixed $Environment): void
@@ -311,6 +325,9 @@ return new Test(
          if (isSet($extraEnv['TCP_PROBE_FAIL_STATE']) === false) {
             unset($Environment['TCP_PROBE_FAIL_STATE']);
          }
+         if (isSet($extraEnv['TCP_PROBE_ONLY_SHELF']) === false) {
+            unset($Environment['TCP_PROBE_ONLY_SHELF']);
+         }
          $Process = proc_open(
             [
                PHP_BINARY,
@@ -492,7 +509,7 @@ return new Test(
                   'aborted' => str_contains($log, 'Reload aborted: could not establish the listener handoff relay.'),
                   'stopped' => $End($Process, $port, 0),
                ];
-            }, SIGTERM, ['TMPDIR' => $roDir], __FILE__, $roLog);
+            }, SIGTERM, ['TMPDIR' => $roDir, 'TCP_PROBE_ONLY_SHELF' => $roDir], __FILE__, $roLog);
          }
 
          // ! 60-char TMPDIR (created directly under /tmp so an outer long TMPDIR
@@ -548,7 +565,7 @@ return new Test(
                'leftover' => $leftover,
                'stopped' => $End($Process, $port, 0),
             ];
-         }, SIGTERM, ['TMPDIR' => $longDir], __FILE__, $longLog);
+         }, SIGTERM, ['TMPDIR' => $longDir, 'TCP_PROBE_ONLY_SHELF' => $longDir], __FILE__, $longLog);
 
          // @ 5) TCP-117 (BUGS): a failed state commit at start() or reload() never
          //   kills the server; once space frees up, heed() retries and publishes it

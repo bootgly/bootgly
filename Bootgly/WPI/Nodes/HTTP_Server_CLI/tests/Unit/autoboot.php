@@ -335,5 +335,7 @@ return new Suite(
       '1.164-autotls_full_disk_resilience',
       // # 1.6.0 (rc.1): UTF-8 upload filenames, configurable maxBodyTime, multipart boundary, unmatched 404 + intercept(), scoped health, Request::$listener/$serverPort
       '1.165-rc1_http_server_defects',
+      // # 1.6.0 (TLS-14, TLS-17, TLS-4, Items 6/11/14/16/35/37): Auto-TLS resilience, mTLS probe, pending order resume, backoff visibility & publicPort
+      '1.166-autotls_rc1_resilience_and_mtls',
    ]
 );

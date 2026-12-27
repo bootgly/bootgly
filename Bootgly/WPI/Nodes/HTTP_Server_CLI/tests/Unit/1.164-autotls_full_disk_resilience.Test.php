@@ -1114,14 +1114,51 @@ return new Test(
 
             chmod($tmpDir, 0500);
             $Seal = new ReflectionMethod(TCP_Server_CLI::class, 'seal');
+            $Release = new ReflectionMethod(TCP_Server_CLI::class, 'release');
             $Persist = new ReflectionMethod(TCP_Server_CLI::class, 'persist');
             $Reload = new ReflectionMethod(TCP_Server_CLI::class, 'reload');
             $ArgvProp = new ReflectionProperty(TCP_Server_CLI::class, 'argv');
 
+            // 1) Item 6: when TMPDIR is unwritable but /dev/shm is available, seal() falls back to /dev/shm
+            $fallbackOk = true;
+            if (is_dir('/dev/shm') && is_writable('/dev/shm')) {
+               $fb = $Seal->invoke($Server, $secure, null);
+               $fallbackOk = is_array($fb) && str_starts_with($fb['credential']['directory'], '/dev/shm/bootgly-tls-');
+               if (is_array($fb)) {
+                  $Release->invoke($Server, $fb['credential']);
+               }
+            }
+
+            // 2) TLS-16: when ALL candidate temporary directories are unwritable, seal()/persist() degrade
+            //    without ErrorException and reload() aborts before touching workers naming tried dirs
+            $LockedServer = new class (Modes::Test, $tmpDir) extends HTTP_Server_CLI {
+               public static string $onlyShelf = '';
+
+               public function __construct (Modes $Mode, string $shelf)
+               {
+                  self::$onlyShelf = $shelf;
+                  parent::__construct($Mode);
+               }
+
+               protected static function shelve (): array
+               {
+                  return [self::$onlyShelf];
+               }
+            };
+            chmod($tmpDir, 0700);
+            $LockedServer->configure(new HTTP_Server_CLI\Configs(
+               host: '127.0.0.1',
+               port: 18699,
+               workers: 1,
+               secure: $secure
+            ));
+            $lockedSwapped = $LockedServer->swap($secure);
+            chmod($tmpDir, 0500);
+
             $sealThrew = false;
             $sealResult = 'unset';
             try {
-               $sealResult = $Seal->invoke($Server, $secure, null);
+               $sealResult = $Seal->invoke($LockedServer, $secure, null);
             }
             catch (Throwable) {
                $sealThrew = true;
@@ -1130,7 +1167,7 @@ return new Test(
             $persistThrew = false;
             $persistResult = 'unset';
             try {
-               $persistResult = $Persist->invoke($Server, "{$tmpDir}/cert.pem", 'data');
+               $persistResult = $Persist->invoke($LockedServer, "{$tmpDir}/cert.pem", 'data');
             }
             catch (Throwable) {
                $persistThrew = true;
@@ -1140,10 +1177,11 @@ return new Test(
             $reloadAborted = false;
             try {
                $ArgvProp->setValue(null, [$autoboot]);
-               $Reload->invoke($Server);
+               $Reload->invoke($LockedServer);
                $reloadLog = (string) @file_get_contents($log);
-               $reloadAborted = $Server->Process->reloading === false
-                  && str_contains($reloadLog, 'Reload aborted: could not seal the active TLS credential');
+               $reloadAborted = $LockedServer->Process->reloading === false
+                  && str_contains($reloadLog, 'Reload aborted: could not seal the active TLS credential')
+                  && str_contains($reloadLog, $tmpDir);
             }
             catch (Throwable) {
                $reloadThrew = true;
@@ -1154,7 +1192,7 @@ return new Test(
             }
 
             echo 'TLS16 ' . json_encode([
-               'ok' => $swapped
+               'ok' => $swapped && $lockedSwapped && $fallbackOk
                   && $sealThrew === false && $sealResult === null
                   && $persistThrew === false && $persistResult === false
                   && $reloadThrew === false && $reloadAborted

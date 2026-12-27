@@ -71,6 +71,7 @@ use function function_exists;
 use function fwrite;
 use function getcwd;
 use function getenv;
+use function gmdate;
 use function hash;
 use function hash_equals;
 use function hexdec;
@@ -425,6 +426,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    private int $certifierFailures = 0;
    /** Earliest unix timestamp for the next certifier fork under master in-memory backoff (TLS-20). */
    private int $certifierRetry = 0;
+   /** Last backoff `retry` timestamp logged by `supervise()` (log once per failure/boot). */
+   private int $announced = 0;
    /** Whether `loading()` auto-wired the default `$Router->routing()` listener for direct routes. */
    private bool $autoWired = false;
    /** Whether the current start crossed the node-specific ownership barrier. */
@@ -732,24 +735,39 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
          // ! The NEW configuration must prove servable BEFORE the previous
          //   runtime is torn down — a throwing forge() leaves the old
-         //   Auto-TLS untouched (rollback-safe transition)
-         $AutoTLS->forge();
-         $Snapshot = $AutoTLS->snapshot();
-         if ($Snapshot === null) {
-            throw new RuntimeException(
-               'Auto-TLS did not produce a fully validated startup credential.'
-            );
-         }
+         //   Auto-TLS untouched (rollback-safe transition). During a reload
+         //   preflight probe, never mutate the certificate store or swap
+         //   rendezvous of the live running server.
+         $preflight = getenv(self::RELOAD_PREFLIGHT_TOKEN);
+         $preflighting = is_string($preflight) && preg_match('/^[a-f0-9]{64}$/D', $preflight) === 1;
          $degraded = false;
-         // No swap pathname operation is allowed while privileged. A storage
-         // tree from an earlier run belongs to the runtime identity, so the
-         // initial rendezvous is deferred until start() irreversibly demotes
-         // the master. Workers join it inside their fail-closed wire(). When
-         // `{path}/swaps/` cannot be written on a valid store (TLS-13), start
-         // degraded and let the 15 s manifest watch publish once it is writable.
-         if (posix_geteuid() !== 0) {
-            if ($AutoTLS->Swaps->request($Snapshot) === null) {
-               $degraded = true;
+         if ($preflighting) {
+            if (Context::prepare($AutoTLS->path, create: false) === false) {
+               $reason = Context::$reason;
+               throw new RuntimeException(
+                  "Auto-TLS storage directory `{$AutoTLS->path}` could not be prepared safely: {$reason}"
+               );
+            }
+            $Snapshot = $AutoTLS->snapshot();
+         }
+         else {
+            $AutoTLS->forge();
+            $Snapshot = $AutoTLS->snapshot();
+            if ($Snapshot === null) {
+               throw new RuntimeException(
+                  'Auto-TLS did not produce a fully validated startup credential.'
+               );
+            }
+            // No swap pathname operation is allowed while privileged. A storage
+            // tree from an earlier run belongs to the runtime identity, so the
+            // initial rendezvous is deferred until start() irreversibly demotes
+            // the master. Workers join it inside their fail-closed wire(). When
+            // `{path}/swaps/` cannot be written on a valid store (TLS-13), start
+            // degraded and let the 15 s manifest watch publish once it is writable.
+            if (posix_geteuid() !== 0) {
+               if ($AutoTLS->Swaps->request($Snapshot) === null) {
+                  $degraded = true;
+               }
             }
          }
 
@@ -785,6 +803,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
          $this->AutoTLS = $AutoTLS;
          $this->autoTLSListeners = $autoTLSListeners;
+         $this->managed = $autoTLSListeners;
 
          // ! Enable responders under an instance-owned lease. Other server
          //   objects keep their own paths; responders search all charters.
@@ -807,7 +826,10 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $this->swapsReported = false;
          $this->certifierFailures = 0;
          $this->certifierRetry = 0;
-         $autoTLSSecure = $AutoTLS->options + $Snapshot->secure();
+         $this->announced = 0;
+         $autoTLSSecure = $Snapshot !== null
+            ? $AutoTLS->options + $Snapshot->secure()
+            : $AutoTLS->options;
       }
       else {
          // ! Reconfiguration is never sticky: a manual array or null fully
@@ -832,6 +854,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
          $this->AutoTLS = null;
          $this->autoTLSListeners = [];
+         $this->managed = [];
          $this->applied = '';
          $this->appliedGeneration = '';
          $this->appliedAttempt = '';
@@ -843,6 +866,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $this->swapsReported = false;
          $this->certifierFailures = 0;
          $this->certifierRetry = 0;
+         $this->announced = 0;
       }
 
       // @ Resolve every listener's TLS context (Auto-TLS credential, safe
@@ -2239,6 +2263,11 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $previous = $status;
       }
 
+      // # Sealing failure (e.g. all temporary directories full or unwritable)
+      if ($this->sealError !== '') {
+         return "Auto-TLS: {$this->sealError}.";
+      }
+
       // # Failed worker acknowledgements carry their own reason
       $desired = $AutoTLS->Swaps->fetch();
       $generation = $desired['generation'] ?? null;
@@ -2702,6 +2731,26 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    }
 
    /**
+    * Stage Auto-TLS for reload only after the base class' preflight check has
+    * proved the fresh image boots cleanly.
+    */
+   protected function stage (): bool
+   {
+      // The certifier cannot survive a code/config reload, but a proven ready
+      // helper can: pcntl_exec preserves this master PID, and the relay carries
+      // both its Gate and authenticated process generation to the fresh image.
+      if ($this->halt(preserveGate: true, preserveHelper: true) === false) {
+         $this->Logger->log(
+            error: '@\\;Reload aborted: the live HTTP-01 helper generation could not be authenticated safely.@\\;'
+         );
+
+         return false;
+      }
+
+      return true;
+   }
+
+   /**
     * Reload (SIGUSR2 re-exec): retain the ready HTTP-01 helper and bound gate
     * through the base class' same-UID descriptor handoff. The fresh image
     * replaces that inherited responder only after a new helper is ready.
@@ -2714,22 +2763,6 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       if ($this->Process->level !== 'master') {
          return;
       }
-      $entry = self::$argv[0] ?? '';
-      if ($entry === '' || is_file($entry) === false) {
-         parent::reload(); // surfaces the abort log; tears nothing down
-
-         return;
-      }
-
-      // The certifier cannot survive a code/config reload, but a proven ready
-      // helper can: pcntl_exec preserves this master PID, and the relay carries
-      // both its Gate and authenticated process generation to the fresh image.
-      if ($this->halt(preserveGate: true, preserveHelper: true) === false) {
-         $this->Logger->log(
-            error: '@\\;Reload aborted: the live HTTP-01 helper generation could not be authenticated safely.@\\;'
-         );
-         return;
-      }
 
       parent::reload();
 
@@ -2738,8 +2771,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          return;
       }
 
-      // parent::reload() returns only when feasibility/handoff failed before
-      // worker drain. Restore HTTP-01 availability on the still-running image.
+      // parent::reload() returns only when preflight, staging or handoff
+      // failed before worker drain. Restore HTTP-01 availability on the
+      // still-running image.
       if ($this->AutoTLS !== null) {
          $this->chartered = Challenges::charter(
             $this->challengeOwner,
@@ -3715,10 +3749,13 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $host = $candidate;
          }
       }
-      $targetPort = $this->port;
-      if ($this->autoTLSListeners !== []) {
-         $endpoints = $this->resolve();
-         $targetPort = $endpoints[$this->autoTLSListeners[0]]['port'] ?? $this->port;
+      $targetPort = $this->AutoTLS?->publicPort;
+      if ($targetPort === null) {
+         $targetPort = $this->port;
+         if ($this->autoTLSListeners !== []) {
+            $endpoints = $this->resolve();
+            $targetPort = $endpoints[$this->autoTLSListeners[0]]['port'] ?? $this->port;
+         }
       }
       $port = $targetPort !== null && $targetPort !== 443 ? ":{$targetPort}" : '';
 
@@ -3858,7 +3895,26 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       if ($due === false) {
          $this->certifierFailures = 0;
          $this->certifierRetry = 0;
+         $this->announced = 0;
          $this->checked = $now + 43200;
+
+         return;
+      }
+
+      // ? Persisted backoff (`order.json`) — announce the deadline and last
+      //   error once per boot/failure without forking a redundant certifier.
+      $backoff = $AutoTLS->backoff;
+      if ($backoff['retry'] > $now) {
+         if ($this->announced !== $backoff['retry']) {
+            $this->announced = $backoff['retry'];
+            $until = gmdate('Y-m-d H:i:s', $backoff['retry']);
+            $error = Reporter::defuse($backoff['error']);
+            $suffix = $error !== '' ? " — last error: {$error}" : '';
+            $this->Logger->log(
+               warning: "@\\;Auto-TLS: issuance waiting until {$until} UTC ({$backoff['attempts']} failed attempt(s)){$suffix}@\\;"
+            );
+         }
+         $this->checked = min($backoff['retry'], $now + 60);
 
          return;
       }
@@ -4122,8 +4178,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          //   the current certificate — zero availability impact
          // ! A CA's problem document or resource URL reaches this message — made inert
          $message = Reporter::defuse($Throwable->getMessage());
+         $backoff = $AutoTLS->backoff;
+         $retryNote = $backoff['retry'] > time()
+            ? ' (next retry at ' . gmdate('Y-m-d H:i:s', $backoff['retry']) . ' UTC)'
+            : '';
          $this->Logger->log(
-            error: "@\\;Auto-TLS: issuance failed — {$message}@\\;"
+            error: "@\\;Auto-TLS: issuance failed{$retryNote} — {$message}@\\;"
          );
          $this->perish();
       }
@@ -4262,7 +4322,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                $success,
                $desired['certificateHash'],
                $desired['keyHash'],
-               $success ? '' : 'replacement worker rejected the inherited active artifact'
+               $success ? '' : ($this->sealError !== '' ? $this->sealError : 'replacement worker rejected the inherited active artifact')
             );
             if ($success && $acknowledged) {
                $this->appliedGeneration = $desired['generation'];
@@ -4324,7 +4384,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $success,
             $Snapshot->certificateHash,
             $Snapshot->keyHash,
-            $success ? '' : 'worker stream context rejected the validated generation'
+            $success ? '' : ($this->sealError !== '' ? $this->sealError : 'worker stream context rejected the validated generation')
          );
          if ($success) {
             $this->BootSnapshot = $Snapshot;
@@ -4396,7 +4456,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $updates[$listenerIndex] = $this->compose($AutoTLS, $Snapshot, $listenerIndex);
       }
       if ($this->replace($updates, $Snapshot->hash()) === false) {
-         $this->Logger->log(error: '@\\;Auto-TLS: master rejected the validated swap generation.@\\;');
+         $detail = $this->sealError !== '' ? " ({$this->sealError})" : '';
+         $this->Logger->log(error: "@\\;Auto-TLS: master rejected the validated swap generation{$detail}.@\\;");
          return false;
       }
       // ! Keep `BootSnapshot` synchronized with the master's live sealed
@@ -4499,7 +4560,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
       if ($this->replace($updates, $Snapshot->hash()) === false) {
          if ($level === 'master') {
-            $this->Logger->log(error: '@\\;Auto-TLS: master rejected the validated swap generation.@\\;');
+            $detail = $this->sealError !== '' ? " ({$this->sealError})" : '';
+            $this->Logger->log(error: "@\\;Auto-TLS: master rejected the validated swap generation{$detail}.@\\;");
          }
 
          return false;

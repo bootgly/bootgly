@@ -22,6 +22,7 @@ use function array_unique;
 use function array_values;
 use function bin2hex;
 use function chmod;
+use function clearstatcache;
 use function explode;
 use function fclose;
 use function fflush;
@@ -34,6 +35,7 @@ use function fsync;
 use function function_exists;
 use function fwrite;
 use function hash;
+use function hash_equals;
 use function inet_pton;
 use function is_array;
 use function is_dir;
@@ -46,6 +48,7 @@ use function json_encode;
 use function lstat;
 use function mkdir;
 use function parse_url;
+use function posix_geteuid;
 use function preg_match;
 use function random_bytes;
 use function rename;
@@ -64,6 +67,7 @@ use function umask;
 use function unlink;
 use InvalidArgumentException;
 use RuntimeException;
+use SensitiveParameter;
 use Throwable;
 
 use Bootgly\ABI\Context;
@@ -168,6 +172,12 @@ class AutoTLS
     * @var array<string,mixed>
     */
    public private(set) array $options;
+   /**
+    * Public HTTPS port advertised in port-80 `308` redirects when deployed
+    * behind port mapping, NAT or a TCP pass-through proxy (`null` uses the
+    * Auto-TLS listener's bound port; `443` is omitted from the Location URL).
+    */
+   public private(set) null|int $publicPort;
 
    // * Metadata
    /**
@@ -261,6 +271,14 @@ class AutoTLS
          return $this->options + $context;
       }
    }
+   /**
+    * Persisted issuance backoff schedule (`attempts`, `retry` timestamp and
+    * last `error` message from `order.json`).
+    * @var array{attempts:int, retry:int, error:string}
+    */
+   public array $backoff {
+      get => $this->recall();
+   }
 
 
    /**
@@ -285,7 +303,8 @@ class AutoTLS
       bool $verify = true,
       array $options = [],
       array $authorities = [],
-      bool $allowPrivate = false
+      bool $allowPrivate = false,
+      null|int $publicPort = null
    )
    {
       // ? Validate the domain set — HTTP-01 constraints apply
@@ -350,6 +369,11 @@ class AutoTLS
       if ($port < 1 || $port > 65535) {
          throw new InvalidArgumentException(
             "Invalid AutoTLS `port` `{$port}`: expected 1-65535."
+         );
+      }
+      if ($publicPort !== null && ($publicPort < 1 || $publicPort > 65535)) {
+         throw new InvalidArgumentException(
+            "Invalid AutoTLS `publicPort` `{$publicPort}`: expected 1-65535."
          );
       }
       if ($directory !== null && self::validate($directory) === false) {
@@ -431,6 +455,7 @@ class AutoTLS
       $this->options = $options;
       $this->authorities = $origins;
       $this->allowPrivate = $allowPrivate;
+      $this->publicPort = $publicPort;
 
       // * Metadata
       $sorted = $names;
@@ -658,31 +683,60 @@ class AutoTLS
             authorities: $this->authorities,
             allowPrivate: $this->allowPrivate
          );
+         $resumed = false;
          try {
             try {
                $Client->register($this->email, $this->agreement);
-               $issued = $Client->order($this->domains, $this->bits);
+               $issued = $this->resume($Client);
+               if ($issued !== null) {
+                  $resumed = true;
+               }
+               else {
+                  $issued = $Client->order($this->domains, $this->bits, $this->hold(...));
+               }
             }
             catch (ServerException $Exception) {
                // ?! accountDoesNotExist — the persisted kid no longer names
                //   a usable account (deactivated / replaced CA state): drop
-               //   it and retry once; newAccount is idempotent per key
+               //   it and any pending order tied to it, then retry once
                if (str_ends_with($Exception->type, ':accountDoesNotExist') === false) {
                   throw $Exception;
                }
 
+               $this->discard();
                $this->Account->reset();
                $Client->register($this->email, $this->agreement);
-               $issued = $Client->order($this->domains, $this->bits);
+               $issued = $Client->order($this->domains, $this->bits, $this->hold(...));
+               $resumed = false;
             }
 
             // ! Validation + install failures also enter the backoff — every
-            //   failure after the lock is recorded
-            $this->Certificates->install(
-               $issued['certificate'],
-               $issued['key'],
-               $this->domains
-            );
+            //   failure after the lock is recorded. If a resumed certificate
+            //   failed cryptographic/SAN/validity validation, drop the stale
+            //   pending order so the next attempt places a fresh one (keep it
+            //   on storage/disk-full persistence errors so the issued cert is
+            //   not lost).
+            try {
+               $this->Certificates->install(
+                  $issued['certificate'],
+                  $issued['key'],
+                  $this->domains
+               );
+            }
+            catch (RuntimeException $InstallError) {
+               $message = $InstallError->getMessage();
+               if (
+                  $resumed
+                  && (
+                     str_starts_with($message, 'ACME install rejected')
+                     || str_starts_with($message, 'ACME install received')
+                  )
+               ) {
+                  $this->discard();
+               }
+
+               throw $InstallError;
+            }
          }
          catch (Throwable $Throwable) {
             // ! A problem-document `Retry-After` (e.g. rateLimited) extends
@@ -695,7 +749,8 @@ class AutoTLS
             throw $Throwable;
          }
 
-         // @ A success resets the backoff
+         // @ A success clears any pending order and resets the backoff
+         $this->discard();
          if (is_file("{$this->Certificates->path}order.json")) {
             @unlink("{$this->Certificates->path}order.json");
          }
@@ -802,15 +857,232 @@ class AutoTLS
    }
 
    /**
-    * Read the backoff schedule — `attempts` and the `retry` timestamp.
+    * Persist a pending order's private key (`pending.key.pem`, 0600) and
+    * metadata (`pending.json`, 0600) atomically BEFORE `finalize` is posted.
+    * Throws if either write fails so `finalize` is never sent unpersisted.
+    */
+   private function hold (string $URL, #[SensitiveParameter] string $key): void
+   {
+      if (self::validate($URL) === false) {
+         throw new RuntimeException(
+            "AutoTLS refused to persist invalid pending order URL `{$URL}`."
+         );
+      }
+
+      $keyFile = "{$this->Certificates->path}pending.key.pem";
+      $metaFile = "{$this->Certificates->path}pending.json";
+
+      if ($this->persist($keyFile, $key) === false) {
+         throw new RuntimeException(
+            "AutoTLS pending order private key could not be persisted at `{$keyFile}` — refusing to finalize."
+         );
+      }
+
+      $metadata = json_encode([
+         'order' => $URL,
+         'identity' => $this->identity,
+         'keyHash' => hash('sha256', $key),
+         'created' => time()
+      ], JSON_THROW_ON_ERROR);
+      if ($this->persist($metaFile, $metadata) === false) {
+         $this->discard();
+         throw new RuntimeException(
+            "AutoTLS pending order metadata could not be persisted at `{$metaFile}` — refusing to finalize."
+         );
+      }
+   }
+
+   /**
+    * Resume a previously persisted pending order, pairing it with its exact
+    * hash-verified private key from `pending.key.pem`.
     *
-    * @return array{attempts:int, retry:int}
+    * @return null|array{certificate:string, key:string}
+    */
+   private function resume (ACME_Client $Client): null|array
+   {
+      $metaFile = "{$this->Certificates->path}pending.json";
+      $keyFile = "{$this->Certificates->path}pending.key.pem";
+      if (
+         $this->contain($metaFile) === false
+         || $this->contain($keyFile) === false
+         || Context::prepare($this->Certificates->path, create: false) === false
+      ) {
+         return null;
+      }
+
+      $hasMeta = is_link($metaFile) === false && is_file($metaFile);
+      $hasKey = is_link($keyFile) === false && is_file($keyFile);
+      if ($hasMeta === false && $hasKey === false) {
+         return null;
+      }
+      if ($hasMeta === false || $hasKey === false) {
+         $this->discard();
+
+         return null;
+      }
+
+      $metaRaw = @file_get_contents($metaFile, false, null, 0, 65537);
+      $key = @file_get_contents($keyFile, false, null, 0, 65537);
+      $decoded = is_string($metaRaw) && strlen($metaRaw) <= 65536
+         ? json_decode($metaRaw, true)
+         : null;
+      $URL = is_array($decoded) ? ($decoded['order'] ?? null) : null;
+      $identity = is_array($decoded) ? ($decoded['identity'] ?? null) : null;
+      $keyHash = is_array($decoded) ? ($decoded['keyHash'] ?? null) : null;
+
+      if (
+         is_string($key) === false || $key === '' || strlen($key) > 65536
+         || is_string($URL) === false || self::validate($URL) === false
+         || is_string($identity) === false || hash_equals($this->identity, $identity) === false
+         || is_string($keyHash) === false || preg_match('/^[a-f0-9]{64}$/', $keyHash) !== 1
+         || hash_equals($keyHash, hash('sha256', $key)) === false
+      ) {
+         $this->discard();
+
+         return null;
+      }
+
+      $certificate = $Client->resume($URL);
+      if ($certificate === null) {
+         $this->discard();
+
+         return null;
+      }
+
+      // :
+      return [
+         'certificate' => $certificate,
+         'key' => $key
+      ];
+   }
+
+   /** Remove pending order metadata and secret key files inside the store. */
+   private function discard (): void
+   {
+      foreach (['pending.json', 'pending.key.pem'] as $name) {
+         $file = "{$this->Certificates->path}{$name}";
+         if ($this->contain($file) && is_link($file) === false && is_file($file)) {
+            @unlink($file);
+         }
+      }
+   }
+
+   /**
+    * Atomically persist one private `0600` file inside the certificate store
+    * (link-free, ACL-clamped before any secret byte is written, fsynced).
+    */
+   private function persist (string $file, #[SensitiveParameter] string $contents): bool
+   {
+      if ($this->contain($file) === false) {
+         return false;
+      }
+      if (Context::prepare($this->Certificates->path) === false) {
+         return false;
+      }
+      if (is_dir($this->Certificates->path) === false) {
+         if (@mkdir($this->Certificates->path, 0700, true) === false && is_dir($this->Certificates->path) === false) {
+            return false;
+         }
+      }
+      // @phpstan-ignore identical.alwaysFalse (intentional post-mkdir containment recheck)
+      if ($this->contain($file) === false) {
+         return false;
+      }
+
+      $temporary = "{$file}." . bin2hex(random_bytes(8)) . '.tmp';
+      $previousMask = umask(0077);
+      try {
+         $Handle = @fopen($temporary, 'x+b');
+      }
+      finally {
+         umask($previousMask);
+      }
+      if ($Handle === false) {
+         return false;
+      }
+
+      $EUID = function_exists('posix_geteuid') ? posix_geteuid() : -1;
+      $opened = @fstat($Handle);
+      clearstatcache(true, $temporary);
+      $named = @lstat($temporary);
+      $sealed = is_array($opened)
+         && is_array($named)
+         && ((int) $opened['mode'] & 0170000) === 0100000
+         && ((int) $named['mode'] & 0170000) === 0100000
+         && (int) $opened['nlink'] === 1
+         && ($EUID < 0 || (int) $opened['uid'] === $EUID)
+         && $opened['dev'] === $named['dev']
+         && $opened['ino'] === $named['ino']
+         && is_link($temporary) === false;
+      if ($sealed && ((int) $opened['mode'] & 0777) !== 0600) {
+         $sealed = @chmod($temporary, 0600) === true;
+         if ($sealed) {
+            clearstatcache(true, $temporary);
+            $opened = @fstat($Handle);
+            $named = @lstat($temporary);
+            $sealed = is_array($opened)
+               && is_array($named)
+               && ((int) $opened['mode'] & 0170000) === 0100000
+               && ((int) $named['mode'] & 0170000) === 0100000
+               && (int) $opened['nlink'] === 1
+               && ($EUID < 0 || (int) $opened['uid'] === $EUID)
+               && $opened['dev'] === $named['dev']
+               && $opened['ino'] === $named['ino']
+               && ((int) $opened['mode'] & 0777) === 0600
+               && ((int) $named['mode'] & 0777) === 0600;
+         }
+      }
+      if ($sealed === false) {
+         fclose($Handle);
+         @unlink($temporary);
+
+         return false;
+      }
+
+      $committed = false;
+      try {
+         $written = false;
+         try {
+            $length = strlen($contents);
+            $offset = 0;
+            while ($offset < $length) {
+               $bytes = @fwrite($Handle, substr($contents, $offset));
+               if ($bytes === false || $bytes === 0) {
+                  break;
+               }
+               $offset += $bytes;
+            }
+            $written = $offset === $length
+               && @fflush($Handle)
+               && (!function_exists('fsync') || @fsync($Handle));
+         }
+         finally {
+            fclose($Handle);
+         }
+
+         if ($written && @rename($temporary, $file)) {
+            $committed = true;
+         }
+      }
+      finally {
+         if ($committed === false) {
+            @unlink($temporary);
+         }
+      }
+
+      return $committed;
+   }
+
+   /**
+    * Read the backoff schedule — `attempts`, `retry` timestamp and last `error`.
+    *
+    * @return array{attempts:int, retry:int, error:string}
     */
    private function recall (): array
    {
       $file = "{$this->Certificates->path}order.json";
       if ($this->contain($file) === false || is_file($file) === false) {
-         return ['attempts' => 0, 'retry' => 0];
+         return ['attempts' => 0, 'retry' => 0, 'error' => ''];
       }
 
       $JSON = @file_get_contents($file, false, null, 0, 65537);
@@ -818,16 +1090,18 @@ class AutoTLS
          ? json_decode($JSON, true)
          : null;
       if (is_array($decoded) === false) {
-         return ['attempts' => 0, 'retry' => 0];
+         return ['attempts' => 0, 'retry' => 0, 'error' => ''];
       }
 
       $attempts = $decoded['attempts'] ?? 0;
       $retry = $decoded['retry'] ?? 0;
+      $error = $decoded['error'] ?? '';
 
       // :
       return [
          'attempts' => is_int($attempts) ? $attempts : 0,
-         'retry' => is_int($retry) ? $retry : 0
+         'retry' => is_int($retry) ? $retry : 0,
+         'error' => is_string($error) ? $error : ''
       ];
    }
 
