@@ -37,6 +37,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Downloading\Downloads;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2\Matcher;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Catcher;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_Testing;
@@ -351,8 +352,11 @@ return new Test(
                return $P->send('from-head-before');
             }, 'HEAD');
             yield $Rt->route('/exp-before', static fn (Request $R, Response $P): Response => $P->send('from-get'), 'GET');
-            // Method-less vs GET on same static path
-            yield $Rt->route('/any-static', static fn (Request $R, Response $P): Response => $P->send('from-get'), 'GET');
+            // Method-less vs GET on same static path (RFC 9110 §9.3.2: GET wins over method-less on HEAD)
+            yield $Rt->route('/any-static', static function (Request $R, Response $P): Response {
+               $P->Header->set('X-Which', 'get-static');
+               return $P->send('from-get');
+            }, 'GET');
             yield $Rt->route('/any-static', static function (Request $R, Response $P): Response {
                $P->Header->set('X-Which', 'any');
                return $P->send('from-any');
@@ -374,8 +378,11 @@ return new Test(
                $P->Header->set('X-Which', 'dyn-head');
                return $P->send("head:{$Rt->Route->Params->id}");
             }, 'HEAD');
-            // Dynamic method-less AFTER GET (must still win!)
-            yield $Rt->route('/dyn-any/:id', static fn (Request $R, Response $P): Response => $P->send("get:{$Rt->Route->Params->id}"), 'GET');
+            // Dynamic method-less AFTER GET (RFC 9110 §9.3.2: earlier GET wins over later method-less on HEAD)
+            yield $Rt->route('/dyn-any/:id', static function (Request $R, Response $P) use ($Rt): Response {
+               $P->Header->set('X-Which', 'dyn-get');
+               return $P->send("get:{$Rt->Route->Params->id}");
+            }, 'GET');
             yield $Rt->route('/dyn-any/:id', static function (Request $R, Response $P) use ($Rt): Response {
                $P->Header->set('X-Which', 'dyn-any');
                return $P->send("any:{$Rt->Route->Params->id}");
@@ -413,6 +420,7 @@ return new Test(
          $h1ExpAfter = $RunH1('HEAD', '/exp-after');
          $h1ExpBefore = $RunH1('HEAD', '/exp-before');
          $h1AnyStatic = $RunH1('HEAD', '/any-static');
+         $h1AnyStaticPost = $RunH1('POST', '/any-static');
          $h1Pair = $RunH1('HEAD', '/pair');
          $h1PostOnly = $RunH1('HEAD', '/post-only');
          $h1PutOnly = $RunH1('HEAD', '/put-only');
@@ -425,13 +433,14 @@ return new Test(
          $h1DynDup = $RunH1('HEAD', '/dup/1/x/2');
          $h1DynExp = $RunH1('HEAD', '/dyn-exp/7');
          $h1DynAny = $RunH1('HEAD', '/dyn-any/7');
+         $h1DynAnyPost = $RunH1('POST', '/dyn-any/7');
          $h1DynPost = $RunH1('HEAD', '/dyn-post/7');
          $h1DynOverlap = $RunH1('HEAD', '/overlap/val');
          $h1GrpStatic = $RunH1('HEAD', '/api/items');
          $h1GrpDyn = $RunH1('HEAD', '/api/items/5');
 
          yield new Assertion(
-            description: 'HTTP/1.1 HEAD falls back to GET on root, static, serve, dynamic, and group routes with exact Content-Length, empty body, middlewares, explicit HEAD/method-less precedence, cache isolation, and 404 on non-GET/missing',
+            description: 'HTTP/1.1 HEAD falls back to GET on root, static, serve, dynamic, and group routes with exact Content-Length, empty body, middlewares, explicit HEAD > GET > method-less precedence, cache isolation, and 404 on non-GET/missing',
          )
             ->expect([
                'root' => $h1Root['code'] === 200 && $h1Root['cl'] === 6 && $h1Root['body'] === '' && str_contains($h1Root['raw'], 'X-Frame-Options: SAMEORIGIN'),
@@ -443,7 +452,7 @@ return new Test(
                'cached_safe' => $h1CachedGet['body'] === 'cached-wire' && $h1CachedHead['code'] === 200 && $h1CachedHead['cl'] === 11 && $h1CachedHead['body'] === '' && $h1CachedGet2['body'] === 'cached-wire',
                'exp_after' => $h1ExpAfter['code'] === 200 && $h1ExpAfter['cl'] === 15 && $h1ExpAfter['body'] === '' && str_contains($h1ExpAfter['raw'], 'X-Which: head-after'),
                'exp_before' => $h1ExpBefore['code'] === 200 && $h1ExpBefore['cl'] === 16 && $h1ExpBefore['body'] === '' && str_contains($h1ExpBefore['raw'], 'X-Which: head-before'),
-               'any_static' => $h1AnyStatic['code'] === 200 && $h1AnyStatic['cl'] === 8 && $h1AnyStatic['body'] === '' && str_contains($h1AnyStatic['raw'], 'X-Which: any'),
+               'any_static' => $h1AnyStatic['code'] === 200 && $h1AnyStatic['cl'] === 8 && $h1AnyStatic['body'] === '' && str_contains($h1AnyStatic['raw'], 'X-Which: get-static') && str_contains($h1AnyStaticPost['raw'], 'X-Which: any'),
                'pair' => $h1Pair['code'] === 200 && $h1Pair['cl'] === 7 && $h1Pair['body'] === '',
                'post_404' => $h1PostOnly['code'] === 404 && $h1PostOnly['body'] === '' && str_contains($h1PostOnly['raw'], 'X-Frame-Options: SAMEORIGIN'),
                'put_404' => $h1PutOnly['code'] === 404 && $h1PutOnly['body'] === '',
@@ -455,7 +464,7 @@ return new Test(
                'dyn_prefix' => $h1DynPrefix['code'] === 200 && $h1DynPrefix['cl'] === 12 && $h1DynPrefix['body'] === '',
                'dyn_dup' => $h1DynDup['code'] === 200 && $h1DynDup['cl'] === 3 && $h1DynDup['body'] === '',
                'dyn_exp' => $h1DynExp['code'] === 200 && $h1DynExp['cl'] === 6 && $h1DynExp['body'] === '' && str_contains($h1DynExp['raw'], 'X-Which: dyn-head'),
-               'dyn_any' => $h1DynAny['code'] === 200 && $h1DynAny['cl'] === 5 && $h1DynAny['body'] === '' && str_contains($h1DynAny['raw'], 'X-Which: dyn-any'),
+               'dyn_any' => $h1DynAny['code'] === 200 && $h1DynAny['cl'] === 5 && $h1DynAny['body'] === '' && str_contains($h1DynAny['raw'], 'X-Which: dyn-get') && str_contains($h1DynAnyPost['raw'], 'X-Which: dyn-any'),
                'dyn_post_404' => $h1DynPost['code'] === 404 && $h1DynPost['body'] === '',
                'dyn_overlap_first' => $h1DynOverlap['code'] === 200 && $h1DynOverlap['cl'] === 7 && $h1DynOverlap['body'] === '' && str_contains($h1DynOverlap['raw'], 'X-Overlap: first'),
                'grp_static' => $h1GrpStatic['code'] === 200 && $h1GrpStatic['cl'] === 10 && $h1GrpStatic['body'] === '' && str_contains($h1GrpStatic['raw'], 'X-Group: api'),
@@ -501,9 +510,11 @@ return new Test(
             ['HEAD', '/dyn-exp/7'],
             ['HEAD', '/post-only'],
             ['HEAD', '/missing'],
+            ['HEAD', '/any-static'],
+            ['HEAD', '/dyn-any/7'],
          ]);
          yield new Assertion(
-            description: 'HTTP/2 HEAD falls back to GET across root, static, serve, and dynamic routes with END_STREAM on HEADERS, exact content-length, zero DATA frames, explicit HEAD precedence, and 404 on non-GET/missing',
+            description: 'HTTP/2 HEAD falls back to GET across root, static, serve, and dynamic routes with END_STREAM on HEADERS, exact content-length, zero DATA frames, explicit HEAD > GET > method-less precedence, and 404 on non-GET/missing',
          )
             ->expect([
                'root' => ($h2Head[0]['code'] ?? 0) === 200 && ($h2Head[0]['headers']['content-length'] ?? '') === '6' && ($h2Head[0]['dataFrames'] ?? -1) === 0 && ($h2Head[0]['endStreamOnHeaders'] ?? false),
@@ -514,6 +525,8 @@ return new Test(
                'dyn_exp' => ($h2Head[5]['code'] ?? 0) === 200 && ($h2Head[5]['headers']['x-which'] ?? '') === 'dyn-head' && ($h2Head[5]['dataFrames'] ?? -1) === 0 && ($h2Head[5]['endStreamOnHeaders'] ?? false),
                'post_404' => ($h2Head[6]['code'] ?? 0) === 404 && ($h2Head[6]['dataFrames'] ?? -1) === 0 && ($h2Head[6]['endStreamOnHeaders'] ?? false),
                'missing_404' => ($h2Head[7]['code'] ?? 0) === 404 && ($h2Head[7]['dataFrames'] ?? -1) === 0 && ($h2Head[7]['endStreamOnHeaders'] ?? false),
+               'any_static' => ($h2Head[8]['code'] ?? 0) === 200 && ($h2Head[8]['headers']['x-which'] ?? '') === 'get-static' && ($h2Head[8]['dataFrames'] ?? -1) === 0 && ($h2Head[8]['endStreamOnHeaders'] ?? false),
+               'dyn_any' => ($h2Head[9]['code'] ?? 0) === 200 && ($h2Head[9]['headers']['x-which'] ?? '') === 'dyn-get' && ($h2Head[9]['dataFrames'] ?? -1) === 0 && ($h2Head[9]['endStreamOnHeaders'] ?? false),
             ])
             ->to->be([
                'root' => true,
@@ -524,6 +537,277 @@ return new Test(
                'dyn_exp' => true,
                'post_404' => true,
                'missing_404' => true,
+               'any_static' => true,
+               'dyn_any' => true,
+            ])
+            ->assert();
+
+         // Item 40 (beta.4) exact RFC 9110 §9.3.2 precedence cases over HTTP/1.1 & HTTP/2:
+         // GET /api/usuario/:id before method-less /api/:resto*, GET /a + method-less /a (405),
+         // root GET + method-less, serve() GET + method-less, flattened group,
+         // method-less-before-GET dynamic (100% GET parity), and method-less-before-HEAD dynamic.
+         HTTP_Server_CLI::$Router = new Router;
+         HTTP_Server_CLI::$Response = new Response;
+         SAPI::$Middlewares = new Middlewares;
+         SAPI::$Handler = static function (Request $Req, Response $Res, Router $Rt): Generator {
+            yield $Rt->route('/', static function (Request $R, Response $P): Response {
+               $P->Header->set('X-Root', 'get');
+               return $P->send("root-get\n");
+            }, 'GET');
+            yield $Rt->route('/', static function (Request $R, Response $P): Response {
+               $P->Header->set('X-Root', 'any');
+               return $P(code: 405, body: "root-405\n");
+            });
+            yield $Rt->serve('/served', 'fixed-get', 'GET');
+            yield $Rt->route('/served', static fn (Request $R, Response $P): Response => $P(code: 405, body: 'served-405'));
+            yield $Rt->route('/api/usuario/:id', static fn (Request $R, Response $P): Response => $P->send("usuário\n"), 'GET');
+            yield $Rt->route('/api/:resto*', static fn (Request $R, Response $P): Response => $P(code: 404, body: "a API não tem essa rota\n"));
+            yield $Rt->route('/a', static fn (Request $R, Response $P): Response => $P->send("a\n"), 'GET');
+            yield $Rt->route('/a', static fn (Request $R, Response $P): Response => $P(code: 405, body: "método não aceito\n"));
+            // Method-less dynamic registered BEFORE GET: GET hits method-less, so HEAD must also hit method-less
+            yield $Rt->route('/before/:id', static function (Request $R, Response $P) use ($Rt): Response {
+               $P->Header->set('X-Order', 'any-first');
+               return $P(code: 202, body: "any-before:{$Rt->Route->Params->id}");
+            });
+            yield $Rt->route('/before/:id', static function (Request $R, Response $P) use ($Rt): Response {
+               $P->Header->set('X-Order', 'get-second');
+               return $P->send("get-before:{$Rt->Route->Params->id}");
+            }, 'GET');
+            // Method-less dynamic registered BEFORE explicit HEAD: explicit HEAD must still win!
+            yield $Rt->route('/head-after-any/:id', static function (Request $R, Response $P): Response {
+               $P->Header->set('X-Order', 'any-first');
+               return $P(code: 405, body: 'any-405');
+            });
+            yield $Rt->route('/head-after-any/:id', static function (Request $R, Response $P) use ($Rt): Response {
+               $P->Header->set('X-Order', 'explicit-head');
+               return $P->send("head:{$Rt->Route->Params->id}");
+            }, 'HEAD');
+            // Method-less exact bucket ahead of explicit HEAD catch-all bucket: explicit HEAD must still win!
+            yield $Rt->route('/cross/:id', static fn (Request $R, Response $P): Response => $P(code: 405, body: 'cross-405'));
+            yield $Rt->route('/cross/:path*', static function (Request $R, Response $P) use ($Rt): Response {
+               $P->Header->set('X-Order', 'wild-head');
+               return $P->send("wild:{$Rt->Route->Params->path}");
+            }, 'HEAD');
+            // Flattened method-less group: GET child ahead of method-less catch-all child
+            yield $Rt->route('/grp/:*', static function () use ($Rt): Generator {
+               yield $Rt->route('usuario/:id', static fn (Request $R, Response $P): Response => $P->send("grp:{$Rt->Route->Params->id}"), 'GET');
+               yield $Rt->route(':resto*', static fn (Request $R, Response $P): Response => $P(code: 404, body: 'grp-404'));
+            });
+         };
+
+         $i40H1 = [
+            'get_usuario' => $RunH1('GET', '/api/usuario/7'),
+            'head_usuario' => $RunH1('HEAD', '/api/usuario/7'),
+            'get_nada' => $RunH1('GET', '/api/nada'),
+            'head_nada' => $RunH1('HEAD', '/api/nada'),
+            'get_a' => $RunH1('GET', '/a'),
+            'head_a' => $RunH1('HEAD', '/a'),
+            'post_a' => $RunH1('POST', '/a'),
+            'get_root' => $RunH1('GET', '/'),
+            'head_root' => $RunH1('HEAD', '/'),
+            'post_root' => $RunH1('POST', '/'),
+            'head_served' => $RunH1('HEAD', '/served'),
+            'post_served' => $RunH1('POST', '/served'),
+            'get_before' => $RunH1('GET', '/before/7'),
+            'head_before' => $RunH1('HEAD', '/before/7'),
+            'get_head_after_any' => $RunH1('GET', '/head-after-any/7'),
+            'head_head_after_any' => $RunH1('HEAD', '/head-after-any/7'),
+            'get_cross' => $RunH1('GET', '/cross/7'),
+            'head_cross' => $RunH1('HEAD', '/cross/7'),
+            'get_grp_ok' => $RunH1('GET', '/grp/usuario/7'),
+            'head_grp_ok' => $RunH1('HEAD', '/grp/usuario/7'),
+            'head_grp_404' => $RunH1('HEAD', '/grp/nada'),
+         ];
+
+         $i40H2 = $RunH2([
+            ['GET', '/api/usuario/7'],
+            ['HEAD', '/api/usuario/7'],
+            ['GET', '/api/nada'],
+            ['HEAD', '/api/nada'],
+            ['GET', '/a'],
+            ['HEAD', '/a'],
+            ['POST', '/a'],
+            ['GET', '/'],
+            ['HEAD', '/'],
+            ['POST', '/'],
+            ['HEAD', '/served'],
+            ['POST', '/served'],
+            ['GET', '/before/7'],
+            ['HEAD', '/before/7'],
+            ['GET', '/head-after-any/7'],
+            ['HEAD', '/head-after-any/7'],
+            ['GET', '/cross/7'],
+            ['HEAD', '/cross/7'],
+            ['GET', '/grp/usuario/7'],
+            ['HEAD', '/grp/usuario/7'],
+            ['HEAD', '/grp/nada'],
+         ]);
+
+         yield new Assertion(
+            description: 'Item 40 (RFC 9110 §9.3.2): explicit HEAD first, else exact GET parity across /api/usuario/7, /api/nada, /a, root, serve(), flattened group, method-less-before-GET, and method-less-before-HEAD over HTTP/1.1 & HTTP/2',
+         )
+            ->expect([
+               'h1_usuario' => $i40H1['get_usuario']['code'] === 200 && $i40H1['head_usuario']['code'] === 200 && $i40H1['head_usuario']['cl'] === strlen("usuário\n") && $i40H1['head_usuario']['body'] === '',
+               'h1_nada' => $i40H1['get_nada']['code'] === 404 && $i40H1['head_nada']['code'] === 404 && $i40H1['head_nada']['cl'] === strlen("a API não tem essa rota\n") && $i40H1['head_nada']['body'] === '',
+               'h1_a' => $i40H1['get_a']['code'] === 200 && $i40H1['head_a']['code'] === 200 && $i40H1['head_a']['cl'] === 2 && $i40H1['head_a']['body'] === '' && $i40H1['post_a']['code'] === 405,
+               'h1_root' => $i40H1['get_root']['code'] === 200 && $i40H1['head_root']['code'] === 200 && str_contains($i40H1['head_root']['raw'], 'X-Root: get') && $i40H1['post_root']['code'] === 405 && str_contains($i40H1['post_root']['raw'], 'X-Root: any'),
+               'h1_served' => $i40H1['head_served']['code'] === 200 && $i40H1['head_served']['cl'] === 9 && $i40H1['head_served']['body'] === '' && $i40H1['post_served']['code'] === 405,
+               'h1_before' => $i40H1['get_before']['code'] === 202 && $i40H1['head_before']['code'] === 202 && str_contains($i40H1['head_before']['raw'], 'X-Order: any-first') && $i40H1['head_before']['cl'] === 12 && $i40H1['head_before']['body'] === '',
+               'h1_head_after_any' => $i40H1['get_head_after_any']['code'] === 405 && $i40H1['head_head_after_any']['code'] === 200 && str_contains($i40H1['head_head_after_any']['raw'], 'X-Order: explicit-head') && $i40H1['head_head_after_any']['cl'] === 6 && $i40H1['head_head_after_any']['body'] === '',
+               'h1_cross' => $i40H1['get_cross']['code'] === 405 && $i40H1['head_cross']['code'] === 200 && str_contains($i40H1['head_cross']['raw'], 'X-Order: wild-head') && $i40H1['head_cross']['cl'] === 6 && $i40H1['head_cross']['body'] === '',
+               'h1_grp' => $i40H1['get_grp_ok']['code'] === 200 && $i40H1['head_grp_ok']['code'] === 200 && $i40H1['head_grp_ok']['cl'] === 5 && $i40H1['head_grp_ok']['body'] === '' && $i40H1['head_grp_404']['code'] === 404 && $i40H1['head_grp_404']['body'] === '',
+               'h2_usuario' => ($i40H2[0]['code'] ?? 0) === 200 && ($i40H2[1]['code'] ?? 0) === 200 && ($i40H2[1]['headers']['content-length'] ?? '') === (string) strlen("usuário\n") && ($i40H2[1]['dataFrames'] ?? -1) === 0 && ($i40H2[1]['endStreamOnHeaders'] ?? false),
+               'h2_nada' => ($i40H2[2]['code'] ?? 0) === 404 && ($i40H2[3]['code'] ?? 0) === 404 && ($i40H2[3]['headers']['content-length'] ?? '') === (string) strlen("a API não tem essa rota\n") && ($i40H2[3]['dataFrames'] ?? -1) === 0 && ($i40H2[3]['endStreamOnHeaders'] ?? false),
+               'h2_a' => ($i40H2[4]['code'] ?? 0) === 200 && ($i40H2[5]['code'] ?? 0) === 200 && ($i40H2[5]['headers']['content-length'] ?? '') === '2' && ($i40H2[5]['dataFrames'] ?? -1) === 0 && ($i40H2[5]['endStreamOnHeaders'] ?? false) && ($i40H2[6]['code'] ?? 0) === 405,
+               'h2_root' => ($i40H2[7]['code'] ?? 0) === 200 && ($i40H2[8]['code'] ?? 0) === 200 && ($i40H2[8]['headers']['x-root'] ?? '') === 'get' && ($i40H2[8]['dataFrames'] ?? -1) === 0 && ($i40H2[9]['code'] ?? 0) === 405,
+               'h2_served' => ($i40H2[10]['code'] ?? 0) === 200 && ($i40H2[10]['headers']['content-length'] ?? '') === '9' && ($i40H2[10]['dataFrames'] ?? -1) === 0 && ($i40H2[11]['code'] ?? 0) === 405,
+               'h2_before' => ($i40H2[12]['code'] ?? 0) === 202 && ($i40H2[13]['code'] ?? 0) === 202 && ($i40H2[13]['headers']['x-order'] ?? '') === 'any-first' && ($i40H2[13]['dataFrames'] ?? -1) === 0 && ($i40H2[13]['endStreamOnHeaders'] ?? false),
+               'h2_head_after_any' => ($i40H2[14]['code'] ?? 0) === 405 && ($i40H2[15]['code'] ?? 0) === 200 && ($i40H2[15]['headers']['x-order'] ?? '') === 'explicit-head' && ($i40H2[15]['dataFrames'] ?? -1) === 0 && ($i40H2[15]['endStreamOnHeaders'] ?? false),
+               'h2_cross' => ($i40H2[16]['code'] ?? 0) === 405 && ($i40H2[17]['code'] ?? 0) === 200 && ($i40H2[17]['headers']['x-order'] ?? '') === 'wild-head' && ($i40H2[17]['dataFrames'] ?? -1) === 0 && ($i40H2[17]['endStreamOnHeaders'] ?? false),
+               'h2_grp' => ($i40H2[18]['code'] ?? 0) === 200 && ($i40H2[19]['code'] ?? 0) === 200 && ($i40H2[19]['dataFrames'] ?? -1) === 0 && ($i40H2[20]['code'] ?? 0) === 404 && ($i40H2[20]['dataFrames'] ?? -1) === 0,
+            ])
+            ->to->be([
+               'h1_usuario' => true,
+               'h1_nada' => true,
+               'h1_a' => true,
+               'h1_root' => true,
+               'h1_served' => true,
+               'h1_before' => true,
+               'h1_head_after_any' => true,
+               'h1_cross' => true,
+               'h1_grp' => true,
+               'h2_usuario' => true,
+               'h2_nada' => true,
+               'h2_a' => true,
+               'h2_root' => true,
+               'h2_served' => true,
+               'h2_before' => true,
+               'h2_head_after_any' => true,
+               'h2_cross' => true,
+               'h2_grp' => true,
+            ])
+            ->assert();
+
+         // R1-01 (RFC 9110 §9.3.2): ['GET', 'HEAD'] routes follow GET scan order when an
+         // earlier GET or method-less route already matches (never stealing HEAD from a
+         // narrower fallback or guard), while dedicated HEAD-only routes still override.
+         HTTP_Server_CLI::$Router = new Router;
+         HTTP_Server_CLI::$Response = new Response;
+         SAPI::$Middlewares = new Middlewares;
+         SAPI::$Handler = static function (Request $Req, Response $Res, Router $Rt): Generator {
+            // Shape 1: Item 40 table + wide /:bucket/:key ['GET', 'HEAD']
+            yield $Rt->route('/api/usuario/:id', static fn (Request $R, Response $P): Response => $P->send("usuário\n"), 'GET');
+            yield $Rt->route('/api/:resto*', static fn (Request $R, Response $P): Response => $P(code: 404, body: "a API não tem essa rota\n"));
+            // Shape 2: Method-less guard /private/:key (403) ahead of wide /:bucket/:key ['GET', 'HEAD']
+            yield $Rt->route('/private/:key', static function (Request $R, Response $P): Response {
+               $P->Header->set('X-Guard', 'private-403');
+               return $P(code: 403, body: 'forbidden');
+            });
+            // Shape 3a: Exact method-less /files/:id ahead of /files/:path* ['GET', 'HEAD']
+            yield $Rt->route('/files/:id', static function (Request $R, Response $P): Response {
+               $P->Header->set('X-Guard', 'files-exact');
+               return $P(code: 403, body: 'file-guard');
+            });
+            yield $Rt->route('/files/:path*', static fn (Request $R, Response $P): Response => $P->send('file-wide'), ['GET', 'HEAD']);
+            // Shape 3b: Same-bucket method-less before ['GET', 'HEAD']
+            yield $Rt->route('/same-any/:id', static function (Request $R, Response $P): Response {
+               $P->Header->set('X-Same', 'any-first');
+               return $P(code: 403, body: 'same-any');
+            });
+            yield $Rt->route('/same-any/:id', static fn (Request $R, Response $P): Response => $P->send('same-gh'), ['GET', 'HEAD']);
+            // Shape 3c: Same-bucket GET before ['GET', 'HEAD']
+            yield $Rt->route('/same-get/:id', static function (Request $R, Response $P): Response {
+               $P->Header->set('X-Same', 'get-first');
+               return $P(code: 202, body: 'same-get');
+            }, 'GET');
+            yield $Rt->route('/same-get/:id', static fn (Request $R, Response $P): Response => $P->send('same-gh'), ['GET', 'HEAD']);
+            // Shape 3d: Method-less + ['GET', 'HEAD'] + dedicated ['HEAD'] (dedicated HEAD still wins!)
+            yield $Rt->route('/ded-head/:id', static fn (Request $R, Response $P): Response => $P(code: 403, body: 'ded-any'));
+            yield $Rt->route('/ded-head/:id', static fn (Request $R, Response $P): Response => $P->send('ded-gh'), ['GET', 'HEAD']);
+            yield $Rt->route('/ded-head/:id', static function (Request $R, Response $P): Response {
+               $P->Header->set('X-Same', 'dedicated-head');
+               return $P(code: 204, body: '');
+            }, 'HEAD');
+            // Wide param-first ['GET', 'HEAD'] (must answer /public/file on both GET and HEAD, never /api/nada or /private/7)
+            yield $Rt->route('/:bucket/:key', static fn (Request $R, Response $P): Response => $P->send('public-obj'), ['GET', 'HEAD']);
+         };
+
+         $r101H1 = [
+            'get_usuario' => $RunH1('GET', '/api/usuario/7'),
+            'head_usuario' => $RunH1('HEAD', '/api/usuario/7'),
+            'get_nada' => $RunH1('GET', '/api/nada'),
+            'head_nada' => $RunH1('HEAD', '/api/nada'),
+            'get_public' => $RunH1('GET', '/public/file'),
+            'head_public' => $RunH1('HEAD', '/public/file'),
+            'get_private' => $RunH1('GET', '/private/7'),
+            'head_private' => $RunH1('HEAD', '/private/7'),
+            'get_files' => $RunH1('GET', '/files/7'),
+            'head_files' => $RunH1('HEAD', '/files/7'),
+            'get_same_any' => $RunH1('GET', '/same-any/7'),
+            'head_same_any' => $RunH1('HEAD', '/same-any/7'),
+            'get_same_get' => $RunH1('GET', '/same-get/7'),
+            'head_same_get' => $RunH1('HEAD', '/same-get/7'),
+            'get_ded_head' => $RunH1('GET', '/ded-head/7'),
+            'head_ded_head' => $RunH1('HEAD', '/ded-head/7'),
+         ];
+
+         $r101H2 = $RunH2([
+            ['GET', '/api/usuario/7'],
+            ['HEAD', '/api/usuario/7'],
+            ['GET', '/api/nada'],
+            ['HEAD', '/api/nada'],
+            ['GET', '/public/file'],
+            ['HEAD', '/public/file'],
+            ['GET', '/private/7'],
+            ['HEAD', '/private/7'],
+            ['GET', '/files/7'],
+            ['HEAD', '/files/7'],
+            ['GET', '/same-any/7'],
+            ['HEAD', '/same-any/7'],
+            ['GET', '/same-get/7'],
+            ['HEAD', '/same-get/7'],
+            ['GET', '/ded-head/7'],
+            ['HEAD', '/ded-head/7'],
+         ]);
+
+         yield new Assertion(
+            description: 'R1-01: [GET, HEAD] follows GET scan order after earlier GET/method-less routes across wide param-first, wildcard, and same-bucket shapes over HTTP/1.1 & HTTP/2, while dedicated HEAD-without-GET still overrides',
+         )
+            ->expect([
+               'h1_usuario' => $r101H1['get_usuario']['code'] === 200 && $r101H1['head_usuario']['code'] === 200 && $r101H1['head_usuario']['body'] === '',
+               'h1_nada_404' => $r101H1['get_nada']['code'] === 404 && $r101H1['head_nada']['code'] === 404 && $r101H1['head_nada']['body'] === '',
+               'h1_public_200' => $r101H1['get_public']['code'] === 200 && $r101H1['head_public']['code'] === 200 && $r101H1['head_public']['cl'] === 10 && $r101H1['head_public']['body'] === '',
+               'h1_private_403' => $r101H1['get_private']['code'] === 403 && $r101H1['head_private']['code'] === 403 && str_contains($r101H1['head_private']['raw'], 'X-Guard: private-403') && $r101H1['head_private']['body'] === '',
+               'h1_files_403' => $r101H1['get_files']['code'] === 403 && $r101H1['head_files']['code'] === 403 && str_contains($r101H1['head_files']['raw'], 'X-Guard: files-exact') && $r101H1['head_files']['body'] === '',
+               'h1_same_any_403' => $r101H1['get_same_any']['code'] === 403 && $r101H1['head_same_any']['code'] === 403 && str_contains($r101H1['head_same_any']['raw'], 'X-Same: any-first') && $r101H1['head_same_any']['body'] === '',
+               'h1_same_get_202' => $r101H1['get_same_get']['code'] === 202 && $r101H1['head_same_get']['code'] === 202 && str_contains($r101H1['head_same_get']['raw'], 'X-Same: get-first') && $r101H1['head_same_get']['body'] === '',
+               'h1_ded_head_204' => $r101H1['get_ded_head']['code'] === 403 && $r101H1['head_ded_head']['code'] === 204 && str_contains($r101H1['head_ded_head']['raw'], 'X-Same: dedicated-head') && $r101H1['head_ded_head']['body'] === '',
+               'h2_usuario' => ($r101H2[0]['code'] ?? 0) === 200 && ($r101H2[1]['code'] ?? 0) === 200 && ($r101H2[1]['dataFrames'] ?? -1) === 0 && ($r101H2[1]['endStreamOnHeaders'] ?? false),
+               'h2_nada_404' => ($r101H2[2]['code'] ?? 0) === 404 && ($r101H2[3]['code'] ?? 0) === 404 && ($r101H2[3]['dataFrames'] ?? -1) === 0 && ($r101H2[3]['endStreamOnHeaders'] ?? false),
+               'h2_public_200' => ($r101H2[4]['code'] ?? 0) === 200 && ($r101H2[5]['code'] ?? 0) === 200 && ($r101H2[5]['headers']['content-length'] ?? '') === '10' && ($r101H2[5]['dataFrames'] ?? -1) === 0,
+               'h2_private_403' => ($r101H2[6]['code'] ?? 0) === 403 && ($r101H2[7]['code'] ?? 0) === 403 && ($r101H2[7]['headers']['x-guard'] ?? '') === 'private-403' && ($r101H2[7]['dataFrames'] ?? -1) === 0,
+               'h2_files_403' => ($r101H2[8]['code'] ?? 0) === 403 && ($r101H2[9]['code'] ?? 0) === 403 && ($r101H2[9]['headers']['x-guard'] ?? '') === 'files-exact' && ($r101H2[9]['dataFrames'] ?? -1) === 0,
+               'h2_same_any_403' => ($r101H2[10]['code'] ?? 0) === 403 && ($r101H2[11]['code'] ?? 0) === 403 && ($r101H2[11]['headers']['x-same'] ?? '') === 'any-first' && ($r101H2[11]['dataFrames'] ?? -1) === 0,
+               'h2_same_get_202' => ($r101H2[12]['code'] ?? 0) === 202 && ($r101H2[13]['code'] ?? 0) === 202 && ($r101H2[13]['headers']['x-same'] ?? '') === 'get-first' && ($r101H2[13]['dataFrames'] ?? -1) === 0,
+               'h2_ded_head_204' => ($r101H2[14]['code'] ?? 0) === 403 && ($r101H2[15]['code'] ?? 0) === 204 && ($r101H2[15]['headers']['x-same'] ?? '') === 'dedicated-head' && ($r101H2[15]['dataFrames'] ?? -1) === 0,
+            ])
+            ->to->be([
+               'h1_usuario' => true,
+               'h1_nada_404' => true,
+               'h1_public_200' => true,
+               'h1_private_403' => true,
+               'h1_files_403' => true,
+               'h1_same_any_403' => true,
+               'h1_same_get_202' => true,
+               'h1_ded_head_204' => true,
+               'h2_usuario' => true,
+               'h2_nada_404' => true,
+               'h2_public_200' => true,
+               'h2_private_403' => true,
+               'h2_files_403' => true,
+               'h2_same_any_403' => true,
+               'h2_same_get_202' => true,
+               'h2_ded_head_204' => true,
             ])
             ->assert();
 
@@ -560,11 +844,144 @@ return new Test(
          $CatchShadowRouter->route('/*', $Noop, stream: true);
          $CatchShadowRouter->warm();
 
-         // Static buffered ANY overriding streamed static GET (no dynamic/catch-all)
+         // Static buffered ANY alongside streamed static GET (no dynamic/catch-all):
+         // GET wins over method-less on HEAD (explicit HEAD > GET > method-less)
          $StaticAnyShadow = new Router;
          $StaticAnyShadow->route('/s-only', $Noop, methods: 'GET', stream: true);
          $StaticAnyShadow->route('/s-only', $Noop, stream: false);
          $StaticAnyShadow->warm();
+
+         // Item 40 Matcher + Router::compile() topologies:
+         // (a) GET /api/usuario/:id + method-less /api/:resto* (both stream polarities)
+         $Item40MatcherA = new Router;
+         $Item40MatcherA->route('/api/usuario/:id', $Noop, methods: 'GET', stream: true);
+         $Item40MatcherA->route('/api/:resto*', $Noop, stream: false);
+         $Item40MatcherA->warm();
+
+         $Item40MatcherB = new Router;
+         $Item40MatcherB->route('/api/usuario/:id', $Noop, methods: 'GET', stream: false);
+         $Item40MatcherB->route('/api/:resto*', $Noop, stream: true);
+         $Item40MatcherB->warm();
+
+         // (b) Streamed method-less dynamic overridden by later buffered explicit HEAD
+         //     across same bucket, wildcard bucket, and param-first bucket
+         $Item40AnyHeadOverride = new Router;
+         $Item40AnyHeadOverride->route('/ma/:id', $Noop, stream: true);
+         $Item40AnyHeadOverride->route('/ma/:id', $Noop, methods: 'HEAD', stream: false);
+         $Item40AnyHeadOverride->route('/maw/:id', $Noop, stream: true);
+         $Item40AnyHeadOverride->route('/maw/:path*', $Noop, methods: 'HEAD', stream: false);
+         $Item40AnyHeadOverride->route('/map/:id', $Noop, stream: true);
+         $Item40AnyHeadOverride->route('/:sec/:id', $Noop, methods: 'HEAD', stream: false);
+         $Item40AnyHeadOverride->warm();
+
+         // (c) Method-less dynamic registered BEFORE GET (both stream polarities)
+         $Item40AnyBeforeGet = new Router;
+         $Item40AnyBeforeGet->route('/abg/:id', $Noop, stream: true);
+         $Item40AnyBeforeGet->route('/abg/:id', $Noop, methods: 'GET', stream: false);
+         $Item40AnyBeforeGet->route('/abg2/:id', $Noop, stream: false);
+         $Item40AnyBeforeGet->route('/abg2/:id', $Noop, methods: 'GET', stream: true);
+         $Item40AnyBeforeGet->warm();
+
+         // (d) Root explicit HEAD > GET > method-less in Matcher
+         $Item40RootGet = new Router;
+         $Item40RootGet->route('/', $Noop, methods: 'GET', stream: true);
+         $Item40RootGet->route('/', $Noop, stream: false);
+         $Item40RootGet->warm();
+
+         $Item40RootAny = new Router;
+         $Item40RootAny->route('/', $Noop, stream: true);
+         $Item40RootAny->route('/', $Noop, methods: 'GET', stream: false);
+         $Item40RootAny->warm();
+
+         $Item40RootHead = new Router;
+         $Item40RootHead->route('/', $Noop, stream: true);
+         $Item40RootHead->route('/', $Noop, methods: 'GET', stream: true);
+         $Item40RootHead->route('/', $Noop, methods: 'HEAD', stream: false);
+         $Item40RootHead->warm();
+
+         // R1-03 isolated Router::compile() pruning mutant killers (one Router per topology):
+         // (1) Root streamed GET + buffered HEAD (no agnostic, no dynamic/catch-all)
+         $MutantRootHead = new Router;
+         $MutantRootHead->route('/', $Noop, methods: 'GET', stream: true);
+         $MutantRootHead->route('/', $Noop, methods: 'HEAD', stream: false);
+         $MutantRootHead->warm();
+
+         // (2) Static streamed GET + buffered HEAD (no agnostic, no dynamic/catch-all)
+         $MutantStaticHead = new Router;
+         $MutantStaticHead->route('/static-s', $Noop, methods: 'GET', stream: true);
+         $MutantStaticHead->route('/static-s', $Noop, methods: 'HEAD', stream: false);
+         $MutantStaticHead->warm();
+
+         // (3) Same bucket ('x', 2): streamed GET / method-less followed by buffered HEAD (no other stream)
+         $MutantSameBucketGet = new Router;
+         $MutantSameBucketGet->route('/x/:id', $Noop, methods: 'GET', stream: true);
+         $MutantSameBucketGet->route('/x/:id', $Noop, methods: 'HEAD', stream: false);
+         $MutantSameBucketGet->warm();
+
+         $MutantSameBucketAny = new Router;
+         $MutantSameBucketAny->route('/xm/:id', $Noop, stream: true);
+         $MutantSameBucketAny->route('/xm/:id', $Noop, methods: 'HEAD', stream: false);
+         $MutantSameBucketAny->warm();
+
+         // (4) Literal exact ('x', 2) streamed fallback + literal wildcard ('x', 0) buffered HEAD (no other stream)
+         $MutantLitWildHead = new Router;
+         $MutantLitWildHead->route('/x/:id', $Noop, methods: 'GET', stream: true);
+         $MutantLitWildHead->route('/x/:t*', $Noop, methods: 'HEAD', stream: false);
+         $MutantLitWildHead->warm();
+
+         // (5) Literal exact ('x', 2) streamed fallback + param-first wildcard ('', 0) buffered HEAD (no other stream)
+         $MutantParamWildHead = new Router;
+         $MutantParamWildHead->route('/x/:id', $Noop, methods: 'GET', stream: true);
+         $MutantParamWildHead->route('/:p*', $Noop, methods: 'HEAD', stream: false);
+         $MutantParamWildHead->warm();
+
+         // (6) Literal wildcard ('x', 0) streamed fallback + param-first exact ('', 2) buffered HEAD (no other stream)
+         $MutantParamExactHead = new Router;
+         $MutantParamExactHead->route('/x/:t*', $Noop, methods: 'GET', stream: true);
+         $MutantParamExactHead->route('/:a/:b', $Noop, methods: 'HEAD', stream: false);
+         $MutantParamExactHead->warm();
+
+         // (7) R1-01 compile() keep-loop & narrowing:
+         //     (7a) buffered GET -> buffered [GET, HEAD] -> streamed HEAD (buffered GET disables [GET, HEAD] so streamed HEAD wins!)
+         $MutantR101Chain = new Router;
+         $MutantR101Chain->route('/r1/:id', $Noop, methods: 'GET', stream: false);
+         $MutantR101Chain->route('/r1/:id', $Noop, methods: ['GET', 'HEAD'], stream: false);
+         $MutantR101Chain->route('/r1/:id', $Noop, methods: 'HEAD', stream: true);
+         $MutantR101Chain->warm();
+
+         //     (7b) method-less / GET ahead of [GET, HEAD] (both polarities — [GET, HEAD] never overrides fallback)
+         $MutantR101NoOverrideA = new Router;
+         $MutantR101NoOverrideA->route('/r2/:id', $Noop, stream: false);
+         $MutantR101NoOverrideA->route('/r2/:id', $Noop, methods: ['GET', 'HEAD'], stream: true);
+         $MutantR101NoOverrideA->warm();
+
+         $MutantR101NoOverrideB = new Router;
+         $MutantR101NoOverrideB->route('/r3/:id', $Noop, stream: true);
+         $MutantR101NoOverrideB->route('/r3/:id', $Noop, methods: ['GET', 'HEAD'], stream: false);
+         $MutantR101NoOverrideB->warm();
+
+         // Slot-count invariance check (Router: 31 backed / 1 virtual, Matcher: 5 backed / 0 virtual)
+         /** @var Closure(class-string): array{0: int, 1: int} $CountSlots */
+         $CountSlots = static function (string $class): array {
+            $Class = new ReflectionClass($class);
+            $backed = 0;
+            $virtual = 0;
+            foreach ($Class->getProperties() as $Prop) {
+               if ($Prop->isStatic()) {
+                  continue;
+               }
+               if ($Prop->isVirtual()) {
+                  $virtual++;
+               }
+               else {
+                  $backed++;
+               }
+            }
+
+            return [$backed, $virtual];
+         };
+         $routerSlots = $CountSlots(Router::class);
+         $matcherSlots = $CountSlots(Matcher::class);
 
          // M11: Dynamic explicit HEAD / method-less AFTER streamed GET (same bucket, wildcard bucket, param-first bucket)
          $DynHeadOverride = new Router;
@@ -689,9 +1106,71 @@ return new Test(
                'matcher_root' => $StreamGetRouter->Streamed !== null && $StreamGetRouter->Streamed->match('HEAD', '/') === true,
                'matcher_static' => $StreamGetRouter->Streamed !== null && $StreamGetRouter->Streamed->match('HEAD', '/s-get') === true && $StreamGetRouter->Streamed->match('POST', '/s-get') === false,
                'matcher_dyn' => $StreamGetRouter->Streamed !== null && $StreamGetRouter->Streamed->match('HEAD', '/s-dyn/7') === true && $StreamGetRouter->Streamed->match('POST', '/s-dyn/7') === false,
-               'matcher_any_wins' => $StreamGetRouter->Streamed !== null && $StreamGetRouter->Streamed->match('HEAD', '/s-any') === true && $StreamGetRouter->Streamed->match('GET', '/s-any') === false,
+               'matcher_get_beats_any' => $StreamGetRouter->Streamed !== null && $StreamGetRouter->Streamed->match('HEAD', '/s-any') === false && $StreamGetRouter->Streamed->match('GET', '/s-any') === false && $StreamGetRouter->Streamed->match('POST', '/s-any') === true,
                'matcher_exp_wins' => $StreamGetRouter->Streamed !== null && $StreamGetRouter->Streamed->match('HEAD', '/s-exp') === false && $StreamGetRouter->Streamed->match('GET', '/s-exp') === true,
-               'matcher_static_any_shadows_get' => $StaticAnyShadow->Streamed !== null && $StaticAnyShadow->Streamed->match('HEAD', '/s-only') === false && $StaticAnyShadow->Streamed->match('GET', '/s-only') === true,
+               'matcher_static_get_beats_any' => $StaticAnyShadow->Streamed !== null && $StaticAnyShadow->Streamed->match('HEAD', '/s-only') === true && $StaticAnyShadow->Streamed->match('GET', '/s-only') === true && $StaticAnyShadow->Streamed->match('POST', '/s-only') === false,
+               'matcher_item40_a' => $Item40MatcherA->Streamed !== null
+                  && $Item40MatcherA->Streamed->match('HEAD', '/api/usuario/7') === true
+                  && $Item40MatcherA->Streamed->match('HEAD', '/api/nada') === false
+                  && $Item40MatcherA->Streamed->match('POST', '/api/usuario/7') === false,
+               'matcher_item40_b' => $Item40MatcherB->Streamed !== null
+                  && $Item40MatcherB->Streamed->match('HEAD', '/api/usuario/7') === false
+                  && $Item40MatcherB->Streamed->match('HEAD', '/api/nada') === true
+                  && $Item40MatcherB->Streamed->match('POST', '/api/usuario/7') === true,
+               'matcher_item40_any_head_override' => $Item40AnyHeadOverride->Streamed !== null
+                  && $Item40AnyHeadOverride->Streamed->match('GET', '/ma/1') === true
+                  && $Item40AnyHeadOverride->Streamed->match('HEAD', '/ma/1') === false
+                  && $Item40AnyHeadOverride->Streamed->match('GET', '/maw/1') === true
+                  && $Item40AnyHeadOverride->Streamed->match('HEAD', '/maw/1') === false
+                  && $Item40AnyHeadOverride->Streamed->match('GET', '/map/1') === true
+                  && $Item40AnyHeadOverride->Streamed->match('HEAD', '/map/1') === false,
+               'matcher_item40_any_before_get' => $Item40AnyBeforeGet->Streamed !== null
+                  && $Item40AnyBeforeGet->Streamed->match('GET', '/abg/7') === true
+                  && $Item40AnyBeforeGet->Streamed->match('HEAD', '/abg/7') === true
+                  && $Item40AnyBeforeGet->Streamed->match('GET', '/abg2/7') === false
+                  && $Item40AnyBeforeGet->Streamed->match('HEAD', '/abg2/7') === false,
+               'matcher_item40_root' => $Item40RootGet->Streamed !== null
+                  && $Item40RootGet->Streamed->match('HEAD', '/') === true
+                  && $Item40RootGet->Streamed->match('POST', '/') === false
+                  && $Item40RootAny->Streamed !== null
+                  && $Item40RootAny->Streamed->match('HEAD', '/') === false
+                  && $Item40RootAny->Streamed->match('GET', '/') === false
+                  && $Item40RootAny->Streamed->match('POST', '/') === true
+                  && $Item40RootHead->Streamed !== null
+                  && $Item40RootHead->Streamed->match('HEAD', '/') === false
+                  && $Item40RootHead->Streamed->match('GET', '/') === true,
+               'mutant_r103_root_head' => $MutantRootHead->Streamed !== null
+                  && $MutantRootHead->Streamed->match('HEAD', '/') === false
+                  && $MutantRootHead->Streamed->match('GET', '/') === true,
+               'mutant_r103_static_head' => $MutantStaticHead->Streamed !== null
+                  && $MutantStaticHead->Streamed->match('HEAD', '/static-s') === false
+                  && $MutantStaticHead->Streamed->match('GET', '/static-s') === true,
+               'mutant_r103_same_bucket' => $MutantSameBucketGet->Streamed !== null
+                  && $MutantSameBucketGet->Streamed->match('HEAD', '/x/1') === false
+                  && $MutantSameBucketGet->Streamed->match('GET', '/x/1') === true
+                  && $MutantSameBucketAny->Streamed !== null
+                  && $MutantSameBucketAny->Streamed->match('HEAD', '/xm/1') === false
+                  && $MutantSameBucketAny->Streamed->match('GET', '/xm/1') === true,
+               'mutant_r103_lit_wild_head' => $MutantLitWildHead->Streamed !== null
+                  && $MutantLitWildHead->Streamed->match('HEAD', '/x/1') === false
+                  && $MutantLitWildHead->Streamed->match('GET', '/x/1') === true,
+               'mutant_r103_param_wild_head' => $MutantParamWildHead->Streamed !== null
+                  && $MutantParamWildHead->Streamed->match('HEAD', '/x/1') === false
+                  && $MutantParamWildHead->Streamed->match('GET', '/x/1') === true,
+               'mutant_r103_param_exact_head' => $MutantParamExactHead->Streamed !== null
+                  && $MutantParamExactHead->Streamed->match('HEAD', '/x/1') === false
+                  && $MutantParamExactHead->Streamed->match('GET', '/x/1') === true
+                  && $MutantParamExactHead->Streamed->match('HEAD', '/x/1/2') === true,
+               'mutant_r101_compile_chain' => $MutantR101Chain->Streamed !== null
+                  && $MutantR101Chain->Streamed->match('HEAD', '/r1/1') === true
+                  && $MutantR101Chain->Streamed->match('GET', '/r1/1') === false
+                  && $MutantR101NoOverrideA->Streamed !== null
+                  && $MutantR101NoOverrideA->Streamed->match('HEAD', '/r2/1') === false
+                  && $MutantR101NoOverrideA->Streamed->match('GET', '/r2/1') === false
+                  && $MutantR101NoOverrideB->Streamed !== null
+                  && $MutantR101NoOverrideB->Streamed->match('HEAD', '/r3/1') === true
+                  && $MutantR101NoOverrideB->Streamed->match('GET', '/r3/1') === true,
+               'slot_invariance' => $routerSlots === [31, 1] && $matcherSlots === [5, 0],
                'matcher_shadow_static' => $CatchShadowRouter->Streamed !== null && $CatchShadowRouter->Streamed->match('HEAD', '/buf-static') === false && $CatchShadowRouter->Streamed->match('POST', '/buf-static') === true,
                'matcher_shadow_dyn' => $CatchShadowRouter->Streamed !== null && $CatchShadowRouter->Streamed->match('HEAD', '/buf-dyn/7') === false && $CatchShadowRouter->Streamed->match('HEAD', '/other') === true,
                'm11_dyn_head_overrides_get' => $DynHeadOverride->Streamed !== null
@@ -724,9 +1203,22 @@ return new Test(
                'matcher_root' => true,
                'matcher_static' => true,
                'matcher_dyn' => true,
-               'matcher_any_wins' => true,
+               'matcher_get_beats_any' => true,
                'matcher_exp_wins' => true,
-               'matcher_static_any_shadows_get' => true,
+               'matcher_static_get_beats_any' => true,
+               'matcher_item40_a' => true,
+               'matcher_item40_b' => true,
+               'matcher_item40_any_head_override' => true,
+               'matcher_item40_any_before_get' => true,
+               'matcher_item40_root' => true,
+               'mutant_r103_root_head' => true,
+               'mutant_r103_static_head' => true,
+               'mutant_r103_same_bucket' => true,
+               'mutant_r103_lit_wild_head' => true,
+               'mutant_r103_param_wild_head' => true,
+               'mutant_r103_param_exact_head' => true,
+               'mutant_r101_compile_chain' => true,
+               'slot_invariance' => true,
                'matcher_shadow_static' => true,
                'matcher_shadow_dyn' => true,
                'm11_dyn_head_overrides_get' => true,

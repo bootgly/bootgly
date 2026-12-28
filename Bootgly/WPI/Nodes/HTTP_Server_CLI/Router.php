@@ -549,12 +549,16 @@ class Router
       $Route->path = $URL === '' ? '/' : $URL;
 
       // 1. Static route lookup — O(1)
+      //    RFC 9110 §9.3.2: on HEAD, match explicit HEAD first; otherwise
+      //    resolve identically to GET (explicit GET before method-less).
       if ($URL === '') {
          $Dispatcher = $this->RootCache[$method] ?? null;
          if ($Dispatcher === null) {
-            $Dispatcher = $this->RootCache[''] ?? null;
-            if ($Dispatcher === null && $method === 'HEAD') {
-               $Dispatcher = $this->RootCache['GET'] ?? null;
+            if ($method === 'HEAD') {
+               $Dispatcher = $this->RootCache['GET'] ?? $this->RootCache[''] ?? null;
+            }
+            else {
+               $Dispatcher = $this->RootCache[''] ?? null;
             }
          }
          if ($Dispatcher !== null) {
@@ -584,9 +588,11 @@ class Router
       else {
          $Dispatcher = $this->staticCache[$method][$URL] ?? null;
          if ($Dispatcher === null) {
-            $Dispatcher = $this->staticCache[''][$URL] ?? null;
-            if ($Dispatcher === null && $method === 'HEAD') {
-               $Dispatcher = $this->staticCache['GET'][$URL] ?? null;
+            if ($method === 'HEAD') {
+               $Dispatcher = $this->staticCache['GET'][$URL] ?? $this->staticCache[''][$URL] ?? null;
+            }
+            else {
+               $Dispatcher = $this->staticCache[''][$URL] ?? null;
             }
          }
 
@@ -649,15 +655,30 @@ class Router
                }
 
                foreach ($bucket as $entry) {
-                  // @ Method check (RFC 9110 §9.3.2: HEAD falls back to GET when no explicit HEAD or method-less dynamic route matches)
+                  // @ Method check (RFC 9110 §9.3.2: on HEAD, dedicated HEAD routes
+                  //   without GET override any pending GET/method-less fallback; routes
+                  //   declaring both GET and HEAD follow GET scan order when a prior
+                  //   fallback already matched)
                   $fallback = false;
-                  if ($entry['methods'] !== [] && !in_array($method, $entry['methods'], strict: true)) {
-                     if ($isHead && $headFallback === null && in_array('GET', $entry['methods'], strict: true)) {
-                        $fallback = true;
+                  $methods = $entry['methods'];
+                  if ($isHead) {
+                     if ($methods === [] || in_array('HEAD', $methods, true) === false) {
+                        if (
+                           $headFallback === null
+                           && ($methods === [] || in_array('GET', $methods, true))
+                        ) {
+                           $fallback = true;
+                        }
+                        else {
+                           continue;
+                        }
                      }
-                     else {
+                     else if ($headFallback !== null && in_array('GET', $methods, true)) {
                         continue;
                      }
+                  }
+                  else if ($methods !== [] && in_array($method, $methods, true) === false) {
+                     continue;
                   }
 
                   /** @var array<string,string|array<int,string>> $pv */
@@ -1469,8 +1490,8 @@ class Router
 
       // @ Static map: preserve buffered shadows whenever a dynamic or catch-all
       //   route streams, when a method-specific buffered route overrides an
-      //   agnostic streamed static path, or when a buffered explicit HEAD /
-      //   method-less static route overrides a streamed static GET fallback.
+      //   agnostic streamed static path, or when a buffered explicit HEAD
+      //   static route overrides a streamed static GET fallback.
       /** @var array<string,array<string,bool>> $static */
       $static = [];
       $keepShadows = $anyDynamic || $anyCatchAll;
@@ -1481,7 +1502,7 @@ class Router
             $keepShadows
             || $flag
             || ($method !== '' && $agnosticRoot)
-            || (($method === 'HEAD' || $method === '') && $getRoot)
+            || ($method === 'HEAD' && $getRoot)
          ) {
             $static[$method]['/'] = $flag;
          }
@@ -1494,7 +1515,7 @@ class Router
                $keepShadows
                || $flag
                || ($method !== '' && ($agnosticPaths[$path] ?? false))
-               || (($method === 'HEAD' || $method === '') && ($getPaths[$path] ?? false))
+               || ($method === 'HEAD' && ($getPaths[$path] ?? false))
             ) {
                $static[$method][$path] = $flag;
             }
@@ -1502,36 +1523,41 @@ class Router
       }
 
       // @ Dynamic buckets: prune unrelated buffered buckets and non-shadowing
-      //   buffered entries while keeping exact two-pass HEAD->GET parity with
-      //   `Matcher::match()` and `Router::resolve()`.
+      //   buffered entries while keeping exact explicit-HEAD > GET-parity
+      //   precedence with `Matcher::match()` and `Router::resolve()`.
       /** @var array<string,array<int,array<int,array{methods:array<int,string>,prefix:null|string,prefixLength:int,regex:null|string,stream:bool}>>> $dynamic */
       $dynamic = [];
       if ($anyDynamic || $anyCatchAll) {
-         // ! Index buckets holding a streamed GET-only (no explicit HEAD)
-         //   dynamic route: any overlapping buffered explicit HEAD or
-         //   method-less route — even later in the same or a sibling bucket —
-         //   must be retained so two-pass HEAD matching overrides the fallback.
-         /** @var array<string,array<int,true>> $streamedGetByFirst */
-         $streamedGetByFirst = [];
-         /** @var array<int,true> $streamedGetAnySeg */
-         $streamedGetAnySeg = [];
+         // ! Index buckets holding a streamed HEAD-fallback dynamic route
+         //   (method-less or GET without explicit HEAD): any overlapping
+         //   buffered explicit HEAD route — even later in the same or a
+         //   sibling bucket — must be retained so explicit HEAD overrides
+         //   the fallback in `Matcher::match()`.
+         /** @var array<string,array<int,true>> $streamedFallbackByFirst */
+         $streamedFallbackByFirst = [];
+         /** @var array<int,true> $streamedFallbackAnySeg */
+         $streamedFallbackAnySeg = [];
          foreach ($this->streamedDynamic as $first => $segBuckets) {
             foreach ($segBuckets as $segKey => $bucket) {
                foreach ($bucket as $entry) {
                   if (
                      $entry['stream']
-                     && $entry['methods'] !== []
-                     && in_array('GET', $entry['methods'], true)
-                     && in_array('HEAD', $entry['methods'], true) === false
+                     && (
+                        $entry['methods'] === []
+                        || (
+                           in_array('GET', $entry['methods'], true)
+                           && in_array('HEAD', $entry['methods'], true) === false
+                        )
+                     )
                   ) {
-                     $streamedGetByFirst[$first][$segKey] = true;
-                     $streamedGetAnySeg[$segKey] = true;
+                     $streamedFallbackByFirst[$first][$segKey] = true;
+                     $streamedFallbackAnySeg[$segKey] = true;
                      break;
                   }
                }
             }
          }
-         $anyStreamedGet = $streamedGetAnySeg !== [];
+         $anyStreamedFallback = $streamedFallbackAnySeg !== [];
 
          $paramFirstBuckets = $this->streamedDynamic[''] ?? [];
          $anyParamFirstStream = false;
@@ -1596,7 +1622,7 @@ class Router
                $anyCatchAll === false
                && $anyParamFirstStream === false
                && $firstHasStream === false
-               && ($first !== '' || $anyStreamedGet === false)
+               && ($first !== '' || $anyStreamedFallback === false)
             ) {
                continue;
             }
@@ -1639,32 +1665,32 @@ class Router
                   }
                }
 
-               // ! Whether any overlapping bucket holds a streamed GET-only
-               //   dynamic route that a buffered explicit HEAD / method-less
-               //   entry here can override in pass 1 of `Matcher::match()`.
-               $canOverrideStreamedGet = false;
-               if ($anyStreamedGet) {
+               // ! Whether any overlapping bucket holds a streamed HEAD-fallback
+               //   dynamic route (method-less or GET without explicit HEAD) that
+               //   a buffered explicit HEAD entry here can override in `Matcher::match()`.
+               $canOverrideStreamedFallback = false;
+               if ($anyStreamedFallback) {
                   if ($first === '') {
-                     $canOverrideStreamedGet = $segCount === 0
-                        || isSet($streamedGetAnySeg[$segCount])
-                        || isSet($streamedGetAnySeg[0]);
+                     $canOverrideStreamedFallback = $segCount === 0
+                        || isSet($streamedFallbackAnySeg[$segCount])
+                        || isSet($streamedFallbackAnySeg[0]);
                   }
                   else if ($segCount === 0) {
-                     $canOverrideStreamedGet = isSet($streamedGetByFirst[$first])
-                        || isSet($streamedGetByFirst['']);
+                     $canOverrideStreamedFallback = isSet($streamedFallbackByFirst[$first])
+                        || isSet($streamedFallbackByFirst['']);
                   }
                   else {
-                     $canOverrideStreamedGet = isSet($streamedGetByFirst[$first][$segCount])
-                        || isSet($streamedGetByFirst[$first][0])
-                        || isSet($streamedGetByFirst[''][$segCount])
-                        || isSet($streamedGetByFirst[''][0]);
+                     $canOverrideStreamedFallback = isSet($streamedFallbackByFirst[$first][$segCount])
+                        || isSet($streamedFallbackByFirst[$first][0])
+                        || isSet($streamedFallbackByFirst[''][$segCount])
+                        || isSet($streamedFallbackByFirst[''][0]);
                   }
                }
 
                // @ Walk backwards: keep streamed entries, buffered explicit
-               //   HEAD / method-less overrides of overlapping streamed GET
-               //   routes, and buffered entries whose method set overlaps a
-               //   later/downstream streamed entry.
+               //   HEAD overrides of overlapping streamed HEAD-fallback routes,
+               //   and buffered entries whose method set overlaps a later or
+               //   downstream streamed entry.
                $kept = [];
                for ($i = count($bucket) - 1; $i >= 0; $i--) {
                   $entry = $bucket[$i];
@@ -1686,8 +1712,10 @@ class Router
                   }
 
                   if (
-                     $canOverrideStreamedGet
-                     && ($entry['methods'] === [] || in_array('HEAD', $entry['methods'], true))
+                     $canOverrideStreamedFallback
+                     && $entry['methods'] !== []
+                     && in_array('HEAD', $entry['methods'], true)
+                     && in_array('GET', $entry['methods'], true) === false
                   ) {
                      $kept[] = $entry;
                      continue;
@@ -1703,7 +1731,7 @@ class Router
                   }
 
                   foreach ($entry['methods'] as $m) {
-                     if (isSet($laterMethods[$m])) {
+                     if (isSet($laterMethods[$m]) || ($m === 'GET' && isSet($laterMethods['HEAD']))) {
                         $kept[] = $entry;
                         break;
                      }

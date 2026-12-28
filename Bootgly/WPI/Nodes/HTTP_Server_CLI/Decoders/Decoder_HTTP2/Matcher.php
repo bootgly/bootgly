@@ -440,17 +440,11 @@ final class Matcher
       }
 
       // 1. O(1) static path lookup (method-specific shadows agnostic;
-      //    RFC 9110 §9.3.2: HEAD falls back to GET when neither explicit HEAD
-      //    nor method-less static route matches)
+      //    RFC 9110 §9.3.2: on HEAD, match explicit HEAD first; otherwise
+      //    resolve identically to GET — explicit GET before method-less)
       $hit = $this->static[$method][$path] ?? null;
       if ($hit !== null) {
          return $hit;
-      }
-      if ($this->agnostic) {
-         $hit = $this->static[''][$path] ?? null;
-         if ($hit !== null) {
-            return $hit;
-         }
       }
       if ($method === 'HEAD') {
          $hit = $this->static['GET'][$path] ?? null;
@@ -458,9 +452,15 @@ final class Matcher
             return $hit;
          }
       }
+      if ($this->agnostic) {
+         $hit = $this->static[''][$path] ?? null;
+         if ($hit !== null) {
+            return $hit;
+         }
+      }
 
-      // 2. Dynamic / wildcard lookup (same bucket precedence and two-pass
-      //    HEAD->GET deferral as Router::resolve())
+      // 2. Dynamic / wildcard lookup (same bucket precedence and explicit-HEAD
+      //    before GET-parity resolution as Router::resolve())
       if ($this->hasDynamic && $path !== '' && $path !== '/') {
          $slash = strpos($path, '/', 1);
          $first = $slash !== false ? substr($path, 1, $slash - 1) : substr($path, 1);
@@ -487,13 +487,25 @@ final class Matcher
 
                foreach ($bucket as $entry) {
                   $fallback = false;
-                  if ($entry['methods'] !== [] && in_array($method, $entry['methods'], true) === false) {
-                     if ($isHead && $headFallback === null && in_array('GET', $entry['methods'], true)) {
-                        $fallback = true;
+                  $methods = $entry['methods'];
+                  if ($isHead) {
+                     if ($methods === [] || in_array('HEAD', $methods, true) === false) {
+                        if (
+                           $headFallback === null
+                           && ($methods === [] || in_array('GET', $methods, true))
+                        ) {
+                           $fallback = true;
+                        }
+                        else {
+                           continue;
+                        }
                      }
-                     else {
+                     else if ($headFallback !== null && in_array('GET', $methods, true)) {
                         continue;
                      }
+                  }
+                  else if ($methods !== [] && in_array($method, $methods, true) === false) {
+                     continue;
                   }
 
                   if ($entry['prefix'] !== null) {
