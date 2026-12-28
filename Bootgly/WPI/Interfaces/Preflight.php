@@ -32,6 +32,8 @@ use const SIGUSR1;
 use const SIGUSR2;
 use const SOCK_STREAM;
 use const STDERR;
+use const STDIN;
+use const STDOUT;
 use const STREAM_IPPROTO_IP;
 use const STREAM_PF_UNIX;
 use const STREAM_SOCK_STREAM;
@@ -61,6 +63,7 @@ use function fread;
 use function function_exists;
 use function fwrite;
 use function get_included_files;
+use function get_resources;
 use function getenv;
 use function glob;
 use function hash_algos;
@@ -118,12 +121,14 @@ use function stat;
 use function str_contains;
 use function str_replace;
 use function str_starts_with;
+use function stream_get_meta_data;
 use function stream_set_blocking;
 use function stream_socket_pair;
 use function strlen;
 use function strpos;
 use function strrpos;
 use function substr;
+use function time;
 use function trim;
 use function umask;
 use function unlink;
@@ -146,6 +151,7 @@ final class Preflight
 {
    // * Config
    public const string TOKEN = 'BOOTGLY_RELOAD_PREFLIGHT';
+   public const string START = 'BOOTGLY_RELOAD_PREFLIGHT_START';
    public const int DEFAULT_TIMEOUT = 10;
 
    // * Metadata
@@ -202,6 +208,9 @@ final class Preflight
       }
 
       putenv(self::TOKEN);
+      $startRaw = getenv(self::START);
+      putenv(self::START);
+      $proveStart = is_string($startRaw) && ctype_digit($startRaw) ? (int) $startRaw : null;
       if (defined('BOOTGLY_PROJECT')) {
          $Project = BOOTGLY_PROJECT;
          $Project->detached = true;
@@ -231,15 +240,21 @@ final class Preflight
             @fflush(STDERR);
          }
 
+         self::close();
          if (function_exists('posix_kill') && function_exists('posix_getpid')) {
             posix_kill(posix_getpid(), SIGKILL);
          }
          exit($exitCode);
       }
 
-      // @ Capture loaded files for post-drain drift detection before terminating
-      $captured = self::capture(get_included_files());
+      // @ Capture loaded files for post-drain drift detection and flag any file
+      //   modified during the preflight window before terminating
+      $changed = false;
+      $captured = self::capture(get_included_files(), $proveStart, $changed);
       $payload = "OK:{$token}\n";
+      if ($changed) {
+         $payload .= "CHANGED:1\n";
+      }
       $encoded = json_encode($captured);
       if (is_string($encoded) && strlen($encoded) <= 524288) {
          $payload .= "FILES:{$encoded}\n";
@@ -252,8 +267,10 @@ final class Preflight
          fclose($Channel);
       }
 
-      // ! Terminate with SIGKILL so application shutdown callbacks registered
-      //   during boot never run against the live serving server.
+      // ! Close open plainfile streams (so tmpfile() artifacts unlink cleanly)
+      //   then terminate with SIGKILL so application shutdown callbacks
+      //   registered during boot never run against the live serving server.
+      self::close();
       if (function_exists('posix_kill') && function_exists('posix_getpid')) {
          posix_kill(posix_getpid(), SIGKILL);
       }
@@ -323,13 +340,15 @@ final class Preflight
 
    /**
     * Capture stat + content-hash fingerprints for a list of loaded PHP files
-    * (excluding temporary preflight prepend files).
+    * (excluding temporary preflight prepend files). When `$since` is provided,
+    * sets `$modified` to `true` if any loaded file has `mtime` or `ctime` at
+    * or after `$since` (or vanished on disk during the preflight window).
     *
     * @param array<int,string> $files
     *
     * @return array<string,array{mtime:int,size:int,ino:int,dev:int,hash:string}>
     */
-   public static function capture (array $files): array
+   public static function capture (array $files, null|int $since = null, bool &$modified = false): array
    {
       $algo = in_array('xxh3', hash_algos(), true) ? 'xxh3' : 'sha256';
       /** @var array<string,array{mtime:int,size:int,ino:int,dev:int,hash:string}> $captured */
@@ -349,11 +368,19 @@ final class Preflight
          clearstatcache(true, $file);
          $st = @stat($file);
          if (is_array($st) === false) {
+            if ($since !== null && str_contains($file, '://') === false) {
+               $modified = true;
+            }
             continue;
+         }
+         $mtime = (int) $st['mtime'];
+         $ctime = (int) $st['ctime'];
+         if ($since !== null && ($mtime >= $since || $ctime >= $since)) {
+            $modified = true;
          }
          $hash = @hash_file($algo, $file);
          $captured[$file] = [
-            'mtime' => (int) $st['mtime'],
+            'mtime' => $mtime,
             'size' => (int) $st['size'],
             'ino' => (int) $st['ino'],
             'dev' => (int) $st['dev'],
@@ -405,11 +432,12 @@ final class Preflight
    }
 
    /**
-    * Read the Unix start time (seconds since epoch) of a live non-zombie local
-    * process from Linux `/proc/<pid>/stat` and `/proc/stat`, or `null` when
+    * Read the monotonic process start time (field 22 `starttime` in clock
+    * ticks, immune to wall-clock / `/proc/stat` `btime` jumps) of a live
+    * non-zombie local process from Linux `/proc/<pid>/stat`, or `null` when
     * unavailable or dead/zombie.
     */
-   public static function inspect (int $PID): null|float
+   public static function tick (int $PID): null|int
    {
       if ($PID < 1) {
          return null;
@@ -429,10 +457,26 @@ final class Preflight
       $after = ltrim(substr($stat, $close + 1));
       $fields = explode(' ', $after);
       // ! Field 3 = state ($fields[0]); Field 22 = starttime in clock ticks ($fields[19])
-      if (isSet($fields[19]) === false || $fields[0] === 'Z') {
+      if (isSet($fields[19]) === false || $fields[0] === 'Z' || $fields[0] === 'X') {
          return null;
       }
       if (ctype_digit($fields[19]) === false) {
+         return null;
+      }
+
+      // :
+      return (int) $fields[19];
+   }
+
+   /**
+    * Read the Unix start time (seconds since epoch) of a live non-zombie local
+    * process from Linux `/proc/<pid>/stat` and `/proc/stat`, or `null` when
+    * unavailable or dead/zombie.
+    */
+   public static function inspect (int $PID): null|float
+   {
+      $ticks = self::tick($PID);
+      if ($ticks === null) {
          return null;
       }
 
@@ -446,7 +490,7 @@ final class Preflight
       }
 
       // : Linux /proc/<pid>/stat starttime is always in USER_HZ (100 Hz) ticks
-      return (float) $bootTime + ((int) $fields[19] / 100.0);
+      return (float) $bootTime + ($ticks / 100.0);
    }
 
    /**
@@ -480,56 +524,98 @@ final class Preflight
    }
 
    /**
-    * Sweep abandoned `bootgly-preflight-*` temporary directories left behind
-    * by dead or PID-reused masters.
+    * Sweep abandoned `bootgly-preflight-*` and `bootgly-vet-*` temporary
+    * directories left behind by dead or PID-reused processes.
     *
     * @param array<int,string> $shelves
     */
    public static function sweep (array $shelves): void
    {
       $uid = posix_getuid();
+      $specs = [
+         [
+            'glob' => 'bootgly-preflight-*',
+            'pattern' => '/^bootgly-preflight-(\d+)(?:-(\d+))?-[a-f0-9]{16}$/D',
+            'files' => ['prepend.php' => true, 'mark' => true]
+         ],
+         [
+            'glob' => 'bootgly-vet-*',
+            'pattern' => '/^bootgly-vet-(\d+)(?:-(\d+))?-[a-f0-9]{16}$/D',
+            'files' => ['openssl.cnf' => true, 'probe.pem' => true]
+         ]
+      ];
       foreach ($shelves as $base) {
-         foreach (glob("{$base}/bootgly-preflight-*") ?: [] as $entryPath) {
-            $name = basename($entryPath);
-            if (
-               preg_match('/^bootgly-preflight-(\d+)-[a-f0-9]{16}$/', $name, $matches) !== 1
-               || is_link($entryPath)
-               || is_dir($entryPath) === false
-            ) {
-               continue;
-            }
-            $metadata = @lstat($entryPath);
-            if (is_array($metadata) === false || $metadata['uid'] !== $uid) {
-               continue;
-            }
-            $PID = (int) $matches[1];
-            $artifactTime = max((int) $metadata['mtime'], (int) $metadata['ctime']);
-            if (self::check($PID, $artifactTime)) {
-               continue;
-            }
-            $entries = @scandir($entryPath);
-            if ($entries === false) {
-               continue;
-            }
-            $files = [];
-            $safe = true;
-            foreach ($entries as $entry) {
-               if ($entry === '.' || $entry === '..') {
+         foreach ($specs as $spec) {
+            foreach (glob("{$base}/{$spec['glob']}") ?: [] as $entryPath) {
+               $name = basename($entryPath);
+               if (
+                  preg_match($spec['pattern'], $name, $matches) !== 1
+                  || is_link($entryPath)
+                  || is_dir($entryPath) === false
+               ) {
                   continue;
                }
-               if ($entry !== 'prepend.php' && $entry !== 'mark') {
-                  $safe = false;
-                  break;
+               $metadata = @lstat($entryPath);
+               if (
+                  is_array($metadata) === false
+                  || ((int) $metadata['mode'] & 0170000) !== 0040000
+                  || (int) $metadata['uid'] !== $uid
+                  || ((int) $metadata['mode'] & 0077) !== 0
+               ) {
+                  continue;
                }
-               $files[] = "{$entryPath}/{$entry}";
+               $PID = (int) $matches[1];
+               if (isSet($matches[2])) {
+                  $liveTicks = self::tick($PID);
+                  if ($liveTicks !== null) {
+                     if ($liveTicks === (int) $matches[2]) {
+                        continue;
+                     }
+                  }
+                  else if (is_dir('/proc/self') === false) {
+                     $artifactTime = max((int) $metadata['mtime'], (int) $metadata['ctime']);
+                     if (self::check($PID, $artifactTime)) {
+                        continue;
+                     }
+                  }
+               }
+               else {
+                  $artifactTime = max((int) $metadata['mtime'], (int) $metadata['ctime']);
+                  if (self::check($PID, $artifactTime)) {
+                     continue;
+                  }
+               }
+               $entries = @scandir($entryPath);
+               if ($entries === false) {
+                  continue;
+               }
+               $files = [];
+               $safe = true;
+               foreach ($entries as $entry) {
+                  if ($entry === '.' || $entry === '..') {
+                     continue;
+                  }
+                  if (isSet($spec['files'][$entry]) === false) {
+                     $safe = false;
+                     break;
+                  }
+                  $file = "{$entryPath}/{$entry}";
+                  if (is_link($file)) {
+                     $safe = false;
+                     break;
+                  }
+                  $files[] = $file;
+               }
+               if ($safe === false) {
+                  continue;
+               }
+               @chmod($entryPath, 0700);
+               foreach ($files as $file) {
+                  @chmod($file, 0600);
+                  @unlink($file);
+               }
+               @rmdir($entryPath);
             }
-            if ($safe === false) {
-               continue;
-            }
-            foreach ($files as $file) {
-               @unlink($file);
-            }
-            @rmdir($entryPath);
          }
       }
    }
@@ -756,30 +842,48 @@ final class Preflight
          return null;
       }
 
-      try {
-         $token = bin2hex(random_bytes(32));
-      }
-      catch (Throwable) {
-         $Log('@\;Reload aborted: could not generate preflight token.@\;');
-         return null;
-      }
-
       if ($binary === '' || is_file($binary) === false) {
          $Log('@\;Reload aborted: PHP binary for preflight check could not be resolved.@\;');
          return null;
       }
 
       $timeoutSeconds = min(86400, max(1, $timeout));
+      $cwd = $directory !== '' && is_dir($directory) ? $directory : null;
+      $masterPID = posix_getpid();
+      $masterTick = self::tick($masterPID);
+      $preflightPrefix = $masterTick !== null
+         ? "bootgly-preflight-{$masterPID}-{$masterTick}"
+         : "bootgly-preflight-{$masterPID}";
+      $hasWaitId = function_exists('pcntl_waitid') && defined('P_PID') && defined('WEXITED') && defined('WNOWAIT');
 
-      // @ Create one private 0700 directory for this preflight's bootstrap
-      //   script and `Descendants` mark file. The bootstrap registers the
-      //   FIRST shutdown handler so on fatal/uncaught errors it writes the
-      //   concise error to dedicated FD 4 (without firing Throwables::$reporters),
-      //   or writes a token-bound SHUTDOWN sentinel on clean exits, flushes
-      //   output, and terminates with SIGKILL BEFORE any application shutdown
-      //   callback can run against the live server.
-      $exportedToken = var_export($token, true);
-      $prependBase = "<?php\n\$__bootglyPreflightToken = {$exportedToken};\n" . <<<'PHP'
+      // @@ Run preflight; if any loaded file changed during the preflight
+      //    window (`mtime`/`ctime >= $proveStart`), automatically re-prove
+      //    at most ONCE (`$attempt === 0`) before returning so mid-preflight
+      //    edits cannot crash re-exec while cache-writing apps never loop.
+      $attempt = 0;
+      while (true) {
+         $proveStart = time();
+
+         try {
+            $token = bin2hex(random_bytes(32));
+         }
+         catch (Throwable) {
+            $Log('@\;Reload aborted: could not generate preflight token.@\;');
+            return null;
+         }
+
+         // @ Create one private 0700 directory for this preflight's bootstrap
+         //   script and `Descendants` mark file. The bootstrap registers the
+         //   FIRST shutdown handler so on fatal/uncaught errors it writes the
+         //   concise error to dedicated FD 4 (without firing Throwables::$reporters),
+         //   or writes a token-bound SHUTDOWN sentinel on clean exits, flushes
+         //   output, closes open plainfile streams (unlinking tmpfile() files),
+         //   and terminates with SIGKILL BEFORE any application shutdown
+         //   callback can run against the live server. Forked boot-time helper
+         //   children mark `detached = true` and return immediately so they
+         //   exit normally with their true exit code.
+         $exportedToken = var_export($token, true);
+         $prependBase = "<?php\n\$__bootglyPreflightToken = {$exportedToken};\n" . <<<'PHP'
 $__bootglyPreflightPid = function_exists('posix_getpid') ? posix_getpid() : getmypid();
 register_shutdown_function(static function () use ($__bootglyPreflightPid, $__bootglyPreflightToken): void {
    if (defined('BOOTGLY_PROJECT')) {
@@ -787,48 +891,72 @@ register_shutdown_function(static function () use ($__bootglyPreflightPid, $__bo
       $Project->detached = true;
    }
    $currentPid = function_exists('posix_getpid') ? posix_getpid() : getmypid();
-   if ($currentPid === $__bootglyPreflightPid) {
-      $lines = [];
-      $err = error_get_last();
-      $fatal = E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR | E_RECOVERABLE_ERROR;
-      if (is_array($err) && is_int($err['type'] ?? null) && (($err['type'] & $fatal) !== 0)) {
-         $msg = is_string($err['message'] ?? null) ? $err['message'] : '';
-         $file = is_string($err['file'] ?? null) ? $err['file'] : '';
-         $line = is_int($err['line'] ?? null) ? $err['line'] : 0;
-         $lines[] = "Fatal error: {$msg} in {$file}:{$line}";
-      }
-      if (class_exists('Bootgly\\ABI\\Debugging\\Data\\Throwables\\Exceptions', false)) {
-         try {
-            $Ref = new ReflectionProperty('Bootgly\\ABI\\Debugging\\Data\\Throwables\\Exceptions', 'exceptions');
-            $exceptions = $Ref->getValue();
-            if (is_array($exceptions)) {
-               foreach ($exceptions as $Throwable) {
-                  if ($Throwable instanceof Throwable) {
-                     $class = $Throwable::class;
-                     $lines[] = "{$class}: {$Throwable->getMessage()} in {$Throwable->getFile()}:{$Throwable->getLine()}";
-                  }
+   if ($currentPid !== $__bootglyPreflightPid) {
+      return;
+   }
+   $lines = [];
+   $err = error_get_last();
+   $fatal = E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR | E_RECOVERABLE_ERROR;
+   if (is_array($err) && is_int($err['type'] ?? null) && (($err['type'] & $fatal) !== 0)) {
+      $msg = is_string($err['message'] ?? null) ? $err['message'] : '';
+      $file = is_string($err['file'] ?? null) ? $err['file'] : '';
+      $line = is_int($err['line'] ?? null) ? $err['line'] : 0;
+      $lines[] = "Fatal error: {$msg} in {$file}:{$line}";
+   }
+   if (class_exists('Bootgly\\ABI\\Debugging\\Data\\Throwables\\Exceptions', false)) {
+      try {
+         $Ref = new ReflectionProperty('Bootgly\\ABI\\Debugging\\Data\\Throwables\\Exceptions', 'exceptions');
+         $exceptions = $Ref->getValue();
+         if (is_array($exceptions)) {
+            foreach ($exceptions as $Throwable) {
+               if ($Throwable instanceof Throwable) {
+                  $class = $Throwable::class;
+                  $lines[] = "{$class}: {$Throwable->getMessage()} in {$Throwable->getFile()}:{$Throwable->getLine()}";
                }
             }
          }
-         catch (Throwable) {
+      }
+      catch (Throwable) {
+      }
+   }
+   $Err = @fopen('php://fd/4', 'wb');
+   if (is_resource($Err)) {
+      if ($lines !== []) {
+         @fwrite($Err, "EXIT:255\n" . implode("\n", $lines) . "\n");
+      }
+      else {
+         @fwrite($Err, "SHUTDOWN:{$__bootglyPreflightToken}\n");
+      }
+      @fflush($Err);
+      fclose($Err);
+   }
+   while (ob_get_level() > 0) {
+      @ob_end_flush();
+   }
+   @fflush(STDOUT);
+   @fflush(STDERR);
+   if (function_exists('get_resources')) {
+      try {
+         foreach (get_resources('stream') as $Stream) {
+            if (
+               is_resource($Stream) === false
+               || (defined('STDIN') && $Stream === STDIN)
+               || (defined('STDOUT') && $Stream === STDOUT)
+               || (defined('STDERR') && $Stream === STDERR)
+            ) {
+               continue;
+            }
+            $meta = @stream_get_meta_data($Stream);
+            $wrapper = is_string($meta['wrapper_type'] ?? null) ? $meta['wrapper_type'] : '';
+            $URI = is_string($meta['uri'] ?? null) ? $meta['uri'] : '';
+            if ($wrapper !== 'plainfile' || str_starts_with($URI, 'php://')) {
+               continue;
+            }
+            @fclose($Stream);
          }
       }
-      $Err = @fopen('php://fd/4', 'wb');
-      if (is_resource($Err)) {
-         if ($lines !== []) {
-            @fwrite($Err, "EXIT:255\n" . implode("\n", $lines) . "\n");
-         }
-         else {
-            @fwrite($Err, "SHUTDOWN:{$__bootglyPreflightToken}\n");
-         }
-         @fflush($Err);
-         fclose($Err);
+      catch (Throwable) {
       }
-      while (ob_get_level() > 0) {
-         @ob_end_flush();
-      }
-      @fflush(STDOUT);
-      @fflush(STDERR);
    }
    if (function_exists('posix_kill') && function_exists('posix_getpid')) {
       posix_kill(posix_getpid(), SIGKILL);
@@ -837,647 +965,661 @@ register_shutdown_function(static function () use ($__bootglyPreflightPid, $__bo
 
 PHP;
 
-      $masterPID = posix_getpid();
-      $preflightDir = null;
-      $Descendants = null;
-      foreach ($shelves as $shelf) {
-         $candidateDir = "{$shelf}/bootgly-preflight-{$masterPID}-" . bin2hex(random_bytes(8));
-         $previousMask = umask(0077);
-         $created = @mkdir($candidateDir, 0700);
-         umask($previousMask);
-         if ($created === false) {
-            continue;
-         }
-         $candidatePrepend = "{$candidateDir}/prepend.php";
-         $previousMask = umask(0177);
-         try {
-            $Handle = @fopen($candidatePrepend, 'x+b');
-         }
-         finally {
+         $preflightDir = null;
+         $Descendants = null;
+         foreach ($shelves as $shelf) {
+            $candidateDir = "{$shelf}/{$preflightPrefix}-" . bin2hex(random_bytes(8));
+            $previousMask = umask(0077);
+            $created = @mkdir($candidateDir, 0700);
             umask($previousMask);
-         }
-         if (is_resource($Handle) === false) {
-            @rmdir($candidateDir);
-            continue;
-         }
-         @chmod($candidatePrepend, 0600);
-         $written = @fwrite($Handle, $prependBase);
-         $flushed = @fflush($Handle);
-         fclose($Handle);
-         if ($written !== strlen($prependBase) || $flushed === false) {
-            @unlink($candidatePrepend);
-            @rmdir($candidateDir);
-            continue;
-         }
+            if ($created === false) {
+               continue;
+            }
+            $candidatePrepend = "{$candidateDir}/prepend.php";
+            $previousMask = umask(0177);
+            try {
+               $Handle = @fopen($candidatePrepend, 'x+b');
+            }
+            finally {
+               umask($previousMask);
+            }
+            if (is_resource($Handle) === false) {
+               @rmdir($candidateDir);
+               continue;
+            }
+            @chmod($candidatePrepend, 0600);
+            $written = @fwrite($Handle, $prependBase);
+            $flushed = @fflush($Handle);
+            fclose($Handle);
+            if ($written !== strlen($prependBase) || $flushed === false) {
+               @unlink($candidatePrepend);
+               @rmdir($candidateDir);
+               continue;
+            }
 
-         $preflightDir = $candidateDir;
-         $previousMask = umask(0177);
-         try {
-            $Descendants = new Descendants("{$preflightDir}/mark");
-            if ($Descendants->open() === false) {
+            $preflightDir = $candidateDir;
+            $previousMask = umask(0177);
+            try {
+               $Descendants = new Descendants("{$preflightDir}/mark");
+               if ($Descendants->open() === false) {
+                  $Descendants = null;
+                  @unlink("{$preflightDir}/mark");
+               }
+            }
+            catch (Throwable) {
                $Descendants = null;
                @unlink("{$preflightDir}/mark");
             }
+            finally {
+               umask($previousMask);
+            }
+            break;
          }
-         catch (Throwable) {
-            $Descendants = null;
-            @unlink("{$preflightDir}/mark");
-         }
-         finally {
-            umask($previousMask);
-         }
-         break;
-      }
 
-      // ? Fail closed when no writable shelf can host the shutdown-isolation
-      //   bootstrap: running application code without `auto_prepend_file`
-      //   would let app `register_shutdown_function()` mutate live server state.
-      if ($preflightDir === null) {
-         $tried = [];
-         foreach ($shelves as $shelf) {
-            $tried[] = Reporter::defuse($shelf);
-         }
-         $list = $tried !== [] ? implode(', ', $tried) : '(none)';
-         $Log("@\\;Reload aborted: could not create preflight isolation directory (tried: {$list}).@\\;");
-         return null;
-      }
-
-      $RemovePreflightDir = static function () use (&$preflightDir): void {
+         // ? Fail closed when no writable shelf can host the shutdown-isolation
+         //   bootstrap: running application code without `auto_prepend_file`
+         //   would let app `register_shutdown_function()` mutate live server state.
          if ($preflightDir === null) {
-            return;
+            $tried = [];
+            foreach ($shelves as $shelf) {
+               $tried[] = Reporter::defuse($shelf);
+            }
+            $list = $tried !== [] ? implode(', ', $tried) : '(none)';
+            $Log("@\\;Reload aborted: could not create preflight isolation directory (tried: {$list}).@\\;");
+            return null;
          }
-         @unlink("{$preflightDir}/prepend.php");
-         @unlink("{$preflightDir}/mark");
-         @rmdir($preflightDir);
-         $preflightDir = null;
-      };
 
-      $cwd = $directory !== '' && is_dir($directory) ? $directory : null;
+         $RemovePreflightDir = static function () use (&$preflightDir): void {
+            if ($preflightDir === null) {
+               return;
+            }
+            @unlink("{$preflightDir}/prepend.php");
+            @unlink("{$preflightDir}/mark");
+            @rmdir($preflightDir);
+            $preflightDir = null;
+         };
 
-      // ! Prefer SOCK_CLOEXEC where available; forked workers also call
-      //   `Preflight::detach()` so respawned workers never retain `$Pair[0]`.
-      $Pair = self::pair();
-      if ($Pair === false) {
-         $Descendants?->close();
-         $RemovePreflightDir();
-         $Log('@\;Reload aborted: could not create preflight check channel.@\;');
-         return null;
-      }
+         // ! Prefer SOCK_CLOEXEC where available; forked workers also call
+         //   `Preflight::detach()` so respawned workers never retain `$Pair[0]`.
+         $Pair = self::pair();
+         if ($Pair === false) {
+            $Descendants?->close();
+            $RemovePreflightDir();
+            $Log('@\;Reload aborted: could not create preflight check channel.@\;');
+            return null;
+         }
 
-      $masterPgid = function_exists('posix_getpgid') ? @posix_getpgid(0) : false;
-      $middlePID = @pcntl_fork();
-      if ($middlePID < 0) {
-         fclose($Pair[0]);
-         fclose($Pair[1]);
-         $Descendants?->close();
-         $RemovePreflightDir();
-         $Log('@\;Reload aborted: could not fork preflight check process.@\;');
-         return null;
-      }
+         $masterPgid = function_exists('posix_getpgid') ? @posix_getpgid(0) : false;
+         $middlePID = @pcntl_fork();
+         if ($middlePID < 0) {
+            fclose($Pair[0]);
+            fclose($Pair[1]);
+            $Descendants?->close();
+            $RemovePreflightDir();
+            $Log('@\;Reload aborted: could not fork preflight check process.@\;');
+            return null;
+         }
 
-      if ($middlePID === 0) {
-         try {
-            (static function () use (
-               $Pair,
-               $Cleanup,
-               $timeoutSeconds,
-               $stripEnv,
-               $token,
-               $preflightDir,
-               $binary,
-               $options,
-               $cwd,
-               $masterPID,
-               $args,
-               $Descendants
-            ): void {
-               fclose($Pair[0]);
-               if (defined('BOOTGLY_PROJECT')) {
-                  $Project = BOOTGLY_PROJECT;
-                  $Project->detached = true;
-               }
-               if (function_exists('posix_setsid')) {
-                  @posix_setsid();
-               }
-               else if (function_exists('posix_setpgid')) {
-                  @posix_setpgid(0, 0);
-               }
+         if ($middlePID === 0) {
+            try {
+               (static function () use (
+                  $Pair,
+                  $Cleanup,
+                  $timeoutSeconds,
+                  $stripEnv,
+                  $token,
+                  $proveStart,
+                  $preflightDir,
+                  $binary,
+                  $options,
+                  $cwd,
+                  $masterPID,
+                  $args,
+                  $Descendants
+               ): void {
+                  fclose($Pair[0]);
+                  if (defined('BOOTGLY_PROJECT')) {
+                     $Project = BOOTGLY_PROJECT;
+                     $Project->detached = true;
+                  }
+                  if (function_exists('posix_setsid')) {
+                     @posix_setsid();
+                  }
+                  else if (function_exists('posix_setpgid')) {
+                     @posix_setpgid(0, 0);
+                  }
 
-               $Cleanup();
+                  $Cleanup();
 
-               foreach ([
-                  SIGALRM, SIGUSR1, SIGURG, SIGHUP, SIGINT, SIGQUIT, SIGTERM,
-                  SIGTSTP, SIGCONT, SIGUSR2, SIGCHLD, SIGIOT, SIGIO
-               ] as $signal) {
-                  pcntl_signal($signal, SIG_DFL);
-               }
-               pcntl_sigprocmask(SIG_SETMASK, []);
+                  foreach ([
+                     SIGALRM, SIGUSR1, SIGURG, SIGHUP, SIGINT, SIGQUIT, SIGTERM,
+                     SIGTSTP, SIGCONT, SIGUSR2, SIGCHLD, SIGIOT, SIGIO
+                  ] as $signal) {
+                     pcntl_signal($signal, SIG_DFL);
+                  }
+                  pcntl_sigprocmask(SIG_SETMASK, []);
 
-               $middleDeadline = hrtime(true) + (($timeoutSeconds + 1) * 1_000_000_000);
-               $sanitized = [];
-               if (is_dir('/proc/self/fd')) {
-                  foreach (@scandir('/proc/self/fd') ?: [] as $entry) {
-                     if (ctype_digit($entry)) {
-                        $fd = (int) $entry;
-                        if ($fd >= 5) {
-                           $sanitized[$fd] = ['file', '/dev/null', 'r'];
+                  $middleDeadline = hrtime(true) + (($timeoutSeconds + 1) * 1_000_000_000);
+                  $sanitized = [];
+                  if (is_dir('/proc/self/fd')) {
+                     foreach (@scandir('/proc/self/fd') ?: [] as $entry) {
+                        if (ctype_digit($entry)) {
+                           $fd = (int) $entry;
+                           if ($fd >= 5) {
+                              $sanitized[$fd] = ['file', '/dev/null', 'r'];
+                           }
                         }
                      }
                   }
-               }
 
-               // ! Adjust the middleman's own OS environment and pass `null` to
-               //   `proc_open()` so defined-but-empty env vars are preserved verbatim.
-               foreach ($stripEnv as $name) {
-                  putenv($name);
-               }
-               $preflightEnv = self::TOKEN;
-               putenv("{$preflightEnv}={$token}");
-
-               // @ Resolve the fresh `auto_prepend_file` from the current `php.ini` /
-               //   scan-dir / `$options`, framed with `\x00` + `$token`.
-               $prependFile = "{$preflightDir}/prepend.php";
-               $priorPrepend = '';
-               $probePipes = [];
-               $probeDescriptors = [
-                  0 => ['file', '/dev/null', 'r'],
-                  1 => ['pipe', 'w'],
-                  2 => ['file', '/dev/null', 'w'],
-                  3 => ['file', '/dev/null', 'r'],
-                  4 => ['file', '/dev/null', 'w']
-               ] + $sanitized;
-               $probeCode = "echo \"\\x00\", '{$token}:', (string) ini_get('auto_prepend_file'), \"\\x00\";";
-               $ProbeProc = @proc_open(
-                  [$binary, ...$options, '-r', $probeCode],
-                  $probeDescriptors,
-                  $probePipes,
-                  $cwd,
-                  null
-               );
-               if (is_resource($ProbeProc)) {
-                  if (isSet($probePipes[1]) && is_resource($probePipes[1])) {
-                     stream_set_blocking($probePipes[1], false);
+                  // ! Adjust the middleman's own OS environment and pass `null` to
+                  //   `proc_open()` so defined-but-empty env vars are preserved verbatim.
+                  foreach ($stripEnv as $name) {
+                     putenv($name);
                   }
-                  $probeOut = '';
-                  $probeCap = 65536;
-                  $DrainProbe = static function (string &$buf) use (&$probePipes, $probeCap): void {
-                     if (isSet($probePipes[1]) === false || is_resource($probePipes[1]) === false) {
-                        return;
+                  $preflightEnv = self::TOKEN;
+                  putenv("{$preflightEnv}={$token}");
+                  $preflightStartEnv = self::START;
+                  putenv("{$preflightStartEnv}={$proveStart}");
+
+                  // @ Resolve the fresh `auto_prepend_file` from the current `php.ini` /
+                  //   scan-dir / `$options`, framed with `\x00` + `$token`.
+                  $prependFile = "{$preflightDir}/prepend.php";
+                  $priorPrepend = '';
+                  $probePipes = [];
+                  $probeDescriptors = [
+                     0 => ['file', '/dev/null', 'r'],
+                     1 => ['pipe', 'w'],
+                     2 => ['file', '/dev/null', 'w'],
+                     3 => ['file', '/dev/null', 'r'],
+                     4 => ['file', '/dev/null', 'w']
+                  ] + $sanitized;
+                  $probeCode = "echo \"\\x00\", '{$token}:', (string) ini_get('auto_prepend_file'), \"\\x00\";";
+                  $ProbeProc = @proc_open(
+                     [$binary, ...$options, '-r', $probeCode],
+                     $probeDescriptors,
+                     $probePipes,
+                     $cwd,
+                     null
+                  );
+                  if (is_resource($ProbeProc)) {
+                     if (isSet($probePipes[1]) && is_resource($probePipes[1])) {
+                        stream_set_blocking($probePipes[1], false);
                      }
-                     for ($reads = 0; $reads < 8; $reads++) {
-                        $chunk = @fread($probePipes[1], 8192);
-                        if (is_string($chunk) === false || $chunk === '') {
+                     $probeOut = '';
+                     $probeCap = 65536;
+                     $DrainProbe = static function (string &$buf) use (&$probePipes, $probeCap): void {
+                        if (isSet($probePipes[1]) === false || is_resource($probePipes[1]) === false) {
+                           return;
+                        }
+                        for ($reads = 0; $reads < 8; $reads++) {
+                           $chunk = @fread($probePipes[1], 8192);
+                           if (is_string($chunk) === false || $chunk === '') {
+                              break;
+                           }
+                           $buf .= $chunk;
+                           if (strlen($buf) > $probeCap) {
+                              $buf = substr($buf, -$probeCap);
+                           }
+                        }
+                     };
+                     while (true) {
+                        if (posix_getppid() !== $masterPID || hrtime(true) >= $middleDeadline) {
+                           @posix_kill(0, SIGKILL);
+                           return;
+                        }
+                        $DrainProbe($probeOut);
+                        if (proc_get_status($ProbeProc)['running'] === false) {
                            break;
                         }
-                        $buf .= $chunk;
-                        if (strlen($buf) > $probeCap) {
-                           $buf = substr($buf, -$probeCap);
+                        usleep(5_000);
+                     }
+                     $DrainProbe($probeOut);
+                     if (isSet($probePipes[1]) && is_resource($probePipes[1])) {
+                        fclose($probePipes[1]);
+                     }
+                     if (proc_close($ProbeProc) === 0) {
+                        $marker = "\x00{$token}:";
+                        $start = strrpos($probeOut, $marker);
+                        if ($start !== false) {
+                           $valueStart = $start + strlen($marker);
+                           $end = strpos($probeOut, "\x00", $valueStart);
+                           if ($end !== false) {
+                              $priorPrepend = substr($probeOut, $valueStart, $end - $valueStart);
+                           }
+                        }
+                     }
+                  }
+
+                  if ($priorPrepend !== '') {
+                     $exportedPrepend = var_export($priorPrepend, true);
+                     $chainLine = "require {$exportedPrepend};\n";
+                     $chained = false;
+                     $Handle = @fopen($prependFile, 'ab');
+                     if (is_resource($Handle)) {
+                        $written = @fwrite($Handle, $chainLine);
+                        $flushed = @fflush($Handle);
+                        fclose($Handle);
+                        $chained = $written === strlen($chainLine) && $flushed !== false;
+                     }
+                     if ($chained === false) {
+                        self::write($Pair[1], (string) json_encode([
+                           'spawned' => true,
+                           'exit' => 1,
+                           'signaled' => false,
+                           'termsig' => 0,
+                           'shutdown' => false,
+                           'ok' => false,
+                           'changed' => false,
+                           'files' => '',
+                           'errFd' => base64_encode('could not write preflight auto_prepend_file bootstrap'),
+                           'err' => '',
+                           'out' => ''
+                        ]));
+                        @fflush($Pair[1]);
+                        fclose($Pair[1]);
+                        return;
+                     }
+                  }
+
+                  $command = [$binary, ...$options, '-d', "auto_prepend_file={$prependFile}", ...$args];
+
+                  $descriptors = [
+                     0 => ['file', '/dev/null', 'r'],
+                     1 => ['pipe', 'w'],
+                     2 => ['pipe', 'w'],
+                     3 => ['pipe', 'w'],
+                     4 => ['pipe', 'w']
+                  ] + $sanitized;
+                  if ($Descendants !== null && $Descendants->Stream !== null) {
+                     $descriptors[7] = $Descendants->Stream;
+                  }
+
+                  $Pipes = [];
+                  $Proc = @proc_open($command, $descriptors, $Pipes, $cwd, null);
+                  $Descendants?->close();
+                  if (is_resource($Proc) === false) {
+                     self::write($Pair[1], (string) json_encode(['spawned' => false]));
+                     @fflush($Pair[1]);
+                     fclose($Pair[1]);
+                     return;
+                  }
+
+                  foreach ([1, 2, 3, 4] as $fd) {
+                     if (isSet($Pipes[$fd]) && is_resource($Pipes[$fd])) {
+                        stream_set_blocking($Pipes[$fd], false);
+                     }
+                  }
+
+                  /** @var array{1:string,2:string,3:string,4:string} $heads */
+                  $heads = [1 => '', 2 => '', 3 => '', 4 => ''];
+                  /** @var array{1:string,2:string} $tails */
+                  $tails = [1 => '', 2 => ''];
+                  $halfCap = 16384;
+                  $okCap = 655360;
+                  $childExit = -1;
+                  $childSignaled = false;
+                  $childTermSig = 0;
+
+                  $Drain = static function (array &$h, array &$t) use (&$Pipes, $halfCap, $okCap): void {
+                     foreach ([1, 2, 3, 4] as $fd) {
+                        if (isSet($Pipes[$fd]) && is_resource($Pipes[$fd])) {
+                           $limit = $fd === 3 ? $okCap : $halfCap;
+                           for ($reads = 0; $reads < 8; $reads++) {
+                              $chunk = @fread($Pipes[$fd], 8192);
+                              if (is_string($chunk) === false || $chunk === '') {
+                                 break;
+                              }
+                              $room = $limit - strlen($h[$fd]);
+                              if ($room > 0) {
+                                 $h[$fd] .= substr($chunk, 0, $room);
+                                 $overflow = substr($chunk, $room);
+                              }
+                              else {
+                                 $overflow = $chunk;
+                              }
+                              if ($overflow !== '' && ($fd === 1 || $fd === 2)) {
+                                 $combined = $t[$fd] . $overflow;
+                                 $t[$fd] = strlen($combined) > $halfCap
+                                    ? substr($combined, -$halfCap)
+                                    : $combined;
+                              }
+                           }
                         }
                      }
                   };
+
                   while (true) {
                      if (posix_getppid() !== $masterPID || hrtime(true) >= $middleDeadline) {
                         @posix_kill(0, SIGKILL);
                         return;
                      }
-                     $DrainProbe($probeOut);
-                     if (proc_get_status($ProbeProc)['running'] === false) {
+                     $Drain($heads, $tails);
+                     $status = proc_get_status($Proc);
+                     if ($status['running'] === false) {
+                        $childExit = $status['exitcode'];
+                        $childSignaled = $status['signaled'];
+                        $childTermSig = $status['termsig'];
                         break;
                      }
-                     usleep(5_000);
+                     usleep(10_000);
                   }
-                  $DrainProbe($probeOut);
-                  if (isSet($probePipes[1]) && is_resource($probePipes[1])) {
-                     fclose($probePipes[1]);
-                  }
-                  if (proc_close($ProbeProc) === 0) {
-                     $marker = "\x00{$token}:";
-                     $start = strrpos($probeOut, $marker);
-                     if ($start !== false) {
-                        $valueStart = $start + strlen($marker);
-                        $end = strpos($probeOut, "\x00", $valueStart);
-                        if ($end !== false) {
-                           $priorPrepend = substr($probeOut, $valueStart, $end - $valueStart);
-                        }
+                  // @ Drain any trailing bytes left in pipe buffers after child exit
+                  for ($pass = 0; $pass < 32; $pass++) {
+                     $before = strlen($heads[1]) + strlen($heads[2]) + strlen($heads[3]) + strlen($heads[4])
+                        + strlen($tails[1]) + strlen($tails[2]);
+                     $Drain($heads, $tails);
+                     $after = strlen($heads[1]) + strlen($heads[2]) + strlen($heads[3]) + strlen($heads[4])
+                        + strlen($tails[1]) + strlen($tails[2]);
+                     if ($after === $before) {
+                        break;
                      }
                   }
-               }
-
-               if ($priorPrepend !== '') {
-                  $exportedPrepend = var_export($priorPrepend, true);
-                  $chainLine = "require {$exportedPrepend};\n";
-                  $chained = false;
-                  $Handle = @fopen($prependFile, 'ab');
-                  if (is_resource($Handle)) {
-                     $written = @fwrite($Handle, $chainLine);
-                     $flushed = @fflush($Handle);
-                     fclose($Handle);
-                     $chained = $written === strlen($chainLine) && $flushed !== false;
-                  }
-                  if ($chained === false) {
-                     self::write($Pair[1], (string) json_encode([
-                        'spawned' => true,
-                        'exit' => 1,
-                        'signaled' => false,
-                        'termsig' => 0,
-                        'shutdown' => false,
-                        'ok' => false,
-                        'files' => '',
-                        'errFd' => base64_encode('could not write preflight auto_prepend_file bootstrap'),
-                        'err' => '',
-                        'out' => ''
-                     ]));
-                     @fflush($Pair[1]);
-                     fclose($Pair[1]);
-                     return;
-                  }
-               }
-
-               $command = [$binary, ...$options, '-d', "auto_prepend_file={$prependFile}", ...$args];
-
-               $descriptors = [
-                  0 => ['file', '/dev/null', 'r'],
-                  1 => ['pipe', 'w'],
-                  2 => ['pipe', 'w'],
-                  3 => ['pipe', 'w'],
-                  4 => ['pipe', 'w']
-               ] + $sanitized;
-               if ($Descendants !== null && $Descendants->Stream !== null) {
-                  $descriptors[7] = $Descendants->Stream;
-               }
-
-               $Pipes = [];
-               $Proc = @proc_open($command, $descriptors, $Pipes, $cwd, null);
-               $Descendants?->close();
-               if (is_resource($Proc) === false) {
-                  self::write($Pair[1], (string) json_encode(['spawned' => false]));
-                  @fflush($Pair[1]);
-                  fclose($Pair[1]);
-                  return;
-               }
-
-               foreach ([1, 2, 3, 4] as $fd) {
-                  if (isSet($Pipes[$fd]) && is_resource($Pipes[$fd])) {
-                     stream_set_blocking($Pipes[$fd], false);
-                  }
-               }
-
-               /** @var array{1:string,2:string,3:string,4:string} $heads */
-               $heads = [1 => '', 2 => '', 3 => '', 4 => ''];
-               /** @var array{1:string,2:string} $tails */
-               $tails = [1 => '', 2 => ''];
-               $halfCap = 16384;
-               $okCap = 655360;
-               $childExit = -1;
-               $childSignaled = false;
-               $childTermSig = 0;
-
-               $Drain = static function (array &$h, array &$t) use (&$Pipes, $halfCap, $okCap): void {
                   foreach ([1, 2, 3, 4] as $fd) {
                      if (isSet($Pipes[$fd]) && is_resource($Pipes[$fd])) {
-                        $limit = $fd === 3 ? $okCap : $halfCap;
-                        for ($reads = 0; $reads < 8; $reads++) {
-                           $chunk = @fread($Pipes[$fd], 8192);
-                           if (is_string($chunk) === false || $chunk === '') {
-                              break;
-                           }
-                           $room = $limit - strlen($h[$fd]);
-                           if ($room > 0) {
-                              $h[$fd] .= substr($chunk, 0, $room);
-                              $overflow = substr($chunk, $room);
-                           }
-                           else {
-                              $overflow = $chunk;
-                           }
-                           if ($overflow !== '' && ($fd === 1 || $fd === 2)) {
-                              $combined = $t[$fd] . $overflow;
-                              $t[$fd] = strlen($combined) > $halfCap
-                                 ? substr($combined, -$halfCap)
-                                 : $combined;
-                           }
+                        fclose($Pipes[$fd]);
+                     }
+                  }
+                  $closed = proc_close($Proc);
+                  if ($childSignaled === false && $childExit === -1) {
+                     $childExit = $closed;
+                  }
+
+                  $okLines = explode("\n", str_replace("\r\n", "\n", trim($heads[3])));
+                  $markerOk = $okLines[0] === "OK:{$token}";
+                  $exitOk = ($childSignaled === false && $childExit === 0)
+                     || ($childSignaled && $childTermSig === SIGKILL);
+                  $ok = $markerOk && $exitOk;
+
+                  $filesJson = '';
+                  $changed = false;
+                  if ($ok) {
+                     foreach ($okLines as $line) {
+                        if (str_starts_with($line, 'FILES:')) {
+                           $filesJson = substr($line, 6);
+                        }
+                        else if ($line === 'CHANGED:1') {
+                           $changed = true;
                         }
                      }
                   }
-               };
 
-               while (true) {
-                  if (posix_getppid() !== $masterPID || hrtime(true) >= $middleDeadline) {
-                     @posix_kill(0, SIGKILL);
-                     return;
+                  $rawErrFd = '';
+                  $reportedExit = null;
+                  $cleanShutdown = false;
+                  $rawErr = '';
+                  $rawOut = '';
+                  if ($ok === false) {
+                     $errFdRaw = trim($heads[4]);
+                     $shutdownSentinel = "SHUTDOWN:{$token}";
+                     if ($errFdRaw !== '') {
+                        $errFdLines = explode("\n", str_replace("\r\n", "\n", $errFdRaw));
+                        $keptLines = [];
+                        foreach ($errFdLines as $idx => $line) {
+                           if ($line === $shutdownSentinel) {
+                              $cleanShutdown = true;
+                              continue;
+                           }
+                           if ($idx === 0 && preg_match('/^EXIT:(\d+)$/D', $line, $m) === 1) {
+                              $reportedExit = (int) $m[1];
+                              continue;
+                           }
+                           $keptLines[] = $line;
+                        }
+                        $rawErrFd = trim(implode("\n", $keptLines));
+                     }
+                     $rawErr = $tails[2] !== ''
+                        ? "{$heads[2]}\n...\n{$tails[2]}"
+                        : $heads[2];
+                     $rawOut = $tails[1] !== ''
+                        ? "{$heads[1]}\n...\n{$tails[1]}"
+                        : $heads[1];
                   }
-                  $Drain($heads, $tails);
-                  $status = proc_get_status($Proc);
-                  if ($status['running'] === false) {
-                     $childExit = $status['exitcode'];
-                     $childSignaled = $status['signaled'];
-                     $childTermSig = $status['termsig'];
+
+                  $report = json_encode([
+                     'spawned' => true,
+                     'exit' => $reportedExit ?? $childExit,
+                     'signaled' => $reportedExit === null && $childSignaled,
+                     'termsig' => $reportedExit === null ? $childTermSig : 0,
+                     'shutdown' => $cleanShutdown,
+                     'ok' => $ok,
+                     'changed' => $changed,
+                     'files' => $filesJson,
+                     'errFd' => $rawErrFd !== '' ? base64_encode($rawErrFd) : '',
+                     'err' => $rawErr !== '' ? base64_encode($rawErr) : '',
+                     'out' => $rawOut !== '' ? base64_encode($rawOut) : ''
+                  ]);
+                  if (is_string($report)) {
+                     self::write($Pair[1], $report);
+                     @fflush($Pair[1]);
+                  }
+                  fclose($Pair[1]);
+               })();
+            }
+            catch (Throwable) {
+            }
+            finally {
+               if (function_exists('posix_kill') && function_exists('posix_getpid')) {
+                  posix_kill(posix_getpid(), SIGKILL);
+               }
+            }
+            exit(1);
+         }
+
+         fclose($Pair[1]);
+         $Descendants?->close();
+         stream_set_blocking($Pair[0], false);
+         self::$Channel = $Pair[0];
+
+         $raw = '';
+         $rawCap = 1048576;
+         $timedOut = false;
+         $abortedByStop = false;
+
+         try {
+            $deadline = hrtime(true) + ($timeoutSeconds * 1_000_000_000);
+            while (true) {
+               pcntl_signal_dispatch();
+               if ($Stopping()) {
+                  $abortedByStop = true;
+                  break;
+               }
+               if ($Pulse !== null) {
+                  $Pulse();
+               }
+
+               for ($reads = 0; $reads < 8; $reads++) {
+                  $chunk = @fread($Pair[0], 8192);
+                  if (is_string($chunk) === false || $chunk === '') {
                      break;
                   }
-                  usleep(10_000);
+                  $room = $rawCap - strlen($raw);
+                  if ($room > 0) {
+                     $raw .= substr($chunk, 0, $room);
+                  }
                }
-               // @ Drain any trailing bytes left in pipe buffers after child exit
-               for ($pass = 0; $pass < 32; $pass++) {
-                  $before = strlen($heads[1]) + strlen($heads[2]) + strlen($heads[3]) + strlen($heads[4])
-                     + strlen($tails[1]) + strlen($tails[2]);
-                  $Drain($heads, $tails);
-                  $after = strlen($heads[1]) + strlen($heads[2]) + strlen($heads[3]) + strlen($heads[4])
-                     + strlen($tails[1]) + strlen($tails[2]);
-                  if ($after === $before) {
+
+               if (feof($Pair[0])) {
+                  break;
+               }
+               if ($hasWaitId) {
+                  $waitInfo = [];
+                  if (@pcntl_waitid(P_PID, $middlePID, $waitInfo, WEXITED | WNOHANG | WNOWAIT) && ! empty($waitInfo['pid'])) {
                      break;
                   }
                }
-               foreach ([1, 2, 3, 4] as $fd) {
-                  if (isSet($Pipes[$fd]) && is_resource($Pipes[$fd])) {
-                     fclose($Pipes[$fd]);
-                  }
-               }
-               $closed = proc_close($Proc);
-               if ($childSignaled === false && $childExit === -1) {
-                  $childExit = $closed;
+               if (hrtime(true) >= $deadline) {
+                  $timedOut = true;
+                  break;
                }
 
-               $okLines = explode("\n", str_replace("\r\n", "\n", trim($heads[3])));
-               $markerOk = $okLines[0] === "OK:{$token}";
-               $exitOk = ($childSignaled === false && $childExit === 0)
-                  || ($childSignaled && $childTermSig === SIGKILL);
-               $ok = $markerOk && $exitOk;
-
-               $filesJson = '';
-               if ($ok) {
-                  foreach ($okLines as $line) {
-                     if (str_starts_with($line, 'FILES:')) {
-                        $filesJson = substr($line, 6);
-                        break;
-                     }
-                  }
-               }
-
-               $rawErrFd = '';
-               $reportedExit = null;
-               $cleanShutdown = false;
-               $rawErr = '';
-               $rawOut = '';
-               if ($ok === false) {
-                  $errFdRaw = trim($heads[4]);
-                  $shutdownSentinel = "SHUTDOWN:{$token}";
-                  if ($errFdRaw !== '') {
-                     $errFdLines = explode("\n", str_replace("\r\n", "\n", $errFdRaw));
-                     $keptLines = [];
-                     foreach ($errFdLines as $idx => $line) {
-                        if ($line === $shutdownSentinel) {
-                           $cleanShutdown = true;
-                           continue;
-                        }
-                        if ($idx === 0 && preg_match('/^EXIT:(\d+)$/D', $line, $m) === 1) {
-                           $reportedExit = (int) $m[1];
-                           continue;
-                        }
-                        $keptLines[] = $line;
-                     }
-                     $rawErrFd = trim(implode("\n", $keptLines));
-                  }
-                  $rawErr = $tails[2] !== ''
-                     ? "{$heads[2]}\n...\n{$tails[2]}"
-                     : $heads[2];
-                  $rawOut = $tails[1] !== ''
-                     ? "{$heads[1]}\n...\n{$tails[1]}"
-                     : $heads[1];
-               }
-
-               $report = json_encode([
-                  'spawned' => true,
-                  'exit' => $reportedExit ?? $childExit,
-                  'signaled' => $reportedExit === null && $childSignaled,
-                  'termsig' => $reportedExit === null ? $childTermSig : 0,
-                  'shutdown' => $cleanShutdown,
-                  'ok' => $ok,
-                  'files' => $filesJson,
-                  'errFd' => $rawErrFd !== '' ? base64_encode($rawErrFd) : '',
-                  'err' => $rawErr !== '' ? base64_encode($rawErr) : '',
-                  'out' => $rawOut !== '' ? base64_encode($rawOut) : ''
-               ]);
-               if (is_string($report)) {
-                  self::write($Pair[1], $report);
-                  @fflush($Pair[1]);
-               }
-               fclose($Pair[1]);
-            })();
-         }
-         catch (Throwable) {
-         }
-         finally {
-            if (function_exists('posix_kill') && function_exists('posix_getpid')) {
-               posix_kill(posix_getpid(), SIGKILL);
-            }
-         }
-         exit(1);
-      }
-
-      fclose($Pair[1]);
-      $Descendants?->close();
-      stream_set_blocking($Pair[0], false);
-      self::$Channel = $Pair[0];
-
-      $raw = '';
-      $rawCap = 1048576;
-      $timedOut = false;
-      $abortedByStop = false;
-      $hasWaitId = function_exists('pcntl_waitid') && defined('P_PID') && defined('WEXITED') && defined('WNOWAIT');
-
-      try {
-         $deadline = hrtime(true) + ($timeoutSeconds * 1_000_000_000);
-         while (true) {
-            pcntl_signal_dispatch();
-            if ($Stopping()) {
-               $abortedByStop = true;
-               break;
-            }
-            if ($Pulse !== null) {
-               $Pulse();
+               usleep(10_000);
             }
 
-            for ($reads = 0; $reads < 8; $reads++) {
+            while (strlen($raw) < $rawCap && feof($Pair[0]) === false) {
                $chunk = @fread($Pair[0], 8192);
                if (is_string($chunk) === false || $chunk === '') {
                   break;
                }
                $room = $rawCap - strlen($raw);
-               if ($room > 0) {
-                  $raw .= substr($chunk, 0, $room);
+               $raw .= substr($chunk, 0, $room);
+            }
+         }
+         finally {
+            self::$Channel = null;
+            fclose($Pair[0]);
+            if ($masterPgid === false || $middlePID !== $masterPgid) {
+               @posix_kill(-$middlePID, SIGKILL);
+            }
+            @posix_kill($middlePID, SIGKILL);
+            $Descendants?->kill(0.5);
+            $hasErrno = function_exists('pcntl_get_last_error') && defined('PCNTL_EINTR');
+            do {
+               $reaped = pcntl_waitpid($middlePID, $status);
+            } while ($reaped === -1 && $hasErrno && pcntl_get_last_error() === PCNTL_EINTR);
+            $RemovePreflightDir();
+         }
+
+         if ($abortedByStop) {
+            return null;
+         }
+
+         if ($timedOut) {
+            $Log(
+               "@\\;Reload aborted: preflight check of the new version timed out after {$timeoutSeconds}s (increase {$timeoutProperty} if startup needs longer).@\\;"
+            );
+            return null;
+         }
+
+         $decoded = $raw !== '' ? json_decode($raw, true) : null;
+         if (is_array($decoded) === false || ($decoded['spawned'] ?? false) !== true) {
+            $Log('@\;Reload aborted: could not spawn preflight check process.@\;');
+            return null;
+         }
+
+         if (($decoded['ok'] ?? false) === true) {
+            if ($attempt === 0 && ($decoded['changed'] ?? false) === true) {
+               pcntl_signal_dispatch();
+               if ($Stopping()) {
+                  return null;
                }
+               $attempt = 1;
+               continue;
             }
 
-            if (feof($Pair[0])) {
-               break;
-            }
-            if ($hasWaitId) {
-               $waitInfo = [];
-               if (@pcntl_waitid(P_PID, $middlePID, $waitInfo, WEXITED | WNOHANG | WNOWAIT) && ! empty($waitInfo['pid'])) {
-                  break;
-               }
-            }
-            if (hrtime(true) >= $deadline) {
-               $timedOut = true;
-               break;
-            }
-
-            usleep(10_000);
-         }
-
-         while (strlen($raw) < $rawCap && feof($Pair[0]) === false) {
-            $chunk = @fread($Pair[0], 8192);
-            if (is_string($chunk) === false || $chunk === '') {
-               break;
-            }
-            $room = $rawCap - strlen($raw);
-            $raw .= substr($chunk, 0, $room);
-         }
-      }
-      finally {
-         self::$Channel = null;
-         fclose($Pair[0]);
-         if ($masterPgid === false || $middlePID !== $masterPgid) {
-            @posix_kill(-$middlePID, SIGKILL);
-         }
-         @posix_kill($middlePID, SIGKILL);
-         $Descendants?->kill(0.5);
-         $hasErrno = function_exists('pcntl_get_last_error') && defined('PCNTL_EINTR');
-         do {
-            $reaped = pcntl_waitpid($middlePID, $status);
-         } while ($reaped === -1 && $hasErrno && pcntl_get_last_error() === PCNTL_EINTR);
-         $RemovePreflightDir();
-      }
-
-      if ($abortedByStop) {
-         return null;
-      }
-
-      if ($timedOut) {
-         $Log(
-            "@\\;Reload aborted: preflight check of the new version timed out after {$timeoutSeconds}s (increase {$timeoutProperty} if startup needs longer).@\\;"
-         );
-         return null;
-      }
-
-      $decoded = $raw !== '' ? json_decode($raw, true) : null;
-      if (is_array($decoded) === false || ($decoded['spawned'] ?? false) !== true) {
-         $Log('@\;Reload aborted: could not spawn preflight check process.@\;');
-         return null;
-      }
-
-      if (($decoded['ok'] ?? false) === true) {
-         /** @var array<string,array{mtime:int,size:int,ino:int,dev:int,hash:string}> $files */
-         $files = [];
-         $filesJson = is_string($decoded['files'] ?? null) ? $decoded['files'] : '';
-         if ($filesJson !== '') {
-            $parsed = json_decode($filesJson, true);
-            if (is_array($parsed)) {
-               foreach ($parsed as $path => $entry) {
-                  if (
-                     is_string($path)
-                     && is_array($entry)
-                     && is_int($entry['mtime'] ?? null)
-                     && is_int($entry['size'] ?? null)
-                     && is_int($entry['ino'] ?? null)
-                     && is_int($entry['dev'] ?? null)
-                     && is_string($entry['hash'] ?? null)
-                  ) {
-                     $files[$path] = [
-                        'mtime' => $entry['mtime'],
-                        'size' => $entry['size'],
-                        'ino' => $entry['ino'],
-                        'dev' => $entry['dev'],
-                        'hash' => $entry['hash']
-                     ];
+            /** @var array<string,array{mtime:int,size:int,ino:int,dev:int,hash:string}> $files */
+            $files = [];
+            $filesJson = is_string($decoded['files'] ?? null) ? $decoded['files'] : '';
+            if ($filesJson !== '') {
+               $parsed = json_decode($filesJson, true);
+               if (is_array($parsed)) {
+                  foreach ($parsed as $path => $entry) {
+                     if (
+                        is_string($path)
+                        && is_array($entry)
+                        && is_int($entry['mtime'] ?? null)
+                        && is_int($entry['size'] ?? null)
+                        && is_int($entry['ino'] ?? null)
+                        && is_int($entry['dev'] ?? null)
+                        && is_string($entry['hash'] ?? null)
+                     ) {
+                        $files[$path] = [
+                           'mtime' => $entry['mtime'],
+                           'size' => $entry['size'],
+                           'ino' => $entry['ino'],
+                           'dev' => $entry['dev'],
+                           'hash' => $entry['hash']
+                        ];
+                     }
                   }
                }
             }
+
+            return $files;
          }
 
-         return $files;
-      }
+         $exitCode = is_int($decoded['exit'] ?? null) ? $decoded['exit'] : -1;
+         $signaled = ($decoded['signaled'] ?? false) === true;
+         $termSig = is_int($decoded['termsig'] ?? null) ? $decoded['termsig'] : 0;
+         $cleanShutdown = ($decoded['shutdown'] ?? false) === true;
 
-      $exitCode = is_int($decoded['exit'] ?? null) ? $decoded['exit'] : -1;
-      $signaled = ($decoded['signaled'] ?? false) === true;
-      $termSig = is_int($decoded['termsig'] ?? null) ? $decoded['termsig'] : 0;
-      $cleanShutdown = ($decoded['shutdown'] ?? false) === true;
+         $Normalize = static function (string $encoded): string {
+            if ($encoded === '') {
+               return '';
+            }
+            $rawText = base64_decode($encoded, true);
+            if (is_string($rawText) === false) {
+               return '';
+            }
+            $plain = (string) preg_replace('/\e\[[0-9;?]*[ -\/]*[@-~]/', '', $rawText);
+            $collapsed = (string) preg_replace('/\s*\|\s*(?:\|\s*)+/', ' | ', str_replace(["\r\n", "\r", "\n"], ' | ', $plain));
+            return trim((string) preg_replace('/[ \t]{2,}/', ' ', $collapsed), " \t|");
+         };
+         $Trim = static function (string $text, int $budget, int $headPercent): string {
+            if (strlen($text) <= $budget) {
+               return $text;
+            }
+            $headLen = (int) (($budget - 5) * $headPercent / 100);
+            $tailLen = ($budget - 5) - $headLen;
+            $head = substr($text, 0, $headLen);
+            $tail = substr($text, -$tailLen);
+            return "{$head} ... {$tail}";
+         };
 
-      $Normalize = static function (string $encoded): string {
-         if ($encoded === '') {
-            return '';
-         }
-         $rawText = base64_decode($encoded, true);
-         if (is_string($rawText) === false) {
-            return '';
-         }
-         $plain = (string) preg_replace('/\e\[[0-9;?]*[ -\/]*[@-~]/', '', $rawText);
-         $collapsed = (string) preg_replace('/\s*\|\s*(?:\|\s*)+/', ' | ', str_replace(["\r\n", "\r", "\n"], ' | ', $plain));
-         return trim((string) preg_replace('/[ \t]{2,}/', ' ', $collapsed), " \t|");
-      };
-      $Trim = static function (string $text, int $budget, int $headPercent): string {
-         if (strlen($text) <= $budget) {
-            return $text;
-         }
-         $headLen = (int) (($budget - 5) * $headPercent / 100);
-         $tailLen = ($budget - 5) - $headLen;
-         $head = substr($text, 0, $headLen);
-         $tail = substr($text, -$tailLen);
-         return "{$head} ... {$tail}";
-      };
+         $errFdText = $Normalize(is_string($decoded['errFd'] ?? null) ? $decoded['errFd'] : '');
+         $errText = $Normalize(is_string($decoded['err'] ?? null) ? $decoded['err'] : '');
+         $outText = $Normalize(is_string($decoded['out'] ?? null) ? $decoded['out'] : '');
 
-      $errFdText = $Normalize(is_string($decoded['errFd'] ?? null) ? $decoded['errFd'] : '');
-      $errText = $Normalize(is_string($decoded['err'] ?? null) ? $decoded['err'] : '');
-      $outText = $Normalize(is_string($decoded['out'] ?? null) ? $decoded['out'] : '');
-
-      // ! Dedicated error channel (FD 4) always takes priority over stdout/stderr
-      //   so verbose startup output never buries syntax/fatal errors.
-      if ($errFdText !== '') {
-         $summary = $Trim($errFdText, 950, 75);
-      }
-      else if ($errText !== '' && $outText !== '') {
-         $errSummary = $Trim($errText, 480, 25);
-         $outSummary = $Trim($outText, 480, 75);
-         $summary = "{$errSummary} | {$outSummary}";
-      }
-      else if ($errText !== '') {
-         $summary = $Trim($errText, 1000, 35);
-      }
-      else if ($outText !== '') {
-         $summary = $Trim($outText, 1000, 65);
-      }
-      else {
-         $summary = '';
-      }
-
-      if ($summary !== '') {
-         $detail = Reporter::defuse($summary);
-         if ($exitCode >= 0) {
-            $Log("@\\;Reload aborted: new version failed preflight check (exit {$exitCode}): {$detail}@\\;");
+         // ! Dedicated error channel (FD 4) always takes priority over stdout/stderr
+         //   so verbose startup output never buries syntax/fatal errors.
+         if ($errFdText !== '') {
+            $summary = $Trim($errFdText, 950, 75);
          }
-         else if ($signaled && $termSig > 0 && $termSig !== SIGKILL) {
-            $Log("@\\;Reload aborted: new version failed preflight check (signal {$termSig}): {$detail}@\\;");
+         else if ($errText !== '' && $outText !== '') {
+            $errSummary = $Trim($errText, 480, 25);
+            $outSummary = $Trim($outText, 480, 75);
+            $summary = "{$errSummary} | {$outSummary}";
          }
-         else if ($signaled && $termSig === SIGKILL && $cleanShutdown === false) {
-            $Log("@\\;Reload aborted: new version failed preflight check: {$detail} (signal 9)@\\;");
+         else if ($errText !== '') {
+            $summary = $Trim($errText, 1000, 35);
          }
-         else if ($cleanShutdown) {
-            $Log("@\\;Reload aborted: new version failed preflight check: {$detail} (exited before reaching Server::start())@\\;");
+         else if ($outText !== '') {
+            $summary = $Trim($outText, 1000, 65);
          }
          else {
-            $Log("@\\;Reload aborted: new version failed preflight check: {$detail}@\\;");
+            $summary = '';
          }
-      }
-      else if ($exitCode === 0 || $cleanShutdown) {
-         $Log('@\;Reload aborted: new version exited before reaching Server::start() during preflight check.@\;');
-      }
-      else if ($signaled && $termSig > 0) {
-         $Log("@\\;Reload aborted: new version failed preflight check (signal {$termSig}).@\\;");
-      }
-      else {
-         $Log("@\\;Reload aborted: new version failed preflight check (exit {$exitCode}).@\\;");
-      }
 
-      return null;
+         if ($summary !== '') {
+            $detail = Reporter::defuse($summary);
+            if ($exitCode >= 0) {
+               $Log("@\\;Reload aborted: new version failed preflight check (exit {$exitCode}): {$detail}@\\;");
+            }
+            else if ($signaled && $termSig > 0 && $termSig !== SIGKILL) {
+               $Log("@\\;Reload aborted: new version failed preflight check (signal {$termSig}): {$detail}@\\;");
+            }
+            else if ($signaled && $termSig === SIGKILL && $cleanShutdown === false) {
+               $Log("@\\;Reload aborted: new version failed preflight check: {$detail} (signal 9)@\\;");
+            }
+            else if ($cleanShutdown) {
+               $Log("@\\;Reload aborted: new version failed preflight check: {$detail} (exited before reaching Server::start())@\\;");
+            }
+            else {
+               $Log("@\\;Reload aborted: new version failed preflight check: {$detail}@\\;");
+            }
+         }
+         else if ($exitCode === 0 || $cleanShutdown) {
+            $Log('@\;Reload aborted: new version exited before reaching Server::start() during preflight check.@\;');
+         }
+         else if ($signaled && $termSig > 0) {
+            $Log("@\\;Reload aborted: new version failed preflight check (signal {$termSig}).@\\;");
+         }
+         else {
+            $Log("@\\;Reload aborted: new version failed preflight check (exit {$exitCode}).@\\;");
+         }
+
+         return null;
+      }
    }
 
    /**
@@ -1505,6 +1647,40 @@ PHP;
       }
 
       return @stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+   }
+
+   /**
+    * Close open local `plainfile` stream resources (excluding standard streams
+    * and `php://` streams) before self-`SIGKILL` so `tmpfile()` temporary
+    * files created during boot are unlinked cleanly instead of leaking.
+    */
+   private static function close (): void
+   {
+      if (function_exists('get_resources') === false) {
+         return;
+      }
+
+      try {
+         foreach (get_resources('stream') as $Stream) {
+            if (
+               (defined('STDIN') && $Stream === STDIN)
+               || (defined('STDOUT') && $Stream === STDOUT)
+               || (defined('STDERR') && $Stream === STDERR)
+            ) {
+               continue;
+            }
+            $meta = @stream_get_meta_data($Stream);
+            // @phpstan-ignore nullCoalesce.offset (Socket/pipe/data: streams omit wrapper_type at runtime despite PHPStan's stub)
+            $wrapper = $meta['wrapper_type'] ?? '';
+            $URI = is_string($meta['uri'] ?? null) ? $meta['uri'] : '';
+            if ($wrapper !== 'plainfile' || str_starts_with($URI, 'php://')) {
+               continue;
+            }
+            @fclose($Stream);
+         }
+      }
+      catch (Throwable) {
+      }
    }
 
    /**

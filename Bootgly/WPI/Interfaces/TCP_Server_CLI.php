@@ -18,12 +18,14 @@ use const LOCK_NB;
 use const LOCK_UN;
 use const MSG_CTRUNC;
 use const MSG_TRUNC;
+use const OPENSSL_KEYTYPE_RSA;
 use const P_PID;
 use const PCNTL_EINTR;
 use const PCNTL_EPERM;
 use const PHP_BINARY;
 use const PHP_OS_FAMILY;
 use const PHP_SAPI;
+use const POSIX_F_OK;
 use const SCM_RIGHTS;
 use const SIG_BLOCK;
 use const SIG_DFL;
@@ -85,6 +87,7 @@ use function array_keys;
 use function array_map;
 use function array_merge;
 use function array_pad;
+use function array_pop;
 use function array_search;
 use function array_slice;
 use function array_unique;
@@ -146,9 +149,14 @@ use function microtime;
 use function min;
 use function mkdir;
 use function net_get_interfaces;
+use function openssl_csr_new;
+use function openssl_csr_sign;
 use function openssl_error_string;
+use function openssl_pkey_export;
 use function openssl_pkey_get_private;
+use function openssl_pkey_new;
 use function openssl_x509_check_private_key;
+use function openssl_x509_export;
 use function openssl_x509_fingerprint;
 use function openssl_x509_read;
 use function pack;
@@ -166,6 +174,7 @@ use function pcntl_wexitstatus;
 use function pcntl_wifexited;
 use function pcntl_wifsignaled;
 use function pcntl_wtermsig;
+use function posix_access;
 use function posix_get_last_error;
 use function posix_geteuid;
 use function posix_getgid;
@@ -246,6 +255,7 @@ use Closure;
 use Exception;
 use InvalidArgumentException;
 use LogicException;
+use OpenSSLCertificateSigningRequest;
 use RuntimeException;
 use SensitiveParameter;
 use Socket;
@@ -1343,33 +1353,119 @@ class TCP_Server_CLI implements Servers
 
       // ! Capture the launch command NOW — before any daemon chdir — so reload()
       //   can re-exec a faithful copy of this master later (fresh PHP image =
-      //   reloaded code, same PID). get_included_files()[0] is the absolute entry
-      //   script, so it survives a working-directory change.
+      //   reloaded code, same PID). Preserve the invoked path from `argv[0]`
+      //   (anchored against launch `getcwd()`, without resolving symlinks)
+      //   whenever it stats to the same `(dev, ino)` as `get_included_files()[0]`,
+      //   so symlink-flip deploys (`php atual/servidor.php`) load the new target
+      //   on reload while `$scriptOrigin` retains the resolved launch inode so
+      //   `Preflight::replace()` still closes the old entry-script FD.
       $Included = get_included_files();
       self::$binary = PHP_BINARY;
       // ! Before the process title is set: it is written over the command line
       self::$options = Interpreter::inspect();
       /** @var array<int,string> $argv */
       $argv = $_SERVER['argv'] ?? [];
+      $cwd = getcwd() ?: '';
+      $resolvedEntry = $Included[0] ?? ($argv[0] ?? '');
+      $originStat = false;
+      $originReal = false;
+      if ($resolvedEntry !== '') {
+         clearstatcache(true, $resolvedEntry);
+         $originStat = @stat($resolvedEntry);
+         $originReal = @realpath($resolvedEntry);
+      }
+
+      $entry = $resolvedEntry;
+      $invoked = $argv[0] ?? '';
+      if ($invoked !== '' && is_array($originStat)) {
+         $handoffPath = getenv(self::RELOAD_HANDOFF_PATH);
+         $handoffToken = getenv(self::RELOAD_HANDOFF_TOKEN);
+         $handoffPid = getenv(self::RELOAD_HANDOFF_PID);
+         $reloading = is_string($handoffPath) && $handoffPath !== '' && strlen($handoffPath) <= self::RELOAD_HANDOFF_MAX_PATH
+            && is_string($handoffToken) && preg_match('/^[a-f0-9]{64}$/D', $handoffToken) === 1
+            && is_string($handoffPid) && preg_match('/^[1-9][0-9]*$/D', $handoffPid) === 1
+            && (int) $handoffPid >= 2;
+
+         /** @var array<int,string> $candidates */
+         $candidates = [];
+         if ($invoked[0] === '/') {
+            $candidates[] = $invoked;
+         }
+         else {
+            if ($cwd !== '') {
+               $candidates[] = rtrim($cwd, '/') . "/{$invoked}";
+            }
+            $pwd = $_SERVER['PWD'] ?? null;
+            if (is_string($pwd) && $pwd !== '' && $pwd[0] === '/' && $pwd !== $cwd) {
+               $candidates[] = rtrim($pwd, '/') . "/{$invoked}";
+            }
+         }
+
+         $matched = false;
+         $fallbackSymlink = null;
+         foreach ($candidates as $candidate) {
+            $parts = [];
+            foreach (explode('/', $candidate) as $segment) {
+               if ($segment === '' || $segment === '.') {
+                  continue;
+               }
+               if ($segment === '..') {
+                  if ($parts !== []) {
+                     $last = $parts[count($parts) - 1];
+                     if ($last !== '..') {
+                        $prefix = '/' . implode('/', $parts);
+                        if (is_link($prefix) === false) {
+                           array_pop($parts);
+                           continue;
+                        }
+                     }
+                  }
+                  else {
+                     continue;
+                  }
+               }
+               $parts[] = $segment;
+            }
+            $normalized = '/' . implode('/', $parts);
+            clearstatcache(true, $normalized);
+            $invokedStat = @stat($normalized);
+            if (
+               is_array($invokedStat)
+               && (int) $invokedStat['dev'] === (int) $originStat['dev']
+               && (int) $invokedStat['ino'] === (int) $originStat['ino']
+            ) {
+               $entry = $normalized;
+               $matched = true;
+               break;
+            }
+            if (
+               $reloading
+               && $fallbackSymlink === null
+               && is_file($normalized)
+               && ($normReal = @realpath($normalized)) !== false
+               && $normReal !== $normalized
+            ) {
+               $fallbackSymlink = $normalized;
+            }
+         }
+         if ($matched === false && $fallbackSymlink !== null) {
+            $entry = $fallbackSymlink;
+         }
+      }
+
       self::$argv = array_merge(
-         [$Included[0] ?? ($argv[0] ?? '')],
+         [$entry],
          array_slice($argv, 1)
       );
       self::$scriptOrigin = [];
-      $entryOrigin = self::$argv[0];
-      if ($entryOrigin !== '') {
-         clearstatcache(true, $entryOrigin);
-         $originStat = @stat($entryOrigin);
-         $originReal = @realpath($entryOrigin);
-         if (is_array($originStat)) {
-            self::$scriptOrigin['dev'] = (int) $originStat['dev'];
-            self::$scriptOrigin['ino'] = (int) $originStat['ino'];
-         }
-         if (is_string($originReal)) {
-            self::$scriptOrigin['real'] = $originReal;
-         }
+      if (is_array($originStat)) {
+         self::$scriptOrigin['dev'] = (int) $originStat['dev'];
+         self::$scriptOrigin['ino'] = (int) $originStat['ino'];
       }
-      self::$directory = getcwd() ?: '';
+      if (is_string($originReal)) {
+         self::$scriptOrigin['real'] = $originReal;
+      }
+      self::$directory = $cwd;
       // ! Snapshot the launcher's signal mask before receive() — a reload
       //   replaces this with the original mask carried in the relay envelope.
       //   SIG_BLOCK rejects an empty list in PHP, so probe with SIGWINCH and
@@ -3463,11 +3559,13 @@ class TCP_Server_CLI implements Servers
 
    /**
     * Release every cross-installation per-port reservation lock held by this
-    * process. Pass `$release: false` in a forked parent launcher (`detach()`)
-    * so `flock()` handles are closed without `LOCK_UN`, keeping the daemon
-    * child's Open File Description lock intact until `listen()` binds.
+    * process. Pass `$release: false` in forked children (e.g. `detach()`,
+    * `reclaim()`, `attend()`, `issue()`) so `flock()` handles are closed
+    * without `LOCK_UN`, keeping the master's Open File Description lock intact
+    * while releasing any inherited Tier 2 abstract UNIX bind-lock socket
+    * before `listen()` binds.
     */
-   private function unlock (bool $release = true): void
+   protected function unlock (bool $release = true): void
    {
       foreach ($this->portLocks as $Lock) {
          if ($Lock instanceof Socket) {
@@ -3490,9 +3588,10 @@ class TCP_Server_CLI implements Servers
     * validity, certificate/key match, `SNI_server_certs` entries, `cafile` /
     * `capath` when `verify_peer` is omitted or enabled, and a loopback OpenSSL
     * handshake probe. Managed (Auto-TLS) listeners validate `cafile`/`capath`
-    * always and, whenever an active stored certificate already exists, probe
-    * the full TLS options (`ciphers`, `cafile`, `capath`, etc.) read-only
-    * without mutating the Auto-TLS store.
+    * always and probe the full TLS options (`ciphers`, `cafile`, `capath`,
+    * etc.) read-only without mutating the Auto-TLS store — using an active
+    * stored certificate when present, or a throwaway self-signed RSA keypair
+    * in a temporary directory outside the Auto-TLS store when unseeded.
     *
     * @return null|string Null when all TLS endpoints are valid; exact error message otherwise.
     */
@@ -3738,6 +3837,117 @@ class TCP_Server_CLI implements Servers
                if ($this->probe($probeSecure, $firstSniCertPEM, $probeHost) === false) {
                   $detail = $this->probeError !== '' ? " ({$this->probeError})" : '';
                   return "TLS listener {$address} failed OpenSSL handshake probe{$detail} (check certificate, ciphers, SNI_server_certs, or client verification options).";
+               }
+            }
+            else if ($isManaged && $skipManagedCert === false) {
+               // ? Unseeded Auto-TLS listener (first enable or new domain set):
+               //   generate a throwaway self-signed RSA keypair outside the
+               //   Auto-TLS store so OpenSSL `options` (e.g. `ciphers`) are
+               //   probed during preflight without mutating the Auto-TLS store.
+               $vetDir = null;
+               $vetCnf = null;
+               $vetFile = null;
+               try {
+                  $owner = posix_getpid();
+                  $vetTicks = Preflight::tick($owner);
+                  $vetPrefix = $vetTicks !== null
+                     ? "bootgly-vet-{$owner}-{$vetTicks}"
+                     : "bootgly-vet-{$owner}";
+                  foreach (static::shelve() as $shelf) {
+                     $candidate = "{$shelf}/{$vetPrefix}-" . bin2hex(random_bytes(8));
+                     $previousMask = umask(0077);
+                     $created = @mkdir($candidate, 0700);
+                     umask($previousMask);
+                     if ($created) {
+                        $vetDir = $candidate;
+                        break;
+                     }
+                  }
+                  if ($vetDir === null) {
+                     return "TLS listener {$address} could not create a temporary directory to probe Auto-TLS options.";
+                  }
+
+                  $vetCnf = "{$vetDir}/openssl.cnf";
+                  $cnfBody = "[req]\ndistinguished_name = dn\n[dn]\n";
+                  $previousMask = umask(0177);
+                  try {
+                     $CnfHandle = @fopen($vetCnf, 'x+b');
+                  }
+                  finally {
+                     umask($previousMask);
+                  }
+                  if (is_resource($CnfHandle) === false) {
+                     return "TLS listener {$address} could not write temporary OpenSSL config to probe Auto-TLS options.";
+                  }
+                  $cnfWritten = @fwrite($CnfHandle, $cnfBody);
+                  $cnfFlushed = @fflush($CnfHandle);
+                  fclose($CnfHandle);
+                  if ($cnfWritten !== strlen($cnfBody) || $cnfFlushed === false) {
+                     return "TLS listener {$address} could not write temporary OpenSSL config to probe Auto-TLS options.";
+                  }
+
+                  $args = [
+                     'digest_alg' => 'sha256',
+                     'config' => $vetCnf
+                  ];
+                  $Key = @openssl_pkey_new([
+                     'private_key_bits' => 2048,
+                     'private_key_type' => OPENSSL_KEYTYPE_RSA
+                  ]);
+                  $Request = $Key !== false
+                     ? @openssl_csr_new(['commonName' => 'localhost'], $Key, $args)
+                     : false;
+                  $X509 = $Request instanceof OpenSSLCertificateSigningRequest
+                     ? @openssl_csr_sign($Request, null, $Key, 1, $args)
+                     : false;
+                  $vetCert = '';
+                  $vetKey = '';
+                  if (
+                     $Key === false
+                     || $X509 === false
+                     || @openssl_x509_export($X509, $vetCert) === false
+                     || @openssl_pkey_export($Key, $vetKey) === false
+                  ) {
+                     return "TLS listener {$address} could not generate a temporary certificate to probe Auto-TLS options.";
+                  }
+
+                  $vetFile = "{$vetDir}/probe.pem";
+                  $combined = "{$vetCert}{$vetKey}";
+                  $previousMask = umask(0177);
+                  try {
+                     $PemHandle = @fopen($vetFile, 'x+b');
+                  }
+                  finally {
+                     umask($previousMask);
+                  }
+                  if (is_resource($PemHandle) === false) {
+                     return "TLS listener {$address} could not write a temporary certificate to probe Auto-TLS options.";
+                  }
+                  $pemWritten = @fwrite($PemHandle, $combined);
+                  $pemFlushed = @fflush($PemHandle);
+                  fclose($PemHandle);
+                  if ($pemWritten !== strlen($combined) || $pemFlushed === false) {
+                     return "TLS listener {$address} could not write a temporary certificate to probe Auto-TLS options.";
+                  }
+                  @chmod($vetFile, 0600);
+
+                  $probeSecure['local_cert'] = $vetFile;
+                  $probeSecure['local_pk'] = $vetFile;
+                  if ($this->probe($probeSecure, $vetCert) === false) {
+                     $detail = $this->probeError !== '' ? " ({$this->probeError})" : '';
+                     return "TLS listener {$address} failed OpenSSL handshake probe{$detail} (check certificate, ciphers, SNI_server_certs, or client verification options).";
+                  }
+               }
+               finally {
+                  if ($vetFile !== null) {
+                     @unlink($vetFile);
+                  }
+                  if ($vetCnf !== null) {
+                     @unlink($vetCnf);
+                  }
+                  if ($vetDir !== null) {
+                     @rmdir($vetDir);
+                  }
                }
             }
          }
@@ -6191,6 +6401,10 @@ class TCP_Server_CLI implements Servers
    {
       $this->sealError = '';
       $owner = posix_getpid();
+      $ticks = Preflight::tick($owner);
+      $prefix = $ticks !== null
+         ? "bootgly-tls-{$owner}-{$ticks}"
+         : "bootgly-tls-{$owner}";
       try {
          $this->sweep();
          $token = bin2hex(random_bytes(16));
@@ -6206,7 +6420,7 @@ class TCP_Server_CLI implements Servers
 
       $shelves = static::shelve();
       foreach ($shelves as $base) {
-         $directory = "{$base}/bootgly-tls-{$owner}-{$token}";
+         $directory = "{$base}/{$prefix}-{$token}";
          if (@mkdir($directory, 0700) === false) {
             continue;
          }
@@ -6308,7 +6522,7 @@ class TCP_Server_CLI implements Servers
          }
          $name = basename($directory);
          if (
-            preg_match('/^bootgly-tls-(\d+)-[a-f0-9]{32}$/', $name, $matches) !== 1
+            preg_match('/^bootgly-tls-(\d+)(?:-(\d+))?-[a-f0-9]{32}$/D', $name, $matches) !== 1
             || is_link($directory)
             || is_dir($directory) === false
          ) {
@@ -6320,9 +6534,25 @@ class TCP_Server_CLI implements Servers
          }
 
          $PID = (int) $matches[1];
-         $artifactTime = max((int) $metadata['mtime'], (int) $metadata['ctime']);
-         if (Preflight::check($PID, $artifactTime)) {
-            continue;
+         if (isSet($matches[2])) {
+            $liveTicks = Preflight::tick($PID);
+            if ($liveTicks !== null) {
+               if ($liveTicks === (int) $matches[2]) {
+                  continue;
+               }
+            }
+            else if (is_dir('/proc/self') === false) {
+               $artifactTime = max((int) $metadata['mtime'], (int) $metadata['ctime']);
+               if (Preflight::check($PID, $artifactTime)) {
+                  continue;
+               }
+            }
+         }
+         else {
+            $artifactTime = max((int) $metadata['mtime'], (int) $metadata['ctime']);
+            if (Preflight::check($PID, $artifactTime)) {
+               continue;
+            }
          }
 
          $entries = @scandir($directory);
@@ -8193,7 +8423,10 @@ class TCP_Server_CLI implements Servers
             }
             if (is_array($decoded) && isSet($decoded['artifacts']) && is_array($decoded['artifacts'])) {
                $euid = posix_geteuid();
-               $pattern = '/^bootgly-tls-' . posix_getpid() . '-[a-f0-9]{32}$/D';
+               $selfPid = posix_getpid();
+               $selfTicks = Preflight::tick($selfPid);
+               $shelves = static::shelve();
+               $pattern = '/^bootgly-tls-' . $selfPid . '(?:-(\d+))?-[a-f0-9]{32}$/D';
                /** @var array<string,string> $verified */
                $verified = [];
                foreach ($decoded['artifacts'] as $candidate) {
@@ -8209,10 +8442,11 @@ class TCP_Server_CLI implements Servers
                   $name = basename($candidate);
                   $parent = dirname($candidate);
                   if (
-                     preg_match($pattern, $name) !== 1
+                     preg_match($pattern, $name, $artifactMatches) !== 1
+                     || (isSet($artifactMatches[1]) && $artifactMatches[1] !== '' && $selfTicks !== null && (int) $artifactMatches[1] !== $selfTicks)
                      || $parent === '/'
                      || $candidate !== "{$parent}/{$name}"
-                     || realpath($parent) !== $parent
+                     || (realpath($parent) !== $parent && in_array($parent, $shelves, true) === false)
                   ) {
                      continue;
                   }
@@ -8706,10 +8940,40 @@ class TCP_Server_CLI implements Servers
 
       // ? Validate the captured launch command BEFORE tearing down workers, so a
       //   bad capture can never leave the service running without any worker.
+      //   When a root launch used a symlink path whose parent directory is no
+      //   longer traversable after demotion (EACCES = 13), fall back to the
+      //   resolved target captured at startup with a warning. A missing or
+      //   dangling symlink (ENOENT) refuses cleanly without mutating $argv[0].
       $entry = self::$argv[0] ?? '';
+      if ($entry !== '') {
+         clearstatcache(true, $entry);
+      }
       if ($entry === '' || is_file($entry) === false) {
-         $this->Logger->log(error: "Reload aborted: entry script '{$entry}' not found.@\\;");
-         return;
+         $fallback = self::$scriptOrigin['real'] ?? '';
+         if ($fallback !== '') {
+            clearstatcache(true, $fallback);
+         }
+         if (
+            $entry !== ''
+            && function_exists('posix_access')
+            && function_exists('posix_get_last_error')
+            && defined('POSIX_F_OK')
+            && posix_access($entry, POSIX_F_OK) === false
+            && posix_get_last_error() === 13
+            && $fallback !== ''
+            && $fallback !== $entry
+            && is_file($fallback)
+         ) {
+            $this->Logger->log(
+               warning: "@\\;Reload: invoked entry script '{$entry}' is not accessible after demotion; falling back to resolved launch path '{$fallback}'.@\\;"
+            );
+            $entry = $fallback;
+            self::$argv[0] = $fallback;
+         }
+         else {
+            $this->Logger->log(error: "Reload aborted: entry script '{$entry}' not found.@\\;");
+            return;
+         }
       }
 
       // ? Check pending stop BEFORE starting any reload preflight.
@@ -8857,6 +9121,8 @@ class TCP_Server_CLI implements Servers
       //   / TCP-123) BEFORE masking signals, stopping auxiliary processes or
       //   draining workers so a syntax error, bad config or missing TLS file
       //   leaves the running server completely untouched.
+      clearstatcache(true);
+      $entryBefore = realpath($entry);
       $capturedFiles = $this->prove();
       if ($capturedFiles === null) {
          if ($this->stopPending > 0 || $this->Process->stopping) {
@@ -8864,6 +9130,36 @@ class TCP_Server_CLI implements Servers
          }
 
          return;
+      }
+
+      // ? Detect symlink-flip drift during the preflight window itself (even
+      //   when releases hardlink an unchanged entry script via `cp -al`): if
+      //   `$entry` now resolves outside the proved manifest, re-prove once
+      //   before draining workers.
+      $provedEntry = $capturedFiles !== []
+         ? array_key_first($capturedFiles)
+         : (is_string($entryBefore) ? $entryBefore : null);
+      clearstatcache(true);
+      $currentEntry = realpath($entry);
+      $entryDrifted = is_string($provedEntry) && $provedEntry !== ''
+         && (
+            $currentEntry === false
+            || ($currentEntry !== $provedEntry && isSet($capturedFiles[$currentEntry]) === false)
+         );
+      if ($entryDrifted) {
+         clearstatcache(true);
+         $entryBefore = realpath($entry);
+         $capturedFiles = $this->prove();
+         if ($capturedFiles === null) {
+            if ($this->stopPending > 0 || $this->Process->stopping) {
+               $this->halt();
+            }
+
+            return;
+         }
+         $provedEntry = $capturedFiles !== []
+            ? array_key_first($capturedFiles)
+            : (is_string($entryBefore) ? $entryBefore : null);
       }
 
       // ! Hold every signal until the exec: from here a stop stays pending in
@@ -9004,11 +9300,20 @@ class TCP_Server_CLI implements Servers
          return;
       }
 
-      // ? Item 48: if any loaded file changed on disk while workers were
-      //   draining, re-run preflight before `pcntl_exec()`. If the changed
-      //   files fail preflight, cancel the relay and respawn the live workers
-      //   from the current in-memory image so the server stays up.
-      if ($capturedFiles !== [] && Preflight::compare($capturedFiles)) {
+      // ? Item 48 / R1-02: if any loaded file changed on disk OR the invoked
+      //   entry symlink flipped to a different release while workers were
+      //   draining (including hardlinked entry scripts), re-run preflight
+      //   before `pcntl_exec()`. If the changed files fail preflight, cancel
+      //   the relay and respawn the live workers from the current in-memory
+      //   image so the server stays up.
+      clearstatcache(true);
+      $currentEntry = realpath($entry);
+      $entryDrifted = is_string($provedEntry) && $provedEntry !== ''
+         && (
+            $currentEntry === false
+            || ($currentEntry !== $provedEntry && isSet($capturedFiles[$currentEntry]) === false)
+         );
+      if (($capturedFiles !== [] && Preflight::compare($capturedFiles)) || $entryDrifted) {
          $rechecked = $this->prove(rechecking: true, stops: $Stops);
          if ($rechecked === null) {
             $this->cancel();

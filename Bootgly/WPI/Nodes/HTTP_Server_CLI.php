@@ -62,6 +62,7 @@ use function dirname;
 use function explode;
 use function fclose;
 use function feof;
+use function fflush;
 use function file_get_contents;
 use function flock;
 use function fopen;
@@ -82,6 +83,7 @@ use function intdiv;
 use function is_a;
 use function is_array;
 use function is_dir;
+use function is_executable;
 use function is_file;
 use function is_finite;
 use function is_int;
@@ -117,7 +119,10 @@ use function posix_getpid;
 use function posix_getppid;
 use function posix_getpwnam;
 use function posix_getuid;
+use function posix_initgroups;
 use function posix_kill;
+use function posix_setgid;
+use function posix_setuid;
 use function posix_strerror;
 use function preg_match;
 use function preg_split;
@@ -753,6 +758,26 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                );
             }
             $Snapshot = $AutoTLS->snapshot();
+            // ? When `$AutoTLS->path` does not exist yet or no valid unexpired
+            //   certificate is stored, real boot will create directories and
+            //   write a bootstrap cert. Verify without creating anything that
+            //   no existing path component is a symlink and that the nearest
+            //   existing ancestor is a writable directory (under the runtime
+            //   identity when launching as root).
+            $pathTarget = rtrim($AutoTLS->path, '/');
+            clearstatcache(true, $pathTarget);
+            $pathMissing = @lstat($pathTarget) === false;
+            if ($pathMissing || $Snapshot === null || $Snapshot->expires <= time()) {
+               $probeTarget = $pathMissing
+                  ? $pathTarget
+                  : rtrim($AutoTLS->Certificates->path, '/');
+               $pathError = $this->inspect($probeTarget, $user, $group);
+               if ($pathError !== null) {
+                  throw new RuntimeException(
+                     "Auto-TLS storage directory `{$AutoTLS->path}` cannot be prepared: {$pathError}"
+                  );
+               }
+            }
          }
          else {
             $AutoTLS->forge();
@@ -1641,6 +1666,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $Project = BOOTGLY_PROJECT;
          $Project->detached = true;
       }
+      $this->unlock(release: false);
       $this->Process->State->detach();
       Downloads::destroy();
       $AutoTLS = $this->AutoTLS;
@@ -3347,6 +3373,132 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    }
 
    /**
+    * Verify without creating any directory that `$target` crosses no existing
+    * symlink and that its nearest existing ancestor is a writable, searchable
+    * directory. When launching as root with a runtime `user`/`group`, performs
+    * the check in a short-lived demoted child matching `TCP_Server_CLI::vet()`.
+    */
+   private function inspect (string $target, null|string $user, null|string $group): null|string
+   {
+      $Probe = static function (string $path): null|string {
+         $walk = '';
+         foreach (explode('/', trim($path, '/')) as $segment) {
+            if ($segment === '') {
+               continue;
+            }
+            $walk .= "/{$segment}";
+            clearstatcache(true, $walk);
+            $st = @lstat($walk);
+            if ($st === false) {
+               break;
+            }
+            if (((int) $st['mode'] & 0170000) === 0120000) {
+               return "path crosses a symlink at '{$walk}'.";
+            }
+         }
+
+         $cursor = $path;
+         while ($cursor !== '') {
+            clearstatcache(true, $cursor);
+            $st = @lstat($cursor);
+            if (is_array($st)) {
+               if (((int) $st['mode'] & 0170000) === 0120000) {
+                  return "path '{$cursor}' is a symbolic link.";
+               }
+               if (((int) $st['mode'] & 0170000) !== 0040000 || is_dir($cursor) === false) {
+                  return "path '{$cursor}' is not a directory.";
+               }
+               if (is_writable($cursor) === false || is_executable($cursor) === false) {
+                  return "ancestor directory '{$cursor}' is not writable.";
+               }
+
+               return null;
+            }
+            if ($cursor === '/') {
+               break;
+            }
+            $parent = dirname($cursor);
+            if ($parent === $cursor) {
+               break;
+            }
+            $cursor = $parent;
+         }
+
+         return "could not resolve an existing writable ancestor for '{$path}'.";
+      };
+
+      if (posix_getuid() === 0 && $user !== null) {
+         $userInfo = posix_getpwnam($user);
+         if ($userInfo === false) {
+            return "runtime user '{$user}' not found.";
+         }
+         $UID = $userInfo['uid'];
+         $GID = $userInfo['gid'];
+         if ($group !== null) {
+            $groupInfo = posix_getgrnam($group);
+            if ($groupInfo === false) {
+               return "runtime group '{$group}' not found.";
+            }
+            $GID = $groupInfo['gid'];
+         }
+
+         $Pair = @stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         if ($Pair === false) {
+            return "could not create channel to verify Auto-TLS path as runtime user '{$user}'.";
+         }
+         $PID = @pcntl_fork();
+         if ($PID < 0) {
+            fclose($Pair[0]);
+            fclose($Pair[1]);
+
+            return "could not fork process to verify Auto-TLS path as runtime user '{$user}'.";
+         }
+         if ($PID === 0) {
+            fclose($Pair[0]);
+            $result = 'OK';
+            if (
+               @posix_setgid($GID) === false
+               || @posix_initgroups($user, $GID) === false
+               || @posix_setuid($UID) === false
+            ) {
+               $result = "ERR:could not drop privileges to verify Auto-TLS path as runtime user '{$user}'.";
+            }
+            else {
+               $error = $Probe($target);
+               if ($error !== null) {
+                  $result = "ERR:{$error} (as runtime user '{$user}')";
+               }
+            }
+            @fwrite($Pair[1], $result);
+            @fflush($Pair[1]);
+            fclose($Pair[1]);
+            posix_kill(posix_getpid(), SIGKILL);
+         }
+
+         fclose($Pair[1]);
+         stream_set_timeout($Pair[0], 5);
+         $payload = (string) @stream_get_contents($Pair[0], 4096);
+         fclose($Pair[0]);
+         $hasErrno = function_exists('pcntl_get_last_error') && defined('PCNTL_EINTR');
+         do {
+            $reaped = pcntl_waitpid($PID, $status);
+         } while ($reaped === -1 && $hasErrno && pcntl_get_last_error() === PCNTL_EINTR);
+
+         if ($payload !== 'OK') {
+            if (str_starts_with($payload, 'ERR:')) {
+               return substr($payload, 4);
+            }
+
+            return "Auto-TLS storage path verification failed as runtime user '{$user}'.";
+         }
+
+         return null;
+      }
+
+      return $Probe($target);
+   }
+
+   /**
     * Fork the port-80 helper child on the already-bound gate. Never joins
     * `Process->Children` — `recover()` must not refork it as a TLS worker.
     */
@@ -3525,6 +3677,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    private function attend ($Ready, int $master): never
    {
       cli_set_process_title("{$this->process}: ACME helper");
+      $this->unlock(release: false);
       $this->Process->State->detach();
 
       // The helper reads only the challenge spool. Closing its inherited swap
@@ -4187,6 +4340,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $Project->detached = true;
       }
 
+      $this->unlock(release: false);
       $this->Process->State->detach();
       $master = $this->Process->master;
 

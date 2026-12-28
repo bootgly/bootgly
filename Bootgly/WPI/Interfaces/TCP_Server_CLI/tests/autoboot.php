@@ -162,5 +162,7 @@ return new Suite(
       '1.93-bind-exclusivity-tls-validation-preflight',
       // # 1.6.0-beta.3 (Items 41-43, 26, 47-51): preflight shutdown isolation, AutoTLS vet/seal, post-start resilience, localhost + race exclusivity, preflightTimeout + worker respawn, drain drift, script FD hygiene, error FD & PID-reuse/sys_temp_dir key sweep
       '1.94-reload-preflight-exclusivity-and-sweep',
+      // # 1.6.0-beta.4 (Cluster B — Items 56, 57, 51, 59, 60, 42, 58-TCP, 48): boot-fork exit, tick-based btime-immune key sweep, symlink TMPDIR sweep, tmpfile cleanup before SIGKILL, helper bind-lock release, unseeded AutoTLS options/path preflight, symlink-flip deploy reload & mid-preflight drift retry cap
+      '1.95-reload-beta4-regressions-and-autotls',
    ]
 );
