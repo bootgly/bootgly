@@ -57,6 +57,9 @@ class MySQL extends Dialect
    public function check (Capabilities $Capability): bool
    {
       return match ($Capability) {
+         Capabilities::ConflictCondition,
+         Capabilities::ConflictConstraint,
+         Capabilities::DistinctOn,
          Capabilities::FullJoin,
          Capabilities::KeyLock,
          Capabilities::Output,
@@ -68,6 +71,15 @@ class MySQL extends Dialect
          Capabilities::Untargeted,
          Capabilities::Upsert => true,
       };
+   }
+
+   /**
+    * Compile one MySQL null-safe distinct comparison predicate (`<=>`).
+    */
+   public function differ (string $column, string $right, bool $not = false): string
+   {
+      // :
+      return $not ? "{$column} <=> {$right}" : "NOT ({$column} <=> {$right})";
    }
 
    /**
@@ -160,18 +172,36 @@ class MySQL extends Dialect
     * Compile one MySQL upsert limited to a list of updates.
     *
     * MySQL has no conflict target: a row refused by any unique key of the
-    * table is the one updated, so a target or its predicate is refused.
+    * table is the one updated, so a target, predicate, constraint or trailing
+    * update condition is refused.
     *
     * @param array<string,array<int,mixed>> $assignments
     * @param array<int,string> $targets
     * @param array<string,null|array{SQL:string,values:array<int,mixed>}> $updates
     * @param array<int,mixed> $parameters
+    * @param null|array{SQL:string,values:array<int,mixed>} $condition
     */
-   public function reconcile (array $assignments, array $targets, array $updates, null|string $predicate, array &$parameters): string
+   public function reconcile (
+      array $assignments,
+      array $targets,
+      array $updates,
+      null|string $predicate,
+      array &$parameters,
+      null|string $constraint = null,
+      null|array $condition = null
+   ): string
    {
       // ?
       if ($targets !== [] || $predicate !== null) {
          throw new InvalidArgumentException('MySQL has no conflict target: its upsert answers any unique key.');
+      }
+
+      if ($constraint !== null) {
+         throw new InvalidArgumentException('MySQL does not support ON CONFLICT ON CONSTRAINT.');
+      }
+
+      if ($condition !== null) {
+         throw new InvalidArgumentException('MySQL does not support DO UPDATE WHERE conditions.');
       }
 
       $sets = [];

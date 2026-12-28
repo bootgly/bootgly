@@ -21,6 +21,12 @@ enum Capabilities
     * repeats the column or the expression.
     */
    case Alias;
+   /** `ON CONFLICT ... DO UPDATE SET ... WHERE <condition>`. */
+   case ConflictCondition;
+   /** `ON CONFLICT ON CONSTRAINT <name>`. */
+   case ConflictConstraint;
+   /** `SELECT DISTINCT ON (...)`. */
+   case DistinctOn;
    /** `FULL JOIN`. */
    case FullJoin;
    /** The `FOR NO KEY UPDATE` and `FOR KEY SHARE` lock strengths. */

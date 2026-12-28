@@ -11,9 +11,11 @@
 namespace Bootgly\ADI\Databases\SQL\Builder\Dialects;
 
 
+use function array_values;
 use function implode;
 use function str_contains;
 use function substr;
+use Closure;
 
 use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Capabilities;
 use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Matches;
@@ -59,6 +61,9 @@ class PostgreSQL extends Dialect
          // @ `HAVING` never sees an alias.
          Capabilities::Alias,
          Capabilities::Untargeted => false,
+         Capabilities::ConflictCondition,
+         Capabilities::ConflictConstraint,
+         Capabilities::DistinctOn,
          Capabilities::FullJoin,
          Capabilities::KeyLock,
          Capabilities::Lock,
@@ -66,6 +71,30 @@ class PostgreSQL extends Dialect
          Capabilities::Target,
          Capabilities::Upsert => true,
       };
+   }
+
+   /**
+    * Compile one PostgreSQL array membership predicate (`= ANY($n)`).
+    *
+    * Binds the entire list (including an empty array as `{}`) as one array
+    * parameter so every list size shares a single prepared statement and plan.
+    * Under SQL three-valued logic, `NULL = ANY('{}')` evaluates to `FALSE`
+    * (so `NOT (col = ANY('{}'))` matches `NULL` rows too, matching `1 = 1`),
+    * while `NOT (NULL = ANY('{a}'))` evaluates to `NULL` (matching `NOT IN`).
+    *
+    * @param string|Closure():string $column
+    * @param array<array-key,mixed> $values
+    * @param array<int,mixed> $parameters
+    */
+   public function contain (string|Closure $column, array $values, array &$parameters, bool $not = false): string
+   {
+      $left = $column instanceof Closure ? $column() : $column;
+      $placeholder = $this->bind(array_values($values), $parameters);
+
+      // :
+      return $not
+         ? "NOT ({$left} = ANY({$placeholder}))"
+         : "{$left} = ANY({$placeholder})";
    }
 
    /**

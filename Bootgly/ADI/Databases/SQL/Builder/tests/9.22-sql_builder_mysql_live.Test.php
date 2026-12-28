@@ -41,7 +41,15 @@ return new Test(
 
       yield from $scenario(
          new SQL($config),
-         [Capabilities::FullJoin, Capabilities::KeyLock, Capabilities::Output, Capabilities::Target],
+         [
+            Capabilities::ConflictCondition,
+            Capabilities::ConflictConstraint,
+            Capabilities::DistinctOn,
+            Capabilities::FullJoin,
+            Capabilities::KeyLock,
+            Capabilities::Output,
+            Capabilities::Target,
+         ],
          new SQL($config)
       );
    }

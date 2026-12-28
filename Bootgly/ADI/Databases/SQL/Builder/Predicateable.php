@@ -17,6 +17,7 @@ use function implode;
 use function in_array;
 use function is_array;
 use function is_object;
+use function is_scalar;
 use BackedEnum;
 use Closure;
 use InvalidArgumentException;
@@ -31,6 +32,7 @@ use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Operators;
  * SQL builder predicate composition helpers.
  *
  * @phpstan-type Predicate array{column:string|Expression,operator:null|Operators|Matches,value:mixed,junction:Junctions}
+ * @phpstan-type PredicateExists array{exists:object,not:bool,junction:Junctions}
  * @phpstan-type PredicateGroup array{filters:array<int,array<string,mixed>>,junction:Junctions}
  */
 trait Predicateable
@@ -82,7 +84,7 @@ trait Predicateable
     * `$joining` is for an `ON` group, where an identifier value is a column,
     * and `$aliasing` for a `HAVING` that names selected columns by alias.
     *
-    * @param array<int,Predicate|PredicateGroup> $Predicates
+    * @param array<int,Predicate|PredicateExists|PredicateGroup> $Predicates
     * @param array<int,mixed> $parameters
     */
    private function combine (array $Predicates, array &$parameters, bool $joining = false, bool $aliasing = false): string
@@ -93,7 +95,7 @@ trait Predicateable
          $prefix = $index > 0 ? "{$Filter['junction']->value} " : '';
 
          if (isset($Filter['filters'])) {
-            /** @var array<int,Predicate|PredicateGroup> $nested */
+            /** @var array<int,Predicate|PredicateExists|PredicateGroup> $nested */
             $nested = $Filter['filters'];
             $group = $this->combine($nested, $parameters, $joining, $aliasing);
 
@@ -102,6 +104,18 @@ trait Predicateable
             }
 
             $filters[] = "{$prefix}({$group})";
+
+            continue;
+         }
+
+         if (isset($Filter['exists'])) {
+            $Embedded = $Filter['exists'];
+
+            if ($Embedded instanceof self || $Embedded instanceof Query) {
+               $query = $this->embed($Embedded, $parameters);
+               $verb = $Filter['not'] ? 'NOT EXISTS' : 'EXISTS';
+               $filters[] = "{$prefix}{$verb} ({$query})";
+            }
 
             continue;
          }
@@ -124,6 +138,37 @@ trait Predicateable
       $Operator = $Filter['operator'];
       $value = $Filter['value'];
 
+      if ($Operator === Operators::Any || $Operator === Operators::NotAny) {
+         if (is_array($value) === false) {
+            throw new InvalidArgumentException("SQL {$Operator->value} filter requires an array value.");
+         }
+
+         if ($Column instanceof Expression) {
+            $called = false;
+            // @ Defer bound Expression expansion so dialects that fold `[]` to
+            //   `1 = 0` / `1 = 1` never leak orphan left-hand parameters.
+            $left = function () use ($Column, &$parameters, $aliasing, &$called): string {
+               $called = true;
+
+               return ($aliasing ? $this->name($Column) : null) ?? $this->express($Column, $parameters);
+            };
+            $compiled = $this->Dialect->contain($left, $value, $parameters, $Operator === Operators::NotAny);
+
+            // ? Validate bound LHS Expression marks even when folded to `1 = 0` / `1 = 1`,
+            //   without mutating `$parameters`, `$this->expressed` or `$this->embedded`.
+            if ($called === false && $Column->values !== []) {
+               $discard = [];
+               $this->Dialect->express($Column->SQL, $Column->values, $discard);
+            }
+
+            return $compiled;
+         }
+
+         $left = $aliasing || $this->tableAliases !== [] ? $this->target($Column, exact: $aliasing) : $Column;
+
+         return $this->Dialect->contain($left, $value, $parameters, $Operator === Operators::NotAny);
+      }
+
       if ($Column instanceof Expression) {
          $column = ($aliasing ? $this->name($Column) : null) ?? $this->express($Column, $parameters);
       }
@@ -140,6 +185,19 @@ trait Predicateable
          $placeholder = $this->bind($parameters, $value);
 
          return $this->Dialect->match($column, $placeholder, $Operator);
+      }
+
+      if ($Operator === Operators::Distinct || $Operator === Operators::NotDistinct) {
+         if ($value instanceof self || $value instanceof Query) {
+            $right = "({$this->embed($value, $parameters)})";
+         }
+         else {
+            $right = is_object($value)
+               ? $this->relate($value, $parameters, $joining)
+               : $this->Dialect->bind($value, $parameters);
+         }
+
+         return $this->Dialect->differ($column, $right, $Operator === Operators::NotDistinct);
       }
 
       // ?: The common one: `validate()` leaves a single value to comparisons only
@@ -275,8 +333,8 @@ trait Predicateable
 
       // ? Only predicates leave the group: anything else would be dropped.
       foreach ($Group->actions as $action) {
-         if (in_array($action['method'], ['filter', 'match', 'nest'], true) === false) {
-            throw new InvalidArgumentException("SQL group accepts only filter(), match() and nest(), not {$action['method']}().");
+         if (in_array($action['method'], ['exist', 'filter', 'match', 'nest'], true) === false) {
+            throw new InvalidArgumentException("SQL group accepts only exist(), filter(), match() and nest(), not {$action['method']}().");
          }
       }
 
@@ -300,11 +358,13 @@ trait Predicateable
       // ?: A comparison takes any value but a subquery, and a test takes none
       if (is_object($value) === false && is_array($value) === false) {
          $comparing = match ($Operator) {
+            Operators::Distinct,
             Operators::Equal,
             Operators::Greater,
             Operators::GreaterOrEqual,
             Operators::Less,
             Operators::LessOrEqual,
+            Operators::NotDistinct,
             Operators::Unequal => true,
             Operators::IsFalse,
             Operators::IsNotNull,
@@ -318,15 +378,37 @@ trait Predicateable
          }
       }
 
+      $matching = $Operator === Operators::Any || $Operator === Operators::NotAny;
+
+      if ($matching) {
+         if (is_array($value) === false) {
+            throw new InvalidArgumentException("SQL {$Operator->value} filter requires an array value.");
+         }
+
+         foreach ($value as $item) {
+            if ($item !== null && is_scalar($item) === false) {
+               throw new InvalidArgumentException("SQL {$Operator->value} filter accepts only scalar or null elements.");
+            }
+         }
+
+         // ? `NOT (x = ANY(ARRAY[…, NULL]))` is never true: no row and no error.
+         if ($Operator === Operators::NotAny && in_array(null, $value, true)) {
+            throw new InvalidArgumentException('SQL NOT ANY filter cannot hold null: no row would ever match.');
+         }
+
+         return;
+      }
+
       $listing = $Operator === Operators::In || $Operator === Operators::NotIn;
       $ranging = $Operator === Operators::Between || $Operator === Operators::NotBetween;
+      $distincting = $Operator === Operators::Distinct || $Operator === Operators::NotDistinct;
 
       if ($value instanceof self || $value instanceof Query) {
-         if ($listing) {
+         if ($listing || $distincting) {
             return;
          }
 
-         throw new InvalidArgumentException('SQL subquery requires Operators::In or Operators::NotIn.');
+         throw new InvalidArgumentException('SQL subquery requires Operators::In, Operators::NotIn, Operators::Distinct or Operators::NotDistinct.');
       }
 
       if ($ranging && (is_array($value) === false || count($value) !== 2)) {

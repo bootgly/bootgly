@@ -188,6 +188,7 @@ return new Test(
          'lock' => [Locks::Update],
          'order' => [Orders::Asc, $Id],
          'output' => [$Id],
+         'project' => [$Compiled, $Name],
          'reconcile' => [[]],
          'select' => [$Id],
          'set' => [$Id, 1],
@@ -205,7 +206,7 @@ return new Test(
       }
 
       yield assert(
-         assertion: array_diff($fluent, array_keys($calls)) === array_intersect($fluent, ['filter', 'match', 'nest']),
+         assertion: array_diff($fluent, array_keys($calls)) === array_intersect($fluent, ['exist', 'filter', 'match', 'nest']),
          description: 'Every fluent method but the filters is refused in a group: ' . json_encode($fluent)
       );
 

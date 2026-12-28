@@ -38,5 +38,8 @@ return new Suite(
       '9.20-sql_builder_sqlite',
       '9.21-sql_builder_postgresql_live',
       '9.22-sql_builder_mysql_live',
+      '9.23-sql_builder_expressions_subqueries',
+      '9.24-sql_builder_array_any',
+      '9.25-sql_builder_postgresql_arrays_live',
    ]
 );

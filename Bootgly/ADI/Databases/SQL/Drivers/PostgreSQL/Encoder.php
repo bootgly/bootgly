@@ -12,6 +12,7 @@ namespace Bootgly\ADI\Databases\SQL\Drivers\PostgreSQL;
 
 
 use function count;
+use function implode;
 use function is_array;
 use function is_bool;
 use function is_finite;
@@ -25,6 +26,7 @@ use function sprintf;
 use function str_contains;
 use function strlen;
 use function strtolower;
+use function strtr;
 use InvalidArgumentException;
 use SensitiveParameter;
 
@@ -405,7 +407,80 @@ class Encoder
          return (string) $value;
       }
 
-      throw new InvalidArgumentException('PostgreSQL parameter must be scalar or null.');
+      if (is_array($value)) {
+         return $this->compose($value);
+      }
+
+      throw new InvalidArgumentException('PostgreSQL parameter must be scalar, array or null.');
+   }
+
+   /**
+    * Compose one 1D PHP array as a PostgreSQL text-format array literal (`{...}`).
+    *
+    * Values are iterated in order so sparse keys (e.g. from `array_filter()`)
+    * encode cleanly. Every string element is double-quoted and backslash-escaped
+    * (`\` and `"`), keeping empty strings, literal `NULL`/`null`, delimiters,
+    * braces, whitespace and Unicode unambiguous across `text[]`, `varchar[]`,
+    * `char(N)[]`, `uuid[]` and other array column types.
+    *
+    * @param array<array-key,mixed> $values
+    */
+   private function compose (array $values): string
+   {
+      // ?:
+      if ($values === []) {
+         return '{}';
+      }
+
+      $items = [];
+
+      // @@
+      foreach ($values as $item) {
+         if ($item === null) {
+            $items[] = 'NULL';
+
+            continue;
+         }
+
+         if (is_bool($item)) {
+            $items[] = $item ? 't' : 'f';
+
+            continue;
+         }
+
+         if (is_int($item)) {
+            $items[] = (string) $item;
+
+            continue;
+         }
+
+         if (is_float($item)) {
+            $items[] = $this->render($item);
+
+            continue;
+         }
+
+         if (is_string($item)) {
+            if (str_contains($item, "\0")) {
+               throw new InvalidArgumentException('PostgreSQL array string element must not contain a NUL byte.');
+            }
+
+            $escaped = strtr($item, [
+               '\\' => '\\\\',
+               '"' => '\\"',
+            ]);
+            $items[] = "\"{$escaped}\"";
+
+            continue;
+         }
+
+         throw new InvalidArgumentException('PostgreSQL array parameter elements must be scalar or null.');
+      }
+
+      $body = implode(',', $items);
+
+      // :
+      return "{{$body}}";
    }
 
    /**
@@ -428,9 +503,10 @@ class Encoder
       }
 
       // @@ Digits — 17 significant digits always round-trip a double; shorter
-      //    renderings are tried first so ordinary values stay readable.
+      //    renderings are tried first so ordinary values stay readable. `%H`
+      //    stays locale-independent (always `.` decimal point, never `,`).
       foreach ([15, 16, 17] as $digits) {
-         $rendered = sprintf("%.{$digits}G", $value);
+         $rendered = sprintf("%.{$digits}H", $value);
 
          if ((float) $rendered === $value) {
             // :
@@ -439,7 +515,7 @@ class Encoder
       }
 
       // :
-      return sprintf('%.17G', $value);
+      return sprintf('%.17H', $value);
    }
 
    /**

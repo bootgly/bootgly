@@ -61,9 +61,12 @@ class SQLite extends Dialect
       return match ($Capability) {
          // @ It takes the alias, but a column of the same name comes first.
          Capabilities::Alias,
+         Capabilities::ConflictConstraint,
+         Capabilities::DistinctOn,
          Capabilities::KeyLock,
          Capabilities::Lock,
          Capabilities::Output => false,
+         Capabilities::ConflictCondition,
          Capabilities::FullJoin,
          Capabilities::Target,
          Capabilities::Untargeted,

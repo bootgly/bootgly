@@ -89,6 +89,50 @@ abstract class Dialect
    }
 
    /**
+    * Compile one membership predicate against a list of scalar or null values.
+    *
+    * Dialects without native array parameters expand non-empty lists to
+    * `IN` / `NOT IN` and fold empty lists to `1 = 0` / `1 = 1`. When `$column`
+    * is a closure, it is called only if the compiled SQL renders the column so
+    * a bound `Expression` on the left side never leaks orphan parameters.
+    *
+    * @param string|Closure():string $column
+    * @param array<array-key,mixed> $values
+    * @param array<int,mixed> $parameters
+    */
+   public function contain (string|Closure $column, array $values, array &$parameters, bool $not = false): string
+   {
+      // ?: Empty list — constant predicate with zero bound parameters.
+      if ($values === []) {
+         return $not ? '1 = 1' : '1 = 0';
+      }
+
+      $left = $column instanceof Closure ? $column() : $column;
+      $placeholders = [];
+
+      foreach ($values as $value) {
+         $placeholders[] = $this->bind($value, $parameters);
+      }
+
+      $list = implode(', ', $placeholders);
+      $operator = $not ? 'NOT IN' : 'IN';
+
+      // :
+      return "{$left} {$operator} ({$list})";
+   }
+
+   /**
+    * Compile one null-safe distinct comparison predicate.
+    */
+   public function differ (string $column, string $right, bool $not = false): string
+   {
+      $operator = $not ? 'IS NOT DISTINCT FROM' : 'IS DISTINCT FROM';
+
+      // :
+      return "{$column} {$operator} {$right}";
+   }
+
+   /**
     * Bind one value and return its placeholder.
     *
     * @param array<int,mixed> $parameters
@@ -202,18 +246,49 @@ abstract class Dialect
     * refused row — or to an expression and its values. An empty list leaves
     * the existing row as it is, and no target means any unique key. Values are
     * bound in the order their text is written; `$predicate`, the one of a
-    * partial unique index, is text alone.
+    * partial unique index, is text alone; `$constraint` names a unique
+    * constraint (`ON CONFLICT ON CONSTRAINT`); `$condition`, if given, filters
+    * the `DO UPDATE SET` with a trailing `WHERE`.
     *
     * @param array<string,array<int,mixed>> $assignments
     * @param array<int,string> $targets
     * @param array<string,null|array{SQL:string,values:array<int,mixed>}> $updates
     * @param array<int,mixed> $parameters
+    * @param null|array{SQL:string,values:array<int,mixed>} $condition
     */
-   public function reconcile (array $assignments, array $targets, array $updates, null|string $predicate, array &$parameters): string
+   public function reconcile (
+      array $assignments,
+      array $targets,
+      array $updates,
+      null|string $predicate,
+      array &$parameters,
+      null|string $constraint = null,
+      null|array $condition = null
+   ): string
    {
+      // ?
+      if ($constraint !== null && ($targets !== [] || $predicate !== null)) {
+         throw new InvalidArgumentException('SQL conflict constraint cannot be combined with conflict targets or a target predicate.');
+      }
+
+      if ($constraint !== null && $this->check(Capabilities::ConflictConstraint) === false) {
+         throw new InvalidArgumentException('SQL dialect does not support ON CONFLICT ON CONSTRAINT.');
+      }
+
+      if ($condition !== null && $this->check(Capabilities::ConflictCondition) === false) {
+         throw new InvalidArgumentException('SQL dialect does not support DO UPDATE WHERE conditions.');
+      }
+
+      if ($condition !== null && $updates === []) {
+         throw new InvalidArgumentException('SQL conflict update condition requires at least one column update.');
+      }
+
       $SQL = ' ON CONFLICT';
 
-      if ($targets !== []) {
+      if ($constraint !== null) {
+         $SQL = "{$SQL} ON CONSTRAINT {$constraint}";
+      }
+      else if ($targets !== []) {
          $target = implode(', ', $targets);
          $SQL = "{$SQL} ({$target})";
       }
@@ -235,9 +310,15 @@ abstract class Dialect
       }
 
       $list = implode(', ', $sets);
+      $SQL = "{$SQL} DO UPDATE SET {$list}";
+
+      if ($condition !== null) {
+         $where = $this->append($condition, $parameters);
+         $SQL = "{$SQL} WHERE {$where}";
+      }
 
       // :
-      return "{$SQL} DO UPDATE SET {$list}";
+      return $SQL;
    }
 
    /**

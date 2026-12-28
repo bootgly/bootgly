@@ -69,6 +69,7 @@ use Bootgly\ADI\Databases\SQL\Builder\Query;
  * bound, when the clause it belongs to is compiled.
  *
  * @phpstan-type Predicate array{column:string|Expression,operator:null|Operators|Matches,value:mixed,junction:Junctions}
+ * @phpstan-type PredicateExists array{exists:self|Query,not:bool,junction:Junctions}
  * @phpstan-type PredicateGroup array{filters:array<int,array<string,mixed>>,junction:Junctions}
  */
 class Builder
@@ -117,18 +118,22 @@ class Builder
    private array $columnAliases = [];
    /** @var array<string,string> */
    private array $expressionAliases = [];
+   /** @var array<int,string> */
+   private array $distincts = [];
+   /** @var array<int,array{query:self|Query,alias:string}> */
+   private array $projections = [];
    /** @var array<int,array{aggregate:Aggregates,column:string,alias:null|string,distinct:bool}> */
    private array $aggregations = [];
    private null|self|Query $Source = null;
-   /** @var array<int,Predicate|PredicateGroup> */
+   /** @var array<int,Predicate|PredicateExists|PredicateGroup> */
    private array $filters = [];
-   /** @var array<int,Predicate|PredicateGroup> */
+   /** @var array<int,Predicate|PredicateExists|PredicateGroup> */
    private array $havings = [];
    /** @var array<int,string> */
    private array $outputs = [];
    /** @var array<int,string> */
    private array $conflicts = [];
-   /** @var null|array{targets:array<int,string>,updates:array<string,null|array{SQL:string,values:array<int,mixed>}>,predicate:null|string} */
+   /** @var null|array{targets:array<int,string>,updates:array<string,null|array{SQL:string,values:array<int,mixed>}>,predicate:null|string,constraint:null|string,condition:null|array{SQL:string,values:array<int,mixed>}} */
    private null|array $reconciliation = null;
    /** @var array<int,array{table:string,name:string}> */
    private array $lockings = [];
@@ -300,6 +305,29 @@ class Builder
    }
 
    /**
+    * Add a scalar subquery projection with an alias to the SELECT list.
+    *
+    * The subquery is embedded at its exact position relative to `select()`,
+    * `aggregate()` and `count()`, with bound parameters rebased in SQL order
+    * before `FROM`, `JOIN` and `WHERE`.
+    */
+   public function project (self|Query $Query, BackedEnum|Stringable $Alias): static
+   {
+      $alias = $this->identify($Alias, naming: true);
+
+      $this->Mode = Modes::Select;
+      $this->projections[count($this->columns)] = [
+         'query' => $Query,
+         'alias' => $alias,
+      ];
+      $this->columns[] = "() AS {$alias}";
+      $this->nested = $this->nested || $Query instanceof self;
+      $this->record(__FUNCTION__, $Query, $Alias);
+
+      return $this;
+   }
+
+   /**
     * Switch this builder to INSERT mode.
     */
    public function insert (): static
@@ -345,13 +373,48 @@ class Builder
    }
 
    /**
-    * Select only distinct rows.
+    * Select only distinct rows, or PostgreSQL `DISTINCT ON (...)` expressions.
+    *
+    * With no arguments, emits `SELECT DISTINCT`. With one or more columns or
+    * expressions, emits `SELECT DISTINCT ON (...)` on dialects that support it
+    * (PostgreSQL) and accumulates across repeated calls; combining bare
+    * `DISTINCT` with `DISTINCT ON (...)` is refused.
     */
-   public function distinct (): static
+   public function distinct (BackedEnum|Stringable ...$Columns): static
    {
+      // ?: Bare `SELECT DISTINCT`
+      if ($Columns === []) {
+         if ($this->distincts !== []) {
+            throw new InvalidArgumentException('SQL select already uses DISTINCT ON; cannot combine with DISTINCT.');
+         }
+
+         $this->Mode = Modes::Select;
+         $this->distinct = true;
+         $this->record(__FUNCTION__);
+
+         return $this;
+      }
+
+      // ?
+      if ($this->Dialect->check(Capabilities::DistinctOn) === false) {
+         throw new InvalidArgumentException('SQL dialect does not support DISTINCT ON.');
+      }
+
+      if ($this->distinct && $this->distincts === []) {
+         throw new InvalidArgumentException('SQL select already uses DISTINCT; cannot combine with DISTINCT ON.');
+      }
+
+      $quoted = $this->quote($Columns);
+
+      // @
       $this->Mode = Modes::Select;
       $this->distinct = true;
-      $this->record(__FUNCTION__);
+
+      foreach ($quoted as $column) {
+         $this->distincts[] = $column;
+      }
+
+      $this->record(__FUNCTION__, ...$Columns);
 
       return $this;
    }
@@ -449,7 +512,7 @@ class Builder
       $alias = $Alias === null ? null : $this->identify($Alias, naming: true);
 
       $this->Mode = Modes::Select;
-      // @ Keep the parts, not only the text: the column resolves in `project()`, so a
+      // @ Keep the parts, not only the text: the column resolves in `read()`, so a
       //   table alias registered before or after this call still reaches it.
       $this->aggregations[count($this->columns)] = [
          'aggregate' => $Aggregate,
@@ -478,6 +541,27 @@ class Builder
       $this->Mode = Modes::Select;
       $this->columns[] = $expression;
       $this->record(__FUNCTION__, $Alias);
+
+      return $this;
+   }
+
+   /**
+    * Filter rows with an EXISTS or NOT EXISTS subquery predicate.
+    */
+   public function exist (self|Query $Query, bool $not = false, Junctions $Junction = Junctions::And): static
+   {
+      $Junction = $this->filters === [] ? Junctions::And : $Junction;
+      $this->filters[] = [
+         'exists' => $Query,
+         'not' => $not,
+         'junction' => $Junction,
+      ];
+
+      if ($Query instanceof self) {
+         $this->nested = true;
+      }
+
+      $this->record(__FUNCTION__, $Query, $not, $Junction);
 
       return $this;
    }
@@ -564,9 +648,9 @@ class Builder
     * Join another table through an identifier comparison or an `ON` group.
     *
     * With a closure as the second argument the `ON` clause is whatever its
-    * `filter()`, `match()` and `nest()` calls add, and `$Operator` and
-    * `$Right` stay out. Inside it an `Identifier` or an enum as a value is a
-    * column; anything else is bound:
+    * `exist()`, `filter()`, `match()` and `nest()` calls add, and `$Operator`
+    * and `$Right` stay out. Inside it an `Identifier` or an enum as a value is
+    * a column; anything else is bound:
     *
     *     ->join($Posts, function (Builder $On): void {
     *        $On->filter($PostsOwner, Operators::Equal, $UsersId)
@@ -609,16 +693,19 @@ class Builder
             throw new InvalidArgumentException('SQL join requires an operator and a right side, or a closure.');
          }
 
-         // ? `IN` and `BETWEEN` need a list no identifier can be.
+         // ? `IN` and `BETWEEN` need a list no identifier can be; `ANY` and
+         //   literal checks take no right-hand column either.
          $comparing = match ($Operator) {
             Operators::Between,
             Operators::In,
             Operators::NotBetween,
             Operators::NotIn => $Right instanceof Expression,
+            Operators::Any,
             Operators::IsFalse,
             Operators::IsNotNull,
             Operators::IsNull,
-            Operators::IsTrue => false,
+            Operators::IsTrue,
+            Operators::NotAny => false,
             default => true,
          };
 
@@ -757,16 +844,26 @@ class Builder
     * `$Updates` lists columns, which take the value of the refused row, and
     * `'column' => Expression` pairs. An empty list leaves the existing row as
     * it is. `$Targets` names the unique key that is answered; `null` means any
-    * unique key, the only form MySQL has. PostgreSQL requires a target to
-    * update. `$Predicate` selects a partial unique index of the target, and
-    * takes no bound value: the index is found from its text.
+    * unique key, the only form MySQL has. PostgreSQL requires a target or
+    * `$Constraint` to update. `$Predicate` selects a partial unique index of
+    * the target, and takes no bound value: the index is found from its text.
+    * `$Constraint` names a unique constraint (`ON CONFLICT ON CONSTRAINT`,
+    * PostgreSQL only) and is mutually exclusive with `$Targets` and
+    * `$Predicate`. `$Condition` adds a trailing `WHERE` to `DO UPDATE SET`
+    * (PostgreSQL and SQLite), with optional bound parameters.
     *
     *     ->reconcile([Columns::Name, 'visits' => new Expression('t.visits + ?', [1])], [Columns::Id])
     *
     * @param array<array-key,BackedEnum|Stringable> $Updates
     * @param null|array<int,BackedEnum|Stringable> $Targets
     */
-   public function reconcile (array $Updates, null|array $Targets = null, null|Expression $Predicate = null): static
+   public function reconcile (
+      array $Updates,
+      null|array $Targets = null,
+      null|Expression $Predicate = null,
+      null|BackedEnum|Stringable $Constraint = null,
+      null|Expression $Condition = null
+   ): static
    {
       // ?
       if ($this->conflicts !== []) {
@@ -775,6 +872,14 @@ class Builder
 
       if ($Targets === []) {
          throw new InvalidArgumentException('SQL conflict target cannot be empty: pass null to answer any unique key.');
+      }
+
+      if ($Constraint !== null && ($Targets !== null || $Predicate !== null)) {
+         throw new InvalidArgumentException('SQL conflict constraint cannot be combined with conflict targets or a target predicate.');
+      }
+
+      if ($Constraint !== null && $this->Dialect->check(Capabilities::ConflictConstraint) === false) {
+         throw new InvalidArgumentException('SQL dialect does not support ON CONFLICT ON CONSTRAINT.');
       }
 
       if ($Targets !== null && $this->Dialect->check(Capabilities::Target) === false) {
@@ -791,11 +896,20 @@ class Builder
          throw new InvalidArgumentException('SQL conflict predicate cannot have bound values: write them in its text.');
       }
 
-      if ($Targets === null && $Updates !== [] && $this->Dialect->check(Capabilities::Untargeted) === false) {
+      if ($Condition !== null && $this->Dialect->check(Capabilities::ConflictCondition) === false) {
+         throw new InvalidArgumentException('SQL dialect does not support DO UPDATE WHERE conditions.');
+      }
+
+      if ($Condition !== null && $Updates === []) {
+         throw new InvalidArgumentException('SQL conflict update condition requires at least one column update.');
+      }
+
+      if ($Targets === null && $Constraint === null && $Updates !== [] && $this->Dialect->check(Capabilities::Untargeted) === false) {
          throw new InvalidArgumentException('SQL dialect requires a conflict target to update.');
       }
 
       // !
+      $constraint = $Constraint === null ? null : $this->identify($Constraint, naming: true);
       $targets = [];
 
       foreach ($Targets ?? [] as $Target) {
@@ -829,14 +943,18 @@ class Builder
          $updates[$column] = $value;
       }
 
+      $condition = $Condition === null ? null : ['SQL' => $Condition->SQL, 'values' => $Condition->values];
+
       // @
       $this->Mode = Modes::Insert;
       $this->reconciliation = [
          'targets' => $targets,
          'updates' => $updates,
          'predicate' => $Predicate?->SQL,
+         'constraint' => $constraint,
+         'condition' => $condition,
       ];
-      $this->record(__FUNCTION__, $Updates, $Targets, $Predicate);
+      $this->record(__FUNCTION__, $Updates, $Targets, $Predicate, $Constraint, $Condition);
 
       return $this;
    }
@@ -933,7 +1051,7 @@ class Builder
       $SQL = match ($this->Mode) {
          Modes::Delete => $this->remove($parameters),
          Modes::Insert => $this->create($parameters),
-         Modes::Select => $this->project($parameters),
+         Modes::Select => $this->read($parameters),
          Modes::Update => $this->change($parameters),
       };
 
@@ -973,7 +1091,7 @@ class Builder
     *
     * @param array<int,mixed> $parameters
     */
-   private function project (array &$parameters): string
+   private function read (array &$parameters): string
    {
       // ! Without tokens every text is written as it is.
       $marked = $this->Expressions !== [];
@@ -986,7 +1104,33 @@ class Builder
          $this->sharing = true;
       }
 
+      $select = 'SELECT';
+
+      if ($this->distincts !== []) {
+         $distincts = [];
+
+         foreach ($this->distincts as $distinct) {
+            $column = $this->tableAliases === [] ? $distinct : $this->target($distinct, exact: false);
+            $distincts[] = $marked ? $this->write($column, $parameters) : $column;
+         }
+
+         $list = implode(', ', $distincts);
+         $select = "SELECT DISTINCT ON ({$list})";
+      }
+      else if ($this->distinct) {
+         $select = 'SELECT DISTINCT';
+      }
+
       foreach ($this->columns as $index => $column) {
+         $projected = $this->projections[$index] ?? null;
+
+         if ($projected !== null) {
+            $query = $this->embed($projected['query'], $parameters);
+            $projections[] = "({$query}) AS {$projected['alias']}";
+
+            continue;
+         }
+
          $aggregation = $this->aggregations[$index] ?? null;
 
          if ($aggregation === null) {
@@ -1015,7 +1159,6 @@ class Builder
       $table = $this->derive($parameters);
 
       $columns = $projections === [] ? '*' : implode(', ', $projections);
-      $select = $this->distinct ? 'SELECT DISTINCT' : 'SELECT';
       $SQL = "{$select} {$columns} FROM {$table}";
 
       foreach ($this->joins as $Join) {
@@ -1023,7 +1166,7 @@ class Builder
          $table = $marked ? $this->write($table, $parameters) : $table;
 
          if ($Join['operator'] === null) {
-            /** @var array<int,Predicate|PredicateGroup> $predicates */
+            /** @var array<int,Predicate|PredicateExists|PredicateGroup> $predicates */
             $predicates = $Join['filters'];
             $on = $this->combine($predicates, $parameters, joining: true);
          }
@@ -1036,7 +1179,13 @@ class Builder
                $right = $this->target($right, exact: false);
             }
 
-            $on = "{$left} {$Join['operator']->value} {$right}";
+            if ($Join['operator'] === Operators::Distinct || $Join['operator'] === Operators::NotDistinct) {
+               $on = $this->Dialect->differ($left, $right, $Join['operator'] === Operators::NotDistinct);
+            }
+            else {
+               $on = "{$left} {$Join['operator']->value} {$right}";
+            }
+
             $on = $marked ? $this->write($on, $parameters) : $on;
          }
 
@@ -1520,7 +1669,9 @@ class Builder
             $this->reconciliation['targets'],
             $this->reconciliation['updates'],
             $this->reconciliation['predicate'],
-            $parameters
+            $parameters,
+            $this->reconciliation['constraint'],
+            $this->reconciliation['condition']
          );
       }
 

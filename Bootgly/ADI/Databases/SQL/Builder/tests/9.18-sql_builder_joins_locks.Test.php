@@ -111,8 +111,9 @@ return new Test(
 
       foreach (Operators::cases() as $Operator) {
          $comparing = match ($Operator) {
-            Operators::Equal, Operators::Unequal, Operators::Greater,
-            Operators::GreaterOrEqual, Operators::Less, Operators::LessOrEqual => true,
+            Operators::Distinct, Operators::Equal, Operators::Unequal, Operators::Greater,
+            Operators::GreaterOrEqual, Operators::Less, Operators::LessOrEqual,
+            Operators::NotDistinct => true,
             default => false,
          };
 
@@ -174,15 +175,18 @@ return new Test(
       );
 
       $capabilities = [
-         //                  PostgreSQL, MySQL, SQLite
-         'Alias' =>         [false,      true,  false],
-         'FullJoin' =>      [true,       false, true],
-         'KeyLock' =>       [true,       false, false],
-         'Lock' =>          [true,       true,  false],
-         'Output' =>        [true,       false, false],
-         'Target' =>        [true,       false, true],
-         'Untargeted' =>    [false,      true,  true],
-         'Upsert' =>        [true,       true,  true],
+         //                     PostgreSQL, MySQL, SQLite
+         'Alias' =>            [false,      true,  false],
+         'ConflictCondition' => [true,      false, true],
+         'ConflictConstraint' => [true,     false, false],
+         'DistinctOn' =>       [true,       false, false],
+         'FullJoin' =>         [true,       false, true],
+         'KeyLock' =>          [true,       false, false],
+         'Lock' =>             [true,       true,  false],
+         'Output' =>           [true,       false, false],
+         'Target' =>           [true,       false, true],
+         'Untargeted' =>       [false,      true,  true],
+         'Upsert' =>           [true,       true,  true],
       ];
 
       foreach (Capabilities::cases() as $Capability) {

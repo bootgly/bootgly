@@ -19,7 +19,14 @@ return new Test(
    test: function () use ($scenario) {
       yield from $scenario(
          new SQL(['driver' => 'sqlite', 'database' => ':memory:']),
-         [Capabilities::Alias, Capabilities::KeyLock, Capabilities::Lock, Capabilities::Output]
+         [
+            Capabilities::Alias,
+            Capabilities::ConflictConstraint,
+            Capabilities::DistinctOn,
+            Capabilities::KeyLock,
+            Capabilities::Lock,
+            Capabilities::Output,
+         ]
       );
    }
 );

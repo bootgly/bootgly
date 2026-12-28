@@ -28,5 +28,6 @@ return new Suite(
       '3.1-locks-database-live',
       '3.2-queues-database-live',
       '3.3-sql-pin',
+      '3.4-postgresql_encoder_arrays',
    ]
 );

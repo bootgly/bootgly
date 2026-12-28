@@ -47,6 +47,14 @@ final class Conjunction
    }
 
    /**
+    * Filter rows with an EXISTS or NOT EXISTS subquery predicate.
+    */
+   public function exist (SQLBuilder|Query $Query, bool $not = false): SQLBuilder
+   {
+      return $this->Builder->exist($Query, $not, $this->Junction);
+   }
+
+   /**
     * Filter rows with one parameterized SQL predicate.
     */
    public function filter (BackedEnum|Stringable $Column, null|Operators $Operator = null, mixed $value = null): SQLBuilder
