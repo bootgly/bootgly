@@ -1788,17 +1788,26 @@ class TCP_Server_CLI implements Servers
 
       // # Hook — the server is up and ready for connections (master, post-fork,
       //   post-demote). Set by the node `on(Events::ServerStarted, ...)`.
+      //   On initial startup (`$handoff !== true`), an exception propagates so
+      //   daemon launchers and startup callers observe the failure; on `SIGUSR2`
+      //   reload (`$handoff === true`), catch and log so the live reloaded
+      //   server stays online.
       if ($this->onServerStarted !== null) {
-         try {
-            ($this->onServerStarted)($this);
+         if ($handoff === true) {
+            try {
+               ($this->onServerStarted)($this);
+            }
+            catch (Throwable $Throwable) {
+               Throwables::notify($Throwable, ['origin' => 'server.started']);
+               $class = $Throwable::class;
+               $safe = Reporter::defuse($Throwable->getMessage());
+               $this->Logger->log(
+                  error: "@\\;Unhandled exception in ServerStarted listener ({$class}): {$safe}@\\;"
+               );
+            }
          }
-         catch (Throwable $Throwable) {
-            Throwables::notify($Throwable, ['origin' => 'server.started']);
-            $class = $Throwable::class;
-            $safe = Reporter::defuse($Throwable->getMessage());
-            $this->Logger->log(
-               error: "@\\;Unhandled exception in ServerStarted listener ({$class}): {$safe}@\\;"
-            );
+         else {
+            ($this->onServerStarted)($this);
          }
       }
 

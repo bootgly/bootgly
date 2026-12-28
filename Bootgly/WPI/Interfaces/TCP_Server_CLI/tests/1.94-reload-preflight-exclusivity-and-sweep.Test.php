@@ -1016,13 +1016,15 @@ return new Test(
             pcntl_waitpid($probePid51, $probeStatus51);
          }
          $basePid51 = $probePid51 > 0 ? $probePid51 : posix_getpid();
+         $pidMax51 = (int) trim((string) @file_get_contents('/proc/sys/kernel/pid_max'));
+         if ($pidMax51 < 1024) {
+            $pidMax51 = 32768;
+         }
          $candidates51 = [];
-         for ($offset = 1; $offset <= 32; $offset++) {
-            $candPid = $basePid51 + $offset;
+         for ($offset = 1; $offset <= 512; $offset++) {
+            $candPid = (($basePid51 + $offset - 1) % $pidMax51) + 1;
             $candDir = "{$sweepShelf51}/bootgly-tls-{$candPid}-" . bin2hex(random_bytes(16));
-            mkdir($candDir, 0700);
-            file_put_contents("{$candDir}/certificate.pem", 'prior-incarnation');
-            chmod($candDir, 0500);
+            mkdir($candDir, 0500);
             $candidates51[$candPid] = $candDir;
          }
          // Wait > 2s slack so the forked child's start time is strictly newer than dir ctime/mtime
