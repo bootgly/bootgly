@@ -54,12 +54,15 @@ use const STREAM_SERVER_BIND;
 use const STREAM_SOCK_STREAM;
 use const WNOHANG;
 use function array_diff;
+use function array_key_first;
 use function array_merge;
+use function array_pop;
 use function array_search;
 use function array_slice;
 use function array_unique;
 use function array_values;
 use function chdir;
+use function clearstatcache;
 use function constant;
 use function count;
 use function defined;
@@ -77,10 +80,12 @@ use function getenv;
 use function hrtime;
 use function implode;
 use function in_array;
+use function inet_pton;
 use function intdiv;
 use function is_array;
 use function is_file;
 use function is_int;
+use function is_link;
 use function is_resource;
 use function is_string;
 use function max;
@@ -120,6 +125,7 @@ use function socket_last_error;
 use function socket_set_option;
 use function socket_strerror;
 use function stat;
+use function str_ends_with;
 use function str_starts_with;
 use function stream_isatty;
 use function stream_select;
@@ -209,6 +215,10 @@ class UDP_Server_CLI implements Servers
    // The marker a reload hands the fresh image: `<master PID>:<launcher mask>`,
    // which `pcntl_exec()` preserves — a fresh launch never carries it.
    private const string RELOAD = 'BOOTGLY_UDP_RELOAD';
+   // Currently served UDP endpoint (`IPv4:port` or `[IPv6]:port`) passed to a
+   // reload preflight child so endorse() probes a changed target exclusively
+   // without colliding with the live server's own socket.
+   private const string PREFLIGHT_TARGET = 'BOOTGLY_PREFLIGHT_UDP_TARGET';
    // Stop signals drained before execve and checked before forking on reload.
    private const array RELOAD_STOPS = [SIGHUP, SIGINT, SIGQUIT, SIGTERM];
    // Signals kept blocked across execve until the fresh master installs its
@@ -1275,35 +1285,11 @@ class UDP_Server_CLI implements Servers
          return false;
       }
 
-      // ! Capture the launch command only after every pre-state application
-      //   callback accepted the claimed start. A cancelled launch leaves the
-      //   previous reload identity and log qualifier untouched.
-      $Included = get_included_files();
-      self::$binary = PHP_BINARY;
-      // ! Before the process title is set: it is written over the command line
-      self::$options = Interpreter::inspect();
-      /** @var array<int,string> $argv */
-      $argv = $_SERVER['argv'] ?? [];
-      self::$argv = array_merge(
-         [$Included[0] ?? ($argv[0] ?? '')],
-         array_slice($argv, 1)
-      );
-      self::$scriptOrigin = [];
-      $entryOrigin = self::$argv[0];
-      if ($entryOrigin !== '') {
-         $originStat = @stat($entryOrigin);
-         $originReal = @realpath($entryOrigin);
-         if (is_array($originStat)) {
-            self::$scriptOrigin['dev'] = (int) $originStat['dev'];
-            self::$scriptOrigin['ino'] = (int) $originStat['ino'];
-         }
-         if (is_string($originReal)) {
-            self::$scriptOrigin['real'] = $originReal;
-         }
-      }
       // ! A reload hands the fresh image its PID and the launcher's own signal
       //   mask (`<pid>:<sig>,<sig>,...`): cleared at once, so no worker and no
-      //   later image ever inherits it.
+      //   later image ever inherits it. Parsed BEFORE locate() so a verified
+      //   reload handoff preserves a symlinked argv[0] even if the symlink
+      //   already flipped to a newer release while this image booted.
       $marker = getenv(self::RELOAD);
       putenv(self::RELOAD);
       $reloaded = false;
@@ -1320,7 +1306,47 @@ class UDP_Server_CLI implements Servers
          }
       }
 
-      self::$directory = getcwd() ?: '';
+      // ! Clear any preflight-only target hint so no live server, worker, or
+      //   process spawned by a worker ever inherits it.
+      putenv(self::PREFLIGHT_TARGET);
+
+      // ! Capture the launch command only after every pre-state application
+      //   callback accepted the claimed start. A cancelled launch leaves the
+      //   previous reload identity and log qualifier untouched.
+      $Included = get_included_files();
+      self::$binary = PHP_BINARY;
+      // ! Before the process title is set: it is written over the command line
+      self::$options = Interpreter::inspect();
+      $launchDir = getcwd() ?: '';
+      $serverPwd = $_SERVER['PWD'] ?? null;
+      $envPwd = getenv('PWD');
+      $workingDir = is_string($serverPwd) && $serverPwd !== ''
+         ? $serverPwd
+         : (is_string($envPwd) ? $envPwd : '');
+      /** @var array<int,string> $argv */
+      $argv = $_SERVER['argv'] ?? [];
+      $resolvedEntry = $Included[0] ?? ($argv[0] ?? '');
+      $entry = $this->locate($argv[0] ?? '', $resolvedEntry, $launchDir, $workingDir, $reloaded);
+      self::$argv = array_merge(
+         [$entry],
+         array_slice($argv, 1)
+      );
+      self::$scriptOrigin = [];
+      $entryOrigin = $resolvedEntry !== '' ? $resolvedEntry : $entry;
+      if ($entryOrigin !== '') {
+         clearstatcache(true, $entryOrigin);
+         $originStat = @stat($entryOrigin);
+         $originReal = @realpath($entryOrigin);
+         if (is_array($originStat)) {
+            self::$scriptOrigin['dev'] = (int) $originStat['dev'];
+            self::$scriptOrigin['ino'] = (int) $originStat['ino'];
+         }
+         if (is_string($originReal)) {
+            self::$scriptOrigin['real'] = $originReal;
+         }
+      }
+
+      self::$directory = $launchDir;
       self::$mask = $PreviousSignals;
       Record::$qualifier = (string) ($this->port ?? 0);
 
@@ -2840,16 +2866,281 @@ class UDP_Server_CLI implements Servers
    }
 
    /**
-    * Complete a reload preflight probe (Item 44) when this process was spawned
-    * by a live master with `BOOTGLY_RELOAD_PREFLIGHT`. Validates application
-    * boot / handler wiring, `ext-sockets`, host resolution, and state
-    * writability without binding the serving port or running application
+    * Preserve the invoked entry-script path (without resolving symlinks) when
+    * it points to the exact same `(dev, ino)` inode as PHP's resolved entry
+    * script, so symlink-flip deploys (`atual -> versoes/2`) load the new
+    * target on `reload()`. Falls back to `$working` (`PWD`) when the entry
+    * script called `chdir()` before `start()`. On a verified reload handoff,
+    * preserves a valid symlinked path even if the symlink already advanced to
+    * a newer release while the fresh image booted.
+    */
+   private function locate (
+      string $invoked,
+      string $resolved,
+      string $directory,
+      string $working = '',
+      bool $reloaded = false
+   ): string
+   {
+      if ($invoked === '' || $resolved === '') {
+         return $resolved;
+      }
+
+      // @ Syntactically normalize `.`, duplicate slashes, and non-symlink `..`
+      //   segments without resolving any symbolic link along the path.
+      $Normalize = static function (string $candidate): string {
+         $segments = [];
+         foreach (explode('/', $candidate) as $part) {
+            if ($part === '' || $part === '.') {
+               continue;
+            }
+            if ($part === '..') {
+               if ($segments !== [] && $segments[count($segments) - 1] !== '..') {
+                  $prefixPath = implode('/', $segments);
+                  $prefix = "/{$prefixPath}";
+                  clearstatcache(true, $prefix);
+                  if (@is_link($prefix) === false) {
+                     array_pop($segments);
+                     continue;
+                  }
+               }
+               if ($segments !== []) {
+                  $segments[] = '..';
+               }
+               continue;
+            }
+            $segments[] = $part;
+         }
+         $joined = implode('/', $segments);
+
+         return "/{$joined}";
+      };
+
+      // @ Build candidate absolute paths without calling realpath()
+      $candidates = [];
+      if (str_starts_with($invoked, '/')) {
+         $candidates[] = $Normalize($invoked);
+      }
+      else {
+         if ($directory !== '') {
+            $base = rtrim($directory, '/');
+            $candidates[] = $Normalize("{$base}/{$invoked}");
+         }
+         if ($working !== '' && str_starts_with($working, '/') && $working !== $directory) {
+            $workBase = rtrim($working, '/');
+            $workCandidate = $Normalize("{$workBase}/{$invoked}");
+            if (in_array($workCandidate, $candidates, true) === false) {
+               $candidates[] = $workCandidate;
+            }
+         }
+      }
+      if ($candidates === []) {
+         return $resolved;
+      }
+
+      clearstatcache(true);
+      $resolvedStat = @stat($resolved);
+      if (is_array($resolvedStat)) {
+         foreach ($candidates as $normalized) {
+            $candidateStat = @stat($normalized);
+            if (
+               is_array($candidateStat)
+               && (int) $candidateStat['dev'] === (int) $resolvedStat['dev']
+               && (int) $candidateStat['ino'] === (int) $resolvedStat['ino']
+            ) {
+               return $normalized;
+            }
+         }
+      }
+
+      // ? Inode did not match (e.g. symlink flipped again while booting):
+      //   on a verified reload handoff keep the symlinked path so subsequent
+      //   reloads keep tracking it; on an initial launch fall back safely to
+      //   `$resolved` and warn so a dropped symlink path never fails silently.
+      foreach ($candidates as $normalized) {
+         if (is_file($normalized) === false) {
+            continue;
+         }
+         $normalizedReal = @realpath($normalized);
+         if (is_string($normalizedReal) && $normalizedReal !== $normalized) {
+            if ($reloaded) {
+               return $normalized;
+            }
+
+            $this->Logger->log(
+               warning: "@\\;Entry symlink '{$normalized}' no longer matches the running script '{$resolved}'; reload will use '{$resolved}' until restart.@.;"
+            );
+
+            return $resolved;
+         }
+      }
+
+      // :
+      return $resolved;
+   }
+
+   /**
+    * Format a resolved UDP endpoint tuple (`[family, IP, port]`) for the
+    * preflight target environment variable, or `''` when unresolved.
+    *
+    * @param array{0:int,1:string,2:int}|array{} $address
+    */
+   private static function format (array $address): string
+   {
+      if ($address === []) {
+         return '';
+      }
+
+      [$family, $IP, $port] = $address;
+      if ($family === AF_INET6) {
+         return "[{$IP}]:{$port}";
+      }
+
+      // :
+      return "{$IP}:{$port}";
+   }
+
+   /**
+    * Decode a formatted UDP endpoint (`IPv4:port` or `[IPv6]:port`) passed via
+    * `BOOTGLY_PREFLIGHT_UDP_TARGET`.
+    *
+    * @return null|array{0:int,1:string,2:int}
+    */
+   private static function decode (string $raw): null|array
+   {
+      if ($raw === '') {
+         return null;
+      }
+
+      $separator = strrpos($raw, ':');
+      if ($separator === false) {
+         return null;
+      }
+
+      $host = substr($raw, 0, $separator);
+      $portRaw = substr($raw, $separator + 1);
+      if (preg_match('/^[0-9]+$/D', $portRaw) !== 1) {
+         return null;
+      }
+      $port = (int) $portRaw;
+      if ($port < 0 || $port > 65535) {
+         return null;
+      }
+
+      if (str_starts_with($host, '[') && str_ends_with($host, ']')) {
+         $IP = substr($host, 1, -1);
+         if ($IP === '') {
+            return null;
+         }
+
+         return [AF_INET6, $IP, $port];
+      }
+
+      if ($host === '') {
+         return null;
+      }
+
+      // :
+      return [AF_INET, $host, $port];
+   }
+
+   /**
+    * Check whether two resolved UDP endpoints overlap on the kernel socket
+    * table (accounting for canonical IPv4/IPv6 forms, IPv4-mapped IPv6,
+    * dual-stack `[::]` with `IPV6_V6ONLY = 0`, and wildcard `0.0.0.0`).
+    *
+    * @param array{0:int,1:string,2:int} $current
+    * @param array{0:int,1:string,2:int} $target
+    */
+   private static function collide (array $current, array $target): bool
+   {
+      [$curFamily, $curIP, $curPort] = $current;
+      [$targetFamily, $targetIP, $targetPort] = $target;
+
+      // ?: Different ports never collide
+      if ($curPort !== $targetPort) {
+         return false;
+      }
+
+      $Canonical = static function (int $family, string $IP): null|array {
+         $zone = '';
+         if ($family === AF_INET6) {
+            $percent = strpos($IP, '%');
+            if ($percent !== false) {
+               $zone = substr($IP, $percent + 1);
+               $IP = substr($IP, 0, $percent);
+            }
+         }
+         $packed = @inet_pton($IP);
+         if (is_string($packed) === false) {
+            return null;
+         }
+
+         if (strlen($packed) === 16) {
+            // ? Dual-stack unspecified wildcard `::` (`IPV6_V6ONLY = 0`)
+            if ($packed === "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0") {
+               return ['kind' => 'any6', 'bin' => $packed, 'zone' => $zone];
+            }
+            // ? IPv4-mapped IPv6 `::ffff:a.b.c.d` overlaps IPv4 `a.b.c.d`
+            if (str_starts_with($packed, "\0\0\0\0\0\0\0\0\0\0\xff\xff")) {
+               $v4 = substr($packed, 12, 4);
+               return [
+                  'kind' => $v4 === "\0\0\0\0" ? 'any4' : 'v4',
+                  'bin' => $v4,
+                  'zone' => ''
+               ];
+            }
+
+            return ['kind' => 'v6', 'bin' => $packed, 'zone' => $zone];
+         }
+
+         return [
+            'kind' => $packed === "\0\0\0\0" ? 'any4' : 'v4',
+            'bin' => $packed,
+            'zone' => ''
+         ];
+      };
+
+      $A = $Canonical($curFamily, $curIP);
+      $B = $Canonical($targetFamily, $targetIP);
+      if ($A === null || $B === null) {
+         return $curFamily === $targetFamily && $curIP === $targetIP;
+      }
+
+      // ?: Dual-stack `[::]` collides with any IPv4 or IPv6 bind on the same port
+      if ($A['kind'] === 'any6' || $B['kind'] === 'any6') {
+         return true;
+      }
+
+      // ?: Wildcard `0.0.0.0` collides with any IPv4 or IPv4-mapped bind on the same port
+      if ($A['kind'] === 'any4' || $B['kind'] === 'any4') {
+         return ($A['kind'] === 'v4' || $A['kind'] === 'any4')
+            && ($B['kind'] === 'v4' || $B['kind'] === 'any4');
+      }
+
+      // : Specific addresses collide iff canonical IP and zone match
+      return $A['kind'] === $B['kind']
+         && $A['bin'] === $B['bin']
+         && $A['zone'] === $B['zone'];
+   }
+
+   /**
+    * Complete a reload preflight probe (Items 44 & 63) when this process was
+    * spawned by a live master with `BOOTGLY_RELOAD_PREFLIGHT`. Validates
+    * application boot / handler wiring, `ext-sockets`, host resolution,
+    * exclusive availability of a changed non-ephemeral UDP port, and state
+    * writability without binding the live serving port or running application
     * shutdown callbacks.
     */
    private function endorse (): void
    {
       Preflight::endorse(function (): null|string {
          $this->Process->stopping = true;
+
+         // ! Consume the live server's served UDP endpoint hint immediately so
+         //   nothing spawned during boot/validation ever inherits it.
+         $rawTarget = getenv(self::PREFLIGHT_TARGET);
+         putenv(self::PREFLIGHT_TARGET);
 
          if (self::$Application) {
             self::$Application::boot(Environments::fetch(BOOTGLY_ENVIRONMENT));
@@ -2867,6 +3158,31 @@ class UDP_Server_CLI implements Servers
             return "Could not bind to {$this->host}:{$this->port}: {$resolution}";
          }
 
+         // ? Item 63: when reloading onto a different non-ephemeral UDP endpoint,
+         //   probe it exclusively via ext-sockets (neither SO_REUSEADDR nor
+         //   SO_REUSEPORT — PHP's stream_socket_server() sets SO_REUSEADDR on
+         //   UDP and misses occupied ports on Linux) so a busy port aborts
+         //   reload cleanly instead of leaving the running server portless.
+         if ($this->address !== [] && $this->address[2] > 0 && is_string($rawTarget) && $rawTarget !== '') {
+            $current = self::decode($rawTarget);
+            if ($current !== null && self::collide($current, $this->address) === false) {
+               $Probe = $this->bind(false);
+               if ($Probe instanceof Socket) {
+                  socket_close($Probe);
+               }
+               else {
+                  $reason = socket_strerror($Probe);
+                  [$targetFamily, $targetIP, $targetPort] = $this->address;
+                  $label = $targetFamily === AF_INET6 ? "[{$targetIP}]" : $targetIP;
+                  if ($Probe === SOCKET_EADDRINUSE) {
+                     return "Could not bind UDP port {$targetPort} ({$label}:{$targetPort}) exclusively: {$reason}. Another socket holds this UDP port.";
+                  }
+
+                  return "Could not bind UDP port {$targetPort} ({$label}:{$targetPort}) exclusively: {$reason}.";
+               }
+            }
+         }
+
          $State = clone $this->Process->State;
          $State->qualify((string) ($this->port ?? 0));
 
@@ -2878,11 +3194,16 @@ class UDP_Server_CLI implements Servers
     * Preflight-probe the fresh PHP image on disk in an isolated child process
     * up to `start()` entry before stopping any UDP worker.
     *
+    * @param bool $rechecking True when re-checking after worker termination (signals masked, no worker respawn pulse).
+    * @param array<int,int> $stops Stop signals to peek via `pcntl_sigtimedwait()` when `$rechecking` is true.
+    *
     * @return null|array<string,array{mtime:int,size:int,ino:int,dev:int,hash:string}> Loaded-file snapshot on success, or `null` on failure/abort.
     */
-   private function prove (): null|array
+   private function prove (bool $rechecking = false, array $stops = []): null|array
    {
       $binary = self::$binary !== '' ? self::$binary : PHP_BINARY;
+      $hasWait = $rechecking && $stops !== [] && function_exists('pcntl_sigtimedwait');
+      $currentTarget = self::format($this->address);
       $this->proving = true;
 
       try {
@@ -2898,7 +3219,7 @@ class UDP_Server_CLI implements Servers
                self::RELOAD,
                'BOOTGLY_AGENT_STDOUT_REDIRECTED'
             ],
-            Cleanup: function (): void {
+            Cleanup: function () use ($currentTarget): void {
                if (is_resource($this->Socket)) {
                   fclose($this->Socket);
                }
@@ -2911,9 +3232,32 @@ class UDP_Server_CLI implements Servers
                   $this->daemonReady = null;
                }
                $this->Process->State->detach();
+
+               // ! Set inside the middleman child only — never mutates the live
+               //   master's environment, so workers respawned via Pulse never inherit it.
+               $targetEnv = self::PREFLIGHT_TARGET;
+               if ($currentTarget !== '') {
+                  putenv("{$targetEnv}={$currentTarget}");
+               }
+               else {
+                  putenv($targetEnv);
+               }
             },
-            Stopping: fn (): bool => $this->stopPending || $this->Process->stopping,
-            Pulse: function (): void {
+            Stopping: function () use ($hasWait, $stops): bool {
+               if ($this->stopPending || $this->Process->stopping) {
+                  return true;
+               }
+               if ($hasWait) {
+                  $Info = [];
+                  $caught = @pcntl_sigtimedwait($stops, $Info, 0, 1);
+                  if (is_int($caught) && $caught > 0) {
+                     $this->stopPending = true;
+                     return true;
+                  }
+               }
+               return false;
+            },
+            Pulse: $rechecking ? null : function (): void {
                $this->revive();
             },
             Log: function (string $message): void {
@@ -2953,6 +3297,9 @@ class UDP_Server_CLI implements Servers
 
       // ? Validate the captured launch command BEFORE tearing down workers.
       $entry = self::$argv[0] ?? '';
+      if ($entry !== '') {
+         clearstatcache(true, $entry);
+      }
       if ($entry === '' || is_file($entry) === false) {
          $this->Logger->log(error: "Reload aborted: entry script '{$entry}' not found.@\\;");
          return;
@@ -2964,13 +3311,25 @@ class UDP_Server_CLI implements Servers
          return;
       }
 
-      // ! Preflight-probe the fresh image on disk (Item 44) BEFORE masking
-      //   signals or stopping workers so a syntax error, bad config or
-      //   unwritable state leaves the live UDP server serving uninterrupted.
-      if ($this->prove() === null) {
+      // ! Preflight-probe the fresh image on disk (Items 44 & 63) BEFORE
+      //   masking signals or stopping workers so a syntax error, bad config,
+      //   busy new UDP port, or unwritable state leaves the live server up.
+      $capturedFiles = $this->prove();
+      if ($capturedFiles === null) {
          $this->halt();
 
          return;
+      }
+      // ! For symlink-flip deploys, capture the canonical resolved entry path
+      //   validated by preflight so a second flip during worker termination —
+      //   even when two releases hardlink an unchanged entry script (`cp -al` /
+      //   `rsync --link-dest`) — triggers the post-drain drift re-check.
+      $provedEntry = array_key_first($capturedFiles);
+      $provedReal = null;
+      if (is_string($provedEntry)) {
+         clearstatcache(true);
+         $resolvedProved = @realpath($provedEntry);
+         $provedReal = is_string($resolvedProved) ? $resolvedProved : $provedEntry;
       }
 
       // ! Hold every signal until the exec: from here a stop stays pending in
@@ -2984,12 +3343,6 @@ class UDP_Server_CLI implements Servers
          return;
       }
 
-      // ? Point of no return for the console: every path from here ends in
-      //   `pcntl_exec` or `exit()`. Remove the prompt now, or the fresh image
-      //   snapshots a readline-raw terminal as the operator's own mode (a
-      //   no-op when no prompt is installed)
-      $this->Commands->disarm();
-
       $this->Logger->log(notice: '@\;Reloading (graceful re-exec)...@.;');
 
       // ! Mark reloading so recover() does not refork the workers we stop.
@@ -2999,9 +3352,90 @@ class UDP_Server_CLI implements Servers
       $this->Process->Children->terminate();
       // @ The beacons never cross exec
       foreach ($this->Beacons as $End) {
-         fclose($End);
+         if (is_resource($End)) {
+            fclose($End);
+         }
       }
       $this->Beacons = [];
+
+      // ? A stop that arrived while workers terminated is still pending:
+      //   honour it before any drift re-check or exec.
+      $Stops = array_values(array_diff(self::RELOAD_STOPS, self::$mask));
+      $hasWait = function_exists('pcntl_sigtimedwait');
+      $Info = [];
+      $pending = $Stops !== [] && $hasWait
+         ? @pcntl_sigtimedwait($Stops, $Info, 0, 1)
+         : false;
+      if (is_int($pending) && $pending > 0) {
+         $this->stop();
+         self::unmask($Signals);
+
+         return;
+      }
+
+      // ? Item 44 / R1-01: if any loaded file changed on disk — or a symlink
+      //   entry flipped to a different resolved release path (including when
+      //   two releases hardlink the entry script) — while workers were
+      //   terminating, re-run preflight before `pcntl_exec()`. If the changed
+      //   files fail preflight, restore master state and respawn live workers
+      //   from the running in-memory image while keeping `Commands` armed.
+      clearstatcache(true);
+      $currentEntry = @realpath($entry);
+      $entryDrifted = $provedReal !== null
+         && ($currentEntry === false || $currentEntry !== $provedReal);
+      if (($capturedFiles !== [] && Preflight::compare($capturedFiles)) || $entryDrifted) {
+         $rechecked = $this->prove(rechecking: true, stops: $Stops);
+         if ($rechecked === null) {
+            if ($this->stopPending || $this->Process->stopping) {
+               $this->stopPending = false;
+               $this->stop();
+               self::unmask($Signals);
+
+               return;
+            }
+
+            $this->Process->reloading = false;
+            $this->casualties = [];
+            $this->streaks = [];
+            $this->refusals = 0;
+            if ($hasWait) {
+               $Info = [];
+               @pcntl_sigtimedwait([SIGCHLD], $Info, 0, 1);
+            }
+            self::unmask($Signals);
+            pcntl_signal_dispatch();
+            if ($this->Process->stopping) { // @phpstan-ignore if.alwaysFalse (signal handler sets $stopping via pcntl_signal_dispatch())
+               return;
+            }
+
+            // ! Queue every worker slot and return straight into revive()'s
+            //   casualties loop (revive() is the sole caller of reload(), so
+            //   all workers respawn immediately without re-entering revive()
+            //   or letting a queued SIGUSR2 fire with zero live workers).
+            for ($slot = 0; $slot < $this->workers; $slot++) {
+               $this->casualties[$slot] = 0;
+            }
+
+            return;
+         }
+
+         // ? A stop that arrived right as re-preflight completed stays pending
+         $Info = [];
+         $pendingAfter = $Stops !== [] && $hasWait
+            ? @pcntl_sigtimedwait($Stops, $Info, 0, 1)
+            : false;
+         if (is_int($pendingAfter) && $pendingAfter > 0) {
+            $this->stop();
+            self::unmask($Signals);
+
+            return;
+         }
+      }
+
+      // ? Point of no return for the console: every path from here ends in
+      //   `pcntl_exec` or `exit()`. Placed AFTER the post-drain drift guard
+      //   above so an aborted reload leaves the interactive prompt intact.
+      $this->Commands->disarm();
 
       // @ Clear per-project state files; the fresh master rewrites them on start.
       $this->Process->State->clean();
@@ -3011,23 +3445,10 @@ class UDP_Server_CLI implements Servers
       if (self::$directory !== '') {
          @chdir(self::$directory);
       }
-      // ? A stop that arrived while every signal was held is still pending:
-      //   honour it instead of re-executing.
-      $Stops = array_values(array_diff(self::RELOAD_STOPS, self::$mask));
-      $Info = [];
-      $pending = $Stops !== [] && function_exists('pcntl_sigtimedwait')
-         ? @pcntl_sigtimedwait($Stops, $Info, 0, 1)
-         : false;
-      if (is_int($pending) && $pending > 0) {
-         $this->stop();
-         self::unmask($Signals);
-
-         return;
-      }
       // @ A SIGUSR2 that arrived before execve is already satisfied by the
       //   fresh image about to load from disk; one arriving after stays
       //   pending in the kernel until the fresh master installs its handlers.
-      if (function_exists('pcntl_sigtimedwait')) {
+      if ($hasWait) {
          $Info = [];
          @pcntl_sigtimedwait([SIGUSR2], $Info, 0, 1);
       }
@@ -3043,7 +3464,10 @@ class UDP_Server_CLI implements Servers
       // @ The fresh image knows it is this reload by the PID exec keeps, plus
       //   the launcher's own signal mask
       $environment = getenv();
-      $environment[self::RELOAD] = posix_getpid() . ':' . implode(',', self::$mask);
+      unset($environment[self::PREFLIGHT_TARGET]);
+      $masterPID = posix_getpid();
+      $maskList = implode(',', self::$mask);
+      $environment[self::RELOAD] = "{$masterPID}:{$maskList}";
       // ! With the options of the launch in front: only `php.ini` is read again
       Preflight::replace(self::$binary, self::$options, self::$argv, $environment, $entry, self::$scriptOrigin);
 
