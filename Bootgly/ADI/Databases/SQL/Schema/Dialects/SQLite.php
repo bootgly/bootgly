@@ -508,6 +508,29 @@ class SQLite extends Dialect
          return 'TEXT';
       }
 
+      if (
+         $Column->Type === Types::Time
+         || $Column->Type === Types::Timestamp
+         || $Column->Type === Types::Timestamptz
+      ) {
+         if ($Column->sized) {
+            if ($Column->precision < 0 || $Column->precision > 6) {
+               throw new InvalidArgumentException(
+                  "Types::{$Column->Type->name} column \"{$Column->name}\" precision ({$Column->precision}) must be between 0 and 6."
+               );
+            }
+
+            if ($Column->scale !== 0) {
+               throw new InvalidArgumentException(
+                  "Types::{$Column->Type->name} column \"{$Column->name}\" scale ({$Column->scale}) must be 0."
+               );
+            }
+         }
+
+         // :
+         return 'TEXT';
+      }
+
       return match ($Column->Type) {
          Types::BigInteger => 'INTEGER',
          Types::Boolean => 'INTEGER',
@@ -519,9 +542,6 @@ class SQLite extends Dialect
          Types::SmallInteger => 'INTEGER',
          Types::String => 'TEXT',
          Types::Text => 'TEXT',
-         Types::Time => 'TEXT',
-         Types::Timestamp => 'TEXT',
-         Types::Timestamptz => 'TEXT',
          Types::Uuid => 'TEXT',
       };
    }

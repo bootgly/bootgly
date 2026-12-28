@@ -126,5 +126,7 @@ return new Suite(
       '10.6-lint-relaxations-and-guards',
       // # 1.6.0: SQL lock permission STDERR, honest seed --dry-run, and ScheduleCommand job failure logging
       '13.4-sql-lock-dryrun-and-schedule-failed',
+      // # 1.6.0: ScheduleCommand logs exception class, file, and line with redaction/escaping (even on empty message)
+      '5.3-schedule-error-context',
    ]
 );

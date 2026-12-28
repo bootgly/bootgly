@@ -517,7 +517,8 @@ class Decoder
     * only to parse it back. Every other value (out-of-range parts, invalid
     * dates, years outside 1901–2099, days next to a DST or offset change, where
     * `setTime()` would keep the midnight offset of an ambiguous hour) takes the
-    * constructor as before. Zero dates cannot be represented and stay strings.
+    * constructor as before. Zero and partial-zero dates (year, month or day = 0)
+    * cannot be represented without rolling back and stay strings.
     */
    private function stamp (string $payload, int &$cursor, int $type, null|int $decimals = null): DateTimeImmutable|string
    {
@@ -613,18 +614,20 @@ class Decoder
 
       // @ Everything else: the string form, parsed by the constructor
       $value = sprintf('%04d-%02d-%02d', $year, $month, $day);
-      if ($length >= 7) {
+      $timed = $length >= 7 || ($type !== self::TYPE_DATE && $decimals !== null);
+      if ($timed) {
          $value .= sprintf(' %02d:%02d:%02d', $hour, $minute, $second);
       }
-      if ($decimals !== null && $decimals > 0 && $decimals <= 6 && $length >= 7 && $micro <= 999999) {
+      if ($decimals !== null && $decimals > 0 && $decimals <= 6 && $timed && $micro <= 999999) {
          $value .= '.' . substr(sprintf('%06d', $micro), 0, $decimals);
       }
       elseif ($length >= 11) {
          $value .= sprintf('.%06d', $micro);
       }
 
-      // ? Zero dates (with or without a time part) cannot be represented
-      if ($year === 0 && $month === 0 && $day === 0) {
+      // ? Zero and partial-zero dates (year, month or day = 0) cannot be
+      //   represented without rolling back in DateTimeImmutable.
+      if ($year === 0 || $month === 0 || $day === 0) {
          return $value;
       }
 

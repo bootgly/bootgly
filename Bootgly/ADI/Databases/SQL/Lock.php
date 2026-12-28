@@ -19,6 +19,7 @@ use function dirname;
 use function error_clear_last;
 use function error_get_last;
 use function fclose;
+use function fflush;
 use function file_get_contents;
 use function flock;
 use function fopen;
@@ -29,6 +30,7 @@ use function is_array;
 use function is_dir;
 use function is_file;
 use function preg_match;
+use function strlen;
 use function strrpos;
 use function substr;
 use function time;
@@ -150,8 +152,40 @@ class Lock
 
          $pid = getmypid();
          $time = time();
-         fwrite($handle, "pid={$pid}\ntime={$time}\n");
-         fclose($handle);
+         $payload = "pid={$pid}\ntime={$time}\n";
+         $length = strlen($payload);
+         $written = 0;
+         $writeReason = null;
+
+         error_clear_last();
+         while ($written < $length) {
+            $chunk = @fwrite($handle, $written === 0 ? $payload : substr($payload, $written));
+            if ($chunk === false || $chunk === 0) {
+               $writeReason = $this->diagnose();
+               break;
+            }
+            $written += $chunk;
+         }
+
+         if ($writeReason === null) {
+            error_clear_last();
+            if (@fflush($handle) === false) {
+               $writeReason = $this->diagnose();
+            }
+         }
+
+         error_clear_last();
+         $closed = @fclose($handle);
+         if ($writeReason === null && $closed === false) {
+            $writeReason = $this->diagnose();
+         }
+
+         if ($writeReason !== null) {
+            @unlink($this->file);
+            clearstatcache(true, $this->file);
+
+            throw new RuntimeException("Could not write SQL lock file {$this->file}: {$writeReason}.");
+         }
       }
       finally {
          if ($guarded) {
@@ -208,17 +242,21 @@ class Lock
          return false;
       }
 
-      if (preg_match('/^pid=(\d+)$/m', $contents, $matches) !== 1) {
-         return false;
-      }
+      // ? Both create (`fopen('x')`) and metadata write run under `.guard` exclusion:
+      //   an empty lock file can only come from an aborted write (crash or full disk).
+      if ($contents !== '') {
+         if (preg_match('/^pid=(\d+)$/m', $contents, $matches) !== 1) {
+            return false;
+         }
 
-      $pid = (int) $matches[1];
-      // ? Fail closed when neither ext-posix nor /proc is usable to prove the holder is gone
-      if ($pid > 0 && function_exists('posix_kill') === false && @is_dir('/proc') === false) {
-         return false;
-      }
-      if (Process::check($pid)) {
-         return false;
+         $pid = (int) $matches[1];
+         // ? Fail closed when neither ext-posix nor /proc is usable to prove the holder is gone
+         if ($pid > 0 && function_exists('posix_kill') === false && @is_dir('/proc') === false) {
+            return false;
+         }
+         if (Process::check($pid)) {
+            return false;
+         }
       }
 
       error_clear_last();

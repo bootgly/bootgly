@@ -24,5 +24,7 @@ return new Suite(
       '11.6-seeders_resync_sqlite',
       '11.7-seeders_resync_mysql_live',
       '11.8-seeders_resync_runner',
+      // # 1.6.0: reclaim abandoned 0-byte lock file in Seed Runner
+      '11.9-seeders_empty_lock_recovery',
    ]
 );

@@ -2239,8 +2239,21 @@ class MySQL extends Driver
     */
    private function parse (string $value): DateTimeImmutable|string
    {
-      // ? Zero dates cannot be represented
-      if ($value === '' || $value[0] === '0' && substr($value, 0, 10) === '0000-00-00') {
+      // ? Zero and partial-zero dates (year, month or day = 0) cannot be
+      //   represented without rolling back in DateTimeImmutable.
+      if (
+         $value === ''
+         || (
+            strlen($value) >= 10
+            && $value[4] === '-'
+            && $value[7] === '-'
+            && (
+               ($value[0] === '0' && $value[1] === '0' && $value[2] === '0' && $value[3] === '0')
+               || ($value[5] === '0' && $value[6] === '0')
+               || ($value[8] === '0' && $value[9] === '0')
+            )
+         )
+      ) {
          return $value;
       }
 

@@ -34,6 +34,7 @@ use function mb_scrub;
 use function opcache_invalidate;
 use function pcntl_async_signals;
 use function time;
+use function trim;
 use Closure;
 use RuntimeException;
 use Throwable;
@@ -154,6 +155,9 @@ class ScheduleCommand extends Command
       }
       catch (Throwable $Throwable) {
          $message = $this->clean(URI::redact($Throwable->getMessage()));
+         if (trim($message) === '') {
+            $message = $this->clean(URI::redact($Throwable::class));
+         }
          $Output->render("@.;@#red:Failed to load schedule:@; {$message}@.;" . PHP_EOL);
          $this->report('schedule.boot', $Throwable);
 
@@ -372,6 +376,9 @@ class ScheduleCommand extends Command
                }
                catch (Throwable $Throwable) {
                   $message = $this->clean(URI::redact($Throwable->getMessage()));
+                  if (trim($message) === '') {
+                     $message = $this->clean(URI::redact($Throwable::class));
+                  }
                   $Output->render(
                      "@#red:Schedule reload failed:@; {$message} @#Black:(keeping previous schedule)@;" . PHP_EOL
                   );
@@ -409,6 +416,9 @@ class ScheduleCommand extends Command
       catch (Throwable $Throwable) {
          $failed = true;
          $message = $this->clean(URI::redact($Throwable->getMessage()));
+         if (trim($message) === '') {
+            $message = $this->clean(URI::redact($Throwable::class));
+         }
          $Output->render(PHP_EOL . "@#red:Schedule worker failed:@; {$message}" . PHP_EOL);
          $this->report('schedule.worker', $Throwable);
       }
@@ -433,8 +443,16 @@ class ScheduleCommand extends Command
    private function report (string $origin, Throwable $Throwable): void
    {
       if (defined('STDERR') && is_resource(STDERR)) {
+         $class = Controls::escape(mb_scrub(URI::redact($Throwable::class), 'UTF-8'));
          $message = Controls::escape(mb_scrub(URI::redact($Throwable->getMessage()), 'UTF-8'));
-         @fwrite(STDERR, "[{$origin}] {$message}" . PHP_EOL);
+         $file = Controls::escape(mb_scrub(URI::redact($Throwable->getFile()), 'UTF-8'));
+         $line = $Throwable->getLine();
+
+         $detail = trim($message) === ''
+            ? "{$class} in {$file}:{$line}"
+            : "{$class}: {$message} in {$file}:{$line}";
+
+         @fwrite(STDERR, "[{$origin}] {$detail}" . PHP_EOL);
       }
    }
 }

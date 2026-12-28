@@ -90,6 +90,7 @@ class Change
    public private(set) bool $limited = false;
    public private(set) int $precision = 0;
    public private(set) int $scale = 0;
+   public private(set) bool $sized = false;
 
    // * Metadata
    private null|bool|float|int|string|Stringable $Default = null;
@@ -118,12 +119,15 @@ class Change
    }
 
    /**
-    * Set numeric precision and scale where supported by the dialect.
+    * Set numeric precision and scale, or temporal fractional seconds precision
+    * (`0`–`6` with scale `0` on `Types::Time`, `Types::Timestamp`, and
+    * `Types::Timestamptz`), where supported by the dialect.
     */
    public function size (int $precision, int $scale = 0): self
    {
       $this->precision = $precision;
       $this->scale = $scale;
+      $this->sized = true;
       $this->configured = true;
       $this->typed = true;
 

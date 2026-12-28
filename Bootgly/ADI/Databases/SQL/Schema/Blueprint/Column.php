@@ -79,6 +79,7 @@ class Column
    public private(set) bool $limited = false;
    public private(set) int $precision = 0;
    public private(set) int $scale = 0;
+   public private(set) bool $sized = false;
    public private(set) null|Reference $Reference = null;
    /** @var array<int,string|Expression> */
    public private(set) array $checks = [];
@@ -108,12 +109,15 @@ class Column
    }
 
    /**
-    * Set numeric precision and scale where supported by the dialect.
+    * Set numeric precision and scale, or temporal fractional seconds precision
+    * (`0`–`6` with scale `0` on `Types::Time`, `Types::Timestamp`, and
+    * `Types::Timestamptz`), where supported by the dialect.
     */
    public function size (int $precision, int $scale = 0): self
    {
       $this->precision = $precision;
       $this->scale = $scale;
+      $this->sized = true;
 
       return $this;
    }

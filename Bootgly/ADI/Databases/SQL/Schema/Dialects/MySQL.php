@@ -566,6 +566,35 @@ class MySQL extends Dialect
          return "DECIMAL({$Column->precision}, {$Column->scale})";
       }
 
+      if (
+         $Column->Type === Types::Time
+         || $Column->Type === Types::Timestamp
+         || $Column->Type === Types::Timestamptz
+      ) {
+         if ($Column->sized) {
+            if ($Column->precision < 0 || $Column->precision > 6) {
+               throw new InvalidArgumentException(
+                  "Types::{$Column->Type->name} column \"{$Column->name}\" precision ({$Column->precision}) must be between 0 and 6."
+               );
+            }
+
+            if ($Column->scale !== 0) {
+               throw new InvalidArgumentException(
+                  "Types::{$Column->Type->name} column \"{$Column->name}\" scale ({$Column->scale}) must be 0."
+               );
+            }
+         }
+
+         $base = match ($Column->Type) {
+            Types::Time => 'TIME',
+            Types::Timestamp => $this->datetime ? 'DATETIME' : 'TIMESTAMP',
+            Types::Timestamptz => 'TIMESTAMP',
+         };
+
+         // :
+         return $Column->sized ? "{$base}({$Column->precision})" : $base;
+      }
+
       return match ($Column->Type) {
          Types::BigInteger => 'BIGINT',
          Types::Boolean => 'BOOLEAN',
@@ -577,9 +606,6 @@ class MySQL extends Dialect
          Types::SmallInteger => 'SMALLINT',
          Types::String => "VARCHAR({$Column->length})",
          Types::Text => 'LONGTEXT',
-         Types::Time => 'TIME',
-         Types::Timestamp => $this->datetime ? 'DATETIME' : 'TIMESTAMP',
-         Types::Timestamptz => 'TIMESTAMP',
          Types::Uuid => 'CHAR(36)',
       };
    }
