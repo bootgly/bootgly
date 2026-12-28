@@ -133,7 +133,7 @@ return new Test(
                'reapers' => ['reap', 'detach'],
                'reap called by' => ['daemonize', 'serve', 'interacting', 'monitoring'],
                'reap guarded by PID 1' => true,
-               'revive called by' => ['daemonize', 'serve', 'interacting', 'monitoring'],
+               'revive called by' => ['daemonize', 'serve', 'interacting', 'monitoring', 'prove'],
             ],
          )
          ->assert();

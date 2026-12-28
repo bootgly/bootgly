@@ -78,6 +78,7 @@ use function hrtime;
 use function implode;
 use function in_array;
 use function intdiv;
+use function is_array;
 use function is_file;
 use function is_int;
 use function is_resource;
@@ -87,7 +88,6 @@ use function method_exists;
 use function microtime;
 use function min;
 use function pcntl_async_signals;
-use function pcntl_exec;
 use function pcntl_fork;
 use function pcntl_get_last_error;
 use function pcntl_signal;
@@ -109,6 +109,7 @@ use function posix_setuid;
 use function preg_match;
 use function putenv;
 use function range;
+use function realpath;
 use function register_shutdown_function;
 use function rtrim;
 use function socket_bind;
@@ -118,6 +119,7 @@ use function socket_export_stream;
 use function socket_last_error;
 use function socket_set_option;
 use function socket_strerror;
+use function stat;
 use function str_starts_with;
 use function stream_isatty;
 use function stream_select;
@@ -129,6 +131,7 @@ use function strlen;
 use function strpos;
 use function strrpos;
 use function substr;
+use function sys_get_temp_dir;
 use function time;
 use function usleep;
 use ArgumentCountError;
@@ -246,6 +249,9 @@ class UDP_Server_CLI implements Servers
    //   registers the transport and loop-lag probes on the observability
    //   registry when it boots (`observe()`); off, nothing is built.
    public static bool $collectors = false;
+   // # Reload — maximum time (seconds) the master waits for the reload
+   //   preflight child to boot the new image up to `start()`.
+   public static int $preflightTimeout = Preflight::DEFAULT_TIMEOUT;
 
    // * Metadata
    // !
@@ -297,11 +303,17 @@ class UDP_Server_CLI implements Servers
    private static array $options = [];
    /** @var array<int,string> */
    protected static array $argv = [];
+   /** @var array{dev?:int,ino?:int,real?:string} Initial entry-script identity captured at start(). */
+   private static array $scriptOrigin = [];
    protected static string $directory = '';
    /** @var array<int> The signal mask the launcher held: every worker — forked, revived or reloaded — serves under it. */
    protected static array $mask = [];
    /** Whether a SIGUSR2 asked for a reload that revive() has yet to run. */
    private bool $reloadPending = false;
+   /** Whether a reload preflight check is currently in flight (guards against re-entrant reload in revive()). */
+   private bool $proving = false;
+   /** Pending stop recorded while preflight is in flight so Preflight::prove() cleans up before stop(). */
+   private bool $stopPending = false;
    // # Socket
    protected null|string $socket;
    /**
@@ -973,6 +985,10 @@ class UDP_Server_CLI implements Servers
          case SIGINT:  // 2 (CTRL + C)
          case SIGQUIT: // 3
          case SIGTERM: // 15
+            if ($this->proving && $this->Process->level === 'master') {
+               $this->stopPending = true;
+               break;
+            }
             $this->stop();
             break;
          // @ pause()
@@ -1152,6 +1168,11 @@ class UDP_Server_CLI implements Servers
 
    public function start (): bool
    {
+      // ? Reload preflight probe (Item 44): if booted by a live master to
+      //   verify the fresh image, complete the read-only check and terminate
+      //   before touching storage, locks, ports, or shutdown hooks.
+      $this->endorse();
+
       // ! The log sinks first — installed, or on a root launch withheld — so
       //   not one record start() writes is ever written as root
       $this->store(starting: true);
@@ -1267,6 +1288,19 @@ class UDP_Server_CLI implements Servers
          [$Included[0] ?? ($argv[0] ?? '')],
          array_slice($argv, 1)
       );
+      self::$scriptOrigin = [];
+      $entryOrigin = self::$argv[0];
+      if ($entryOrigin !== '') {
+         $originStat = @stat($entryOrigin);
+         $originReal = @realpath($entryOrigin);
+         if (is_array($originStat)) {
+            self::$scriptOrigin['dev'] = (int) $originStat['dev'];
+            self::$scriptOrigin['ino'] = (int) $originStat['ino'];
+         }
+         if (is_string($originReal)) {
+            self::$scriptOrigin['real'] = $originReal;
+         }
+      }
       // ! A reload hands the fresh image its PID and the launcher's own signal
       //   mask (`<pid>:<sig>,<sig>,...`): cleared at once, so no worker and no
       //   later image ever inherits it.
@@ -2010,7 +2044,7 @@ class UDP_Server_CLI implements Servers
    {
       // ? A reload replaces every worker, and this image with them: it is back
       //   here only when it was aborted, or gave way to a stop
-      if ($this->reloadPending && $this->Process->stopping === false) {
+      if ($this->reloadPending && $this->proving === false && $this->Process->stopping === false) {
          $this->reloadPending = false;
          $this->reload();
       }
@@ -2057,6 +2091,9 @@ class UDP_Server_CLI implements Servers
 
          // # Child process (new worker)
          if ($newPID === 0) {
+            $this->proving = false;
+            $this->stopPending = false;
+            Preflight::detach();
             if ($this->Process->descend($deadIndex) === false) {
                exit(1);
             }
@@ -2733,6 +2770,7 @@ class UDP_Server_CLI implements Servers
 
             // @ Clean all per-project state files
             $this->Process->State->clean();
+            Preflight::sweep(static::shelve());
 
             // ? Test servers share the process with the native suite runner.
             //   Stopping one must return control instead of terminating every
@@ -2783,6 +2821,129 @@ class UDP_Server_CLI implements Servers
     * plain loop context only (`revive()`): inside a signal dispatch the stops
     * queued behind it are out of reach.
     */
+   /**
+    * Temporary directories eligible for reload preflight artifacts.
+    *
+    * @return array<int,string>
+    */
+   protected static function shelve (): array
+   {
+      $candidates = [];
+      foreach ([rtrim(sys_get_temp_dir(), '/'), '/dev/shm'] as $directory) {
+         if ($directory !== '' && in_array($directory, $candidates, true) === false) {
+            $candidates[] = $directory;
+         }
+      }
+
+      // :
+      return $candidates;
+   }
+
+   /**
+    * Complete a reload preflight probe (Item 44) when this process was spawned
+    * by a live master with `BOOTGLY_RELOAD_PREFLIGHT`. Validates application
+    * boot / handler wiring, `ext-sockets`, host resolution, and state
+    * writability without binding the serving port or running application
+    * shutdown callbacks.
+    */
+   private function endorse (): void
+   {
+      Preflight::endorse(function (): null|string {
+         $this->Process->stopping = true;
+
+         if (self::$Application) {
+            self::$Application::boot(Environments::fetch(BOOTGLY_ENVIRONMENT));
+         }
+         else if (isSet(SAPI::$Handler) === false) {
+            return 'No handler defined. Call on(Events::DatagramReceive, ...) before start().';
+         }
+
+         if (function_exists('socket_create') === false) {
+            return 'UDP_Server_CLI needs ext-sockets to bind its port exclusively (install php-sockets).';
+         }
+
+         $resolution = $this->resolve();
+         if ($resolution !== '') {
+            return "Could not bind to {$this->host}:{$this->port}: {$resolution}";
+         }
+
+         $State = clone $this->Process->State;
+         $State->qualify((string) ($this->port ?? 0));
+
+         return Preflight::verify($State, commandChannel: false);
+      });
+   }
+
+   /**
+    * Preflight-probe the fresh PHP image on disk in an isolated child process
+    * up to `start()` entry before stopping any UDP worker.
+    *
+    * @return null|array<string,array{mtime:int,size:int,ino:int,dev:int,hash:string}> Loaded-file snapshot on success, or `null` on failure/abort.
+    */
+   private function prove (): null|array
+   {
+      $binary = self::$binary !== '' ? self::$binary : PHP_BINARY;
+      $this->proving = true;
+
+      try {
+         return Preflight::prove(
+            binary: $binary,
+            options: self::$options,
+            argv: self::$argv,
+            directory: self::$directory,
+            timeout: self::$preflightTimeout,
+            timeoutProperty: 'UDP_Server_CLI::$preflightTimeout',
+            shelves: static::shelve(),
+            stripEnv: [
+               self::RELOAD,
+               'BOOTGLY_AGENT_STDOUT_REDIRECTED'
+            ],
+            Cleanup: function (): void {
+               if (is_resource($this->Socket)) {
+                  fclose($this->Socket);
+               }
+               foreach ($this->Beacons as $End) {
+                  is_resource($End) && fclose($End);
+               }
+               $this->Beacons = [];
+               if (is_resource($this->daemonReady)) {
+                  fclose($this->daemonReady);
+                  $this->daemonReady = null;
+               }
+               $this->Process->State->detach();
+            },
+            Stopping: fn (): bool => $this->stopPending || $this->Process->stopping,
+            Pulse: function (): void {
+               $this->revive();
+            },
+            Log: function (string $message): void {
+               $this->Logger->log(error: $message);
+            }
+         );
+      }
+      finally {
+         $this->proving = false;
+      }
+   }
+
+   /**
+    * Honour a stop signal queued while a reload preflight was in flight.
+    *
+    * @return bool True when the master is stopping.
+    */
+   private function halt (): bool
+   {
+      if ($this->stopPending) {
+         $this->stopPending = false;
+         $this->stop();
+
+         return true;
+      }
+
+      // :
+      return $this->Process->stopping;
+   }
+
    protected function reload (): void
    {
       // ? Only the master reloads.
@@ -2797,12 +2958,27 @@ class UDP_Server_CLI implements Servers
          return;
       }
 
+      // ? Check pending stop BEFORE starting preflight.
+      pcntl_signal_dispatch();
+      if ($this->halt()) {
+         return;
+      }
+
+      // ! Preflight-probe the fresh image on disk (Item 44) BEFORE masking
+      //   signals or stopping workers so a syntax error, bad config or
+      //   unwritable state leaves the live UDP server serving uninterrupted.
+      if ($this->prove() === null) {
+         $this->halt();
+
+         return;
+      }
+
       // ! Hold every signal until the exec: from here a stop stays pending in
       //   the kernel, where it is looked for below. One pcntl caught earlier
       //   waits in its queue, which the exec discards: dispatched now.
       $Signals = self::mask();
       pcntl_signal_dispatch();
-      if ($this->Process->stopping) {
+      if ($this->halt()) { // @phpstan-ignore if.alwaysFalse (signal handler sets $stopPending/$stopping via pcntl_signal_dispatch())
          self::unmask($Signals);
 
          return;
@@ -2869,7 +3045,7 @@ class UDP_Server_CLI implements Servers
       $environment = getenv();
       $environment[self::RELOAD] = posix_getpid() . ':' . implode(',', self::$mask);
       // ! With the options of the launch in front: only `php.ini` is read again
-      pcntl_exec(self::$binary, [...self::$options, ...self::$argv], $environment);
+      Preflight::replace(self::$binary, self::$options, self::$argv, $environment, $entry, self::$scriptOrigin);
 
       // ? exec only returns on failure.
       $this->Logger->log(error: 'Reload failed: could not re-exec the master.@\;');

@@ -85,5 +85,7 @@ return new Suite(
       '1.32-collectors-reboot',
       // # 1.5.0: UDP master outlives refused state saves in revive/pause/resume and retries across all 4 master loops
       '1.33-revive-state-refusal',
+      // # 1.6.0-beta.3 (Items 44, 41, 43, 47, 49b, 50): UDP reload preflight, shutdown isolation, error FD, preflightTimeout + worker respawn & script FD hygiene
+      '1.34-reload-preflight-and-hygiene',
    ]
 );

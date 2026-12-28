@@ -40,22 +40,25 @@ if (
 
    // @ Record each image boot (and fire boot-window signals BEFORE autoboot/start
    //   installs handlers, deterministically exercising TCP-102 and UDP-38).
-   $boot = (int) getenv('UDP_PROBE_BOOT') + 1;
-   putenv("UDP_PROBE_BOOT={$boot}");
-   if ($bootFile !== '') {
-      @file_put_contents($bootFile, "{$boot}\n", FILE_APPEND);
-   }
-   if ($boot === 2 && ($moment === 'boot-usr2' || $moment === 'boot-term')) {
-      posix_kill(posix_getpid(), $moment === 'boot-usr2' ? SIGUSR2 : $signal);
-   }
+   //   Skip during reload preflight probes, which validate boot without execing.
+   if (getenv('BOOTGLY_RELOAD_PREFLIGHT') === false) {
+      $boot = (int) getenv('UDP_PROBE_BOOT') + 1;
+      putenv("UDP_PROBE_BOOT={$boot}");
+      if ($bootFile !== '') {
+         @file_put_contents($bootFile, "{$boot}\n", FILE_APPEND);
+      }
+      if ($boot === 2 && ($moment === 'boot-usr2' || $moment === 'boot-term')) {
+         posix_kill(posix_getpid(), $moment === 'boot-usr2' ? SIGUSR2 : $signal);
+      }
 
-   // ? First launch only — the replayed image already leads its session and
-   //   must run under whatever mask reload() handed it (never re-applied,
-   //   or the replay would mask the very inheritance under test).
-   $session = @posix_setsid();
-   if ($session !== false && $session !== -1) {
-      // @ The launcher's own mask: every worker serves under exactly this.
-      pcntl_sigprocmask(SIG_SETMASK, [SIGWINCH]);
+      // ? First launch only — the replayed image already leads its session and
+      //   must run under whatever mask reload() handed it (never re-applied,
+      //   or the replay would mask the very inheritance under test).
+      $session = @posix_setsid();
+      if ($session !== false && $session !== -1) {
+         // @ The launcher's own mask: every worker serves under exactly this.
+         pcntl_sigprocmask(SIG_SETMASK, [SIGWINCH]);
+      }
    }
 
    $_SERVER['SCRIPT_FILENAME'] = '';

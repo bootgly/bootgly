@@ -506,7 +506,7 @@ return new Test(
                return [
                   'running' => $running,
                   'same worker' => ($After['pid'] ?? 0) === $Served['pid'],
-                  'aborted' => str_contains($log, 'Reload aborted: could not establish the listener handoff relay.'),
+                  'aborted' => str_contains($log, 'Reload aborted: could not create preflight isolation directory'),
                   'stopped' => $End($Process, $port, 0),
                ];
             }, SIGTERM, ['TMPDIR' => $roDir, 'TCP_PROBE_ONLY_SHELF' => $roDir], __FILE__, $roLog);

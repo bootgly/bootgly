@@ -160,5 +160,7 @@ return new Suite(
       '1.92-graceful-stop-sigterm',
       // # 1.6.0-rc.1 (Items 26/TCP-10+132, 25/TCP-123, 24/TCP-120): exclusive bind probe on startup/reload, static TLS validation & read-only reload preflight
       '1.93-bind-exclusivity-tls-validation-preflight',
+      // # 1.6.0-beta.3 (Items 41-43, 26, 47-51): preflight shutdown isolation, AutoTLS vet/seal, post-start resilience, localhost + race exclusivity, preflightTimeout + worker respawn, drain drift, script FD hygiene, error FD & PID-reuse/sys_temp_dir key sweep
+      '1.94-reload-preflight-exclusivity-and-sweep',
    ]
 );
