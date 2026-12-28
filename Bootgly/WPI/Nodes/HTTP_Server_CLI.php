@@ -426,8 +426,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    private int $certifierFailures = 0;
    /** Earliest unix timestamp for the next certifier fork under master in-memory backoff (TLS-20). */
    private int $certifierRetry = 0;
+   /** Whether the active in-memory `$certifierRetry` represents a failure whose backoff could not be persisted to `order.json`. */
+   private bool $backoffUnpersisted = false;
    /** Last backoff `retry` timestamp logged by `supervise()` (log once per failure/boot). */
    private int $announced = 0;
+   /** Certificate generation for which an explicit-threshold clamp warning was already logged. */
+   private string $thresholdWarned = '';
    /** Whether `loading()` auto-wired the default `$Router->routing()` listener for direct routes. */
    private bool $autoWired = false;
    /** Whether the current start crossed the node-specific ownership barrier. */
@@ -3789,12 +3793,44 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             if (pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0) {
                $this->certifierFailures = 0;
                $this->certifierRetry = 0;
+               $this->backoffUnpersisted = false;
+               $this->announced = 0;
+               $Snapshot = $AutoTLS->snapshot(allowBootstrap: false);
+               $schedule = $Snapshot !== null ? $AutoTLS->schedule($Snapshot) : null;
+               if ($Snapshot !== null && $schedule !== null && $now < $schedule['due']) {
+                  if ($schedule['clamped'] && $this->thresholdWarned !== $Snapshot->generation) {
+                     $this->thresholdWarned = $Snapshot->generation;
+                     $lifetimeDays = round($schedule['lifetime'] / 86400, 1);
+                     $windowHours = round($schedule['window'] / 3600, 1);
+                     $this->Logger->log(
+                        warning: "@\\;Auto-TLS: configured threshold ({$AutoTLS->threshold}d) is >= certificate lifetime ({$lifetimeDays}d); clamping renewal window to {$windowHours}h (1/3 of lifetime).@\\;"
+                     );
+                  }
+                  $this->checked = min($now + 43200, $schedule['due']);
+               }
             }
             else {
-               $this->certifierFailures++;
-               $delays = [60, 300, 900, 3600, 21600];
-               $delay = $delays[$this->certifierFailures - 1] ?? 21600;
-               $this->certifierRetry = $now + $delay;
+               $backoff = $AutoTLS->backoff;
+               if ($backoff['retry'] > $now) {
+                  $this->certifierFailures = 0;
+                  $this->certifierRetry = 0;
+                  $this->backoffUnpersisted = false;
+               }
+               else {
+                  $this->certifierFailures++;
+                  $delays = [60, 300, 900, 3600, 21600];
+                  $delay = $delays[$this->certifierFailures - 1] ?? 21600;
+                  $this->certifierRetry = $now + $delay;
+                  $this->backoffUnpersisted = true;
+                  $schedule = $AutoTLS->schedule();
+                  if ($schedule === null || $now >= $schedule['due']) {
+                     $this->announced = $this->certifierRetry;
+                     $until = gmdate('Y-m-d H:i:s', $this->certifierRetry);
+                     $this->Logger->log(
+                        warning: "@\\;Auto-TLS: issuance waiting until {$until} UTC ({$this->certifierFailures} failed attempt(s); backoff could not be persisted to disk).@\\;"
+                     );
+                  }
+               }
             }
          }
          else if ($reaped === -1 && $this->ping($this->certifier) === false) {
@@ -3887,16 +3923,28 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          return;
       }
 
-      $days = $AutoTLS->Certificates->inspect();
-      $due = $AutoTLS->check() === false
-         || $days === null
-         || $days <= $AutoTLS->threshold;
+      $Snapshot = $AutoTLS->snapshot(allowBootstrap: false);
+      $schedule = $Snapshot !== null ? $AutoTLS->schedule($Snapshot) : null;
+      if (
+         $Snapshot !== null
+         && $schedule !== null
+         && $schedule['clamped']
+         && $this->thresholdWarned !== $Snapshot->generation
+      ) {
+         $this->thresholdWarned = $Snapshot->generation;
+         $lifetimeDays = round($schedule['lifetime'] / 86400, 1);
+         $windowHours = round($schedule['window'] / 3600, 1);
+         $this->Logger->log(
+            warning: "@\\;Auto-TLS: configured threshold ({$AutoTLS->threshold}d) is >= certificate lifetime ({$lifetimeDays}d); clamping renewal window to {$windowHours}h (1/3 of lifetime).@\\;"
+         );
+      }
 
-      if ($due === false) {
+      if ($schedule !== null && $now < $schedule['due']) {
          $this->certifierFailures = 0;
          $this->certifierRetry = 0;
+         $this->backoffUnpersisted = false;
          $this->announced = 0;
-         $this->checked = $now + 43200;
+         $this->checked = min($now + 43200, $schedule['due']);
 
          return;
       }
@@ -3905,6 +3953,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       //   error once per boot/failure without forking a redundant certifier.
       $backoff = $AutoTLS->backoff;
       if ($backoff['retry'] > $now) {
+         $this->backoffUnpersisted = false;
          if ($this->announced !== $backoff['retry']) {
             $this->announced = $backoff['retry'];
             $until = gmdate('Y-m-d H:i:s', $backoff['retry']);
@@ -3920,6 +3969,13 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       if ($now < $this->certifierRetry) {
+         if ($this->backoffUnpersisted && $this->announced !== $this->certifierRetry) {
+            $this->announced = $this->certifierRetry;
+            $until = gmdate('Y-m-d H:i:s', $this->certifierRetry);
+            $this->Logger->log(
+               warning: "@\\;Auto-TLS: issuance waiting until {$until} UTC ({$this->certifierFailures} failed attempt(s); backoff could not be persisted to disk).@\\;"
+            );
+         }
          $this->checked = min($this->certifierRetry, $now + 60);
 
          return;

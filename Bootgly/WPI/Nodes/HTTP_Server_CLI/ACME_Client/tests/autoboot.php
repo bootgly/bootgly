@@ -41,5 +41,9 @@ return new Suite(
       '5.9-name_resolution',
       // # 1.5.0: AutoTLS defaults to storage/projects/<scope>/security/tls/ when mounted
       '1.4-autotls_project_isolation',
+      // # 1.6.0: lifetime-proportional renewal schedule, existing-key CSR, and pending-order resume resilience
+      '1.5-autotls_renewal_schedule',
+      '4.3-csr_existing_key',
+      '5.10-resume_resilience',
    ]
 );

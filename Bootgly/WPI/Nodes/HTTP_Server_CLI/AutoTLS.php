@@ -37,6 +37,7 @@ use function fwrite;
 use function hash;
 use function hash_equals;
 use function inet_pton;
+use function intdiv;
 use function is_array;
 use function is_dir;
 use function is_file;
@@ -46,6 +47,8 @@ use function is_string;
 use function json_decode;
 use function json_encode;
 use function lstat;
+use function max;
+use function min;
 use function mkdir;
 use function parse_url;
 use function posix_geteuid;
@@ -135,7 +138,9 @@ class AutoTLS
     */
    public private(set) string $challenges;
    /**
-    * Renew when fewer than this many days remain before expiry (1-89).
+    * Renewal threshold in days (1–89). Defaults to `self::DEFAULT_THRESHOLD`
+    * (30) when omitted; when omitted (`threshold: null`), renewal uses 1/3 of
+    * the installed certificate's lifetime instead of a fixed day count.
     */
    public private(set) int $threshold;
    /**
@@ -180,6 +185,12 @@ class AutoTLS
    public private(set) null|int $publicPort;
 
    // * Metadata
+   /**
+    * Whether an explicit `threshold` (in days) was passed at construction.
+    * When false, `schedule()` renews proportionally at 1/3 of certificate
+    * lifetime; when true, `threshold` applies unless it is >= the lifetime.
+    */
+   private bool $customThreshold;
    /**
     * Configuration identity — SHA-256 over the canonical (sorted) SAN set
     * plus the ACME directory URL. Persisted in the certificate manifest and
@@ -296,7 +307,7 @@ class AutoTLS
       null|string $directory = null,
       null|string $path = null,
       null|string $challenges = null,
-      int $threshold = self::DEFAULT_THRESHOLD,
+      null|int $threshold = null,
       int $bits = self::DEFAULT_BITS,
       bool $agreement = true,
       int $port = self::DEFAULT_PORT,
@@ -356,7 +367,7 @@ class AutoTLS
             'Invalid AutoTLS `agreement`: the CA Terms of Service must be agreed to (RFC 8555 §7.3) — configuring Auto-TLS implies agreement (the Caddy model); pass `true` or drop the argument.'
          );
       }
-      if ($threshold < 1 || $threshold > 89) {
+      if ($threshold !== null && ($threshold < 1 || $threshold > 89)) {
          throw new InvalidArgumentException(
             "Invalid AutoTLS `threshold` `{$threshold}`: expected 1-89 days."
          );
@@ -447,7 +458,7 @@ class AutoTLS
       $this->directory = $directory ?? ($staging ? self::STAGING : self::DIRECTORY);
       $this->path = "{$base}/";
       $this->challenges = "{$challengeBase}/";
-      $this->threshold = $threshold;
+      $this->threshold = $threshold ?? self::DEFAULT_THRESHOLD;
       $this->bits = $bits;
       $this->agreement = $agreement;
       $this->port = $port;
@@ -458,6 +469,7 @@ class AutoTLS
       $this->publicPort = $publicPort;
 
       // * Metadata
+      $this->customThreshold = $threshold !== null;
       $sorted = $names;
       sort($sorted);
       $this->identity = hash('sha256', json_encode([$sorted, $this->directory], JSON_THROW_ON_ERROR));
@@ -587,6 +599,66 @@ class AutoTLS
    }
 
    /**
+    * Compute the renewal schedule for an installed (non-bootstrap) certificate
+    * snapshot — or the current installed one when omitted — in seconds.
+    *
+    * When `threshold` was omitted (`null`), renewal becomes due when remaining
+    * lifetime is `<= floor($lifetime / 3)` (30 d on 90 d, 21.3 d on 64 d,
+    * 15 d on 45 d, 2 d on 6 d, 8 h on 1 d). When an explicit `threshold` was
+    * supplied, it applies while strictly below the certificate's lifetime; if
+    * `threshold * 86400 >= $lifetime`, the window is clamped to
+    * `floor($lifetime / 3)` (minimum 60 s when `$lifetime > 60`) and
+    * `clamped` is returned as `true` so renewal never loops.
+    *
+    * Returns `null` when no valid non-bootstrap certificate is installed.
+    *
+    * @return null|array{due:int, window:int, lifetime:int, clamped:bool}
+    */
+   public function schedule (null|CertificateSnapshot $Snapshot = null): null|array
+   {
+      $Snapshot ??= $this->snapshot(allowBootstrap: false);
+      if ($Snapshot === null || $Snapshot->bootstrap) {
+         return null;
+      }
+
+      $lifetime = $Snapshot->expires - $Snapshot->validFrom;
+      if ($lifetime <= 0) {
+         return [
+            'due' => $Snapshot->expires,
+            'window' => 0,
+            'lifetime' => 0,
+            'clamped' => false
+         ];
+      }
+
+      $proportional = $lifetime > 60
+         ? min($lifetime - 1, max(60, intdiv($lifetime, 3)))
+         : intdiv($lifetime, 3);
+      $clamped = false;
+      if ($this->customThreshold) {
+         $requested = $this->threshold * 86400;
+         if ($requested < $lifetime) {
+            $window = $requested;
+         }
+         else {
+            $window = $proportional;
+            $clamped = true;
+         }
+      }
+      else {
+         $window = $proportional;
+      }
+
+      // :
+      return [
+         'due' => $Snapshot->expires - $window,
+         'window' => $window,
+         'lifetime' => $lifetime,
+         'clamped' => $clamped
+      ];
+   }
+
+   /**
     * Ensure a servable certificate exists: reuse the current one (installed
     * or bootstrap) while unexpired, else generate the self-signed bootstrap.
     * Reuse is revalidated on disk — an installed pair must still match and
@@ -661,9 +733,9 @@ class AutoTLS
       }
 
       try {
-         // ? Threshold — nothing due yet
-         $days = $this->Certificates->inspect();
-         if ($this->check() && $days !== null && $days > $this->threshold) {
+         // ? Renewal window — nothing due yet
+         $schedule = $this->schedule();
+         if ($schedule !== null && time() < $schedule['due']) {
             return false;
          }
 
@@ -861,11 +933,20 @@ class AutoTLS
     * metadata (`pending.json`, 0600) atomically BEFORE `finalize` is posted.
     * Throws if either write fails so `finalize` is never sent unpersisted.
     */
-   private function hold (string $URL, #[SensitiveParameter] string $key): void
+   private function hold (
+      string $URL,
+      #[SensitiveParameter] string $key,
+      null|string $finalize = null
+   ): void
    {
       if (self::validate($URL) === false) {
          throw new RuntimeException(
             "AutoTLS refused to persist invalid pending order URL `{$URL}`."
+         );
+      }
+      if ($finalize !== null && self::validate($finalize) === false) {
+         throw new RuntimeException(
+            "AutoTLS refused to persist invalid pending finalize URL `{$finalize}`."
          );
       }
 
@@ -878,12 +959,17 @@ class AutoTLS
          );
       }
 
-      $metadata = json_encode([
+      $payload = [
          'order' => $URL,
          'identity' => $this->identity,
          'keyHash' => hash('sha256', $key),
          'created' => time()
-      ], JSON_THROW_ON_ERROR);
+      ];
+      if ($finalize !== null) {
+         $payload['finalize'] = $finalize;
+      }
+
+      $metadata = json_encode($payload, JSON_THROW_ON_ERROR);
       if ($this->persist($metaFile, $metadata) === false) {
          $this->discard();
          throw new RuntimeException(
@@ -929,6 +1015,8 @@ class AutoTLS
       $URL = is_array($decoded) ? ($decoded['order'] ?? null) : null;
       $identity = is_array($decoded) ? ($decoded['identity'] ?? null) : null;
       $keyHash = is_array($decoded) ? ($decoded['keyHash'] ?? null) : null;
+      $created = is_array($decoded) ? ($decoded['created'] ?? null) : null;
+      $finalize = is_array($decoded) ? ($decoded['finalize'] ?? null) : null;
 
       if (
          is_string($key) === false || $key === '' || strlen($key) > 65536
@@ -936,13 +1024,21 @@ class AutoTLS
          || is_string($identity) === false || hash_equals($this->identity, $identity) === false
          || is_string($keyHash) === false || preg_match('/^[a-f0-9]{64}$/', $keyHash) !== 1
          || hash_equals($keyHash, hash('sha256', $key)) === false
+         || is_int($created) === false || $created <= 0
+         || ($finalize !== null && (is_string($finalize) === false || self::validate($finalize) === false))
       ) {
          $this->discard();
 
          return null;
       }
 
-      $certificate = $Client->resume($URL);
+      $certificate = $Client->resume(
+         $URL,
+         created: $created,
+         key: $key,
+         domains: $this->domains,
+         finalize: $finalize
+      );
       if ($certificate === null) {
          $this->discard();
 

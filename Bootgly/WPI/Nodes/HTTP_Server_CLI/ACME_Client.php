@@ -45,6 +45,8 @@ use function time;
 use function usleep;
 use Closure;
 use InvalidArgumentException;
+use RuntimeException;
+use SensitiveParameter;
 use Throwable;
 
 use Bootgly\ABI\IO\Resolver;
@@ -82,6 +84,14 @@ class ACME_Client
    public const int PATIENCE = 300;
    /** Maximum server-directed retry retained locally (one year). */
    public const int MAX_RETRY_AFTER = 31536000;
+   /**
+    * Maximum wall-clock age (24 hours) a non-`valid` pending order may be
+    * resumed before it is abandoned, guarding against CAs that omit `expires`
+    * while an order stays stuck in `processing` (RFC 8555 §7.1.3).
+    */
+   public const int PENDING_CEILING = 86400;
+   /** Maximum tolerated forward clock skew (5 minutes) on `pending.json` `created`. */
+   public const int PENDING_SKEW = 300;
 
    // * Config
    /**
@@ -263,12 +273,13 @@ class ACME_Client
     * challenge trigger → polls → finalize with a fresh CSR → certificate
     * chain download (RFC 8555 §7.4).
     *
-    * When `$Hold` is given, it is invoked with `($orderURL, $CSR->key)` right
-    * before `finalize` is posted so the caller can durably persist the pending
-    * order and private key; if `$Hold` throws, `finalize` is never sent.
+    * When `$Hold` is given, it is invoked with `($orderURL, $CSR->key, $finalize)`
+    * right before `finalize` is posted so the caller can durably persist the
+    * pending order, finalize URL and private key; if `$Hold` throws, `finalize`
+    * is never sent.
     *
     * @param array<int,string> $domains
-    * @param null|Closure(string, string): void $Hold
+    * @param null|Closure(string, string, string): void $Hold
     *
     * @return array{certificate:string, key:string} Fullchain PEM + key PEM.
     *
@@ -401,7 +412,7 @@ class ACME_Client
          $this->expire($deadline);
          if ($Hold !== null) {
             $_ = $CSR->DER;
-            $Hold($orderURL, $CSR->key);
+            $Hold($orderURL, $CSR->key, $finalize);
          }
          try {
             $this->expect(
@@ -468,16 +479,30 @@ class ACME_Client
     * Resume a previously finalized ACME order and download its certificate
     * chain once `valid` (RFC 8555 §7.4).
     *
-    * Returns the fullchain PEM when the order reaches `valid`. Returns `null`
-    * when the order is terminal or unusable (`invalid`, expired, unfinalized
-    * `pending`/`ready`, unknown 4xx other than 429, or missing/unapproved
-    * `certificate` URL) so the caller discards it and places a fresh order.
-    * Rethrows transient transport, 429/5xx, `accountDoesNotExist` and
-    * still-`processing` timeout errors so the caller keeps the pending order.
+    * Returns the fullchain PEM when the order reaches `valid`. When the order
+    * is still `ready` (for example after a reload interrupted a synchronous
+    * `finalize`) and both `$key` and `$domains` are supplied, `finalize` is
+    * re-sent once with the stored private key before resuming polling.
+    *
+    * Returns `null` when the order is terminal or unusable (`invalid`, expired,
+    * past `PENDING_CEILING` from `$created`, unfinalized `pending`/`ready`
+    * without key/domains or still `ready` after re-finalizing, unknown 4xx
+    * other than 429, or missing/unapproved `certificate` URL) so the caller
+    * discards it and places a fresh order. Rethrows transient transport,
+    * 429/5xx, `accountDoesNotExist` and still-`processing` timeout errors so
+    * the caller keeps the pending order.
+    *
+    * @param null|array<int,string> $domains
     *
     * @throws Throwable Transient transport, server or poll-budget failures.
     */
-   public function resume (string $URL): null|string
+   public function resume (
+      string $URL,
+      null|int $created = null,
+      #[SensitiveParameter] null|string $key = null,
+      null|array $domains = null,
+      null|string $finalize = null
+   ): null|string
    {
       $deadline = hrtime(true) + self::PATIENCE * 1_000_000_000;
       $this->deadline = $deadline;
@@ -490,6 +515,7 @@ class ACME_Client
             return null;
          }
 
+         $finalized = false;
          $budget = $this->polls;
          while ($budget-- > 0 && hrtime(true) < $deadline) {
             try {
@@ -515,37 +541,62 @@ class ACME_Client
 
             $status = $order['status'] ?? null;
 
-            // ? An expired order that has not settled as `valid` cannot complete
-            if ($status !== 'valid' && is_string($order['expires'] ?? null)) {
+            // ?: Settled — download the certificate chain directly (`valid` is expected here)
+            if ($status === 'valid') {
+               return $this->download($order, $deadline);
+            }
+
+            // ? An expired order (CA `expires` or local `created` ceiling)
+            //   that has not settled as `valid` cannot complete safely
+            if (is_string($order['expires'] ?? null)) {
                $expiresAt = strtotime($order['expires']);
                if (is_int($expiresAt) && $expiresAt <= time()) {
                   return null;
                }
             }
+            if ($created !== null) {
+               $now = time();
+               if (
+                  $created <= 0
+                  || $created > $now + self::PENDING_SKEW
+                  || ($now - $created) >= self::PENDING_CEILING
+               ) {
+                  return null;
+               }
+            }
 
-            // ?: Settled — download the certificate chain directly (`valid` is expected here)
-            if ($status === 'valid') {
-               $certificate = $order['certificate'] ?? null;
-               if (is_string($certificate) === false) {
+            // ? Reload/restart interrupted a synchronous `finalize` while the
+            //   CA still reports `ready` — re-send `finalize` at most once
+            //   using the persisted private key, then resume polling
+            if ($status === 'ready') {
+               if ($finalized || $key === null || $domains === null || $domains === []) {
+                  return null;
+               }
+
+               $finalizeURL = $finalize ?? (is_string($order['finalize'] ?? null) ? $order['finalize'] : null);
+               if ($finalizeURL === null) {
                   return null;
                }
                try {
-                  $this->authorize($certificate);
+                  $this->authorize($finalizeURL);
+                  $CSR = new CSR($domains, key: $key);
                }
-               catch (ProtocolException) {
+               catch (ProtocolException|RuntimeException) {
                   return null;
                }
 
+               // ! Build the CSR DER outside the discard catch so transient
+               //   local TMPDIR failures (e.g. ENOSPC) propagate and keep
+               //   pending.json instead of burning a fresh CA order.
+               $DER = $CSR->DER;
+
+               $finalized = true;
                $this->expire($deadline);
                try {
-                  $downloaded = $this->expect(
-                     $this->post(
-                        $certificate,
-                        null,
-                        ['Accept' => 'application/pem-certificate-chain']
-                     ),
+                  $finalizedResult = $this->expect(
+                     $this->post($finalizeURL, ['csr' => $DER]),
                      [200],
-                     'certificate download'
+                     'order resume finalize'
                   );
                }
                catch (ServerException $Exception) {
@@ -556,11 +607,60 @@ class ACME_Client
                   ) {
                      throw $Exception;
                   }
+                  // ?! orderNotReady — the original `finalize` may have just
+                  //   transitioned the order to `processing` or `valid`: poll
+                  //   once more (`$finalized` is already true, so never loops)
+                  if (str_ends_with($Exception->type, ':orderNotReady')) {
+                     if ($budget <= 0) {
+                        $budget = 1;
+                     }
+                     continue;
+                  }
 
                   return null;
                }
 
-               return $downloaded['body'];
+               $finalizedOrder = $finalizedResult['JSON'];
+               if (is_array($finalizedOrder)) {
+                  $finalizedStatus = $finalizedOrder['status'] ?? null;
+                  if ($finalizedStatus === 'valid') {
+                     return $this->download($finalizedOrder, $deadline);
+                  }
+                  if ($finalizedStatus === 'invalid') {
+                     return null;
+                  }
+                  if ($finalizedStatus !== 'processing' && $budget <= 0) {
+                     return null;
+                  }
+               }
+               else if ($budget <= 0) {
+                  return null;
+               }
+
+               if ($created !== null) {
+                  $now = time();
+                  if (($now - $created) >= self::PENDING_CEILING) {
+                     return null;
+                  }
+               }
+               if ($budget <= 0) {
+                  break;
+               }
+
+               $remaining = intdiv((int) ($deadline - hrtime(true)), 1000);
+               if ($remaining <= 0) {
+                  $this->expire((int) $deadline);
+               }
+               $delay = $finalizedResult['retryAfter'];
+               $wanted = $delay !== null && $delay > 0
+                  ? min($delay, 30) * 1_000_000
+                  : $this->wait * 1_000_000;
+               if ($created !== null) {
+                  $ceilingLeft = max(0, ($created + self::PENDING_CEILING) - time()) * 1_000_000;
+                  $wanted = min($wanted, $ceilingLeft);
+               }
+               $this->pause((int) min($wanted, $remaining), (int) $deadline);
+               continue;
             }
 
             // ? Still finalizing at the CA — wait and poll again
@@ -573,11 +673,18 @@ class ACME_Client
                $wanted = $delay !== null && $delay > 0
                   ? min($delay, 30) * 1_000_000
                   : $this->wait * 1_000_000;
+               if ($created !== null) {
+                  $ceilingLeft = max(0, ($created + self::PENDING_CEILING) - time()) * 1_000_000;
+                  if ($ceilingLeft <= 0) {
+                     return null;
+                  }
+                  $wanted = min($wanted, $ceilingLeft);
+               }
                $this->pause((int) min($wanted, $remaining), (int) $deadline);
                continue;
             }
 
-            // ? `invalid`, unfinalized `pending`/`ready`, or unknown — discard
+            // ? `invalid`, unfinalized `pending`, or unknown — discard
             return null;
          }
 
@@ -588,6 +695,51 @@ class ACME_Client
       finally {
          $this->deadline = null;
       }
+   }
+
+   /**
+    * Download the PEM certificate chain for a `valid` resumed order.
+    *
+    * @param array<string,mixed> $order
+    */
+   private function download (array $order, int $deadline): null|string
+   {
+      $certificate = $order['certificate'] ?? null;
+      if (is_string($certificate) === false) {
+         return null;
+      }
+      try {
+         $this->authorize($certificate);
+      }
+      catch (ProtocolException) {
+         return null;
+      }
+
+      $this->expire($deadline);
+      try {
+         $downloaded = $this->expect(
+            $this->post(
+               $certificate,
+               null,
+               ['Accept' => 'application/pem-certificate-chain']
+            ),
+            [200],
+            'certificate download'
+         );
+      }
+      catch (ServerException $Exception) {
+         if (
+            $Exception->status === 429
+            || $Exception->status >= 500
+            || str_ends_with($Exception->type, ':accountDoesNotExist')
+         ) {
+            throw $Exception;
+         }
+
+         return null;
+      }
+
+      return $downloaded['body'];
    }
 
    /**

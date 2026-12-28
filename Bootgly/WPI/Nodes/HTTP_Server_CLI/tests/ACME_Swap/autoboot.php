@@ -139,6 +139,7 @@ return new Suite(
       '1.6-startup',
       '1.7-certifier',
       '1.8-pause',
-      '1.9-console'
+      '1.9-console',
+      '1.10-supervise_resilience'
    ]
 );
