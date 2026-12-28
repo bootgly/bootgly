@@ -615,6 +615,8 @@ return new Suite(
          '1.4-route_root-query_string',
          // Unmatched 404 + intercept(), multi-request large bodies, UTF-8 filename + boundary params
          '8.3-unmatched_404_and_multirequest_large',
+         // RFC 9110 §9.3.2 HEAD-to-GET fallback across root, static, dynamic, explicit HEAD, and non-GET 404
+         '8.4-head_fallback_to_get',
       ],
       'Router/Middleware/' => [
          // CORS

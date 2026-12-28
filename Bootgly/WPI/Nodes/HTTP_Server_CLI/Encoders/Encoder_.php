@@ -58,6 +58,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Header;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw\Header as ResponseHeader;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Telemetry\Admissions;
 
 
@@ -111,9 +112,6 @@ class Encoder_ extends Encoders
    // # Whether the worker cache was invalidated for the current mediated
    //   configuration. Kept across requests so a stable stack pays one flush.
    private static bool $guarded = false;
-   // # Last direct-return handler observed with an empty cold Router: lets
-   //   mediated non-Router handlers skip the pre-handler Response snapshot.
-   private static null|Closure $DirectHandler = null;
    // # Reference alias to `Connections::$pressured`, bound once per worker so
    //   the per-request hot path reads an inline static bool with zero calls.
    private static bool $pressured = false;
@@ -912,7 +910,34 @@ class Encoder_ extends Encoders
       );
       self::$receivedEvent = spl_object_id(RequestEvents::Received);
       self::$handledEvent = spl_object_id(RequestEvents::Handled);
-      self::$Core = static function (object $Request, object $Res): mixed {
+      /** @var Closure(ResponseHeader): array{0:array<string,string>,1:array<string,string>,2:array<int,string>,3:array<string,true>,4:string,5:array<string,string|true>} $SnapshotHeader */
+      $SnapshotHeader = Closure::bind(
+         static function (ResponseHeader $Header): array {
+            return [
+               $Header->fields,
+               $Header->prepared,
+               $Header->queued,
+               $Header->masked,
+               $Header->type,
+               $Header->preset,
+            ];
+         },
+         null,
+         ResponseHeader::class
+      );
+      /** @var Closure(ResponseHeader): bool $HeaderPristine */
+      $HeaderPristine = Closure::bind(
+         static function (ResponseHeader $Header): bool {
+            return $Header->fields === []
+               && $Header->queued === []
+               && $Header->prepared === []
+               && $Header->masked === []
+               && $Header->type === 'text/html; charset=UTF-8';
+         },
+         null,
+         ResponseHeader::class
+      );
+      self::$Core = static function (object $Request, object $Res) use ($SnapshotHeader, $HeaderPristine): mixed {
          // ?: Cache replay is inside the global admission pipeline.
          //   Route/group middleware routes never create entries, so
          //   every security middleware decides before this lookup.
@@ -968,34 +993,46 @@ class Encoder_ extends Encoders
             $Router->rewind();
          }
 
-         // ! Snapshot Response state before calling the handler ONLY when
-         //   mediated (global middleware / Received ran) and routing may still
-         //   run — repeated direct-return handlers with an empty Router skip
-         //   the snapshot so mediated non-Router requests pay zero overhead.
-         $before = self::$mediated
-            && ($Router->cached || self::$DirectHandler !== SAPI::$Handler)
-            ? [self::capture($Res), $Res->deferred, $Res->cacheable, $Res->Protocol]
-            : null;
+         // ! Snapshot Response state before calling the handler whenever
+         //   mediated (global middleware / Received ran) so pre-handler
+         //   mutations (e.g. RequestId) never mask an unmatched 404, even on a
+         //   hybrid handler whose earlier request answered directly. Direct
+         //   bound Header reads avoid magic __get() frames; unmediated and
+         //   warm-hit requests skip this completely.
+         $beforeTouches = $Res->touches;
+         $beforeHeader = null;
+         $beforeCode = 200;
+         $beforeBody = '';
+         $beforeDeferred = false;
+         $beforeStream = false;
+         $beforeChunked = false;
+         $beforeEncoded = false;
+         $beforeCacheable = true;
+         $beforeProtocol = null;
+         $beforeHints = '';
+         if (self::$mediated) {
+            $beforeCode = $Res->code;
+            $beforeBody = $Res->Body->raw;
+            $beforeDeferred = $Res->deferred;
+            $beforeStream = $Res->stream;
+            $beforeChunked = $Res->chunked;
+            $beforeEncoded = $Res->encoded;
+            $beforeCacheable = $Res->cacheable;
+            $beforeProtocol = $Res->Protocol;
+            $beforeHints = $Res->hints;
+            $beforeHeader = $SnapshotHeader($Res->Header);
+         }
 
          $Result = (SAPI::$Handler)($Request, $Res, $Router);
 
          // ?: Handler returned a Response directly — short-circuit
          if ($Result instanceof Response) {
-            if (
-               self::$DirectHandler !== SAPI::$Handler
-               && $Router->cached === false
-               && $Router->populated === false
-            ) {
-               self::$DirectHandler = SAPI::$Handler;
-            }
             if ($Result->cache !== 0) {
                self::$handled = self::capture($Result);
             }
 
             return $Result;
          }
-
-         self::$DirectHandler = null;
 
          // @ Resolve through the cache (handler may have yielded a Generator
          //   of routes, or registered routes via direct $Router->route() calls)
@@ -1009,29 +1046,37 @@ class Encoder_ extends Encoders
          }
 
          // ?: Routing ran, no route matched, and the handler left $Response
-         //   untouched (not sent, still empty 200): answer 404 through
-         //   root-scope intercept() middlewares.
+         //   untouched (not sent, not explicitly touched, still empty 200):
+         //   answer 404 through root-scope intercept() middlewares.
          if (
             $matched === false
             && $Res->sent === false
+            && $Res->touches === $beforeTouches
             && $Res->code === 200
             && $Res->Body->raw === ''
          ) {
-            $untouched = $before !== null
-               ? $before === [self::capture($Res), $Res->deferred, $Res->cacheable, $Res->Protocol]
+            $untouched = $beforeHeader !== null
+               ? (
+                  $beforeCode === 200
+                  && $beforeBody === ''
+                  && $Res->deferred === $beforeDeferred
+                  && $Res->stream === $beforeStream
+                  && $Res->chunked === $beforeChunked
+                  && $Res->encoded === $beforeEncoded
+                  && $Res->cacheable === $beforeCacheable
+                  && $Res->Protocol === $beforeProtocol
+                  && $Res->hints === $beforeHints
+                  && $SnapshotHeader($Res->Header) === $beforeHeader
+               )
                : (
                   $Res->deferred === false
                   && $Res->stream === false
                   && $Res->chunked === false
                   && $Res->encoded === false
-                  && ($Res->cacheable || self::$mediated)
+                  && $Res->cacheable
                   && $Res->Protocol === null
                   && $Res->hints === ''
-                  && $Res->Header->fields === []
-                  && $Res->Header->queued === []
-                  && $Res->Header->prepared === []
-                  && $Res->Header->masked === []
-                  && $Res->Header->type === 'text/html; charset=UTF-8'
+                  && $HeaderPristine($Res->Header)
                );
             if ($untouched) {
                $Res = $Router->miss($Request, $Res);

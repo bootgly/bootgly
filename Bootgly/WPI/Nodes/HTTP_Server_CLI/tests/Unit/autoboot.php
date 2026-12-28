@@ -337,5 +337,7 @@ return new Suite(
       '1.165-rc1_http_server_defects',
       // # 1.6.0 (TLS-14, TLS-17, TLS-4, Items 6/11/14/16/35/37): Auto-TLS resilience, mTLS probe, pending order resume, backoff visibility & publicPort
       '1.166-autotls_rc1_resilience_and_mtls',
+      // # 1.6.0 (beta.3 Cluster A): Router HEAD-to-GET fallback (RFC 9110 §9.3.2), mediated/touched 404 detection & Downloads O_CLOEXEC
+      '1.167-router_head_fallback_404_and_downloads_cloexec',
    ]
 );

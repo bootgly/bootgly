@@ -304,6 +304,12 @@ class Response extends Server\Response
    public bool $prepared;
    public bool $processed;
    public bool $sent;
+   /**
+    * Monotonic per-request mutation counter incremented when application code
+    * explicitly targets this Response (`__invoke()`, `code()`, `append()`).
+    * Reset to `0` by `reset()`.
+    */
+   public private(set) int $touches = 0;
    /** Whether the response head is currently in `open()`'s pre-commit sealing pass. */
    public private(set) bool $opening = false;
    /** Whether the response head has already been committed onto the wire by `open()`. */
@@ -584,6 +590,8 @@ class Response extends Server\Response
       if ($body !== '') {
          $this->Body->raw = $body;
       }
+
+      $this->touches = 0;
    }
    public function __clone ()
    {
@@ -722,6 +730,7 @@ class Response extends Server\Response
          $this->Header->prepare($headers);
       }
       $this->Body->raw = $body;
+      $this->touches++;
 
       return $this;
    }
@@ -842,6 +851,7 @@ class Response extends Server\Response
       if ($this->code !== 200) {
          $this->code(200);
       }
+      $this->touches = 0;
    }
 
    /**
@@ -1078,6 +1088,7 @@ class Response extends Server\Response
 
       $current = is_string($this->content) ? $this->content : '';
       $this->content = $current . $this->Body->stringify($body) . "\n";
+      $this->touches++;
 
       return $this;
    }
@@ -1227,6 +1238,7 @@ class Response extends Server\Response
             return $this;
          }
          $Package->writing($Socket, strlen($buffer), $buffer);
+         $this->touches++;
 
          return $this;
       }
@@ -1394,6 +1406,7 @@ class Response extends Server\Response
       $this->message = $message;
       $this->status = "$code $message";
       $this->response = parent::PROTOCOL . ' ' . $this->status;
+      $this->touches++;
 
       return $this;
    }

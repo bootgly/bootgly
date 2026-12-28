@@ -553,6 +553,9 @@ class Router
          $Dispatcher = $this->RootCache[$method] ?? null;
          if ($Dispatcher === null) {
             $Dispatcher = $this->RootCache[''] ?? null;
+            if ($Dispatcher === null && $method === 'HEAD') {
+               $Dispatcher = $this->RootCache['GET'] ?? null;
+            }
          }
          if ($Dispatcher !== null) {
             // @ serve(): immutable body, copied into this request's Response.
@@ -582,6 +585,9 @@ class Router
          $Dispatcher = $this->staticCache[$method][$URL] ?? null;
          if ($Dispatcher === null) {
             $Dispatcher = $this->staticCache[''][$URL] ?? null;
+            if ($Dispatcher === null && $method === 'HEAD') {
+               $Dispatcher = $this->staticCache['GET'][$URL] ?? null;
+            }
          }
 
          if ($Dispatcher !== null) {
@@ -619,6 +625,9 @@ class Router
          $segCount = substr_count($URL, '/');
          /** @var array<string>|null $segments */
          $segments = null;
+         $isHead = $method === 'HEAD';
+         /** @var null|array{0:Closure,1:array<string,string|array<int,string>>} $headFallback */
+         $headFallback = null;
 
          for ($bucketIdx = 0; $bucketIdx < 2; $bucketIdx++) {
             $segBucket = $bucketIdx === 0
@@ -640,11 +649,19 @@ class Router
                }
 
                foreach ($bucket as $entry) {
-                  // @ Method check
+                  // @ Method check (RFC 9110 §9.3.2: HEAD falls back to GET when no explicit HEAD or method-less dynamic route matches)
+                  $fallback = false;
                   if ($entry['methods'] !== [] && !in_array($method, $entry['methods'], strict: true)) {
-                     continue;
+                     if ($isHead && $headFallback === null && in_array('GET', $entry['methods'], strict: true)) {
+                        $fallback = true;
+                     }
+                     else {
+                        continue;
+                     }
                   }
 
+                  /** @var array<string,string|array<int,string>> $pv */
+                  $pv = [];
                   if ($entry['type'] === 'simple') {
                      // @ Segment-based matching (no regex)
                      if ($entry['fixedSegments'] !== []) {
@@ -670,8 +687,6 @@ class Router
                         $segments = explode('/', $URL);
                      }
 
-                     /** @var array<string,string> $pv */
-                     $pv = [];
                      $match = true;
                      foreach ($entry['paramIndices'] as $i => $segIdx) {
                         $value = $segments[$segIdx];
@@ -686,10 +701,6 @@ class Router
                      if (!$match) {
                         continue;
                      }
-
-                     $Route = $this->Route;
-                     $Route->path = $URL;
-                     $Route->Params->set($pv);
                   }
                   else if ($entry['prefix'] !== null) {
                      // @ Literal-prefix catch-all fast path (regex parity without PCRE)
@@ -703,9 +714,7 @@ class Router
                         continue;
                      }
 
-                     $Route = $this->Route;
-                     $Route->path = $URL;
-                     $Route->Params->set([$entry['paramNames'][0] => $tail]);
+                     $pv = [$entry['paramNames'][0] => $tail];
                   }
                   else {
                      // @ Complex route: regex matching
@@ -713,14 +722,10 @@ class Router
                         continue;
                      }
 
-                     $Route = $this->Route;
-                     $Route->path = $URL;
                      // @ Batch param extraction — accumulate locally
                      //   (duplicates as arrays) and install with one set()
                      //   instead of magic get/set frames per capture
                      $duplicateParams = $entry['duplicateParams'];
-                     /** @var array<string,string|array<int,string>> $pv */
-                     $pv = [];
                      foreach ($entry['paramNames'] as $i => $paramName) {
                         if (isset($duplicateParams[$paramName])) {
                            if (isset($pv[$paramName])) {
@@ -737,12 +742,28 @@ class Router
                            $pv[$paramName] = $matches[$i + 1];
                         }
                      }
-                     $Route->Params->set($pv);
                   }
+
+                  if ($fallback) {
+                     $headFallback = [$entry['dispatcher'], $pv];
+                     continue;
+                  }
+
+                  $Route = $this->Route;
+                  $Route->path = $URL;
+                  $Route->Params->set($pv);
 
                   return $this->complete(($entry['dispatcher'])($Request, $Response), $Response);
                }
             }
+         }
+
+         if ($headFallback !== null) {
+            $Route = $this->Route;
+            $Route->path = $URL;
+            $Route->Params->set($headFallback[1]);
+
+            return $this->complete(($headFallback[0])($Request, $Response), $Response);
          }
       }
 
@@ -1447,32 +1468,71 @@ class Router
       }
 
       // @ Static map: preserve buffered shadows whenever a dynamic or catch-all
-      //   route streams, or when a method-specific buffered route overrides an
-      //   agnostic streamed static path.
+      //   route streams, when a method-specific buffered route overrides an
+      //   agnostic streamed static path, or when a buffered explicit HEAD /
+      //   method-less static route overrides a streamed static GET fallback.
       /** @var array<string,array<string,bool>> $static */
       $static = [];
       $keepShadows = $anyDynamic || $anyCatchAll;
       $agnosticRoot = $this->streamedRoot[''] ?? false;
+      $getRoot = $this->streamedRoot['GET'] ?? false;
       foreach ($this->streamedRoot as $method => $flag) {
-         if ($keepShadows || $flag || ($method !== '' && $agnosticRoot)) {
+         if (
+            $keepShadows
+            || $flag
+            || ($method !== '' && $agnosticRoot)
+            || (($method === 'HEAD' || $method === '') && $getRoot)
+         ) {
             $static[$method]['/'] = $flag;
          }
       }
       $agnosticPaths = $this->streamedStatic[''] ?? [];
+      $getPaths = $this->streamedStatic['GET'] ?? [];
       foreach ($this->streamedStatic as $method => $paths) {
          foreach ($paths as $path => $flag) {
-            if ($keepShadows || $flag || ($method !== '' && ($agnosticPaths[$path] ?? false))) {
+            if (
+               $keepShadows
+               || $flag
+               || ($method !== '' && ($agnosticPaths[$path] ?? false))
+               || (($method === 'HEAD' || $method === '') && ($getPaths[$path] ?? false))
+            ) {
                $static[$method][$path] = $flag;
             }
          }
       }
 
       // @ Dynamic buckets: prune unrelated buffered buckets and non-shadowing
-      //   buffered entries so pre-auth HEADERS matching only runs regexes that
-      //   are either streamed themselves or can shadow a later streamed route.
+      //   buffered entries while keeping exact two-pass HEAD->GET parity with
+      //   `Matcher::match()` and `Router::resolve()`.
       /** @var array<string,array<int,array<int,array{methods:array<int,string>,prefix:null|string,prefixLength:int,regex:null|string,stream:bool}>>> $dynamic */
       $dynamic = [];
       if ($anyDynamic || $anyCatchAll) {
+         // ! Index buckets holding a streamed GET-only (no explicit HEAD)
+         //   dynamic route: any overlapping buffered explicit HEAD or
+         //   method-less route — even later in the same or a sibling bucket —
+         //   must be retained so two-pass HEAD matching overrides the fallback.
+         /** @var array<string,array<int,true>> $streamedGetByFirst */
+         $streamedGetByFirst = [];
+         /** @var array<int,true> $streamedGetAnySeg */
+         $streamedGetAnySeg = [];
+         foreach ($this->streamedDynamic as $first => $segBuckets) {
+            foreach ($segBuckets as $segKey => $bucket) {
+               foreach ($bucket as $entry) {
+                  if (
+                     $entry['stream']
+                     && $entry['methods'] !== []
+                     && in_array('GET', $entry['methods'], true)
+                     && in_array('HEAD', $entry['methods'], true) === false
+                  ) {
+                     $streamedGetByFirst[$first][$segKey] = true;
+                     $streamedGetAnySeg[$segKey] = true;
+                     break;
+                  }
+               }
+            }
+         }
+         $anyStreamedGet = $streamedGetAnySeg !== [];
+
          $paramFirstBuckets = $this->streamedDynamic[''] ?? [];
          $anyParamFirstStream = false;
          /** @var array<int,array{has:bool,agnostic:bool,methods:array<string,true>}> $paramFirstInfo */
@@ -1491,6 +1551,9 @@ class Router
                   else {
                      foreach ($pEntry['methods'] as $m) {
                         $methods[$m] = true;
+                        if ($m === 'GET') {
+                           $methods['HEAD'] = true;
+                        }
                      }
                   }
                }
@@ -1519,6 +1582,9 @@ class Router
                         else {
                            foreach ($entry['methods'] as $m) {
                               $firstCatchMethods[$m] = true;
+                              if ($m === 'GET') {
+                                 $firstCatchMethods['HEAD'] = true;
+                              }
                            }
                         }
                      }
@@ -1526,7 +1592,12 @@ class Router
                }
             }
 
-            if ($anyCatchAll === false && $anyParamFirstStream === false && $firstHasStream === false) {
+            if (
+               $anyCatchAll === false
+               && $anyParamFirstStream === false
+               && $firstHasStream === false
+               && ($first !== '' || $anyStreamedGet === false)
+            ) {
                continue;
             }
 
@@ -1568,8 +1639,32 @@ class Router
                   }
                }
 
-               // @ Walk backwards: keep streamed entries and only buffered entries
-               //   whose method set overlaps a later/downstream streamed entry.
+               // ! Whether any overlapping bucket holds a streamed GET-only
+               //   dynamic route that a buffered explicit HEAD / method-less
+               //   entry here can override in pass 1 of `Matcher::match()`.
+               $canOverrideStreamedGet = false;
+               if ($anyStreamedGet) {
+                  if ($first === '') {
+                     $canOverrideStreamedGet = $segCount === 0
+                        || isSet($streamedGetAnySeg[$segCount])
+                        || isSet($streamedGetAnySeg[0]);
+                  }
+                  else if ($segCount === 0) {
+                     $canOverrideStreamedGet = isSet($streamedGetByFirst[$first])
+                        || isSet($streamedGetByFirst['']);
+                  }
+                  else {
+                     $canOverrideStreamedGet = isSet($streamedGetByFirst[$first][$segCount])
+                        || isSet($streamedGetByFirst[$first][0])
+                        || isSet($streamedGetByFirst[''][$segCount])
+                        || isSet($streamedGetByFirst[''][0]);
+                  }
+               }
+
+               // @ Walk backwards: keep streamed entries, buffered explicit
+               //   HEAD / method-less overrides of overlapping streamed GET
+               //   routes, and buffered entries whose method set overlaps a
+               //   later/downstream streamed entry.
                $kept = [];
                for ($i = count($bucket) - 1; $i >= 0; $i--) {
                   $entry = $bucket[$i];
@@ -1582,8 +1677,19 @@ class Router
                      else {
                         foreach ($entry['methods'] as $m) {
                            $laterMethods[$m] = true;
+                           if ($m === 'GET') {
+                              $laterMethods['HEAD'] = true;
+                           }
                         }
                      }
+                     continue;
+                  }
+
+                  if (
+                     $canOverrideStreamedGet
+                     && ($entry['methods'] === [] || in_array('HEAD', $entry['methods'], true))
+                  ) {
+                     $kept[] = $entry;
                      continue;
                   }
 
