@@ -24,6 +24,7 @@ use Bootgly\WPI\Event;
 use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Guard;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Eviction;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Evictions;
@@ -115,6 +116,7 @@ class HTTP extends Resource implements Scheduling
     * @param null|int $maxResponseBytes Maximum raw response bytes per request (null = the client's default, 16 MiB;
     *   0 = unbounded) — past it the handler gets code 0 `'Response Too Large'`.
     * @param int|float $idleTimeout Idle peer timeout in seconds while awaiting progress (`0` = disabled).
+    * @param null|Guard $Guard Optional outbound SSRF & per-hop redirect guard (`null` = disabled).
     *
     * @throws RuntimeException When constructed outside the HTTP server reactor.
     * @throws InvalidArgumentException When `$idleTimeout` is negative or non-finite.
@@ -130,7 +132,8 @@ class HTTP extends Resource implements Scheduling
       int $maxRetries = 0,
       null|bool $enableHTTP2 = null,
       null|int $maxResponseBytes = null,
-      int|float $idleTimeout = 0
+      int|float $idleTimeout = 0,
+      null|Guard $Guard = null
    )
    {
       parent::__construct();
@@ -162,6 +165,7 @@ class HTTP extends Resource implements Scheduling
       if ($maxResponseBytes !== null) {
          $Client->maxResponseBytes = $maxResponseBytes;
       }
+      $Client->Guard = $Guard;
       // ! Redirects stay on the upstream this resource was built for: a hop
       //   anywhere else is refused (code 0, 'Redirect Refused') unless the
       //   factory sets `$Client->Redirection` to another policy, or null

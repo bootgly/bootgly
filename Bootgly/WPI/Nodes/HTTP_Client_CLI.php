@@ -114,6 +114,9 @@ use Bootgly\WPI\Modules\HTTP\Client\RetryAfter;
 use Bootgly\WPI\Nodes\DNS_Client_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Configs;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Events;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Guard;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Guard\Hop;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Guard\Reasons;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Encoder;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Encoders\Encoder_;
@@ -168,6 +171,16 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * @var null|Closure(string,int,bool):bool
     */
    public null|Closure $Redirection = null;
+   /**
+    * Outbound SSRF & per-hop redirect guard (`null` = disabled).
+    *
+    * When set, every request and redirect hop is screened pre-DNS (credentials,
+    * scheme, canonical host / internal hostnames, port), resolved strictly once
+    * through `$Resolution` (including IP literals, without mutating
+    * `$resolveLiterals`), vetted post-DNS against `$scopes`, `$mixed` and
+    * `$taint`, and passed to `Guard::$Veto` before TCP connect or pooled reuse.
+    */
+   public null|Guard $Guard = null;
    /**
     * Request headers a redirect carries to another origin — names compared
     * case-insensitively. Every other header the caller set (credentials, API
@@ -856,7 +869,10 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $meta = $Connection->encrypted ? stream_get_meta_data($Socket) : [];
 
          // @ Call user's connect hook if set
+         $guardChanged = false;
+         $requestChanged = false;
          if ($HTTP_Client_CLI->httpOnConnect !== null) {
+            $BeforeGuard = $HTTP_Client_CLI->Guard;
             $Prepared = $HTTP_Client_CLI->nextRequest;
             $fresh = $HTTP_Client_CLI->fresh;
             ($HTTP_Client_CLI->httpOnConnect)($Socket, $Connection);
@@ -871,6 +887,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                $HTTP_Client_CLI->nextRequest = $Prepared;
                $HTTP_Client_CLI->fresh = $fresh;
             }
+            $guardChanged = $HTTP_Client_CLI->Guard !== $BeforeGuard;
+            $requestChanged = $HTTP_Client_CLI->nextRequest !== $Prepared;
          }
 
          // ! In the registry from the end of that hook on, which does not see it there: an abort()
@@ -962,6 +980,80 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          // ? Warm-up dial — the connection parks idle in the pool
          if ($Template === null) {
             return;
+         }
+
+         // ? Event-driven connect hook installed/changed `$Guard` (including on `move()`
+         //   reconnections where `$Carried !== null`) or prepared a new `$nextRequest`
+         //   after `admit()` already ran — enforce Guard before sending
+         $Guard = $HTTP_Client_CLI->Guard;
+         if (
+            $HTTP_Client_CLI->eventDriven
+            && $Guard !== null
+            && ($guardChanged || ($Carried === null && $requestChanged))
+         ) {
+            $guardHost = $HTTP_Client_CLI->host ?? '';
+            $guardPort = (int) ($HTTP_Client_CLI->port ?? 0);
+            $guardSecure = $HTTP_Client_CLI->secure !== null;
+            $Refusal = $Guard->screen($guardHost, $guardPort, $guardSecure);
+            if ($Refusal === null) {
+               $peer = $Connection->address;
+               [$Refusal, $vetted, $public] = $Guard->vet($peer !== '' ? [$peer] : [], false);
+               if ($Refusal === null && $Guard->Veto !== null) {
+                  $normHost = Guard::normalize($guardHost);
+                  $Hop = new Hop(
+                     host: $normHost,
+                     port: $guardPort,
+                     secure: $guardSecure,
+                     URI: $Template->URI,
+                     method: $Template->method,
+                     code: 0,
+                     hop: 0,
+                     same: true,
+                     originHost: $normHost,
+                     originPort: $guardPort,
+                     originSecure: $guardSecure,
+                     addresses: $vetted,
+                     public: $public
+                  );
+                  $approved = $Guard->approve($Hop);
+                  if (
+                     $Connection->origin !== $HTTP_Client_CLI->origin
+                     || $Connection->status !== Connection::STATUS_ESTABLISHED // @phpstan-ignore notIdentical.alwaysFalse ($Veto callback may close $Connection)
+                     || ($Carried === null && $HTTP_Client_CLI->nextRequest !== $Template)
+                  ) {
+                     $Connection->close();
+                     return;
+                  }
+                  if ($approved === false || $HTTP_Client_CLI->Guard !== $Guard) {
+                     $Refusal = Reasons::Redirect;
+                  }
+               }
+            }
+            if ($Refusal !== null) {
+               $HTTP_Client_CLI->fresh = false;
+               $Refused = $Carried === null ? $HTTP_Client_CLI->copy($Template) : $Template;
+               $Refused->Response->code = 0;
+               $Refused->Response->refusal = $Refusal;
+               $Refused->Response->status = $Refusal->describe();
+               $Refused->connectionState = 'idle';
+               $Refused->completed = true;
+
+               $now = (int) hrtime(true);
+               try {
+                  $HTTP_Client_CLI->deliver($Refused, $now);
+                  if ($Carried !== null) {
+                     $Follow = $HTTP_Client_CLI->take(false);
+                     if ($Follow !== null) {
+                        $HTTP_Client_CLI->move($Follow, $now);
+                     }
+                  }
+               }
+               finally {
+                  $Connection->close();
+                  $HTTP_Client_CLI->halt();
+               }
+               return;
+            }
          }
 
          // @ Event-driven: nextRequest is a shared template — keep it for other
@@ -1249,6 +1341,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             $Response->protocol = (string) $parsed['protocol'];
             $Response->code = (int) $parsed['code'];
             $Response->status = (string) $parsed['status'];
+            $Response->address = $Connection->address;
             $Response->closeConnection = (bool) $parsed['closeConnection'];
             // ? Final response without 100-continue, 4xx/5xx error, or 3xx with a
             //   streamed `$Source` / wire close aborts any remaining upload and
@@ -1305,12 +1398,12 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             if ($Stream !== null && ($Stream->Sink !== null || ($Stream->Source !== null && $Stream->sourceEnded === false))) {
                $willClose = $Response->closeConnection
                   || ($parsed['bodyWaiting'] && $parsed['chunked'] === false && $Response->Body->length === $Response->Body->downloaded);
-               $refusal = $HTTP_Client_CLI->screen($Request, $Connection, $willClose);
-               if ($Connection->origin !== $HTTP_Client_CLI->origin) {
+               $Refusal = $HTTP_Client_CLI->screen($Request, $Connection, $willClose);
+               if ($Connection->origin !== $HTTP_Client_CLI->origin || $Request->cancelled || $Request->completed) {
                   return;
                }
-               if ($refusal !== null) {
-                  $HTTP_Client_CLI->reject($Request, $Connection, $socketId, $refusal, $receivedNS);
+               if ($Refusal !== null) {
+                  $HTTP_Client_CLI->reject($Request, $Connection, $socketId, $Refusal->describe(redirect: true), $receivedNS, $Refusal);
                   return;
                }
                $hasSink = $Stream->Sink !== null && $Stream->discarding === false;
@@ -1884,9 +1977,10 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                   ? null
                   : $HTTP_Client_CLI->redirect($Request, $Connection, closing: true);
 
-               if (is_string($target)) {
+               if ($target instanceof Reasons) {
                   $Response->code = 0;
-                  $Response->status = $target;
+                  $Response->refusal = $target;
+                  $Response->status = $target->describe(redirect: true);
                   $Response->Body->waiting = false;
                   $Request->completed = true;
                   $HTTP_Client_CLI->unwatch($Request);
@@ -1950,7 +2044,9 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                if ($HTTP_Client_CLI->replay($Request, $Connection) === false) {
                   // ? Replay dial failed — surface the transport failure
                   $Response->code = 0;
-                  $Response->status = 'Connection Closed';
+                  if ($Response->refusal === null && $Request->cancelled === false) {
+                     $Response->status = 'Connection Closed';
+                  }
                   $Request->completed = true;
                   $HTTP_Client_CLI->unwatch($Request);
                   $Request->connectionState = 'idle';
@@ -2024,31 +2120,34 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * @param string $method Effective method of the redirected request.
     * @param string $protocol Textual protocol bound to the Request state.
     *
-    * @return null|array{host: string, name: string, port: int, path: string, secure: bool, same: bool}
+    * @return Reasons|array{host: string, name: string, port: int, path: string, secure: bool, same: bool}
     *         The target — `host` as dialed, `name` in comparison form, `same`
-    *         when scheme, host and port all match the current leg — or null
-    *         when it is not an http(s) URI this client may request.
+    *         when scheme, host and port all match the current leg — or a
+    *         deterministic refusal reason (`Reasons::Credentials` or `Reasons::Redirect`).
     */
    private function resolve (
       string $location,
       string $currentURI,
       string $method,
       string $protocol
-   ): null|array
+   ): Reasons|array
    {
       // ! The current leg is the base — the asterisk-form targets the origin itself
       $Base = $this->anchor($currentURI === '*' ? '' : $currentURI);
       $Target = $Base?->resolve($location);
 
-      // ? Only http(s) is requested as HTTP, never with credentials in the
-      //   authority (RFC 9110 §4.2.4) — anything else is not a target
+      // ? Only http(s) is requested as HTTP — anything else is not a target
       if (
          $Base === null
          || $Target === null
          || ($Target->scheme !== 'http' && $Target->scheme !== 'https')
-         || $Target->userinfo !== null
       ) {
-         return null;
+         return Reasons::Redirect;
+      }
+
+      // ? Credentials in the authority are forbidden (RFC 9110 §4.2.4)
+      if ($Target->userinfo !== null) {
+         return Reasons::Credentials;
       }
 
       // ! Request-target: an empty path is `*` for OPTIONS (RFC 9112 §3.2.4),
@@ -2063,7 +2162,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       }
       // ? Relative references compound hop after hop: the target is bounded
       if (strlen($path) > self::TARGET_LIMIT || Request::check($method, $path, $protocol) === false) {
-         return null;
+         return Reasons::Redirect;
       }
 
       $secure = $Target->scheme === 'https';
@@ -2087,15 +2186,15 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * followed as a redirect or retried via `retryOn`, so its body never reaches
     * `$Sink`. Strictly side-effect-free on `$Request` (mutations run in
     * `redirect()` only once the 3xx response completes cleanly). Evaluates
-    * `$Redirection` at most once per hop.
+    * `$Redirection` and `Guard::$Veto` at most once per hop.
     *
     * @param Request $Request The request whose final response head was just parsed.
     * @param Connection $Connection The connection carrying it.
     * @param bool $closing Whether the connection closes after this response.
     *
-    * @return null|string Non-null failure status when a redirect was refused at the head.
+    * @return null|Reasons Non-null policy refusal when a redirect was refused at the head.
     */
-   private function screen (Request $Request, Connection $Connection, bool $closing): null|string
+   private function screen (Request $Request, Connection $Connection, bool $closing): null|Reasons
    {
       $Stream = $Request->Stream;
       if ($Stream === null) {
@@ -2104,7 +2203,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
       // @ Side-effect-free redirect check at the head (re-used on completion)
       $target = $this->judge($Request, $Connection, $closing);
-      if (is_string($target)) {
+      if ($target instanceof Reasons) {
          return $target;
       }
       $Stream->redirectScreened = true;
@@ -2142,9 +2241,9 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * @param Connection $Connection The connection that carried it.
     * @param bool $closing Whether its connection closes after this response.
     *
-    * @return null|string|array{host: string, name: string, port: int, path: string, secure: bool, same: bool}
+    * @return null|Reasons|array{host: string, name: string, port: int, path: string, secure: bool, same: bool}
     */
-   private function judge (Request $Request, Connection $Connection, bool $closing): null|string|array
+   private function judge (Request $Request, Connection $Connection, bool $closing): null|Reasons|array
    {
       // !
       $Response = $Request->Response;
@@ -2182,19 +2281,28 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
       // ? A Location this client may not request is never a silent final 3xx
       $target = $this->resolve($location, $Request->URI, $method, $Request->protocol);
-      if ($target === null) {
-         return 'Redirect Refused';
+      if ($target instanceof Reasons) {
+         return $target;
       }
 
       // ? The hop cap fails loudly
       if ($Request->redirectCount >= $this->maxRedirects) {
-         return 'Too Many Redirects';
+         return Reasons::Hops;
       }
 
       // ? A step down from https to http would put the headers and body a
       //   307/308 replays on the wire in the clear — refused by default, per hop
       if ($this->secure !== null && $target['secure'] === false && $this->allowInsecureRedirect === false) {
-         return 'Insecure Redirect';
+         return Reasons::Downgrade;
+      }
+
+      // ? Outbound SSRF Guard pre-DNS checks on the redirect target
+      $Guard = $this->Guard;
+      if ($Guard !== null) {
+         $Reason = $Guard->screen($target['host'], $target['port'], $target['secure']);
+         if ($Reason !== null) {
+            return $Reason;
+         }
       }
 
       // ? The caller's destination policy — a throw refuses too
@@ -2211,7 +2319,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             return null;
          }
          if ($allowed !== true) {
-            return 'Redirect Refused';
+            return Reasons::Redirect;
          }
       }
 
@@ -2219,6 +2327,40 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       //   allow but that needs another connection is delivered as the final 3xx
       if (($target['same'] === false || $closing) && ($this->eventDriven || $this->batching)) {
          return null;
+      }
+
+      // ? Same-origin pooled reuse redirect: vet connected peer IP + taint + `$Veto`
+      //   without re-resolving DNS (cross-origin / closing hops vet in `launch()` -> `admit()`)
+      $Guard = $this->Guard;
+      if ($Guard !== null && $target['same'] && $closing === false) {
+         $peer = $Connection->address;
+         $tainted = $Request->tainted || ($peer !== '' && $Guard->probe($peer));
+         [$Reason, $vetted, $public] = $Guard->vet($peer !== '' ? [$peer] : [], $tainted);
+         if ($Reason !== null) {
+            return $Reason;
+         }
+         if ($Guard->Veto !== null) {
+            $Hop = $this->build(
+               $Request,
+               $target['name'],
+               $target['port'],
+               $target['secure'],
+               $target['path'],
+               $method,
+               $code,
+               $Request->redirectCount + 1,
+               true,
+               $vetted,
+               $public
+            );
+            $approved = $Guard->approve($Hop);
+            if ($Connection->origin !== $this->origin || $Request->cancelled || $Request->completed) {
+               return null;
+            }
+            if ($approved === false || $this->Guard !== $Guard) {
+               return Reasons::Redirect;
+            }
+         }
       }
 
       // :
@@ -2233,12 +2375,12 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * @param Connection $Connection The connection that carried it.
     * @param bool $closing Whether its connection closes after this response.
     *
-    * @return null|string|array{host: string, name: string, port: int, path: string, secure: bool, same: bool}
-    *         null: not followed, the Response is final; a string: the request
-    *         fails with code 0 and this status; the target: followed — the
+    * @return null|Reasons|array{host: string, name: string, port: int, path: string, secure: bool, same: bool}
+    *         null: not followed, the Response is final; a Reasons case: the request
+    *         fails with code 0 and typed refusal; the target: followed — the
     *         Request is already rewritten for it.
     */
-   private function redirect (Request $Request, Connection $Connection, bool $closing): null|string|array
+   private function redirect (Request $Request, Connection $Connection, bool $closing): null|Reasons|array
    {
       $code = $Request->Response->code;
       if ($this->maxRedirects <= 0 || ($code !== 301 && $code !== 302 && $code !== 303 && $code !== 307 && $code !== 308)) {
@@ -2260,7 +2402,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       }
       else {
          $target = $this->judge($Request, $Connection, $closing);
-         if ($target === null || is_string($target)) {
+         if ($target === null || $target instanceof Reasons) {
             return $target;
          }
       }
@@ -2279,8 +2421,20 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $this->nextRequest = $this->copy($Request);
       }
 
+      // @ Arm per-request public-origin taint from the peer that answered this hop
+      if (
+         $this->Guard !== null
+         && $Request->tainted === false
+         && $Connection->address !== ''
+         && $this->Guard->probe($Connection->address)
+      ) {
+         $Request->tainted = true;
+      }
+
       // @ Followed — only now does the Request change
       $Request->redirectCount++;
+      $Request->redirectCode = $code;
+      $Request->redirectSame = $target['same'];
       if ($Request->originalMethod === '') {
          $Request->originalMethod = $Request->method;
          $Request->originalBody = $Request->Body->raw;
@@ -2412,7 +2566,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          return;
       }
 
-      // @ Track when request was sent for timeout detection
+      // @ Track connected peer IP & send timestamp
+      $Request->Response->address = $Connection->address;
       $Request->sentAt = microtime(true);
       $Stream = $Request->Stream;
       if ($Stream !== null) {
@@ -2678,13 +2833,15 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          // ? Nobody holds this request: the failure reaches the callback. One whose origin the
          //   client left, or abandoned, since it was taken is not worth a dial
          if ($Next->origin !== $this->origin || $this->launch($Request) === false) {
-            // ? Its connection opened, and was lost to a signal handler: the disconnect hook, which
-            //   names it so, has called back
-            if ($Request->Response->status === 'Connection Lost') {
+            // ? Its connection opened, and was lost to a signal handler (or refused and
+            //   already delivered by `onClientConnect`): do not deliver a second time
+            if ($Request->Response->status === 'Connection Lost' || $Request->completed) {
                return;
             }
 
-            $Request->Response->status = 'Connection Failed';
+            if ($Request->Response->refusal === null) {
+               $Request->Response->status = 'Connection Failed';
+            }
             $Request->connectionState = 'idle';
             $Request->completed = true;
 
@@ -3102,6 +3259,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          return $stream;
       }
 
+      $Request->Response->address = $Connection->address;
       $Request->sentAt = microtime(true);
 
       // @ Every dispatch arms its own response deadline (and idle timer if configured)
@@ -3171,6 +3329,77 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $Connection->close();
 
          return false;
+      }
+
+      // ? Guard screening, IP vetting & `$Veto` on pooled connection reuse without re-resolving DNS
+      $Guard = $this->Guard;
+      if ($Guard !== null) {
+         $guardHost = $this->host ?? '';
+         $guardPort = (int) ($this->port ?? 0);
+         $guardSecure = $this->secure !== null;
+         $Reason = $Guard->screen($guardHost, $guardPort, $guardSecure);
+         if ($Reason !== null) {
+            $this->Pool->release($Connection);
+            $this->refuse($Request, $Reason, redirect: $Request->redirectCount > 0);
+
+            return true;
+         }
+         $peer = $Connection->address;
+         [$Reason, $vetted, $public] = $Guard->vet($peer !== '' ? [$peer] : [], $Request->tainted);
+         if ($Reason !== null) {
+            $this->Pool->release($Connection);
+            $this->refuse($Request, $Reason, redirect: $Request->redirectCount > 0);
+
+            return true;
+         }
+         if ($Guard->Veto !== null) {
+            $Hop = $this->build(
+               $Request,
+               Guard::normalize($guardHost),
+               $guardPort,
+               $guardSecure,
+               $Request->URI,
+               $Request->method,
+               $Request->redirectCode,
+               $Request->redirectCount,
+               $Request->redirectSame,
+               $vetted,
+               $public
+            );
+            $approved = $Guard->approve($Hop);
+            if ($Request->origin !== $this->origin) {
+               if ($Connection->origin !== $this->origin) {
+                  $Connection->close();
+               }
+               else if ($Connection->status === Connection::STATUS_ESTABLISHED) {
+                  $this->Pool->release($Connection);
+               }
+               if ($Request->cancelled === false && $Request->completed === false) {
+                  $this->fail($Request);
+               }
+
+               return true;
+            }
+            if ($Request->cancelled || $Request->completed) {
+               if ($Connection->origin !== $this->origin) {
+                  $Connection->close();
+               }
+               else if ($Connection->status === Connection::STATUS_ESTABLISHED) {
+                  $this->Pool->release($Connection);
+               }
+
+               return true;
+            }
+            if ($Connection->status !== Connection::STATUS_ESTABLISHED) {
+               return false;
+            }
+            if ($approved === false || $this->Guard !== $Guard) {
+               $this->Pool->release($Connection);
+               $this->refuse($Request, Reasons::Redirect, redirect: true);
+
+               return true;
+            }
+         }
       }
 
       $Session = $this->Sessions[$Connection->id] ?? null;
@@ -3303,6 +3532,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                   $Response->protocol = 'HTTP/2';
                   $Response->code = $H2Stream->code;
                   $Response->status = '';
+                  $Response->address = $Connection->address;
                   $Response->closeConnection = false;
                   $Response->Header->define($H2Stream->head);
                   $Response->Header->build();
@@ -3310,7 +3540,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                   $Response->Body->waiting = true;
                   $ReqStream->headed = true;
 
-                  $refusal = $this->screen($Request, $Connection, closing: false);
+                  $Refusal = $this->screen($Request, $Connection, closing: $Session->closing);
                   if ($Connection->origin !== $this->origin) {
                      $Session->reset($stream, Errors::Cancel);
                      unset($Session->done[$stream], $this->pendingStreams[$socketId][$stream]);
@@ -3321,8 +3551,14 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                      $this->fail($Request);
                      continue;
                   }
-                  if ($refusal !== null) {
-                     $Session->reset($stream, Errors::Cancel, $refusal);
+                  if ($Request->cancelled || $Request->completed) {
+                     continue;
+                  }
+                  if ($Refusal !== null) {
+                     $status = $Refusal->describe(redirect: true);
+                     $Response->refusal = $Refusal;
+                     $Response->status = $status;
+                     $Session->reset($stream, Errors::Cancel, $status);
                      continue;
                   }
                }
@@ -3453,11 +3689,12 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          return;
       }
 
-      // @ Feed queued requests into any freed capacity
-      $this->promote();
-
       if ($wake) {
          $this->signal();
+      }
+      else {
+         // @ Feed queued requests into any freed capacity
+         $this->promote();
       }
 
       // ? Stop the loop when no pending work remains
@@ -3568,9 +3805,11 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
          // ! A local cancel names its own failure — the response cap reports
          //   'Response Too Large' (deterministic, never retried), not the
-         //   RST_STREAM code it sent
+         //   RST_STREAM code it sent; preserve any Guard refusal or cancel status
          $Response->code = 0;
-         $Response->status = $record['status'] ?? "HTTP/2 Stream Error: {$record['error']->name}";
+         if (($Response->refusal === null || $Response->status === '') && $Request->cancelled === false) {
+            $Response->status = $record['status'] ?? "HTTP/2 Stream Error: {$record['error']->name}";
+         }
          $Request->completed = true;
          $this->unwatch($Request);
          $Request->connectionState = 'idle';
@@ -3593,13 +3832,14 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $Response->protocol = 'HTTP/2';
          $Response->code = $record['code'];
          $Response->status = ''; // h2 has no reason-phrase
+         $Response->address = $Connection->address;
          $Response->closeConnection = false;
          $Response->Header->define($record['headerRaw']);
          $Response->Header->build();
 
          if ($hasSink) {
             $Stream->headed = true;
-            $refusal = $this->screen($Request, $Connection, closing: $closed);
+            $Refusal = $this->screen($Request, $Connection, closing: $closed || $Session->closing);
             if ($Connection->origin !== $this->origin) {
                if ($closed === false) {
                   $this->Pool->release($Connection);
@@ -3608,12 +3848,20 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
                return false;
             }
-            if ($refusal !== null) {
+            if ($Request->cancelled || $Request->completed) {
+               if ($closed === false) {
+                  $this->Pool->release($Connection);
+               }
+
+               return false;
+            }
+            if ($Refusal !== null) {
                if ($closed === false) {
                   $this->Pool->release($Connection);
                }
                $Response->code = 0;
-               $Response->status = $refusal;
+               $Response->refusal = $Refusal;
+               $Response->status = $Refusal->describe(redirect: true);
                $Request->completed = true;
                $this->unwatch($Request);
                $Request->connectionState = 'idle';
@@ -3649,7 +3897,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       }
 
       // # Redirect — the same decision point as the HTTP/1.1 path
-      $target = $this->redirect($Request, $Connection, closing: $closed);
+      $target = $this->redirect($Request, $Connection, closing: $closed || $Session->closing);
       // ? The redirect policy configured another origin, or aborted, with this request in no
       //   pending map: it ends here, as the others did there
       if ($Connection->origin !== $this->origin) {
@@ -3660,17 +3908,25 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
          return false;
       }
-      if (is_string($target)) {
+      if ($Request->cancelled || $Request->completed) {
+         if ($closed === false) {
+            $this->Pool->release($Connection);
+         }
+
+         return false;
+      }
+      if ($target instanceof Reasons) {
          // ? Refused, past the hop cap or a downgrade: the request fails loudly
          $Response->code = 0;
-         $Response->status = $target;
+         $Response->refusal = $target;
+         $Response->status = $target->describe(redirect: true);
          if ($Stream !== null) {
             $Stream->chunks = [];
             $Stream->undelivered = 0;
          }
       }
       else if ($target !== null) {
-         if ($closed === false && $target['same']) {
+         if ($closed === false && $Session->closing === false && $target['same']) {
             // @ Same origin: a NEW stream on the same Session (the finished
             //   stream and the new one cancel out in the pool accounting)
             $Response->reset();
@@ -3771,10 +4027,13 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       // @ Response complete — a redirect is decided once, before anything
       //   about the Request moves (M3)
       $target = $this->redirect($Request, $Connection, $Request->Response->closeConnection);
+      if ($Request->cancelled || $Request->completed) {
+         return;
+      }
 
       // ? Refused, past the hop cap or a downgrade: the request fails loudly
-      if (is_string($target)) {
-         $this->reject($Request, $Connection, $socketId, $target, $receivedNS);
+      if ($target instanceof Reasons) {
+         $this->reject($Request, $Connection, $socketId, $target->describe(redirect: true), $receivedNS, $target);
          return;
       }
 
@@ -3843,6 +4102,74 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          }
          // @ Auto-send the request prepared, by the callback or before it
          else {
+            // ? Guard screening, IP vetting & `$Veto` before reusing the keep-alive socket
+            $Guard = $this->Guard;
+            if ($Guard !== null) {
+               $guardHost = $host ?? '';
+               $guardPort = (int) ($port ?? 0);
+               $guardSecure = $this->secure !== null;
+               $Refusal = $Guard->screen($guardHost, $guardPort, $guardSecure);
+               if ($Refusal === null) {
+                  $peer = $Connection->address;
+                  [$Refusal, $vetted, $public] = $Guard->vet($peer !== '' ? [$peer] : [], false);
+                  if ($Refusal === null && $Guard->Veto !== null) {
+                     $normHost = Guard::normalize($guardHost);
+                     $Hop = new Hop(
+                        host: $normHost,
+                        port: $guardPort,
+                        secure: $guardSecure,
+                        URI: $next->URI,
+                        method: $next->method,
+                        code: 0,
+                        hop: 0,
+                        same: true,
+                        originHost: $normHost,
+                        originPort: $guardPort,
+                        originSecure: $guardSecure,
+                        addresses: $vetted,
+                        public: $public
+                     );
+                     $approved = $Guard->approve($Hop);
+                     if (
+                        $Connection->origin !== $this->origin
+                        || $Connection->status !== Connection::STATUS_ESTABLISHED // @phpstan-ignore notIdentical.alwaysFalse ($Veto callback may close $Connection)
+                     ) {
+                        unset($this->pendingRequests[$socketId]);
+                        $Connection->close();
+                        $this->halt();
+                        return;
+                     }
+                     if ($approved === false || $this->Guard !== $Guard) {
+                        $Refusal = Reasons::Redirect;
+                     }
+                  }
+               }
+
+               if ($Refusal !== null) {
+                  unset($this->pendingRequests[$socketId]);
+                  $this->fresh = false;
+                  $Refused = $this->copy($next);
+                  $Refused->Response->code = 0;
+                  $Refused->Response->refusal = $Refusal;
+                  $Refused->Response->status = $Refusal->describe();
+                  $Refused->connectionState = 'idle';
+                  $Refused->completed = true;
+
+                  try {
+                     $this->deliver($Refused, $receivedNS);
+                     $Follow = $this->take(false);
+                     if ($Follow !== null) {
+                        $this->move($Follow, $receivedNS);
+                     }
+                  }
+                  finally {
+                     $Connection->close();
+                     $this->halt();
+                  }
+                  return;
+               }
+            }
+
             // @ Reuse the memoized encoding — valid only for this very
             //   Request at the origin its bytes were built for
             $memo = $this->recall($next);
@@ -3876,6 +4203,11 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                // ! A new logical request on the same object: its redirect
                //   budget starts over and prior trailers never leak onto a failed leg
                $Pending->redirectCount = 0;
+               $Pending->redirectCode = 0;
+               $Pending->redirectSame = true;
+               $Pending->tainted = false;
+               $Pending->Response->refusal = null;
+               $Pending->Response->address = $Connection->address;
                $Pending->Response->attach([]);
                // @ Skip Response->reset() — a memo hit skips repopulation,
                // so Response retains correct data from previous cycle
@@ -3980,7 +4312,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          //   before marking `$Request->completed = true`
          $Stream->eofPending = true;
          $this->unwatch($Request);
-         if ($closed === false) {
+         if ($closed === false && $Stream->inSink) {
             $this->promote();
          }
          $this->signal();
@@ -4013,8 +4345,10 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     */
    private function warm (): void
    {
-      // ? Warm-up runs once per configuration, sync/batch modes only
-      if ($this->warmed || $this->eventDriven) {
+      // ? Warm-up runs once per configuration, sync/batch modes only (never
+      //   pre-dials a guarded client so every request resolves strictly once
+      //   with full `$Request` context and zero speculative pool penalties)
+      if ($this->warmed || $this->eventDriven || $this->Guard !== null) {
          return;
       }
       $this->warmed = true;
@@ -4167,7 +4501,9 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             if ($dialed === false) {
                // ? Dial failed — surface the failure and try the next queued
                $Request->Response->code = 0;
-               $Request->Response->status = 'Connection Failed';
+               if ($Request->Response->refusal === null && $Request->cancelled === false) {
+                  $Request->Response->status = 'Connection Failed';
+               }
                $Request->completed = true;
                $this->unwatch($Request);
                $this->detach($Request);
@@ -4429,13 +4765,24 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * @param int $socketId The connection socket ID.
     * @param string $status The failure status (`'Response Too Large'`, `'Invalid Response'`, ...).
     * @param int $receivedNS The monotonic arrival time of the read that refused it.
+    * @param null|Reasons $Refusal Deterministic policy refusal reason, if applicable.
     */
-   private function reject (Request $Request, Connection $Connection, int $socketId, string $status, int $receivedNS): void
+   private function reject (
+      Request $Request,
+      Connection $Connection,
+      int $socketId,
+      string $status,
+      int $receivedNS,
+      null|Reasons $Refusal = null
+   ): void
    {
       // !
       $Response = $Request->Response;
       $Response->code = 0;
       $Response->status = $status;
+      if ($Refusal !== null) {
+         $Response->refusal = $Refusal;
+      }
       $this->settle($Request);
 
       $Request->completed = true;
@@ -5215,6 +5562,10 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          }
       }
 
+      if ($worked && $this->Queue !== []) {
+         $this->promote();
+      }
+
       // :
       return $worked;
    }
@@ -5393,9 +5744,11 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             if ($dialed === false) {
                // ? The leg could not be dialed. Retrying it would only re-dial
                //   the same unreachable target, so name the failure precisely
-               //   and let retry() veto it.
+               //   and let retry() veto it (preserving any Guard refusal or cancel).
                $Request->Response->code = 0;
-               $Request->Response->status = 'Redirect Failed';
+               if ($Request->Response->refusal === null && $Request->cancelled === false) {
+                  $Request->Response->status = 'Redirect Failed';
+               }
                $Request->connectionState = 'idle';
                $Request->completed = true;
                $this->unwatch($Request);
@@ -5490,21 +5843,24 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          return false;
       }
 
-      // ? Deterministic client failures never become transient by retrying
+      // ? Deterministic client / policy failures never become transient by retrying
       if (
-         $Request->Response->code === 0
-         && (
-            $Request->Response->status === 'Cancelled'
-            || $Request->Response->status === 'Response Too Large'
-            || $Request->Response->status === 'Control Flood'
-            || $Request->Response->status === 'Response Header Fields Too Large'
-            || $Request->Response->status === 'Invalid Response'
-            || $Request->Response->status === 'Invalid Chunked Encoding'
-            || $Request->Response->status === 'Request Header Fields Too Large'
-            || $Request->Response->status === 'Insecure Redirect'
-            || $Request->Response->status === 'Redirect Failed'
-            || $Request->Response->status === 'Redirect Refused'
-            || $Request->Response->status === 'Too Many Redirects'
+         $Request->Response->refusal !== null
+         || (
+            $Request->Response->code === 0
+            && (
+               $Request->Response->status === 'Cancelled'
+               || $Request->Response->status === 'Response Too Large'
+               || $Request->Response->status === 'Control Flood'
+               || $Request->Response->status === 'Response Header Fields Too Large'
+               || $Request->Response->status === 'Invalid Response'
+               || $Request->Response->status === 'Invalid Chunked Encoding'
+               || $Request->Response->status === 'Request Header Fields Too Large'
+               || $Request->Response->status === 'Insecure Redirect'
+               || $Request->Response->status === 'Redirect Failed'
+               || $Request->Response->status === 'Redirect Refused'
+               || $Request->Response->status === 'Too Many Redirects'
+            )
          )
       ) {
          return false;
@@ -5633,6 +5989,236 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       // :
       return $this->launch($Request) !== false;
    }
+
+   /**
+    * Force IP literals through `$Resolution` whenever `$Guard` is installed,
+    * without mutating `$this->resolveLiterals`.
+    *
+    * @return bool
+    */
+   protected function intercept (): bool
+   {
+      // :
+      return $this->Guard !== null || parent::intercept();
+   }
+
+   /**
+    * Guard every dial entry point (`connect()`, `warm()`, `move()`, `replay()`,
+    * `follow()`, `dial()`) with pre-DNS screening and single-lookup IP pinning.
+    *
+    * @param null|object $Cargo Optional dial cargo (`Request`).
+    *
+    * @return resource|false
+    */
+   protected function launch (null|object $Cargo = null)
+   {
+      $Guard = $this->Guard;
+      if ($Guard === null) {
+         return parent::launch($Cargo);
+      }
+
+      // ? Pre-DNS screening before any resolver call or socket creation
+      $Reason = $Guard->screen($this->host ?? '', (int) ($this->port ?? 0), $this->secure !== null);
+      if ($Reason !== null) {
+         if ($Cargo instanceof Request) {
+            $Cargo->Response->code = 0;
+            $Cargo->Response->refusal = $Reason;
+            $Cargo->Response->status = $Reason->describe(redirect: $Cargo->redirectCount > 0);
+         }
+
+         return false;
+      }
+
+      // ? Never allow a null `$Resolution` to bypass Guard's resolve-once IP pinning
+      if ($this->Resolution === null) {
+         $Fallback = new DNS_Client_CLI()->resolve(...);
+         $this->Resolution = $Fallback;
+         try {
+            return parent::launch($Cargo);
+         }
+         finally {
+            if ($this->Resolution === $Fallback) {
+               $this->Resolution = null;
+            }
+         }
+      }
+
+      // :
+      return parent::launch($Cargo);
+   }
+
+   /**
+    * Vet resolved canonical IP addresses through `$Guard` and invoke
+    * `Guard::$Veto` before any TCP SYN is sent.
+    *
+    * @param list<string> $addresses Canonical resolved IP literals (non-empty).
+    * @param string $host Configured host that was resolved.
+    * @param int $port Target destination port.
+    * @param null|object $Cargo Optional dial cargo (`Request`).
+    *
+    * @return list<string> Admitted IP addresses to dial, or `[]` to abort before TCP SYN.
+    */
+   protected function admit (array $addresses, string $host, int $port, null|object $Cargo = null): array
+   {
+      $Guard = $this->Guard;
+      if ($Guard === null) {
+         return $addresses;
+      }
+
+      $Request = $Cargo instanceof Request ? $Cargo : null;
+      $tainted = $Request !== null && $Request->tainted;
+
+      [$Reason, $vetted, $public] = $Guard->vet($addresses, $tainted);
+      if ($Reason !== null) {
+         if ($Request !== null) {
+            $Request->Response->code = 0;
+            $Request->Response->refusal = $Reason;
+            $Request->Response->status = $Reason->describe(redirect: $Request->redirectCount > 0);
+         }
+
+         return [];
+      }
+
+      if ($Guard->Veto !== null) {
+         $VetoRequest = $Request ?? ($this->eventDriven ? $this->nextRequest : null);
+         if ($VetoRequest !== null) {
+            $Hop = $this->build(
+               $VetoRequest,
+               Guard::normalize($host),
+               $port,
+               $this->secure !== null,
+               $VetoRequest->URI,
+               $VetoRequest->method,
+               $VetoRequest->redirectCode,
+               $VetoRequest->redirectCount,
+               $VetoRequest->redirectSame,
+               $vetted,
+               $public
+            );
+         }
+         else {
+            $normHost = Guard::normalize($host);
+            $secure = $this->secure !== null;
+            $Hop = new Hop(
+               host: $normHost,
+               port: $port,
+               secure: $secure,
+               URI: '/',
+               method: '',
+               code: 0,
+               hop: 0,
+               same: true,
+               originHost: $normHost,
+               originPort: $port,
+               originSecure: $secure,
+               addresses: $vetted,
+               public: $public
+            );
+         }
+
+         $origin = $this->origin;
+         $approved = $Guard->approve($Hop);
+         if (
+            $this->origin !== $origin
+            || ($Request === null && $this->eventDriven && $this->nextRequest !== $VetoRequest)
+            || ($Request !== null && ($Request->origin !== $this->origin || $Request->cancelled || $Request->completed))
+         ) {
+            return [];
+         }
+         if ($approved === false || $this->Guard !== $Guard) {
+            if ($Request !== null) {
+               $Request->Response->code = 0;
+               $Request->Response->refusal = Reasons::Redirect;
+               $Request->Response->status = Reasons::Redirect->describe(redirect: true);
+            }
+
+            return [];
+         }
+      }
+
+      // :
+      return $vetted;
+   }
+
+   /**
+    * Build an immutable `Guard\Hop` snapshot for `Guard::$Veto`.
+    *
+    * @param array<int,string> $addresses
+    *
+    * @return Hop
+    */
+   private function build (
+      Request $Request,
+      string $host,
+      int $port,
+      bool $secure,
+      string $URI,
+      string $method,
+      int $code,
+      int $hop,
+      bool $same,
+      array $addresses,
+      bool $public
+   ): Hop
+   {
+      $Home = $this->Home;
+      $originHost = $Request->originHost !== ''
+         ? $Request->originHost
+         : Guard::normalize($Home !== null ? $Home->host : ($this->host ?? ''));
+      $originPort = $Request->originPort !== 0
+         ? $Request->originPort
+         : ($Home !== null ? $Home->port : ($this->port ?? ($this->secure !== null ? 443 : 80)));
+      $originSecure = $Request->originHost !== ''
+         ? $Request->originSecure
+         : ($Home !== null ? $Home->secure !== null : $this->secure !== null);
+
+      // :
+      return new Hop(
+         host: $host,
+         port: $port,
+         secure: $secure,
+         URI: $URI,
+         method: $method,
+         code: $code,
+         hop: $hop,
+         same: $same,
+         originHost: $originHost,
+         originPort: $originPort,
+         originSecure: $originSecure,
+         addresses: $addresses,
+         public: $public
+      );
+   }
+
+   /**
+    * Fail a request immediately with a deterministic policy refusal before any
+    * transport I/O, releasing streaming/cancel/idle bookkeeping cleanly.
+    *
+    * @param Request $Request
+    * @param Reasons $Reason
+    * @param bool $redirect
+    *
+    * @return void
+    */
+   private function refuse (Request $Request, Reasons $Reason, bool $redirect = false): void
+   {
+      $Request->Response->code = 0;
+      $Request->Response->refusal = $Reason;
+      $Request->Response->status = $Reason->describe(redirect: $redirect);
+      $Request->completed = true;
+      $Request->connectionState = 'idle';
+      $this->unwatch($Request);
+      $this->detach($Request);
+      if ($Request->Stream !== null) {
+         $Request->Stream->chunks = [];
+         $Request->Stream->undelivered = 0;
+         $Request->Stream->pendingTrailers = [];
+         $Request->Stream->eofPending = false;
+         $Request->Stream->sourceEnded = true;
+         $Request->Stream->socketId = 0;
+         $Request->Stream->streamId = 0;
+      }
+   }
    /**
     * Run the event loop until all pending requests complete.
     *
@@ -5712,6 +6298,16 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          while ($pending()) {
             if ($this->service()) {
                continue;
+            }
+            if ($this->Queue !== []) {
+               $queued = count($this->Queue);
+               $this->promote();
+               if ($this->DialException !== null || $this->pending() === false) {
+                  break;
+               }
+               if (count($this->Queue) < $queued) {
+                  continue;
+               }
             }
 
             // @ Re-arm the persistent reactor (a previous drain or signal stopped it)
@@ -5936,19 +6532,25 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $stalled = 0;
          $starving = false;
          while ($this->pending()) {
-            // @ Service queued dials on the Fiber before re-parking — reactor-
-            //   stack code enqueues instead of dialing (BG-13)
-            $this->promote();
-
             // @ Deliver inbound `$Sink` chunks & pull outbound `$Source` chunks on
-            //   the calling Fiber (never inside a reactor callback)
+            //   the calling Fiber before promoting queued requests into freed capacity
             if ($this->service()) {
                $starving = false;
                $stalled = 0;
                continue;
             }
+
+            // @ Service queued dials on the Fiber before re-parking — reactor-
+            //   stack code enqueues instead of dialing (BG-13)
+            $queued = count($this->Queue);
+            $this->promote();
             if ($this->pending() === false) {
                break;
+            }
+            if (count($this->Queue) < $queued) {
+               $starving = false;
+               $stalled = 0;
+               continue;
             }
 
             // ? Capacity starvation: a whole silent deadline elapsed and even
@@ -6254,6 +6856,22 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $this->fail($Request);
 
          return $Request->Response;
+      }
+
+      // ? Guard pre-DNS screening before pool warm-up, pooled reuse or dial
+      if ($this->Guard !== null) {
+         $guardHost = $this->host ?? '';
+         $guardPort = $this->port ?? 0;
+         $guardSecure = $this->secure !== null;
+         $Reason = $this->Guard->screen($guardHost, $guardPort, $guardSecure);
+         if ($Reason !== null) {
+            $this->refuse($Request, $Reason);
+
+            return $Request->Response;
+         }
+         $Request->originHost = Guard::normalize($guardHost);
+         $Request->originPort = $guardPort;
+         $Request->originSecure = $guardSecure;
       }
 
       // @ Sync/batch mode — the reactor is persistent (constructor-built)

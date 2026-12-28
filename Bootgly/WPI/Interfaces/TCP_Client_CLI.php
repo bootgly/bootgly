@@ -691,9 +691,9 @@ class TCP_Client_CLI implements Clients
       );
 
       // ? No resolver, empty host, or a caller-configured IP literal while
-      //   `$resolveLiterals` is off (server-supplied redirect origins always
-      //   pass through `$Resolution` to block 302 → private-IP SSRF):
-      if ($Resolution === null || $host === '' || ($literal && $this->resolveLiterals === false && $this->redirected === false)) {
+      //   `$resolveLiterals` is off (server-supplied redirect origins and
+      //   guarded clients always pass through `$Resolution`):
+      if ($Resolution === null || $host === '' || ($literal && $this->intercept() === false)) {
          $options = [
             'socket' => [
                // Setting this option to true will set SOL_TCP, NO_DELAY=1 appropriately,
@@ -799,6 +799,18 @@ class TCP_Client_CLI implements Clients
          return false;
       }
 
+      // @ Optional node-level address vetting / per-hop policy before TCP SYN
+      $addresses = $this->admit($addresses, $host, $port, $Cargo);
+      if ($this->origin !== $origin) {
+         $this->Connections->errors['connection']++;
+         $this->Logger->log(warning: self::ABANDONED);
+
+         return false;
+      }
+      if ($addresses === []) {
+         return false;
+      }
+
       // ! The order: fresh addresses with the families alternating (RFC 8305), then the suspects
       [$fresh, $suspects] = Suspects::split($addresses, $port);
       $addresses = [...$this->interleave($fresh), ...$suspects];
@@ -884,6 +896,38 @@ class TCP_Client_CLI implements Clients
          : self::ABANDONED);
 
       return false;
+   }
+
+   /**
+    * Whether IP literals must pass through `$Resolution` on this dial even
+    * when `$resolveLiterals` is `false`.
+    *
+    * @return bool
+    */
+   protected function intercept (): bool
+   {
+      // :
+      return $this->resolveLiterals || $this->redirected;
+   }
+
+   /**
+    * Filter or refuse canonical resolved IP addresses before dialing.
+    *
+    * Nodes enforcing an outbound address or per-hop policy override this hook
+    * to vet the single DNS answer once and return the admitted addresses, or
+    * `[]` to abort the dial before any TCP SYN is sent.
+    *
+    * @param list<string> $addresses Canonical resolved IP literals (non-empty).
+    * @param string $host Configured host that was resolved.
+    * @param int $port Target destination port.
+    * @param null|object $Cargo Optional dial cargo handed to `launch()`.
+    *
+    * @return list<string> Admitted IP addresses to dial, or `[]` to refuse.
+    */
+   protected function admit (array $addresses, string $host, int $port, null|object $Cargo = null): array
+   {
+      // :
+      return $addresses;
    }
 
    /**

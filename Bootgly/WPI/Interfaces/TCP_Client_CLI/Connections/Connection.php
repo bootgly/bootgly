@@ -142,7 +142,7 @@ class Connection extends Packages
 
       // @ Set Remote Data if possible
       // IP:port
-      $peer = stream_socket_get_name($Socket, false);
+      $peer = @stream_socket_get_name($Socket, true);
       if ($peer === false) {
          $this->close();
          return;

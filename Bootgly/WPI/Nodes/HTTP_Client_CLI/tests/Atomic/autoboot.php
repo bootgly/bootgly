@@ -147,5 +147,8 @@ return new Suite(
       '10.11-redirect-resolution_literals_and_port',
       // # 1.6.0 (HCLI-35, HCLI-56): early final responses, Expect without 100, and parked H2 TLS close_notify
       '15.6-early_response_expect_and_h2_parked_close',
+      // # 1.6.0: Outbound SSRF Guard, per-hop redirect veto, typed refusal & peer address
+      '16.1-guard-unit_and_pre_dns',
+      '16.2-guard-ssrf_redirects_pinning',
    ]
 );

@@ -16,6 +16,7 @@ use SensitiveParameter;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\WPI\Modules\HTTP;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Guard\Reasons;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response\Raw\Body;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response\Raw\Header;
 
@@ -36,6 +37,18 @@ class Response
    public string $protocol;
    public int $code;
    public string $status;
+   /**
+    * Deterministic policy refusal reason (`code = 0`, never retried).
+    * Always `null` on normal responses and transient DNS/TCP/TLS network errors.
+    */
+   public null|Reasons $refusal = null;
+   /**
+    * Connected remote peer IP address (canonicalized without port or brackets),
+    * populated once a transport connection is established to carry the request
+    * (including if the peer closes without sending a response), or `''` when
+    * never connected or refused pre-connect.
+    */
+   public string $address = '';
    /**
     * @var array<string,string|array<int,string>>
     */
@@ -71,6 +84,8 @@ class Response
       $this->protocol = 'HTTP/1.1';
       $this->code = 0;
       $this->status = '';
+      $this->refusal = null;
+      $this->address = '';
 
       // * Metadata
       $this->closeConnection = false;
@@ -102,6 +117,8 @@ class Response
       $this->protocol = 'HTTP/1.1';
       $this->code = 0;
       $this->status = '';
+      $this->refusal = null;
+      $this->address = '';
       $this->closeConnection = false;
       $this->trailers = [];
    }

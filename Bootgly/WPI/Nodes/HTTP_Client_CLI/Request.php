@@ -124,6 +124,18 @@ class Request
    public null|int $encodedPort;
    // | Redirect
    public int $redirectCount;
+   /** Redirect status code that led to the current hop (`0` for the initial hop). */
+   public int $redirectCode;
+   /** Whether the current hop stayed on the previous leg's origin (`true` on initial hop & same-origin redirect). */
+   public bool $redirectSame;
+   /** Whether any earlier hop in this request chain answered from a `Scopes::Public` IP. */
+   public bool $tainted;
+   /** Canonical lowercased host of the initial request origin. */
+   public string $originHost;
+   /** Port of the initial request origin. */
+   public int $originPort;
+   /** Whether the initial request origin used HTTPS. */
+   public bool $originSecure;
    public string $originalMethod;
    public string $originalBody;
    /** @var array{host:string,name:string,port:int,path:string,secure:bool,same:bool}|null */
@@ -183,6 +195,12 @@ class Request
       $this->encodedPort = null;
       // | Redirect
       $this->redirectCount = 0;
+      $this->redirectCode = 0;
+      $this->redirectSame = true;
+      $this->tainted = false;
+      $this->originHost = '';
+      $this->originPort = 0;
+      $this->originSecure = false;
       $this->originalMethod = '';
       $this->originalBody = '';
       $this->redirectTarget = null;
@@ -317,6 +335,7 @@ class Request
       $this->cancelled = false;
       $this->headBytes = 0;
 
+      // * Metadata
       $this->pendingBuffer = '';
       $this->connectionState = 'idle';
       $this->completed = false;
@@ -328,6 +347,12 @@ class Request
       $this->encodedPort = null;
       // | Redirect
       $this->redirectCount = 0;
+      $this->redirectCode = 0;
+      $this->redirectSame = true;
+      $this->tainted = false;
+      $this->originHost = '';
+      $this->originPort = 0;
+      $this->originSecure = false;
       $this->originalMethod = '';
       $this->originalBody = '';
       $this->redirectTarget = null;
