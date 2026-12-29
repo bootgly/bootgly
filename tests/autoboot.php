@@ -314,5 +314,8 @@ return new Suites(
       // # 1.6.0: ABI/Syntax/Relaxations — two-pass security relaxation lint rule
       //   (appended last to keep every suite index above stable)
       'Bootgly/ABI/Syntax/Relaxations/',
+      // # 1.7.0: ABI/Data/JSON — RFC 8785 (JCS) canonical JSON + RFC 7396 Merge Patch
+      //   (appended last to keep every suite index above stable)
+      'Bootgly/ABI/Data/JSON/',
    ]
 );
