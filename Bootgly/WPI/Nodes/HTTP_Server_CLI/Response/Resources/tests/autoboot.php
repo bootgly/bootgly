@@ -61,5 +61,9 @@ return new Suite(
       '1.29-streaming_deferral',
       // # 1.6.0: HTTP response resource outbound SSRF Guard & per-hop redirect veto
       '1.30-http_resource_guard',
+      // # 1.7.0 (APP-2): worker-persistent View::share()/$shared, precedence & View::send(layout:)
+      '1.31-view_share_and_layout',
+      // # 1.7.0 (RSRC-27): Resources::fork() lazy View defaults inheritance without eager allocation or closure nesting
+      '1.32-resources_fork_view_defaults',
    ]
 );

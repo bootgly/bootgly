@@ -177,6 +177,7 @@ use SensitiveParameter;
 use stdClass;
 use Stringable;
 use Throwable;
+use WeakReference;
 
 use const Bootgly\ABI\BOOTSTRAP_FILENAME;
 use const Bootgly\WPI;
@@ -233,6 +234,8 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Evictions;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw\Header;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource as ResponseResource;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\View;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit;
@@ -2643,9 +2646,41 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                   $Response = self::$Response;
                   $BaselineHeader = $Response->Header;
                   $BaselineBody = $Response->Body;
-                  $BaselineResources = clone $Response->Resources;
-                  $MountedView = $BaselineResources->resources['View'] ?? null;
-                  $baselineViewLayout = $MountedView instanceof View ? $MountedView->layout : null;
+                  $BaselineResources = $Response->Resources;
+                  /**
+                   * @var Closure(Resources):array{
+                   *    Attach:null|(Closure(ResponseResource):mixed)|(Closure(ResponseResource,Response):ResponseResource),
+                   *    Context:null|object,
+                   *    resources:array<string,ResponseResource>,
+                   *    definitions:array<string,Closure>,
+                   *    ephemeral:bool,
+                   *    Scoped:array<int,ResponseResource>,
+                   *    resettable:bool,
+                   *    Reference:null|WeakReference<Response>
+                   * } $CaptureResources
+                   */
+                  $CaptureResources = Closure::bind(
+                     static fn (Resources $Target): array => [
+                        'Attach' => $Target->Attach,
+                        'Context' => $Target->Context,
+                        'resources' => $Target->resources,
+                        'definitions' => $Target->definitions,
+                        'ephemeral' => $Target->ephemeral,
+                        'Scoped' => $Target->Scoped,
+                        'resettable' => $Target->resettable,
+                        'Reference' => $Target->Reference,
+                     ],
+                     null,
+                     Resources::class
+                  );
+                  $resourcesSnapshot = $CaptureResources($BaselineResources);
+                  $MountedView = $resourcesSnapshot['resources']['View'] ?? null;
+                  $baselineViewLayout = '';
+                  $baselineViewShared = [];
+                  if ($MountedView instanceof View) {
+                     $baselineViewLayout = $MountedView->layout;
+                     $baselineViewShared = $MountedView->shared;
+                  }
                   /** @var Closure(Header):array{0:array<string,string|true>,1:int} $CaptureHeader */
                   $CaptureHeader = Closure::bind(
                      static fn (Header $Header): array => [$Header->preset, $Header->presetFraming],
@@ -2700,9 +2735,70 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                         );
                         $RestoreHeader($BaselineHeader, $baselinePreset, $baselinePresetFraming);
                         $Response->Body = $BaselineBody;
+                        // @ Preserve original `Resources` object identity on abort,
+                        //   restore all 8 internal fields in-place, restore pre-mounted
+                        //   `View` config (`$layout` + `$shared`), and clean any newly
+                        //   mounted resources that were not in the baseline (RSRC-28).
+                        $CurrentResources = $Response->Resources;
+                        $baselineIds = [];
+                        foreach ($resourcesSnapshot['resources'] as $BaseResource) {
+                           $baselineIds[spl_object_id($BaseResource)] = true;
+                        }
+                        /** @var array<int,ResponseResource> $Added */
+                        $Added = [];
+                        foreach ($BaselineResources->resources as $Mounted) {
+                           $id = spl_object_id($Mounted);
+                           if (isSet($baselineIds[$id]) === false) {
+                              $Added[$id] = $Mounted;
+                           }
+                        }
+                        if ($CurrentResources !== $BaselineResources) {
+                           foreach ($CurrentResources->resources as $Mounted) {
+                              $id = spl_object_id($Mounted);
+                              if (isSet($baselineIds[$id]) === false) {
+                                 $Added[$id] = $Mounted;
+                              }
+                           }
+                        }
+                        /**
+                         * @var Closure(Resources,array{
+                         *    Attach:null|(Closure(ResponseResource):mixed)|(Closure(ResponseResource,Response):ResponseResource),
+                         *    Context:null|object,
+                         *    resources:array<string,ResponseResource>,
+                         *    definitions:array<string,Closure>,
+                         *    ephemeral:bool,
+                         *    Scoped:array<int,ResponseResource>,
+                         *    resettable:bool,
+                         *    Reference:null|WeakReference<Response>
+                         * }):void $RestoreResources
+                         */
+                        $RestoreResources = Closure::bind(
+                           static function (Resources $Target, array $state): void {
+                              $Target->Attach = $state['Attach'];
+                              $Target->Context = $state['Context'];
+                              $Target->resources = $state['resources'];
+                              $Target->definitions = $state['definitions'];
+                              $Target->ephemeral = $state['ephemeral'];
+                              $Target->Scoped = $state['Scoped'];
+                              $Target->resettable = $state['resettable'];
+                              $Target->Reference = $state['Reference'];
+                           },
+                           null,
+                           Resources::class
+                        );
+                        $RestoreResources($BaselineResources, $resourcesSnapshot);
                         $Response->Resources = $BaselineResources;
-                        if ($MountedView instanceof View && $baselineViewLayout !== null) {
+                        if ($MountedView instanceof View) {
                            $MountedView->layout = $baselineViewLayout;
+                           $MountedView->shared = $baselineViewShared;
+                        }
+                        foreach ($Added as $NewResource) {
+                           try {
+                              $NewResource->clean();
+                           }
+                           catch (Throwable) {
+                              // @ Keep warm-up rollback atomic even if a newly mounted resource throws on clean()
+                           }
                         }
                      }
                      // @ Scrub every per-request field on `self::$Response` so Request #1

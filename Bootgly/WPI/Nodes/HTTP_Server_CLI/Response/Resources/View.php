@@ -47,6 +47,17 @@ class View extends Resource
     * Empty disables it; a per-render `layout:` argument overrides it.
     */
    public string $layout = '';
+   /**
+    * Worker-persistent variables shared with every rendered view.
+    *
+    * Unlike `export()` (request-scoped, dropped by `clean()` between requests),
+    * `$shared` survives per-request `clean()` resets and carries across
+    * `Response::defer()` forks. Precedence in `render()` is:
+    * caller `$data` > per-request `export()` > worker-persistent `share()`.
+    *
+    * @var array<string,mixed>
+    */
+   public array $shared = [];
 
    // * Data
    protected Response $Response;
@@ -72,7 +83,8 @@ class View extends Resource
     * `View` is a persistent resource, so without this the `$uses` map built by
     * one request's `export()` survives into the next request on the same
     * worker and is merged into its render — handing request A's user, tenant
-    * or CSRF value to request B's template.
+    * or CSRF value to request B's template. Worker-persistent `$layout` and
+    * `$shared` remain intact across resets.
     *
     * It also lets the response go (Releasable), on every clean — between
     * requests (`Resources::reset()`, the persistent response's included),
@@ -169,8 +181,8 @@ class View extends Resource
       }
       $data['Route'] = WPI->Router->Route;
 
-      // @ Extend variables
-      $data = $data + $this->uses;
+      // @ Extend variables (precedence: render $data > export() > share())
+      $data = $data + $this->uses + $this->shared;
 
       // @ Render Template (the engine buffers its own output)
       $Template = new Template($File);
@@ -224,8 +236,10 @@ class View extends Resource
     * Render and send one project view.
     *
     * @param array<string,mixed>|null $data
+    * @param null|string|false $layout Layout override: null uses the configured
+    *   default, false/'' renders bare, a name selects that layout.
     */
-   public function send (mixed $view = null, null|array $data = null, null|Closure $callback = null): Response
+   public function send (mixed $view = null, null|array $data = null, null|Closure $callback = null, null|string|false $layout = null): Response
    {
       if (is_string($view) === false) {
          $Response = $this->Response ?? $this->resolve(); // @phpstan-ignore nullCoalesce.initializedProperty
@@ -233,6 +247,26 @@ class View extends Resource
          return $Response->code(403)->send('');
       }
 
-      return $this->render($view, $data, $callback)->send();
+      return $this->render($view, $data, $callback, $layout)->send();
+   }
+
+   /**
+    * Share worker-persistent variables with rendered views.
+    *
+    * Unlike `export()`, shared variables survive per-request `clean()` resets
+    * and carry across `Response::defer()` forks. Later calls overwrite earlier
+    * keys; per-request `export()` and render `$data` take precedence.
+    *
+    * @param array<string,mixed> ...$variables
+    */
+   public function share (array ...$variables): static
+   {
+      foreach ($variables as $var) {
+         foreach ($var as $key => $value) {
+            $this->shared[$key] = $value;
+         }
+      }
+
+      return $this;
    }
 }

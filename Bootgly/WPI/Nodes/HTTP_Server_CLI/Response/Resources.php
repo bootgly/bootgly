@@ -18,6 +18,7 @@ use Closure;
 use InvalidArgumentException;
 use ReflectionProperty;
 use RuntimeException;
+use WeakMap;
 use WeakReference;
 
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response as ServerResponse;
@@ -93,6 +94,15 @@ class Resources
     * @var null|Closure(Resource,ServerResponse):Resource
     */
    private static null|Closure $NativeAttach = null;
+   /**
+    * Unwrapped base `View` factories indexed by the lazy defaults wrapper
+    * closure `fork()` synthesized around them, so chained mount+forks unwrap
+    * back to the original factory (or stock built-in) instead of nesting
+    * closures unboundedly.
+    *
+    * @var null|WeakMap<Closure,Closure>
+    */
+   private static null|WeakMap $ViewBases = null;
    // ! The framework built-ins whose clean() is what lets their response go
    //   (see fetch()). Exact classes: a subclass keeps the strong edge it
    //   always had, and its own clean() never runs at build time. Kept in
@@ -182,6 +192,51 @@ class Resources
          $dropped = false;
          foreach ($Resources->resources as $name => $Resource) {
             if (isSet($Resources->definitions[$name])) {
+               // @ Preserve worker-persistent View defaults ($layout, $shared)
+               //   lazily on the fork without eager View allocation or closure
+               //   nesting across chained mount+forks (RSRC-27).
+               if ($Resource instanceof View) {
+                  $layout = $Resource->layout;
+                  $shared = $Resource->shared;
+                  $Factory = $Resources->definitions[$name];
+                  $BaseFactory = (self::$ViewBases !== null && isSet(self::$ViewBases[$Factory]))
+                     ? self::$ViewBases[$Factory]
+                     : $Factory;
+                  $Builtin = self::$Builtins['View'] ?? null;
+
+                  if ($Builtin !== null && $BaseFactory === $Builtin) {
+                     if ($layout !== '' || $shared !== []) {
+                        $Wrapped = static function (object $Target) use ($layout, $shared): View {
+                           $View = new View(self::guard($Target));
+                           $View->layout = $layout;
+                           $View->shared = $shared;
+
+                           return $View;
+                        };
+                        self::$ViewBases ??= new WeakMap;
+                        self::$ViewBases[$Wrapped] = $Builtin;
+                        $Resources->definitions[$name] = $Wrapped;
+                     }
+                     else {
+                        $Resources->definitions[$name] = $Builtin;
+                     }
+                  }
+                  else {
+                     $Wrapped = static function (object $Target) use ($BaseFactory, $layout, $shared): mixed {
+                        $Forked = $BaseFactory($Target);
+                        if ($Forked instanceof View) {
+                           $Forked->layout = $layout;
+                           $Forked->shared = $shared;
+                        }
+
+                        return $Forked;
+                     };
+                     self::$ViewBases ??= new WeakMap;
+                     self::$ViewBases[$Wrapped] = $BaseFactory;
+                     $Resources->definitions[$name] = $Wrapped;
+                  }
+               }
+
                unset($Resources->resources[$name]);
                $Resources->detach($Resource, false);
                $dropped = true;

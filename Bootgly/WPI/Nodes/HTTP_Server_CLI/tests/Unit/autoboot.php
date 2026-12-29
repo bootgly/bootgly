@@ -341,5 +341,7 @@ return new Suite(
       '1.167-router_head_fallback_404_and_downloads_cloexec',
       // # 1.6.0 (Item 84): speculative Router warm-up preserves pre-yield View->layout & Header->preset on self::$Response and rolls back on abort
       '1.168-warmup_response_persistence',
+      // # 1.7.0 (RSRC-27, APP-2, RSRC-28): View::share() across live warm-up & HTTP/1.1+HTTP/2 defer() and in-place Resources rollback on warm-up abort
+      '1.169-view_share_defer_and_resources_rollback',
    ]
 );
